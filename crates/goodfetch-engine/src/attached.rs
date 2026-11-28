@@ -13,11 +13,11 @@
 //! `workers=N` handler processes and a Daemon forwarding a live action
 //! connect.
 //!
-//! The parent's death ends the engine on every OS: on Linux the kernel
-//! kills it (`PR_SET_PDEATHSIG`), on Windows the kernel kills it when its
-//! parent's handle to a kill-on-close Job Object holding it closes, and on
-//! macOS a kqueue `NOTE_EXIT` watch on the parent tells the engine, which
-//! stops as it does at the end of its stdin.
+//! The parent's death ends the engine on every OS: on Linux a `pidfd_open`
+//! watch on the parent process and on macOS a kqueue `NOTE_EXIT` watch on
+//! the parent tell the engine, which stops as it does at the end of its
+//! stdin; on Windows the kernel kills it when its parent's handle to a
+//! kill-on-close Job Object holding it closes.
 
 mod files;
 mod parent;

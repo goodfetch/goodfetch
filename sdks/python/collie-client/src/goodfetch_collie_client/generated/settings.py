@@ -1311,7 +1311,7 @@ class ConnectionTimeoutSettings(TypedDict):
     """
 
     close: NotRequired[timedelta]
-    """One bound for a stop of a Run: how long `run.stop` or a scope's close waits for its next safe point before it fails with `deadline_exceeded`, the Run still stopping there, and how long that safe point then waits for each running Effect body's `effect.close` before it cuts the body short, in a drain no later than half of `daemon.drain_grace` from the drain's start: 30 s.
+    """How long each phase of a Run's stop may wait: how long `run.stop` or a scope's close waits for the Run's next safe point before failing with `deadline_exceeded` (the Run still stopping there), and how long that safe point then waits for each running Effect body's `effect.close` before cutting the body short (in a drain, no later than half of `daemon.drain_grace` from the drain's start): 30 s.
 
     `timeout.close`.
     """
@@ -2455,7 +2455,7 @@ class RunTimeoutSettings(TypedDict):
     """
 
     close: NotRequired[timedelta]
-    """One bound for a stop of a Run: how long `run.stop` or a scope's close waits for its next safe point before it fails with `deadline_exceeded`, the Run still stopping there, and how long that safe point then waits for each running Effect body's `effect.close` before it cuts the body short, in a drain no later than half of `daemon.drain_grace` from the drain's start: 30 s.
+    """How long each phase of a Run's stop may wait: how long `run.stop` or a scope's close waits for the Run's next safe point before failing with `deadline_exceeded` (the Run still stopping there), and how long that safe point then waits for each running Effect body's `effect.close` before cutting the body short (in a drain, no later than half of `daemon.drain_grace` from the drain's start): 30 s.
 
     `timeout.close`.
     """

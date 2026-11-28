@@ -1,16 +1,17 @@
 //! The watch on an Attached engine's parent, the Client that started it
-//! (ADR 0024): on Linux `PR_SET_PDEATHSIG` has the kernel kill the engine;
-//! on Windows the engine joins a kill-on-close Job Object whose only handle
-//! it moves into its parent, so the kernel kills it when that handle
-//! closes with the parent; on macOS a kqueue `NOTE_EXIT` watch on the
-//! parent wakes the engine, which stops as at the end of its stdin. System
-//! calls that Miri cannot run: the multi-process tests on each real OS
-//! cover them (STYLE.md, `unsafe`).
+//! (ADR 0024): on Linux a `pidfd_open` watch on the parent process wakes
+//! the engine, and on macOS a kqueue `NOTE_EXIT` watch on the parent wakes
+//! it, so on both OSes the engine stops as at the end of its stdin without
+//! dying when only the spawning thread exits (#3372); on Windows the engine
+//! joins a kill-on-close Job Object whose only handle it moves into its
+//! parent, so the kernel kills it when that handle closes with the parent.
+//! System calls that Miri cannot run: the multi-process tests on each real
+//! OS cover them (STYLE.md, `unsafe`).
 #![cfg_attr(
     any(target_os = "linux", target_os = "macos", windows),
     expect(
         unsafe_code,
-        reason = "the parent's death is only seen through the OS's C calls: prctl, kqueue, Job Objects (ADR 0024)"
+        reason = "the parent's death is only seen through the OS's C calls: pidfd_open, kqueue, Job Objects (ADR 0024)"
     )
 )]
 
@@ -20,19 +21,19 @@ pub(crate) struct ParentWatch(Watch);
 enum Watch {
     /// The kernel ends the engine with its parent: nothing to wait for.
     #[cfg_attr(
-        target_os = "macos",
+        any(target_os = "linux", target_os = "macos"),
         expect(
             dead_code,
-            reason = "macOS's kernel ends no orphan: its watch wakes the engine"
+            reason = "Linux and macOS watch their parent asynchronously instead of relying on a kernel kill"
         )
     )]
     ByTheKernel,
     /// The parent was already gone at the start.
     #[cfg_attr(
-        not(target_os = "macos"),
+        not(any(target_os = "linux", target_os = "macos")),
         expect(
             dead_code,
-            reason = "only macOS's watch finds its parent gone at the start"
+            reason = "only Linux's and macOS's watches find their parent gone at the start"
         )
     )]
     Gone,
@@ -42,9 +43,10 @@ enum Watch {
         expect(dead_code, reason = "every OS with a watch builds its own")
     )]
     Unwatched,
-    /// A kqueue holding the parent's `NOTE_EXIT`.
-    #[cfg(target_os = "macos")]
-    Kqueue(std::os::fd::OwnedFd),
+    /// A file descriptor that turns readable when the parent process exits:
+    /// a `pidfd` on Linux, or a kqueue holding `NOTE_EXIT` on macOS.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Descriptor(std::os::fd::OwnedFd),
 }
 
 impl ParentWatch {
@@ -63,19 +65,18 @@ impl ParentWatch {
         match self.0 {
             Watch::Gone => {}
             Watch::ByTheKernel | Watch::Unwatched => std::future::pending().await,
-            #[cfg(target_os = "macos")]
-            Watch::Kqueue(kqueue) => {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Watch::Descriptor(fd) => {
                 use tokio::io::Interest;
                 use tokio::io::unix::AsyncFd;
                 // SAFETY: an `OwnedFd` is an open descriptor that stays the
                 // same until the `AsyncFd` owning it drops.
-                let registered =
-                    unsafe { AsyncFd::register_with_interest(kqueue, Interest::READABLE) };
+                let registered = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) };
                 match registered {
-                    // The kqueue turns readable once it holds the parent's
-                    // exit, the one event it watches.
-                    Ok(kqueue) => {
-                        let _ = kqueue.readable().await;
+                    // The descriptor (`pidfd` on Linux, kqueue on macOS)
+                    // turns readable once the parent process exits.
+                    Ok(fd) => {
+                        let _ = fd.readable().await;
                     }
                     Err(error) => {
                         tracing::warn!(%error, "the parent's exit cannot be awaited; the end of stdin still stops the engine");
@@ -89,16 +90,42 @@ impl ParentWatch {
 
 #[cfg(target_os = "linux")]
 fn start() -> Watch {
-    // SAFETY: `prctl` with `PR_SET_PDEATHSIG` takes a signal number and no
-    // pointer; it changes only this process's own death signal.
-    let set = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
-    if set == 0 {
-        Watch::ByTheKernel
-    } else {
-        let error = std::io::Error::last_os_error();
-        tracing::warn!(%error, "the parent-death signal cannot be set; the end of stdin still stops the engine");
-        Watch::Unwatched
+    use std::os::fd::{FromRawFd as _, OwnedFd, RawFd};
+    // SAFETY: `getppid` takes nothing and cannot fail.
+    let parent = unsafe { libc::getppid() };
+    // PID 1 adopts an orphan: the parent that started the engine is gone.
+    if parent <= 1 {
+        return Watch::Gone;
     }
+    // SAFETY: `pidfd_open(parent, 0)` takes a PID and flags (`0`, which
+    // opens a close-on-exec pidfd) and returns a new file descriptor or -1.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, parent, 0 as libc::c_uint) };
+    let Ok(descriptor) = RawFd::try_from(raw) else {
+        tracing::warn!(
+            raw,
+            "pidfd_open returned an out-of-range descriptor; the end of stdin still stops the engine"
+        );
+        return Watch::Unwatched;
+    };
+    if descriptor < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            return Watch::Gone;
+        }
+        tracing::warn!(%error, "the parent's exit cannot be watched; the end of stdin still stops the engine");
+        return Watch::Unwatched;
+    }
+    // SAFETY: the descriptor was just opened by `pidfd_open` and nothing else
+    // owns it.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(descriptor) };
+    // Re-check our parent PID after opening the pidfd: if the original parent
+    // exited and was reaped between `getppid()` and `pidfd_open()`, we have
+    // been reparented (even if the old PID was reused by another process).
+    // SAFETY: `getppid` takes nothing and cannot fail.
+    if unsafe { libc::getppid() } != parent {
+        return Watch::Gone;
+    }
+    Watch::Descriptor(pidfd)
 }
 
 #[cfg(target_os = "macos")]
@@ -148,7 +175,7 @@ fn start() -> Watch {
         tracing::warn!(%error, "the parent's exit cannot be watched; the end of stdin still stops the engine");
         return Watch::Unwatched;
     }
-    Watch::Kqueue(kqueue)
+    Watch::Descriptor(kqueue)
 }
 
 #[cfg(windows)]

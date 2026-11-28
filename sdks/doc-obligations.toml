@@ -84,3 +84,27 @@ pending = "Area 9 builds the aria snapshot and its count line (ADR 0121)."
 [[obligation]]
 text = "When a site's service worker answers a request the Response cache must serve, set `browser.service_workers` to `block` (ADR 0121)."
 settings = ["cache.mode"]
+
+[[obligation]]
+text = "A test uses a Response recording and never the Response cache, whose `replay` mode stays the development loop (ADRs 0046, 0105)."
+pages = ["docs/testing.md"]
+
+[[obligation]]
+text = "`page.clock`, `routeFromHAR`, `routeWebSocket` and `toHaveScreenshot` are not in the SDK API"
+pages = ["docs/testing.md"]
+
+[[obligation]]
+text = "Use `addInitScript`"
+pages = ["docs/testing.md"]
+
+[[obligation]]
+text = "Use `route.fulfill`"
+pages = ["docs/testing.md"]
+
+[[obligation]]
+text = "three-line pytest fixture"
+pages = ["docs/testing.md"]
+
+[[obligation]]
+text = "alias the runner's `expect`"
+pages = ["docs/testing.md"]

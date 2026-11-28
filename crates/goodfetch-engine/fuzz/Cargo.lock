@@ -1384,6 +1384,7 @@ dependencies = [
  "dom_query",
  "glob",
  "goodfetch-workspace-hack",
+ "html5ever",
  "lol_html",
  "moka",
  "regex",

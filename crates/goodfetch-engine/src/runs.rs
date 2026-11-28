@@ -108,6 +108,7 @@ use tokio::time::Instant;
 
 pub use self::clean_up::{Answering, Chosen, CleanUpVersions, Fallback, Holding, RulesContext};
 pub use self::end::RunEnd;
+pub(crate) use self::end::StopPhase;
 pub use self::import::fuzz_run_state_import;
 pub use self::keys::RunKeys;
 pub use self::plugin_effects::RunEffectJournal;
@@ -115,7 +116,7 @@ pub use self::plugin_spend::{
     RunSpendAccountant, RunStreamAccountant, limit_not_understood, limit_reached,
 };
 pub use self::progress::{PartValue, PauseHeld, Progress, ProgressPart, TypedPart, TypedParts};
-pub use self::reader::{RunFileOpener, RunReader};
+pub use self::reader::{CheckpointRead, RunFileOpener, RunReader};
 pub use self::reindex::{Reindexed, reindex};
 pub use self::report::{ReportPart, ReportWarnings};
 pub(crate) use self::send_window::SendWindow;
@@ -173,11 +174,11 @@ use crate::run_state::{
     BatchSync, Durability, RUN_FILE, RunState, RunStateError, RunStateOptions, RunStateTables,
     Syncing,
 };
-use crate::run_trace::{self, RawCallLine};
+use crate::run_trace::{self, CallLog, RawCallLine, RunTrace};
 use crate::secrets::{Purpose, RunSecrets, SecretError, Secrets};
 use crate::settings::{Resolved, RunSettings, get_or_default};
 use crate::tasks::{OwnerKind, TaskOwner};
-use crate::trace::{self, Link, RawMark};
+use crate::trace::{self, Link, RawCallMeta, RawMark};
 use crate::transition;
 
 /// How often a report read of a Run another engine writes, whose owner did
@@ -1627,6 +1628,9 @@ struct LiveRun {
     shared: Arc<Shared>,
     /// Its identity's task owner, which the registry alone stops.
     owner: Arc<TaskOwner>,
+    /// Its Run trace writer's task owner, stopped once the Run's end has
+    /// drained concurrent raw ending lines (ADR 0099, issue 3183).
+    trace_owner: Arc<TaskOwner>,
     runs: Runs,
 }
 
@@ -3615,6 +3619,18 @@ struct Live {
     /// Keeps the Run's `trace/` folder sampled by the governor while the Run
     /// lives (ADR 0122), deduplicated when on the same filesystem as `folder`.
     _trace_sampled: Held,
+    /// Channel feeding raw ending entries that arrive after the Run's end is
+    /// decided into `Closing::end` before the trace writer stops (issue 3183).
+    closing_endings: Option<mpsc::Sender<ClosingEnding>>,
+}
+
+/// A raw ending call queued for a Run whose end is already decided: either its
+/// `RawCallLine` (when it found the Run live before `live.run.take()`) or its
+/// `RawCallMeta` (when it arrived after `live.run.take()` while `Closing::end`
+/// is still running; ADR 0099, issue 3183).
+enum ClosingEnding {
+    Line(Arc<RawCallLine>),
+    Meta(RawCallMeta),
 }
 
 /// What a discard, which runs beside the registry, needs of it.
@@ -5008,7 +5024,8 @@ impl Registry {
         let read_interval = ledger_read_interval(settings.as_ref());
         let thresholds = usage_thresholds(settings.as_ref());
         let owner = Arc::new(self.owner.child_for(OwnerKind::Run));
-        let trace = self.run_trace(kind, &owner, folder, resolved, keys.secrets.mask().clone());
+        let (trace_owner, trace) =
+            self.new_trace(kind, folder, resolved, keys.secrets.mask().clone());
         let (identity, stop) = RunIdentity::new(run_identity::Parts {
             id: run_id.clone(),
             folder: folder.to_owned(),
@@ -5085,6 +5102,7 @@ impl Registry {
             identity,
             state,
             owner,
+            trace_owner,
             runs,
         };
         (run, let_finish)
@@ -5120,27 +5138,30 @@ impl Registry {
         })
     }
 
-    /// Builds a Run's trace writer with its kind's provenance-logging rule
-    /// (ADR 0138).
-    fn run_trace(
+    /// The Run trace of a Run of `kind` in `folder` and its dedicated task
+    /// owner, stopped after concurrent raw ending lines drain (ADR 0099).
+    fn new_trace(
         &self,
         kind: RunKind,
-        owner: &Arc<TaskOwner>,
         folder: &Path,
         resolved: Option<&Resolved>,
         mask: crate::mask::Mask,
-    ) -> run_trace::RunTrace {
+    ) -> (Arc<TaskOwner>, run_trace::RunTrace) {
+        // A kind whose contribution names no setting for it logs its
+        // Provenance (ADR 0138).
         let logs_provenance = self
             .driving(kind)
             .provenance_log
             .is_none_or(|setting| get_or_default(resolved, setting));
-        run_trace::RunTrace::new(
-            Arc::clone(owner),
+        let trace_owner = Arc::new(self.owner.child_for(OwnerKind::Run));
+        let trace = run_trace::RunTrace::new(
+            Arc::clone(&trace_owner),
             folder,
             mask,
             self.setup.metrics.counted_work().clone(),
             logs_provenance,
-        )
+        );
+        (trace_owner, trace)
     }
 
     /// Live `(RunId, RunPlugins)` pairs for `plugin.remove`'s live-use check.
@@ -5322,6 +5343,8 @@ impl Registry {
                 run.shared.keys.secrets().clone(),
             )
         });
+        let (endings_tx, endings_rx) = mpsc::channel(256);
+        live.closing_endings = Some(endings_tx);
         let checkpoint_to = stopping.map(|_| CheckpointTo {
             destination: location.unwrap_or_else(|| live.folder.join(CHECKPOINT_FILE)),
             vfs,
@@ -5349,6 +5372,7 @@ impl Registry {
             run_end_observers: self.setup.run_end_observers.clone(),
             engine: self.setup.engine.clone(),
             product: self.setup.product,
+            raw_endings: endings_rx,
         };
         let recording = Recording {
             index: self.setup.engine.run_index().clone(),
@@ -5445,14 +5469,29 @@ impl Registry {
         else {
             return;
         };
-        let Some(line) = raw.as_ref().and_then(|raw| raw.line_of(run_id)) else {
+        let Some(raw) = raw.as_ref() else {
             return;
         };
-        if let Some(live) = self.live.get_mut(run_id)
-            && live.run.is_some()
-        {
-            live.raw_endings.retain(|kept| !kept.is_written());
-            live.raw_endings.push(Arc::clone(line));
+        if let Some(live) = self.live.get_mut(run_id) {
+            if live.run.is_some() {
+                if let Some(line) = raw.line_of(run_id) {
+                    live.raw_endings.retain(|kept| !kept.is_written());
+                    live.raw_endings.push(Arc::clone(line));
+                }
+            } else if let Some(tx) = &live.closing_endings {
+                let entry = match raw.line_of(run_id) {
+                    Some(line) => Some(ClosingEnding::Line(Arc::clone(line))),
+                    None => raw.meta().map(ClosingEnding::Meta),
+                };
+                if let Some(entry) = entry
+                    && tx.try_send(entry).is_err()
+                {
+                    tracing::debug!(
+                        run_id = %run_id,
+                        "a late raw ending line could not be queued for the closing Run"
+                    );
+                }
+            }
         }
     }
 
@@ -5518,6 +5557,7 @@ impl Registry {
             forwarder: Arc::clone(&self.setup.forwarder),
             owner: Arc::new(self.ending_owner.child()),
             parts: self.setup.report_parts.clone(),
+            work: self.setup.metrics.counted_work().clone(),
         };
         let (answer, answered) = oneshot::channel();
         self.ending_owner.spawn(async move {
@@ -6339,6 +6379,9 @@ struct Closing {
     engine: EngineContext,
     /// Product running this engine.
     product: Product,
+    /// Concurrent raw ending entries arriving after the Run's end was decided,
+    /// drained before the Run trace writer stops (ADR 0099, issue 3183).
+    raw_endings: mpsc::Receiver<ClosingEnding>,
 }
 
 impl Closing {
@@ -6355,83 +6398,74 @@ impl Closing {
     /// writes as `Closed`, so none can keep the Run from ending or reach
     /// the run file after its end (#1763, #1736).
     async fn end(self) -> Ended {
-        let Self {
-            run,
-            kind,
-            writer,
-            lock,
-            started_at,
-            policy_version,
-            weakened,
-            clock,
-            end,
-            lifecycle,
-            checkpoint_to,
-            last_checkpoint,
-            parts,
-            governor,
-            run_end_observers,
-            engine,
-            product,
-        } = self;
-        if let End::Stopped(reason) = &end {
+        let trace_owner = Arc::clone(&self.run.trace_owner);
+        let trace = self.run.shared.trace.clone();
+        if let End::Stopped(reason) = &self.end {
             // Kept, unless one was asked before, as what a call in flight
             // reads once the Run's tasks are cancelled (ADR 0113), waking
             // nothing that waits for a safe point: the Run ends now.
-            run.shared.stop.at_once(reason.clone());
+            self.run.shared.stop.at_once(reason.clone());
         }
-        run.owner.stop().await;
+        self.run.owner.stop().await;
         // Each declared Effect's body still running is cut short now, its
         // judgement in the report (ADR 0106).
-        run.shared.send_window.settle(Some(clock.now())).await;
-        let limits = run.shared.charging.give_back(&writer).await;
-        exceptions_used(&run, clock).await;
-        let (run_id, folder) = (run.identity.id().clone(), run.identity.folder().to_owned());
-        let no_trace = run
+        self.run
             .shared
-            .trace
+            .send_window
+            .settle(Some(self.clock.now()))
+            .await;
+        let limits = self.run.shared.charging.give_back(&self.writer).await;
+        exceptions_used(&self.run, self.clock).await;
+        let (run_id, folder) = (
+            self.run.identity.id().clone(),
+            self.run.identity.folder().to_owned(),
+        );
+        let no_trace = trace
             .is_stopped()
             .then(|| folder.join("trace").display().to_string());
         let facts = build_end_facts(
             &run_id,
-            kind,
-            lifecycle,
-            end,
-            started_at,
-            clock.point_in_time(),
-            policy_version,
-            weakened,
-            kept_settings(&run),
+            self.kind,
+            self.lifecycle,
+            self.end,
+            self.started_at,
+            self.clock.point_in_time(),
+            self.policy_version,
+            self.weakened,
+            kept_settings(&self.run),
             limits,
             no_trace,
-            replay_cache_mode(&run.identity),
+            replay_cache_mode(&self.run.identity),
         );
-        let (state, mask) = (run.state.clone(), run.shared.keys.secrets().mask().clone());
+        let (state, mask) = (
+            self.run.state.clone(),
+            self.run.shared.keys.secrets().mask().clone(),
+        );
         let rolled_back = state.rolled_back();
-        drop(run);
-        let unwritten = report::masked(report::unwritten(&facts, &parts), mask.masks());
+        drop(self.run);
+        let unwritten = report::masked(report::unwritten(&facts, &self.parts), mask.masks());
         let ended = write_end_and_notify(
             &state,
             facts,
-            parts,
+            self.parts,
             mask,
             (!rolled_back.is_empty()).then_some(rolled_back),
-            &run_end_observers,
-            &engine,
-            product,
+            &self.run_end_observers,
+            &self.engine,
+            self.product,
             &run_id,
         )
         .await;
         let written = ended.is_ok();
-        // A report its run file holds, or the unwritten one, never claiming verified beyond its facts.
         let (mut report, kept): (_, fn(Box<RunReport>) -> Ended) = match ended {
             Ok(report) => (report, Ended::Report),
             Err(RunStateError::Storage { message, .. }) => {
                 tracing::warn!(%message, run_id = %run_id, "the Run's stop was not recorded: its run file met a full disk or an I/O error, and it is left interrupted");
                 drop(state);
-                let exhausted = unrecorded(run_id, folder, &governor, &writer).await;
-                writer.wait().await;
-                drop(lock);
+                let exhausted = unrecorded(run_id, folder, &self.governor, &self.writer).await;
+                finish_trace(self.raw_endings, &trace, &trace_owner).await;
+                self.writer.wait().await;
+                drop(self.lock);
                 return Ended::Unrecorded(exhausted, rolled_back);
             }
             Err(error) => {
@@ -6439,8 +6473,8 @@ impl Closing {
                 (unwritten, Ended::Unwritten)
             }
         };
-        report.checkpoint = last_checkpoint;
-        if let Some(to) = checkpoint_to
+        report.checkpoint = self.last_checkpoint;
+        if let Some(to) = self.checkpoint_to
             && written
         {
             take_closing_checkpoint(
@@ -6448,17 +6482,50 @@ impl Closing {
                 run_id,
                 folder,
                 to,
-                clock,
-                &writer,
+                self.clock,
+                &self.writer,
                 state.epoch(),
             )
             .await;
         }
         drop(state);
-        writer.wait().await;
-        drop(lock);
+        finish_trace(self.raw_endings, &trace, &trace_owner).await;
+        self.writer.wait().await;
+        drop(self.lock);
         kept(Box::new(report))
     }
+}
+
+/// Drains late-arriving concurrent raw ending entries into the Run trace before
+/// stopping the trace writer (ADR 0099, issue 3183).
+async fn finish_trace(
+    mut raw_endings: mpsc::Receiver<ClosingEnding>,
+    trace: &RunTrace,
+    trace_owner: &TaskOwner,
+) {
+    raw_endings.close();
+    let mut calls_log: Option<CallLog> = None;
+    while let Ok(ending) = raw_endings.try_recv() {
+        match ending {
+            ClosingEnding::Line(line) => line.write(Ok(())),
+            ClosingEnding::Meta(meta) => {
+                if calls_log.is_none() {
+                    match trace.calls().await {
+                        Ok(log) => calls_log = Some(log),
+                        Err(error) => tracing::warn!(
+                            %error,
+                            operation = meta.operation,
+                            "a late raw ending call is not in the Run trace"
+                        ),
+                    }
+                }
+                if let Some(log) = &calls_log {
+                    log.raw_call(meta.operation, meta.arrived_at, Ok(()));
+                }
+            }
+        }
+    }
+    trace_owner.stop().await;
 }
 
 #[expect(

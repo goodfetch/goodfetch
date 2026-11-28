@@ -1041,6 +1041,7 @@ impl Opening {
                     sampled_after: registry.setup.governor.storage_samples_begun(),
                     raw_endings: Vec::new(),
                     _trace_sampled: trace_sampled,
+                    closing_endings: None,
                 }
             })
             .await?;
@@ -1680,5 +1681,6 @@ fn build_resumed_live(
         sampled_after: registry.setup.governor.storage_samples_begun(),
         raw_endings: Vec::new(),
         _trace_sampled: trace_sampled,
+        closing_endings: None,
     }
 }

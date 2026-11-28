@@ -159,17 +159,17 @@ pub(super) fn with_recovery_handlers(contribution: Contribution, pages: &Pages) 
     contribution.with_handler(Handler::new(
         &SESSION_ON_LOGIN,
         move |params: SessionOnLoginParams, context: CallContext| {
-            let check = sessions.source_domains_of(&params.session_id);
-            let guard = check.as_ref().ok().map(|_| {
-                ladder.arm(
+            let sessions = sessions.clone();
+            let ladder = ladder.clone();
+            in_call((SESSION_ON_LOGIN.name, context.form()), async move {
+                let _ = sessions
+                    .source_domains_of(&params.session_id, &context)
+                    .await?;
+                let _guard = ladder.arm(
                     params.session_id.clone(),
                     context.id().clone(),
                     context.client().clone(),
-                )
-            });
-            in_call((SESSION_ON_LOGIN.name, context.form()), async move {
-                check?;
-                let _guard = guard;
+                );
                 std::future::pending::<()>().await;
                 Ok::<SessionLoginEnded, CallError>(SessionLoginEnded {})
             })

@@ -284,6 +284,7 @@ pub fn contribution_with(
     let contribution = identity::with_identity_handlers(
         contribution,
         pages.sessions.launcher().clone(),
+        pages.sessions.pins().to_vec(),
         pages.approvals.clone(),
     );
     let contribution = scroll_collect::with_scroll_collect_handler(contribution, &pages);

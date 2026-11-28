@@ -47,6 +47,19 @@ pub const SAVED_IDENTITY_MAX_UNUSED_AGE: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// Earliest persistent cookie expiry recorded for one domain of a Saved identity
+/// (ADR 0056, ADR 0092).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DomainCookieExpiry {
+    /// The normalized cookie domain (without leading `.`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub domain: String,
+    /// The earliest persistent cookie expiry held for this domain.
+    #[serde(with = "crate::point_in_time")]
+    #[schemars(with = "PointInTime", extend("arrived_in" = "0.1"))]
+    pub earliest_expiry: SystemTime,
+}
+
 /// Non-secret metadata about one Saved identity in the per-major store.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SavedIdentityInfo {
@@ -70,6 +83,10 @@ pub struct SavedIdentityInfo {
     /// The distinct cookie and storage domains held (never secret values).
     #[schemars(extend("arrived_in" = "0.1"))]
     pub domains: Vec<String>,
+    /// Earliest persistent cookie expiry per domain, sorted by domain (ADR 0056, ADR 0092).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub domain_expiries: Vec<DomainCookieExpiry>,
     /// Number of stored cookies.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub cookie_count: u64,

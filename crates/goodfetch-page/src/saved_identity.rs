@@ -65,6 +65,7 @@ pub(crate) struct LoadedForSession {
     pub(crate) name: String,
     pub(crate) access_mode: String,
     pub(crate) browser_family: String,
+    pub(crate) user_agent: Option<String>,
     pub(crate) identity_seed: IdentitySeed,
     pub(crate) locale: Option<String>,
     pub(crate) timezone_id: Option<String>,
@@ -475,6 +476,7 @@ pub(crate) async fn load_for_session(
         name: loaded.info.name,
         access_mode: loaded.info.access_mode,
         browser_family: loaded.info.browser_family,
+        user_agent: loaded.user_agent,
         identity_seed: IdentitySeed(loaded.identity_seed),
         locale: loaded.info.locale,
         timezone_id: loaded.info.timezone_id,
@@ -576,6 +578,7 @@ pub(crate) async fn delete(
 pub(crate) async fn import_identity(
     params: IdentityImportParams,
     launcher: &crate::cdp::launch::Launcher,
+    pins: &[goodfetch_engine::browser_cache::PinnedArtifact],
     approvals: &Approvals,
     context: &CallContext,
 ) -> Result<SavedIdentityInfo, CallError> {
@@ -598,11 +601,12 @@ pub(crate) async fn import_identity(
         },
     )
     .await?;
-    let read = read_import_source(params.source, launcher, context).await?;
+    let read = read_import_source(params.source, launcher, pins, context).await?;
 
     let carried = Carried::from_imported(read.state);
     let (cookie_count, origin_count) = carried.counts();
     let domains = carried.domains();
+    let domain_expiries = carried.domain_expiries();
     let payload_bytes = carried.to_bytes().map_err(|error| {
         CallError::protocol(
             ProtocolFailure::InternalError,
@@ -652,6 +656,7 @@ pub(crate) async fn import_identity(
                 was_lent: meta.was_lent,
                 source_kind: Some(source_kind.clone()),
                 domains,
+                domain_expiries,
                 cookie_count,
                 origin_count,
                 payload_plaintext: Zeroizing::new(payload_bytes),
@@ -666,24 +671,32 @@ pub(crate) async fn import_identity(
 
     info.warnings = read.warnings;
 
+    audit_saved_identity_import(context, &source_kind, &info).await?;
+
+    Ok(info)
+}
+
+async fn audit_saved_identity_import(
+    context: &CallContext,
+    source_kind: &str,
+    info: &SavedIdentityInfo,
+) -> Result<(), CallError> {
     audit(
         context,
         None,
         &SAVED_IDENTITY_SAVED,
         json!({
-            "name": name,
+            "name": info.name,
             "source_kind": source_kind,
-            "access_mode": meta.access_mode,
-            "cookie_count": cookie_count,
-            "origin_count": origin_count,
+            "access_mode": info.access_mode,
+            "cookie_count": info.cookie_count,
+            "origin_count": info.origin_count,
             "machine_bound": info.machine_bound,
             "proxy_bound": info.proxy_bound,
             "was_lent": info.was_lent,
         }),
     )
-    .await?;
-
-    Ok(info)
+    .await
 }
 
 struct ImportMeta {
@@ -777,6 +790,7 @@ async fn resolve_import_meta(
 async fn read_import_source(
     source: SessionSource,
     launcher: &crate::cdp::launch::Launcher,
+    pins: &[goodfetch_engine::browser_cache::PinnedArtifact],
     context: &CallContext,
 ) -> Result<ReadImportSource, CallError> {
     match source {
@@ -817,6 +831,7 @@ async fn read_import_source(
                     layer: SettingsLayer::Run,
                 },
                 launcher,
+                pins,
                 context,
             )
             .await
@@ -837,6 +852,7 @@ async fn read_import_source(
                     layer: SettingsLayer::Run,
                 },
                 launcher,
+                pins,
                 context,
             )
             .await
@@ -919,6 +935,7 @@ async fn read_state_file_source(
 async fn read_chromium_import_source(
     request: crate::cdp::import::ChromiumImportRequest,
     launcher: &crate::cdp::launch::Launcher,
+    pins: &[goodfetch_engine::browser_cache::PinnedArtifact],
     context: &CallContext,
 ) -> Result<ReadImportSource, CallError> {
     let outcome = crate::cdp::import::read_chromium_browser(
@@ -932,7 +949,7 @@ async fn read_chromium_import_source(
     let mut warnings: Vec<String> = outcome.warnings.into_iter().map(|w| w.message).collect();
     if let Some(mismatch) = crate::cdp::import::family_mismatch_warning(
         outcome.source_family,
-        crate::cdp::import::default_running_browser_family(),
+        crate::cdp::import::running_browser_family(pins),
     ) {
         warnings.push(mismatch.message);
     }

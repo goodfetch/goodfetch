@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
 
 use data_encoding::BASE64;
-use goodfetch_cdp::generated::{browser, fetch, network, page, storage, target};
+use goodfetch_cdp::generated::{browser, fetch, network, page, storage, target, web_authn};
 use goodfetch_cdp::{Failure, SessionId as TargetSession};
 use goodfetch_cdp::{RawEvent, Subscription};
 use goodfetch_engine::CallError;
@@ -259,6 +259,9 @@ impl<B: Connect> SessionDriver<B> {
         }
         for (origin, files) in carried.opfs() {
             on_origin(&browser, &context, origin, WRITE_OPFS, files.clone()).await?;
+        }
+        if let Some(authenticators) = carried.virtual_authenticators() {
+            restore_virtual_authenticators(&browser, &context, authenticators, &call).await?;
         }
         Ok(())
     }
@@ -678,6 +681,108 @@ async fn run_on(
         )
         .await?;
     Ok(called.result.value.unwrap_or(Value::Null))
+}
+
+/// Restores Playwright 1.64 `virtualAuthenticators` in `context` using CDP
+/// `WebAuthn.enable`, `WebAuthn.addVirtualAuthenticator`, and
+/// `WebAuthn.addCredential` (ADR 0056; ticket #735).
+async fn restore_virtual_authenticators(
+    browser: &Browser,
+    context: &browser::BrowserContextID,
+    authenticators: &Value,
+    call: &Call,
+) -> Result<(), CallError> {
+    let Some(entries) = authenticators.as_array() else {
+        return Ok(());
+    };
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let created = browser
+        .send(
+            None,
+            &target::CreateTargetParams {
+                url: "about:blank".to_owned(),
+                browser_context_id: Some(context.clone()),
+                left: None,
+                top: None,
+                width: None,
+                height: None,
+                window_state: None,
+                enable_begin_frame_control: None,
+                new_window: None,
+                background: Some(true),
+                for_tab: None,
+                hidden: None,
+                focus: None,
+            },
+            call,
+        )
+        .await?;
+    let outcome = async {
+        let session = browser.attach_own(&created.target_id, call).await?;
+        browser
+            .send(
+                Some(&session),
+                &web_authn::EnableParams {
+                    enable_ui: Some(false),
+                },
+                call,
+            )
+            .await?;
+        for entry in entries {
+            let options_value = entry.get("options").unwrap_or(entry);
+            let Ok(options) = serde_json::from_value::<web_authn::VirtualAuthenticatorOptions>(
+                options_value.clone(),
+            ) else {
+                tracing::debug!("skipping virtualAuthenticator with invalid options");
+                continue;
+            };
+            let added = browser
+                .send(
+                    Some(&session),
+                    &web_authn::AddVirtualAuthenticatorParams { options },
+                    call,
+                )
+                .await?;
+            if let Some(credentials) = entry.get("credentials").and_then(Value::as_array) {
+                for cred_value in credentials {
+                    let Ok(credential) =
+                        serde_json::from_value::<web_authn::Credential>(cred_value.clone())
+                    else {
+                        tracing::debug!(
+                            "skipping virtualAuthenticator credential with invalid shape"
+                        );
+                        continue;
+                    };
+                    browser
+                        .send(
+                            Some(&session),
+                            &web_authn::AddCredentialParams {
+                                authenticator_id: added.authenticator_id.clone(),
+                                credential,
+                            },
+                            call,
+                        )
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(failure) = browser
+        .try_send(
+            None,
+            &target::CloseTargetParams {
+                target_id: created.target_id,
+            },
+        )
+        .await
+    {
+        tracing::debug!(%failure, "a Session's WebAuthn restore page was gone already");
+    }
+    outcome
 }
 
 /// Navigates the page of `session` to `origin`, answering each request it

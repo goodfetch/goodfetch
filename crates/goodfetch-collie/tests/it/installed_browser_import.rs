@@ -264,7 +264,12 @@ while True:
                         "name": "tokens",
                         "keyPath": {{"type": "string", "string": "id"}},
                         "autoIncrement": False,
-                        "indexes": [],
+                        "indexes": [{{
+                            "name": "by_token",
+                            "keyPath": {{"type": "string", "string": "token"}},
+                            "unique": False,
+                            "multiEntry": False,
+                        }}],
                     }}],
                 }}
             }})
@@ -273,10 +278,22 @@ while True:
                 "objectStoreDataEntries": [{{
                     "key": {{"type": "string", "value": "primary"}},
                     "primaryKey": {{"type": "string", "value": "primary"}},
-                    "value": {{"type": "object", "value": {{"id": "primary", "token": cfg["idbValue"]}}}},
+                    "value": {{"type": "object", "className": "Object", "description": "Object", "objectId": "idb-obj-1"}},
                 }}],
                 "hasMore": False,
             }})
+        elif method == "Runtime.callFunctionOn":
+            if params.get("objectId") == "idb-obj-1" and params.get("returnByValue"):
+                reply({{
+                    "result": {{
+                        "type": "object",
+                        "value": {{"id": "primary", "token": cfg["idbValue"]}},
+                    }}
+                }})
+            else:
+                reply({{"result": {{"type": "undefined"}}}})
+        elif method == "Runtime.releaseObject":
+            reply({{}})
         elif method == "Browser.close":
             reply({{}})
             sys.exit(0)

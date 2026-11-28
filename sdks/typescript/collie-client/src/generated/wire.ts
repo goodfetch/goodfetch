@@ -60,6 +60,7 @@ export type CollieWireType =
   | "DialogAlreadyHandledDetails"
   | "DialogDismissParams"
   | "DialogHandleParams"
+  | "DomainCookieExpiry"
   | "DownloadProgress"
   | "DownloadSaveAsParams"
   | "EffectAttempt"
@@ -348,6 +349,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "DialogAlreadyHandledDetails": { fields: { "dialog_id": "dialogId" } },
     "DialogDismissParams": { fields: { "dialog_id": "dialogId" } },
     "DialogHandleParams": { fields: { "dialog": ["dialog", { type: "Dialog" }], "dialog_id": "dialogId", "page_id": "pageId" } },
+    "DomainCookieExpiry": { fields: { "earliest_expiry": ["earliestExpiry", "time"] } },
     "DownloadProgress": { fields: { "received_bytes": "receivedBytes", "total_bytes": "totalBytes" } },
     "DownloadSaveAsParams": { fields: { "download_id": "downloadId" } },
     "EffectAttempt": { fields: { "crawl_request_id": "crawlRequestId", "lease_epoch": "leaseEpoch" } },
@@ -520,7 +522,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "RunTraceResult": { fields: { "trace": ["trace", { type: "RunTrace" }] } },
     "RunUsage": { fields: { "browser_time": "browserTime", "cache_hits": "cacheHits", "limits": ["limits", { items: { type: "AppliedLimit" } }], "model": ["model", { type: "ModelUsage" }], "model_allowance": ["modelAllowance", { items: { type: "ModelAllowance" } }], "other": ["other", { items: { type: "KindUsage" } }], "paid_fetches": "paidFetches", "paid_solves": "paidSolves", "proxy_bytes": "proxyBytes", "proxy_bytes_by_kind": "proxyBytesByKind", "proxy_price": "proxyPrice" } },
     "SaveIdentityParams": { fields: { "session_id": "sessionId" } },
-    "SavedIdentityInfo": { fields: { "access_mode": "accessMode", "browser_family": "browserFamily", "cookie_count": "cookieCount", "created_at": ["createdAt", "time"], "expires_at": ["expiresAt", "time"], "last_used_at": ["lastUsedAt", "time"], "machine_bound": "machineBound", "origin_count": "originCount", "proxy_bound": "proxyBound", "source_kind": "sourceKind", "timezone_id": "timezoneId", "updated_at": ["updatedAt", "time"], "was_lent": "wasLent" } },
+    "SavedIdentityInfo": { fields: { "access_mode": "accessMode", "browser_family": "browserFamily", "cookie_count": "cookieCount", "created_at": ["createdAt", "time"], "domain_expiries": ["domainExpiries", { items: { type: "DomainCookieExpiry" } }], "expires_at": ["expiresAt", "time"], "last_used_at": ["lastUsedAt", "time"], "machine_bound": "machineBound", "origin_count": "originCount", "proxy_bound": "proxyBound", "source_kind": "sourceKind", "timezone_id": "timezoneId", "updated_at": ["updatedAt", "time"], "was_lent": "wasLent" } },
     "ScheduleCapExceededDetails": { fields: { "policy_version": "policyVersion" } },
     "ScheduleCreateParams": { fields: { "definition": ["definition", { type: "ScheduleDefinition" }] } },
     "ScheduleCreated": { fields: { "schedule_id": "scheduleId" } },

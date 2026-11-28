@@ -47,6 +47,7 @@ fn sample_identity(name: &str, cookie: &str) -> NewSavedIdentity {
         was_lent: false,
         source_kind: None,
         domains: BTreeSet::from(["portal.test".to_owned()]),
+        domain_expiries: Vec::new(),
         cookie_count: 1,
         origin_count: 1,
         payload_plaintext: Zeroizing::new(

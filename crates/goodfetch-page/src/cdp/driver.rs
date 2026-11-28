@@ -632,6 +632,14 @@ pub(crate) trait Connect: Send + Sync {
         false
     }
 
+    /// Whether Sessions on this browser share the browser's persistent default
+    /// browser context rather than creating an ephemeral incognito context
+    /// (true for Borrowed browsers and in-place `profile_directory` launches,
+    /// ADR 0056).
+    fn uses_default_context(&self) -> bool {
+        self.borrowed()
+    }
+
     /// Maps an open-time failure on a Borrowed browser (e.g. connection dropped
     /// while `Opening`) to `cdp_url_unreachable`.
     fn map_open_failure(&self, error: CallError) -> CallError {
@@ -648,6 +656,10 @@ impl<B: Connect> Connect for Arc<B> {
 
     fn borrowed(&self) -> bool {
         B::borrowed(self)
+    }
+
+    fn uses_default_context(&self) -> bool {
+        B::uses_default_context(self)
     }
 
     fn map_open_failure(&self, error: CallError) -> CallError {
@@ -728,6 +740,13 @@ impl Connect for Behind {
 
     fn borrowed(&self) -> bool {
         matches!(self, Self::Borrowed(_))
+    }
+
+    fn uses_default_context(&self) -> bool {
+        match self {
+            Self::Launched(browser) => browser.uses_default_context(),
+            Self::Borrowed(browser) => browser.uses_default_context(),
+        }
     }
 
     fn map_open_failure(&self, error: CallError) -> CallError {
@@ -1084,6 +1103,10 @@ impl Attempt {
 }
 
 impl Connect for LocalBrowser {
+    fn uses_default_context(&self) -> bool {
+        self.profile.is_some()
+    }
+
     /// Launches the browser on the first call, then answers its connection.
     /// A launch whose browser does not come up closes it before it answers,
     /// and the next launch takes its data folder once that browser is gone.
@@ -1263,7 +1286,7 @@ impl<B: Connect> SessionDriver<B> {
         let opening = browser.opening();
         self.context
             .get_or_try_init(|| async {
-                if self.browser.borrowed() {
+                if self.browser.uses_default_context() {
                     let contexts = browser
                         .send(None, &target::GetBrowserContextsParams {}, &opening)
                         .await
@@ -1271,17 +1294,24 @@ impl<B: Connect> SessionDriver<B> {
                     let default = contexts.default_browser_context_id.ok_or_else(|| {
                         self.browser.map_open_failure(CallError::new(
                             &goodfetch_protocol::page::BROWSER_LAUNCH_FAILED,
-                            "the Borrowed browser names no default browser context",
+                            "the browser names no default browser context",
                             &goodfetch_protocol::page::BrowserLaunchFailedDetails {
                                 executable: browser.executable.clone(),
                                 exit: None,
                             },
                         ))
                     })?;
-                    browser
-                        .state
-                        .emulations
-                        .remember(&default, SessionEmulation::borrowed());
+                    let emulation = if self.browser.borrowed() {
+                        SessionEmulation::borrowed()
+                    } else {
+                        self.emulation.clone()
+                    };
+                    if !self.browser.borrowed() {
+                        browser
+                            .grant_permissions(&default, &emulation, &opening)
+                            .await?;
+                    }
+                    browser.state.emulations.remember(&default, emulation);
                     return Ok(default);
                 }
                 // Through its egress relay, every connection, loopback's
@@ -1362,7 +1392,8 @@ impl<B: Connect> SessionDriver<B> {
         };
         // Its service workers' choice and emulation go with it.
         browser.state.service_workers.forget(context);
-        if self.browser.borrowed() {
+        if self.browser.uses_default_context() {
+            browser.state.emulations.forget(context);
             for target_id in std::mem::take(&mut *self.opened.lock().await) {
                 if let Err(failure) = browser
                     .try_send(None, &target::CloseTargetParams { target_id })
@@ -1419,10 +1450,10 @@ impl<B: Connect> SessionDriver<B> {
                 None,
                 &target::CreateTargetParams {
                     url: "about:blank".to_owned(),
-                    // A Borrowed browser's default context takes no ID; an
-                    // explicit non-default borrowed context passes its ID so
-                    // new pages open in that Session's context.
-                    browser_context_id: (!self.browser.borrowed()
+                    // A browser's default context takes no ID; an explicit
+                    // non-default borrowed context passes its ID so new pages
+                    // open in that Session's context.
+                    browser_context_id: (!self.browser.uses_default_context()
                         || self.explicit_non_default_context)
                         .then(|| context.clone()),
                     left: None,
@@ -1448,7 +1479,7 @@ impl<B: Connect> SessionDriver<B> {
             .await?;
         // A page's main frame has its target's ID.
         let frame = created.target_id.clone();
-        if self.browser.borrowed() {
+        if self.browser.uses_default_context() {
             self.opened.lock().await.push(created.target_id.clone());
         } else if visibility == Visibility::Hidden {
             browser.state.hidden.opened(&context, &created.target_id);

@@ -29,7 +29,7 @@ pub(super) fn with_storage_handlers(contribution: Contribution, pages: &Pages) -
             move |params: SessionCookiesParams, context: CallContext| {
                 let sessions = cookies_sessions.clone();
                 in_call((SESSION_COOKIES.name, context.form()), async move {
-                    session_cookies(&sessions, params).await
+                    session_cookies(&sessions, params, &context).await
                 })
             },
         ))
@@ -38,7 +38,7 @@ pub(super) fn with_storage_handlers(contribution: Contribution, pages: &Pages) -
             move |params: AddCookiesParams, context: CallContext| {
                 let sessions = add_sessions.clone();
                 in_call((SESSION_ADD_COOKIES.name, context.form()), async move {
-                    session_add_cookies(&sessions, params).await
+                    session_add_cookies(&sessions, params, &context).await
                 })
             },
         ))
@@ -47,7 +47,7 @@ pub(super) fn with_storage_handlers(contribution: Contribution, pages: &Pages) -
             move |params: ClearCookiesParams, context: CallContext| {
                 let sessions = clear_sessions.clone();
                 in_call((SESSION_CLEAR_COOKIES.name, context.form()), async move {
-                    session_clear_cookies(&sessions, params).await
+                    session_clear_cookies(&sessions, params, &context).await
                 })
             },
         ))
@@ -56,7 +56,7 @@ pub(super) fn with_storage_handlers(contribution: Contribution, pages: &Pages) -
             move |params: PageStorageParams, context: CallContext| {
                 let pages = local_pages.clone();
                 in_call((PAGE_LOCAL_STORAGE.name, context.form()), async move {
-                    page_web_storage(&pages, params, true).await
+                    page_web_storage(&pages, params, true, &context).await
                 })
             },
         ))
@@ -65,7 +65,7 @@ pub(super) fn with_storage_handlers(contribution: Contribution, pages: &Pages) -
             move |params: PageStorageParams, context: CallContext| {
                 let pages = session_pages.clone();
                 in_call((PAGE_SESSION_STORAGE.name, context.form()), async move {
-                    page_web_storage(&pages, params, false).await
+                    page_web_storage(&pages, params, false, &context).await
                 })
             },
         ))
@@ -74,8 +74,11 @@ pub(super) fn with_storage_handlers(contribution: Contribution, pages: &Pages) -
 async fn session_cookies(
     sessions: &Sessions,
     params: SessionCookiesParams,
+    context: &CallContext,
 ) -> Result<SessionCookiesResult, CallError> {
-    let source_domains = sessions.source_domains_of(&params.session_id)?;
+    let source_domains = sessions
+        .source_domains_of(&params.session_id, context)
+        .await?;
     let parsed_urls = match params.urls {
         Some(urls) => {
             let mut parsed = Vec::with_capacity(urls.len());
@@ -97,7 +100,7 @@ async fn session_cookies(
         }
         None => None,
     };
-    let all = sessions.get_cookies(&params.session_id).await?;
+    let all = sessions.get_cookies(&params.session_id, context).await?;
     let cookies = all
         .into_iter()
         .filter(|cookie| {
@@ -117,13 +120,16 @@ async fn session_cookies(
 async fn session_add_cookies(
     sessions: &Sessions,
     params: AddCookiesParams,
+    context: &CallContext,
 ) -> Result<SessionCookiesChanged, CallError> {
-    let source_domains = sessions.source_domains_of(&params.session_id)?;
+    let source_domains = sessions
+        .source_domains_of(&params.session_id, context)
+        .await?;
     for cookie in &params.cookies {
         validate_new_cookie(cookie, source_domains.as_deref())?;
     }
     sessions
-        .add_cookies(&params.session_id, params.cookies)
+        .add_cookies(&params.session_id, params.cookies, context)
         .await?;
     Ok(SessionCookiesChanged {})
 }
@@ -131,8 +137,11 @@ async fn session_add_cookies(
 async fn session_clear_cookies(
     sessions: &Sessions,
     params: ClearCookiesParams,
+    context: &CallContext,
 ) -> Result<SessionCookiesChanged, CallError> {
-    let source_domains = sessions.source_domains_of(&params.session_id)?;
+    let source_domains = sessions
+        .source_domains_of(&params.session_id, context)
+        .await?;
     if let (Some(bounds), Some(domain)) = (&source_domains, params.domain.as_deref()) {
         bounds
             .check_domain(domain)
@@ -143,29 +152,34 @@ async fn session_clear_cookies(
         && params.domain.is_none()
         && params.path.is_none();
     sessions
-        .clear_cookies(&params.session_id, clear_all, |cookie| {
-            if let Some(bounds) = &source_domains
-                && bounds.check_domain(&cookie.domain).is_err()
-            {
-                return false;
-            }
-            if let Some(name) = params.name.as_deref()
-                && cookie.name != name
-            {
-                return false;
-            }
-            if let Some(domain) = params.domain.as_deref()
-                && !cookie_domain_filter_matches(&cookie.domain, domain)
-            {
-                return false;
-            }
-            if let Some(path) = params.path.as_deref()
-                && cookie.path != path
-            {
-                return false;
-            }
-            true
-        })
+        .clear_cookies(
+            &params.session_id,
+            clear_all,
+            |cookie| {
+                if let Some(bounds) = &source_domains
+                    && bounds.check_domain(&cookie.domain).is_err()
+                {
+                    return false;
+                }
+                if let Some(name) = params.name.as_deref()
+                    && cookie.name != name
+                {
+                    return false;
+                }
+                if let Some(domain) = params.domain.as_deref()
+                    && !cookie_domain_filter_matches(&cookie.domain, domain)
+                {
+                    return false;
+                }
+                if let Some(path) = params.path.as_deref()
+                    && cookie.path != path
+                {
+                    return false;
+                }
+                true
+            },
+            context,
+        )
         .await?;
     Ok(SessionCookiesChanged {})
 }
@@ -174,13 +188,18 @@ async fn page_web_storage(
     pages: &Pages,
     params: PageStorageParams,
     is_local: bool,
+    context: &CallContext,
 ) -> Result<PageStorageResult, CallError> {
     let (page, _spent) = pages
         .open(&params.page_id, |page| {
             page.driver.navigation_deadline(None)
         })
         .await?;
-    if let Some(bounds) = pages.sessions.source_domains_of(&page.session)? {
+    if let Some(bounds) = pages
+        .sessions
+        .source_domains_of(&page.session, context)
+        .await?
+    {
         let href = crate::page_reads::document_url(&crate::cdp::CdpPage::of(&page.driver)).await?;
         bounds
             .check_url(&href)

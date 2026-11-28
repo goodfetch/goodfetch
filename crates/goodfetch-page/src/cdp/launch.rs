@@ -234,13 +234,36 @@ async fn fetching(on: &RunIdentity) -> Fetching {
 /// The browser's executable, the build it holds while it runs, and its
 /// kind, as `goodfetch.browser.running`'s `browser` label names it: the
 /// pinned release's headless shell under `browser.headless_shell`, which
-/// `shell` gives with the layer that set it. Its blocking work runs on
-/// `on`'s owner, the browser's.
+/// `shell` gives with the layer that set it, or the installed browser
+/// matching `profile.browser` when launching a `profile_directory` in place
+/// (ADR 0056; ticket #737). Its blocking work runs on `on`'s owner, the
+/// browser's.
 async fn executable(
     on: &RunIdentity,
     (home, pins): (&Home, &Pins),
     shell: Option<SettingsLayer>,
+    profile: Option<&crate::profile_directory::ProfileDirectory>,
 ) -> Result<(PathBuf, Option<HeldArtifact>, &'static str), CallError> {
+    use goodfetch_protocol::settings::session_source::BrowserName;
+    if let Some(profile) = profile
+        && matches!(
+            profile.browser,
+            BrowserName::Chrome | BrowserName::Edge | BrowserName::Brave
+        )
+    {
+        let browser = profile.browser;
+        let path = on
+            .owner()
+            .blocking(move || crate::cdp::import::resolve_installed_executable(browser))
+            .await?;
+        let kind = match browser {
+            BrowserName::Chrome => "chrome",
+            BrowserName::Edge => "edge",
+            BrowserName::Brave => "brave",
+            _ => "chromium",
+        };
+        return Ok((path, None, kind));
+    }
     let choice = BrowserChoice::Default;
     match browser_source(Platform::current(), &choice, &BTreeMap::new()) {
         BrowserSource::Pinned {
@@ -418,8 +441,9 @@ pub(crate) async fn launch(
     if let Some(refusal) = probed.as_ref().and_then(Probed::refusal) {
         return Err(refusal);
     }
-    let (executable, held, kind) = executable(on, (home, pins), shell).await?;
+    let (executable, held, kind) = executable(on, (home, pins), shell, profile).await?;
     let data_folder = prepare_data_folder(run, on, number, profile, &executable).await?;
+    let remove_data_folder = profile.is_none().then(|| data_folder.clone());
     let (arguments, environment) = command_line(
         on,
         settings,
@@ -472,7 +496,7 @@ pub(crate) async fn launch(
         exits,
         held,
         display,
-        data_folder,
+        remove_data_folder,
         running: run.identity.metrics().browser_running(kind),
         released: released.clone(),
     }));
@@ -925,8 +949,9 @@ struct Supervised {
     /// The virtual display it shows its window on, if it needs one,
     /// stopped once it exited.
     display: Option<Display>,
-    /// Its Browser data folder, removed once it exited.
-    data_folder: PathBuf,
+    /// Its ephemeral Browser data folder, removed once it exited (`None` for
+    /// an in-place `profile_directory` launch, whose directory must stay intact).
+    remove_data_folder: Option<PathBuf>,
     /// Its count among the running browsers.
     running: Counted,
     /// Cancelled once it exited and its data folder is gone.
@@ -946,7 +971,7 @@ async fn supervise(supervised: Supervised) {
         exits,
         held,
         display,
-        data_folder,
+        remove_data_folder,
         running,
         released,
     } = supervised;
@@ -996,14 +1021,16 @@ async fn supervise(supervised: Supervised) {
     drop(group);
     stop_display(display, &clock).await;
     drop(held);
-    on.owner()
-        .blocking(move || {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "it runs on the tasks module's blocking policy"
-            )]
-            let _ = std::fs::remove_dir_all(data_folder);
-        })
-        .await;
+    if let Some(data_folder) = remove_data_folder {
+        on.owner()
+            .blocking(move || {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "it runs on the tasks module's blocking policy"
+                )]
+                let _ = std::fs::remove_dir_all(data_folder);
+            })
+            .await;
+    }
     released.cancel();
 }

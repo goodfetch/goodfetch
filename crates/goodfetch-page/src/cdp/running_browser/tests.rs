@@ -94,12 +94,16 @@ fn os_file_watcher_notices_devtools_active_port_appearing_without_polling() {
             std::fs::write(&writer_file, "9333\n/devtools/browser/watched-1\n").unwrap();
         });
 
+        let owner = goodfetch_engine::tasks::TaskOwner::root(
+            goodfetch_engine::tasks::BlockingPolicy::Inline,
+        );
         let url = watch_active_port(
             &data_dir,
             BrowserName::Chrome,
             goodfetch_protocol::settings::SettingsLayer::Run,
             Duration::from_secs(5),
             stopping,
+            &owner,
         )
         .await
         .unwrap();

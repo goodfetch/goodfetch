@@ -424,7 +424,7 @@ impl RunningChrome {
 /// H20: On a Session bound to its source's `domains`, a cookie outside those
 /// domains is neither read nor written (`domain_not_allowed`), while cookies
 /// and storage inside the bound domains work normally.
-/// Covers: story:5-77
+/// Covers: story:5-77, error:browser_borrowed
 #[test]
 fn domain_bound_session_refuses_cookies_outside_source_domains() {
     let env = TestEnv::new();
@@ -628,7 +628,48 @@ fn domain_bound_session_refuses_cookies_outside_source_domains() {
             .any(|c| c["name"] == "other_secret"),
         "clearing a bound session must not delete cookies outside its domains: {still_in_unbound}"
     );
-    let _ = engine.ask(13, "run.finish", &json!({ "run_id": "bound-cookies" }));
+
+    // D32: A second live Run attempting to borrow the same browser is refused
+    // with `browser_borrowed` until the owning Run finishes.
+    let started2 = engine.ask(
+        13,
+        "run.start",
+        &json!({
+            "run_id": "bound-cookies-second",
+            "settings": {
+                "egress": {
+                    "private_ranges": ["127.0.0.0/8"],
+                },
+            }
+        }),
+    );
+    assert!(
+        started2["error"].is_null(),
+        "run.start 2 failed: {started2}"
+    );
+    let refused_borrow = engine.ask(
+        14,
+        "run.new_session",
+        &json!({
+            "run_id": "bound-cookies-second",
+            "source": {
+                "kind": "cdp_url",
+                "url": chrome.cdp_url,
+            }
+        }),
+    );
+    assert_eq!(
+        refused_borrow["error"]["data"]["code"],
+        json!("browser_borrowed"),
+        "second Run borrowing the same browser must fail with browser_borrowed: {refused_borrow}"
+    );
+
+    let _ = engine.ask(15, "run.finish", &json!({ "run_id": "bound-cookies" }));
+    let _ = engine.ask(
+        16,
+        "run.finish",
+        &json!({ "run_id": "bound-cookies-second" }),
+    );
     let _ = engine.finish();
     chrome.stop();
 }

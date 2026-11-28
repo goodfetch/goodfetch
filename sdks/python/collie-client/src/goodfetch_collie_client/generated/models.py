@@ -1053,6 +1053,22 @@ class DialogsEnded(BaseModel):
     )
 
 
+class DomainCookieExpiry(BaseModel):
+    """
+    Earliest persistent cookie expiry recorded for one domain of a Saved identity
+    (ADR 0056, ADR 0092).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    domain: str
+    """The normalized cookie domain (without leading `.`)."""
+    earliest_expiry: PointInTime
+    """The earliest persistent cookie expiry held for this domain."""
+
+
 class DownloadId(RootModel[str]):
     root: str
     """
@@ -4864,6 +4880,8 @@ class SavedIdentityInfo(BaseModel):
     """Number of stored cookies."""
     created_at: PointInTime
     """When the Saved identity was first created."""
+    domain_expiries: list[DomainCookieExpiry] | None = None
+    """Earliest persistent cookie expiry per domain, sorted by domain (ADR 0056, ADR 0092)."""
     domains: list[str]
     """The distinct cookie and storage domains held (never secret values)."""
     expires_at: PointInTime | None = None

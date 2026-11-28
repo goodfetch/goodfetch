@@ -72,24 +72,61 @@ impl PresentedBrowser {
         matches!(self, Self::Brave)
     }
 
+    /// The browser identity implied by a Session's `source` and optional
+    /// Saved identity `browser_family`: its browser's for a source that names
+    /// one (or a Saved identity carrying a browser family), stock Chrome
+    /// otherwise.
+    pub(crate) fn of_source_and_saved(
+        source: Option<&SessionSource>,
+        saved_browser_family: Option<&str>,
+    ) -> Self {
+        match source {
+            Some(
+                SessionSource::ProfileDirectory { browser, .. }
+                | SessionSource::InstalledBrowser { browser, .. }
+                | SessionSource::RunningBrowser { browser, .. },
+            ) => match browser {
+                BrowserName::Brave => Self::Brave,
+                BrowserName::Edge => Self::Edge,
+                BrowserName::Safari => Self::Safari,
+                BrowserName::Firefox => Self::Firefox,
+                BrowserName::Chrome | BrowserName::Chromium => Self::Chrome,
+            },
+            Some(SessionSource::SavedIdentity { .. }) | None => {
+                saved_browser_family.map_or(Self::Chrome, Self::of_browser_family)
+            }
+            _ => Self::Chrome,
+        }
+    }
+
+    /// Parses a stored browser family / presented browser label (`"brave"`,
+    /// `"edge"`, `"safari"`, `"firefox"`, or `"chrome"`/`"chromium"`).
+    pub(crate) fn of_browser_family(family: &str) -> Self {
+        match family.to_ascii_lowercase().as_str() {
+            "brave" => Self::Brave,
+            "edge" => Self::Edge,
+            "safari" => Self::Safari,
+            "firefox" => Self::Firefox,
+            _ => Self::Chrome,
+        }
+    }
+
+    /// Canonical lowercase wire/persistence label for this presented browser.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chrome => "chrome",
+            Self::Edge => "edge",
+            Self::Safari => "safari",
+            Self::Firefox => "firefox",
+            Self::Brave => "brave",
+        }
+    }
+
     /// The browser identity implied by a Session's `source`: its browser's
     /// for a source that names one, stock Chrome otherwise.
-    pub(crate) const fn of_source(source: Option<&SessionSource>) -> Self {
-        let Some(
-            SessionSource::ProfileDirectory { browser, .. }
-            | SessionSource::InstalledBrowser { browser, .. }
-            | SessionSource::RunningBrowser { browser, .. },
-        ) = source
-        else {
-            return Self::Chrome;
-        };
-        match browser {
-            BrowserName::Brave => Self::Brave,
-            BrowserName::Edge => Self::Edge,
-            BrowserName::Safari => Self::Safari,
-            BrowserName::Firefox => Self::Firefox,
-            BrowserName::Chrome | BrowserName::Chromium => Self::Chrome,
-        }
+    #[cfg(test)]
+    pub(crate) fn of_source(source: Option<&SessionSource>) -> Self {
+        Self::of_source_and_saved(source, None)
     }
 
     /// Human-readable name for warning messages.
@@ -176,19 +213,15 @@ impl GpcPlan {
     }
 
     /// Resolves `consent.gpc` from a Session's `own` settings over its Run's
-    /// `run` settings, its `source`, and whether it runs on a Borrowed
-    /// browser.
-    pub(crate) fn of(
+    /// `run` settings, its `source` (and optional Saved identity browser
+    /// family), and whether it runs on a Borrowed browser.
+    pub(crate) fn of_presented(
         own: &Values,
         run: Option<&Resolved>,
-        source: Option<&SessionSource>,
+        presented: PresentedBrowser,
         borrowed: bool,
     ) -> Self {
-        Self::resolve(
-            GpcMode::of(own, run),
-            PresentedBrowser::of_source(source),
-            borrowed,
-        )
+        Self::resolve(GpcMode::of(own, run), presented, borrowed)
     }
 
     /// Whether this Session needs its own launched Chromium process with

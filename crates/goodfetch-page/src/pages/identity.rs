@@ -18,6 +18,7 @@ use crate::saved_identity;
 pub(super) fn with_identity_handlers(
     contribution: Contribution,
     launcher: Launcher,
+    pins: Vec<goodfetch_engine::browser_cache::PinnedArtifact>,
     approvals: Approvals,
 ) -> Contribution {
     let import_approvals = approvals.clone();
@@ -36,9 +37,11 @@ pub(super) fn with_identity_handlers(
             &IDENTITY_IMPORT,
             move |params: IdentityImportParams, context: CallContext| {
                 let launcher = launcher.clone();
+                let pins = pins.clone();
                 let approvals = import_approvals.clone();
                 in_call((IDENTITY_IMPORT.name, context.form()), async move {
-                    saved_identity::import_identity(params, &launcher, &approvals, &context).await
+                    saved_identity::import_identity(params, &launcher, &pins, &approvals, &context)
+                        .await
                 })
             },
         ))

@@ -3480,6 +3480,26 @@
       "description": "What `page.on_dialog` answers when its page closes.",
       "type": "object"
     },
+    "DomainCookieExpiry": {
+      "description": "Earliest persistent cookie expiry recorded for one domain of a Saved identity\n(ADR 0056, ADR 0092).",
+      "properties": {
+        "domain": {
+          "arrived_in": "0.1",
+          "description": "The normalized cookie domain (without leading `.`).",
+          "type": "string"
+        },
+        "earliest_expiry": {
+          "$ref": "#/$defs/PointInTime",
+          "arrived_in": "0.1",
+          "description": "The earliest persistent cookie expiry held for this domain."
+        }
+      },
+      "required": [
+        "domain",
+        "earliest_expiry"
+      ],
+      "type": "object"
+    },
     "DownloadId": {
       "description": "A Download of a Run, named by the engine when it keeps its file:\n`<run_id>.download-<position>`.",
       "type": "string"
@@ -15048,6 +15068,14 @@
           "arrived_in": "0.1",
           "description": "When the Saved identity was first created."
         },
+        "domain_expiries": {
+          "arrived_in": "0.1",
+          "description": "Earliest persistent cookie expiry per domain, sorted by domain (ADR 0056, ADR 0092).",
+          "items": {
+            "$ref": "#/$defs/DomainCookieExpiry"
+          },
+          "type": "array"
+        },
         "domains": {
           "arrived_in": "0.1",
           "description": "The distinct cookie and storage domains held (never secret values).",
@@ -19651,6 +19679,16 @@
       "group": "program",
       "json_rpc_class": -32001,
       "name": "borrow_requires_cdp",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The browser is already borrowed by another live Run; wait for that Run to finish or import cookies via `installed_browser` or `state_file` (ADR 0056).",
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "browser_borrowed",
       "product": "collie",
       "retryable": false
     },

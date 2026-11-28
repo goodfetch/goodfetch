@@ -16,12 +16,13 @@
 //!   debugging and are refused with `running_browser_unsupported`.
 //!
 //! `DevToolsActivePort` is watched with the OS's file watcher (`inotify` on
-//! Linux, `kqueue` on macOS), never polled.
+//! Linux, `kqueue` on macOS, `FindFirstChangeNotificationW` on Windows), never
+//! polled.
 #![cfg_attr(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", windows),
     expect(
         unsafe_code,
-        reason = "watching DevToolsActivePort without polling requires the OS's file watcher syscalls: inotify on Linux, kqueue on macOS (ADR 0056)"
+        reason = "watching DevToolsActivePort without polling requires the OS's file watcher syscalls: inotify on Linux, kqueue on macOS, FindFirstChangeNotificationW on Windows (ADR 0056)"
     )
 )]
 
@@ -84,7 +85,7 @@ pub(crate) async fn discover(
         .blocking(move || resolve_and_check_policy(browser, explicit_path, layer))
         .await?;
 
-    let ws_url = watch_active_port(&data_dir, browser, layer, deadline, stopping).await?;
+    let ws_url = watch_active_port(&data_dir, browser, layer, deadline, stopping, owner).await?;
 
     Ok(DiscoveredRunningBrowser {
         data_dir,
@@ -334,11 +335,18 @@ pub(crate) fn parse_active_port(contents: &str) -> Option<String> {
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "reads the small DevToolsActivePort file triggered by an OS file watcher event"
+    reason = "runs exclusively inside `owner.blocking(...)` to read DevToolsActivePort after an OS file watcher event"
 )]
-fn read_active_port(port_file: &Path) -> Option<String> {
+fn read_active_port_blocking(port_file: &Path) -> Option<String> {
     let text = std::fs::read_to_string(port_file).ok()?;
     parse_active_port(&text)
+}
+
+async fn read_active_port(owner: &TaskStarter, port_file: &Path) -> Option<String> {
+    let path = port_file.to_path_buf();
+    owner
+        .blocking(move || read_active_port_blocking(&path))
+        .await
 }
 
 fn unreachable_active_port(
@@ -375,6 +383,7 @@ async fn watch_active_port(
     layer: SettingsLayer,
     deadline: Duration,
     stopping: CancellationToken,
+    owner: &TaskStarter,
 ) -> Result<String, CallError> {
     let port_file = data_dir.join(ACTIVE_PORT_FILE);
 
@@ -382,7 +391,10 @@ async fn watch_active_port(
         () = stopping.cancelled() => {
             return Err(cancelled(CancelledBy::Program, ClosedValue::Session));
         }
-        result = tokio::time::timeout(deadline, wait_for_active_port_os(data_dir, &port_file)) => result,
+        result = tokio::time::timeout(
+            deadline,
+            wait_for_active_port_os(data_dir, &port_file, deadline, stopping.clone(), owner),
+        ) => result,
     };
 
     match wait_result {
@@ -404,7 +416,13 @@ async fn watch_active_port(
 
 /// Linux: watches `data_dir` using `inotify` registered with `tokio::io::unix::AsyncFd`.
 #[cfg(target_os = "linux")]
-async fn wait_for_active_port_os(data_dir: &Path, port_file: &Path) -> std::io::Result<String> {
+async fn wait_for_active_port_os(
+    data_dir: &Path,
+    port_file: &Path,
+    _deadline: Duration,
+    _stopping: CancellationToken,
+    owner: &TaskStarter,
+) -> std::io::Result<String> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::ffi::OsStrExt as _;
@@ -430,7 +448,7 @@ async fn wait_for_active_port_os(data_dir: &Path, port_file: &Path) -> std::io::
 
     // Check immediately after arming the watch so a file written before or
     // during watch registration is never missed (no TOCTOU race).
-    if let Some(url) = read_active_port(port_file) {
+    if let Some(url) = read_active_port(owner, port_file).await {
         return Ok(url);
     }
 
@@ -462,7 +480,7 @@ async fn wait_for_active_port_os(data_dir: &Path, port_file: &Path) -> std::io::
         }
         guard.clear_ready();
 
-        if let Some(url) = read_active_port(port_file) {
+        if let Some(url) = read_active_port(owner, port_file).await {
             return Ok(url);
         }
     }
@@ -470,7 +488,13 @@ async fn wait_for_active_port_os(data_dir: &Path, port_file: &Path) -> std::io::
 
 /// macOS: watches `data_dir` using `kqueue` `EVFILT_VNODE` registered with `AsyncFd`.
 #[cfg(target_os = "macos")]
-async fn wait_for_active_port_os(data_dir: &Path, port_file: &Path) -> std::io::Result<String> {
+async fn wait_for_active_port_os(
+    data_dir: &Path,
+    port_file: &Path,
+    _deadline: Duration,
+    _stopping: CancellationToken,
+    owner: &TaskStarter,
+) -> std::io::Result<String> {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::ffi::OsStrExt as _;
@@ -518,7 +542,7 @@ async fn wait_for_active_port_os(data_dir: &Path, port_file: &Path) -> std::io::
         return Err(std::io::Error::last_os_error());
     }
 
-    if let Some(url) = read_active_port(port_file) {
+    if let Some(url) = read_active_port(owner, port_file).await {
         return Ok(url);
     }
 
@@ -553,16 +577,117 @@ async fn wait_for_active_port_os(data_dir: &Path, port_file: &Path) -> std::io::
         };
         guard.clear_ready();
 
-        if let Some(url) = read_active_port(port_file) {
+        if let Some(url) = read_active_port(owner, port_file).await {
             return Ok(url);
         }
     }
 }
 
-/// Other platforms: reads `DevToolsActivePort` immediately without polling.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-async fn wait_for_active_port_os(_data_dir: &Path, port_file: &Path) -> std::io::Result<String> {
-    read_active_port(port_file).ok_or_else(|| {
+/// Windows: watches `data_dir` on a blocking thread with
+/// `FindFirstChangeNotificationW` / `WaitForSingleObject` until
+/// `DevToolsActivePort` holds a valid endpoint, `deadline` expires, or
+/// `stopping` is cancelled.
+#[cfg(windows)]
+async fn wait_for_active_port_os(
+    data_dir: &Path,
+    port_file: &Path,
+    deadline: Duration,
+    stopping: CancellationToken,
+    owner: &TaskStarter,
+) -> std::io::Result<String> {
+    let dir = data_dir.to_path_buf();
+    let file = port_file.to_path_buf();
+    owner
+        .blocking(move || wait_for_active_port_windows(&dir, &file, deadline, &stopping))
+        .await
+}
+
+#[cfg(windows)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs on the blocking pool for the Windows OS directory change handle"
+)]
+fn wait_for_active_port_windows(
+    data_dir: &Path,
+    port_file: &Path,
+    deadline: Duration,
+    stopping: &CancellationToken,
+) -> std::io::Result<String> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::time::Instant;
+    use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+        FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+    };
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    let mut wide: Vec<u16> = data_dir.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let filter =
+        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and lives across the call.
+    let handle = unsafe { FindFirstChangeNotificationW(wide.as_ptr(), 0, filter) };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    struct Guard(windows_sys::Win32::Foundation::HANDLE);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was returned by `FindFirstChangeNotificationW`.
+            unsafe {
+                FindCloseChangeNotification(self.0);
+            }
+        }
+    }
+    let _guard = Guard(handle);
+
+    if let Some(url) = read_active_port_blocking(port_file) {
+        return Ok(url);
+    }
+
+    let end = Instant::now() + deadline;
+    loop {
+        if stopping.is_cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "cancelled",
+            ));
+        }
+        let Some(remaining) = end.checked_duration_since(Instant::now()) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "DevToolsActivePort did not appear before deadline",
+            ));
+        };
+        let slice_ms =
+            u32::try_from(remaining.min(Duration::from_millis(250)).as_millis()).unwrap_or(250);
+        // SAFETY: `handle` is a valid change notification handle owned by `_guard`.
+        let status = unsafe { WaitForSingleObject(handle, slice_ms) };
+        if status == WAIT_OBJECT_0 {
+            if let Some(url) = read_active_port_blocking(port_file) {
+                return Ok(url);
+            }
+            // SAFETY: re-arm `handle` before waiting again.
+            if unsafe { FindNextChangeNotification(handle) } == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        } else if status != WAIT_TIMEOUT {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+}
+
+/// Other platforms: reads `DevToolsActivePort` on the blocking pool.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+async fn wait_for_active_port_os(
+    _data_dir: &Path,
+    port_file: &Path,
+    _deadline: Duration,
+    _stopping: CancellationToken,
+    owner: &TaskStarter,
+) -> std::io::Result<String> {
+    read_active_port(owner, port_file).await.ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
             "DevToolsActivePort not present",

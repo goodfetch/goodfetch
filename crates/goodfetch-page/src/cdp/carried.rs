@@ -3,15 +3,18 @@
 //! 0015, 0040, 0056, 0092, 0102).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::time::{Duration, UNIX_EPOCH};
 
 use goodfetch_cdp::generated::network;
+use goodfetch_protocol::page::identity::DomainCookieExpiry;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// A Session's cookies and storage, taken from one browser for the next,
 /// imported from a `state_file` / `cookie_header` (ADR 0056), or kept sealed
 /// in run state for a resumed Run (ADRs 0040, 0092, 0102).
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Carried {
     cookies: Vec<network::CookieParam>,
     /// Each origin's `localStorage` items, in their order.
@@ -22,6 +25,24 @@ pub(crate) struct Carried {
     /// Each origin's OPFS files (Playwright 1.64 `storageState`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     opfs: Vec<(String, Value)>,
+    /// Virtual authenticator credentials (Playwright 1.64 `storageState`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    virtual_authenticators: Option<Value>,
+}
+
+impl fmt::Debug for Carried {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Carried")
+            .field("cookie_count", &self.cookies.len())
+            .field("storage_origins", &self.storage.len())
+            .field("indexed_db_origins", &self.indexed_db.len())
+            .field("opfs_origins", &self.opfs.len())
+            .field(
+                "has_virtual_authenticators",
+                &self.virtual_authenticators.is_some(),
+            )
+            .finish()
+    }
 }
 
 impl Carried {
@@ -36,6 +57,7 @@ impl Carried {
             storage,
             indexed_db: Vec::new(),
             opfs: Vec::new(),
+            virtual_authenticators: None,
         }
     }
 
@@ -53,6 +75,10 @@ impl Carried {
 
     pub(super) fn opfs(&self) -> &[(String, Value)] {
         &self.opfs
+    }
+
+    pub(super) fn virtual_authenticators(&self) -> Option<&Value> {
+        self.virtual_authenticators.as_ref()
     }
 
     /// Builds [`Carried`] from an [`ImportedState`](crate::state_import::ImportedState).
@@ -100,15 +126,18 @@ impl Carried {
             storage,
             indexed_db,
             opfs,
+            virtual_authenticators: imported.virtual_authenticators,
         }
     }
 
-    /// Whether no cookies, `localStorage`, `IndexedDB` or OPFS entries are carried.
+    /// Whether no cookies, `localStorage`, `IndexedDB`, OPFS or virtual
+    /// authenticator entries are carried.
     pub(crate) fn is_empty(&self) -> bool {
         self.cookies.is_empty()
             && self.storage.is_empty()
             && self.indexed_db.is_empty()
             && self.opfs.is_empty()
+            && self.virtual_authenticators.is_none()
     }
 
     /// Encodes the carried state as JSON bytes for sealing in run state.
@@ -136,14 +165,19 @@ impl Carried {
         self.storage.iter().cloned().collect()
     }
 
-    /// Preserves any `indexedDB` or `opfs` entries from `prior` when saving a
-    /// Session that was seeded from an import carrying them.
+    /// Preserves any `indexedDB`, `opfs`, or `virtualAuthenticators` entries
+    /// from `prior` when saving a Session that was seeded from an import
+    /// carrying them.
     pub(crate) fn inherit_extra_storage_from(&mut self, prior: &Self) {
         if self.indexed_db.is_empty() && !prior.indexed_db.is_empty() {
             self.indexed_db.clone_from(&prior.indexed_db);
         }
         if self.opfs.is_empty() && !prior.opfs.is_empty() {
             self.opfs.clone_from(&prior.opfs);
+        }
+        if self.virtual_authenticators.is_none() && prior.virtual_authenticators.is_some() {
+            self.virtual_authenticators
+                .clone_from(&prior.virtual_authenticators);
         }
     }
 
@@ -181,6 +215,43 @@ impl Carried {
             }
         }
         domains
+    }
+
+    /// Earliest persistent cookie expiry per normalized domain, sorted by
+    /// domain (ADR 0056, ADR 0092).
+    pub(crate) fn domain_expiries(&self) -> Vec<DomainCookieExpiry> {
+        let mut earliest: BTreeMap<String, f64> = BTreeMap::new();
+        for cookie in &self.cookies {
+            let Some(exp) = cookie.expires.filter(|exp| exp.is_finite() && *exp > 0.0) else {
+                continue;
+            };
+            let Some(domain) = &cookie.domain else {
+                continue;
+            };
+            let normalized = domain.trim_start_matches('.').to_ascii_lowercase();
+            if normalized.is_empty() {
+                continue;
+            }
+            earliest
+                .entry(normalized)
+                .and_modify(|current| {
+                    if exp < *current {
+                        *current = exp;
+                    }
+                })
+                .or_insert(exp);
+        }
+        earliest
+            .into_iter()
+            .filter_map(|(domain, exp)| {
+                let duration = Duration::try_from_secs_f64(exp).ok()?;
+                let earliest_expiry = UNIX_EPOCH.checked_add(duration)?;
+                Some(DomainCookieExpiry {
+                    domain,
+                    earliest_expiry,
+                })
+            })
+            .collect()
     }
 
     /// Drops cookies and storage belonging to any domain in `excluded`
@@ -328,9 +399,12 @@ impl Carried {
             entry.insert("opfs".to_owned(), opfs.clone());
         }
         let origins: Vec<Value> = by_origin.into_values().map(Value::Object).collect();
-        serde_json::to_string_pretty(&json!({
-            "cookies": cookies,
-            "origins": origins,
-        }))
+        let mut root = serde_json::Map::new();
+        root.insert("cookies".to_owned(), Value::Array(cookies));
+        root.insert("origins".to_owned(), Value::Array(origins));
+        if let Some(authenticators) = &self.virtual_authenticators {
+            root.insert("virtualAuthenticators".to_owned(), authenticators.clone());
+        }
+        serde_json::to_string_pretty(&Value::Object(root))
     }
 }

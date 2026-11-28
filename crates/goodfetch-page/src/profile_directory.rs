@@ -12,7 +12,7 @@
 //! - checks whether the profile fixes `browser.locale` and refuses a
 //!   conflicting explicit `browser.locale` with `setting_locked`.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use goodfetch_engine::CallError;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
@@ -23,8 +23,7 @@ use goodfetch_protocol::page::session::{
 };
 use goodfetch_protocol::settings::session_source::BrowserName;
 use goodfetch_protocol::settings::{
-    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SESSION_SOURCE, SETTING_LOCKED,
-    SettingLimit, SettingLockedDetails, SettingsLayer,
+    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SESSION_SOURCE, SettingsLayer,
 };
 
 /// A validated Chromium-family Profile directory ready to launch in place.
@@ -33,6 +32,8 @@ pub(crate) struct ProfileDirectory {
     pub(crate) path: PathBuf,
     pub(crate) chromium_profile: Option<String>,
     pub(crate) browser: BrowserName,
+    /// Locale read from the profile's `Preferences` or `Local State`, if any.
+    pub(crate) locale: Option<String>,
 }
 
 /// Validates `path` for launching `browser` in place (runs inside
@@ -42,10 +43,13 @@ pub(crate) fn inspect(
     browser: BrowserName,
     chromium_profile: Option<&str>,
     browser_major: Option<u32>,
-    configured_locale: Option<&str>,
     layer: SettingsLayer,
 ) -> Result<ProfileDirectory, CallError> {
     let display = path.display().to_string();
+
+    if let Some(profile_name) = chromium_profile {
+        validate_chromium_profile_name(profile_name)?;
+    }
 
     if is_default_browser_data_dir(path) {
         return Err(CallError::new(
@@ -68,28 +72,41 @@ pub(crate) fn inspect(
         ));
     }
 
-    check_browser_family(path, &display, browser, layer)?;
+    check_browser_family(path, &display, browser, chromium_profile, layer)?;
     check_lock_files(path, &display)?;
-    check_version_and_locale(
-        path,
-        &display,
-        chromium_profile,
-        browser_major,
-        configured_locale,
-        layer,
-    )?;
+    check_version(path, &display, browser_major)?;
+    let locale = read_profile_locale(path, chromium_profile);
 
     Ok(ProfileDirectory {
         path: path.to_path_buf(),
         chromium_profile: chromium_profile.map(str::to_owned),
         browser,
+        locale,
     })
+}
+
+fn validate_chromium_profile_name(name: &str) -> Result<(), CallError> {
+    let mut components = Path::new(name).components();
+    let valid = matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    ) && !name.contains('\\');
+    if !valid {
+        return Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            format!(
+                "`chromium_profile` `{name}` must be a single directory name without path separators or `..`"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn check_browser_family(
     path: &Path,
     display: &str,
     browser: BrowserName,
+    chromium_profile: Option<&str>,
     layer: SettingsLayer,
 ) -> Result<(), CallError> {
     let is_chromium = matches!(
@@ -147,7 +164,67 @@ fn check_browser_family(
             },
         ));
     }
+    if has_chromium
+        && let Some(detected_brand) = detect_chromium_brand(path, chromium_profile)
+        && detected_brand != browser
+    {
+        return Err(CallError::new(
+            &PROFILE_DIRECTORY_BROWSER_MISMATCH,
+            format!(
+                "Profile directory `{display}` is a `{}` profile, not `{}`.",
+                browser_name(detected_brand),
+                browser_name(browser)
+            ),
+            &ProfileDirectoryBrowserMismatchDetails {
+                path: display.to_owned(),
+                expected: browser_name(browser).to_owned(),
+                found: browser_name(detected_brand).to_owned(),
+            },
+        ));
+    }
     Ok(())
+}
+
+/// Detects a brand-specific Chromium fork (Brave or Edge) from markers in
+/// `Local State` or `<profile>/Preferences`. Returns `None` for generic
+/// Chrome/Chromium profiles that carry no fork-specific markers.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "called inside blocking inspect()"
+)]
+fn detect_chromium_brand(path: &Path, chromium_profile: Option<&str>) -> Option<BrowserName> {
+    let subdir = validated_subdir(chromium_profile)?;
+    let files = [
+        path.join("Local State"),
+        path.join(subdir).join("Preferences"),
+    ];
+    for file in files {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let Some(obj) = json.as_object() else {
+            continue;
+        };
+        if obj.contains_key("brave")
+            || obj.contains_key("brave_rewards")
+            || obj.contains_key("brave_shields")
+            || obj.contains_key("brave_sync_v2")
+        {
+            return Some(BrowserName::Brave);
+        }
+        if obj.contains_key("edge")
+            || obj.contains_key("msedge")
+            || obj.contains_key("edge_shopping")
+            || obj.contains_key("edge_sidebar")
+            || obj.contains_key("edge_collections")
+        {
+            return Some(BrowserName::Edge);
+        }
+    }
+    None
 }
 
 fn check_lock_files(path: &Path, display: &str) -> Result<(), CallError> {
@@ -170,14 +247,7 @@ fn check_lock_files(path: &Path, display: &str) -> Result<(), CallError> {
     Ok(())
 }
 
-fn check_version_and_locale(
-    path: &Path,
-    display: &str,
-    chromium_profile: Option<&str>,
-    browser_major: Option<u32>,
-    configured_locale: Option<&str>,
-    layer: SettingsLayer,
-) -> Result<(), CallError> {
+fn check_version(path: &Path, display: &str, browser_major: Option<u32>) -> Result<(), CallError> {
     if let Some((profile_version, profile_major)) = read_chromium_version(path)
         && let Some(browser_major) = browser_major
         && profile_major > browser_major
@@ -191,29 +261,6 @@ fn check_version_and_locale(
                 path: display.to_owned(),
                 profile_version,
                 browser_version: browser_major.to_string(),
-            },
-        ));
-    }
-
-    if let Some(requested) = configured_locale
-        && let Some(fixed) = read_profile_locale(path, chromium_profile)
-        && !fixed.eq_ignore_ascii_case(requested)
-    {
-        return Err(CallError::new(
-            &SETTING_LOCKED,
-            format!(
-                "`browser.locale` is fixed to `{fixed}` by Profile directory `{display}` and cannot be overridden to `{requested}`."
-            ),
-            &SettingLockedDetails {
-                key: "browser.locale".to_owned(),
-                layer,
-                limit: SettingLimit {
-                    key: "browser.locale".to_owned(),
-                    value: serde_json::Value::String(fixed),
-                    layer: SettingsLayer::Run,
-                    origin: None,
-                },
-                fix: "remove `browser.locale` or use a fresh Session".to_owned(),
             },
         ));
     }
@@ -234,7 +281,7 @@ fn browser_name(browser: BrowserName) -> &'static str {
 /// Returns the OS default user data directory for `browser`, when known.
 #[expect(
     clippy::disallowed_methods,
-    reason = "reads HOME/LOCALAPPDATA purely for path lookup inside blocking inspection"
+    reason = "reads HOME/XDG_CONFIG_HOME/LOCALAPPDATA purely for path lookup inside blocking inspection"
 )]
 pub(crate) fn default_user_data_dir(browser: BrowserName) -> Option<PathBuf> {
     if cfg!(target_os = "macos") {
@@ -258,35 +305,57 @@ pub(crate) fn default_user_data_dir(browser: BrowserName) -> Option<PathBuf> {
         };
         Some(local.join(rel))
     } else {
-        let home = PathBuf::from(std::env::var("HOME").ok()?);
+        let config_root = std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|h| PathBuf::from(h).join(".config"))
+            })?;
         let rel = match browser {
-            BrowserName::Chrome => ".config/google-chrome",
-            BrowserName::Chromium => ".config/chromium",
-            BrowserName::Edge => ".config/microsoft-edge",
-            BrowserName::Brave => ".config/BraveSoftware/Brave-Browser",
+            BrowserName::Chrome => "google-chrome",
+            BrowserName::Chromium => "chromium",
+            BrowserName::Edge => "microsoft-edge",
+            BrowserName::Brave => "BraveSoftware/Brave-Browser",
             BrowserName::Firefox | BrowserName::Safari => return None,
         };
-        Some(home.join(rel))
+        Some(config_root.join(rel))
     }
 }
 
-/// Whether `path` matches a browser's OS default user data directory.
+/// Whether `path` matches or sits inside a browser's OS default user data
+/// directory.
 #[expect(
     clippy::disallowed_methods,
-    reason = "reads HOME/LOCALAPPDATA purely for path comparison inside blocking inspection"
+    reason = "reads HOME/XDG_CONFIG_HOME/LOCALAPPDATA purely for path comparison inside blocking inspection"
 )]
 fn is_default_browser_data_dir(path: &Path) -> bool {
     let normalized = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut defaults: Vec<PathBuf> = Vec::new();
+    let linux_subpaths = [
+        "google-chrome",
+        "google-chrome-beta",
+        "google-chrome-unstable",
+        "chromium",
+        "microsoft-edge",
+        "BraveSoftware/Brave-Browser",
+    ];
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        let xdg = PathBuf::from(xdg);
+        for sub in linux_subpaths {
+            defaults.push(xdg.join(sub));
+        }
+    }
     if let Ok(home) = std::env::var("HOME") {
         let home = PathBuf::from(home);
         // Linux defaults
-        defaults.push(home.join(".config/google-chrome"));
-        defaults.push(home.join(".config/google-chrome-beta"));
-        defaults.push(home.join(".config/google-chrome-unstable"));
-        defaults.push(home.join(".config/chromium"));
-        defaults.push(home.join(".config/microsoft-edge"));
-        defaults.push(home.join(".config/BraveSoftware/Brave-Browser"));
+        for sub in linux_subpaths {
+            defaults.push(home.join(".config").join(sub));
+        }
         // macOS defaults
         defaults.push(home.join("Library/Application Support/Google/Chrome"));
         defaults.push(home.join("Library/Application Support/Chromium"));
@@ -302,8 +371,18 @@ fn is_default_browser_data_dir(path: &Path) -> bool {
     }
     defaults.into_iter().any(|candidate| {
         let cand = std::fs::canonicalize(&candidate).unwrap_or(candidate);
-        cand == normalized
+        normalized == cand || normalized.starts_with(&cand)
     })
+}
+
+fn validated_subdir(chromium_profile: Option<&str>) -> Option<&str> {
+    let subdir = chromium_profile.unwrap_or("Default");
+    let mut components = Path::new(subdir).components();
+    let valid = matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    ) && !subdir.contains('\\');
+    valid.then_some(subdir)
 }
 
 #[expect(
@@ -338,7 +417,7 @@ fn parse_major(version: &str) -> Option<u32> {
     reason = "called inside blocking inspect()"
 )]
 pub(crate) fn read_profile_locale(path: &Path, chromium_profile: Option<&str>) -> Option<String> {
-    let subdir = chromium_profile.unwrap_or("Default");
+    let subdir = validated_subdir(chromium_profile)?;
     if let Ok(text) = std::fs::read_to_string(path.join(subdir).join("Preferences"))
         && let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
         && let Some(lang) = json

@@ -130,6 +130,8 @@ mod plugin_host;
 mod plugin_kinds;
 mod private_endpoint;
 mod private_ranges;
+#[cfg(unix)]
+mod profile_and_imports;
 mod proxy;
 #[cfg(unix)]
 mod proxy_limits;

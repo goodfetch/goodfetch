@@ -1337,6 +1337,11 @@ number = 5
 kind = "error"
 prefix = "running_browser_unsupported"
 
+[[area]]
+number = 5
+kind = "error"
+prefix = "browser_borrowed"
+
 # Source domain bounds (#745, ADR 0056); `needs_you.answer_approval` is covered by `needs_you.`.
 [[area]]
 number = 5

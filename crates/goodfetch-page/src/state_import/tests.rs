@@ -63,6 +63,31 @@ fn parses_playwright_1_64_storage_state_with_indexed_db_and_opfs() {
     );
     assert!(imported.origins[0].indexed_db.is_some());
     assert!(imported.origins[0].opfs.is_some());
+    assert!(
+        imported.virtual_authenticators.is_some(),
+        "virtualAuthenticators must be preserved (D29)"
+    );
+    let debug_state = format!("{imported:?}");
+    assert!(
+        !debug_state.contains("tok-1") && !debug_state.contains("dark"),
+        "Debug output must redact plaintext values (D51): {debug_state}"
+    );
+    let debug_cookie = format!("{:?}", imported.cookies[0]);
+    assert!(
+        !debug_cookie.contains("tok-1"),
+        "ImportedCookie Debug must redact cookie value: {debug_cookie}"
+    );
+    let carried = crate::cdp::carried::Carried::from_imported(imported);
+    let debug_carried = format!("{carried:?}");
+    assert!(
+        !debug_carried.contains("tok-1") && !debug_carried.contains("dark"),
+        "Carried Debug must redact values: {debug_carried}"
+    );
+    let exported_json = carried.to_storage_state_json().unwrap();
+    assert!(
+        exported_json.contains("\"virtualAuthenticators\""),
+        "to_storage_state_json must round-trip virtualAuthenticators: {exported_json}"
+    );
 }
 
 /// Covers: story:5-64
@@ -95,10 +120,39 @@ fn parses_cookie_header_for_one_domain_only() {
     let imported = parse_cookie_header("Cookie: sid=abc; theme=light", "shop.test").unwrap();
     assert_eq!(imported.cookies.len(), 2);
     assert!(imported.cookies.iter().all(|c| c.domain == "shop.test"));
+    assert!(
+        imported.cookies.iter().all(|c| !c.secure),
+        "cookie_header must set secure: false so plain HTTP origins receive cookies (D7)"
+    );
     assert_eq!(imported.cookies[0].name, "sid");
     assert_eq!(imported.cookies[0].value, "abc");
     assert!(parse_cookie_header("", "shop.test").is_err());
     assert!(parse_cookie_header("sid=abc", "").is_err());
+}
+
+#[test]
+fn session_export_preserves_post_2106_cookie_expiry() {
+    use goodfetch_protocol::formats::SESSION_EXPORT;
+    use goodfetch_protocol::session_export::{ExportedCookie, SessionExport, SessionValue};
+
+    let far_future: i64 = 5_000_000_000; // year 2128 (> u32::MAX)
+    let export = SessionExport {
+        format_version: SESSION_EXPORT.version,
+        cookies: vec![ExportedCookie {
+            name: "long".to_owned(),
+            value: SessionValue::new("secret-val".to_owned()),
+            domain: "shop.test".to_owned(),
+            path: "/".to_owned(),
+            expires: Some(far_future),
+            http_only: false,
+            secure: true,
+            same_site: None,
+        }],
+        origins: Vec::new(),
+        identity: None,
+    };
+    let imported = super::from_session_export(export);
+    assert_eq!(imported.cookies[0].expires, Some(5_000_000_000.0));
 }
 
 mod storage_state_fuzz {

@@ -26,7 +26,7 @@ use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use goodfetch_protocol::catalog::{ProtocolVersion, schema_of};
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::formats::{Compatibility, Format, Rule, Storage};
-use goodfetch_protocol::page::identity::SavedIdentityInfo;
+use goodfetch_protocol::page::identity::{DomainCookieExpiry, SavedIdentityInfo};
 use goodfetch_protocol::session_export::SavedProxyBinding;
 use hkdf::Hkdf;
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
@@ -81,6 +81,7 @@ const SCHEMA: &[&str] = &[
         was_lent INTEGER NOT NULL DEFAULT 0,
         source_kind TEXT,
         domains TEXT NOT NULL,
+        domain_expiries TEXT NOT NULL DEFAULT '[]',
         cookie_count INTEGER NOT NULL,
         origin_count INTEGER NOT NULL,
         created_at TEXT NOT NULL,
@@ -93,8 +94,9 @@ const SCHEMA: &[&str] = &[
 ];
 
 const COLUMNS: &str = "name, access_mode, identity_seed, browser_family, user_agent, locale, \
-    timezone_id, proxy_binding, machine_binding, was_lent, source_kind, domains, cookie_count, \
-    origin_count, created_at, updated_at, last_used_at, wrapped_key, key_reference, sealed_payload";
+    timezone_id, proxy_binding, machine_binding, was_lent, source_kind, domains, domain_expiries, \
+    cookie_count, origin_count, created_at, updated_at, last_used_at, wrapped_key, key_reference, \
+    sealed_payload";
 
 /// Error from the Saved identity store.
 #[derive(Debug, thiserror::Error)]
@@ -154,6 +156,8 @@ pub struct NewSavedIdentity {
     pub source_kind: Option<String>,
     /// Distinct non-secret domain names held in cookies/origins.
     pub domains: BTreeSet<String>,
+    /// Earliest persistent cookie expiry per domain, sorted by domain.
+    pub domain_expiries: Vec<DomainCookieExpiry>,
     /// Cookie count.
     pub cookie_count: u64,
     /// Origin count.
@@ -268,9 +272,14 @@ impl SavedIdentityStore {
     ///
     /// Returns an error description if the file cannot be read or exceeds
     /// `max_bytes`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: dropping the future discards the read result without
+    /// modifying any store state; the blocking read runs to completion.
     pub async fn read_file_capped(&self, path: String, max_bytes: u64) -> Result<Vec<u8>, String> {
         self.owner
-            .blocking(move || read_capped_blocking(&path, max_bytes))
+            .blocking(move || read_file_capped_blocking(Path::new(&path), max_bytes))
             .await
     }
 
@@ -287,6 +296,11 @@ impl SavedIdentityStore {
     /// # Errors
     ///
     /// [`StoreError`] if encryption, locking, format verification, or SQLite fails.
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel-safe once queued on the writer: dropping the future may still
+    /// commit the upsert in SQLite, leaving the store consistent either way.
     pub async fn save(
         &self,
         mut new_identity: NewSavedIdentity,
@@ -311,6 +325,12 @@ impl SavedIdentityStore {
                 name: new_identity.name.clone(),
                 message: error.to_string(),
             })?;
+        let domain_expiries = std::mem::take(&mut new_identity.domain_expiries);
+        let domain_expiries_json =
+            serde_json::to_string(&domain_expiries).map_err(|error| StoreError::Corrupt {
+                name: new_identity.name.clone(),
+                message: error.to_string(),
+            })?;
         let proxy_json = new_identity
             .proxy_binding
             .as_ref()
@@ -332,6 +352,8 @@ impl SavedIdentityStore {
             sealed_payload,
             domains,
             domains_json,
+            domain_expiries,
+            domain_expiries_json,
             proxy_json,
             proxy_bound,
             seed_i64,
@@ -359,6 +381,11 @@ impl SavedIdentityStore {
     /// # Errors
     ///
     /// [`StoreError`] on SQLite, lock, or format failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel-safe once the delete transaction is queued: dropping the
+    /// future may still delete expired rows without returning their names.
     pub async fn prune_expired(
         &self,
         now: SystemTime,
@@ -403,6 +430,11 @@ impl SavedIdentityStore {
     /// # Errors
     ///
     /// [`StoreError`] on SQLite, format, or metadata failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel-safe during the initial [`Self::prune_expired`] step; once
+    /// pruning finishes, dropping the future discards only the read query.
     pub async fn list(
         &self,
         now: SystemTime,
@@ -436,6 +468,12 @@ impl SavedIdentityStore {
     /// # Errors
     ///
     /// [`StoreError`] on SQLite, lock, format, or metadata failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel-safe during [`Self::prune_expired`] or when
+    /// `touch_last_used` is `true`: dropping the future may still commit the
+    /// pruning or `last_used_at` update.
     pub async fn load_sealed(
         &self,
         name: String,
@@ -512,6 +550,11 @@ impl SavedIdentityStore {
     /// # Errors
     ///
     /// [`StoreError`] on SQLite, lock, or format failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel-safe once the delete is queued on the writer: dropping the
+    /// future may still delete the row without returning whether it existed.
     pub async fn delete(&self, name: String) -> Result<bool, StoreError> {
         if !self.exists(&name).await? {
             return Ok(false);
@@ -589,14 +632,23 @@ fn decode_sealed(
     let domains: Vec<String> = serde_json::from_str(&domains_json).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, Box::new(error))
     })?;
-    let cookie_count = u64::try_from(row.get::<_, i64>(12)?).unwrap_or(0);
-    let origin_count = u64::try_from(row.get::<_, i64>(13)?).unwrap_or(0);
-    let created_at = row.get::<_, StoredTime>(14)?.0;
-    let updated_at = row.get::<_, StoredTime>(15)?.0;
-    let last_used_at = row.get::<_, StoredTime>(16)?.0;
-    let wrapped_key: Vec<u8> = row.get(17)?;
-    let key_reference: String = row.get(18)?;
-    let sealed_payload: Vec<u8> = row.get(19)?;
+    let domain_expiries_json: String = row.get(12)?;
+    let domain_expiries: Vec<DomainCookieExpiry> = serde_json::from_str(&domain_expiries_json)
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                12,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
+    let cookie_count = u64::try_from(row.get::<_, i64>(13)?).unwrap_or(0);
+    let origin_count = u64::try_from(row.get::<_, i64>(14)?).unwrap_or(0);
+    let created_at = row.get::<_, StoredTime>(15)?.0;
+    let updated_at = row.get::<_, StoredTime>(16)?.0;
+    let last_used_at = row.get::<_, StoredTime>(17)?.0;
+    let wrapped_key: Vec<u8> = row.get(18)?;
+    let key_reference: String = row.get(19)?;
+    let sealed_payload: Vec<u8> = row.get(20)?;
     let expires_at = max_unused_age.and_then(|age| last_used_at.checked_add(age));
 
     Ok(SealedSavedIdentity {
@@ -607,6 +659,7 @@ fn decode_sealed(
             locale,
             timezone_id,
             domains,
+            domain_expiries,
             cookie_count,
             origin_count,
             was_lent,
@@ -956,6 +1009,8 @@ struct PreparedSave {
     sealed_payload: Vec<u8>,
     domains: Vec<String>,
     domains_json: String,
+    domain_expiries: Vec<DomainCookieExpiry>,
+    domain_expiries_json: String,
     proxy_json: Option<String>,
     proxy_bound: bool,
     seed_i64: i64,
@@ -967,15 +1022,16 @@ struct PreparedSave {
 
 const UPSERT_SQL: &str = "INSERT INTO saved_identities (
     name, access_mode, identity_seed, browser_family, user_agent, locale, timezone_id,
-    proxy_binding, machine_binding, was_lent, source_kind, domains, cookie_count,
+    proxy_binding, machine_binding, was_lent, source_kind, domains, domain_expiries, cookie_count,
     origin_count, created_at, updated_at, last_used_at, wrapped_key, key_reference, sealed_payload
-) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)
+) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)
 ON CONFLICT (name) DO UPDATE SET
     access_mode=excluded.access_mode, identity_seed=excluded.identity_seed,
     browser_family=excluded.browser_family, user_agent=excluded.user_agent,
     locale=excluded.locale, timezone_id=excluded.timezone_id,
     proxy_binding=excluded.proxy_binding, machine_binding=excluded.machine_binding,
     was_lent=excluded.was_lent, source_kind=excluded.source_kind, domains=excluded.domains,
+    domain_expiries=excluded.domain_expiries,
     cookie_count=excluded.cookie_count, origin_count=excluded.origin_count,
     created_at=excluded.created_at, updated_at=excluded.updated_at,
     last_used_at=excluded.last_used_at, wrapped_key=excluded.wrapped_key,
@@ -1007,6 +1063,7 @@ fn upsert_row(connection: &Connection, p: PreparedSave) -> rusqlite::Result<Save
         i64::from(p.new_identity.was_lent),
         p.new_identity.source_kind.as_deref(),
         p.domains_json.as_str(),
+        p.domain_expiries_json.as_str(),
         p.cookie_count_i64,
         p.origin_count_i64,
         StoredTime(created_at),
@@ -1023,6 +1080,7 @@ fn upsert_row(connection: &Connection, p: PreparedSave) -> rusqlite::Result<Save
         locale: p.new_identity.locale,
         timezone_id: p.new_identity.timezone_id,
         domains: p.domains,
+        domain_expiries: p.domain_expiries,
         cookie_count: p.new_identity.cookie_count,
         origin_count: p.new_identity.origin_count,
         was_lent: p.new_identity.was_lent,
@@ -1037,17 +1095,44 @@ fn upsert_row(connection: &Connection, p: PreparedSave) -> rusqlite::Result<Save
     })
 }
 
+/// Reads at most `max_bytes` from `path` without a TOCTOU `metadata().len()`
+/// race (safe on FIFOs, `/dev/zero`, and growing files). Callers must run this
+/// on a blocking thread pool.
+///
+/// # Errors
+///
+/// Returns an error string if the file cannot be opened/read or exceeds
+/// `max_bytes`.
 #[expect(
     clippy::disallowed_methods,
-    reason = "runs exclusively inside `TaskOwner::blocking` for `identity.import`"
+    reason = "bounded blocking file reader intended exclusively for `TaskOwner::blocking` / `TaskStarter::blocking`"
 )]
-fn read_capped_blocking(path: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let meta = std::fs::metadata(path)
-        .map_err(|error| format!("could not read state_file `{path}`: {error}"))?;
-    if meta.len() > max_bytes {
-        return Err(format!("state_file `{path}` exceeds the 32 MiB limit"));
+pub fn read_file_capped_blocking(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let display = path.display();
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("could not read `{display}`: {error}"))?;
+    let mut bytes = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("could not read `{display}`: {error}"))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "`{display}` exceeds the {} limit",
+            format_byte_limit(max_bytes)
+        ));
     }
-    std::fs::read(path).map_err(|error| format!("could not read state_file `{path}`: {error}"))
+    Ok(bytes)
+}
+
+fn format_byte_limit(max_bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    if max_bytes >= MIB && max_bytes.is_multiple_of(MIB) {
+        format!("{} MiB", max_bytes / MIB)
+    } else {
+        format!("{max_bytes} bytes")
+    }
 }
 
 #[cfg(test)]

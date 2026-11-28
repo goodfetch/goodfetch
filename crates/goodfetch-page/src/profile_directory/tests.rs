@@ -15,8 +15,8 @@ use goodfetch_protocol::page::session::{
     PROFILE_DIRECTORY_BROWSER_MISMATCH, PROFILE_DIRECTORY_IN_USE,
     PROFILE_DIRECTORY_NEWER_THAN_BROWSER,
 };
+use goodfetch_protocol::settings::SettingsLayer;
 use goodfetch_protocol::settings::session_source::BrowserName;
-use goodfetch_protocol::settings::{SETTING_LOCKED, SettingsLayer};
 
 use super::inspect;
 
@@ -32,7 +32,6 @@ fn refuses_locked_profile_directory_including_singleton_lock_and_lockfile() {
         BrowserName::Chrome,
         None,
         Some(135),
-        None,
         SettingsLayer::Run,
     )
     .unwrap_err();
@@ -48,7 +47,6 @@ fn refuses_locked_profile_directory_including_singleton_lock_and_lockfile() {
         BrowserName::Chromium,
         None,
         Some(135),
-        None,
         SettingsLayer::Run,
     )
     .unwrap_err();
@@ -57,7 +55,7 @@ fn refuses_locked_profile_directory_including_singleton_lock_and_lockfile() {
 
 /// Covers: story:5-66, error:profile_directory_browser_mismatch
 #[test]
-fn refuses_browser_family_mismatch_between_firefox_and_chromium() {
+fn refuses_browser_family_mismatch_between_firefox_and_chromium_and_chromium_brands() {
     let ff = tempfile::tempdir().unwrap();
     std::fs::write(ff.path().join("compatibility.ini"), "[Compatibility]\n").unwrap();
     let err = inspect(
@@ -65,7 +63,6 @@ fn refuses_browser_family_mismatch_between_firefox_and_chromium() {
         BrowserName::Chrome,
         None,
         Some(135),
-        None,
         SettingsLayer::Run,
     )
     .unwrap_err();
@@ -82,12 +79,45 @@ fn refuses_browser_family_mismatch_between_firefox_and_chromium() {
         BrowserName::Firefox,
         None,
         Some(135),
-        None,
         SettingsLayer::Run,
     )
     .unwrap_err();
     assert_eq!(err2.code(), PROFILE_DIRECTORY_BROWSER_MISMATCH.name);
     assert_eq!(err2.details().unwrap()["found"], "chromium");
+
+    let brave = tempfile::tempdir().unwrap();
+    std::fs::write(
+        brave.path().join("Local State"),
+        r#"{"brave":{"enabled":true}}"#,
+    )
+    .unwrap();
+    let err3 = inspect(
+        brave.path(),
+        BrowserName::Chrome,
+        None,
+        Some(135),
+        SettingsLayer::Run,
+    )
+    .unwrap_err();
+    assert_eq!(err3.code(), PROFILE_DIRECTORY_BROWSER_MISMATCH.name);
+    assert_eq!(err3.details().unwrap()["found"], "brave");
+
+    let edge = tempfile::tempdir().unwrap();
+    std::fs::write(
+        edge.path().join("Local State"),
+        r#"{"edge":{"sidebar":true}}"#,
+    )
+    .unwrap();
+    let err4 = inspect(
+        edge.path(),
+        BrowserName::Chrome,
+        None,
+        Some(135),
+        SettingsLayer::Run,
+    )
+    .unwrap_err();
+    assert_eq!(err4.code(), PROFILE_DIRECTORY_BROWSER_MISMATCH.name);
+    assert_eq!(err4.details().unwrap()["found"], "edge");
 }
 
 /// Covers: story:5-66, error:profile_directory_newer_than_browser
@@ -102,7 +132,6 @@ fn refuses_profile_written_by_newer_browser_version() {
         BrowserName::Chrome,
         None,
         Some(135),
-        None,
         SettingsLayer::Run,
     )
     .unwrap_err();
@@ -112,9 +141,9 @@ fn refuses_profile_written_by_newer_browser_version() {
     }
 }
 
-/// Covers: story:5-66, story:5-76, error:setting_locked
+/// Covers: story:5-66, story:5-76
 #[test]
-fn refuses_conflicting_browser_locale_and_accepts_clean_profile() {
+fn reads_profile_locale_and_rejects_traversal_in_chromium_profile() {
     let dir = tempfile::tempdir().unwrap();
     let default_dir = dir.path().join("Default");
     std::fs::create_dir_all(&default_dir).unwrap();
@@ -125,27 +154,25 @@ fn refuses_conflicting_browser_locale_and_accepts_clean_profile() {
     .unwrap();
     std::fs::write(dir.path().join("Last Version"), "135.0.0.0").unwrap();
 
-    let locked = inspect(
+    let traversal = inspect(
         dir.path(),
         BrowserName::Chrome,
-        None,
+        Some("../escape"),
         Some(135),
-        Some("en-US"),
         SettingsLayer::Run,
     )
     .unwrap_err();
-    assert_eq!(locked.code(), SETTING_LOCKED.name);
-    assert_eq!(locked.details().unwrap()["key"], "browser.locale");
+    assert_eq!(traversal.code(), "invalid_params");
 
     let ok = inspect(
         dir.path(),
         BrowserName::Chrome,
         Some("Default"),
         Some(135),
-        Some("fr-FR"),
         SettingsLayer::Run,
     )
     .unwrap();
     assert_eq!(ok.path, dir.path());
     assert_eq!(ok.chromium_profile.as_deref(), Some("Default"));
+    assert_eq!(ok.locale.as_deref(), Some("fr-FR"));
 }

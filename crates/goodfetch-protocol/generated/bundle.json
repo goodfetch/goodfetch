@@ -7096,6 +7096,26 @@
       ],
       "type": "object"
     },
+    "DomainCookieExpiry": {
+      "description": "Earliest persistent cookie expiry recorded for one domain of a Saved identity\n(ADR 0056, ADR 0092).",
+      "properties": {
+        "domain": {
+          "arrived_in": "0.1",
+          "description": "The normalized cookie domain (without leading `.`).",
+          "type": "string"
+        },
+        "earliest_expiry": {
+          "$ref": "#/$defs/PointInTime",
+          "arrived_in": "0.1",
+          "description": "The earliest persistent cookie expiry held for this domain."
+        }
+      },
+      "required": [
+        "domain",
+        "earliest_expiry"
+      ],
+      "type": "object"
+    },
     "Download": {
       "additionalProperties": false,
       "description": "A download the engine checks against its digest.",
@@ -26633,6 +26653,14 @@
           "$ref": "#/$defs/PointInTime",
           "arrived_in": "0.1",
           "description": "When the Saved identity was first created."
+        },
+        "domain_expiries": {
+          "arrived_in": "0.1",
+          "description": "Earliest persistent cookie expiry per domain, sorted by domain (ADR 0056, ADR 0092).",
+          "items": {
+            "$ref": "#/$defs/DomainCookieExpiry"
+          },
+          "type": "array"
         },
         "domains": {
           "arrived_in": "0.1",

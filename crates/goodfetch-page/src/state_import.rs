@@ -18,7 +18,7 @@ use serde_json::Value;
 pub(crate) const MAX_STATE_FILE_BYTES: usize = 32 * 1024 * 1024;
 
 /// A parsed cookie independent of CDP wire types.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct ImportedCookie {
     pub(crate) name: String,
     pub(crate) value: String,
@@ -30,9 +30,24 @@ pub(crate) struct ImportedCookie {
     pub(crate) same_site: Option<SameSite>,
 }
 
+impl fmt::Debug for ImportedCookie {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImportedCookie")
+            .field("name", &self.name)
+            .field("value", &"[REDACTED]")
+            .field("domain", &self.domain)
+            .field("path", &self.path)
+            .field("expires", &self.expires)
+            .field("http_only", &self.http_only)
+            .field("secure", &self.secure)
+            .field("same_site", &self.same_site)
+            .finish()
+    }
+}
+
 /// One origin's imported client-side storage from `storageState` or a
 /// `session-export` bundle.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct ImportedOrigin {
     pub(crate) origin: String,
     pub(crate) local_storage: Vec<(String, String)>,
@@ -42,11 +57,37 @@ pub(crate) struct ImportedOrigin {
     pub(crate) opfs: Option<Value>,
 }
 
+impl fmt::Debug for ImportedOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImportedOrigin")
+            .field("origin", &self.origin)
+            .field("local_storage_count", &self.local_storage.len())
+            .field("has_indexed_db", &self.indexed_db.is_some())
+            .field("has_opfs", &self.opfs.is_some())
+            .finish()
+    }
+}
+
 /// Cookies and per-origin storage parsed from a `state_file` or `cookie_header`.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct ImportedState {
     pub(crate) cookies: Vec<ImportedCookie>,
     pub(crate) origins: Vec<ImportedOrigin>,
+    /// Playwright 1.64 `virtualAuthenticators` array, when present.
+    pub(crate) virtual_authenticators: Option<Value>,
+}
+
+impl fmt::Debug for ImportedState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImportedState")
+            .field("cookie_count", &self.cookies.len())
+            .field("origin_count", &self.origins.len())
+            .field(
+                "has_virtual_authenticators",
+                &self.virtual_authenticators.is_some(),
+            )
+            .finish()
+    }
 }
 
 /// Why a state file or `Cookie` header could not be parsed.
@@ -123,13 +164,9 @@ struct StorageStateFile {
     cookies: Vec<JsonCookie>,
     #[serde(default)]
     origins: Vec<StorageOrigin>,
-    /// Playwright 1.64 virtual-authenticator credentials, accepted so files
-    /// carrying them parse cleanly.
+    /// Playwright 1.64 virtual-authenticator credentials, preserved through
+    /// carry-over and CDP `WebAuthn` restoration (ADR 0056; ticket #735).
     #[serde(default)]
-    #[expect(
-        dead_code,
-        reason = "accepted from Playwright 1.64 storageState schema"
-    )]
     virtual_authenticators: Option<Value>,
 }
 
@@ -187,7 +224,11 @@ pub(crate) fn parse_storage_state(bytes: &[u8]) -> Result<ImportedState, ImportE
             opfs: o.opfs.filter(|v| !v.is_null()),
         })
         .collect();
-    Ok(ImportedState { cookies, origins })
+    Ok(ImportedState {
+        cookies,
+        origins,
+        virtual_authenticators: parsed.virtual_authenticators.filter(|v| !v.is_null()),
+    })
 }
 
 /// Parses a CDP `Network.Cookie` JSON array.
@@ -198,6 +239,7 @@ pub(crate) fn parse_cdp_cookies(bytes: &[u8]) -> Result<ImportedState, ImportErr
     Ok(ImportedState {
         cookies,
         origins: Vec::new(),
+        virtual_authenticators: None,
     })
 }
 
@@ -269,6 +311,7 @@ pub(crate) fn parse_cookies_txt(bytes: &[u8]) -> Result<ImportedState, ImportErr
     Ok(ImportedState {
         cookies,
         origins: Vec::new(),
+        virtual_authenticators: None,
     })
 }
 
@@ -287,7 +330,11 @@ pub(crate) fn from_session_export(export: SessionExport) -> ImportedState {
             } else {
                 c.path
             },
-            expires: c.expires.and_then(|e| u32::try_from(e).ok().map(f64::from)),
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "CDP cookie expiry is f64 Unix epoch seconds; f64 is exact for all practical timestamps well beyond 2106"
+            )]
+            expires: c.expires.filter(|&e| e > 0).map(|e| e as f64),
             http_only: c.http_only,
             secure: c.secure,
             same_site: c.same_site,
@@ -307,7 +354,11 @@ pub(crate) fn from_session_export(export: SessionExport) -> ImportedState {
             opfs: None,
         })
         .collect();
-    ImportedState { cookies, origins }
+    ImportedState {
+        cookies,
+        origins,
+        virtual_authenticators: None,
+    }
 }
 
 /// Parses a raw `Cookie:` header for a single `domain`.
@@ -350,7 +401,7 @@ pub(crate) fn parse_cookie_header(
             path: "/".to_owned(),
             expires: None,
             http_only: false,
-            secure: true,
+            secure: false,
             same_site: None,
         });
     }
@@ -362,6 +413,7 @@ pub(crate) fn parse_cookie_header(
     Ok(ImportedState {
         cookies,
         origins: Vec::new(),
+        virtual_authenticators: None,
     })
 }
 
@@ -389,7 +441,11 @@ pub(crate) fn filter_domains(state: ImportedState, domains: &[String]) -> Import
                 .is_some_and(|host| secrets::allowed(&host, domains))
         })
         .collect();
-    ImportedState { cookies, origins }
+    ImportedState {
+        cookies,
+        origins,
+        virtual_authenticators: state.virtual_authenticators,
+    }
 }
 
 /// Fuzz target entry point for Playwright `storageState` JSON (ADR 0067).

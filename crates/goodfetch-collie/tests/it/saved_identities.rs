@@ -69,7 +69,7 @@ fn real_browser_save_and_reuse_preserves_login_cookie_ua_and_language_with_zero_
         "page.evaluate",
         &json!({
             "page_id": p1.page_id,
-            "function": "(tok) => { document.cookie = 'canary_sid=' + tok + '; Path=/; SameSite=Lax'; localStorage.setItem('canary_ls', tok); return true; }",
+            "function": "(tok) => { document.cookie = 'canary_sid=' + tok + '; Path=/; Max-Age=86400; SameSite=Lax'; localStorage.setItem('canary_ls', tok); return true; }",
             "arg": login_mark,
         }),
     );
@@ -99,6 +99,15 @@ fn real_browser_save_and_reuse_preserves_login_cookie_ua_and_language_with_zero_
     assert_eq!(
         listed["result"]["identities"][0]["timezone_id"], "Europe/Paris",
         "{listed}"
+    );
+    let expiries = listed["result"]["identities"][0]["domain_expiries"]
+        .as_array()
+        .expect("domain_expiries array present for persistent cookie");
+    assert!(
+        expiries
+            .iter()
+            .any(|e| e["domain"] == "scope.test" && e["earliest_expiry"].is_string()),
+        "expected earliest cookie expiry for scope.test: {listed}"
     );
     let _ = engine1.ask(8, "run.finish", &json!({ "run_id": "save-browser-1" }));
     assert!(engine1.finish().1);

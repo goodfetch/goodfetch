@@ -103,6 +103,16 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The browser is already borrowed by another live Run; wait for that Run to finish or import cookies via `installed_browser` or `state_file` (ADR 0056).",
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "browser_borrowed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The Browser host the engine reached is of a version this engine cannot drive. Upgrade the Browser host, which either Product's executable runs as its `browser-host` command.",
       "exit_code": 12,
       "group": "unavailable",

@@ -2132,6 +2132,7 @@ pub const ENTRIES: Entries = Entries {
         session::SESSION_NOT_SAVABLE,
         session::REMOTE_DEBUGGING_DISABLED_BY_POLICY,
         session::RUNNING_BROWSER_UNSUPPORTED,
+        session::BROWSER_BORROWED,
         session::DOMAIN_NOT_ALLOWED,
         cdp_session::CDP_COMMAND_REFUSED,
         lend::SESSION_RESERVED,

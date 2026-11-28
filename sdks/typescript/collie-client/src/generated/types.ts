@@ -4733,6 +4733,23 @@ export interface DialogHandled {}
  */
 export interface DialogsEnded {}
 /**
+ * Earliest persistent cookie expiry recorded for one domain of a Saved identity
+ * (ADR 0056, ADR 0092).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "DomainCookieExpiry".
+ */
+export interface DomainCookieExpiry {
+  /**
+   * The normalized cookie domain (without leading `.`).
+   */
+  domain: string;
+  /**
+   * The earliest persistent cookie expiry held for this domain.
+   */
+  earliestExpiry: PointInTime;
+}
+/**
  * What `browser_cache.download_progress` reports.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -6117,6 +6134,10 @@ export interface SavedIdentityInfo {
    * When the Saved identity was first created.
    */
   createdAt: PointInTime;
+  /**
+   * Earliest persistent cookie expiry per domain, sorted by domain (ADR 0056, ADR 0092).
+   */
+  domainExpiries?: DomainCookieExpiry[];
   /**
    * The distinct cookie and storage domains held (never secret values).
    */

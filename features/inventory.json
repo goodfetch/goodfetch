@@ -1573,6 +1573,17 @@
       ]
     },
     {
+      "id": "error:browser_borrowed",
+      "kind": "error",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:browser_host_outdated",
       "kind": "error",
       "area": 5,

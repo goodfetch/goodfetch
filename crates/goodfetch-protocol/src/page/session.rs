@@ -331,6 +331,30 @@ pub const RUNNING_BROWSER_UNSUPPORTED: ErrorCodeDefinition = ErrorCodeDefinition
     arrived_in: ARRIVED_IN,
 };
 
+/// What `browser_borrowed` details (ADR 0056; ticket #742).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BrowserBorrowedDetails {
+    /// The browser endpoint or profile identifier already borrowed by another Run.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub target: String,
+    /// The `session.source` kind that attempted to borrow it (`running_browser`, `cdp_url`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub source: String,
+    /// Suggested fix.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub fix: String,
+}
+
+/// `browser_borrowed`.
+pub const BROWSER_BORROWED: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "browser_borrowed",
+    description: "The browser is already borrowed by another live Run; wait for that Run to finish or import cookies via `installed_browser` or `state_file` (ADR 0056).",
+    group: ErrorGroup::Refused,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// What `domain_not_allowed` details (ADRs 0056 and 0092; tickets #745 and #746).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct DomainNotAllowedDetails {

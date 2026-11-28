@@ -10,6 +10,11 @@
 //! Probes `Network.enableDeviceBoundSessions` to detect and exclude refreshed
 //! cookies belonging to Device Bound Session Credentials (DBSC), warning that
 //! such a login works only in its own browser.
+//!
+//! Size: Chromium-family CDP profile import is one concern (executable
+//! discovery, short-lived reader launch, DBSC probe, cookie/localStorage/IDB
+//! extraction, and origin filtering share the same CDP session and timeout
+//! helpers).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -108,18 +113,111 @@ pub(crate) const fn browser_family_label(browser: BrowserName) -> &'static str {
     }
 }
 
-/// Returns the running browser family label for a Goodfetch-launched Chromium
-/// build (Chrome for Testing on Linux x64 / macOS / Windows is `"chrome"`;
-/// distribution Chromium on Linux musl / arm64 is `"chromium"`).
-pub(crate) const fn default_running_browser_family() -> &'static str {
-    if cfg!(all(
-        target_os = "linux",
-        any(target_env = "musl", target_arch = "aarch64")
-    )) {
-        "chromium"
-    } else {
-        "chrome"
+/// Returns the running browser family label for the engine's default launched
+/// Chromium build based on `pins` and the current platform (`"chrome"` when
+/// launching pinned Chrome for Testing; `"chromium"` when launching
+/// distribution Chromium on Linux musl / arm64, ADR 0056).
+pub(crate) fn running_browser_family(
+    pins: &[goodfetch_engine::browser_cache::PinnedArtifact],
+) -> &'static str {
+    use goodfetch_engine::browser_cache::{BrowserChoice, BrowserSource, Platform, browser_source};
+    use goodfetch_protocol::browser_cache::ArtifactKind;
+    match browser_source(
+        Platform::current(),
+        &BrowserChoice::Default,
+        &std::collections::BTreeMap::new(),
+    ) {
+        BrowserSource::Pinned { name, platform, .. }
+            if pins.iter().any(|artifact| {
+                artifact.id.kind == ArtifactKind::Browser
+                    && artifact.id.name == name
+                    && (artifact.platform.is_none() || artifact.platform == Some(platform))
+            }) =>
+        {
+            "chrome"
+        }
+        _ => "chromium",
     }
+}
+
+/// Returns the major version of the browser that would launch for `browser`
+/// (from pinned Chrome for Testing for `Chromium` or scripted launches, or by
+/// running `<exe> --version` on the installed browser for `Chrome`/`Edge`/`Brave`,
+/// ADR 0056; ticket #737). Runs on a blocking thread.
+pub(crate) fn profile_browser_major(
+    pins: &[goodfetch_engine::browser_cache::PinnedArtifact],
+    launcher: &Launcher,
+    browser: BrowserName,
+) -> Option<u32> {
+    use goodfetch_engine::browser_cache::{BrowserChoice, BrowserSource, Platform, browser_source};
+    use goodfetch_protocol::browser_cache::ArtifactKind;
+    if matches!(
+        browser,
+        BrowserName::Chrome | BrowserName::Edge | BrowserName::Brave
+    ) && !matches!(launcher, Launcher::Scripted(_))
+    {
+        let exe = resolve_installed_executable(browser).ok()?;
+        return read_executable_major_version(&exe);
+    }
+    match browser_source(
+        Platform::current(),
+        &BrowserChoice::Default,
+        &std::collections::BTreeMap::new(),
+    ) {
+        BrowserSource::Pinned { name, platform, .. } => {
+            let pinned = pins.iter().find(|artifact| {
+                artifact.id.kind == ArtifactKind::Browser
+                    && artifact.id.name == name
+                    && (artifact.platform.is_none() || artifact.platform == Some(platform))
+            })?;
+            pinned.id.build.split('.').next()?.parse::<u32>().ok()
+        }
+        BrowserSource::Installed { candidates, .. } => {
+            let exe = candidates.into_iter().find(|p| p.is_file())?;
+            read_executable_major_version(&exe)
+        }
+    }
+}
+
+/// Resolves the first existing installed browser executable for `browser`, or
+/// returns `browser_not_installed` (ADR 0056). Runs on a blocking thread.
+pub(crate) fn resolve_installed_executable(browser: BrowserName) -> Result<PathBuf, CallError> {
+    let candidates = candidate_executables(browser);
+    candidates
+        .iter()
+        .find(|p| p.is_file())
+        .cloned()
+        .ok_or_else(|| missing_browser_error(browser, &candidates))
+}
+
+/// Reads the major version number of a Chromium-family executable by invoking
+/// `<executable> --version` on a blocking thread.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "invokes `<browser> --version` synchronously inside a blocking task"
+)]
+pub(crate) fn read_executable_major_version(executable: &Path) -> Option<u32> {
+    let output = std::process::Command::new(executable)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_major_from_version_output(&text)
+}
+
+fn parse_major_from_version_output(text: &str) -> Option<u32> {
+    for token in text.split_whitespace() {
+        let mut parts = token.split('.');
+        if let (Some(major_str), Some(_minor)) = (parts.next(), parts.next())
+            && let Ok(major) = major_str.parse::<u32>()
+            && major > 0
+        {
+            return Some(major);
+        }
+    }
+    None
 }
 
 /// Returns an [`ImportWarning`] when the running browser family differs from
@@ -282,7 +380,6 @@ async fn prepare_source(
                 browser,
                 chromium_profile.as_deref(),
                 None,
-                None,
                 layer,
             )?;
             let locale =
@@ -391,7 +488,14 @@ async fn read_over_cdp(
             .await;
     }
 
-    let state = filter_domains(ImportedState { cookies, origins }, domains);
+    let state = filter_domains(
+        ImportedState {
+            cookies,
+            origins,
+            virtual_authenticators: None,
+        },
+        domains,
+    );
     Ok((state, warnings))
 }
 
@@ -599,7 +703,9 @@ fn is_device_bound_cookie(
             let path_matches = craving.path.is_empty()
                 || craving.path == "/"
                 || cookie.path == craving.path
-                || cookie.path.starts_with(&craving.path);
+                || (cookie.path.starts_with(&craving.path)
+                    && (craving.path.ends_with('/')
+                        || cookie.path.as_bytes().get(craving.path.len()) == Some(&b'/')));
             if domain_matches && path_matches {
                 return true;
             }
@@ -778,18 +884,24 @@ async fn read_indexed_db(
         for store in db.database_with_object_stores.object_stores {
             let records =
                 read_idb_store(connection, session, origin, &database_name, &store.name).await;
-            let key_path = match store.key_path.r#type {
-                indexed_db::KeyPathType::String => store.key_path.string.map(Value::String),
-                indexed_db::KeyPathType::Array => store
-                    .key_path
-                    .array
-                    .map(|arr| Value::Array(arr.into_iter().map(Value::String).collect())),
-                indexed_db::KeyPathType::Null | indexed_db::KeyPathType::Unlisted => None,
-            };
+            let key_path = encode_idb_key_path(&store.key_path);
+            let indexes: Vec<Value> = store
+                .indexes
+                .iter()
+                .map(|index| {
+                    json!({
+                        "name": index.name,
+                        "keyPath": encode_idb_key_path(&index.key_path),
+                        "unique": index.unique,
+                        "multiEntry": index.multi_entry,
+                    })
+                })
+                .collect();
             stores.push(json!({
                 "name": store.name,
                 "autoIncrement": store.auto_increment,
                 "keyPath": key_path,
+                "indexes": indexes,
                 "records": records,
             }));
         }
@@ -803,6 +915,17 @@ async fn read_indexed_db(
         None
     } else {
         Some(Value::Array(databases))
+    }
+}
+
+fn encode_idb_key_path(key_path: &indexed_db::KeyPath) -> Option<Value> {
+    match key_path.r#type {
+        indexed_db::KeyPathType::String => key_path.string.clone().map(Value::String),
+        indexed_db::KeyPathType::Array => key_path
+            .array
+            .as_ref()
+            .map(|arr| Value::Array(arr.iter().cloned().map(Value::String).collect())),
+        indexed_db::KeyPathType::Null | indexed_db::KeyPathType::Unlisted => None,
     }
 }
 
@@ -838,10 +961,13 @@ async fn read_idb_store(
         };
         let count = page.object_store_data_entries.len();
         for entry in page.object_store_data_entries {
+            let key = resolve_remote_object(connection, session, &entry.key).await;
+            let primary_key = resolve_remote_object(connection, session, &entry.primary_key).await;
+            let value = resolve_remote_object(connection, session, &entry.value).await;
             records.push(json!({
-                "key": remote_object_value(&entry.key),
-                "primaryKey": remote_object_value(&entry.primary_key),
-                "value": remote_object_value(&entry.value),
+                "key": key,
+                "primaryKey": primary_key,
+                "value": value,
             }));
         }
         if !page.has_more || count == 0 {
@@ -852,9 +978,50 @@ async fn read_idb_store(
     records
 }
 
-fn remote_object_value(object: &runtime::RemoteObject) -> Value {
+async fn resolve_remote_object(
+    connection: &Connection,
+    session: &TargetSession,
+    object: &runtime::RemoteObject,
+) -> Value {
     if let Some(value) = &object.value {
         return value.clone();
+    }
+    if let Some(object_id) = &object.object_id {
+        let resolved = connection
+            .send(
+                Some(session),
+                &runtime::CallFunctionOnParams {
+                    function_declaration: "function() { return this; }".to_owned(),
+                    object_id: Some(object_id.clone()),
+                    arguments: None,
+                    silent: Some(true),
+                    return_by_value: Some(true),
+                    generate_preview: Some(false),
+                    user_gesture: None,
+                    await_promise: Some(false),
+                    execution_context_id: None,
+                    object_group: None,
+                    throw_on_side_effect: None,
+                    unique_context_id: None,
+                    serialization_options: None,
+                },
+                CDP_TIMEOUT,
+            )
+            .await
+            .ok()
+            .and_then(|res| res.result.value);
+        let _ = connection
+            .send(
+                Some(session),
+                &runtime::ReleaseObjectParams {
+                    object_id: object_id.clone(),
+                },
+                CDP_TIMEOUT,
+            )
+            .await;
+        if let Some(value) = resolved {
+            return value;
+        }
     }
     if let Some(unserializable) = &object.unserializable_value {
         return Value::String(unserializable.clone());

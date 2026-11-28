@@ -692,25 +692,29 @@ fn print_info(info: &SavedIdentityInfo, human: &Human) {
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "CLI command writes its `--out` file synchronously before exiting"
+    reason = "CLI command writes its `--out` file atomically before exiting (ADR 0116)"
 )]
 fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).truncate(true).write(true);
+    let parent = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => {
+            std::fs::create_dir_all(dir)?;
+            dir
+        }
+        _ => std::path::Path::new("."),
+    };
+    let mut temp = tempfile::Builder::new()
+        .prefix(".goodfetch-export-")
+        .tempfile_in(parent)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+        use std::os::unix::fs::PermissionsExt as _;
+        temp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    let mut file = options.open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|error| error.error)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;

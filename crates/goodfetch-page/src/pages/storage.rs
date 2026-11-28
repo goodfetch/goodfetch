@@ -181,12 +181,12 @@ async fn page_web_storage(
         })
         .await?;
     if let Some(bounds) = pages.sessions.source_domains_of(&page.session)? {
-        let href = page.driver.current_location_href().await?;
+        let href = crate::page_reads::document_url(&crate::cdp::CdpPage::of(&page.driver)).await?;
         bounds
             .check_url(&href)
             .map_err(|domain| bounds.refused_error(&domain, Some(&href)))?;
     }
-    let result = page.driver.web_storage(is_local, &params.action).await?;
+    let result = run_web_storage(&page.driver, is_local, &params.action).await?;
     if is_local
         && matches!(
             params.action,
@@ -198,6 +198,70 @@ async fn page_web_storage(
         pages.sessions.persist_page_state(&page).await;
     }
     Ok(result)
+}
+
+/// Runs a `WebStorage` action on `window.localStorage` (`is_local: true`) or
+/// `window.sessionStorage` (`is_local: false`) in the guard's isolated world,
+/// without enabling `Runtime` (ADRs 0019 and 0092; ticket #746).
+async fn run_web_storage(
+    driver: &crate::cdp::driver::PageDriver,
+    is_local: bool,
+    action: &WebStorageAction,
+) -> Result<PageStorageResult, CallError> {
+    const WEB_STORAGE_OP: &str = r#"(arg) => {
+        const store = arg.isLocal ? window.localStorage : window.sessionStorage;
+        switch (arg.op) {
+            case "items": {
+                const out = {};
+                for (let i = 0; i < store.length; i += 1) {
+                    const key = store.key(i);
+                    if (key !== null) out[key] = store.getItem(key) ?? "";
+                }
+                return { kind: "items", items: out };
+            }
+            case "get_item":
+                return { kind: "item", value: store.getItem(arg.key) };
+            case "set_item":
+                store.setItem(arg.key, arg.value);
+                return { kind: "updated" };
+            case "remove_item":
+                store.removeItem(arg.key);
+                return { kind: "updated" };
+            case "clear":
+                store.clear();
+                return { kind: "updated" };
+            default:
+                throw new Error("unknown storage op");
+        }
+    }"#;
+    let payload = match action {
+        WebStorageAction::Items => serde_json::json!({ "isLocal": is_local, "op": "items" }),
+        WebStorageAction::GetItem { key } => {
+            serde_json::json!({ "isLocal": is_local, "op": "get_item", "key": key })
+        }
+        WebStorageAction::SetItem { key, value } => {
+            serde_json::json!({ "isLocal": is_local, "op": "set_item", "key": key, "value": value })
+        }
+        WebStorageAction::RemoveItem { key } => {
+            serde_json::json!({ "isLocal": is_local, "op": "remove_item", "key": key })
+        }
+        WebStorageAction::Clear => serde_json::json!({ "isLocal": is_local, "op": "clear" }),
+    };
+    let operation = if is_local {
+        "page.local_storage"
+    } else {
+        "page.session_storage"
+    };
+    let value = crate::page_reads::Reads::of(crate::cdp::CdpPage::of(driver))
+        .in_page(WEB_STORAGE_OP, payload, operation)
+        .await?
+        .unwrap_or(serde_json::Value::Null);
+    serde_json::from_value(value).map_err(|error| {
+        CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!("unexpected web storage result: {error}"),
+        )
+    })
 }
 
 fn validate_new_cookie(

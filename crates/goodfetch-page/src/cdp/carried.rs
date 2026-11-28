@@ -1,0 +1,336 @@
+//! Carried Session state (cookies and origin storage) across browser recycles,
+//! state imports, run-state persistence, and `session-export` bundles (ADRs
+//! 0015, 0040, 0056, 0092, 0102).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use goodfetch_cdp::generated::network;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// A Session's cookies and storage, taken from one browser for the next,
+/// imported from a `state_file` / `cookie_header` (ADR 0056), or kept sealed
+/// in run state for a resumed Run (ADRs 0040, 0092, 0102).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Carried {
+    cookies: Vec<network::CookieParam>,
+    /// Each origin's `localStorage` items, in their order.
+    storage: Vec<(String, Vec<(String, String)>)>,
+    /// Each origin's `IndexedDB` databases (Playwright 1.64 `storageState`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    indexed_db: Vec<(String, Value)>,
+    /// Each origin's OPFS files (Playwright 1.64 `storageState`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    opfs: Vec<(String, Value)>,
+}
+
+impl Carried {
+    /// Builds [`Carried`] from cookies and `localStorage` captured from a live
+    /// browser context.
+    pub(super) fn from_captured(
+        cookies: Vec<network::CookieParam>,
+        storage: Vec<(String, Vec<(String, String)>)>,
+    ) -> Self {
+        Self {
+            cookies,
+            storage,
+            indexed_db: Vec::new(),
+            opfs: Vec::new(),
+        }
+    }
+
+    pub(super) fn cookies(&self) -> &[network::CookieParam] {
+        &self.cookies
+    }
+
+    pub(super) fn storage(&self) -> &[(String, Vec<(String, String)>)] {
+        &self.storage
+    }
+
+    pub(super) fn indexed_db(&self) -> &[(String, Value)] {
+        &self.indexed_db
+    }
+
+    pub(super) fn opfs(&self) -> &[(String, Value)] {
+        &self.opfs
+    }
+
+    /// Builds [`Carried`] from an [`ImportedState`](crate::state_import::ImportedState).
+    pub(crate) fn from_imported(imported: crate::state_import::ImportedState) -> Self {
+        use goodfetch_protocol::session_export::SameSite;
+        let cookies = imported
+            .cookies
+            .into_iter()
+            .map(|cookie| network::CookieParam {
+                name: cookie.name,
+                value: cookie.value,
+                url: None,
+                domain: Some(cookie.domain),
+                path: Some(cookie.path),
+                secure: Some(cookie.secure),
+                http_only: Some(cookie.http_only),
+                same_site: cookie.same_site.map(|same_site| match same_site {
+                    SameSite::Strict => network::CookieSameSite::Strict,
+                    SameSite::Lax => network::CookieSameSite::Lax,
+                    SameSite::None => network::CookieSameSite::None,
+                }),
+                expires: cookie.expires,
+                priority: None,
+                source_scheme: None,
+                source_port: None,
+                partition_key: None,
+            })
+            .collect();
+        let mut storage = Vec::new();
+        let mut indexed_db = Vec::new();
+        let mut opfs = Vec::new();
+        for origin in imported.origins {
+            if !origin.local_storage.is_empty() {
+                storage.push((origin.origin.clone(), origin.local_storage));
+            }
+            if let Some(idb) = origin.indexed_db {
+                indexed_db.push((origin.origin.clone(), idb));
+            }
+            if let Some(files) = origin.opfs {
+                opfs.push((origin.origin, files));
+            }
+        }
+        Self {
+            cookies,
+            storage,
+            indexed_db,
+            opfs,
+        }
+    }
+
+    /// Whether no cookies, `localStorage`, `IndexedDB` or OPFS entries are carried.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.cookies.is_empty()
+            && self.storage.is_empty()
+            && self.indexed_db.is_empty()
+            && self.opfs.is_empty()
+    }
+
+    /// Encodes the carried state as JSON bytes for sealing in run state.
+    pub(crate) fn to_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
+        serde_json::to_vec(self)
+    }
+
+    /// Decodes carried state opened from run state.
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        serde_json::from_slice(bytes)
+    }
+
+    /// The origins whose storage entries this state carries.
+    pub(crate) fn origins(&self) -> impl Iterator<Item = String> + '_ {
+        self.storage
+            .iter()
+            .map(|(origin, _)| origin.clone())
+            .chain(self.indexed_db.iter().map(|(origin, _)| origin.clone()))
+            .chain(self.opfs.iter().map(|(origin, _)| origin.clone()))
+    }
+
+    /// The carried `localStorage` entries keyed by origin, for merging
+    /// updates from a resumed Session's pages.
+    pub(crate) fn storage_map(&self) -> BTreeMap<String, Vec<(String, String)>> {
+        self.storage.iter().cloned().collect()
+    }
+
+    /// Preserves any `indexedDB` or `opfs` entries from `prior` when saving a
+    /// Session that was seeded from an import carrying them.
+    pub(crate) fn inherit_extra_storage_from(&mut self, prior: &Self) {
+        if self.indexed_db.is_empty() && !prior.indexed_db.is_empty() {
+            self.indexed_db.clone_from(&prior.indexed_db);
+        }
+        if self.opfs.is_empty() && !prior.opfs.is_empty() {
+            self.opfs.clone_from(&prior.opfs);
+        }
+    }
+
+    /// Number of stored cookies and origins.
+    pub(crate) fn counts(&self) -> (u64, u64) {
+        let mut origins: BTreeSet<&str> = BTreeSet::new();
+        for (origin, _) in &self.storage {
+            origins.insert(origin.as_str());
+        }
+        for (origin, _) in &self.indexed_db {
+            origins.insert(origin.as_str());
+        }
+        for (origin, _) in &self.opfs {
+            origins.insert(origin.as_str());
+        }
+        (self.cookies.len() as u64, origins.len() as u64)
+    }
+
+    /// Distinct non-secret domains held by cookies and storage origins.
+    pub(crate) fn domains(&self) -> BTreeSet<String> {
+        let mut domains = BTreeSet::new();
+        for cookie in &self.cookies {
+            if let Some(domain) = &cookie.domain {
+                let normalized = domain.trim_start_matches('.').to_ascii_lowercase();
+                if !normalized.is_empty() {
+                    domains.insert(normalized);
+                }
+            }
+        }
+        for origin in self.origins() {
+            if let Ok(parsed) = url::Url::parse(&origin)
+                && let Some(host) = parsed.host_str()
+            {
+                domains.insert(host.to_ascii_lowercase());
+            }
+        }
+        domains
+    }
+
+    /// Drops cookies and storage belonging to any domain in `excluded`
+    /// (matched by exact host or subdomain suffix, ADR 0048; ticket #2380).
+    pub(crate) fn drop_domains(&mut self, excluded: &BTreeSet<String>) {
+        if excluded.is_empty() {
+            return;
+        }
+        let matches_excluded = |host: &str| {
+            let h = host.trim_start_matches('.').to_ascii_lowercase();
+            excluded.iter().any(|ex| {
+                h == *ex
+                    || (h.len() > ex.len()
+                        && h.ends_with(ex.as_str())
+                        && h.as_bytes()[h.len() - ex.len() - 1] == b'.')
+            })
+        };
+        let origin_excluded = |origin: &str| {
+            url::Url::parse(origin)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .is_some_and(|h| matches_excluded(&h))
+        };
+        self.cookies
+            .retain(|c| !c.domain.as_deref().is_some_and(matches_excluded));
+        self.storage.retain(|(origin, _)| !origin_excluded(origin));
+        self.indexed_db
+            .retain(|(origin, _)| !origin_excluded(origin));
+        self.opfs.retain(|(origin, _)| !origin_excluded(origin));
+    }
+
+    /// Converts this carried state into a `session-export` document (ADR 0015)
+    /// carrying optional Saved identity metadata.
+    pub(crate) fn to_session_export(
+        &self,
+        identity: Option<goodfetch_protocol::session_export::ExportedIdentity>,
+    ) -> goodfetch_protocol::session_export::SessionExport {
+        use goodfetch_protocol::formats::SESSION_EXPORT;
+        use goodfetch_protocol::session_export::{
+            ExportedCookie, ExportedOrigin, SameSite, SessionExport, SessionValue, StorageItem,
+        };
+        let cookies = self
+            .cookies
+            .iter()
+            .map(|cookie| ExportedCookie {
+                name: cookie.name.clone(),
+                value: SessionValue::new(cookie.value.clone()),
+                domain: cookie.domain.clone().unwrap_or_default(),
+                path: cookie.path.clone().unwrap_or_else(|| "/".to_owned()),
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "Unix epoch seconds fit comfortably in i64"
+                )]
+                expires: cookie.expires.map(|value| value as i64),
+                http_only: cookie.http_only.unwrap_or(false),
+                secure: cookie.secure.unwrap_or(false),
+                same_site: cookie.same_site.and_then(|same_site| match same_site {
+                    network::CookieSameSite::Strict => Some(SameSite::Strict),
+                    network::CookieSameSite::Lax => Some(SameSite::Lax),
+                    network::CookieSameSite::None => Some(SameSite::None),
+                    network::CookieSameSite::Unlisted => None,
+                }),
+            })
+            .collect();
+        let origins = self
+            .storage
+            .iter()
+            .map(|(origin, items)| ExportedOrigin {
+                origin: origin.clone(),
+                local_storage: items
+                    .iter()
+                    .map(|(name, value)| StorageItem {
+                        name: name.clone(),
+                        value: SessionValue::new(value.clone()),
+                    })
+                    .collect(),
+                session_storage: Vec::new(),
+            })
+            .collect();
+        SessionExport {
+            format_version: SESSION_EXPORT.version,
+            cookies,
+            origins,
+            identity,
+        }
+    }
+
+    /// Serializes this carried state as clear-text Playwright 1.64 `storageState`
+    /// JSON (cookies, `localStorage`, `indexedDB`, `opfs`, ADR 0056).
+    pub(crate) fn to_storage_state_json(&self) -> Result<String, serde_json::Error> {
+        let cookies: Vec<Value> = self
+            .cookies
+            .iter()
+            .map(|cookie| {
+                let same_site = match cookie.same_site {
+                    Some(network::CookieSameSite::Strict) => "Strict",
+                    Some(network::CookieSameSite::None) => "None",
+                    Some(network::CookieSameSite::Lax | network::CookieSameSite::Unlisted)
+                    | None => "Lax",
+                };
+                json!({
+                    "name": cookie.name,
+                    "value": cookie.value,
+                    "domain": cookie.domain.as_deref().unwrap_or(""),
+                    "path": cookie.path.as_deref().unwrap_or("/"),
+                    "expires": cookie.expires.unwrap_or(-1.0),
+                    "httpOnly": cookie.http_only.unwrap_or(false),
+                    "secure": cookie.secure.unwrap_or(false),
+                    "sameSite": same_site,
+                })
+            })
+            .collect();
+        let mut by_origin: BTreeMap<String, serde_json::Map<String, Value>> = BTreeMap::new();
+        for (origin, items) in &self.storage {
+            let entry = by_origin.entry(origin.clone()).or_default();
+            entry.insert("origin".to_owned(), json!(origin));
+            entry.insert(
+                "localStorage".to_owned(),
+                Value::Array(
+                    items
+                        .iter()
+                        .map(|(name, value)| json!({ "name": name, "value": value }))
+                        .collect(),
+                ),
+            );
+        }
+        for (origin, idb) in &self.indexed_db {
+            let entry = by_origin.entry(origin.clone()).or_default();
+            entry
+                .entry("origin".to_owned())
+                .or_insert_with(|| json!(origin));
+            entry
+                .entry("localStorage".to_owned())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            entry.insert("indexedDB".to_owned(), idb.clone());
+        }
+        for (origin, opfs) in &self.opfs {
+            let entry = by_origin.entry(origin.clone()).or_default();
+            entry
+                .entry("origin".to_owned())
+                .or_insert_with(|| json!(origin));
+            entry
+                .entry("localStorage".to_owned())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            entry.insert("opfs".to_owned(), opfs.clone());
+        }
+        let origins: Vec<Value> = by_origin.into_values().map(Value::Object).collect();
+        serde_json::to_string_pretty(&json!({
+            "cookies": cookies,
+            "origins": origins,
+        }))
+    }
+}

@@ -118,7 +118,8 @@ use crate::approvals::{
 use crate::browser_run::BrowserRun;
 use crate::cdp::CREATE_TARGET;
 use crate::cdp::borrowed::{CdpUrl, resolve_of};
-use crate::cdp::driver::{Carried, PageDriver, SessionEgress, Visibility, counted_as_opening};
+use crate::cdp::carried::Carried;
+use crate::cdp::driver::{PageDriver, SessionEgress, Visibility, counted_as_opening};
 use crate::cdp::launch::{Launcher, Window};
 use crate::cdp::live_view::WatchedTabs;
 use crate::consent::Consent;
@@ -862,7 +863,7 @@ impl Sessions {
                 saved_state,
             });
             if carried.is_some() || open.is_profile_directory || open.borrowed_source.is_some() {
-                open.pages.login().mark_held();
+                open.pages.mark_login_held();
             }
             self.index.opened(&session, Arc::clone(&open));
             self.watch_session(session.clone(), &open);
@@ -1338,7 +1339,7 @@ impl Sessions {
                 saved_state: Arc::default(),
             });
             runs.borrowed_contexts.insert(browser_context_id, position);
-            open.pages.login().mark_held();
+            open.pages.mark_login_held();
             self.index.opened(&session, Arc::clone(&open));
             self.watch_session(session.clone(), &open);
             (position, session, life, open)
@@ -1614,7 +1615,7 @@ impl Sessions {
         should_delete: F,
     ) -> Result<(), CallError>
     where
-        F: Fn(&goodfetch_protocol::page::storage::Cookie) -> bool,
+        F: Fn(&goodfetch_protocol::page::storage::Cookie) -> bool + Sync,
     {
         let open = self
             .index
@@ -2246,7 +2247,7 @@ impl Sessions {
             let session = session_id(run.identity.id(), open.position);
             let open = Arc::new(open);
             if open.is_profile_directory || open.borrowed_source.is_some() {
-                open.pages.login().mark_held();
+                open.pages.mark_login_held();
             }
             self.index.opened(&session, Arc::clone(&open));
             self.watch_session(session, &open);

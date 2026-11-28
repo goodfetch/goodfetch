@@ -2532,8 +2532,8 @@ class WallKind(StrEnum):
 
 class WallMarker(BaseModel):
     """
-    The `wall` marker of a Record whose page was read past a Wall (ADR
-    0052), which Dataset queries and every Export format filter on.
+    The `wall` marker of a page read past a Wall (ADR 0052), which Dataset
+    queries and every Export format filter on.
     """
 
     model_config = ConfigDict(

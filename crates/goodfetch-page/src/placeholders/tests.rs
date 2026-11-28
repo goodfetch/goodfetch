@@ -88,14 +88,14 @@ fn other_code_guard_toggles_other_code_may_read_and_builds_refusal() {
     runtime().block_on(async {
         let (driver, _played, _served) = played_page();
 
-        assert!(!driver.other_code_may_read());
+        assert!(!driver.access_info().other_code_may_read);
         let guard = driver.attach_other_code();
-        assert!(driver.other_code_may_read());
+        assert!(driver.access_info().other_code_may_read);
         let nested = driver.attach_other_code();
         drop(guard);
-        assert!(driver.other_code_may_read());
+        assert!(driver.access_info().other_code_may_read);
         drop(nested);
-        assert!(!driver.other_code_may_read());
+        assert!(!driver.access_info().other_code_may_read);
 
         let refused = secret_input_refused(
             "pw".to_owned(),

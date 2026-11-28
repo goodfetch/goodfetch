@@ -55,7 +55,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::access_mode::{AccessMode, BrowserFamily};
 use crate::approvals::{ApprovalAction, ApprovalWait, Approvals, caller_actor_label};
-use crate::cdp::driver::Carried;
+use crate::cdp::carried::Carried;
 
 /// Maximum length of a Saved identity name.
 const MAX_NAME_LEN: usize = 128;

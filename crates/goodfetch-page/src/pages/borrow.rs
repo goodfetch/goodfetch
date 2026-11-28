@@ -75,11 +75,13 @@ impl Pages {
         let relay_ended = browser_owner.child_token();
         spawn_relay_pumps(&on, &context, &call_id, &relay_ended, outgoing, incoming);
 
-        let borrowed_browser = Arc::new(BorrowedBrowser::relayed(
+        let borrowed_browser = Arc::new(BorrowedBrowser::new(
             Arc::clone(&run),
-            browser_owner,
-            connection,
-            "client_browser".to_owned(),
+            crate::cdp::driver::BorrowedSource::Relayed {
+                owner: browser_owner,
+                connection,
+                label: "client_browser".to_owned(),
+            },
         ));
 
         let run_ended = run.identity.owner().child_token();

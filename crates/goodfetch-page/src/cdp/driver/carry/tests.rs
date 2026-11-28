@@ -71,6 +71,7 @@ fn a_capture_waits_for_a_watcher_behind_the_browsers_answer() {
             Played(browser.clone()),
             SessionEgress::default(),
             crate::emulation::SessionEmulation::default(),
+            None,
         );
         session_driver
             .context
@@ -176,13 +177,13 @@ fn a_storage_pages_commit_ends_alike_whichever_it_reads_first(
 /// emptiness accurately, and seed an `Origins` set with web origins alone.
 #[test]
 fn carried_state_round_trips_and_seeds_web_origins() {
-    use super::Carried;
+    use crate::cdp::carried::Carried;
     use goodfetch_cdp::generated::network;
 
     assert!(Carried::default().is_empty());
 
-    let carried = Carried {
-        cookies: vec![network::CookieParam {
+    let carried = Carried::from_captured(
+        vec![network::CookieParam {
             name: "mark".to_owned(),
             value: "token-1".to_owned(),
             url: None,
@@ -197,13 +198,11 @@ fn carried_state_round_trips_and_seeds_web_origins() {
             source_port: None,
             partition_key: None,
         }],
-        storage: vec![(
+        vec![(
             ORIGIN.to_owned(),
             vec![("mark".to_owned(), "token-1".to_owned())],
         )],
-        indexed_db: Vec::new(),
-        opfs: Vec::new(),
-    };
+    );
     assert!(!carried.is_empty());
 
     let bytes = carried.to_bytes().expect("carried state encodes");

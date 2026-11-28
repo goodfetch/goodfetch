@@ -287,7 +287,6 @@ impl Connection {
     /// # Cancel safety
     ///
     /// As [`Connection::send`].
-    #[tracing::instrument(name = "cdp_command", level = "trace", skip_all, fields(cdp.method = tracing::field::Empty))]
     pub async fn send_raw(
         &self,
         method: impl Into<Cow<'static, str>>,
@@ -295,8 +294,21 @@ impl Connection {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, Failure> {
-        let method = method.into();
-        tracing::Span::current().record("cdp.method", method.as_ref());
+        self.send_named(method.into(), session, params, timeout)
+            .await
+    }
+
+    /// [`Connection::send_raw`] once its method is named, so its span opens
+    /// with the method recorded (a layer reading a span's fields as it opens
+    /// sees it).
+    #[tracing::instrument(name = "cdp_command", level = "trace", skip_all, fields(cdp.method = method.as_ref()))]
+    async fn send_named(
+        &self,
+        method: Cow<'static, str>,
+        session: Option<&SessionId>,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, Failure> {
         let (request, mut waiting) = self.request(method.clone(), session, params);
         let sent = async {
             self.queue(request).await?;

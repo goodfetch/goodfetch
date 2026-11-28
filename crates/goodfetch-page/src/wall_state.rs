@@ -70,10 +70,16 @@ impl Default for RunWalls {
 }
 
 impl RunWalls {
-    /// Compiled generic Wall detection rules, built once when the Run starts.
-    #[must_use]
-    pub fn rules(&self) -> &WallRules {
-        &self.rules
+    /// The generic paywall overlay selectors of the Run's compiled Wall
+    /// detection rules.
+    pub(crate) fn paywall_selectors(&self) -> &[String] {
+        self.rules.paywall_selectors()
+    }
+
+    /// The generic ad-blocker-wall overlay selectors of the Run's compiled
+    /// Wall detection rules.
+    pub(crate) fn ad_blocker_wall_selectors(&self) -> &[String] {
+        self.rules.ad_blocker_wall_selectors()
     }
 
     /// Decides whether `url` on registrable `domain` in `session` may perform

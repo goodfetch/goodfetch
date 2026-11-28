@@ -9,9 +9,7 @@ field-leak goodfetch_clean_up_rules::removal::hosts::Host::generic
 field-leak goodfetch_clean_up_rules::removal::hosts::Host::index
 field-leak goodfetch_clean_up_rules::removal::hosts::Host::procedural
 field-leak goodfetch_clean_up_rules::removal::hosts::Host::rules
-field-leak goodfetch_clean_up_rules::removal::hosts::HostKey::on
 field-leak goodfetch_clean_up_rules::removal::hosts::HostKey::version
-field-leak goodfetch_clean_up_rules::rules::FilterLists::generic
 field-leak goodfetch_collie::executable::catalog_commands::Call::params
 field-leak goodfetch_collie::executable::engine_choice::ReadValues::receiver
 field-leak goodfetch_collie::executable::needs_you::list::List::rows
@@ -209,7 +207,6 @@ field-leak goodfetch_page::interception::Shared::answers
 field-leak goodfetch_page::interception::Shared::clean_up
 field-leak goodfetch_page::interception::Shared::hosts
 field-leak goodfetch_page::interception::Shared::served
-field-leak goodfetch_page::interception::lookups::Lookups::resolve
 field-leak goodfetch_page::interception::pipeline::Answering::answers
 field-leak goodfetch_page::interception::pipeline::PageContext::driver
 field-leak goodfetch_page::interception::pipeline::PageContext::permit

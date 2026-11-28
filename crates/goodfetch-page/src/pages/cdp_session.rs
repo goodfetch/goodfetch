@@ -227,7 +227,9 @@ impl Pages {
             .get(&params.cdp_session_id)
             .ok_or_else(|| cdp_session_closed(&params.cdp_session_id))?;
 
-        if let Some(reason) = refused_command(&params.method, open.page.driver.is_borrowed()) {
+        if let Some(reason) =
+            refused_command(&params.method, open.page.driver.access_info().borrowed)
+        {
             return Err(CallError::new(
                 &CDP_COMMAND_REFUSED,
                 format!("CDP command `{}` refused: {reason}", params.method),
@@ -250,7 +252,12 @@ impl Pages {
         let result = open
             .page
             .driver
-            .send_raw_cdp(params.method, arguments, &call)
+            .send_raw_cdp(
+                crate::cdp::driver::RawCdpTarget::Page,
+                params.method,
+                arguments,
+                &call,
+            )
             .await
             .map_err(|error| {
                 if check_lease(&open.page, &open.page_id).is_err() {

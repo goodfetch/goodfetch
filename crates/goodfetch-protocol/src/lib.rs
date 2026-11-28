@@ -84,4 +84,5 @@ pub mod storage;
 pub mod tls;
 pub mod usage;
 pub mod versions;
+pub mod wall;
 pub mod wire_name;

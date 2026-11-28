@@ -89,6 +89,7 @@
 //! | [`driver::cdp_response::whole_body`]: a paused response's whole body, after any content coding | `Fetch.getResponseBody` | none: Chromium only, as `network.getData` reads a body once it is collected, not while its response is held | none: Chromium only, as Playwright pauses no response |
 
 pub(crate) mod borrowed;
+pub(crate) mod carried;
 mod children;
 mod command_log;
 mod consent;

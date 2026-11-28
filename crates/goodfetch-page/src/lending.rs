@@ -4,7 +4,7 @@
 //! Opens a loopback WebSocket listener (binding port 0 and reporting its
 //! address, ADR 0059), validates `Host`, `Origin` and a per-attach header
 //! token on upgrade, and relays CDP commands through `goodfetch-cdp`'s single
-//! browser connection (`PageDriver::send_raw_cdp_on`), never a second socket
+//! browser connection (`PageDriver::send_raw_cdp`), never a second socket
 //! or pipe to the browser (ADR 0140).
 //!
 //! **Auto-attach mechanism (ADR 0089):** Chromium's browser-level
@@ -36,7 +36,7 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 use tokio_util::sync::CancellationToken;
 
-use crate::cdp::driver::PageDriver;
+use crate::cdp::driver::{PageDriver, RawCdpTarget};
 use crate::errors::Call;
 use crate::sessions::OpenPage;
 use crate::trace;
@@ -338,7 +338,7 @@ where
 {
     let (mut ws_tx, mut ws_rx) = ws.split();
     let driver = &page.driver;
-    let ctx_id = driver.browser_context_id().to_owned();
+    let ctx_id = driver.access_info().browser_context_id.to_owned();
     let lent_target_id = driver.main_frame().clone();
 
     let mut visible_targets: BTreeSet<String> = BTreeSet::new();
@@ -349,7 +349,7 @@ where
     let mut discover_targets = false;
     let mut auto_attach_browser = false;
 
-    let mut browser_events = driver.subscribe_raw_cdp(None);
+    let mut browser_events = driver.subscribe_raw_cdp(RawCdpTarget::Browser);
     let (event_tx, mut event_rx) = mpsc::channel::<SessionEventMsg>(256);
     let connection_stop = shutdown.child_token();
 
@@ -587,8 +587,8 @@ where
     };
     for sid in &runtime_enabled {
         let _ = driver
-            .send_raw_cdp_on(
-                Some(sid),
+            .send_raw_cdp(
+                RawCdpTarget::Session(sid),
                 "Runtime.disable".to_owned(),
                 json!({}),
                 &cleanup_call,
@@ -598,8 +598,8 @@ where
     // 2. Detach all client CDP sessions.
     for sid in client_sessions.keys() {
         let _ = driver
-            .send_raw_cdp_on(
-                None,
+            .send_raw_cdp(
+                RawCdpTarget::Browser,
                 "Target.detachFromTarget".to_owned(),
                 json!({ "sessionId": sid }),
                 &cleanup_call,
@@ -611,8 +611,8 @@ where
     for tid in &created_targets {
         if tid != &lent_target_id {
             let _ = driver
-                .send_raw_cdp_on(
-                    None,
+                .send_raw_cdp(
+                    RawCdpTarget::Browser,
                     "Target.closeTarget".to_owned(),
                     json!({ "targetId": tid }),
                     &cleanup_call,
@@ -675,7 +675,7 @@ where
         }
         "Target.getTargets" => {
             match driver
-                .send_raw_cdp_on(None, method.to_owned(), params, &call)
+                .send_raw_cdp(RawCdpTarget::Browser, method.to_owned(), params, &call)
                 .await
             {
                 Ok(mut answer) => {
@@ -726,7 +726,12 @@ where
                 );
             }
             match driver
-                .send_raw_cdp_on(None, method.to_owned(), create_params, &call)
+                .send_raw_cdp(
+                    RawCdpTarget::Browser,
+                    method.to_owned(),
+                    create_params,
+                    &call,
+                )
                 .await
             {
                 Ok(answer) => {
@@ -855,7 +860,12 @@ where
             *state.discover_targets = discover;
             if discover
                 && let Ok(answer) = driver
-                    .send_raw_cdp_on(None, "Target.getTargets".to_owned(), json!({}), &call)
+                    .send_raw_cdp(
+                        RawCdpTarget::Browser,
+                        "Target.getTargets".to_owned(),
+                        json!({}),
+                        &call,
+                    )
                     .await
                 && let Some(infos) = answer.get("targetInfos").and_then(Value::as_array)
             {
@@ -972,8 +982,8 @@ where
         connection_stop.clone(),
     );
     let target_info = driver
-        .send_raw_cdp_on(
-            None,
+        .send_raw_cdp(
+            RawCdpTarget::Browser,
             "Target.getTargetInfo".to_owned(),
             json!({ "targetId": target_id }),
             &call,
@@ -1098,7 +1108,7 @@ fn spawn_session_forwarder(
     event_tx: mpsc::Sender<SessionEventMsg>,
     stop: CancellationToken,
 ) {
-    let mut subscription = driver.subscribe_raw_cdp(Some(&session_id));
+    let mut subscription = driver.subscribe_raw_cdp(RawCdpTarget::Session(&session_id));
     let owner = page.owner.clone();
     owner.tasks().spawn(async move {
         loop {
@@ -1141,8 +1151,9 @@ where
     let call = Call::Action {
         operation: "page.lend",
     };
+    let target = session_id.map_or(RawCdpTarget::Browser, RawCdpTarget::Session);
     match driver
-        .send_raw_cdp_on(session_id, method.to_owned(), params, &call)
+        .send_raw_cdp(target, method.to_owned(), params, &call)
         .await
     {
         Ok(result) => send_ws_result(ws_tx, id, session_id, result).await,

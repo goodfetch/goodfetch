@@ -789,10 +789,7 @@ impl Session {
     /// Borrowed browser and otherwise promoted once a filled password field
     /// reaches a document outside a login path.
     fn checking(&self, page_check: Option<&PageCheck>) -> Arc<Checking> {
-        let login = Arc::clone(self.pages.login());
-        if self.held_frames.is_some() {
-            login.mark_held();
-        }
+        let login = self.pages.login_for_page(self.held_frames.is_some());
         Arc::new(Checking {
             declared: page_check.map_or_else(
                 || Declared::of(&self.run.identity, &self.settings),

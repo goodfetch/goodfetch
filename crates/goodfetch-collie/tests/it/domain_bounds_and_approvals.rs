@@ -805,7 +805,7 @@ fn model_and_recipe_login_actions_and_unlisted_navigations_wait_for_person_appro
         None,
     );
     // 7. session.save_identity -> approve
-    let sav = answer(
+    let saved = answer(
         &mut person,
         &mut person_id,
         &mut seen_ids,
@@ -813,7 +813,7 @@ fn model_and_recipe_login_actions_and_unlisted_navigations_wait_for_person_appro
         true,
         None,
     );
-    assert!(sav["summary"].as_str().unwrap().contains("model-saved"));
+    assert!(saved["summary"].as_str().unwrap().contains("model-saved"));
 
     model_thread.join().unwrap();
     assert!(

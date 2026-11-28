@@ -4310,44 +4310,14 @@ class LabelFetchSettings(TypedDict):
     """
 
 
-class LabelSessionRecoverySettings(TypedDict):
-    """The `session.recovery` settings of `LabelSettings`."""
-
-    agent: NotRequired[bool]
-    """Whether the lost-login recovery ladder may run the built-in Agent login step (`true` by default). Set `false` to skip the Agent step so `logged_out` names why immediately.
-
-    `session.recovery.agent`.
-    """
-
-    human_pause: NotRequired[bool]
-    """Whether Session recovery, a Challenge ladder or a two-factor `code_source` with no arriving code may raise a Human pause to wait for a person (`true` by default). Set `false` for unattended programs so missing codes fail with `secret_unavailable` and unresolved logins or Challenges fail fast without waiting up to `timeout.human_pause`.
-
-    `session.recovery.human_pause`.
-    """
-
-    refresh: NotRequired[SessionRecoveryRefresh | None]
-    """An optional `{ url, method }` (`GET` or `POST`) request the engine sends through `page.request` on the Session as the first step of the lost-login recovery ladder before reloading and re-judging the page. `null` by default.
-
-    `session.recovery.refresh`.
-    """
-
-
 class LabelSessionSettings(TypedDict):
     """The `session` settings of `LabelSettings`."""
-
-    http_credentials: NotRequired[list[SessionHTTPCredentialsItem]]
-    """HTTP Basic and Digest authentication credentials for a Session, each `{ username, password, domains }` with `password` a Secret reference and `domains` required: answers a site's 401 challenge only from a listed registrable domain (or `*`), never on a browser other code may read or a host reached through `tls.accept_invalid_certs`. Set only by the program's own code, configuration or an Operator policy — never by a Recipe or a Client acting for a model.
-
-    `session.http_credentials`.
-    """
 
     page_check: NotRequired[SessionPageCheck | None]
     """The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`.
 
     `session.page_check`.
     """
-
-    recovery: NotRequired[LabelSessionRecoverySettings]
 
     source: NotRequired[SessionSourceSavedIdentity | SessionSourceStateFile | SessionSourceCookieHeader | SessionSourceProfileDirectory | SessionSourceInstalledBrowser | SessionSourceRunningBrowser | SessionSourceCDPURL | None]
     """Where a Session's login comes from: exactly one kind of ADR 0056's tagged union, or none for a fresh Session. Set at a Run or a connection, it is the default of the Sessions opened beneath; opening a Session takes its own as the call's `source`, and in that Session's own `settings` it is refused with `setting_not_applicable`. A Recipe never sets or locks it; it may only expose it to its users.

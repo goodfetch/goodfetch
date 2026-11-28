@@ -242,8 +242,14 @@ impl SavedIdentityStore {
         vfs: Option<String>,
         owner: Arc<TaskOwner>,
     ) -> Self {
-        let file = IdentityStoreFile::new(path, lock_path, opener(engine), vfs);
-        let locked_out = Arc::clone(&file.locked_out);
+        let locked_out = Arc::new(watch::Sender::new(false));
+        let file = IdentityStoreFile::new(
+            path,
+            lock_path,
+            opener(engine),
+            vfs,
+            Arc::clone(&locked_out),
+        );
         Self {
             store: Arc::new(KeptStore::of(
                 file,
@@ -648,13 +654,21 @@ impl From<rusqlite::Error> for Failure {
 }
 
 impl IdentityStoreFile {
-    fn new(path: PathBuf, lock_path: PathBuf, opener: Opener, vfs: Option<String>) -> Self {
+    /// The store file at `path`, which tells `locked_out` once a call finds
+    /// the store's `lowest_minor` raised past this engine.
+    fn new(
+        path: PathBuf,
+        lock_path: PathBuf,
+        opener: Opener,
+        vfs: Option<String>,
+        locked_out: Arc<watch::Sender<bool>>,
+    ) -> Self {
         Self {
             path,
             lock_path,
             opener,
             vfs,
-            locked_out: Arc::new(watch::Sender::new(false)),
+            locked_out,
         }
     }
 

@@ -53,7 +53,7 @@
     "EventBreakpoints": { "class": "pass_target", "note": "Event breakpoints on visible targets." },
     "Extensions": {
       "class": "refuse",
-      "note": "Installing or driving extensions bypasses the Lent page endpoint and egress relay (ADR 0089)."
+      "note": "Installing or driving extensions goes around the Lent page endpoint and egress relay (ADR 0089)."
     },
     "FedCm": { "class": "pass_target", "note": "FedCM dialog inspection on visible targets." },
     "Fetch": {

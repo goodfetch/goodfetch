@@ -20,7 +20,6 @@ use goodfetch_engine::audit::Origin;
 use goodfetch_engine::needs_you::consent::ConsentDomains;
 use goodfetch_engine::settings::Resolved;
 use goodfetch_protocol::audit::Actor;
-use goodfetch_protocol::foxhound::provenance::{WallKind, WallMarker};
 use goodfetch_protocol::needs_you::WALL_ALLOWANCE_USED;
 use goodfetch_protocol::page::{PageId, PageResponse, SessionId};
 #[cfg(test)]
@@ -28,6 +27,7 @@ use goodfetch_protocol::settings::{SETTING_LOCKED, SettingLimit, SettingLockedDe
 use goodfetch_protocol::settings::{
     SettingsLayer, WALL_DENIED_DOMAINS, WALL_DOMAINS, WALL_ON_WALL, WALL_REFETCH_DOMAINS,
 };
+use goodfetch_protocol::wall::{WallKind, WallMarker};
 use serde::Deserialize;
 #[cfg(test)]
 use serde_json::Value;

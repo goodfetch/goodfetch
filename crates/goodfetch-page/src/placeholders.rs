@@ -175,7 +175,7 @@ impl BoundSecret {
                 domains.as_slice(),
             ),
         };
-        if page.other_code_may_read() {
+        if page.access_info().other_code_may_read {
             return Err(secret_input_refused(
                 placeholder.to_owned(),
                 reference_text,
@@ -379,7 +379,7 @@ impl Placeholders {
             )
             .next();
         if let Some(bound) = first {
-            if driver.other_code_may_read() {
+            if driver.access_info().other_code_may_read {
                 return Err(secret_input_refused(
                     bound.placeholder.clone(),
                     bound.reference.to_string(),

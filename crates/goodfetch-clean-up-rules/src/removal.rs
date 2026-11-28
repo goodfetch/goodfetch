@@ -145,7 +145,7 @@ pub fn remove(document: &ParsedHtml, url: &str, rules: Rules<'_>, work: &Counted
     let selector =
         |text: &str| work.rules_selector(Row::PageSelectorCompilations, rules.version, text);
     let generic = rules.lists.generic();
-    let removal_generic = rules.lists.removal().generic();
+    let removal_generic = rules.lists.removal_generic();
     let host = rules
         .hosts
         .host(&HostKey::of(rules.lists, rules.version, url, on), |key| {
@@ -155,7 +155,7 @@ pub fn remove(document: &ParsedHtml, url: &str, rules: Rules<'_>, work: &Counted
     let roots = roots(document, work);
     let page = class_and_id_rules(rules.lists, &host, &roots, &selector);
     if host.generic.is_empty()
-        && host.removal_generic.is_empty()
+        && !host.applies_removal_generic()
         && host.rules.is_empty()
         && page.rules.is_empty()
         && host.procedural.is_empty()
@@ -350,7 +350,7 @@ impl Candidates {
                 Some((At::Generic(*at), list, 0))
             }));
         }
-        if !host.removal_generic.is_empty() {
+        if host.applies_removal_generic() {
             removal_generic
                 .index()
                 .candidates(node, &mut self.removal_generic);

@@ -31,23 +31,16 @@ include!(concat!(env!("OUT_DIR"), "/embedded.rs"));
 /// exceptions alone, which answer whether a page's URL turns the list's
 /// generic rules off; and the generic set removal reads every page with is
 /// built with them, once per version, off every page's path (issue 2191).
-/// The removal-only cookie-section engines of a version, together with
-/// their generic set, loaded on first extraction-side removal for the
-/// embedded part so Runs that never extract pay neither its memory nor its
-/// load time (ADR 0047, issue 2379).
-pub(crate) struct RemovalOnly {
+/// The removal-only cookie-section engines of a version, loaded on first
+/// extraction-side removal for the embedded part so Runs that never extract
+/// pay neither its memory nor its load time (ADR 0047, issue 2379).
+struct RemovalOnly {
     engines: [Option<Engine>; 3],
-    generic: Generic,
 }
 
 impl RemovalOnly {
     fn of(engines: [Option<Engine>; 3]) -> Self {
-        let generic = Generic::of_optional([
-            (List::Ads, engines[0].as_ref()),
-            (List::Trackers, engines[1].as_ref()),
-            (List::Annoyances, engines[2].as_ref()),
-        ]);
-        Self { engines, generic }
+        Self { engines }
     }
 
     fn load_embedded() -> Self {
@@ -70,13 +63,17 @@ impl RemovalOnly {
     }
 
     /// The removal-only engine of `list`, when it has one.
-    pub(crate) fn engine(&self, list: List) -> Option<&Engine> {
+    fn engine(&self, list: List) -> Option<&Engine> {
         self.engines[at(list)].as_ref()
     }
 
-    /// The generic set of the removal-only cookie-section engines.
-    pub(crate) fn generic(&self) -> &Generic {
-        &self.generic
+    /// Builds the generic set of its engines.
+    fn generic(&self) -> Generic {
+        Generic::of_optional([
+            (List::Ads, self.engine(List::Ads)),
+            (List::Trackers, self.engine(List::Trackers)),
+            (List::Annoyances, self.engine(List::Annoyances)),
+        ])
     }
 }
 
@@ -90,6 +87,9 @@ struct BaseLists {
     /// live hiding. Pre-filled by [`FilterLists::compile`]; loaded on first
     /// removal for the embedded part.
     removal_only: OnceLock<RemovalOnly>,
+    /// The generic set of the removal-only engines, built from them on
+    /// first removal.
+    removal_generic: OnceLock<Generic>,
     /// The `$generichide` exceptions of each list, in [`List`] order.
     generic_hide: [Engine; 3],
     /// The `$generichide` exceptions of each list's cookie sections, in
@@ -342,6 +342,7 @@ impl FilterLists {
                 trackers,
                 annoyances,
                 removal_only,
+                removal_generic: OnceLock::new(),
                 generic_hide,
                 removal_generic_hide,
                 generic,
@@ -389,12 +390,20 @@ impl FilterLists {
         self.extra.as_deref().map(|extra| &extra.live)
     }
 
-    /// The removal-only cookie-section engines and their generic set, loaded
-    /// on first call for the embedded part.
-    pub(crate) fn removal(&self) -> &RemovalOnly {
+    /// The removal-only cookie-section engines, loaded on first call for
+    /// the embedded part.
+    fn removal(&self) -> &RemovalOnly {
         self.base
             .removal_only
             .get_or_init(RemovalOnly::load_embedded)
+    }
+
+    /// The generic set of the removal-only cookie-section engines, built on
+    /// first call.
+    pub(crate) fn removal_generic(&self) -> &Generic {
+        self.base
+            .removal_generic
+            .get_or_init(|| self.removal().generic())
     }
 
     /// The removal-only cookie-section engine of `list`, when it has one.

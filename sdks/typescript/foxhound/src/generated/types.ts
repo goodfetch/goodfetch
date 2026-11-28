@@ -2740,8 +2740,8 @@ export interface TransformProvenance {
   transform: ValueTransform;
 }
 /**
- * The `wall` marker of a Record whose page was read past a Wall (ADR
- * 0052), which Dataset queries and every Export format filter on.
+ * The `wall` marker of a page read past a Wall (ADR 0052), which Dataset
+ * queries and every Export format filter on.
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
  * via the `definition` "WallMarker".

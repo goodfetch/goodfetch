@@ -76,7 +76,7 @@ Every CDP command of the pinned Chromium revision (59 domains, 674 methods) is c
 | `DigitalCredentials` | Passed (visible targets) | Digital credentials prompts on visible targets. |
 | `Emulation` | Passed (visible targets) | Emulation on visible targets (re-applied when the attach ends). |
 | `EventBreakpoints` | Passed (visible targets) | Event breakpoints on visible targets. |
-| `Extensions` | Refused (`cdp_command_refused`) | Installing or driving extensions bypasses the Lent page endpoint and egress relay (ADR 0089). |
+| `Extensions` | Refused (`cdp_command_refused`) | Installing or driving extensions goes around the Lent page endpoint and egress relay (ADR 0089). |
 | `FedCm` | Passed (visible targets) | FedCM dialog inspection on visible targets. |
 | `Fetch` | Passed (visible targets) | Scoped to the library's own CDP session; never removes the engine's interception session (ADR 0089). |
 | `FileSystem` | Passed (visible targets) | Origin-private file system inspection on visible targets. |

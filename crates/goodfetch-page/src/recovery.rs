@@ -374,10 +374,10 @@ async fn read(judging: &Judging<'_>, matches: &[&PageMatch]) -> Result<Read, Cal
         .counted_work()
         .count(Row::NavigationDetectionReads);
     let wall_rules = wall_allowance_active(judging.run).then(|| {
-        let rules = judging.run.walls.rules();
+        let walls = &judging.run.walls;
         json!({
-            "paywall_selectors": rules.paywall_selectors(),
-            "ad_blocker_wall_selectors": rules.ad_blocker_wall_selectors(),
+            "paywall_selectors": walls.paywall_selectors(),
+            "ad_blocker_wall_selectors": walls.ad_blocker_wall_selectors(),
         })
     });
     let argument = json!({

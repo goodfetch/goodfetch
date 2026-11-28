@@ -34,7 +34,7 @@ pub(crate) fn connected() -> (Client, Played) {
 }
 
 /// A connection to a browser that `Played` plays, whose work `work` counts.
-pub(crate) fn connected_on(work: &CountedWork) -> (Client, Played) {
+pub(super) fn connected_on(work: &CountedWork) -> (Client, Played) {
     let (client, browser) = tokio::io::duplex(1 << 16);
     let (reader, writer) = tokio::io::split(client);
     (

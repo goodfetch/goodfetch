@@ -67,7 +67,7 @@ pub(crate) async fn answer(
         };
     }
     if !required.by_proxy()
-        && let Some(credentials) = driver.http_credentials()
+        && let Some(credentials) = driver.egress_handle().http_credentials.as_deref()
     {
         let host = host_of(required.url());
         if let Some(entry) = credentials
@@ -75,7 +75,7 @@ pub(crate) async fn answer(
             .iter()
             .find(|entry| secrets::allowed(&host, &entry.domains))
         {
-            if driver.other_code_may_read() {
+            if driver.access_info().other_code_may_read {
                 return Challenged {
                     response: AuthAnswer::Cancel,
                     credentials_given: false,

@@ -64,9 +64,9 @@ impl TurnWatch {
         reason = "called by area 9's AI verbs and page.agent steps on OpenPage drivers (ADR 0114)"
     )]
     pub(crate) fn start(driver: &PageDriver, initial_url: impl Into<String>) -> Self {
-        let active = driver.other_code_may_read();
+        let active = driver.access_info().other_code_may_read;
         let subscription =
-            active.then(|| driver.subscribe_raw_cdp(Some(driver.target_session_id())));
+            active.then(|| driver.subscribe_raw_cdp(crate::cdp::driver::RawCdpTarget::Page));
         Self {
             initial_url: initial_url.into(),
             main_frame_id: driver.main_frame().clone(),

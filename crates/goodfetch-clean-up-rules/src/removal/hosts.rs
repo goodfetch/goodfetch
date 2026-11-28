@@ -311,6 +311,12 @@ impl Host {
         self.generic_lists(at, lists).first()
     }
 
+    /// Whether the removal-only cookie-section generic set applies here
+    /// for any list.
+    pub(super) fn applies_removal_generic(&self) -> bool {
+        !self.removal_generic.is_empty()
+    }
+
     /// The first list a removal-only generic selector held by `lists` is
     /// credited to here, when any applies.
     pub(super) fn removal_generic_list(&self, at: usize, lists: ListSet) -> Option<List> {

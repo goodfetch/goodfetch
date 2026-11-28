@@ -239,9 +239,19 @@ struct Held {
 }
 
 impl HeldPages {
-    /// The Session's shared login state for the built-in detector.
-    pub(super) fn login(&self) -> &Arc<crate::recovery::LoginState> {
-        &self.login
+    /// Marks that the Session holds a login, for ADR 0006's built-in
+    /// detector.
+    pub(super) fn mark_login_held(&self) {
+        self.login.mark_held();
+    }
+
+    /// The Session's shared login state for one page's built-in detector,
+    /// marked held first when `held`.
+    pub(super) fn login_for_page(&self, held: bool) -> Arc<crate::recovery::LoginState> {
+        if held {
+            self.login.mark_held();
+        }
+        Arc::clone(&self.login)
     }
 
     /// The pages, for one operation.

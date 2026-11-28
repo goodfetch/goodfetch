@@ -600,9 +600,7 @@ impl Pages {
         // target destination, judge that page directly; otherwise re-navigate
         // to the original destination.
         let reload_target = if allow_current_page {
-            let current = page
-                .driver
-                .current_location_href()
+            let current = crate::page_reads::document_url(&crate::cdp::CdpPage::of(&page.driver))
                 .await
                 .unwrap_or_default();
             if let Destination::Url(target) = destination

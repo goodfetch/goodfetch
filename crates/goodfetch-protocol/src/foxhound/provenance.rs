@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::foxhound::fetch::FetchTier;
 use crate::page::read::{TransformProvenance, UnreadField};
 use crate::run::RunId;
+use crate::wall::WallMarker;
 
 /// How one committed Record was obtained.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -192,31 +193,6 @@ pub enum ResponseOrigin {
         #[schemars(with = "PointInTime", extend("arrived_in" = "0.1"))]
         recorded_at: SystemTime,
     },
-}
-
-/// The `wall` marker of a Record whose page was read past a Wall (ADR
-/// 0052), which Dataset queries and every Export format filter on.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct WallMarker {
-    /// The Wall's kind.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub kind: WallKind,
-    /// The vendor detected, when one was.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub vendor: Option<String>,
-}
-
-/// A Wall's kind (ADR 0052).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum WallKind {
-    /// A paywall.
-    Paywall,
-    /// A consent wall.
-    ConsentWall,
-    /// An ad-blocker wall.
-    AdBlockerWall,
 }
 
 /// What a Record's Provenance says of the robots.txt of its page's origin

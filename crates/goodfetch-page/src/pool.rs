@@ -69,9 +69,10 @@ use tracing::Instrument as _;
 
 use crate::browser_run::BrowserRun;
 use crate::cdp::borrowed::CdpUrl;
+use crate::cdp::carried::Carried;
 use crate::cdp::driver::{
-    Behind, BorrowedBrowser, Carried, LocalBrowser, Lost, Origins, PageDriver, SessionDriver,
-    SessionEgress, Visibility,
+    Behind, BorrowedBrowser, BorrowedSource, CookieOp, LocalBrowser, Lost, Origins, PageDriver,
+    SessionDriver, SessionEgress, Visibility,
 };
 use crate::cdp::launch::{Launcher, Window};
 use crate::egress_relay::application_settings::ApplicationSettings;
@@ -645,7 +646,10 @@ impl Pool {
         egress: SessionEgress,
         tasks: TaskStarter,
     ) -> Seat {
-        let browser = Arc::new(BorrowedBrowser::new(Arc::clone(&self.shared.run), cdp_url));
+        let browser = Arc::new(BorrowedBrowser::new(
+            Arc::clone(&self.shared.run),
+            BorrowedSource::CdpUrl(cdp_url),
+        ));
         lock(&self.shared.browsers)
             .borrowed
             .push(Arc::clone(&browser));
@@ -683,7 +687,10 @@ impl Pool {
             {
                 Arc::clone(existing)
             } else {
-                let created = Arc::new(BorrowedBrowser::new(Arc::clone(&self.shared.run), cdp_url));
+                let created = Arc::new(BorrowedBrowser::new(
+                    Arc::clone(&self.shared.run),
+                    BorrowedSource::CdpUrl(cdp_url),
+                ));
                 browsers.borrowed.push(Arc::clone(&created));
                 browsers.running.insert(data_dir, Arc::clone(&created));
                 created
@@ -1454,7 +1461,7 @@ impl Seat {
         &self,
     ) -> Result<Vec<goodfetch_protocol::page::storage::Cookie>, CallError> {
         let (_number, driver, _opening) = self.shared.seated(None).await?;
-        driver.get_cookies().await
+        driver.cookies(CookieOp::Get).await
     }
 
     /// Adds cookies to the Session's browser context (ADR 0092; #746).
@@ -1463,7 +1470,7 @@ impl Seat {
         cookies: Vec<goodfetch_protocol::page::storage::NewCookie>,
     ) -> Result<(), CallError> {
         let (_number, driver, _opening) = self.shared.seated(None).await?;
-        driver.add_cookies(cookies).await
+        driver.cookies(CookieOp::Add(cookies)).await.map(drop)
     }
 
     /// Clears cookies from the Session's browser context (ADR 0092; #746).
@@ -1473,10 +1480,16 @@ impl Seat {
         should_delete: F,
     ) -> Result<(), CallError>
     where
-        F: Fn(&goodfetch_protocol::page::storage::Cookie) -> bool,
+        F: Fn(&goodfetch_protocol::page::storage::Cookie) -> bool + Sync,
     {
         let (_number, driver, _opening) = self.shared.seated(None).await?;
-        driver.clear_cookies(clear_all, should_delete).await
+        driver
+            .cookies(CookieOp::Clear {
+                clear_all,
+                should_delete: &should_delete,
+            })
+            .await
+            .map(drop)
     }
 
     /// Closes the Session's browser contexts, and with them every page in
@@ -1692,20 +1705,12 @@ impl SeatShared {
             return Ok((*number, Arc::clone(driver), self.pool.opening(*number)));
         }
         if let Some(borrowed) = &self.borrowed {
-            let driver = match &self.borrowed_context {
-                Some((context_id, is_default)) => Arc::new(SessionDriver::new_in_context(
-                    Behind::Borrowed(Arc::clone(borrowed)),
-                    SessionEgress::default(),
-                    SessionEmulation::borrowed(),
-                    context_id.clone(),
-                    *is_default,
-                )),
-                None => Arc::new(SessionDriver::new(
-                    Behind::Borrowed(Arc::clone(borrowed)),
-                    SessionEgress::default(),
-                    SessionEmulation::borrowed(),
-                )),
-            };
+            let driver = Arc::new(SessionDriver::new(
+                Behind::Borrowed(Arc::clone(borrowed)),
+                SessionEgress::default(),
+                SessionEmulation::borrowed(),
+                self.borrowed_context.clone(),
+            ));
             driver.open().await?;
             place.at = Some((BORROWED, Arc::clone(&driver)));
             self.pool.follow_borrowed(self.number, Arc::clone(borrowed));
@@ -1716,6 +1721,7 @@ impl SeatShared {
             Behind::Launched(browser),
             self.egress.clone(),
             self.emulation.clone(),
+            None,
         ));
         let opened = match driver.open().await {
             Ok(()) => driver.restore(&place.carried).await,

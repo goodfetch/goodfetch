@@ -26077,7 +26077,7 @@
       ]
     },
     "WallMarker": {
-      "description": "The `wall` marker of a Record whose page was read past a Wall (ADR\n0052), which Dataset queries and every Export format filter on.",
+      "description": "The `wall` marker of a page read past a Wall (ADR 0052), which Dataset\nqueries and every Export format filter on.",
       "properties": {
         "kind": {
           "$ref": "#/$defs/WallKind",
@@ -40959,7 +40959,6 @@
       "scopes": [
         "connection",
         "run",
-        "label",
         "session"
       ],
       "value": {
@@ -41446,7 +41445,6 @@
       "scopes": [
         "connection",
         "run",
-        "label",
         "session"
       ],
       "value": {
@@ -41472,7 +41470,6 @@
       "scopes": [
         "connection",
         "run",
-        "label",
         "session"
       ],
       "value": {
@@ -41498,7 +41495,6 @@
       "scopes": [
         "connection",
         "run",
-        "label",
         "session"
       ],
       "value": {

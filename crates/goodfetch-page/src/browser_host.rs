@@ -184,20 +184,17 @@ impl BrowserHostLink {
             owner,
         });
 
-        spawn_reader(
-            reader,
-            shutdown,
-            ReaderState {
-                pending,
-                streams,
-                handlers: handler_calls,
-                outgoing,
-                remote: Arc::clone(&remote),
-                link: Arc::downgrade(&link),
-                tasks: link.owner.clone(),
-                run_trace,
-            },
-        );
+        LinkReader {
+            pending,
+            streams,
+            handlers: handler_calls,
+            outgoing,
+            remote: Arc::clone(&remote),
+            link: Arc::downgrade(&link),
+            tasks: link.owner.clone(),
+            run_trace,
+        }
+        .spawn(reader, shutdown);
 
         // Exchange `hello`, announcing `Product::Collie` whatever our engine's
         // Product is (ADR 0095).
@@ -293,7 +290,7 @@ impl BrowserHostLink {
                     }
                     // Register any newly announced page_id (popups, session pages)
                     // BEFORE publishing the event to subscribers.
-                    register_announced_pages(data, &link, &remote).await;
+                    remote.register_announced_pages(data, &link).await;
                     if let Some(event) = goodfetch_protocol::page::ENTRIES
                         .events
                         .iter()
@@ -474,7 +471,7 @@ impl BrowserHostLink {
                         let _ = self.outgoing.send(Outbound::Bytes(cancel_line));
                     }
                     Some(batch) = stream_rx.recv() => {
-                        forward_event_batch(batch, self, remote, local_call_id, stream).await;
+                        self.forward_event_batch(batch, remote, local_call_id, stream).await;
                     }
                     granted = stream.spend(256) => {
                         let count = u32::try_from(granted).unwrap_or(u32::MAX);
@@ -495,7 +492,8 @@ impl BrowserHostLink {
 
         self.streams.lock().await.remove(&id);
         while let Ok(batch) = stream_rx.try_recv() {
-            forward_event_batch(batch, self, remote, local_call_id, stream).await;
+            self.forward_event_batch(batch, remote, local_call_id, stream)
+                .await;
         }
 
         decode_reply(
@@ -546,26 +544,26 @@ impl BrowserHostLink {
         self.shutdown.cancel();
         self.owner.stop().await;
     }
-}
 
-async fn register_announced_pages(
-    data: &Value,
-    link: &Arc<BrowserHostLink>,
-    remote: &Arc<RemoteSessions>,
-) {
-    if let Some(page_id) = data.get("page_id").and_then(Value::as_str) {
-        remote
-            .register_page(PageId(page_id.to_owned()), Arc::clone(link))
-            .await;
-    }
-    if let Some(popup_id) = data
-        .get("popup")
-        .and_then(|popup| popup.get("page_id"))
-        .and_then(Value::as_str)
-    {
-        remote
-            .register_page(PageId(popup_id.to_owned()), Arc::clone(link))
-            .await;
+    /// Routes over this link the pages `batch` announces, then forwards it
+    /// to the program as `$/events` of `local_call_id` on `stream`.
+    async fn forward_event_batch(
+        self: &Arc<Self>,
+        batch: Vec<Value>,
+        remote: &RemoteSessions,
+        local_call_id: &RequestId,
+        stream: &goodfetch_engine::CallStream,
+    ) {
+        for event in &batch {
+            if let Some(data) = event.get("data") {
+                remote.register_announced_pages(data, self).await;
+            }
+        }
+        let payload = json!({
+            "id": local_call_id,
+            "events": batch,
+        });
+        let _ = stream.notify(EVENTS, &payload).await;
     }
 }
 
@@ -612,26 +610,9 @@ fn decode_reply(
     }
 }
 
-async fn forward_event_batch(
-    batch: Vec<Value>,
-    link: &Arc<BrowserHostLink>,
-    remote: &Arc<RemoteSessions>,
-    local_call_id: &RequestId,
-    stream: &goodfetch_engine::CallStream,
-) {
-    for event in &batch {
-        if let Some(data) = event.get("data") {
-            register_announced_pages(data, link, remote).await;
-        }
-    }
-    let payload = json!({
-        "id": local_call_id,
-        "events": batch,
-    });
-    let _ = stream.notify(EVENTS, &payload).await;
-}
-
-struct ReaderState {
+/// The reader of one Browser host link: what it hands each incoming
+/// reply, `$/events` batch, Run trace line and reverse handler request to.
+struct LinkReader {
     pending: PendingMap,
     streams: StreamMap,
     handlers: HandlerMap,
@@ -688,185 +669,184 @@ fn spawn_writer(
     });
 }
 
-fn spawn_reader(
-    mut reader: goodfetch_engine::transport::ConnectionReader,
-    shutdown: CancellationToken,
-    state: ReaderState,
-) {
-    let tasks = state.tasks.clone();
-    tasks.spawn(async move {
-        let mut framer = Framer::new(MAX_MESSAGE_BYTES);
-        let mut buf = vec![0_u8; READ_CHUNK];
-        let mut decoded = Vec::new();
-        loop {
-            let outcome = tokio::select! {
-                biased;
-                () = shutdown.cancelled() => break,
-                read = reader.read(&mut buf) => read,
-            };
-            match outcome {
-                Ok(0) | Err(_) => {
-                    decoded.extend(framer.finish());
-                    for frame in decoded.drain(..) {
-                        if let Frame::Line(bytes) = frame {
-                            dispatch_incoming(bytes, &state).await;
+impl LinkReader {
+    /// Reads `reader` on the link's tasks until `shutdown` or the end of
+    /// the connection, dispatching each line it frames.
+    fn spawn(
+        self,
+        mut reader: goodfetch_engine::transport::ConnectionReader,
+        shutdown: CancellationToken,
+    ) {
+        let tasks = self.tasks.clone();
+        tasks.spawn(async move {
+            let mut framer = Framer::new(MAX_MESSAGE_BYTES);
+            let mut buf = vec![0_u8; READ_CHUNK];
+            let mut decoded = Vec::new();
+            loop {
+                let outcome = tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => break,
+                    read = reader.read(&mut buf) => read,
+                };
+                match outcome {
+                    Ok(0) | Err(_) => {
+                        decoded.extend(framer.finish());
+                        for frame in decoded.drain(..) {
+                            if let Frame::Line(bytes) = frame {
+                                self.dispatch(bytes).await;
+                            }
                         }
+                        break;
                     }
-                    break;
-                }
-                Ok(read) => {
-                    framer.feed(&buf[..read], &mut decoded);
-                    for frame in decoded.drain(..) {
-                        if let Frame::Line(bytes) = frame {
-                            dispatch_incoming(bytes, &state).await;
+                    Ok(read) => {
+                        framer.feed(&buf[..read], &mut decoded);
+                        for frame in decoded.drain(..) {
+                            if let Frame::Line(bytes) = frame {
+                                self.dispatch(bytes).await;
+                            }
                         }
                     }
                 }
             }
-        }
-        state.pending.lock().await.clear();
-        state.streams.lock().await.clear();
-    });
-}
+            self.pending.lock().await.clear();
+            self.streams.lock().await.clear();
+        });
+    }
 
-async fn dispatch_incoming(bytes: Vec<u8>, state: &ReaderState) {
-    let Ok(incoming) = decode(bytes) else {
-        return;
-    };
-    match incoming {
-        Incoming::Reply { id, answer } => {
-            if let Some(tx) = state.pending.lock().await.remove(&id) {
-                let _ = tx.send(answer);
+    async fn dispatch(&self, bytes: Vec<u8>) {
+        let Ok(incoming) = decode(bytes) else {
+            return;
+        };
+        match incoming {
+            Incoming::Reply { id, answer } => {
+                if let Some(tx) = self.pending.lock().await.remove(&id) {
+                    let _ = tx.send(answer);
+                }
+            }
+            Incoming::Notification(notification) => {
+                if notification.method() == EVENTS
+                    && let Some(raw) = notification.params()
+                    && let Ok(batch) = serde_json::from_str::<Value>(raw)
+                    && let Some(id_val) = batch.get("id")
+                    && let Ok(id) = serde_json::from_value::<RequestId>(id_val.clone())
+                    && let Some(events) = batch.get("events").and_then(Value::as_array)
+                {
+                    let sender = self.streams.lock().await.get(&id).cloned();
+                    if let Some(sender) = sender {
+                        let _ = sender.send(events.clone()).await;
+                    }
+                } else if notification.method() == RUN_TRACE_NOTIFICATION
+                    && let Some(raw) = notification.params()
+                    && let Ok(entry) = serde_json::from_str::<Value>(raw)
+                    && let Some(file) = entry.get("file").and_then(Value::as_str)
+                    && let Some(line) = entry.get("line").and_then(Value::as_str)
+                {
+                    let _ = self
+                        .run_trace
+                        .append_mirrored(file, line.as_bytes().to_vec())
+                        .await;
+                }
+            }
+            Incoming::Request { id, call } => {
+                self.dispatch_handler_request(id, call).await;
             }
         }
-        Incoming::Notification(notification) => {
-            if notification.method() == EVENTS
-                && let Some(raw) = notification.params()
-                && let Ok(batch) = serde_json::from_str::<Value>(raw)
-                && let Some(id_val) = batch.get("id")
-                && let Ok(id) = serde_json::from_value::<RequestId>(id_val.clone())
-                && let Some(events) = batch.get("events").and_then(Value::as_array)
-            {
-                let sender = state.streams.lock().await.get(&id).cloned();
-                if let Some(sender) = sender {
-                    let _ = sender.send(events.clone()).await;
-                }
-            } else if notification.method() == RUN_TRACE_NOTIFICATION
-                && let Some(raw) = notification.params()
-                && let Ok(entry) = serde_json::from_str::<Value>(raw)
-                && let Some(file) = entry.get("file").and_then(Value::as_str)
-                && let Some(line) = entry.get("line").and_then(Value::as_str)
-            {
-                let _ = state
-                    .run_trace
-                    .append_mirrored(file, line.as_bytes().to_vec())
+    }
+
+    async fn dispatch_handler_request(&self, id: RequestId, call: goodfetch_engine::framing::Call) {
+        let method = call.method().to_owned();
+        let handler_req = if method == ROUTE_HANDLE.name {
+            Some(&ROUTE_HANDLE)
+        } else if method == DIALOG_HANDLE.name {
+            Some(&DIALOG_HANDLE)
+        } else {
+            None
+        };
+        let Some(handler_req) = handler_req else {
+            return;
+        };
+        let mut params: Value = call
+            .params()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_else(|| json!({}));
+        if let Value::Object(obj) = &mut params {
+            obj.remove(META);
+        }
+        let Some(remote_call_id) = params
+            .get("id")
+            .cloned()
+            .and_then(|v| serde_json::from_value::<RequestId>(v).ok())
+        else {
+            return;
+        };
+        let Some((local_call_id, client)) =
+            self.handlers.lock().await.get(&remote_call_id).cloned()
+        else {
+            return;
+        };
+        if let Some(link) = self.link.upgrade() {
+            if let Some(route_id) = params.get("route_id").and_then(Value::as_str) {
+                self.remote
+                    .register_route(route_id.to_owned(), Arc::clone(&link))
+                    .await;
+            }
+            if let Some(dialog_id) = params.get("dialog_id").and_then(Value::as_str) {
+                self.remote
+                    .register_dialog(dialog_id.to_owned(), link)
                     .await;
             }
         }
-        Incoming::Request { id, call } => {
-            dispatch_handler_request(id, call, state).await;
+        if let Value::Object(obj) = &mut params {
+            obj.insert(
+                "id".to_owned(),
+                serde_json::to_value(&local_call_id).expect("invariant: RequestId encodes as JSON"),
+            );
         }
-    }
-}
-
-async fn dispatch_handler_request(
-    id: RequestId,
-    call: goodfetch_engine::framing::Call,
-    state: &ReaderState,
-) {
-    let method = call.method().to_owned();
-    let handler_req = if method == ROUTE_HANDLE.name {
-        Some(&ROUTE_HANDLE)
-    } else if method == DIALOG_HANDLE.name {
-        Some(&DIALOG_HANDLE)
-    } else {
-        None
-    };
-    let Some(handler_req) = handler_req else {
-        return;
-    };
-    let mut params: Value = call
-        .params()
-        .and_then(|raw| serde_json::from_str(raw).ok())
-        .unwrap_or_else(|| json!({}));
-    if let Value::Object(obj) = &mut params {
-        obj.remove(META);
-    }
-    let Some(remote_call_id) = params
-        .get("id")
-        .cloned()
-        .and_then(|v| serde_json::from_value::<RequestId>(v).ok())
-    else {
-        return;
-    };
-    let Some((local_call_id, client)) = state.handlers.lock().await.get(&remote_call_id).cloned()
-    else {
-        return;
-    };
-    if let Some(link) = state.link.upgrade() {
-        if let Some(route_id) = params.get("route_id").and_then(Value::as_str) {
-            state
-                .remote
-                .register_route(route_id.to_owned(), Arc::clone(&link))
-                .await;
-        }
-        if let Some(dialog_id) = params.get("dialog_id").and_then(Value::as_str) {
-            state
-                .remote
-                .register_dialog(dialog_id.to_owned(), link)
-                .await;
-        }
-    }
-    if let Value::Object(obj) = &mut params {
-        obj.insert(
-            "id".to_owned(),
-            serde_json::to_value(&local_call_id).expect("invariant: RequestId encodes as JSON"),
-        );
-    }
-    let reply_outgoing = state.outgoing.clone();
-    state.tasks.spawn(async move {
-        let response_line = match client.send::<Value>(handler_req, &params).await {
-            Ok(mut sent) => match sent.answer().await {
-                Ok(result) => wire::success_line(&id, &result).ok(),
-                Err(goodfetch_engine::client::ClientRequestError::Failed {
-                    code,
-                    retryable,
-                    message,
-                    details,
-                }) => Some(wire::line(&ErrorResponse {
-                    jsonrpc: Version,
-                    id: Some(id),
-                    error: ErrorObject {
-                        code: goodfetch_protocol::catalog::ErrorGroup::Program.json_rpc_class(),
+        let reply_outgoing = self.outgoing.clone();
+        self.tasks.spawn(async move {
+            let response_line = match client.send::<Value>(handler_req, &params).await {
+                Ok(mut sent) => match sent.answer().await {
+                    Ok(result) => wire::success_line(&id, &result).ok(),
+                    Err(goodfetch_engine::client::ClientRequestError::Failed {
+                        code,
+                        retryable,
                         message,
-                        data: goodfetch_protocol::jsonrpc::ErrorData {
-                            code,
-                            retryable,
-                            details,
+                        details,
+                    }) => Some(wire::line(&ErrorResponse {
+                        jsonrpc: Version,
+                        id: Some(id),
+                        error: ErrorObject {
+                            code: goodfetch_protocol::catalog::ErrorGroup::Program.json_rpc_class(),
+                            message,
+                            data: goodfetch_protocol::jsonrpc::ErrorData {
+                                code,
+                                retryable,
+                                details,
+                            },
                         },
-                    },
-                })),
-                Err(_) => Some(wire::line(&ErrorResponse {
-                    jsonrpc: Version,
-                    id: Some(id),
-                    error: ErrorObject {
-                        code: ProtocolFailure::InternalError.code(),
-                        message: "the program connection ended before answering the handler"
-                            .to_owned(),
-                        data: goodfetch_protocol::jsonrpc::ErrorData {
-                            code: ProtocolFailure::InternalError.name().to_owned(),
-                            retryable: false,
-                            details: Map::new(),
+                    })),
+                    Err(_) => Some(wire::line(&ErrorResponse {
+                        jsonrpc: Version,
+                        id: Some(id),
+                        error: ErrorObject {
+                            code: ProtocolFailure::InternalError.code(),
+                            message: "the program connection ended before answering the handler"
+                                .to_owned(),
+                            data: goodfetch_protocol::jsonrpc::ErrorData {
+                                code: ProtocolFailure::InternalError.name().to_owned(),
+                                retryable: false,
+                                details: Map::new(),
+                            },
                         },
-                    },
-                })),
-            },
-            Err(_) => None,
-        };
-        if let Some(bytes) = response_line {
-            let _ = reply_outgoing.send(Outbound::Bytes(bytes));
-        }
-    });
+                    })),
+                },
+                Err(_) => None,
+            };
+            if let Some(bytes) = response_line {
+                let _ = reply_outgoing.send(Outbound::Bytes(bytes));
+            }
+        });
+    }
 }
 
 /// Routing table of Sessions currently driven through Browser hosts on this
@@ -909,6 +889,65 @@ impl RemoteSessions {
 
     pub(crate) async fn register_dialog(&self, dialog_id: String, link: Arc<BrowserHostLink>) {
         self.state.lock().await.dialogs.insert(dialog_id, link);
+    }
+
+    /// Routes over `link` the page, and the popup's page, an event's `data`
+    /// announces.
+    async fn register_announced_pages(&self, data: &Value, link: &Arc<BrowserHostLink>) {
+        if let Some(page_id) = data.get("page_id").and_then(Value::as_str) {
+            self.register_page(PageId(page_id.to_owned()), Arc::clone(link))
+                .await;
+        }
+        if let Some(popup_id) = data
+            .get("popup")
+            .and_then(|popup| popup.get("page_id"))
+            .and_then(Value::as_str)
+        {
+            self.register_page(PageId(popup_id.to_owned()), Arc::clone(link))
+                .await;
+        }
+    }
+
+    /// The link of `run_id`'s default Session, which its `run.new_page`
+    /// calls go over: connected to `config`'s Browser host on first call.
+    async fn default_link(
+        self: &Arc<Self>,
+        run_id: &RunId,
+        run: &RunParts,
+        config: &BrowserHostSetting,
+        context: &CallContext,
+    ) -> Result<Arc<BrowserHostLink>, CallError> {
+        let existing = self
+            .state
+            .lock()
+            .await
+            .default_sessions
+            .get(run_id)
+            .cloned();
+        if let Some(link) = existing {
+            return Ok(link);
+        }
+        let link = self.connect_for_run(run, config, context).await?;
+        self.state
+            .lock()
+            .await
+            .default_sessions
+            .insert(run_id.clone(), Arc::clone(&link));
+        Ok(link)
+    }
+
+    /// Routes over `link` the Session and the page a `run.new_session` or
+    /// `run.new_page` `result` names.
+    async fn register_opened(&self, result: &Value, link: &Arc<BrowserHostLink>) {
+        let mut state = self.state.lock().await;
+        if let Some(sid) = result.get("session_id").and_then(Value::as_str) {
+            state
+                .sessions
+                .insert(SessionId(sid.to_owned()), Arc::clone(link));
+        }
+        if let Some(pid) = result.get("page_id").and_then(Value::as_str) {
+            state.pages.insert(PageId(pid.to_owned()), Arc::clone(link));
+        }
     }
 
     /// The `RunId` that owns a remote `page_id`, if any (for `RunOfCall`).
@@ -1456,25 +1495,7 @@ pub(crate) async fn maybe_open_remote(
     refuse_local_addresses(&run)?;
 
     let link = if operation.name == RUN_NEW_PAGE.name {
-        let existing = remote
-            .state
-            .lock()
-            .await
-            .default_sessions
-            .get(&run_id)
-            .cloned();
-        if let Some(link) = existing {
-            link
-        } else {
-            let link = remote.connect_for_run(&run, &config, context).await?;
-            remote
-                .state
-                .lock()
-                .await
-                .default_sessions
-                .insert(run_id.clone(), Arc::clone(&link));
-            link
-        }
+        remote.default_link(&run_id, &run, &config, context).await?
     } else {
         remote.connect_for_run(&run, &config, context).await?
     };
@@ -1484,18 +1505,6 @@ pub(crate) async fn maybe_open_remote(
     let result = link
         .call(operation.name, params_value, context.cancellation().clone())
         .await?;
-    {
-        let mut state = remote.state.lock().await;
-        if let Some(sid) = result.get("session_id").and_then(Value::as_str) {
-            state
-                .sessions
-                .insert(SessionId(sid.to_owned()), Arc::clone(&link));
-        }
-        if let Some(pid) = result.get("page_id").and_then(Value::as_str) {
-            state
-                .pages
-                .insert(PageId(pid.to_owned()), Arc::clone(&link));
-        }
-    }
+    remote.register_opened(&result, &link).await;
     Ok(Some(result))
 }

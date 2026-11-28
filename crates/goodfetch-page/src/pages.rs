@@ -576,7 +576,7 @@ async fn gesture(
 /// Records a `page.formats` Provenance entry, marking it unguarded while
 /// external code (raw CDP session or Lent page) may read the page (ADR 0085).
 async fn record_formats_provenance(page: &OpenPage, mut entry: Value) {
-    if page.driver.other_code_may_read()
+    if page.driver.access_info().other_code_may_read
         && let Some(object) = entry.as_object_mut()
     {
         object.insert("unguarded".to_owned(), serde_json::json!(true));

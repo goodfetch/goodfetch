@@ -835,6 +835,21 @@ fn foxhound(tiers: FetchTiers, metrics: Metrics) -> Engine {
         .with_metrics(metrics)
 }
 
+fn apply_after_start_settings(
+    after_start: AfterStart,
+    settings: &mut serde_json::Map<String, Value>,
+) {
+    if after_start == AfterStart::BarrierCalls {
+        let crawl = settings.entry("crawl").or_insert_with(|| json!({}));
+        crawl["keep_alive"] = json!(true);
+    } else if after_start == AfterStart::Continuous {
+        let crawl = settings.entry("crawl").or_insert_with(|| json!({}));
+        crawl["continuous"] = json!({ "enabled": true });
+        let revisit = settings.entry("revisit").or_insert_with(|| json!({}));
+        revisit["policy"] = json!({ "kind": "every", "interval": CONTINUOUS_INTERVAL_MS });
+    }
+}
+
 /// [`crawl`], with `options`.
 pub(crate) fn crawl_with(home: &Path, start: SystemTime, seed: u64, options: Options) -> Crawled {
     let Options {
@@ -860,15 +875,7 @@ pub(crate) fn crawl_with(home: &Path, start: SystemTime, seed: u64, options: Opt
     } = options;
     let escalating_403 = escalation == Escalation::FirstPage403;
     let mut settings = settings;
-    if after_start == AfterStart::BarrierCalls {
-        let crawl = settings.entry("crawl").or_insert_with(|| json!({}));
-        crawl["keep_alive"] = json!(true);
-    } else if after_start == AfterStart::Continuous {
-        let crawl = settings.entry("crawl").or_insert_with(|| json!({}));
-        crawl["continuous"] = json!({ "enabled": true });
-        let revisit = settings.entry("revisit").or_insert_with(|| json!({}));
-        revisit["policy"] = json!({ "kind": "every", "interval": CONTINUOUS_INTERVAL_MS });
-    }
+    apply_after_start_settings(after_start, &mut settings);
     let linked = linked_pages.unwrap_or(PAGES.len());
     if let Some(amount) = limit {
         set_limit(home, start, amount, setup_vfs);

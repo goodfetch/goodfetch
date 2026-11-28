@@ -1292,13 +1292,7 @@ impl FetchTiers {
         choice: &TierChoice,
         hand_over: &Arc<HandOver>,
     ) -> Result<PageId, Unfollowed> {
-        let mut hop = first_hop(request)?;
-        let mut following = tier.following.clone();
-        apply_conditional_revisit(
-            &mut hop,
-            &mut following,
-            hand_over.conditional_revisit.as_ref(),
-        );
+        let (hop, following) = prepare_serve_hop(tier, request, hand_over)?;
         let gate = ChainGate {
             hand_over: Arc::clone(hand_over),
         };
@@ -1374,17 +1368,12 @@ impl FetchTiers {
         // place among the requests in flight (ADR 0138).
         hand_over.fetch_admission.give_back();
         let followed = fetched?;
-        if let Some(refused) = &followed.fetched.unaccepted {
-            return Err(Unfollowed {
-                stop: Stop::Skipped(Skip {
-                    reason: SkipReason::ContentType,
-                    message: format!(
-                        "`{}` answered `{refused}`, which its Label's `crawl.content_types` does not list: its body was not read.",
-                        followed.fetched.url
-                    ),
-                }),
-                redirects: followed.redirects.into(),
-            });
+        if let Some(refused) = followed.fetched.unaccepted {
+            return Err(unaccepted_content_type(
+                &followed.fetched.url,
+                &refused,
+                followed.redirects,
+            ));
         }
         self.open_served(
             tier,
@@ -3686,6 +3675,37 @@ fn blocked(block: Block, response: &PageResponse, received: std::time::SystemTim
 /// its Label's `content.extractor`, `label` (ADR 0138; spec #2164).
 fn chosen_extractor(run: &RunIdentity, label: Option<BuiltIn>) -> goodfetch_extractor::Chosen {
     goodfetch_page::extractor::served(run.settings().map(RunSettings::resolved), label)
+}
+
+fn prepare_serve_hop(
+    tier: &HttpTier,
+    request: &CrawlRequest,
+    hand_over: &HandOver,
+) -> Result<(Hop, Following), Unfollowed> {
+    let mut hop = first_hop(request)?;
+    let mut following = tier.following.clone();
+    apply_conditional_revisit(
+        &mut hop,
+        &mut following,
+        hand_over.conditional_revisit.as_ref(),
+    );
+    Ok((hop, following))
+}
+
+fn unaccepted_content_type(
+    url: &Url,
+    refused: &str,
+    redirects: Vec<crate::chain::Redirected>,
+) -> Unfollowed {
+    Unfollowed {
+        stop: Stop::Skipped(Skip {
+            reason: SkipReason::ContentType,
+            message: format!(
+                "`{url}` answered `{refused}`, which its Label's `crawl.content_types` does not list: its body was not read."
+            ),
+        }),
+        redirects: redirects.into(),
+    }
 }
 
 /// Attaches a Continuous crawl revisit's stored `ETag` and `Last-Modified`

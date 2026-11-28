@@ -1846,48 +1846,7 @@ impl On<'_> {
                         .serve(http, &run.browser, &request, &requester, choice, &hand_over)
                         .await
                 };
-                served.map_err(|Unfollowed { stop, redirects }| match stop {
-                    Stop::Failed(failure) => fetch_failed(&failure).into(),
-                    Stop::RobotsTxtUnreachable {
-                        message,
-                        on_own_domain: true,
-                    } => Answer::RobotsTxtUnreachable(message).into(),
-                    Stop::RobotsTxtUnreachable {
-                        message,
-                        on_own_domain: false,
-                    } => Answer::HopsRobotsTxtUnreachable(message).into(),
-                    // A failed chain's hops are followed again by its
-                    // retry; a skipped request's are noted now (ADR 0120).
-                    Stop::Skipped(skip) => {
-                        tracing::debug!(run_id = %run.identity.id(), work_item = %leased.crawl_request.id, reason = ?skip.reason, message = skip.message, "a redirect hop ended its request skipped");
-                        Unserved {
-                            answer: Answer::Refused(skip.reason),
-                            redirects,
-                        }
-                    }
-                    Stop::NotModified { headers } => {
-                        let meta = RevisitMeta {
-                            etag: header_from_pairs(&headers, "etag"),
-                            last_modified: header_from_pairs(&headers, "last-modified"),
-                            cache_control: header_from_pairs(&headers, "cache-control"),
-                            expires: header_from_pairs(&headers, "expires"),
-                            retry_after: header_from_pairs(&headers, "retry-after"),
-                            date: header_from_pairs(&headers, "date"),
-                            signature: None,
-                            tier: Some(choice.tier),
-                            unchanged: true,
-                            consecutive_gone: 0,
-                            gone_status: false,
-                        };
-                        if let Ok(mut guard) = self.revisit_meta.try_lock() {
-                            *guard = Some(meta);
-                        }
-                        Unserved {
-                            answer: Answer::Unchanged,
-                            redirects,
-                        }
-                    }
-                })
+                served.map_err(|unfollowed| self.unfollowed_to_unserved(unfollowed, choice.tier))
             } => document,
             _ = lease.ended() => Err(Answer::LeaseEnded.into()),
         };
@@ -1903,6 +1862,58 @@ impl On<'_> {
             return Err(refused.into());
         }
         Ok((served, facts))
+    }
+
+    fn unfollowed_to_unserved(&self, unfollowed: Unfollowed, tier: FetchTier) -> Unserved {
+        let Unfollowed { stop, redirects } = unfollowed;
+        match stop {
+            Stop::Failed(failure) => fetch_failed(&failure).into(),
+            Stop::RobotsTxtUnreachable {
+                message,
+                on_own_domain: true,
+            } => Answer::RobotsTxtUnreachable(message).into(),
+            Stop::RobotsTxtUnreachable {
+                message,
+                on_own_domain: false,
+            } => Answer::HopsRobotsTxtUnreachable(message).into(),
+            // A failed chain's hops are followed again by its
+            // retry; a skipped request's are noted now (ADR 0120).
+            Stop::Skipped(skip) => {
+                tracing::debug!(
+                    run_id = %self.run.identity.id(),
+                    work_item = %self.leased.crawl_request.id,
+                    reason = ?skip.reason,
+                    message = skip.message,
+                    "a redirect hop ended its request skipped"
+                );
+                Unserved {
+                    answer: Answer::Refused(skip.reason),
+                    redirects,
+                }
+            }
+            Stop::NotModified { headers } => {
+                let meta = RevisitMeta {
+                    etag: header_from_pairs(&headers, "etag"),
+                    last_modified: header_from_pairs(&headers, "last-modified"),
+                    cache_control: header_from_pairs(&headers, "cache-control"),
+                    expires: header_from_pairs(&headers, "expires"),
+                    retry_after: header_from_pairs(&headers, "retry-after"),
+                    date: header_from_pairs(&headers, "date"),
+                    signature: None,
+                    tier: Some(tier),
+                    unchanged: true,
+                    consecutive_gone: 0,
+                    gone_status: false,
+                };
+                if let Ok(mut guard) = self.revisit_meta.try_lock() {
+                    *guard = Some(meta);
+                }
+                Unserved {
+                    answer: Answer::Unchanged,
+                    redirects,
+                }
+            }
+        }
     }
 
     async fn dispatch(

@@ -265,7 +265,8 @@ mod tests {
     /// Covers: row:CO-102
     #[expect(
         clippy::disallowed_methods,
-        reason = "standalone Proving ground test runtime"
+        clippy::too_many_lines,
+        reason = "standalone Proving ground test runtime driving end-to-end discovery, verification, and signed push"
     )]
     #[tokio::test]
     async fn proving_ground_websub_routes_discover_verify_and_push_signed_updates() {

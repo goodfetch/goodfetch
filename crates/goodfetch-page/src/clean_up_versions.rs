@@ -724,33 +724,7 @@ impl Versions {
             return None;
         }
         let now = now_of(context.clock);
-        let current = {
-            let mut holding = lock(&self.holding);
-            if let Some(held) = holding.get_mut(run.identity.id()) {
-                if held
-                    .last_refresh_check
-                    .is_some_and(|at| now.duration_since(at) < REFRESH_CHECK_INTERVAL)
-                {
-                    return None;
-                }
-                held.last_refresh_check = Some(now);
-                Some(held.digest.clone())
-            } else {
-                None
-            }
-        };
-        let current = match current {
-            Some(digest) => digest,
-            None => {
-                let digest = recorded_digest(run).await?;
-                let mut holding = lock(&self.holding);
-                held_by(&mut holding, &run.identity, &digest, None);
-                if let Some(held) = holding.get_mut(run.identity.id()) {
-                    held.last_refresh_check = Some(now);
-                }
-                digest
-            }
-        };
+        let current = self.begin_refresh_check(run, now).await?;
         let sources = Sources::of(&context).await;
         let newest = self
             .upstream
@@ -817,6 +791,37 @@ impl Versions {
             published_at: switch.published_at,
             switched_at: switch.switched_at,
         })
+    }
+
+    /// Returns the Run's current digest if `REFRESH_CHECK_INTERVAL` has elapsed
+    /// since its last refresh check, recording `now` on the Run's entry; returns
+    /// `None` when throttled or when no digest is recorded.
+    async fn begin_refresh_check(&self, run: &ListsRun, now: jiff::Timestamp) -> Option<String> {
+        let existing = {
+            let mut holding = lock(&self.holding);
+            if let Some(held) = holding.get_mut(run.identity.id()) {
+                if held
+                    .last_refresh_check
+                    .is_some_and(|at| now.duration_since(at) < REFRESH_CHECK_INTERVAL)
+                {
+                    return None;
+                }
+                held.last_refresh_check = Some(now);
+                Some(held.digest.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(digest) = existing {
+            return Some(digest);
+        }
+        let digest = recorded_digest(run).await?;
+        let mut holding = lock(&self.holding);
+        held_by(&mut holding, &run.identity, &digest, None);
+        if let Some(held) = holding.get_mut(run.identity.id()) {
+            held.last_refresh_check = Some(now);
+        }
+        Some(digest)
     }
 
     /// `run` holds to the version of `digest`, whose files `artifact` holds

@@ -325,19 +325,7 @@ pub(crate) async fn drive(
         browser_signature_warned: std::sync::OnceLock::new(),
         sitemap: std::sync::Arc::new(SitemapReadConfig::of(settings.resolved())),
     };
-    for (setting, code, message) in SWITCHED_OFF {
-        if !settings.resolved().get::<bool>(setting) {
-            warn_switched_off(&run, code, message).await;
-        }
-    }
-    if labels::TrapLinksAvoidance::of(settings.resolved(), &fetching.labels.settings).any_off() {
-        warn_switched_off(
-            &run,
-            TRAP_LINKS_OFF,
-            "`crawl.trap_links.avoid` is off: the Frontier did not judge or filter trap links, so hidden links may have been fetched.",
-        )
-        .await;
-    }
+    warn_all_switched_off(&run, settings.resolved(), &fetching.labels.settings).await;
     arrivals
         .invariants
         .prepare((&run.identity, &run.state), &work_items::SITEMAP_READ)
@@ -749,6 +737,15 @@ impl ContinuousMaintenance {
             })
     }
 
+    async fn prepare(&self, run: &CrawlRun) {
+        if self.forget_after_ms.is_some() {
+            let _ = run
+                .state
+                .write(goodfetch_frontier::ensure_forget_indexes)
+                .await;
+        }
+    }
+
     async fn maybe_run(&mut self, run: &CrawlRun, state: &mut RunState) {
         let now = run.identity.point_in_time();
         let now_ms = now
@@ -818,14 +815,8 @@ async fn start_continuous(
         ws.warn_if_auto_without_listener(run).await;
     }
     let maintenance = ContinuousMaintenance::of(run, resolved);
-    if maintenance
-        .as_ref()
-        .is_some_and(|m| m.forget_after_ms.is_some())
-    {
-        let _ = run
-            .state
-            .write(goodfetch_frontier::ensure_forget_indexes)
-            .await;
+    if let Some(maint) = &maintenance {
+        maint.prepare(run).await;
     }
     (maintenance, websub)
 }
@@ -1119,19 +1110,38 @@ async fn next_websub_event(
     }
 }
 
+async fn warn_all_switched_off(
+    run: &CrawlRun,
+    resolved: &Resolved,
+    label_settings: &goodfetch_fetch_tier::LabelSettings,
+) {
+    for (setting, code, message) in SWITCHED_OFF {
+        if !resolved.get::<bool>(setting) {
+            warn_switched_off(run, code, message).await;
+        }
+    }
+    if labels::TrapLinksAvoidance::of(resolved, label_settings).any_off() {
+        warn_switched_off(
+            run,
+            TRAP_LINKS_OFF,
+            "`crawl.trap_links.avoid` is off: the Frontier did not judge or filter trap links, so hidden links may have been fetched.",
+        )
+        .await;
+    }
+}
+
 /// Brings a syndication source's next read forward to `now` when a verified
 /// `WebSub` push arrives (never replacing the read, ADR 0139, issue 1880).
 async fn bring_source_forward_on_push(run: &CrawlRun, state: &mut RunState, work_item: &str) {
-    let row = match state.revisit_row(work_item).cloned() {
-        Some(row) => Some(row),
-        None => {
-            let work_item_id = work_item.to_owned();
-            run.state
-                .read(move |connection| goodfetch_frontier::revisit::get(connection, &work_item_id))
-                .await
-                .ok()
-                .flatten()
-        }
+    let row = if let Some(row) = state.revisit_row(work_item).cloned() {
+        Some(row)
+    } else {
+        let work_item_id = work_item.to_owned();
+        run.state
+            .read(move |connection| goodfetch_frontier::revisit::get(connection, &work_item_id))
+            .await
+            .ok()
+            .flatten()
     };
     let Some(mut row) = row else {
         return;
@@ -1999,7 +2009,7 @@ async fn drained(
     servers: &mut Vec<Serving>,
     arrivals: &mut Opened,
     in_flight: &SharedInFlight,
-    (maintenance, mut websub): (
+    (maintenance, websub): (
         Option<&ContinuousMaintenance>,
         Option<&mut websub::WebSubManager>,
     ),
@@ -2067,7 +2077,7 @@ async fn drained(
             servers,
             arrivals,
             in_flight,
-            websub.as_deref_mut(),
+            websub,
             (true, wake_at),
         )
         .await;
@@ -2595,30 +2605,14 @@ fn planned_unsuccessful_revisit(
             ))
         }
         Answer::Handled(handled) if handled.skipped.is_some() && is_revisit => {
-            Some(preserved_revisit_row(
-                attempt,
-                prev_row,
-                previous,
-                None,
-                prev_row.and_then(|r| r.last_fetched_at),
-                prev_row.map_or(0, |r| r.consecutive_gone),
-                prev_row.is_some_and(|r| r.at_min_floor),
-            ))
+            Some(clear_revisit_schedule(attempt, prev_row, previous))
         }
         Answer::Refused(_)
         | Answer::RobotsTxtUnreachable(_)
         | Answer::HopsRobotsTxtUnreachable(_)
             if is_revisit =>
         {
-            Some(preserved_revisit_row(
-                attempt,
-                prev_row,
-                previous,
-                None,
-                prev_row.and_then(|r| r.last_fetched_at),
-                prev_row.map_or(0, |r| r.consecutive_gone),
-                prev_row.is_some_and(|r| r.at_min_floor),
-            ))
+            Some(clear_revisit_schedule(attempt, prev_row, previous))
         }
         Answer::ClientGone | Answer::LeaseEnded if is_revisit => {
             let on_error_ms = fetching
@@ -2639,6 +2633,22 @@ fn planned_unsuccessful_revisit(
         }
         _ => None,
     }
+}
+
+fn clear_revisit_schedule(
+    attempt: &Attempt,
+    prev_row: Option<&RevisitRow>,
+    previous: goodfetch_frontier::revisit::PreviousState,
+) -> RevisitRow {
+    preserved_revisit_row(
+        attempt,
+        prev_row,
+        previous,
+        None,
+        prev_row.and_then(|r| r.last_fetched_at),
+        prev_row.map_or(0, |r| r.consecutive_gone),
+        prev_row.is_some_and(|r| r.at_min_floor),
+    )
 }
 
 /// Computes the updated [`RevisitRow`] for a Continuous crawl attempt that is

@@ -480,7 +480,7 @@ impl Sink {
     /// Sink in this Run or in earlier ended Runs (ADR 0026).
     async fn deliver(&self) -> Next {
         let (next, failure_cause) = {
-            let _turn = self.delivering.lock().await;
+            let turn = self.delivering.lock().await;
             let driver = match self.driver().await {
                 Ok(driver) => driver,
                 Err(cause) => {
@@ -501,11 +501,9 @@ impl Sink {
                     )
                     .await;
                     self.stopped.send_replace(true);
-                    return {
-                        drop(_turn);
-                        self.note_failure(&cause);
-                        Next::Stop
-                    };
+                    drop(turn);
+                    self.note_failure(&cause);
+                    return Next::Stop;
                 }
             };
             let () = *self

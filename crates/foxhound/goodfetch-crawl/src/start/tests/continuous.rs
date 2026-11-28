@@ -4760,6 +4760,10 @@ fn continuous_retention_prunes_only_sink_acknowledged_records() {
 /// Regression for D3: a standing syndication source failing a re-read backs off
 /// by `revisit.on_error` instead of tight-looping, and page revisits ending
 /// `skipped` or `blocked` clear their schedule instead of re-enqueueing forever.
+#[expect(
+    clippy::too_many_lines,
+    reason = "regression test verifies standing source backoff plus skipped and blocked revisits in one Continuous crawl"
+)]
 #[test]
 fn continuous_revisit_skipped_blocked_and_failing_source_do_not_tight_loop() {
     let env = TestEnv::new();

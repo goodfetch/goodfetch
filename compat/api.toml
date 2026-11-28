@@ -495,3 +495,7 @@ reason = "`Seed` gains `SyndicationSeed` for RSS and Atom syndication feed seedi
 [[announced]]
 entry = "typescript @goodfetch/foxhound/generated Seed"
 reason = "`Seed` gains `SyndicationSeed` for RSS and Atom syndication feed seeding (ADR 0139, issue 1851)."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound/generated RunWarningCode"
+reason = "`RunWarningCode` gains the 8 Continuous crawl and WebSub warning codes (`revisit_browser_signature`, `revisit_domain_behind`, `continuous_no_sink`, `lastmod_generated`, `websub_listener_unavailable`, `websub_private_hub`, `websub_bad_signature`, `websub_lease_lapsed`, ADR 0139, spec 1836): the type stays open, and a switch over every code needs their cases."

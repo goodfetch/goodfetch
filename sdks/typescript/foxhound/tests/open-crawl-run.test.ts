@@ -211,7 +211,10 @@ describe("Foxhound.openCrawlRun and CrawlRunView", () => {
         expect(rejected).toHaveLength(1);
         expect(rejected[0]?.number).toBe(1);
 
-        expect(await view.trace()).toBeNull();
+        const trace = await view.trace();
+        expect(trace).not.toBeNull();
+        expect(trace?.runId).toBe(runId);
+        expect(trace?.size).toBeGreaterThan(0);
 
         await view.close();
         await expect(view.report()).rejects.toBeInstanceOf(ClosedError);

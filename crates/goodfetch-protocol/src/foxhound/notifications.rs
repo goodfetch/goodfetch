@@ -72,3 +72,21 @@ pub const ENTRIES: Entries = Entries {
     hook_stages: &[],
     shared_type_values: EVENT_VALUES,
 };
+
+#[cfg(test)]
+mod tests {
+    use crate::catalog::Product;
+    use crate::notifications::{is_attention_for, is_default_attention};
+
+    use super::{ALL, ATTENTION};
+
+    #[test]
+    fn foxhound_attention_matches_protocol_attention_helpers() {
+        for &event in ALL {
+            let expected = ATTENTION.contains(&event);
+            assert_eq!(is_attention_for(event, Product::Foxhound), expected);
+            assert!(!is_attention_for(event, Product::Collie));
+            assert_eq!(is_default_attention(event), expected);
+        }
+    }
+}

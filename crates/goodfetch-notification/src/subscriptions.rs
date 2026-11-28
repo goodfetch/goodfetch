@@ -65,10 +65,7 @@ impl Subscription {
     pub fn receives(&self, event: &NotificationEvent) -> bool {
         match &self.events {
             Some(list) => list.iter().any(|item| item == event),
-            None => {
-                NotificationEvent::ATTENTION.contains(event)
-                    || goodfetch_protocol::foxhound::notifications::ATTENTION.contains(event)
-            }
+            None => goodfetch_protocol::notifications::is_default_attention(*event),
         }
     }
 

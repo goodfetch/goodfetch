@@ -216,7 +216,10 @@ async def test_open_crawl_run_live_interrupted_and_resume(
         assert len(rejected) == 1
         assert rejected[0].number == 1
 
-        assert await view.trace() is None
+        trace = await view.trace()
+        assert trace is not None
+        assert trace.run_id.root == run_id
+        assert trace.size > 0
 
         await view.close()
         with pytest.raises(ClosedError):
@@ -238,7 +241,10 @@ async def test_open_crawl_run_live_interrupted_and_resume(
                     sync_rejected = list(rej_seq)
                 assert len(sync_rejected) == 1
                 assert sync_rejected[0].number == 1
-                assert sync_view.trace() is None
+                sync_trace = sync_view.trace()
+                assert sync_trace is not None
+                assert sync_trace.run_id.root == run_id
+                assert sync_trace.size > 0
                 assert sync_view.export(sync_items, format="json").records == 2
                 assert sync_view.failed_requests() == []
                 assert sync_view.report().run_id.root == run_id

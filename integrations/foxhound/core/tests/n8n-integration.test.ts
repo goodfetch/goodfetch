@@ -200,7 +200,6 @@ function buildFoxhoundWorkflow(options: {
   readonly credentialId: string;
   readonly parameters: Record<string, unknown>;
   readonly continueOnFail?: boolean | undefined;
-  readonly logMarker?: string | undefined;
 }): Record<string, unknown> {
   const nodes: Record<string, unknown>[] = [
     {
@@ -230,19 +229,6 @@ function buildFoxhoundWorkflow(options: {
   const connections: Record<string, unknown> = {
     Start: { main: [[{ node: "Foxhound", type: "main", index: 0 }]] },
   };
-  if (options.logMarker !== undefined) {
-    nodes.push({
-      id: "3",
-      name: "Emit",
-      type: "n8n-nodes-base.code",
-      typeVersion: 2,
-      position: [480, 0],
-      parameters: {
-        jsCode: `console.log(${JSON.stringify(options.logMarker)} + JSON.stringify($input.first().json)); return $input.all();`,
-      },
-    });
-    connections["Foxhound"] = { main: [[{ node: "Emit", type: "main", index: 0 }]] };
-  }
   return {
     id: options.id,
     name: `Goodfetch Foxhound ${options.id}`,
@@ -253,21 +239,76 @@ function buildFoxhoundWorkflow(options: {
   };
 }
 
-function parseMarkedJson(stdout: string, marker: string): Record<string, unknown> {
-  for (const line of stdout.split("\n")) {
-    const idx = line.indexOf(marker);
-    if (idx !== -1) {
-      const parsed: unknown = JSON.parse(line.slice(idx + marker.length));
-      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
-        const out: Record<string, unknown> = {};
-        for (const [k, v] of Object.entries(parsed)) {
-          out[k] = v;
-        }
-        return out;
+function asRecord(value: unknown, label: string): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new TypeError(`expected object for ${label}`);
+  }
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value)) {
+    out[k] = v;
+  }
+  return out;
+}
+
+function extractBalancedJsonObject(text: string, start: number): string {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return text.slice(start, i + 1);
       }
     }
   }
-  throw new Error(`marker ${marker} not found in n8n stdout:\n${stdout}`);
+  throw new Error(`unterminated n8n execution JSON starting at offset ${start}`);
+}
+
+function parseN8nFoxhoundOutput(stdout: string): Record<string, unknown> {
+  const banner = "Execution was successful:";
+  const bannerIdx = stdout.indexOf(banner);
+  if (bannerIdx === -1) {
+    throw new Error(`n8n execution banner not found in stdout:\n${stdout}`);
+  }
+  const start = stdout.indexOf("{", bannerIdx);
+  if (start === -1) {
+    throw new Error(`n8n execution JSON not found in stdout:\n${stdout}`);
+  }
+  const parsed = asRecord(
+    JSON.parse(extractBalancedJsonObject(stdout, start)),
+    "n8n execution result",
+  );
+  const data = asRecord(parsed["data"], "n8n data");
+  const resultData = asRecord(data["resultData"], "n8n resultData");
+  const runData = asRecord(resultData["runData"], "n8n runData");
+  const foxhoundRuns = runData["Foxhound"];
+  if (!Array.isArray(foxhoundRuns) || foxhoundRuns.length === 0) {
+    throw new Error(`missing Foxhound node output in n8n runData`);
+  }
+  const firstRun = asRecord(foxhoundRuns[0], "Foxhound run[0]");
+  const nodeData = asRecord(firstRun["data"], "Foxhound run[0].data");
+  const main = nodeData["main"];
+  if (!Array.isArray(main) || !Array.isArray(main[0]) || main[0].length === 0) {
+    throw new Error(`missing main[0][0] item in Foxhound node output`);
+  }
+  const firstItem = asRecord(main[0][0], "Foxhound main[0][0]");
+  return asRecord(firstItem["json"], "Foxhound main[0][0].json");
 }
 
 async function callDaemonJsonRpc(
@@ -803,11 +844,10 @@ async function runPinnedN8nContainerChecks(
         from: 1,
         to: 100,
       },
-      logMarker: "GF_N8N_RECORDS:",
     }),
   });
   expect(getRecordsRes.exitCode).toBe(0);
-  const n8nRecordsOut = parseMarkedJson(getRecordsRes.stdout, "GF_N8N_RECORDS:");
+  const n8nRecordsOut = parseN8nFoxhoundOutput(getRecordsRes.stdout);
   const n8nRawRecords = Array.isArray(n8nRecordsOut["records"]) ? n8nRecordsOut["records"] : [];
   expect(n8nRawRecords.length).toBe(100);
   const n8nJudged = await judgeTask(provingGround, {
@@ -832,11 +872,10 @@ async function runPinnedN8nContainerChecks(
         format: "jsonl",
         compression: "none",
       },
-      logMarker: "GF_N8N_EXPORT:",
     }),
   });
   expect(exportRes.exitCode).toBe(0);
-  const n8nExportOut = parseMarkedJson(exportRes.stdout, "GF_N8N_EXPORT:");
+  const n8nExportOut = parseN8nFoxhoundOutput(exportRes.stdout);
   expect(n8nExportOut["format"]).toBe("jsonl");
   expect(n8nExportOut["records"]).toBe(100);
 }

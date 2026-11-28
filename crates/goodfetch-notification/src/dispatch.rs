@@ -12,7 +12,9 @@ use goodfetch_engine::secrets::{Purpose, RunSecrets};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::webhook_signing::{Signer, SigningKey};
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::notifications::{ChannelSettings, NOTIFICATIONS_CHANNELS, WEBHOOK};
+use goodfetch_protocol::notifications::{
+    ChannelSettings, NOTIFICATIONS_CHANNELS, NotificationEvent, WEBHOOK,
+};
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::schedule::ScheduleId;
 use goodfetch_protocol::secret_reference::SecretReference;
@@ -25,6 +27,8 @@ use crate::ledger::{Entry, Ledger};
 use crate::message::{EVENT_ID_MAX, EventId, Message};
 use crate::rate_limit::RateLimit;
 use crate::webhook::Webhook;
+
+const RECORDS_CHANGED_EVENT: NotificationEvent = NotificationEvent::from_static("records_changed");
 
 /// Per-Dataset Record change counts against a Run's Baseline (ADRs 0027 and
 /// 0036; issue 1527). Carries counts only, never Records.
@@ -92,7 +96,7 @@ impl RecordsChanged {
         let event_id = deterministic_event_id(
             "rc",
             &[self.run_id.as_str(), self.ending.as_str()],
-            goodfetch_protocol::foxhound::notifications::RECORDS_CHANGED.as_str(),
+            RECORDS_CHANGED_EVENT.as_str(),
         );
         let title = format!(
             "Run {} records changed against baseline {}",
@@ -123,7 +127,7 @@ impl RecordsChanged {
         }
         Some(Message {
             event_id,
-            event: goodfetch_protocol::foxhound::notifications::RECORDS_CHANGED,
+            event: RECORDS_CHANGED_EVENT,
             run_id: Some(self.run_id),
             schedule_id: self.schedule_id,
             product: Product::Foxhound,
@@ -230,7 +234,7 @@ pub async fn deliver_webhook_channels(
         .iter()
         .filter(|(_, cfg)| {
             cfg.channel_type.as_deref() == Some(WEBHOOK)
-                && goodfetch_protocol::foxhound::notifications::channel_receives(cfg, message.event)
+                && cfg.receives_for(message.event, message.product)
                 && matches_runs(cfg.runs.as_deref(), run_tags)
         })
         .collect();

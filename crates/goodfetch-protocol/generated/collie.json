@@ -1345,6 +1345,14 @@
           "arrived_in": "0.1",
           "description": "The Response recording the Run replays or records (ADR 0105)."
         },
+        "recording_bytes": {
+          "arrived_in": "0.1",
+          "description": "The Response recording's bytes in Base64, when the SDK read the file on\nthe program's machine for `mode: \"replay\"` (ADR 0105); empty string for\na test engine's empty replay recording.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "run_id": {
           "arrived_in": "0.1",
           "description": "The Run's ID, as `run.start`'s.",
@@ -1998,6 +2006,130 @@
       ],
       "type": "object"
     },
+    "CheckpointSaveAsParams": {
+      "additionalProperties": false,
+      "description": "What `checkpoint.save_as` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "location": {
+          "arrived_in": "0.1",
+          "description": "Where the Checkpoint is on the engine's machine, as `run.checkpoint` answered.",
+          "type": "string"
+        },
+        "path": {
+          "arrived_in": "0.1",
+          "description": "The program's path, absolute, which an Attached engine writes\nitself; any other engine leaves it to the SDK and sends the file's\nbytes instead.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run's ID."
+        }
+      },
+      "required": [
+        "run_id",
+        "location"
+      ],
+      "type": "object"
+    },
+    "CheckpointSaved": {
+      "description": "What `checkpoint.save_as` answers once the file is whole.",
+      "properties": {
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "The SHA-256 of its bytes, in lowercase hexadecimal.",
+          "type": "string"
+        },
+        "run_epoch": {
+          "arrived_in": "0.1",
+          "description": "The run epoch of the writer that took the Checkpoint (ADR 0003).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "size": {
+          "arrived_in": "0.1",
+          "description": "The file's size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "written": {
+          "arrived_in": "0.1",
+          "description": "Whether the engine wrote the program's path itself; when not, the\n`$/chunk` notifications before this answer carried every byte, and\nthe SDK writes the path.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "size",
+        "digest",
+        "written",
+        "run_epoch"
+      ],
+      "type": "object"
+    },
+    "CheckpointStreamParams": {
+      "additionalProperties": false,
+      "description": "What `checkpoint.stream` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "location": {
+          "arrived_in": "0.1",
+          "description": "Where the Checkpoint is on the engine's machine, as `run.checkpoint` answered.",
+          "type": "string"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run's ID."
+        }
+      },
+      "required": [
+        "run_id",
+        "location"
+      ],
+      "type": "object"
+    },
+    "CheckpointStreamed": {
+      "description": "What `checkpoint.stream` answers once it sent every byte.",
+      "properties": {
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "The SHA-256 of its bytes, in lowercase hexadecimal.",
+          "type": "string"
+        },
+        "run_epoch": {
+          "arrived_in": "0.1",
+          "description": "The run epoch of the writer that took the Checkpoint (ADR 0003).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "size": {
+          "arrived_in": "0.1",
+          "description": "The file's size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "size",
+        "digest",
+        "run_epoch"
+      ],
+      "type": "object"
+    },
     "ChromeChannel": {
       "description": "A channel of Google Chrome (ADR 0024: an installed Chrome can be named by\nits channel).",
       "oneOf": [
@@ -2484,6 +2616,32 @@
         "parallelism",
         "busy",
         "tokio_busy"
+      ],
+      "type": "object"
+    },
+    "CrawlRequestRef": {
+      "description": "A crawl request named by an uncertain Effect (ADR 0106).",
+      "properties": {
+        "id": {
+          "arrived_in": "0.1",
+          "description": "The crawl request's ID.",
+          "type": "string"
+        },
+        "label": {
+          "arrived_in": "0.1",
+          "description": "The crawl request's Label.",
+          "type": "string"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The crawl request's URL.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "url",
+        "label"
       ],
       "type": "object"
     },
@@ -4302,6 +4460,41 @@
         "value"
       ],
       "type": "object"
+    },
+    "Form": {
+      "description": "The form a Client's user writes names in (ADR 0099), which the engine\nrenders the names and targets of its messages in.",
+      "oneOf": [
+        {
+          "const": "typescript",
+          "description": "The TypeScript SDK, and Code mode.",
+          "type": "string"
+        },
+        {
+          "const": "python",
+          "description": "The Python SDK.",
+          "type": "string"
+        },
+        {
+          "const": "rust",
+          "description": "A Rust program.",
+          "type": "string"
+        },
+        {
+          "const": "cli",
+          "description": "The CLI.",
+          "type": "string"
+        },
+        {
+          "const": "tool",
+          "description": "The MCP server and the Framework adapters.",
+          "type": "string"
+        },
+        {
+          "const": "catalog",
+          "description": "The catalog's own names: Integrations and the HTTP\nlistener.",
+          "type": "string"
+        }
+      ]
     },
     "FormatVersionUnsupportedDetails": {
       "description": "What `format_version_unsupported` details.",
@@ -7639,6 +7832,104 @@
       ],
       "type": "object"
     },
+    "NotificationSubscribeParams": {
+      "additionalProperties": false,
+      "description": "What `notification.subscribe` takes (ADR 0027; spec #608, issue 1403):\nregisters a `webhook` channel named for an Integration's trigger with a\nthin payload and a signing secret returned once.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "channel": {
+          "description": "The webhook channel name (named for the Integration's trigger).",
+          "type": "string"
+        },
+        "events": {
+          "arrived_in": "0.1",
+          "description": "The Notification events this subscription receives; attention set when omitted.",
+          "items": {
+            "$ref": "#/$defs/NotificationEvent"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "url": {
+          "description": "The webhook destination URL; checked against ADR 0017's endpoint rule.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "channel",
+        "url"
+      ],
+      "type": "object"
+    },
+    "NotificationSubscribeResult": {
+      "additionalProperties": false,
+      "description": "What `notification.subscribe` answers (ADR 0027; spec #608, issue 1403).",
+      "properties": {
+        "channel": {
+          "description": "The subscribed channel name.",
+          "type": "string"
+        },
+        "created": {
+          "description": "Whether this call created a new subscription (`false` on idempotent repeat).",
+          "type": "boolean"
+        },
+        "secret": {
+          "arrived_in": "0.1",
+          "description": "The Standard Webhooks `whsec_` signing secret, returned once when `created` is `true`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "channel",
+        "created"
+      ],
+      "type": "object"
+    },
+    "NotificationUnsubscribeParams": {
+      "additionalProperties": false,
+      "description": "What `notification.unsubscribe` takes (ADR 0027; spec #608, issue 1403).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "channel": {
+          "description": "The webhook channel name to remove.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "channel"
+      ],
+      "type": "object"
+    },
+    "NotificationUnsubscribeResult": {
+      "additionalProperties": false,
+      "description": "What `notification.unsubscribe` answers (ADR 0027; spec #608, issue 1403).",
+      "properties": {
+        "channel": {
+          "description": "The channel name.",
+          "type": "string"
+        },
+        "removed": {
+          "description": "Whether a subscription was removed (`false` when already absent).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "channel",
+        "removed"
+      ],
+      "type": "object"
+    },
     "OperatorPolicyRead": {
       "description": "The Operator policy as `config.policy_read` reads it.",
       "properties": {
@@ -9950,6 +10241,14 @@
           "arrived_in": "0.1",
           "description": "The Response recording the Run replays or records (ADR 0105)."
         },
+        "recording_bytes": {
+          "arrived_in": "0.1",
+          "description": "The Response recording's bytes in Base64, when the SDK read the file on\nthe program's machine for `mode: \"replay\"` (ADR 0105); empty string for\na test engine's empty replay recording.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "run_id": {
           "arrived_in": "0.1",
           "description": "The Run's ID, as `run.start`'s.",
@@ -10151,6 +10450,69 @@
         "mode",
         "file",
         "responses_used"
+      ],
+      "type": "object"
+    },
+    "RecordingSaveAsParams": {
+      "additionalProperties": false,
+      "description": "What `recording.save_as` takes (ADRs 0105 and 0116).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "filename": {
+          "arrived_in": "0.1",
+          "description": "The recording's file name (such as `site.warc.gz`), used for `warcinfo`\nand `.gz` per-record gzip detection when `path` is absent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "arrived_in": "0.1",
+          "description": "The program's path, absolute, which an Attached engine writes\nitself; any other engine leaves it to the SDK and sends the file's\nbytes in `$/chunk` notifications instead.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run's ID."
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "type": "object"
+    },
+    "RecordingSaved": {
+      "description": "What `recording.save_as` answers once the file is whole (ADRs 0105 and 0116).",
+      "properties": {
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "The SHA-256 of its bytes, in lowercase hexadecimal.",
+          "type": "string"
+        },
+        "size": {
+          "arrived_in": "0.1",
+          "description": "The file's size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "written": {
+          "arrived_in": "0.1",
+          "description": "Whether the engine wrote the program's path itself; when not, the\n`$/chunk` notifications before this answer carried every byte, and\nthe SDK writes the path.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "size",
+        "digest",
+        "written"
       ],
       "type": "object"
     },
@@ -10397,6 +10759,18 @@
       "additionalProperties": false,
       "description": "What a request's `_meta` holds (ADR 0132), which its runtime writes and\nnever a program: its Trace context, with no Baggage, and the raw mark of\na call a program made through the raw `call` (ADR 0099). A closed\nobject: the engine refuses any other key. The schema checks only that\neach Trace context field is a string: a receiver drops a value it cannot\nuse, and never fails the call for it.",
       "properties": {
+        "form": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Form"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Optional per-call naming form override (ADR 0099): a Framework adapter\nriding on an SDK's Connection sends `tool` here so the engine renders\nnames in error messages and `fix` hints in tool form."
+        },
         "raw": {
           "arrived_in": "0.1",
           "description": "Whether the program sent the call through the raw `call`, the way\ndown to an operation its SDK does not generate (ADR 0099): an SDK\nsets it on that call alone, and refuses a `_meta` the program writes\ninto its params, so a program neither forges nor removes it. The\nengine validates and enforces a raw call as any other.",
@@ -11899,6 +12273,14 @@
       "additionalProperties": true,
       "description": "What a Run states about itself when it ends (ADR 0102). A part no area\nsupplied is absent, never zero.",
       "properties": {
+        "cache_mode": {
+          "arrived_in": "0.1",
+          "description": "Set to `\"replay\"` when the Run used `cache.mode: \"replay\"` (ADR 0046);\nabsent otherwise.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "checkpoint": {
           "anyOf": [
             {
@@ -12294,6 +12676,14 @@
           "arrived_in": "0.1",
           "description": "The Response recording the Run replays or records (ADR 0105): an\ninput of the Run, as `plan` is."
         },
+        "recording_bytes": {
+          "arrived_in": "0.1",
+          "description": "The Response recording's bytes in Base64, when the SDK read the file on\nthe program's machine for `mode: \"replay\"` (ADR 0105); empty string for\na test engine's empty replay recording.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "run_id": {
           "arrived_in": "0.1",
           "description": "The Run's ID; the engine generates a lowercase ULID when it is\nabsent. An existing ID reaches that Run when the caller and the\ninputs match, as `run.start` says, and fails with `run_conflict`\notherwise.",
@@ -12583,6 +12973,58 @@
       ],
       "type": "object"
     },
+    "RunTrace": {
+      "description": "A Run's trace copy, kept on the engine's machine (ADRs 0102 and 0116).",
+      "properties": {
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "The SHA-256 of its bytes, in lowercase hexadecimal.",
+          "type": "string"
+        },
+        "location": {
+          "arrived_in": "0.1",
+          "description": "Where it is: the trace file's path on the engine's machine.",
+          "type": "string"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run's ID."
+        },
+        "size": {
+          "arrived_in": "0.1",
+          "description": "Its size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "run_id",
+        "location",
+        "size",
+        "digest"
+      ],
+      "type": "object"
+    },
+    "RunTraceResult": {
+      "description": "What `run.trace` answers: the Run's trace copy, or none when the Run keeps\nno trace.",
+      "properties": {
+        "trace": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunTrace"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The Run's trace copy, or null when the Run keeps no trace."
+        }
+      },
+      "type": "object"
+    },
     "RunTrigger": {
       "description": "What fired a Schedule's occurrence (ADR 0036), as its run's reserved\n`goodfetch.trigger` tag names it.",
       "oneOf": [
@@ -12615,6 +13057,13 @@
           "$ref": "#/$defs/Milliseconds",
           "arrived_in": "0.1",
           "description": "How long it held a browser."
+        },
+        "cache_hits": {
+          "arrived_in": "0.1",
+          "description": "The requests answered from the Response cache, counted apart from\n`requests` (ADR 0046).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         },
         "limits": {
           "arrived_in": "0.1",
@@ -13712,6 +14161,20 @@
         }
       ]
     },
+    "SecretResolved": {
+      "description": "What `resolveSecret` answers: the value. Its `Debug` leaves it out.",
+      "properties": {
+        "value": {
+          "arrived_in": "0.1",
+          "description": "The value.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "value"
+      ],
+      "type": "object"
+    },
     "SecretUnavailableDetails": {
       "description": "What `secret_unavailable` details.",
       "properties": {
@@ -13770,6 +14233,38 @@
       "required": [
         "placeholder",
         "bound"
+      ],
+      "type": "object"
+    },
+    "SecretsResolveParams": {
+      "description": "What `secrets.resolve` gives the program's `resolveSecret`.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "domain": {
+          "arrived_in": "0.1",
+          "description": "The host the value is sent to, where the use has one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The reference's name, what follows `caller:`.",
+          "type": "string"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run that uses it, which this Connection opened."
+        }
+      },
+      "required": [
+        "name",
+        "run_id"
       ],
       "type": "object"
     },
@@ -15608,6 +16103,114 @@
       ],
       "type": "object"
     },
+    "TraceSaveAsParams": {
+      "additionalProperties": false,
+      "description": "What `trace.save_as` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "location": {
+          "arrived_in": "0.1",
+          "description": "Where the trace copy is on the engine's machine, as `run.trace` answered.",
+          "type": "string"
+        },
+        "path": {
+          "arrived_in": "0.1",
+          "description": "The program's path, absolute, which an Attached engine writes\nitself; any other engine leaves it to the SDK and sends the file's\nbytes instead.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run's ID."
+        }
+      },
+      "required": [
+        "run_id",
+        "location"
+      ],
+      "type": "object"
+    },
+    "TraceSaved": {
+      "description": "What `trace.save_as` answers once the file is whole.",
+      "properties": {
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "The SHA-256 of its bytes, in lowercase hexadecimal.",
+          "type": "string"
+        },
+        "size": {
+          "arrived_in": "0.1",
+          "description": "The file's size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "written": {
+          "arrived_in": "0.1",
+          "description": "Whether the engine wrote the program's path itself; when not, the\n`$/chunk` notifications before this answer carried every byte, and\nthe SDK writes the path.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "size",
+        "digest",
+        "written"
+      ],
+      "type": "object"
+    },
+    "TraceStreamParams": {
+      "additionalProperties": false,
+      "description": "What `trace.stream` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "location": {
+          "arrived_in": "0.1",
+          "description": "Where the trace copy is on the engine's machine, as `run.trace` answered.",
+          "type": "string"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run's ID."
+        }
+      },
+      "required": [
+        "run_id",
+        "location"
+      ],
+      "type": "object"
+    },
+    "TraceStreamed": {
+      "description": "What `trace.stream` answers once it sent every byte.",
+      "properties": {
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "The SHA-256 of its bytes, in lowercase hexadecimal.",
+          "type": "string"
+        },
+        "size": {
+          "arrived_in": "0.1",
+          "description": "The file's size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "size",
+        "digest"
+      ],
+      "type": "object"
+    },
     "TriggerDescription": {
       "description": "The plain-words description of a trigger (ADR 0073): a structured form\na Client can render in its own locale, and the engine's English\nrendering.",
       "properties": {
@@ -15667,14 +16270,6 @@
     "UncertainEffect": {
       "description": "An Effect a Run left uncertain (ADR 0106), until a person reconciles it.",
       "properties": {
-        "crawl_request": {
-          "arrived_in": "0.1",
-          "description": "The crawl request it ran for, in a crawl.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "entry": {
           "arrived_in": "0.1",
           "description": "Its Effect journal entry.",
@@ -15708,6 +16303,18 @@
           "arrived_in": "0.1",
           "description": "Why it is uncertain.",
           "type": "string"
+        },
+        "request": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CrawlRequestRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The crawl request it ran for, in a crawl; `null` on a Collie Run."
         },
         "since": {
           "$ref": "#/$defs/PointInTime",
@@ -17213,7 +17820,10 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "An Effect may or may not have happened (ADRs 0091 and 0106): its body sent something and did not return a value the Effect journal keeps, so the engine never runs it again until a person reconciles it (\"it happened\", \"it did not happen\" or \"leave uncertain\"). The details name the Effect journal `entry`, the `key`, the `crawl_request`, the `reason` (`failed_after_send`, `interrupted` or `journal_incomplete`), the `first_command` sent and `since` when.",
+      "description": "An Effect may or may not have happened (ADRs 0091 and 0106): its body sent something and did not return a value the Effect journal keeps, so the engine never runs it again until a person reconciles it (\"it happened\", \"it did not happen\" or \"leave uncertain\"). The details name the Effect journal `entry`, the `key`, the `request` (the crawl request's `id`, `url` and `label`, or `null` on a Collie Run), the `reason` (`failed_after_send`, `interrupted` or `journal_incomplete`), the `first_command` sent and `since` when.",
+      "details": {
+        "$ref": "#/$defs/UncertainEffect"
+      },
       "exit_code": null,
       "group": "page",
       "json_rpc_class": -32003,
@@ -19005,6 +19615,20 @@
         "$ref": "#/$defs/RouteHandled"
       },
       "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "deprecated": null,
+      "description": "Asks the program's `resolveSecret` for the value of a `caller:<name>` Secret reference, at its use by a Run this Connection opened; no other Connection is asked. The value goes straight to the engine, which masks it and keeps it nowhere. A failure reply, such as a Client with no `resolveSecret`, or no answer within `timeout.secret`, which cancels the request, fails the use with `secret_unavailable`, `failure: \"resolver_failed\"`.",
+      "name": "secrets.resolve",
+      "params": {
+        "$ref": "#/$defs/SecretsResolveParams"
+      },
+      "product": "collie",
+      "result": {
+        "$ref": "#/$defs/SecretResolved"
+      },
+      "stability": "experimental"
     }
   ],
   "hook_stages": [
@@ -19692,6 +20316,44 @@
     },
     {
       "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "idempotent_write",
+      "deprecated": null,
+      "description": "Saves a Checkpoint's file, which the engine keeps on its machine, whole or not at all (ADRs 0102 and 0116). An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size, its SHA-256 digest and its run epoch. A path that cannot be written raises `path_not_writable`, and full or failing storage `file_write_failed`, leaving the path as it was.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "checkpoint.save_as",
+      "params": {
+        "$ref": "#/$defs/CheckpointSaveAsParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/CheckpointSaved"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Sends a Checkpoint's bytes in order, in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, and answers its size, its SHA-256 digest and its run epoch once every byte is sent (ADRs 0102 and 0116). Nothing is written on either machine: a program that writes the bytes itself meets its own language's file errors.",
+      "events": [],
+      "kind": "sequence",
+      "name": "checkpoint.stream",
+      "params": {
+        "$ref": "#/$defs/CheckpointStreamParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/CheckpointStreamed"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
       "cancellable": false,
       "class": "read",
       "deprecated": null,
@@ -20351,6 +21013,44 @@
     },
     {
       "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "idempotent_write",
+      "deprecated": null,
+      "description": "Registers a `webhook` Notification channel named for an Integration's trigger with a thin payload and a Standard Webhooks signing secret returned once on creation. Idempotent when called again for the same channel; the destination URL passes ADR 0017's endpoint rule, so `egress.no_private_endpoints` refuses a private address. Offered on the HTTP listener and the CLI, and kept off every agent surface.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "notification.subscribe",
+      "params": {
+        "$ref": "#/$defs/NotificationSubscribeParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/NotificationSubscribeResult"
+      },
+      "stability": "stable"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "idempotent_write",
+      "deprecated": null,
+      "description": "Removes a `webhook` Notification channel registered by `notification.subscribe`. Idempotent when the channel is already absent. Offered on the HTTP listener and the CLI, and kept off every agent surface.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "notification.unsubscribe",
+      "params": {
+        "$ref": "#/$defs/NotificationUnsubscribeParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/NotificationUnsubscribeResult"
+      },
+      "stability": "stable"
+    },
+    {
+      "arrived_in": "0.1",
       "cancellable": true,
       "class": "idempotent_write",
       "deprecated": null,
@@ -20764,6 +21464,25 @@
       "reach": "all_surfaces",
       "result": {
         "$ref": "#/$defs/RunStarted"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "idempotent_write",
+      "deprecated": null,
+      "description": "Saves a Run's recorded Response recording as a WARC 1.1 file, whole or not at all (ADRs 0105 and 0116). An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. A Run that recorded no responses raises `recording_invalid`. A path that cannot be written raises `path_not_writable`, and full or failing storage `file_write_failed`, leaving the path as it was.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "recording.save_as",
+      "params": {
+        "$ref": "#/$defs/RecordingSaveAsParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/RecordingSaved"
       },
       "stability": "experimental"
     },
@@ -21198,6 +21917,25 @@
     },
     {
       "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Reads a Run's trace copy as recorded so far, or null when the Run keeps no trace (ADRs 0102 and 0116). Returns only once the copy is whole, with its size and SHA-256 digest; a write the engine cannot make fails with `file_write_failed`, side `engine`, and leaves no unfinished file. Takes no writer lock, so a view reads a Run no program holds without resuming it. A Run ID the Run index does not list fails with `run_not_found`.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "run.trace",
+      "params": {
+        "$ref": "#/$defs/RunParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/RunTraceResult"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
       "cancellable": false,
       "class": "read",
       "deprecated": null,
@@ -21487,6 +22225,44 @@
       "reach": "all_surfaces",
       "result": {
         "$ref": "#/$defs/SigningKeyDirectory"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "idempotent_write",
+      "deprecated": null,
+      "description": "Saves a Run trace's file, which the engine keeps on its machine, whole or not at all (ADRs 0102 and 0116). An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size and its SHA-256 digest. A path that cannot be written raises `path_not_writable`, and full or failing storage `file_write_failed`, leaving the path as it was.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "trace.save_as",
+      "params": {
+        "$ref": "#/$defs/TraceSaveAsParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/TraceSaved"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Sends a Run trace's bytes in order, in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, and answers its size and its SHA-256 digest once every byte is sent (ADRs 0102 and 0116). Nothing is written on either machine: a program that writes the bytes itself meets its own language's file errors.",
+      "events": [],
+      "kind": "sequence",
+      "name": "trace.stream",
+      "params": {
+        "$ref": "#/$defs/TraceStreamParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/TraceStreamed"
       },
       "stability": "experimental"
     },
@@ -21988,7 +22764,8 @@
       ],
       "scopes": [
         "connection",
-        "run"
+        "run",
+        "session"
       ],
       "value": {
         "type": "boolean"
@@ -22999,7 +23776,7 @@
       "clearable": true,
       "default": null,
       "deprecated": null,
-      "description": "The addresses a Session's connections and DNS queries leave from (ADR 0044): a list of the host's IP addresses, such as `[\"192.0.2.10\", \"2001:db8::10\"]`, a network interface's name, such as `eth0`, whose addresses are read when each Session starts, or an IPv6 prefix, such as `2001:db8:1::/48`. Each Session binds one address of each IP family for its life, new Sessions spread round-robin across the blocks `egress.rotation_block.ipv4` and `.ipv6` size. A prefix covers the host's addresses inside it, and on Linux any address of it once `net.ipv6.ip_nonlocal_bind` is 1 and the prefix is routed locally. A value that yields no address the host can use refuses the run with `local_address_unavailable`, and a site with no address in a family the Session holds fails with `address_family_unavailable`. None by default: the address the OS chooses. A Recipe may expose it but never sets it, since its addresses are the machine's own.",
+      "description": "The addresses a Session's connections and DNS queries leave from (ADR 0044): a list of the host's IP addresses, such as `[\"192.0.2.10\", \"2001:db8::10\"]`, a network interface's name, such as `eth0`, whose addresses are read when each Session starts, or an IPv6 prefix, such as `2001:db8:1::/48`. Each Session binds one address of each IP family for its life, new Sessions spread round-robin across the blocks `egress.rotation_block.ipv4` and `.ipv6` size. Naming an interface also binds each socket to its device on Linux (`SO_BINDTODEVICE`), macOS and illumos (`IP_BOUND_IF`); Windows binds by the interface's address under its strong host model (the interface needs its own route, and an administrator can change this with `WeakHostSend`). A prefix covers the host's addresses inside it, and on Linux any address of it once `net.ipv6.ip_nonlocal_bind` is 1 and the prefix is routed locally. A value that yields no address the host can use refuses the run with `local_address_unavailable`, and a site with no address in a family the Session holds fails with `address_family_unavailable`. None by default: the address the OS chooses. A Recipe may expose it but never sets it, since its addresses are the machine's own.",
       "fixed_for_run": false,
       "name": "egress.local_addresses",
       "product": "collie",
@@ -23009,7 +23786,8 @@
       ],
       "scopes": [
         "connection",
-        "run"
+        "run",
+        "session"
       ],
       "value": {
         "oneOf": [
@@ -24252,6 +25030,75 @@
           "stdout",
           "file",
           "none"
+        ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "The expected OAuth 2.1 audience (`aud` claim and RFC 9728 `resource` identifier) a remote Streamable HTTP MCP server requires on incoming bearer tokens. Unset by default; required alongside `mcp.oauth.issuer` and TLS (`daemon.tls.*`) whenever `mcp --http` binds a non-loopback address. Tokens with another audience are refused and never passed to the engine or a Daemon. Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "mcp.oauth.audience",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "The OAuth 2.1 authorization server issuer URL (`https://…`; plain `http://` only for a loopback test stub) a remote Streamable HTTP MCP server trusts and publishes in its RFC 9728 protected-resource metadata (`authorization_servers`). Unset by default; required alongside `mcp.oauth.audience` and TLS (`daemon.tls.*`) whenever `mcp --http` binds a non-loopback address. Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "mcp.oauth.issuer",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "configuration",
+      "clearable": false,
+      "default": "browser",
+      "deprecated": null,
+      "description": "Which tool profile `mcp` serves when `--profile` is not passed: `browser` (the default), `agent`, `run`, `code` or `full`. A Collie profile offers the same tools in both Collie and Foxhound executables.",
+      "fixed_for_run": false,
+      "name": "mcp.profile",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "enum": [
+          "browser",
+          "agent",
+          "run",
+          "code",
+          "full"
         ]
       },
       "weakening": null,
@@ -28263,7 +29110,7 @@
       "clearable": false,
       "default": 30000,
       "deprecated": null,
-      "description": "How long a Secret provider may take to answer one reference before the resolution fails with `secret_unavailable`, `failure: \"timed_out\"`: 30 s. A provider that answers it is briefly busy, such as a rate limit's, is asked again within it, with exponential backoff and full jitter, after its `Retry-After` when it gave one.",
+      "description": "How long a Secret provider may take to answer one reference before the resolution fails with `secret_unavailable`, `failure: \"timed_out\"`, or `\"resolver_failed\"` for the program's own `resolveSecret`, asked for a `caller:` reference: 30 s. A provider that answers it is briefly busy, such as a rate limit's, is asked again within it, with exponential backoff and full jitter, after its `Retry-After` when it gave one.",
       "fixed_for_run": false,
       "name": "timeout.secret",
       "product": "collie",
@@ -28586,6 +29433,13 @@
   "shared_type_values": [
     {
       "arrived_in": "0.1",
+      "description": "The `browser` MCP profile plus `page_agent`.",
+      "name": "agent",
+      "product": "collie",
+      "type": "mcp_profile"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A Run waits for a person's approval.",
       "name": "approval_requested",
       "product": "collie",
@@ -28621,6 +29475,13 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "Collie's default MCP profile: Run lifecycle, Session and page opening/closing, navigation and reading, locator actions, and Saved identity listing.",
+      "name": "browser",
+      "product": "collie",
+      "type": "mcp_profile"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A Session ran Firefox.",
       "name": "browser_build_firefox",
       "product": "collie",
@@ -28651,6 +29512,13 @@
       "arrived_in": "0.1",
       "description": "The time a run held a browser, in milliseconds (ADR 0101).",
       "name": "browser_time",
+      "product": "collie",
+      "type": "usage_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Requests answered from the Response cache, counted apart from requests (ADR 0046).",
+      "name": "cache_hits",
       "product": "collie",
       "type": "usage_kind"
     },
@@ -28723,6 +29591,13 @@
       "name": "clean_up_rules_stale",
       "product": "collie",
       "type": "run_warning_code"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Code mode (`code_mode_run`) and product documentation resources, with no per-operation tools.",
+      "name": "code",
+      "product": "collie",
+      "type": "mcp_profile"
     },
     {
       "arrived_in": "0.1",
@@ -28873,6 +29748,13 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "Every agent-surface operation of the Product, excluding person-only and granting operations.",
+      "name": "full",
+      "product": "collie",
+      "type": "mcp_profile"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A Session's human input fell back to plain input.",
       "name": "human_input_fallback",
       "product": "collie",
@@ -28978,6 +29860,20 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "A schema of the Run marked one or more fields as personal (`\"x-goodfetch-personal\": true`): the advisory personal-data notice was shown once, naming the fields, without blocking the Run (ADR 0016).",
+      "name": "personal_data_notice",
+      "product": "collie",
+      "type": "run_warning_code"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A Run's schema marked one or more fields as personal (`\"x-goodfetch-personal\": true`): the advisory personal-data notice was shown once for the Run, naming the fields, without blocking it (ADR 0016).",
+      "name": "personal_data_notice",
+      "product": "collie",
+      "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "Calls a run made into Plugins, of every form, per implementation (ADR 0033).",
       "name": "plugin_calls",
       "product": "collie",
@@ -29010,6 +29906,13 @@
       "name": "politeness_store_degraded",
       "product": "collie",
       "type": "run_warning_code"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A run set a Politeness or Site-preferences value that presses a site harder than its built-in default, or a `site_preferences.robots_txt_user_agent`, once per run per key, with the key, its value, its built-in default and the layer that set it (ADR 0086).",
+      "name": "politeness_weakened",
+      "product": "collie",
+      "type": "audit_kind"
     },
     {
       "arrived_in": "0.1",
@@ -29080,6 +29983,13 @@
       "name": "requests",
       "product": "collie",
       "type": "usage_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Runs, Run reports, `recipe_start`, `catalog_run_start`, `schedule_*`, `usage_*`, and Run index reads, with no page tools.",
+      "name": "run",
+      "product": "collie",
+      "type": "mcp_profile"
     },
     {
       "arrived_in": "0.1",

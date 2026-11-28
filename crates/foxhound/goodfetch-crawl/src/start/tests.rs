@@ -196,6 +196,73 @@ impl Client {
         }
     }
 
+    /// Handles an engine-initiated request or cancel notification, returning
+    /// `None` when handled or `Some(message)` when `message` is a reply to a
+    /// client call.
+    async fn dispatch_engine_message(
+        &mut self,
+        message: Value,
+        handler: &mut impl FnMut(&Value) -> Reply,
+    ) -> Option<Value> {
+        if message.get("method").is_some() {
+            self.arrivals.push((message.clone(), Instant::now()));
+        }
+        if message.get("method").and_then(Value::as_str) == Some("$/cancel") {
+            let cancelled = &message["params"]["id"];
+            if let Some(records) = self.late.clone()
+                && self.silent.contains(cancelled)
+            {
+                let records: Vec<Value> = records
+                    .into_iter()
+                    .map(|data| json!({ "dataset": "pages", "data": data }))
+                    .collect();
+                self.send(
+                    &json!({ "jsonrpc": "2.0", "id": cancelled, "result": { "records": records } }),
+                )
+                .await;
+            }
+            None
+        } else if message.get("method").and_then(Value::as_str) == Some("crawl_request.handle") {
+            self.handled.push(message["params"].clone());
+            let reply = self.answering(handler(&message["params"])).await;
+            match reply {
+                Reply::Records(records) => {
+                    let records: Vec<Value> = records
+                        .into_iter()
+                        .map(|data| json!({ "dataset": "pages", "data": data }))
+                        .collect();
+                    self.send(&json!({ "jsonrpc": "2.0", "id": message["id"], "result": { "records": records } }))
+                        .await;
+                }
+                reply @ (Reply::Fails(..) | Reply::FailsWith(..) | Reply::Blocked(_)) => {
+                    self.failing(&message["id"], reply).await;
+                }
+                Reply::Skips(text) => {
+                    self.send(&json!({ "jsonrpc": "2.0", "id": message["id"], "result": { "skipped": { "message": text } } }))
+                        .await;
+                }
+                Reply::Silent => self.silent.push(message["id"].clone()),
+                Reply::Calls(..) | Reply::After(..) => {
+                    unreachable!("invariant: the calls were sent and the waits waited above")
+                }
+            }
+            None
+        } else if message.get("method").and_then(Value::as_str) == Some("crawl_hook.handle") {
+            self.hooked.push(message["params"].clone());
+            match self.answering(handler(&message["params"])).await {
+                Reply::Records(_) => {
+                    self.send(&json!({ "jsonrpc": "2.0", "id": message["id"], "result": {} }))
+                        .await;
+                }
+                Reply::Silent => self.silent.push(message["id"].clone()),
+                reply => self.failing(&message["id"], reply).await,
+            }
+            None
+        } else {
+            Some(message)
+        }
+    }
+
     /// Sends the call `method` and answers the engine's handler requests
     /// with `handler` until the call's reply arrives, which it answers. A
     /// `crawl.start` that declares no Dataset declares `pages`, which the
@@ -218,60 +285,48 @@ impl Client {
                 .next()
                 .await
                 .expect("the engine closed before replying");
-            if message.get("method").is_some() {
-                self.arrivals.push((message.clone(), Instant::now()));
-            }
-            if message.get("method").and_then(Value::as_str) == Some("$/cancel") {
-                let cancelled = &message["params"]["id"];
-                if let Some(records) = self.late.clone()
-                    && self.silent.contains(cancelled)
-                {
-                    let records: Vec<Value> = records
-                        .into_iter()
-                        .map(|data| json!({ "dataset": "pages", "data": data }))
-                        .collect();
-                    self.send(&json!({ "jsonrpc": "2.0", "id": cancelled, "result": { "records": records } }))
-                        .await;
-                }
-            } else if message.get("method").and_then(Value::as_str) == Some("crawl_request.handle")
+            if let Some(reply) = self.dispatch_engine_message(message, handler).await
+                && reply["id"] == json!(id)
             {
-                self.handled.push(message["params"].clone());
-                let reply = self.answering(handler(&message["params"])).await;
-                match reply {
-                    Reply::Records(records) => {
-                        let records: Vec<Value> = records
-                            .into_iter()
-                            .map(|data| json!({ "dataset": "pages", "data": data }))
-                            .collect();
-                        self.send(&json!({ "jsonrpc": "2.0", "id": message["id"], "result": { "records": records } }))
-                            .await;
-                    }
-                    reply @ (Reply::Fails(..) | Reply::FailsWith(..) | Reply::Blocked(_)) => {
-                        self.failing(&message["id"], reply).await;
-                    }
-                    Reply::Skips(text) => {
-                        self.send(&json!({ "jsonrpc": "2.0", "id": message["id"], "result": { "skipped": { "message": text } } }))
-                            .await;
-                    }
-                    Reply::Silent => self.silent.push(message["id"].clone()),
-                    Reply::Calls(..) | Reply::After(..) => {
-                        unreachable!("invariant: the calls were sent and the waits waited above")
-                    }
-                }
-            } else if message.get("method").and_then(Value::as_str) == Some("crawl_hook.handle") {
-                self.hooked.push(message["params"].clone());
-                match self.answering(handler(&message["params"])).await {
-                    Reply::Records(_) => {
-                        self.send(&json!({ "jsonrpc": "2.0", "id": message["id"], "result": {} }))
-                            .await;
-                    }
-                    Reply::Silent => self.silent.push(message["id"].clone()),
-                    reply => self.failing(&message["id"], reply).await,
-                }
-            } else if message["id"] == json!(id) {
-                return message;
+                return reply;
             }
         }
+    }
+
+    /// Sends two calls back-to-back without waiting for the first reply,
+    /// handling any engine requests until both replies arrive, and returns
+    /// them in request order.
+    pub(crate) async fn call_pair(
+        &mut self,
+        (first_method, first_params): (&str, Value),
+        (second_method, second_params): (&str, Value),
+        handler: &mut impl FnMut(&Value) -> Reply,
+    ) -> (Value, Value) {
+        let first_id = self.next_id;
+        self.next_id += 1;
+        let second_id = self.next_id;
+        self.next_id += 1;
+        let first_params = as_sent(first_method, first_params);
+        let second_params = as_sent(second_method, second_params);
+        self.send(&json!({ "jsonrpc": "2.0", "id": first_id, "method": first_method, "params": first_params }))
+            .await;
+        self.send(&json!({ "jsonrpc": "2.0", "id": second_id, "method": second_method, "params": second_params }))
+            .await;
+        let (mut first, mut second) = (None, None);
+        while first.is_none() || second.is_none() {
+            let message = self
+                .next()
+                .await
+                .expect("the engine closed before replying");
+            if let Some(reply) = self.dispatch_engine_message(message, handler).await {
+                if reply["id"] == json!(first_id) {
+                    first = Some(reply);
+                } else if reply["id"] == json!(second_id) {
+                    second = Some(reply);
+                }
+            }
+        }
+        (first.unwrap(), second.unwrap())
     }
 
     /// Answers the handler request or Hook call `id` with the failure
@@ -516,7 +571,7 @@ pub(crate) fn engine() -> Engine {
         .with(goodfetch_frontier::contribution())
         .with(goodfetch_session_pool::contribution())
         .with(goodfetch_dataset::contribution(crate::url_of))
-        .with(super::contribution(tiers()));
+        .with(super::contribution(tiers(), goodfetch_sink::Sinks::new()));
     Engine::new(identity, &composition).unwrap()
 }
 
@@ -1979,4 +2034,152 @@ fn a_crawl_whose_redirect_count_the_browser_cannot_keep_is_refused(#[case] max: 
         ),
         "{refused}"
     );
+}
+
+/// `datasets.<name>.retention` configured on a crawl Run is parsed through the
+/// settings resolver and wired through `CrawlRun::started` so expired Records
+/// of that Dataset are pruned on the paused clock while other Datasets stay;
+/// setting `datasets` on a Label is refused with `setting_not_applicable`
+/// naming `datasets` (ADR 0016; ticket 694).
+///
+async fn dataset_record_count(client: &mut Client, run_id: &str, dataset: &str) -> usize {
+    let page = client
+        .call(
+            "dataset.page",
+            json!({ "run_id": run_id, "dataset": dataset }),
+            &mut |_| Reply::Silent,
+        )
+        .await;
+    page["result"]["records"]
+        .as_array()
+        .map_or(usize::MAX, Vec::len)
+}
+
+fn retention_seed_reply(params: &Value, second_url: &str) -> Reply {
+    let req_id = params["crawl_request"]["id"].clone();
+    let lease = params["lease_epoch"].clone();
+    if params["crawl_request"]["url"] == json!(second_url) {
+        return Reply::After(
+            Duration::from_secs(16),
+            Box::new(Reply::Records(Vec::new())),
+        );
+    }
+    Reply::Calls(
+        vec![
+            (
+                "crawl_request.push",
+                json!({
+                    "run_id": "retention-wired",
+                    "crawl_request_id": req_id,
+                    "lease_epoch": lease,
+                    "dataset": "contacts",
+                    "records": [{ "email": "old@example.test" }],
+                }),
+            ),
+            (
+                "crawl_request.push",
+                json!({
+                    "run_id": "retention-wired",
+                    "crawl_request_id": req_id,
+                    "lease_epoch": lease,
+                    "dataset": "archive",
+                    "records": [{ "email": "keep@example.test" }],
+                }),
+            ),
+            (
+                "crawl_request.enqueue",
+                json!({
+                    "run_id": "retention-wired",
+                    "crawl_request_id": req_id,
+                    "lease_epoch": lease,
+                    "url": second_url,
+                    "label": "page",
+                }),
+            ),
+        ],
+        Box::new(Reply::Records(Vec::new())),
+    )
+}
+
+/// Covers: story:4-120, setting:datasets, error:setting_not_applicable
+#[test]
+fn dataset_retention_wired_through_crawl_run_started_prunes_expired_records_and_refuses_label_scope()
+ {
+    let env = TestEnv::new();
+
+    let (label_refusal, remaining_contacts, remaining_archive) = crawl(
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let label_refusal = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "labels": {
+                            "page": {
+                                "settings": {
+                                    "datasets": { "contacts": { "retention": 10_000 } },
+                                }
+                            }
+                        },
+                        "run_id": "retention-on-label",
+                        "seeds": seeds(1),
+                        "datasets": [{ "name": "contacts" }],
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "labels": { "page": {} },
+                        "run_id": "retention-wired",
+                        "seeds": seeds(1),
+                        "datasets": [{ "name": "contacts" }, { "name": "archive" }],
+                        "settings": {
+                            "crawl": { "keep_alive": true },
+                            "timeout": { "handler": 30_000 },
+                            "datasets": { "contacts": { "retention": 10_000 } },
+                        },
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await;
+            assert_eq!(
+                started["result"]["run_id"],
+                json!("retention-wired"),
+                "{started}"
+            );
+
+            let second_url = seeds(2)[1]["url"].as_str().unwrap().to_owned();
+            let handled = client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "retention-wired" }),
+                    &mut |params| retention_seed_reply(params, &second_url),
+                )
+                .await;
+            assert_eq!(
+                handled["result"]["lifecycle"],
+                json!("finished"),
+                "{handled}"
+            );
+
+            let contacts = dataset_record_count(client, "retention-wired", "contacts").await;
+            let archive = dataset_record_count(client, "retention-wired", "archive").await;
+            (label_refusal, contacts, archive)
+        },
+    );
+
+    let refusal = &label_refusal["error"]["data"];
+    assert_eq!(
+        (&refusal["code"], &refusal["key"]),
+        (
+            &json!("setting_not_applicable"),
+            &json!("datasets.contacts.retention")
+        ),
+        "{label_refusal}"
+    );
+    assert_eq!((remaining_contacts, remaining_archive), (0, 1));
 }

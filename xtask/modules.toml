@@ -135,6 +135,10 @@ evidence = ["list"]
 list = []
 sweep = []
 
+# Which of `docs_site`'s own modules may import which.
+[submodules.docs_site]
+reference = []
+
 # Which of `docs_samples`'s own modules may import which.
 [submodules.docs_samples]
 blocks = ["render"]
@@ -269,7 +273,8 @@ drift = ["budget", "figure", "figures", "gungraun"]
 figure = []
 figures = ["compare", "figure"]
 gungraun = ["figure"]
-measure = ["budget", "gungraun", "reference"]
+measure = ["budget", "gungraun", "protocol", "reference"]
+protocol = ["figure"]
 pull_request = ["compare"]
 reference = ["budget", "compare", "figure", "table"]
 table = ["compare", "figure"]

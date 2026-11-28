@@ -75,6 +75,36 @@
         }
       ]
     },
+    "AbortedDiscoveryRequest": {
+      "description": "An unsafe network request aborted unsent during a discovery click (issue\n1087): any method other than `GET`, `HEAD` or `OPTIONS`.",
+      "oneOf": [
+        {
+          "description": "A request with an unsafe HTTP method was aborted before leaving the\nbrowser so discovery clicks never place an order or mutate a site.",
+          "properties": {
+            "kind": {
+              "const": "unsafe_request_aborted",
+              "type": "string"
+            },
+            "method": {
+              "arrived_in": "0.1",
+              "description": "The aborted request's HTTP method, such as `POST`.",
+              "type": "string"
+            },
+            "url": {
+              "arrived_in": "0.1",
+              "description": "The aborted request's URL.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "method",
+            "url"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "Acted": {
       "description": "What a locator action answers once its input landed on its target:\nnothing, since no operation returns a handle on an element (ADR 0085).",
       "type": "object"
@@ -1935,6 +1965,14 @@
           "arrived_in": "0.1",
           "description": "The Response recording the Run replays or records (ADR 0105)."
         },
+        "recording_bytes": {
+          "arrived_in": "0.1",
+          "description": "The Response recording's bytes in Base64, when the SDK read the file on\nthe program's machine for `mode: \"replay\"` (ADR 0105); empty string for\na test engine's empty replay recording.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "run_id": {
           "arrived_in": "0.1",
           "description": "The Run's ID, as `run.start`'s.",
@@ -2702,6 +2740,130 @@
         "checkpoint",
         "run_file",
         "fix"
+      ],
+      "type": "object"
+    },
+    "CheckpointSaveAsParams": {
+      "additionalProperties": false,
+      "description": "What `checkpoint.save_as` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "location": {
+          "arrived_in": "0.1",
+          "description": "Where the Checkpoint is on the engine's machine, as `run.checkpoint` answered.",
+          "type": "string"
+        },
+        "path": {
+          "arrived_in": "0.1",
+          "description": "The program's path, absolute, which an Attached engine writes\nitself; any other engine leaves it to the SDK and sends the file's\nbytes instead.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run's ID."
+        }
+      },
+      "required": [
+        "run_id",
+        "location"
+      ],
+      "type": "object"
+    },
+    "CheckpointSaved": {
+      "description": "What `checkpoint.save_as` answers once the file is whole.",
+      "properties": {
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "The SHA-256 of its bytes, in lowercase hexadecimal.",
+          "type": "string"
+        },
+        "run_epoch": {
+          "arrived_in": "0.1",
+          "description": "The run epoch of the writer that took the Checkpoint (ADR 0003).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "size": {
+          "arrived_in": "0.1",
+          "description": "The file's size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "written": {
+          "arrived_in": "0.1",
+          "description": "Whether the engine wrote the program's path itself; when not, the\n`$/chunk` notifications before this answer carried every byte, and\nthe SDK writes the path.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "size",
+        "digest",
+        "written",
+        "run_epoch"
+      ],
+      "type": "object"
+    },
+    "CheckpointStreamParams": {
+      "additionalProperties": false,
+      "description": "What `checkpoint.stream` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "location": {
+          "arrived_in": "0.1",
+          "description": "Where the Checkpoint is on the engine's machine, as `run.checkpoint` answered.",
+          "type": "string"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run's ID."
+        }
+      },
+      "required": [
+        "run_id",
+        "location"
+      ],
+      "type": "object"
+    },
+    "CheckpointStreamed": {
+      "description": "What `checkpoint.stream` answers once it sent every byte.",
+      "properties": {
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "The SHA-256 of its bytes, in lowercase hexadecimal.",
+          "type": "string"
+        },
+        "run_epoch": {
+          "arrived_in": "0.1",
+          "description": "The run epoch of the writer that took the Checkpoint (ADR 0003).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "size": {
+          "arrived_in": "0.1",
+          "description": "The file's size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "size",
+        "digest",
+        "run_epoch"
       ],
       "type": "object"
     },
@@ -3791,6 +3953,88 @@
       ],
       "type": "object"
     },
+    "CrawlRequestEnqueueLinksByClickingElementsParams": {
+      "additionalProperties": false,
+      "description": "What `crawl_request.enqueue_links_by_clicking_elements` takes: a locator on\nthe attempt's browser page whose matched elements are clicked in document\norder through the guard to discover script-only links (ADR 0093; issue 1087).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "crawl_request_id": {
+          "arrived_in": "0.1",
+          "description": "The ID of the crawl request whose attempt enqueues.",
+          "type": "string"
+        },
+        "exclude": {
+          "arrived_in": "0.1",
+          "description": "URL patterns a link must match none of, besides the crawl's scope.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "include": {
+          "arrived_in": "0.1",
+          "description": "URL patterns, globs as `crawl.scope.include`'s, of which a link must\nmatch one when there are any, besides the crawl's scope, which they\nonly narrow.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "label": {
+          "arrived_in": "0.1",
+          "description": "Their Label.",
+          "type": "string"
+        },
+        "lease_epoch": {
+          "arrived_in": "0.1",
+          "description": "The attempt's lease epoch, as `crawl_request.handle` gave it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "limit": {
+          "arrived_in": "0.1",
+          "description": "At most this many links are added; once they are, each later\ndiscovered URL the Frontier would judge is not added, with\n`link_limit`. None for no limit.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "locator": {
+          "$ref": "#/$defs/Locator",
+          "arrived_in": "0.1",
+          "description": "The locator, on the browser page `crawl_request.handle` gave."
+        },
+        "payload": {
+          "arrived_in": "0.1",
+          "description": "The one Payload every discovered link takes."
+        },
+        "priority": {
+          "arrived_in": "0.1",
+          "default": 0,
+          "description": "Their priority among the requests of their domain, as\n`crawl_request.enqueue`'s; 0 by default.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The crawl's Run."
+        }
+      },
+      "required": [
+        "run_id",
+        "crawl_request_id",
+        "lease_epoch",
+        "locator",
+        "label"
+      ],
+      "type": "object"
+    },
     "CrawlRequestEnqueueLinksParams": {
       "additionalProperties": false,
       "description": "What `crawl_request.enqueue_links` takes: every link a locator matches,\nto add from one attempt under one Label (ADR 0093).",
@@ -4418,6 +4662,32 @@
       "description": "What `crawl_request.push` answers once every Record is staged.",
       "type": "object"
     },
+    "CrawlRequestRef": {
+      "description": "A crawl request named by an uncertain Effect (ADR 0106).",
+      "properties": {
+        "id": {
+          "arrived_in": "0.1",
+          "description": "The crawl request's ID.",
+          "type": "string"
+        },
+        "label": {
+          "arrived_in": "0.1",
+          "description": "The crawl request's Label.",
+          "type": "string"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The crawl request's URL.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "url",
+        "label"
+      ],
+      "type": "object"
+    },
     "CrawlRunProgress": {
       "additionalProperties": true,
       "description": "A crawl's progress (ADR 0102): what a crawl adds to every Run's, a part\nno area supplied being absent.",
@@ -4622,6 +4892,14 @@
       "additionalProperties": true,
       "description": "A crawl's Run report (ADR 0102): what a crawl adds to every Run's\nreport, a part no area supplied being absent. On the wire, a crawl's\nparts sit beside every Run's, which a reader of [`RunReport`] keeps among\nits `kind_parts`.",
       "properties": {
+        "cache_mode": {
+          "arrived_in": "0.1",
+          "description": "Set to `\"replay\"` when the Run used `cache.mode: \"replay\"` (ADR 0046);\nabsent otherwise.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "checkpoint": {
           "anyOf": [
             {
@@ -4996,6 +5274,18 @@
           ],
           "arrived_in": "0.1",
           "description": "The project configuration the Client found, layer 3 (ADR 0083)."
+        },
+        "recording": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Recording"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The Response recording the crawl replays or records (ADR 0105)."
         },
         "run_id": {
           "arrived_in": "0.1",
@@ -6420,6 +6710,34 @@
       "description": "What `page.on_dialog` answers when its page closes.",
       "type": "object"
     },
+    "DiscoveryClickRefusal": {
+      "description": "A matched element whose discovery click the guard refused (issue 1087).",
+      "properties": {
+        "code": {
+          "arrived_in": "0.1",
+          "description": "The guard's Error code (for example `deadline_exceeded`).",
+          "type": "string"
+        },
+        "index": {
+          "arrived_in": "0.1",
+          "description": "Zero-based index of the matched element in document order.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "message": {
+          "arrived_in": "0.1",
+          "description": "Why the guard refused the click.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "index",
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
     "DoctorFinding": {
       "description": "What `doctor` found about one part of the installation.",
       "properties": {
@@ -7524,6 +7842,39 @@
       ],
       "type": "object"
     },
+    "EnqueuedLinksByClickingElements": {
+      "description": "What `crawl_request.enqueue_links_by_clicking_elements` answers: what\nbecame of each discovered link, each unsafe request aborted unsent, and\nany matched element whose click the guard refused (issue 1087).",
+      "properties": {
+        "aborted": {
+          "arrived_in": "0.1",
+          "description": "Requests with a method other than `GET`, `HEAD` or `OPTIONS` aborted\nunsent during the clicks.",
+          "items": {
+            "$ref": "#/$defs/AbortedDiscoveryRequest"
+          },
+          "type": "array"
+        },
+        "links": {
+          "arrived_in": "0.1",
+          "description": "Each discovered link's admission answer, as `crawl_request.enqueue_links`\nanswers.",
+          "items": {
+            "$ref": "#/$defs/EnqueuedLink"
+          },
+          "type": "array"
+        },
+        "refused": {
+          "arrived_in": "0.1",
+          "description": "Matched elements whose click the guard refused.",
+          "items": {
+            "$ref": "#/$defs/DiscoveryClickRefusal"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "links"
+      ],
+      "type": "object"
+    },
     "EquivalentForm": {
       "description": "Two spellings of one host's URLs a learned `equivalent_form` merges\n(ADR 0120), each learned on evidence: a redirect from one to the\nother, pairs of pages of matching signatures, or pages whose\n`rel=canonical` differs from their URL only by it.",
       "oneOf": [
@@ -8037,6 +8388,14 @@
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
+        },
+        "personal_columns": {
+          "arrived_in": "0.1",
+          "description": "The Dataset's fields marked with `\"x-goodfetch-personal\": true` in its\nJSON Schema, sorted (ADR 0016); empty when none are marked.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "records": {
           "arrived_in": "0.1",
@@ -15990,6 +16349,104 @@
       ],
       "type": "object"
     },
+    "NotificationSubscribeParams": {
+      "additionalProperties": false,
+      "description": "What `notification.subscribe` takes (ADR 0027; spec #608, issue 1403):\nregisters a `webhook` channel named for an Integration's trigger with a\nthin payload and a signing secret returned once.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "channel": {
+          "description": "The webhook channel name (named for the Integration's trigger).",
+          "type": "string"
+        },
+        "events": {
+          "arrived_in": "0.1",
+          "description": "The Notification events this subscription receives; attention set when omitted.",
+          "items": {
+            "$ref": "#/$defs/NotificationEvent"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "url": {
+          "description": "The webhook destination URL; checked against ADR 0017's endpoint rule.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "channel",
+        "url"
+      ],
+      "type": "object"
+    },
+    "NotificationSubscribeResult": {
+      "additionalProperties": false,
+      "description": "What `notification.subscribe` answers (ADR 0027; spec #608, issue 1403).",
+      "properties": {
+        "channel": {
+          "description": "The subscribed channel name.",
+          "type": "string"
+        },
+        "created": {
+          "description": "Whether this call created a new subscription (`false` on idempotent repeat).",
+          "type": "boolean"
+        },
+        "secret": {
+          "arrived_in": "0.1",
+          "description": "The Standard Webhooks `whsec_` signing secret, returned once when `created` is `true`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "channel",
+        "created"
+      ],
+      "type": "object"
+    },
+    "NotificationUnsubscribeParams": {
+      "additionalProperties": false,
+      "description": "What `notification.unsubscribe` takes (ADR 0027; spec #608, issue 1403).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "channel": {
+          "description": "The webhook channel name to remove.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "channel"
+      ],
+      "type": "object"
+    },
+    "NotificationUnsubscribeResult": {
+      "additionalProperties": false,
+      "description": "What `notification.unsubscribe` answers (ADR 0027; spec #608, issue 1403).",
+      "properties": {
+        "channel": {
+          "description": "The channel name.",
+          "type": "string"
+        },
+        "removed": {
+          "description": "Whether a subscription was removed (`false` when already absent).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "channel",
+        "removed"
+      ],
+      "type": "object"
+    },
     "Now": {
       "description": "The word `now`: from the next commit on.",
       "oneOf": [
@@ -19500,6 +19957,14 @@
           "arrived_in": "0.1",
           "description": "The Response recording the Run replays or records (ADR 0105)."
         },
+        "recording_bytes": {
+          "arrived_in": "0.1",
+          "description": "The Response recording's bytes in Base64, when the SDK read the file on\nthe program's machine for `mode: \"replay\"` (ADR 0105); empty string for\na test engine's empty replay recording.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "run_id": {
           "arrived_in": "0.1",
           "description": "The Run's ID, as `run.start`'s.",
@@ -20016,6 +20481,69 @@
         "mode",
         "file",
         "responses_used"
+      ],
+      "type": "object"
+    },
+    "RecordingSaveAsParams": {
+      "additionalProperties": false,
+      "description": "What `recording.save_as` takes (ADRs 0105 and 0116).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "filename": {
+          "arrived_in": "0.1",
+          "description": "The recording's file name (such as `site.warc.gz`), used for `warcinfo`\nand `.gz` per-record gzip detection when `path` is absent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "arrived_in": "0.1",
+          "description": "The program's path, absolute, which an Attached engine writes\nitself; any other engine leaves it to the SDK and sends the file's\nbytes in `$/chunk` notifications instead.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run's ID."
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "type": "object"
+    },
+    "RecordingSaved": {
+      "description": "What `recording.save_as` answers once the file is whole (ADRs 0105 and 0116).",
+      "properties": {
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "The SHA-256 of its bytes, in lowercase hexadecimal.",
+          "type": "string"
+        },
+        "size": {
+          "arrived_in": "0.1",
+          "description": "The file's size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "written": {
+          "arrived_in": "0.1",
+          "description": "Whether the engine wrote the program's path itself; when not, the\n`$/chunk` notifications before this answer carried every byte, and\nthe SDK writes the path.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "size",
+        "digest",
+        "written"
       ],
       "type": "object"
     },
@@ -20577,6 +21105,18 @@
       "additionalProperties": false,
       "description": "What a request's `_meta` holds (ADR 0132), which its runtime writes and\nnever a program: its Trace context, with no Baggage, and the raw mark of\na call a program made through the raw `call` (ADR 0099). A closed\nobject: the engine refuses any other key. The schema checks only that\neach Trace context field is a string: a receiver drops a value it cannot\nuse, and never fails the call for it.",
       "properties": {
+        "form": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Form"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Optional per-call naming form override (ADR 0099): a Framework adapter\nriding on an SDK's Connection sends `tool` here so the engine renders\nnames in error messages and `fix` hints in tool form."
+        },
         "raw": {
           "arrived_in": "0.1",
           "description": "Whether the program sent the call through the raw `call`, the way\ndown to an operation its SDK does not generate (ADR 0099): an SDK\nsets it on that call alone, and refuses a `_meta` the program writes\ninto its params, so a program neither forges nor removes it. The\nengine validates and enforces a raw call as any other.",
@@ -21175,6 +21715,18 @@
             "kind": {
               "const": "response_cache",
               "type": "string"
+            },
+            "run_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RunId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "arrived_in": "0.1",
+              "description": "The Run that fetched the cached response, when fetched in a Run."
             }
           },
           "required": [
@@ -22008,6 +22560,95 @@
       },
       "required": [
         "run_id"
+      ],
+      "type": "object"
+    },
+    "RunEraseParams": {
+      "additionalProperties": false,
+      "description": "What `run.erase` takes: a Run no engine runs, and a value or key (or both)\nwhose matching data is erased across the Run's stored Records, Baseline\nrows, Checkpoint fields and Response cache entries (ADR 0016).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "key": {
+          "arrived_in": "0.1",
+          "description": "A field name or dotted path (or key value) to erase across the Run's\nstored data.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The crawl's Run, which no engine runs."
+        },
+        "value": {
+          "arrived_in": "0.1",
+          "description": "A value to erase wherever it appears across the Run's stored data.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "type": "object"
+    },
+    "RunErased": {
+      "description": "What `run.erase` answers once the matching data is erased across the Run.",
+      "properties": {
+        "baseline_rows": {
+          "arrived_in": "0.1",
+          "description": "How many Baseline rows it erased.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "checkpoint_entries": {
+          "arrived_in": "0.1",
+          "description": "How many Checkpoint entries or fields it erased.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "records": {
+          "arrived_in": "0.1",
+          "description": "How many committed Records it erased.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rejected_records": {
+          "arrived_in": "0.1",
+          "description": "How many rejected Records it erased.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "response_cache_entries": {
+          "arrived_in": "0.1",
+          "description": "How many Response cache entries it erased.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The crawl's Run."
+        }
+      },
+      "required": [
+        "run_id",
+        "records",
+        "rejected_records",
+        "baseline_rows",
+        "checkpoint_entries",
+        "response_cache_entries"
       ],
       "type": "object"
     },
@@ -22983,6 +23624,14 @@
       "additionalProperties": true,
       "description": "What a Run states about itself when it ends (ADR 0102). A part no area\nsupplied is absent, never zero.",
       "properties": {
+        "cache_mode": {
+          "arrived_in": "0.1",
+          "description": "Set to `\"replay\"` when the Run used `cache.mode: \"replay\"` (ADR 0046);\nabsent otherwise.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "checkpoint": {
           "anyOf": [
             {
@@ -23744,6 +24393,14 @@
           "arrived_in": "0.1",
           "description": "The Response recording the Run replays or records (ADR 0105): an\ninput of the Run, as `plan` is."
         },
+        "recording_bytes": {
+          "arrived_in": "0.1",
+          "description": "The Response recording's bytes in Base64, when the SDK read the file on\nthe program's machine for `mode: \"replay\"` (ADR 0105); empty string for\na test engine's empty replay recording.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "run_id": {
           "arrived_in": "0.1",
           "description": "The Run's ID; the engine generates a lowercase ULID when it is\nabsent. An existing ID reaches that Run when the caller and the\ninputs match, as `run.start` says, and fails with `run_conflict`\notherwise.",
@@ -24187,6 +24844,58 @@
       ],
       "type": "object"
     },
+    "RunTrace": {
+      "description": "A Run's trace copy, kept on the engine's machine (ADRs 0102 and 0116).",
+      "properties": {
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "The SHA-256 of its bytes, in lowercase hexadecimal.",
+          "type": "string"
+        },
+        "location": {
+          "arrived_in": "0.1",
+          "description": "Where it is: the trace file's path on the engine's machine.",
+          "type": "string"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run's ID."
+        },
+        "size": {
+          "arrived_in": "0.1",
+          "description": "Its size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "run_id",
+        "location",
+        "size",
+        "digest"
+      ],
+      "type": "object"
+    },
+    "RunTraceResult": {
+      "description": "What `run.trace` answers: the Run's trace copy, or none when the Run keeps\nno trace.",
+      "properties": {
+        "trace": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunTrace"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The Run's trace copy, or null when the Run keeps no trace."
+        }
+      },
+      "type": "object"
+    },
     "RunTrigger": {
       "description": "What fired a Schedule's occurrence (ADR 0036), as its run's reserved\n`goodfetch.trigger` tag names it.",
       "oneOf": [
@@ -24219,6 +24928,13 @@
           "$ref": "#/$defs/Milliseconds",
           "arrived_in": "0.1",
           "description": "How long it held a browser."
+        },
+        "cache_hits": {
+          "arrived_in": "0.1",
+          "description": "The requests answered from the Response cache, counted apart from\n`requests` (ADR 0046).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
         },
         "limits": {
           "arrived_in": "0.1",
@@ -25560,6 +26276,20 @@
         }
       ]
     },
+    "SecretResolved": {
+      "description": "What `resolveSecret` answers: the value. Its `Debug` leaves it out.",
+      "properties": {
+        "value": {
+          "arrived_in": "0.1",
+          "description": "The value.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "value"
+      ],
+      "type": "object"
+    },
     "SecretUnavailableDetails": {
       "description": "What `secret_unavailable` details.",
       "properties": {
@@ -25618,6 +26348,38 @@
       "required": [
         "placeholder",
         "bound"
+      ],
+      "type": "object"
+    },
+    "SecretsResolveParams": {
+      "description": "What `secrets.resolve` gives the program's `resolveSecret`.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "domain": {
+          "arrived_in": "0.1",
+          "description": "The host the value is sent to, where the use has one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The reference's name, what follows `caller:`.",
+          "type": "string"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run that uses it, which this Connection opened."
+        }
+      },
+      "required": [
+        "name",
+        "run_id"
       ],
       "type": "object"
     },
@@ -26816,6 +27578,426 @@
       "required": [
         "signing_keys",
         "authority"
+      ],
+      "type": "object"
+    },
+    "SinkDeliver": {
+      "description": "What `sink.deliver` answers (ADR 0026).",
+      "properties": {
+        "dead_letters": {
+          "arrived_in": "0.1",
+          "description": "How many dead letters remain for this Run and Sink after this call.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "delivered": {
+          "arrived_in": "0.1",
+          "description": "How many Records or dead letters were delivered by this call.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run whose Records were delivered."
+        },
+        "sink": {
+          "arrived_in": "0.1",
+          "description": "The Sink's name.",
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/SinkStatus",
+          "arrived_in": "0.1",
+          "description": "The Sink's status after this delivery."
+        }
+      },
+      "required": [
+        "run_id",
+        "sink",
+        "delivered",
+        "dead_letters",
+        "status"
+      ],
+      "type": "object"
+    },
+    "SinkDeliverAction": {
+      "description": "What `sink.deliver` does against a Run's committed Records or dead letters\n(ADR 0026).",
+      "oneOf": [
+        {
+          "description": "Redelivers one delivery by its `delivery_id`, carrying the same\ndelivery ID so the destination can deduplicate it.",
+          "properties": {
+            "delivery_id": {
+              "arrived_in": "0.1",
+              "description": "The delivery ID to redeliver (`<run_id>/<sink>/<dataset>/<number>`).",
+              "type": "string"
+            },
+            "kind": {
+              "const": "redeliver",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "delivery_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Recovers failed deliveries (dead letters) committed at or after `since`\n(RFC 3339 in UTC).",
+          "properties": {
+            "kind": {
+              "const": "recover",
+              "type": "string"
+            },
+            "since": {
+              "$ref": "#/$defs/PointInTime",
+              "arrived_in": "0.1",
+              "description": "RFC 3339 UTC timestamp lower bound (inclusive)."
+            }
+          },
+          "required": [
+            "kind",
+            "since"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Replays committed Records of the Run that were never delivered to the\nSink.",
+          "properties": {
+            "kind": {
+              "const": "replay",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Backfills every committed Record of a past Run to any configured Sink,\nincluding a Sink added after the Run ended.",
+          "properties": {
+            "kind": {
+              "const": "backfill",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SinkDeliverParams": {
+      "additionalProperties": false,
+      "description": "What `sink.deliver` takes (ADRs 0026 and 0099).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "action": {
+          "$ref": "#/$defs/SinkDeliverAction",
+          "arrived_in": "0.1",
+          "description": "Which delivery operation to run (`redeliver`, `recover`, `replay` or\n`backfill`)."
+        },
+        "project": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The project configuration the Client found, layer 3 (ADR 0083)."
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run whose Records or dead letters to deliver."
+        },
+        "settings": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "Settings over the connection's, nested by key, as a crawl's Run takes\nthem (ADR 0083), such as a Sink added after the Run ended.",
+          "type": "object"
+        },
+        "sink": {
+          "arrived_in": "0.1",
+          "description": "The Sink's name, its key under `sinks`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "sink",
+        "action"
+      ],
+      "type": "object"
+    },
+    "SinkGuaranteeUnmetDetails": {
+      "description": "What `sink_guarantee_unmet` details.",
+      "properties": {
+        "cause": {
+          "arrived_in": "0.1",
+          "description": "Why the probe failed, for people; none when it proved a class.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "proved": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GuaranteeClass"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The class the Sink's probe proved; none when the probe failed."
+        },
+        "required": {
+          "$ref": "#/$defs/GuaranteeClass",
+          "arrived_in": "0.1",
+          "description": "The class the Run requires, its `crawl.min_sink_guarantee`."
+        },
+        "sink": {
+          "arrived_in": "0.1",
+          "description": "The Sink's name, its key under `sinks`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sink",
+        "required"
+      ],
+      "type": "object"
+    },
+    "SinkList": {
+      "description": "What `sink.list` answers (ADR 0026).",
+      "properties": {
+        "sinks": {
+          "arrived_in": "0.1",
+          "description": "Each Sink, in name order.",
+          "items": {
+            "$ref": "#/$defs/SinkListEntry"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "sinks"
+      ],
+      "type": "object"
+    },
+    "SinkListEntry": {
+      "description": "One Sink in `sink.list`'s answer (ADR 0026).",
+      "properties": {
+        "dead_letters": {
+          "arrived_in": "0.1",
+          "description": "How many deliveries are currently on its dead-letter list.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "guarantee_class": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GuaranteeClass"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Its Guarantee class, when probed or recorded on a Run; none when\nprobing failed outside any Run."
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The Sink's name, its key under `sinks`.",
+          "type": "string"
+        },
+        "outside_dedup_window": {
+          "arrived_in": "0.1",
+          "description": "How many deliveries fell outside the destination's deduplication\nwindow, and so were at least once.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "probe_cause": {
+          "arrived_in": "0.1",
+          "description": "Why probing failed outside a Run, when `guarantee_class` is absent.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SinkStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Its delivery status on the named Run; absent when listing\nconfigured Sinks outside a single Run."
+        }
+      },
+      "required": [
+        "name",
+        "dead_letters",
+        "outside_dedup_window"
+      ],
+      "type": "object"
+    },
+    "SinkListParams": {
+      "additionalProperties": false,
+      "description": "What `sink.list` takes: optionally one Run to read each Sink's status\nfrom, or settings over the connection's to probe and summarize every\nconfigured Sink (ADRs 0026 and 0099).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "project": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The project configuration the Client found, layer 3 (ADR 0083)."
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "When set, lists the Sinks that applied to this Run with its\nRun-scoped class, status, dead letters and deliveries outside the\ndeduplication window. When absent, lists the Sinks configured in\n`settings` and aggregates their dead letters and late deliveries\nacross Runs."
+        },
+        "settings": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "Settings over the connection's, nested by key, as a crawl's Run\ntakes them (ADR 0083).",
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "SinkProbe": {
+      "description": "What `sink.probe` answers.",
+      "properties": {
+        "outcome": {
+          "$ref": "#/$defs/SinkProbeOutcome",
+          "arrived_in": "0.1",
+          "description": "What its probe found."
+        },
+        "sink": {
+          "arrived_in": "0.1",
+          "description": "The Sink's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sink",
+        "outcome"
+      ],
+      "type": "object"
+    },
+    "SinkProbeOutcome": {
+      "description": "What a Sink's probe found.",
+      "oneOf": [
+        {
+          "description": "Its destination proved a Guarantee class.",
+          "properties": {
+            "class": {
+              "$ref": "#/$defs/GuaranteeClass",
+              "arrived_in": "0.1",
+              "description": "The class."
+            },
+            "status": {
+              "const": "proved",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "class"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Its probe failed: its destination did not resolve, open or answer.",
+          "properties": {
+            "cause": {
+              "arrived_in": "0.1",
+              "description": "Why, for people.",
+              "type": "string"
+            },
+            "status": {
+              "const": "failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "cause"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SinkProbeParams": {
+      "additionalProperties": false,
+      "description": "What `sink.probe` takes: the Sink, by its name among the `sinks` the\nsettings resolve to as a crawl's Run would.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "project": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The project configuration the Client found, layer 3 (ADR 0083)."
+        },
+        "settings": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "Settings over the connection's, nested by key, as a crawl's Run\ntakes them (ADR 0083), such as the `sinks` to probe.",
+          "type": "object"
+        },
+        "sink": {
+          "arrived_in": "0.1",
+          "description": "The Sink's name, its key under `sinks`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sink"
       ],
       "type": "object"
     },
@@ -28767,6 +29949,114 @@
       ],
       "type": "object"
     },
+    "TraceSaveAsParams": {
+      "additionalProperties": false,
+      "description": "What `trace.save_as` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "location": {
+          "arrived_in": "0.1",
+          "description": "Where the trace copy is on the engine's machine, as `run.trace` answered.",
+          "type": "string"
+        },
+        "path": {
+          "arrived_in": "0.1",
+          "description": "The program's path, absolute, which an Attached engine writes\nitself; any other engine leaves it to the SDK and sends the file's\nbytes instead.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run's ID."
+        }
+      },
+      "required": [
+        "run_id",
+        "location"
+      ],
+      "type": "object"
+    },
+    "TraceSaved": {
+      "description": "What `trace.save_as` answers once the file is whole.",
+      "properties": {
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "The SHA-256 of its bytes, in lowercase hexadecimal.",
+          "type": "string"
+        },
+        "size": {
+          "arrived_in": "0.1",
+          "description": "The file's size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "written": {
+          "arrived_in": "0.1",
+          "description": "Whether the engine wrote the program's path itself; when not, the\n`$/chunk` notifications before this answer carried every byte, and\nthe SDK writes the path.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "size",
+        "digest",
+        "written"
+      ],
+      "type": "object"
+    },
+    "TraceStreamParams": {
+      "additionalProperties": false,
+      "description": "What `trace.stream` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "location": {
+          "arrived_in": "0.1",
+          "description": "Where the trace copy is on the engine's machine, as `run.trace` answered.",
+          "type": "string"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run's ID."
+        }
+      },
+      "required": [
+        "run_id",
+        "location"
+      ],
+      "type": "object"
+    },
+    "TraceStreamed": {
+      "description": "What `trace.stream` answers once it sent every byte.",
+      "properties": {
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "The SHA-256 of its bytes, in lowercase hexadecimal.",
+          "type": "string"
+        },
+        "size": {
+          "arrived_in": "0.1",
+          "description": "The file's size in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "size",
+        "digest"
+      ],
+      "type": "object"
+    },
     "TransformProvenance": {
       "description": "How a Value transform gave one field (ADR 0123).",
       "properties": {
@@ -28888,14 +30178,6 @@
     "UncertainEffect": {
       "description": "An Effect a Run left uncertain (ADR 0106), until a person reconciles it.",
       "properties": {
-        "crawl_request": {
-          "arrived_in": "0.1",
-          "description": "The crawl request it ran for, in a crawl.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "entry": {
           "arrived_in": "0.1",
           "description": "Its Effect journal entry.",
@@ -28929,6 +30211,18 @@
           "arrived_in": "0.1",
           "description": "Why it is uncertain.",
           "type": "string"
+        },
+        "request": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CrawlRequestRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The crawl request it ran for, in a crawl; `null` on a Collie Run."
         },
         "since": {
           "$ref": "#/$defs/PointInTime",
@@ -30993,12 +32287,12 @@
                     "additionalProperties": false,
                     "properties": {
                       "initial": {
-                        "description": "The shortest wait of a domain's backoff: each wait is drawn at random between it and three times the previous wait (the first between it and three times it), never above `politeness.backoff.max`: 2 s. A shorter value is listed in the run's result.",
+                        "description": "The shortest wait of a domain's backoff: each wait is drawn at random between it and three times the previous wait (the first between it and three times it), never above `politeness.backoff.max`: 2 s. A shorter value is listed in the run's result; a Client acting for a model never sets a value shorter than 2 s and shorter than the layers below.",
                         "minimum": 0,
                         "type": "integer"
                       },
                       "max": {
-                        "description": "The longest wait of a domain's backoff: 60 s. A `Retry-After` may hold the domain longer, up to `politeness.retry_after.max`. A shorter value is listed in the run's result.",
+                        "description": "The longest wait of a domain's backoff: 60 s. A `Retry-After` may hold the domain longer, up to `politeness.retry_after.max`. A shorter value is listed in the run's result; a Client acting for a model never sets a value shorter than 60 s and shorter than the layers below.",
                         "minimum": 0,
                         "type": "integer"
                       }
@@ -31028,7 +32322,7 @@
                             "type": "null"
                           }
                         ],
-                        "description": "How many requests may be in flight at once on one domain key, counted across every run of the user that shares Politeness: a run admits one only while that combined count is below its own value. 1 by default (ADR 0086). A value above 1 (or `null`) is listed in the run's result as one that presses a site harder."
+                        "description": "How many requests may be in flight at once on one domain key, counted across every run of the user that shares Politeness: a run admits one only while that combined count is below its own value. 1 by default (ADR 0086). A value above 1 (or `null`) is listed in the run's result as one that presses a site harder; a Client acting for a model never sets a value harder than 1 and the layers below."
                       },
                       "delay": {
                         "anyOf": [
@@ -31041,7 +32335,7 @@
                             "type": "null"
                           }
                         ],
-                        "description": "How long a run waits after the last request start on a domain key, by any run of the user that shares Politeness, before it starts another there. 1 s by default (ADR 0086); 0 means no delay. A value below 1 s (or `null`) is listed in the run's result as one that presses a site harder."
+                        "description": "How long a run waits after the last request start on a domain key, by any run of the user that shares Politeness, before it starts another there. 1 s by default (ADR 0086); 0 means no delay. A value below 1 s (or `null`) is listed in the run's result as one that presses a site harder; a Client acting for a model never sets a value shorter than 1 s (or `null`) and shorter than the layers below."
                       },
                       "rate": {
                         "anyOf": [
@@ -31459,7 +32753,7 @@
                     "description": "How long a Run may go on before it checkpoints and stops at its next safe point, resumable; none by default."
                   },
                   "secret": {
-                    "description": "How long a Secret provider may take to answer one reference before the resolution fails with `secret_unavailable`, `failure: \"timed_out\"`: 30 s. A provider that answers it is briefly busy, such as a rate limit's, is asked again within it, with exponential backoff and full jitter, after its `Retry-After` when it gave one.",
+                    "description": "How long a Secret provider may take to answer one reference before the resolution fails with `secret_unavailable`, `failure: \"timed_out\"`, or `\"resolver_failed\"` for the program's own `resolveSecret`, asked for a `caller:` reference: 30 s. A provider that answers it is briefly busy, such as a rate limit's, is asked again within it, with exponential backoff and full jitter, after its `Retry-After` when it gave one.",
                     "minimum": 0,
                     "type": "integer"
                   },
@@ -32123,6 +33417,29 @@
                       }
                     ],
                     "description": "The longest URL a crawl admits, in characters as the WHATWG parser serializes it, without its fragment (Scrapy's `URLLENGTH_LIMIT`): a longer one is not added, with `max_url_length`, and a finished Run that refused one is `unverified`. 2,083 by default; `null` turns the cap off."
+                  },
+                  "min_sink_guarantee": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "fenced",
+                          "record_fenced",
+                          "keyed",
+                          "at_least_once"
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The weakest Guarantee class a crawl's Run accepts of each of its Sinks, from the strongest: `fenced`, `record_fenced`, `keyed` or `at_least_once` (ADR 0026). Each Sink is probed at the Run's start, and a Sink whose probe proves a weaker class, or fails, refuses the start with `sink_guarantee_unmet` before the Run does any work. None by default: any class is accepted, and a Sink whose probe fails delivers nothing; `null` clears it."
+                  },
+                  "on_sink_failure": {
+                    "description": "Whether collection goes on when a Sink fails (`continue`, the default) or stops at the next safe point (`stop`), so a destination's outage never stops a crawl unasked (ADR 0026).",
+                    "enum": [
+                      "continue",
+                      "stop"
+                    ]
                   },
                   "path_budgets": {
                     "description": "Budgets for sections of a site, each a table of `pattern`, a glob read as Playwright reads one and matched in the engine against a URL's path and query, such as `/shop?*`, and `max_requests`: the first entry whose pattern a request's URL matches counts it, and once that entry counted `max_requests`, a further request it matches first is not added, with `path_budget`, and a Run that refused one ends `incomplete`, its reasons naming the pattern and the count. A later entry the URL also matches does not count it. None by default.",
@@ -32906,6 +34223,27 @@
                 },
                 "type": "object"
               },
+              "datasets": {
+                "additionalProperties": {
+                  "additionalProperties": false,
+                  "description": "Per-Dataset settings, as `datasets.<name>.*` (ADR 0016).",
+                  "properties": {
+                    "retention": {
+                      "arrived_in": "0.1",
+                      "description": "How long, in milliseconds, the engine keeps committed Records of this\nDataset before deleting them; none by default (nothing is deleted).",
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": "object"
+                },
+                "description": "Per-Dataset settings, each by its Dataset's name, as `datasets.<name>.*`: `retention`, how long in milliseconds the engine keeps committed Records of that Dataset before deleting them (none by default: nothing is deleted). Applied when the Run starts and then on a timer task of the Run's tasks, never on a Record's commit or an attempt (ADRs 0016 and 0140). Empty by default. Set on a connection or a crawl's Run; a Label refuses it with `setting_not_applicable`.",
+                "type": "object"
+              },
               "delivery": {
                 "additionalProperties": false,
                 "properties": {
@@ -32977,7 +34315,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "The addresses a Session's connections and DNS queries leave from (ADR 0044): a list of the host's IP addresses, such as `[\"192.0.2.10\", \"2001:db8::10\"]`, a network interface's name, such as `eth0`, whose addresses are read when each Session starts, or an IPv6 prefix, such as `2001:db8:1::/48`. Each Session binds one address of each IP family for its life, new Sessions spread round-robin across the blocks `egress.rotation_block.ipv4` and `.ipv6` size. A prefix covers the host's addresses inside it, and on Linux any address of it once `net.ipv6.ip_nonlocal_bind` is 1 and the prefix is routed locally. A value that yields no address the host can use refuses the run with `local_address_unavailable`, and a site with no address in a family the Session holds fails with `address_family_unavailable`. None by default: the address the OS chooses. A Recipe may expose it but never sets it, since its addresses are the machine's own."
+                    "description": "The addresses a Session's connections and DNS queries leave from (ADR 0044): a list of the host's IP addresses, such as `[\"192.0.2.10\", \"2001:db8::10\"]`, a network interface's name, such as `eth0`, whose addresses are read when each Session starts, or an IPv6 prefix, such as `2001:db8:1::/48`. Each Session binds one address of each IP family for its life, new Sessions spread round-robin across the blocks `egress.rotation_block.ipv4` and `.ipv6` size. Naming an interface also binds each socket to its device on Linux (`SO_BINDTODEVICE`), macOS and illumos (`IP_BOUND_IF`); Windows binds by the interface's address under its strong host model (the interface needs its own route, and an administrator can change this with `WeakHostSend`). A prefix covers the host's addresses inside it, and on Linux any address of it once `net.ipv6.ip_nonlocal_bind` is 1 and the prefix is routed locally. A value that yields no address the host can use refuses the run with `local_address_unavailable`, and a site with no address in a family the Session holds fails with `address_family_unavailable`. None by default: the address the OS chooses. A Recipe may expose it but never sets it, since its addresses are the machine's own."
                   },
                   "no_private_endpoints": {
                     "description": "Whether Operator-configured endpoints (Model providers, Secret providers, proxies, Notification channels, OTLP collectors, the Plugin index, a configured `cdp_url`) are refused every address that is not globally reachable, as the addresses a page can reach are, so a tenant's endpoint never reaches the network the engine runs in. `false` by default, so an endpoint on localhost or a private network works; set only in an Operator policy, as Goodfetch Cloud sets it. A refused endpoint fails with `egress_refused` before it connects.",
@@ -33649,6 +34987,50 @@
                 },
                 "type": "object"
               },
+              "mcp": {
+                "additionalProperties": false,
+                "properties": {
+                  "oauth": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "audience": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "The expected OAuth 2.1 audience (`aud` claim and RFC 9728 `resource` identifier) a remote Streamable HTTP MCP server requires on incoming bearer tokens. Unset by default; required alongside `mcp.oauth.issuer` and TLS (`daemon.tls.*`) whenever `mcp --http` binds a non-loopback address. Tokens with another audience are refused and never passed to the engine or a Daemon. Set in user configuration or an Operator policy only."
+                      },
+                      "issuer": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "The OAuth 2.1 authorization server issuer URL (`https://…`; plain `http://` only for a loopback test stub) a remote Streamable HTTP MCP server trusts and publishes in its RFC 9728 protected-resource metadata (`authorization_servers`). Unset by default; required alongside `mcp.oauth.audience` and TLS (`daemon.tls.*`) whenever `mcp --http` binds a non-loopback address. Set in user configuration or an Operator policy only."
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "profile": {
+                    "description": "Which tool profile `mcp` serves when `--profile` is not passed: `browser` (the default), `agent`, `run`, `code` or `full`. A Collie profile offers the same tools in both Collie and Foxhound executables.",
+                    "enum": [
+                      "browser",
+                      "agent",
+                      "run",
+                      "code",
+                      "full"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
               "network": {
                 "additionalProperties": false,
                 "properties": {
@@ -34220,16 +35602,16 @@
                     "additionalProperties": false,
                     "properties": {
                       "enabled": {
-                        "description": "Whether a domain that answers 429, 502, 503 or 504, or does not answer in time, is backed off, and its `Retry-After` waited out, for every run of the user that shares Politeness. Off, the run ignores both, and it is listed in the run's result.",
+                        "description": "Whether a domain that answers 429, 502, 503 or 504, or does not answer in time, is backed off, and its `Retry-After` waited out, for every run of the user that shares Politeness. Off, the run ignores both, and it is listed in the run's result; a Client acting for a model never switches it off unless the layers below already do.",
                         "type": "boolean"
                       },
                       "initial": {
-                        "description": "The shortest wait of a domain's backoff: each wait is drawn at random between it and three times the previous wait (the first between it and three times it), never above `politeness.backoff.max`: 2 s. A shorter value is listed in the run's result.",
+                        "description": "The shortest wait of a domain's backoff: each wait is drawn at random between it and three times the previous wait (the first between it and three times it), never above `politeness.backoff.max`: 2 s. A shorter value is listed in the run's result; a Client acting for a model never sets a value shorter than 2 s and shorter than the layers below.",
                         "minimum": 0,
                         "type": "integer"
                       },
                       "max": {
-                        "description": "The longest wait of a domain's backoff: 60 s. A `Retry-After` may hold the domain longer, up to `politeness.retry_after.max`. A shorter value is listed in the run's result.",
+                        "description": "The longest wait of a domain's backoff: 60 s. A `Retry-After` may hold the domain longer, up to `politeness.retry_after.max`. A shorter value is listed in the run's result; a Client acting for a model never sets a value shorter than 60 s and shorter than the layers below.",
                         "minimum": 0,
                         "type": "integer"
                       }
@@ -34267,7 +35649,7 @@
                             "type": "null"
                           }
                         ],
-                        "description": "How many requests may be in flight at once on one domain key, counted across every run of the user that shares Politeness: a run admits one only while that combined count is below its own value. 1 by default (ADR 0086). A value above 1 (or `null`) is listed in the run's result as one that presses a site harder."
+                        "description": "How many requests may be in flight at once on one domain key, counted across every run of the user that shares Politeness: a run admits one only while that combined count is below its own value. 1 by default (ADR 0086). A value above 1 (or `null`) is listed in the run's result as one that presses a site harder; a Client acting for a model never sets a value harder than 1 and the layers below."
                       },
                       "delay": {
                         "anyOf": [
@@ -34280,7 +35662,7 @@
                             "type": "null"
                           }
                         ],
-                        "description": "How long a run waits after the last request start on a domain key, by any run of the user that shares Politeness, before it starts another there. 1 s by default (ADR 0086); 0 means no delay. A value below 1 s (or `null`) is listed in the run's result as one that presses a site harder."
+                        "description": "How long a run waits after the last request start on a domain key, by any run of the user that shares Politeness, before it starts another there. 1 s by default (ADR 0086); 0 means no delay. A value below 1 s (or `null`) is listed in the run's result as one that presses a site harder; a Client acting for a model never sets a value shorter than 1 s (or `null`) and shorter than the layers below."
                       },
                       "rate": {
                         "anyOf": [
@@ -36574,7 +37956,7 @@
                         }
                       ],
                       "arrived_in": "0.1",
-                      "description": "How it writes them: `append` when left out ([`Self::write_mode`])."
+                      "description": "How it writes them: `append` when left out."
                     },
                     "rate": {
                       "additionalProperties": false,
@@ -37051,7 +38433,7 @@
                     "type": "boolean"
                   },
                   "respect_robots_txt": {
-                    "description": "Whether every crawl request, start URLs and sitemap entries included, and every navigation a handler makes, obeys the site's robots.txt (RFC 9309): a request it disallows, or one waiting on a robots.txt that answers 429 or 5xx or no answer, with no earlier copy, until its retries ran out, ends `skipped` with `robots_txt` and its handler never runs. On by default. Off, robots.txt is neither fetched, read nor stored, and no Crawl-delay is recorded from it, unless `site_preferences.mark_robots_txt_ignored` marks the Records taken against it, the AI-use signals read its `Content-Signal` lines, or a sitemap seed names it for its `Sitemap` lines; its rules are then not applied, and it is listed in the run's result as a value that presses a site harder.",
+                    "description": "Whether every crawl request, start URLs and sitemap entries included, and every navigation a handler makes, obeys the site's robots.txt (RFC 9309): a request it disallows, or one waiting on a robots.txt that answers 429 or 5xx or no answer, with no earlier copy, until its retries ran out, ends `skipped` with `robots_txt` and its handler never runs. On by default. Off, robots.txt is neither fetched, read nor stored, and no Crawl-delay is recorded from it, unless `site_preferences.mark_robots_txt_ignored` marks the Records taken against it, the AI-use signals read its `Content-Signal` lines, or a sitemap seed names it for its `Sitemap` lines; its rules are then not applied, and it is listed in the run's result as a value that presses a site harder; a Client acting for a model never switches it off unless the layers below already do.",
                     "type": "boolean"
                   },
                   "respect_use_signals": {
@@ -37067,7 +38449,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "The operator's own robots.txt product token, letters, `_` and `-`: a crawl obeys the robots.txt groups naming it merged with those naming `goodfetch-foxhound`, each matched as a whole token in any case, and the `*` group only when neither has one. None by default. A value is listed in the run's result as one that presses a site harder."
+                    "description": "The operator's own robots.txt product token, letters, `_` and `-`: a crawl obeys the robots.txt groups naming it merged with those naming `goodfetch-foxhound`, each matched as a whole token in any case, and the `*` group only when neither has one. None by default. A value is listed in the run's result as one that presses a site harder; a Client acting for a model never sets it."
                   }
                 },
                 "type": "object"
@@ -37263,7 +38645,7 @@
                     "description": "How long a Run may go on before it checkpoints and stops at its next safe point, resumable; none by default."
                   },
                   "secret": {
-                    "description": "How long a Secret provider may take to answer one reference before the resolution fails with `secret_unavailable`, `failure: \"timed_out\"`: 30 s. A provider that answers it is briefly busy, such as a rate limit's, is asked again within it, with exponential backoff and full jitter, after its `Retry-After` when it gave one.",
+                    "description": "How long a Secret provider may take to answer one reference before the resolution fails with `secret_unavailable`, `failure: \"timed_out\"`, or `\"resolver_failed\"` for the program's own `resolveSecret`, asked for a `caller:` reference: 30 s. A provider that answers it is briefly busy, such as a rate limit's, is asked again within it, with exponential backoff and full jitter, after its `Retry-After` when it gave one.",
                     "minimum": 0,
                     "type": "integer"
                   },
@@ -38044,6 +39426,29 @@
                     ],
                     "description": "The longest URL a crawl admits, in characters as the WHATWG parser serializes it, without its fragment (Scrapy's `URLLENGTH_LIMIT`): a longer one is not added, with `max_url_length`, and a finished Run that refused one is `unverified`. 2,083 by default; `null` turns the cap off."
                   },
+                  "min_sink_guarantee": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "fenced",
+                          "record_fenced",
+                          "keyed",
+                          "at_least_once"
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The weakest Guarantee class a crawl's Run accepts of each of its Sinks, from the strongest: `fenced`, `record_fenced`, `keyed` or `at_least_once` (ADR 0026). Each Sink is probed at the Run's start, and a Sink whose probe proves a weaker class, or fails, refuses the start with `sink_guarantee_unmet` before the Run does any work. None by default: any class is accepted, and a Sink whose probe fails delivers nothing; `null` clears it."
+                  },
+                  "on_sink_failure": {
+                    "description": "Whether collection goes on when a Sink fails (`continue`, the default) or stops at the next safe point (`stop`), so a destination's outage never stops a crawl unasked (ADR 0026).",
+                    "enum": [
+                      "continue",
+                      "stop"
+                    ]
+                  },
                   "path_budgets": {
                     "description": "Budgets for sections of a site, each a table of `pattern`, a glob read as Playwright reads one and matched in the engine against a URL's path and query, such as `/shop?*`, and `max_requests`: the first entry whose pattern a request's URL matches counts it, and once that entry counted `max_requests`, a further request it matches first is not added, with `path_budget`, and a Run that refused one ends `incomplete`, its reasons naming the pattern and the count. A later entry the URL also matches does not count it. None by default.",
                     "items": {
@@ -38826,6 +40231,27 @@
                 },
                 "type": "object"
               },
+              "datasets": {
+                "additionalProperties": {
+                  "additionalProperties": false,
+                  "description": "Per-Dataset settings, as `datasets.<name>.*` (ADR 0016).",
+                  "properties": {
+                    "retention": {
+                      "arrived_in": "0.1",
+                      "description": "How long, in milliseconds, the engine keeps committed Records of this\nDataset before deleting them; none by default (nothing is deleted).",
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": "object"
+                },
+                "description": "Per-Dataset settings, each by its Dataset's name, as `datasets.<name>.*`: `retention`, how long in milliseconds the engine keeps committed Records of that Dataset before deleting them (none by default: nothing is deleted). Applied when the Run starts and then on a timer task of the Run's tasks, never on a Record's commit or an attempt (ADRs 0016 and 0140). Empty by default. Set on a connection or a crawl's Run; a Label refuses it with `setting_not_applicable`.",
+                "type": "object"
+              },
               "delivery": {
                 "additionalProperties": false,
                 "properties": {
@@ -38897,7 +40323,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "The addresses a Session's connections and DNS queries leave from (ADR 0044): a list of the host's IP addresses, such as `[\"192.0.2.10\", \"2001:db8::10\"]`, a network interface's name, such as `eth0`, whose addresses are read when each Session starts, or an IPv6 prefix, such as `2001:db8:1::/48`. Each Session binds one address of each IP family for its life, new Sessions spread round-robin across the blocks `egress.rotation_block.ipv4` and `.ipv6` size. A prefix covers the host's addresses inside it, and on Linux any address of it once `net.ipv6.ip_nonlocal_bind` is 1 and the prefix is routed locally. A value that yields no address the host can use refuses the run with `local_address_unavailable`, and a site with no address in a family the Session holds fails with `address_family_unavailable`. None by default: the address the OS chooses. A Recipe may expose it but never sets it, since its addresses are the machine's own."
+                    "description": "The addresses a Session's connections and DNS queries leave from (ADR 0044): a list of the host's IP addresses, such as `[\"192.0.2.10\", \"2001:db8::10\"]`, a network interface's name, such as `eth0`, whose addresses are read when each Session starts, or an IPv6 prefix, such as `2001:db8:1::/48`. Each Session binds one address of each IP family for its life, new Sessions spread round-robin across the blocks `egress.rotation_block.ipv4` and `.ipv6` size. Naming an interface also binds each socket to its device on Linux (`SO_BINDTODEVICE`), macOS and illumos (`IP_BOUND_IF`); Windows binds by the interface's address under its strong host model (the interface needs its own route, and an administrator can change this with `WeakHostSend`). A prefix covers the host's addresses inside it, and on Linux any address of it once `net.ipv6.ip_nonlocal_bind` is 1 and the prefix is routed locally. A value that yields no address the host can use refuses the run with `local_address_unavailable`, and a site with no address in a family the Session holds fails with `address_family_unavailable`. None by default: the address the OS chooses. A Recipe may expose it but never sets it, since its addresses are the machine's own."
                   },
                   "no_private_endpoints": {
                     "description": "Whether Operator-configured endpoints (Model providers, Secret providers, proxies, Notification channels, OTLP collectors, the Plugin index, a configured `cdp_url`) are refused every address that is not globally reachable, as the addresses a page can reach are, so a tenant's endpoint never reaches the network the engine runs in. `false` by default, so an endpoint on localhost or a private network works; set only in an Operator policy, as Goodfetch Cloud sets it. A refused endpoint fails with `egress_refused` before it connects.",
@@ -39569,6 +40995,50 @@
                 },
                 "type": "object"
               },
+              "mcp": {
+                "additionalProperties": false,
+                "properties": {
+                  "oauth": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "audience": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "The expected OAuth 2.1 audience (`aud` claim and RFC 9728 `resource` identifier) a remote Streamable HTTP MCP server requires on incoming bearer tokens. Unset by default; required alongside `mcp.oauth.issuer` and TLS (`daemon.tls.*`) whenever `mcp --http` binds a non-loopback address. Tokens with another audience are refused and never passed to the engine or a Daemon. Set in user configuration or an Operator policy only."
+                      },
+                      "issuer": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "The OAuth 2.1 authorization server issuer URL (`https://…`; plain `http://` only for a loopback test stub) a remote Streamable HTTP MCP server trusts and publishes in its RFC 9728 protected-resource metadata (`authorization_servers`). Unset by default; required alongside `mcp.oauth.audience` and TLS (`daemon.tls.*`) whenever `mcp --http` binds a non-loopback address. Set in user configuration or an Operator policy only."
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "profile": {
+                    "description": "Which tool profile `mcp` serves when `--profile` is not passed: `browser` (the default), `agent`, `run`, `code` or `full`. A Collie profile offers the same tools in both Collie and Foxhound executables.",
+                    "enum": [
+                      "browser",
+                      "agent",
+                      "run",
+                      "code",
+                      "full"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
               "network": {
                 "additionalProperties": false,
                 "properties": {
@@ -40140,16 +41610,16 @@
                     "additionalProperties": false,
                     "properties": {
                       "enabled": {
-                        "description": "Whether a domain that answers 429, 502, 503 or 504, or does not answer in time, is backed off, and its `Retry-After` waited out, for every run of the user that shares Politeness. Off, the run ignores both, and it is listed in the run's result.",
+                        "description": "Whether a domain that answers 429, 502, 503 or 504, or does not answer in time, is backed off, and its `Retry-After` waited out, for every run of the user that shares Politeness. Off, the run ignores both, and it is listed in the run's result; a Client acting for a model never switches it off unless the layers below already do.",
                         "type": "boolean"
                       },
                       "initial": {
-                        "description": "The shortest wait of a domain's backoff: each wait is drawn at random between it and three times the previous wait (the first between it and three times it), never above `politeness.backoff.max`: 2 s. A shorter value is listed in the run's result.",
+                        "description": "The shortest wait of a domain's backoff: each wait is drawn at random between it and three times the previous wait (the first between it and three times it), never above `politeness.backoff.max`: 2 s. A shorter value is listed in the run's result; a Client acting for a model never sets a value shorter than 2 s and shorter than the layers below.",
                         "minimum": 0,
                         "type": "integer"
                       },
                       "max": {
-                        "description": "The longest wait of a domain's backoff: 60 s. A `Retry-After` may hold the domain longer, up to `politeness.retry_after.max`. A shorter value is listed in the run's result.",
+                        "description": "The longest wait of a domain's backoff: 60 s. A `Retry-After` may hold the domain longer, up to `politeness.retry_after.max`. A shorter value is listed in the run's result; a Client acting for a model never sets a value shorter than 60 s and shorter than the layers below.",
                         "minimum": 0,
                         "type": "integer"
                       }
@@ -40187,7 +41657,7 @@
                             "type": "null"
                           }
                         ],
-                        "description": "How many requests may be in flight at once on one domain key, counted across every run of the user that shares Politeness: a run admits one only while that combined count is below its own value. 1 by default (ADR 0086). A value above 1 (or `null`) is listed in the run's result as one that presses a site harder."
+                        "description": "How many requests may be in flight at once on one domain key, counted across every run of the user that shares Politeness: a run admits one only while that combined count is below its own value. 1 by default (ADR 0086). A value above 1 (or `null`) is listed in the run's result as one that presses a site harder; a Client acting for a model never sets a value harder than 1 and the layers below."
                       },
                       "delay": {
                         "anyOf": [
@@ -40200,7 +41670,7 @@
                             "type": "null"
                           }
                         ],
-                        "description": "How long a run waits after the last request start on a domain key, by any run of the user that shares Politeness, before it starts another there. 1 s by default (ADR 0086); 0 means no delay. A value below 1 s (or `null`) is listed in the run's result as one that presses a site harder."
+                        "description": "How long a run waits after the last request start on a domain key, by any run of the user that shares Politeness, before it starts another there. 1 s by default (ADR 0086); 0 means no delay. A value below 1 s (or `null`) is listed in the run's result as one that presses a site harder; a Client acting for a model never sets a value shorter than 1 s (or `null`) and shorter than the layers below."
                       },
                       "rate": {
                         "anyOf": [
@@ -42494,7 +43964,7 @@
                         }
                       ],
                       "arrived_in": "0.1",
-                      "description": "How it writes them: `append` when left out ([`Self::write_mode`])."
+                      "description": "How it writes them: `append` when left out."
                     },
                     "rate": {
                       "additionalProperties": false,
@@ -42971,7 +44441,7 @@
                     "type": "boolean"
                   },
                   "respect_robots_txt": {
-                    "description": "Whether every crawl request, start URLs and sitemap entries included, and every navigation a handler makes, obeys the site's robots.txt (RFC 9309): a request it disallows, or one waiting on a robots.txt that answers 429 or 5xx or no answer, with no earlier copy, until its retries ran out, ends `skipped` with `robots_txt` and its handler never runs. On by default. Off, robots.txt is neither fetched, read nor stored, and no Crawl-delay is recorded from it, unless `site_preferences.mark_robots_txt_ignored` marks the Records taken against it, the AI-use signals read its `Content-Signal` lines, or a sitemap seed names it for its `Sitemap` lines; its rules are then not applied, and it is listed in the run's result as a value that presses a site harder.",
+                    "description": "Whether every crawl request, start URLs and sitemap entries included, and every navigation a handler makes, obeys the site's robots.txt (RFC 9309): a request it disallows, or one waiting on a robots.txt that answers 429 or 5xx or no answer, with no earlier copy, until its retries ran out, ends `skipped` with `robots_txt` and its handler never runs. On by default. Off, robots.txt is neither fetched, read nor stored, and no Crawl-delay is recorded from it, unless `site_preferences.mark_robots_txt_ignored` marks the Records taken against it, the AI-use signals read its `Content-Signal` lines, or a sitemap seed names it for its `Sitemap` lines; its rules are then not applied, and it is listed in the run's result as a value that presses a site harder; a Client acting for a model never switches it off unless the layers below already do.",
                     "type": "boolean"
                   },
                   "respect_use_signals": {
@@ -42987,7 +44457,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "The operator's own robots.txt product token, letters, `_` and `-`: a crawl obeys the robots.txt groups naming it merged with those naming `goodfetch-foxhound`, each matched as a whole token in any case, and the `*` group only when neither has one. None by default. A value is listed in the run's result as one that presses a site harder."
+                    "description": "The operator's own robots.txt product token, letters, `_` and `-`: a crawl obeys the robots.txt groups naming it merged with those naming `goodfetch-foxhound`, each matched as a whole token in any case, and the `*` group only when neither has one. None by default. A value is listed in the run's result as one that presses a site harder; a Client acting for a model never sets it."
                   }
                 },
                 "type": "object"
@@ -43183,7 +44653,7 @@
                     "description": "How long a Run may go on before it checkpoints and stops at its next safe point, resumable; none by default."
                   },
                   "secret": {
-                    "description": "How long a Secret provider may take to answer one reference before the resolution fails with `secret_unavailable`, `failure: \"timed_out\"`: 30 s. A provider that answers it is briefly busy, such as a rate limit's, is asked again within it, with exponential backoff and full jitter, after its `Retry-After` when it gave one.",
+                    "description": "How long a Secret provider may take to answer one reference before the resolution fails with `secret_unavailable`, `failure: \"timed_out\"`, or `\"resolver_failed\"` for the program's own `resolveSecret`, asked for a `caller:` reference: 30 s. A provider that answers it is briefly busy, such as a rate limit's, is asked again within it, with exponential backoff and full jitter, after its `Retry-After` when it gave one.",
                     "minimum": 0,
                     "type": "integer"
                   },
@@ -43980,6 +45450,29 @@
                     ],
                     "description": "The longest URL a crawl admits, in characters as the WHATWG parser serializes it, without its fragment (Scrapy's `URLLENGTH_LIMIT`): a longer one is not added, with `max_url_length`, and a finished Run that refused one is `unverified`. 2,083 by default; `null` turns the cap off."
                   },
+                  "min_sink_guarantee": {
+                    "anyOf": [
+                      {
+                        "enum": [
+                          "fenced",
+                          "record_fenced",
+                          "keyed",
+                          "at_least_once"
+                        ]
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The weakest Guarantee class a crawl's Run accepts of each of its Sinks, from the strongest: `fenced`, `record_fenced`, `keyed` or `at_least_once` (ADR 0026). Each Sink is probed at the Run's start, and a Sink whose probe proves a weaker class, or fails, refuses the start with `sink_guarantee_unmet` before the Run does any work. None by default: any class is accepted, and a Sink whose probe fails delivers nothing; `null` clears it."
+                  },
+                  "on_sink_failure": {
+                    "description": "Whether collection goes on when a Sink fails (`continue`, the default) or stops at the next safe point (`stop`), so a destination's outage never stops a crawl unasked (ADR 0026).",
+                    "enum": [
+                      "continue",
+                      "stop"
+                    ]
+                  },
                   "path_budgets": {
                     "description": "Budgets for sections of a site, each a table of `pattern`, a glob read as Playwright reads one and matched in the engine against a URL's path and query, such as `/shop?*`, and `max_requests`: the first entry whose pattern a request's URL matches counts it, and once that entry counted `max_requests`, a further request it matches first is not added, with `path_budget`, and a Run that refused one ends `incomplete`, its reasons naming the pattern and the count. A later entry the URL also matches does not count it. None by default.",
                     "items": {
@@ -44762,6 +46255,27 @@
                 },
                 "type": "object"
               },
+              "datasets": {
+                "additionalProperties": {
+                  "additionalProperties": false,
+                  "description": "Per-Dataset settings, as `datasets.<name>.*` (ADR 0016).",
+                  "properties": {
+                    "retention": {
+                      "arrived_in": "0.1",
+                      "description": "How long, in milliseconds, the engine keeps committed Records of this\nDataset before deleting them; none by default (nothing is deleted).",
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": "object"
+                },
+                "description": "Per-Dataset settings, each by its Dataset's name, as `datasets.<name>.*`: `retention`, how long in milliseconds the engine keeps committed Records of that Dataset before deleting them (none by default: nothing is deleted). Applied when the Run starts and then on a timer task of the Run's tasks, never on a Record's commit or an attempt (ADRs 0016 and 0140). Empty by default. Set on a connection or a crawl's Run; a Label refuses it with `setting_not_applicable`.",
+                "type": "object"
+              },
               "delivery": {
                 "additionalProperties": false,
                 "properties": {
@@ -44833,7 +46347,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "The addresses a Session's connections and DNS queries leave from (ADR 0044): a list of the host's IP addresses, such as `[\"192.0.2.10\", \"2001:db8::10\"]`, a network interface's name, such as `eth0`, whose addresses are read when each Session starts, or an IPv6 prefix, such as `2001:db8:1::/48`. Each Session binds one address of each IP family for its life, new Sessions spread round-robin across the blocks `egress.rotation_block.ipv4` and `.ipv6` size. A prefix covers the host's addresses inside it, and on Linux any address of it once `net.ipv6.ip_nonlocal_bind` is 1 and the prefix is routed locally. A value that yields no address the host can use refuses the run with `local_address_unavailable`, and a site with no address in a family the Session holds fails with `address_family_unavailable`. None by default: the address the OS chooses. A Recipe may expose it but never sets it, since its addresses are the machine's own."
+                    "description": "The addresses a Session's connections and DNS queries leave from (ADR 0044): a list of the host's IP addresses, such as `[\"192.0.2.10\", \"2001:db8::10\"]`, a network interface's name, such as `eth0`, whose addresses are read when each Session starts, or an IPv6 prefix, such as `2001:db8:1::/48`. Each Session binds one address of each IP family for its life, new Sessions spread round-robin across the blocks `egress.rotation_block.ipv4` and `.ipv6` size. Naming an interface also binds each socket to its device on Linux (`SO_BINDTODEVICE`), macOS and illumos (`IP_BOUND_IF`); Windows binds by the interface's address under its strong host model (the interface needs its own route, and an administrator can change this with `WeakHostSend`). A prefix covers the host's addresses inside it, and on Linux any address of it once `net.ipv6.ip_nonlocal_bind` is 1 and the prefix is routed locally. A value that yields no address the host can use refuses the run with `local_address_unavailable`, and a site with no address in a family the Session holds fails with `address_family_unavailable`. None by default: the address the OS chooses. A Recipe may expose it but never sets it, since its addresses are the machine's own."
                   },
                   "no_private_endpoints": {
                     "description": "Whether Operator-configured endpoints (Model providers, Secret providers, proxies, Notification channels, OTLP collectors, the Plugin index, a configured `cdp_url`) are refused every address that is not globally reachable, as the addresses a page can reach are, so a tenant's endpoint never reaches the network the engine runs in. `false` by default, so an endpoint on localhost or a private network works; set only in an Operator policy, as Goodfetch Cloud sets it. A refused endpoint fails with `egress_refused` before it connects.",
@@ -45505,6 +47019,50 @@
                 },
                 "type": "object"
               },
+              "mcp": {
+                "additionalProperties": false,
+                "properties": {
+                  "oauth": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "audience": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "The expected OAuth 2.1 audience (`aud` claim and RFC 9728 `resource` identifier) a remote Streamable HTTP MCP server requires on incoming bearer tokens. Unset by default; required alongside `mcp.oauth.issuer` and TLS (`daemon.tls.*`) whenever `mcp --http` binds a non-loopback address. Tokens with another audience are refused and never passed to the engine or a Daemon. Set in user configuration or an Operator policy only."
+                      },
+                      "issuer": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "The OAuth 2.1 authorization server issuer URL (`https://…`; plain `http://` only for a loopback test stub) a remote Streamable HTTP MCP server trusts and publishes in its RFC 9728 protected-resource metadata (`authorization_servers`). Unset by default; required alongside `mcp.oauth.audience` and TLS (`daemon.tls.*`) whenever `mcp --http` binds a non-loopback address. Set in user configuration or an Operator policy only."
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "profile": {
+                    "description": "Which tool profile `mcp` serves when `--profile` is not passed: `browser` (the default), `agent`, `run`, `code` or `full`. A Collie profile offers the same tools in both Collie and Foxhound executables.",
+                    "enum": [
+                      "browser",
+                      "agent",
+                      "run",
+                      "code",
+                      "full"
+                    ]
+                  }
+                },
+                "type": "object"
+              },
               "network": {
                 "additionalProperties": false,
                 "properties": {
@@ -46076,16 +47634,16 @@
                     "additionalProperties": false,
                     "properties": {
                       "enabled": {
-                        "description": "Whether a domain that answers 429, 502, 503 or 504, or does not answer in time, is backed off, and its `Retry-After` waited out, for every run of the user that shares Politeness. Off, the run ignores both, and it is listed in the run's result.",
+                        "description": "Whether a domain that answers 429, 502, 503 or 504, or does not answer in time, is backed off, and its `Retry-After` waited out, for every run of the user that shares Politeness. Off, the run ignores both, and it is listed in the run's result; a Client acting for a model never switches it off unless the layers below already do.",
                         "type": "boolean"
                       },
                       "initial": {
-                        "description": "The shortest wait of a domain's backoff: each wait is drawn at random between it and three times the previous wait (the first between it and three times it), never above `politeness.backoff.max`: 2 s. A shorter value is listed in the run's result.",
+                        "description": "The shortest wait of a domain's backoff: each wait is drawn at random between it and three times the previous wait (the first between it and three times it), never above `politeness.backoff.max`: 2 s. A shorter value is listed in the run's result; a Client acting for a model never sets a value shorter than 2 s and shorter than the layers below.",
                         "minimum": 0,
                         "type": "integer"
                       },
                       "max": {
-                        "description": "The longest wait of a domain's backoff: 60 s. A `Retry-After` may hold the domain longer, up to `politeness.retry_after.max`. A shorter value is listed in the run's result.",
+                        "description": "The longest wait of a domain's backoff: 60 s. A `Retry-After` may hold the domain longer, up to `politeness.retry_after.max`. A shorter value is listed in the run's result; a Client acting for a model never sets a value shorter than 60 s and shorter than the layers below.",
                         "minimum": 0,
                         "type": "integer"
                       }
@@ -46123,7 +47681,7 @@
                             "type": "null"
                           }
                         ],
-                        "description": "How many requests may be in flight at once on one domain key, counted across every run of the user that shares Politeness: a run admits one only while that combined count is below its own value. 1 by default (ADR 0086). A value above 1 (or `null`) is listed in the run's result as one that presses a site harder."
+                        "description": "How many requests may be in flight at once on one domain key, counted across every run of the user that shares Politeness: a run admits one only while that combined count is below its own value. 1 by default (ADR 0086). A value above 1 (or `null`) is listed in the run's result as one that presses a site harder; a Client acting for a model never sets a value harder than 1 and the layers below."
                       },
                       "delay": {
                         "anyOf": [
@@ -46136,7 +47694,7 @@
                             "type": "null"
                           }
                         ],
-                        "description": "How long a run waits after the last request start on a domain key, by any run of the user that shares Politeness, before it starts another there. 1 s by default (ADR 0086); 0 means no delay. A value below 1 s (or `null`) is listed in the run's result as one that presses a site harder."
+                        "description": "How long a run waits after the last request start on a domain key, by any run of the user that shares Politeness, before it starts another there. 1 s by default (ADR 0086); 0 means no delay. A value below 1 s (or `null`) is listed in the run's result as one that presses a site harder; a Client acting for a model never sets a value shorter than 1 s (or `null`) and shorter than the layers below."
                       },
                       "rate": {
                         "anyOf": [
@@ -48430,7 +49988,7 @@
                         }
                       ],
                       "arrived_in": "0.1",
-                      "description": "How it writes them: `append` when left out ([`Self::write_mode`])."
+                      "description": "How it writes them: `append` when left out."
                     },
                     "rate": {
                       "additionalProperties": false,
@@ -48907,7 +50465,7 @@
                     "type": "boolean"
                   },
                   "respect_robots_txt": {
-                    "description": "Whether every crawl request, start URLs and sitemap entries included, and every navigation a handler makes, obeys the site's robots.txt (RFC 9309): a request it disallows, or one waiting on a robots.txt that answers 429 or 5xx or no answer, with no earlier copy, until its retries ran out, ends `skipped` with `robots_txt` and its handler never runs. On by default. Off, robots.txt is neither fetched, read nor stored, and no Crawl-delay is recorded from it, unless `site_preferences.mark_robots_txt_ignored` marks the Records taken against it, the AI-use signals read its `Content-Signal` lines, or a sitemap seed names it for its `Sitemap` lines; its rules are then not applied, and it is listed in the run's result as a value that presses a site harder.",
+                    "description": "Whether every crawl request, start URLs and sitemap entries included, and every navigation a handler makes, obeys the site's robots.txt (RFC 9309): a request it disallows, or one waiting on a robots.txt that answers 429 or 5xx or no answer, with no earlier copy, until its retries ran out, ends `skipped` with `robots_txt` and its handler never runs. On by default. Off, robots.txt is neither fetched, read nor stored, and no Crawl-delay is recorded from it, unless `site_preferences.mark_robots_txt_ignored` marks the Records taken against it, the AI-use signals read its `Content-Signal` lines, or a sitemap seed names it for its `Sitemap` lines; its rules are then not applied, and it is listed in the run's result as a value that presses a site harder; a Client acting for a model never switches it off unless the layers below already do.",
                     "type": "boolean"
                   },
                   "respect_use_signals": {
@@ -48923,7 +50481,7 @@
                         "type": "null"
                       }
                     ],
-                    "description": "The operator's own robots.txt product token, letters, `_` and `-`: a crawl obeys the robots.txt groups naming it merged with those naming `goodfetch-foxhound`, each matched as a whole token in any case, and the `*` group only when neither has one. None by default. A value is listed in the run's result as one that presses a site harder."
+                    "description": "The operator's own robots.txt product token, letters, `_` and `-`: a crawl obeys the robots.txt groups naming it merged with those naming `goodfetch-foxhound`, each matched as a whole token in any case, and the `*` group only when neither has one. None by default. A value is listed in the run's result as one that presses a site harder; a Client acting for a model never sets it."
                   }
                 },
                 "type": "object"
@@ -49119,7 +50677,7 @@
                     "description": "How long a Run may go on before it checkpoints and stops at its next safe point, resumable; none by default."
                   },
                   "secret": {
-                    "description": "How long a Secret provider may take to answer one reference before the resolution fails with `secret_unavailable`, `failure: \"timed_out\"`: 30 s. A provider that answers it is briefly busy, such as a rate limit's, is asked again within it, with exponential backoff and full jitter, after its `Retry-After` when it gave one.",
+                    "description": "How long a Secret provider may take to answer one reference before the resolution fails with `secret_unavailable`, `failure: \"timed_out\"`, or `\"resolver_failed\"` for the program's own `resolveSecret`, asked for a `caller:` reference: 30 s. A provider that answers it is briefly busy, such as a rate limit's, is asked again within it, with exponential backoff and full jitter, after its `Retry-After` when it gave one.",
                     "minimum": 0,
                     "type": "integer"
                   },
@@ -49327,6 +50885,14 @@
         "$ref": "#/$defs/NotificationPayload"
       },
       "storage": "json",
+      "version": "0.1"
+    },
+    {
+      "hello_from": [],
+      "name": "warc",
+      "rule": "default",
+      "schema": true,
+      "storage": "warc",
       "version": "0.1"
     },
     {

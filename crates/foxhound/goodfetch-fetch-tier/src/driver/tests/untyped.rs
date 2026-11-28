@@ -86,6 +86,9 @@ impl Transport for Untyped {
                 reused: false,
                 decoded: false,
                 certificate_exception: None,
+                custom_tls: false,
+                origin: None,
+                forwarded: false,
             })
         })
     }

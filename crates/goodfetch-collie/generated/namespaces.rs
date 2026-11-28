@@ -38,6 +38,12 @@
         product: Product::Collie,
     },
     Namespace {
+        name: "notification",
+        spelled: "notification",
+        about: "Calls the catalog's `notification` operations",
+        product: Product::Collie,
+    },
+    Namespace {
         name: "run",
         spelled: "run",
         about: "Calls the catalog's `run` operations",
@@ -131,6 +137,12 @@
         name: "dataset",
         spelled: "dataset",
         about: "Calls the catalog's `dataset` operations",
+        product: Product::Foxhound,
+    },
+    Namespace {
+        name: "sink",
+        spelled: "sink",
+        about: "Calls the catalog's `sink` operations",
         product: Product::Foxhound,
     },
     Namespace {

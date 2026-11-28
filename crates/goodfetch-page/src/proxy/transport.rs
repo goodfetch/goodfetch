@@ -143,11 +143,26 @@ impl TransportProxy {
             .map_or_else(|| self.proxy.transport_route(), relay_route)
     }
 
+    /// The exit country the Proxy provider declared for this proxy, if any
+    /// (ADR 0046).
+    #[must_use]
+    pub fn country(&self) -> Option<&str> {
+        self.proxy.country()
+    }
+
     /// Whether a hop to `url` goes around the proxy, as `proxy.bypass`
     /// says.
     #[must_use]
     pub fn bypasses(&self, url: &str) -> bool {
         self.proxy.bypasses(url)
+    }
+
+    /// Whether a hop to `url` is forwarded directly by an HTTP or HTTPS
+    /// proxy (an `http:` URL not sent around it by `proxy.bypass` and not
+    /// sent through a SOCKS proxy).
+    #[must_use]
+    pub fn forwarded(&self, url: &str) -> bool {
+        self.proxy.forwarded(url)
     }
 
     /// A Permit for one hop through the proxy, once its limits admit it

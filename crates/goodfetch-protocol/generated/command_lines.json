@@ -119,6 +119,10 @@
         "name": "daemon"
       },
       {
+        "commands": [],
+        "name": "mcp"
+      },
+      {
         "commands": [
           {
             "commands": [],
@@ -221,6 +225,19 @@
           }
         ],
         "name": "events"
+      },
+      {
+        "commands": [
+          {
+            "commands": [],
+            "name": "subscribe"
+          },
+          {
+            "commands": [],
+            "name": "unsubscribe"
+          }
+        ],
+        "name": "notification"
       },
       {
         "commands": [
@@ -575,6 +592,10 @@
         "name": "daemon"
       },
       {
+        "commands": [],
+        "name": "mcp"
+      },
+      {
         "commands": [
           {
             "commands": [],
@@ -682,6 +703,19 @@
         "commands": [
           {
             "commands": [],
+            "name": "subscribe"
+          },
+          {
+            "commands": [],
+            "name": "unsubscribe"
+          }
+        ],
+        "name": "notification"
+      },
+      {
+        "commands": [
+          {
+            "commands": [],
             "name": "new-page"
           },
           {
@@ -775,6 +809,10 @@
           {
             "commands": [],
             "name": "report-so-far"
+          },
+          {
+            "commands": [],
+            "name": "erase"
           }
         ],
         "name": "run"
@@ -985,6 +1023,23 @@
           }
         ],
         "name": "dataset"
+      },
+      {
+        "commands": [
+          {
+            "commands": [],
+            "name": "probe"
+          },
+          {
+            "commands": [],
+            "name": "list"
+          },
+          {
+            "commands": [],
+            "name": "deliver"
+          }
+        ],
+        "name": "sink"
       },
       {
         "commands": [

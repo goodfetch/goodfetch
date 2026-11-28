@@ -12,6 +12,7 @@ export type FoxhoundWireType =
   | "CrawlDeclaration"
   | "CrawlExtraction"
   | "CrawlHookHandleParams"
+  | "CrawlRequestEnqueueLinksByClickingElementsParams"
   | "CrawlRequestEnqueueLinksParams"
   | "CrawlRequestEnqueueParams"
   | "CrawlRequestHandleParams"
@@ -72,6 +73,12 @@ export type FoxhoundWireType =
   | "RunSeedsParams"
   | "SeedAttempt"
   | "ServingSession"
+  | "SinkDeliver"
+  | "SinkDeliverAction"
+  | "SinkDeliverParams"
+  | "SinkList"
+  | "SinkListEntry"
+  | "SinkListParams"
   | "SinkReport"
   | "SitemapReport"
   | "SourceReport"
@@ -88,6 +95,7 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
     "CrawlDeclaration": { fields: { "labels": ["labels", { items: { type: "DeclaredLabel" } }] } },
     "CrawlExtraction": { fields: { "fields": ["fields", { values: { type: "PageField" } }] } },
     "CrawlHookHandleParams": { fields: { "crawl_request": "crawlRequest", "lease_epoch": "leaseEpoch", "run_id": "runId" } },
+    "CrawlRequestEnqueueLinksByClickingElementsParams": { fields: { "crawl_request_id": "crawlRequestId", "lease_epoch": "leaseEpoch", "locator": ["locator", { type: "Locator" }], "run_id": "runId" } },
     "CrawlRequestEnqueueLinksParams": { fields: { "crawl_request_id": "crawlRequestId", "lease_epoch": "leaseEpoch", "locator": ["locator", { type: "Locator" }], "run_id": "runId" } },
     "CrawlRequestEnqueueParams": { fields: { "crawl_request_id": "crawlRequestId", "lease_epoch": "leaseEpoch", "page_id": "pageId", "run_id": "runId" } },
     "CrawlRequestHandleParams": { fields: { "crawl_request": "crawlRequest", "lease_epoch": "leaseEpoch", "page_id": "pageId", "response": ["response", { type: "PageResponse" }], "run_id": "runId", "session": ["session", { type: "ServingSession" }] } },
@@ -96,7 +104,7 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
     "CrawlRequestOutcomes": { fields: { "outcomes": ["outcomes", { items: { type: "CrawlRequestOutcome" } }] } },
     "CrawlRequestPushParams": { fields: { "crawl_request_id": "crawlRequestId", "lease_epoch": "leaseEpoch", "run_id": "runId" } },
     "CrawlRunProgress": { fields: { "at": ["at", "time"], "checkpoint_at": ["checkpointAt", "time"], "concurrency": ["concurrency", { type: "CrawlConcurrency" }], "in_flight": ["inFlight", { items: { type: "InFlightRequest" } }], "next_due_at": ["nextDueAt", "time"], "pauses": ["pauses", { items: { type: "HumanPause" } }], "requests": ["requests", { type: "RequestProgress" }], "run_id": "runId", "sitemaps": ["sitemaps", { items: { type: "SitemapReport" } }], "sources": ["sources", { items: { type: "SourceReport" } }], "stop_reason": ["stopReason", { type: "StopReason" }], "storage": ["storage", { type: "RunStorage" }], "waiting": ["waiting", { items: { type: "WaitGroup" } }] } },
-    "CrawlRunReport": { fields: { "checkpoint": ["checkpoint", { type: "Checkpoint" }], "clean_up_rules": ["cleanUpRules", { type: "CleanUpRulesReport" }], "completeness_reasons": ["completenessReasons", { items: { type: "AxisReason" } }], "ended_at": ["endedAt", "time"], "freshness": ["freshness", { type: "FreshnessReport" }], "learned_rules": ["learnedRules", { items: { type: "LearnedRule" } }], "nothing_done": ["nothingDone", { type: "NothingDone" }], "plan": ["plan", { type: "PlanReport" }], "plugins": ["plugins", { items: { type: "PluginRun" } }], "policy_version": "policyVersion", "recording": ["recording", { type: "RecordingReport" }], "requests": ["requests", { type: "RequestCounts" }], "revisits_at_min": "revisitsAtMin", "run_id": "runId", "settings": ["settings", { items: { type: "ExplainedSetting" } }], "sinks": ["sinks", { items: { type: "SinkReport" } }], "sitemaps": ["sitemaps", { items: { type: "SitemapReport" } }], "sources": ["sources", { items: { type: "SourceReport" } }], "started_at": ["startedAt", "time"], "stop_reason": ["stopReason", { type: "StopReason" }], "uncertain_effects": ["uncertainEffects", { items: { type: "UncertainEffect" } }], "usage": ["usage", { type: "RunUsage" }], "verdict_reasons": ["verdictReasons", { items: { type: "AxisReason" } }] } },
+    "CrawlRunReport": { fields: { "cache_mode": "cacheMode", "checkpoint": ["checkpoint", { type: "Checkpoint" }], "clean_up_rules": ["cleanUpRules", { type: "CleanUpRulesReport" }], "completeness_reasons": ["completenessReasons", { items: { type: "AxisReason" } }], "ended_at": ["endedAt", "time"], "freshness": ["freshness", { type: "FreshnessReport" }], "learned_rules": ["learnedRules", { items: { type: "LearnedRule" } }], "nothing_done": ["nothingDone", { type: "NothingDone" }], "plan": ["plan", { type: "PlanReport" }], "plugins": ["plugins", { items: { type: "PluginRun" } }], "policy_version": "policyVersion", "recording": ["recording", { type: "RecordingReport" }], "requests": ["requests", { type: "RequestCounts" }], "revisits_at_min": "revisitsAtMin", "run_id": "runId", "settings": ["settings", { items: { type: "ExplainedSetting" } }], "sinks": ["sinks", { items: { type: "SinkReport" } }], "sitemaps": ["sitemaps", { items: { type: "SitemapReport" } }], "sources": ["sources", { items: { type: "SourceReport" } }], "started_at": ["startedAt", "time"], "stop_reason": ["stopReason", { type: "StopReason" }], "uncertain_effects": ["uncertainEffects", { items: { type: "UncertainEffect" } }], "usage": ["usage", { type: "RunUsage" }], "verdict_reasons": ["verdictReasons", { items: { type: "AxisReason" } }] } },
     "CrawlStartParams": { fields: { "declaration": ["declaration", { type: "CrawlDeclaration" }], "extraction": ["extraction", { type: "CrawlExtraction" }], "limits": ["limits", { items: { type: "RunLimit" } }], "run_id": "runId" } },
     "CrawlStarted": { fields: { "run_id": "runId", "started_as": "startedAs" } },
     "DatasetKeyInvalidDetails": { fields: { "began_with": "beganWith" } },
@@ -109,7 +117,7 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
     "DeclaredExtract": { fields: { "fields": ["fields", { values: { type: "PageField" } }] } },
     "DeclaredLabel": { fields: { "extract": ["extract", { items: { type: "DeclaredExtract" } }], "payload_schema": "payloadSchema" } },
     "DomainFreshness": { fields: { "largest_lag": "largestLag", "median_lag": "medianLag", "trusted_lastmod_hosts": "trustedLastmodHosts" } },
-    "Export": { fields: { "export_id": "exportId", "last_number": "lastNumber", "run_epoch": "runEpoch" } },
+    "Export": { fields: { "export_id": "exportId", "last_number": "lastNumber", "personal_columns": "personalColumns", "run_epoch": "runEpoch" } },
     "ExportSaveAsParams": { fields: { "export_id": "exportId" } },
     "ExportSaved": { fields: { "run_epoch": "runEpoch" } },
     "ExportStreamParams": { fields: { "export_id": "exportId" } },
@@ -133,7 +141,7 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
     "RequestCounts": { fields: { "by_block_cause": "byBlockCause", "by_error_code": "byErrorCode", "by_skip_reason": "bySkipReason" } },
     "RequestProgress": { fields: { "by_block_cause": "byBlockCause", "by_error_code": "byErrorCode", "by_skip_reason": "bySkipReason", "in_human_pause": "inHumanPause" } },
     "ResponseNotDocumentDetails": { fields: { "content_type": "contentType" } },
-    "ResponseOrigin": { fields: { "fetched_at": ["fetchedAt", "time"], "recorded_at": ["recordedAt", "time"] } },
+    "ResponseOrigin": { fields: { "fetched_at": ["fetchedAt", "time"], "recorded_at": ["recordedAt", "time"], "run_id": "runId" } },
     "ResponseUnavailableDetails": { fields: { "retry_after": ["retryAfter", "time"] } },
     "RunAddSeedParams": { fields: { "attempt": ["attempt", { type: "SeedAttempt" }], "run_id": "runId" } },
     "RunAddSeedsParams": { fields: { "attempt": ["attempt", { type: "SeedAttempt" }], "run_id": "runId" } },
@@ -148,6 +156,12 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
     "RunSeedsParams": { fields: { "run_id": "runId" } },
     "SeedAttempt": { fields: { "crawl_request_id": "crawlRequestId", "lease_epoch": "leaseEpoch" } },
     "ServingSession": { fields: { "proxy_tier": "proxyTier" } },
+    "SinkDeliver": { fields: { "dead_letters": "deadLetters", "run_id": "runId" } },
+    "SinkDeliverAction": { fields: { "delivery_id": "deliveryId", "since": ["since", "time"] } },
+    "SinkDeliverParams": { fields: { "action": ["action", { type: "SinkDeliverAction" }], "run_id": "runId" } },
+    "SinkList": { fields: { "sinks": ["sinks", { items: { type: "SinkListEntry" } }] } },
+    "SinkListEntry": { fields: { "dead_letters": "deadLetters", "guarantee_class": "guaranteeClass", "outside_dedup_window": "outsideDedupWindow", "probe_cause": "probeCause" } },
+    "SinkListParams": { fields: { "run_id": "runId" } },
     "SinkReport": { fields: { "dead_letters": "deadLetters", "guarantee_class": "guaranteeClass", "outside_dedup_window": "outsideDedupWindow", "undeclared_datasets": "undeclaredDatasets" } },
     "SitemapReport": { fields: { "not_added": "notAdded", "not_added_by_reason": "notAddedByReason" } },
     "SourceReport": { fields: { "not_added": "notAdded", "not_added_by_reason": "notAddedByReason" } },
@@ -160,6 +174,7 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
     "crawl.start": { type: "CrawlStartParams" },
     "crawl_request.enqueue": { type: "CrawlRequestEnqueueParams" },
     "crawl_request.enqueue_links": { type: "CrawlRequestEnqueueLinksParams" },
+    "crawl_request.enqueue_links_by_clicking_elements": { type: "CrawlRequestEnqueueLinksByClickingElementsParams" },
     "crawl_request.links": { type: "CrawlRequestLinksParams" },
     "crawl_request.push": { type: "CrawlRequestPushParams" },
     "dataset.list": { type: "DatasetListParams" },
@@ -177,6 +192,8 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
     "run.report_so_far": { type: "RunParams" },
     "run.retry_failed": { type: "RunRetryFailedParams" },
     "run.seeds": { type: "RunSeedsParams" },
+    "sink.deliver": { type: "SinkDeliverParams" },
+    "sink.list": { type: "SinkListParams" },
   },
   results: {
     "crawl.serve": { type: "CrawlRunReport" },
@@ -192,6 +209,8 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
     "run.outcomes": { type: "CrawlRequestOutcomes" },
     "run.rejected_records": { type: "RejectedRecords" },
     "run.report_so_far": { type: "RunReportSoFar" },
+    "sink.deliver": { type: "SinkDeliver" },
+    "sink.list": { type: "SinkList" },
   },
   events: {
   },

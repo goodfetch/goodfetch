@@ -45,6 +45,8 @@ fn stub(content: &str) -> Fetched {
         )),
         unaccepted: None,
         certificate_exception: None,
+        origin: None,
+        forwarded: false,
         text: None,
         pass: None,
     }

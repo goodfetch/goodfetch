@@ -8,7 +8,6 @@
 
 use std::sync::Arc;
 
-use goodfetch_engine::CallContext;
 use goodfetch_engine::admission::{self, Admission, AdmissionError, Gates};
 use goodfetch_engine::entropy::RunEntropy;
 use goodfetch_engine::governor::RunGovernor;
@@ -19,11 +18,13 @@ use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::RunState;
 use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_engine::runs::{
-    CleanUpRefresher, Progress, ReportWarnings, RunEnd, RunKeys, RunParts, Switched,
+    CleanUpRefresher, Ending, Progress, ReportWarnings, RunEnd, RunKeys, RunParts, Switched,
 };
 use goodfetch_engine::settings::Resolved;
+use goodfetch_engine::{CallContext, CallError};
 use goodfetch_fetch_tier::BrowserRun;
-use goodfetch_protocol::run::RunKind;
+use goodfetch_protocol::run::{EndingError, RunKind};
+use goodfetch_sink::{Delivery, Sinks};
 
 /// A crawl's record of its live Run, which its delivery, its attempts and
 /// the calls that reach the live crawl share.
@@ -60,13 +61,59 @@ pub(crate) struct CrawlRun {
     /// Handle to adopt newer Clean-up rules versions at Safe points under
     /// `clean_up.follow_latest` (ADRs 0047 and 0139).
     clean_up_refresher: Option<CleanUpRefresher>,
+    /// Its deliveries to the Sinks its settings name, which its end
+    /// finishes first.
+    sinks: Delivery,
 }
 
 impl CrawlRun {
     /// The record of the Run whose `parts` the registry handed the crawl
-    /// in `context`.
-    pub(crate) fn of(parts: &RunParts, context: &CallContext) -> Arc<Self> {
+    /// in `context`, delivering to the Sinks of `sinks` its `settings`
+    /// name, once those Sinks were probed against its
+    /// `crawl.min_sink_guarantee` and started delivering (ADR 0026),
+    /// before the Run does any other work; a refusal ends the Run `failed`
+    /// with it, having done nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`Delivery::start`].
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`Delivery::start`]'s; a refused Run's ending is
+    /// [`CrawlRun::end`]'s.
+    pub(crate) async fn started(
+        parts: &RunParts,
+        context: &CallContext,
+        (sinks, settings): (Sinks, &Resolved),
+    ) -> Result<Arc<Self>, CallError> {
+        let run = Self::of(parts, context, (sinks, settings));
+        let Err(error) = run.sinks.start().await else {
+            goodfetch_dataset::start_retention_pruning(settings, run.state.clone(), &run.identity);
+            return Ok(run);
+        };
+        run.end(Ending::Failed(EndingError {
+            code: error.code().to_owned(),
+            message: error.message().to_owned(),
+            details: error.details().cloned().unwrap_or_default(),
+        }))
+        .await;
+        Err(error)
+    }
+
+    /// The record of the Run whose `parts` the registry handed the crawl
+    /// in `context`, delivering to the Sinks of `sinks` its `settings`
+    /// name, which [`CrawlRun::started`] starts.
+    fn of(
+        parts: &RunParts,
+        context: &CallContext,
+        (sinks, settings): (Sinks, &Resolved),
+    ) -> Arc<Self> {
+        let daemon = context
+            .is_daemon()
+            .then(|| Arc::clone(context.engine().owner()));
         Arc::new(Self {
+            sinks: sinks.deliver(parts, settings, context.runs(), daemon),
             identity: parts.identity.clone(),
             state: parts.state.clone(),
             charging: parts.charging.clone(),
@@ -93,6 +140,33 @@ impl CrawlRun {
         refresher.refresh().await
     }
 
+    /// Returns a Sink failure reason if `crawl.on_sink_failure` is `stop` and
+    /// a Sink has already failed.
+    pub(crate) fn sink_failure_reason(&self) -> Option<String> {
+        self.sinks.failure_reason()
+    }
+
+    /// Resolves once any Sink fails under `crawl.on_sink_failure: stop`
+    /// (pends forever under the default `continue`).
+    pub(crate) async fn sink_failed(&self) -> String {
+        self.sinks.failed().await
+    }
+
+    /// Ends the Run as `ending` says, once its Sinks hold what its run
+    /// file committed (ADR 0026): [`RunEnd::end`] after
+    /// [`Delivery::finish`], which swaps a `replace` Sink's Records in
+    /// when the Run finished.
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`Delivery::finish`]'s, then as [`RunEnd::end`]'s.
+    pub(crate) async fn end(&self, ending: Ending) {
+        self.sinks
+            .finish(matches!(ending, Ending::Finished(_)))
+            .await;
+        self.end.end(ending).await;
+    }
+
     /// The Run's admission under `settings`: [`admission::of_run`] over its
     /// run file's writer, its clock, its entropy and the Politeness it
     /// shares, through the composition's gate.
@@ -108,12 +182,18 @@ impl CrawlRun {
         &self,
         settings: &Resolved,
     ) -> Result<Option<Admission>, AdmissionError> {
+        let replaying = self
+            .browser
+            .engine
+            .recordings()
+            .is_replaying(self.identity.id());
         admission::of_run(
             self.gates.as_ref(),
             (&self.state, self.identity.clock()),
             &self.entropy,
             &self.politeness,
             settings,
+            replaying,
         )
         .await
     }

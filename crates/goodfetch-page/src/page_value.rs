@@ -28,6 +28,10 @@
 //!   navigation's response keeps the site's headers. A page with none, as
 //!   every page a program opens, is read as the browser reads it.
 //!
+//! Size: one concern, the handler-page boundary contract (`PageValue`,
+//! `BrowserPages`, `HandlerPages`, `NavigationGate`, `ResponseObserver`,
+//! `DocumentReader`) kept together so Collie and Foxhound share one seam.
+//!
 //! [`HandlerPages`] is the seam that gives a page both when it opens; a
 //! Collie engine's gives every page none. The pages opened in a page's
 //! Session, the engine's own page that sends its `page.request` among
@@ -48,6 +52,7 @@ use std::sync::Arc;
 use bytestring::ByteString;
 use goodfetch_counted_work::{CountedWork, ParsedHtml};
 use goodfetch_engine::deadline::Enclosing;
+use goodfetch_engine::egress::Refused as EgressRefused;
 use goodfetch_engine::governor;
 pub use goodfetch_engine::lease::{LeaseCheck, LeaseEnded, PermitWait};
 use goodfetch_engine::response_limits::LimitExceeded;
@@ -85,6 +90,11 @@ pub struct OwnFetch<'a> {
     pub headers: Option<&'a BTreeMap<String, String>>,
     /// Its body, if it has one.
     pub body: Option<&'a [u8]>,
+    /// Whether this navigation bypasses the Session's HTTP cache while loading
+    /// its document (`Network.setCacheDisabled` around `Page.navigate`), so a
+    /// tier race's navigation does not wait in Chrome's HTTP cache lock behind
+    /// its in-flight browser-fetch for the same URL (ADR 0040; issue 1630).
+    pub bypass_cache: bool,
 }
 
 impl OwnFetch<'_> {
@@ -96,6 +106,22 @@ impl OwnFetch<'_> {
             && self.body.is_none_or(<[u8]>::is_empty)
             && self.headers.is_none_or(BTreeMap::is_empty)
     }
+}
+
+/// What discovery clicks found on a browser page (issue 1087): every URL
+/// recorded from main-frame navigations, popups and History API changes, any
+/// unsafe request (`method` not `GET`/`HEAD`/`OPTIONS`) aborted unsent, and
+/// any matched element whose click the guard refused.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiscoveredByClicking {
+    /// The document's base URL before the clicks ran.
+    pub base_url: String,
+    /// Discovered URLs in click order.
+    pub urls: Vec<String>,
+    /// Unsafe requests aborted unsent: `(method, url)`.
+    pub aborted: Vec<(String, String)>,
+    /// Matched elements refused by the guard: `(index, error_code, message)`.
+    pub refused: Vec<(u64, String, String)>,
 }
 
 /// The browser pages a Product opens for its handlers itself (ADR 0093's
@@ -275,6 +301,30 @@ pub trait BrowserPages: Send + Sync {
     /// blocks as its browser (spec #600). None for a document no rule
     /// classifies.
     fn classify(&self, response: &PageResponse, markup: &str) -> Option<Block>;
+
+    /// Clicks every element matching `selector` on the browser page `page_id`
+    /// in document order through the guard while aborting navigations, popups
+    /// and unsafe requests at interception (issue 1087).
+    fn discover_links_by_clicking<'a>(
+        &'a self,
+        _page_id: &'a PageId,
+        _selector: &'a str,
+        _context: &'a CallContext,
+    ) -> Opening<'a, Result<DiscoveredByClicking, CallError>> {
+        Box::pin(async {
+            Err(CallError::protocol(
+                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                "this browser pages implementation does not support discovery clicks",
+            ))
+        })
+    }
+
+    /// Whether the browser page `page_id` sent a request to `url` directly
+    /// through an HTTP or HTTPS forward proxy (an `http:` URL not sent around
+    /// the proxy by `proxy.bypass` and not through a SOCKS proxy; ADR 0053).
+    fn forwarded<'a>(&'a self, _page_id: &'a PageId, _url: &'a str) -> Opening<'a, bool> {
+        Box::pin(async { false })
+    }
 }
 
 /// A request a Product sends from inside a Session's browser through
@@ -303,6 +353,9 @@ pub struct EngineFetched {
     pub headers: Vec<(String, String)>,
     /// Its body.
     pub body: FetchedBody,
+    /// Whether an HTTP or HTTPS forward proxy forwarded this response itself
+    /// (an `http:` URL not bypassed by `proxy.bypass` and not over SOCKS).
+    pub forwarded: bool,
 }
 
 /// A body [`BrowserPages::fetch`] read, as it arrived.
@@ -468,6 +521,9 @@ pub enum Refusal {
     /// A file of the site's preferences passed a limit on what the engine
     /// reads: it raises `response_limit_exceeded`.
     PastALimit(LimitExceeded),
+    /// The Run's egress policy refused the request's URL or an address its
+    /// host resolved to: it raises `egress_refused` with the URL and rule.
+    Egress(EgressRefused),
 }
 
 /// A document's response, as the navigation gate's second method judges

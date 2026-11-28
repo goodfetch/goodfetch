@@ -30,6 +30,7 @@ use goodfetch_protocol::foxhound::continuous::{
     LASTMOD_TRUST_MIN_PRECISION_SHAPE, REVISIT_DOMAIN_SHARE_SHAPE, REVISIT_ORDER_SHAPE,
     REVISIT_POLICY_SHAPE,
 };
+use goodfetch_protocol::foxhound::dataset::DATASET_SETTINGS_SHAPE;
 use goodfetch_protocol::foxhound::fetch::SAMPLE_REFRESH_SHAPE;
 use goodfetch_protocol::foxhound::frontier::PATH_BUDGET_SHAPE;
 use goodfetch_protocol::foxhound::sink::SINK_SHAPE;
@@ -56,7 +57,7 @@ use super::{HEADER, Setter, comment};
 /// `ValueKind::Shape`), by the shape: rustc checks the path when the crate
 /// builds, and the shape's own `check` reads that type. A new shape a key
 /// takes fails the generation until it is listed here.
-const SHAPES: [(&ValueShape, &str); 20] = [
+const SHAPES: [(&ValueShape, &str); 21] = [
     (
         &EXTRACTOR_NAME_SHAPE,
         "::goodfetch_protocol::page::ExtractorName",
@@ -116,6 +117,10 @@ const SHAPES: [(&ValueShape, &str); 20] = [
     (
         &SESSION_SOURCE_SHAPE,
         "::goodfetch_protocol::settings::session_source::SessionSource",
+    ),
+    (
+        &DATASET_SETTINGS_SHAPE,
+        "::goodfetch_protocol::foxhound::dataset::DatasetSettings",
     ),
     (
         &SINK_SHAPE,

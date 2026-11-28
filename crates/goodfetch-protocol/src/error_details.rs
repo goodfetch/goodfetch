@@ -102,10 +102,15 @@ impl ErrorDetails for crate::run::ReachedLimit {
     const CODES: &'static [ErrorCode] = &[ErrorCode::LIMIT_REACHED];
 }
 
+impl ErrorDetails for crate::run::UncertainEffect {
+    const CODES: &'static [ErrorCode] = &[ErrorCode::EFFECT_UNCERTAIN];
+}
+
 details! {
     also: [
         crate::run::RunDetails,
         crate::run::ReachedLimit,
+        crate::run::UncertainEffect,
         crate::foxhound::block::BlockedDetails,
     ];
     crate::browser_cache::ArtifactDownloadFailedDetails => ErrorCode::ARTIFACT_DOWNLOAD_FAILED,
@@ -156,6 +161,7 @@ details! {
     crate::foxhound::hook::HookIneffectiveDetails => foxhound::HOOK_INEFFECTIVE,
     crate::foxhound::hook::HookUndeclaredDetails => foxhound::HOOK_UNDECLARED,
     crate::foxhound::hook::HookUnknownDetails => foxhound::HOOK_UNKNOWN,
+    crate::foxhound::sink::SinkGuaranteeUnmetDetails => foxhound::SINK_GUARANTEE_UNMET,
     crate::foxhound::sql_tab::QueryInvalidDetails => foxhound::QUERY_INVALID,
     crate::foxhound::sql_tab::QueryMemoryExceededDetails => foxhound::QUERY_MEMORY_EXCEEDED,
     crate::governor::PageMemoryExceededDetails => ErrorCode::PAGE_MEMORY_EXCEEDED,

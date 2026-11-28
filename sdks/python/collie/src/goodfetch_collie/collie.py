@@ -43,6 +43,7 @@ from goodfetch_collie_client.raw_call import raw_params
 from goodfetch_collie_client.run import AsyncRun, Run
 from goodfetch_collie_client.run_view import RunView
 from goodfetch_collie_client.schedules import AsyncSchedules, Schedules
+from goodfetch_collie_client.secrets import sync_secret_resolver
 
 if TYPE_CHECKING:
     import os
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.connection import EngineInfo
     from goodfetch_collie_client.engine_choice import EngineChoice
     from goodfetch_collie_client.generated.models import (
+        Form,
         Recording,
         SettingsExplanation,
     )
@@ -60,6 +62,7 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.handlerless import CatalogTarget
     from goodfetch_collie_client.limits import Limits
     from goodfetch_collie_client.run_view import AsyncRunView
+    from goodfetch_collie_client.secrets import AsyncSecretResolver, SecretResolver
     from pydantic import JsonValue
 
 __all__ = ["AsyncCollie", "Collie", "Connecting", "async_connect_over", "connect_over"]
@@ -111,6 +114,7 @@ class AsyncCollie(AsyncConnection):
         max_listener_queue: int = MAX_LISTENER_QUEUE,
         settings: Settings | None = None,
         project: str | os.PathLike[str] | NotGiven | None = not_given,
+        resolve_secret: AsyncSecretResolver | None = None,
     ) -> Connecting:
         """Reaches Collie's engine and finishes `hello`.
 
@@ -183,6 +187,7 @@ class AsyncCollie(AsyncConnection):
                 max_listener_queue=max_listener_queue,
                 settings=settings,
                 project=project,
+                resolve_secret=resolve_secret,
             )
         )
 
@@ -391,6 +396,7 @@ class AsyncCollie(AsyncConnection):
         params: Mapping[str, JsonValue] | None = None,
         *,
         timeout: timedelta | NotGiven | None = not_given,
+        form: Form | str | None = None,
     ) -> JsonValue:
         """Sends `operation`, one acting on no value, as the wire's JSON (ADR 0099).
 
@@ -398,10 +404,12 @@ class AsyncCollie(AsyncConnection):
         Foxhound's `run.list` on a Foxhound engine. `params` are sent and
         the result answered as on the wire, in snake_case. `timeout` is
         sent as the operation's own; cancelling the task cancels the call.
+        `form` optionally overrides the naming form the engine renders error
+        messages and `fix` hints in (e.g. `"tool"` for Framework adapters).
         It is never retried, and raises `closed` once the Connection is
         closed.
         """
-        sent = raw_params(operation, params, timeout)
+        sent = raw_params(operation, params, timeout, form=form)
         return await self._connection.raw(operation, sent)
 
     async def explain_settings(
@@ -498,6 +506,7 @@ class Collie(Connection):
         max_listener_queue: int = MAX_LISTENER_QUEUE,
         settings: Settings | None = None,
         project: str | os.PathLike[str] | NotGiven | None = not_given,
+        resolve_secret: SecretResolver | None = None,
     ) -> Collie:
         """Reaches Collie's engine and finishes `hello`.
 
@@ -559,6 +568,11 @@ class Collie(Connection):
                 max_listener_queue=max_listener_queue,
                 settings=settings,
                 project=project,
+                resolve_secret=(
+                    None
+                    if resolve_secret is None
+                    else sync_secret_resolver(resolve_secret)
+                ),
             )
         )
 
@@ -744,7 +758,7 @@ class Collie(Connection):
             view = self._loop.call(opening)
         except LoopStopped:
             raise closed_error("open_run") from None
-        return RunView(view)
+        return RunView(self._loop, view)
 
     def call(
         self,
@@ -752,9 +766,10 @@ class Collie(Connection):
         params: Mapping[str, JsonValue] | None = None,
         *,
         timeout: timedelta | NotGiven | None = not_given,
+        form: Form | str | None = None,
     ) -> JsonValue:
         """Sends `operation`, as `AsyncCollie.call` does, and waits for its result."""
-        sent = raw_params(operation, params, timeout)
+        sent = raw_params(operation, params, timeout, form=form)
         try:
             return self._loop.call(
                 functools.partial(self._connection.raw, operation, sent)
@@ -811,10 +826,11 @@ def async_connect_over(
     *,
     max_listener_queue: int = MAX_LISTENER_QUEUE,
     settings: Settings | None = None,
+    resolve_secret: AsyncSecretResolver | None = None,
 ) -> Connecting:
     """Opens an `AsyncCollie` over `transport`, with no process behind it.
 
-    `max_listener_queue` and `settings` are `connect()`'s.
+    `max_listener_queue`, `settings` and `resolve_secret` are `connect()`'s.
     """
     return Connecting(
         functools.partial(
@@ -823,6 +839,7 @@ def async_connect_over(
             transport,
             max_listener_queue=max_listener_queue,
             settings=settings,
+            resolve_secret=resolve_secret,
         )
     )
 
@@ -832,12 +849,13 @@ def connect_over(
     *,
     max_listener_queue: int = MAX_LISTENER_QUEUE,
     settings: Settings | None = None,
+    resolve_secret: SecretResolver | None = None,
 ) -> Collie:
     """Opens a sync `Collie` over `transport`, with no process behind it.
 
     Its private loop drives `transport`, so a transport bound to another
-    event loop does not fit. `max_listener_queue` and `settings` are
-    `connect()`'s.
+    event loop does not fit. `max_listener_queue`, `settings` and
+    `resolve_secret` are `connect()`'s.
     """
     return _open_sync(
         functools.partial(
@@ -846,6 +864,9 @@ def connect_over(
             transport,
             max_listener_queue=max_listener_queue,
             settings=settings,
+            resolve_secret=(
+                None if resolve_secret is None else sync_secret_resolver(resolve_secret)
+            ),
         )
     )
 

@@ -527,3 +527,73 @@ fn a_choice_that_served_its_requests_is_sampled_again() {
         )
     );
 }
+
+/// With `browser.block_resources: ["image", "font"]` on a crawl's start, no
+/// browser run of a sample comparison (under `fetch.tier: auto`, whether
+/// HTTP samples come from the transport or `browser_fetch`) nor a forced
+/// `browser` run asks for an image or a font (ADR 0117; issue 1636).
+///
+/// Covers: story:5-114, setting:browser.block_resources
+#[rstest::rstest]
+#[case::auto_default(json!({ "tier": "auto" }), 6)]
+#[case::auto_browser_fetch(json!({ "tier": "auto", "http_from": "browser" }), 6)]
+#[case::forced_browser(json!({ "tier": "browser" }), 3)]
+fn block_resources_on_a_crawls_start_holds_on_every_browser_run_of_a_sample(
+    #[case] fetch: Value,
+    #[case] expected_runs: usize,
+) {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    let report = crawl_declaring(
+        &mut engine,
+        "sample-blocking",
+        &seeds(
+            &proving_ground,
+            &[
+                ("/pictured/1", "page"),
+                ("/pictured/2", "page"),
+                ("/pictured/3", "page"),
+            ],
+        ),
+        &json!({ "page": {} }),
+        &settings(
+            &proving_ground,
+            &json!({
+                "fetch": fetch,
+                "browser": { "block_resources": ["image", "font"] },
+            }),
+        ),
+        &mut |_, _| json!({ "result": { "records": [] } }),
+    );
+    assert!(engine.finished());
+
+    let targets: Vec<String> = proving_ground
+        .received_requests()
+        .unwrap()
+        .of_the_case()
+        .filter(|request| request.host.split(':').next() == Some(HOST))
+        .map(|request| request.target.clone())
+        .collect();
+    assert_eq!(
+        (
+            &report["result"]["lifecycle"],
+            chosen(&env, "sample-blocking", &["page"]).len(),
+            targets
+                .iter()
+                .filter(|target| target.starts_with("/pictured/"))
+                .count(),
+            targets
+                .iter()
+                .filter(|target| target.starts_with("/images/") || target.starts_with("/fonts/"))
+                .collect::<Vec<_>>(),
+        ),
+        (
+            &json!("finished"),
+            expected_runs,
+            expected_runs,
+            Vec::<&String>::new()
+        )
+    );
+}

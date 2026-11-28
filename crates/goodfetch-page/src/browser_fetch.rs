@@ -294,10 +294,10 @@ impl<'a> Load<'a> {
         // sends no event more: the load ends with it.
         let lost = self.driver.lost();
         let mut lost = std::pin::pin!(lost);
-        loop {
+        let result = loop {
             tokio::select! {
                 _ = &mut lost => {
-                    return Err(network_error(self.request.url, "the browser closed the request's page"));
+                    break Err(network_error(self.request.url, "the browser closed the request's page"));
                 }
                 navigated = &mut navigate, if navigating => {
                     navigating = false;
@@ -305,22 +305,27 @@ impl<'a> Load<'a> {
                         // A load that never reached the network, such as
                         // one to a URL the browser refuses, pauses nothing.
                         Ok(Some(error)) if self.network_id.is_none() => {
-                            return Err(network_error(self.request.url, error.name()));
+                            break Err(network_error(self.request.url, error.name()));
                         }
                         Ok(_) => {}
-                        Err(failure) => return Err(network_error(self.request.url, &failure.to_string())),
+                        Err(failure) => break Err(network_error(self.request.url, &failure.to_string())),
                     }
                 }
                 event = events.next() => {
                     let Some(event) = event else {
-                        return Err(network_error(self.request.url, "the browser closed the request's page"));
+                        break Err(network_error(self.request.url, "the browser closed the request's page"));
                     };
                     if let Some(ended) = self.event(event).await {
-                        return ended;
+                        break ended;
                     }
                 }
             }
-        }
+        };
+        // Stop Blink's parser and cancel any subresource paused in `Fetch`
+        // before `Target.closeTarget` detaches the CDP session and lets
+        // Chromium resume paused requests onto the network (issue 1636).
+        self.page.stop_subresources().await;
+        result
     }
 
     /// Acts on one of the page's events; answers the outcome once the load

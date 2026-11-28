@@ -971,10 +971,6 @@ impl Sessions {
     /// `stealth`; and answers its position: its signing key is resolved,
     /// and its proxy and the default Session's record in run state are
     /// opened and written, outside the table's lock.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "opens a held default or pool Session across identity, egress, proxy, relay, and pool seating"
-    )]
     async fn open_held(
         &self,
         run: &Arc<BrowserRun>,

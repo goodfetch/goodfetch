@@ -267,16 +267,16 @@ impl<B: Connect> SessionDriver<B> {
     /// browser context (ADR 0092; ticket #746).
     pub(crate) async fn cookies(&self, op: CookieOp<'_>) -> Result<Vec<Cookie>, CallError> {
         match op {
-            CookieOp::Get => self.get_cookies().await,
+            CookieOp::Get => Box::pin(self.get_cookies()).await,
             CookieOp::Add(cookies) => {
-                self.add_cookies(cookies).await?;
+                Box::pin(self.add_cookies(cookies)).await?;
                 Ok(Vec::new())
             }
             CookieOp::Clear {
                 clear_all,
                 should_delete,
             } => {
-                self.clear_cookies(clear_all, should_delete).await?;
+                Box::pin(self.clear_cookies(clear_all, should_delete)).await?;
                 Ok(Vec::new())
             }
         }

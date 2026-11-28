@@ -227,6 +227,19 @@ impl HeaderPlaceholders {
         command.headers = Some(entries);
         Ok(())
     }
+
+    /// The first bound placeholder among these headers, if any.
+    fn first_bound(&self) -> Option<&Bound> {
+        self.headers.first().map(|header| &header.bound)
+    }
+
+    /// The `(header_name, bound_domains)` pairs of these headers.
+    fn header_domains(&self) -> Vec<(String, Vec<String>)> {
+        self.headers
+            .iter()
+            .map(|header| (header.name.clone(), header.bound.domains.clone()))
+            .collect()
+    }
 }
 
 /// The Secret placeholders a `page.request` or route override carries, bound.
@@ -571,14 +584,13 @@ impl Placeholders {
         let body = self.json.as_ref().filter(|_| carries_body);
         let first = self
             .headers
-            .iter()
-            .flat_map(|h| h.headers.iter())
-            .map(|header| &header.bound)
-            .chain(
+            .as_ref()
+            .and_then(HeaderPlaceholders::first_bound)
+            .or_else(|| {
                 body.into_iter()
-                    .flat_map(|json| json.strings.iter().map(|(_, bound)| bound)),
-            )
-            .next();
+                    .flat_map(|json| json.strings.iter().map(|(_, bound)| bound))
+                    .next()
+            });
         if let Some(bound) = first {
             if driver.access_info().other_code_may_read {
                 return Err(secret_input_refused(
@@ -605,10 +617,9 @@ impl Placeholders {
     /// whose bound domains do not include the redirect target's host.
     pub(crate) fn header_domains(&self) -> Vec<(String, Vec<String>)> {
         self.headers
-            .iter()
-            .flat_map(|h| h.headers.iter())
-            .map(|header| (header.name.clone(), header.bound.domains.clone()))
-            .collect()
+            .as_ref()
+            .map(HeaderPlaceholders::header_domains)
+            .unwrap_or_default()
     }
 
     /// Whether the hop to `url` may carry the placeholders' values, before

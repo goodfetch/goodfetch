@@ -880,6 +880,7 @@ fn called(params: &Value, document: &str) -> (Value, Vec<Value>) {
             };
             [
                 json!({ "kind": "detected" }),
+                json!({ "kind": "wall", "id": 1 }),
                 json!({ "kind": "outcome", "url": document, "action": action, "rule": "scripted" }),
                 json!({ "kind": "settled" }),
             ]

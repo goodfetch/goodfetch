@@ -287,6 +287,35 @@ impl Carried {
         domains
     }
 
+    /// Drops cookies and storage belonging to any domain in `excluded`
+    /// (matched by exact host or subdomain suffix, ADR 0048; ticket #2380).
+    pub(crate) fn drop_domains(&mut self, excluded: &std::collections::BTreeSet<String>) {
+        if excluded.is_empty() {
+            return;
+        }
+        let matches_excluded = |host: &str| {
+            let h = host.trim_start_matches('.').to_ascii_lowercase();
+            excluded.iter().any(|ex| {
+                h == *ex
+                    || (h.len() > ex.len()
+                        && h.ends_with(ex.as_str())
+                        && h.as_bytes()[h.len() - ex.len() - 1] == b'.')
+            })
+        };
+        let origin_excluded = |origin: &str| {
+            url::Url::parse(origin)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .is_some_and(|h| matches_excluded(&h))
+        };
+        self.cookies
+            .retain(|c| !c.domain.as_deref().is_some_and(matches_excluded));
+        self.storage.retain(|(origin, _)| !origin_excluded(origin));
+        self.indexed_db
+            .retain(|(origin, _)| !origin_excluded(origin));
+        self.opfs.retain(|(origin, _)| !origin_excluded(origin));
+    }
+
     /// Converts this carried state into a `session-export` document (ADR 0015)
     /// carrying optional Saved identity metadata.
     pub(crate) fn to_session_export(

@@ -318,6 +318,10 @@ struct Session {
     machine_binding: Option<String>,
     /// Whether this Session was ever lent via `page.lend()` (ADR 0089).
     was_lent: std::sync::OnceLock<()>,
+    /// Domains on which a consent wall was accepted during this Session
+    /// (ADR 0048; #2380): dropped on `save_identity` if outside the saving
+    /// Run's `consent.domains`.
+    accepted_consent_domains: Arc<Mutex<BTreeSet<String>>>,
     /// The cookies and `localStorage` last persisted to `page_sessions.state`,
     /// serialized per Session so concurrent navigations cannot overwrite newer
     /// state with older state.
@@ -829,6 +833,7 @@ impl Sessions {
                 effective_timezone,
                 machine_binding,
                 was_lent: std::sync::OnceLock::new(),
+                accepted_consent_domains: Arc::new(Mutex::new(BTreeSet::new())),
                 saved_state,
             });
             if carried.is_some() || open.is_profile_directory || open.borrowed_source.is_some() {
@@ -1103,6 +1108,7 @@ impl Sessions {
             effective_timezone,
             machine_binding,
             was_lent: std::sync::OnceLock::new(),
+            accepted_consent_domains: Arc::new(Mutex::new(BTreeSet::new())),
             saved_state,
         });
         {
@@ -1197,6 +1203,10 @@ impl Sessions {
 
     /// Opens or joins the Session of `run_id` mapped to `browser_context_id`
     /// on a `run.borrow()` relayed browser (ADRs 0056 and 0089).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "opens a relayed Session, wiring interception, emulation, and state tracking in one flow"
+    )]
     pub(crate) async fn open_relayed_session(
         &self,
         run_id: &RunId,
@@ -1287,6 +1297,7 @@ impl Sessions {
                 effective_timezone: None,
                 machine_binding: None,
                 was_lent: std::sync::OnceLock::new(),
+                accepted_consent_domains: Arc::new(Mutex::new(BTreeSet::new())),
                 saved_state: Arc::default(),
             });
             runs.borrowed_contexts.insert(browser_context_id, position);
@@ -1429,7 +1440,27 @@ impl Sessions {
             .ok_or_else(|| self.closed_session(session_id))?;
         self.check_savable_and_approve(&open, session_id, &name, context)
             .await?;
-        let carried = capture_session_carried(&open).await;
+        let mut carried = capture_session_carried(&open).await;
+        // Drop cookies and storage from consent-wall acceptances on domains
+        // outside the saving Run's `consent.domains` (ADR 0048; #2380).
+        let accepted = open.accepted_consent_domains.lock().await.clone();
+        if !accepted.is_empty() {
+            let approval = open
+                .run
+                .identity
+                .settings()
+                .map(goodfetch_engine::settings::RunSettings::resolved)
+                .and_then(|r| r.effective(&goodfetch_protocol::settings::CONSENT_DOMAINS))
+                .and_then(|e| crate::consent_walls::Approval::of(&e.value, e.layer));
+            let excluded: BTreeSet<String> = accepted
+                .into_iter()
+                .filter(|domain| {
+                    let probe = format!("https://{domain}/");
+                    approval.as_ref().and_then(|a| a.covers(&probe)).is_none()
+                })
+                .collect();
+            carried.drop_domains(&excluded);
+        }
         let (cookie_count, origin_count) = carried.counts();
         let domains = carried.domains();
         let payload_bytes = carried.to_bytes().map_err(|error| {
@@ -2879,6 +2910,7 @@ async fn reopened_session(
         effective_timezone,
         machine_binding: None,
         was_lent: std::sync::OnceLock::new(),
+        accepted_consent_domains: Arc::new(Mutex::new(BTreeSet::new())),
         saved_state,
     })
 }

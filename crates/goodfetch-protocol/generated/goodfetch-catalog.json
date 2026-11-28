@@ -42347,6 +42347,13 @@
       },
       {
         "arrived_in": "0.1",
+        "description": "A consent wall was accepted under an explicit `consent.domains` approval (ADR 0048), naming the domain and the settings layer that approved it.",
+        "name": "consent_wall_accepted",
+        "product": "collie",
+        "type": "audit_kind"
+      },
+      {
+        "arrived_in": "0.1",
         "description": "The host throttled the engine's CPU.",
         "name": "cpu_throttled",
         "product": "collie",

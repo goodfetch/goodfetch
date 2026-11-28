@@ -499,6 +499,8 @@ impl Sessions {
                     identity: starting.clone(),
                     trace: run.trace.clone(),
                     run_index: open.run_index.clone(),
+                    audit: run.engine.audit().clone(),
+                    accepted_domains: Arc::clone(&open.accepted_consent_domains),
                 },
                 &sheets,
                 &taken_in.walls,

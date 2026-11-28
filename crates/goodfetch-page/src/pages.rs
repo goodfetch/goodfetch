@@ -1961,6 +1961,21 @@ impl Pages {
         if !walls.verdict(*limit, page.clock).await {
             tracing::debug!(page_id = %page_id.0, "the Consent prompt runner gave no verdict on a prompt it found within the action deadline");
         }
+        if let Some(domain) = walls.take_ask_domain() {
+            Box::pin(self.pause_with_form(
+                goodfetch_protocol::page::pause::PagePauseParams {
+                    page_id: page_id.clone(),
+                    reason: Some(format!(
+                        "consent wall on {domain}: approve accepting consent or decline"
+                    )),
+                    until: None,
+                    timeout: None,
+                },
+                goodfetch_protocol::connection::Form::Rust,
+            ))
+            .await?;
+            return Ok(());
+        }
         self.consent_wall(page_id)
     }
 

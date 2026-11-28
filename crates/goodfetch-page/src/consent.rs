@@ -55,14 +55,16 @@ use std::time::Duration;
 
 use goodfetch_clean_up_rules::consent::{self as bundle, Runner, World};
 use goodfetch_counted_work::{CountedWork, Row};
+use goodfetch_engine::audit::{AuditLog, Origin};
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_trace::RunTrace;
+use goodfetch_engine::settings::RunSettings;
 use goodfetch_engine::{CallError, RunIndex};
+use goodfetch_protocol::audit::{Actor, CONSENT_WALL_ACCEPTED};
 use goodfetch_protocol::page::PageId;
-use goodfetch_protocol::settings::{
-    CAPABILITY_UNAVAILABLE, CONSENT_DOMAINS, CONSENT_ON_WALL, CapabilityUnavailableDetails,
-};
+use goodfetch_protocol::settings::{CONSENT_DOMAINS, CONSENT_ON_WALL};
+use jiff::Timestamp;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OnceCell};
 
@@ -112,6 +114,8 @@ pub(crate) struct RunPowers {
     pub(crate) identity: RunIdentity,
     pub(crate) trace: RunTrace,
     pub(crate) run_index: RunIndex,
+    pub(crate) audit: AuditLog,
+    pub(crate) accepted_domains: Arc<Mutex<std::collections::BTreeSet<String>>>,
 }
 
 impl Consent {
@@ -144,28 +148,10 @@ impl Consent {
             // Nothing judges a wall, so `consent.on_wall` asks nothing either.
             ConsentHandling::Off => return Ok(Arc::new(|_: &Child| Box::pin(async { true }))),
         };
-        let resolved = run
-            .identity
-            .settings()
-            .map(goodfetch_engine::settings::RunSettings::resolved);
-        if let Some(asked) = resolved
+        let resolved = run.identity.settings().map(RunSettings::resolved);
+        let ask_on_wall = resolved
             .and_then(|resolved| resolved.effective(&CONSENT_ON_WALL))
-            .filter(|effective| effective.value == json!("ask"))
-        {
-            return Err(CallError::new(
-                &CAPABILITY_UNAVAILABLE,
-                format!(
-                    "`consent.on_wall` is `ask` in {}, but this engine cannot yet pause for a person's answer to a consent wall: set it to `report`, which raises `blocked` with `consent_required`.",
-                    asked.layer.as_str()
-                ),
-                &CapabilityUnavailableDetails {
-                    key: CONSENT_ON_WALL.name.to_owned(),
-                    layer: asked.layer,
-                    kind: "ask".to_owned(),
-                    fix: "`consent.on_wall: report`".to_owned(),
-                },
-            ));
-        }
+            .is_some_and(|effective| effective.value == json!("ask"));
         let approval = resolved
             .and_then(|resolved| resolved.effective(&CONSENT_DOMAINS))
             .and_then(|effective| Approval::of(&effective.value, effective.layer));
@@ -189,6 +175,8 @@ impl Consent {
             identity: run.identity,
             trace: run.trace,
             run_index: run.run_index,
+            audit: run.audit,
+            accepted_domains: run.accepted_domains,
             runner: Arc::clone(runner),
             frames: Mutex::new(Frames::new(
                 driver.session().clone(),
@@ -197,6 +185,7 @@ impl Consent {
             sheets: Arc::clone(sheets),
             page_id: page_id.clone(),
             answering,
+            ask_on_wall,
             approval,
             walls: walls.clone(),
         });
@@ -254,12 +243,17 @@ struct Shared {
     trace: RunTrace,
     /// Where a wall's domain is recorded for "Needs you".
     run_index: RunIndex,
+    /// Audit log recording each accepted consent wall (ADR 0048; #2380).
+    audit: AuditLog,
+    /// Domains on which a consent wall was accepted in this Session (#2380).
+    accepted_domains: Arc<Mutex<std::collections::BTreeSet<String>>>,
     clock: Clock,
     runner: Arc<Runner>,
     frames: Mutex<Frames>,
     sheets: Arc<Sheets>,
     page_id: PageId,
     answering: bool,
+    ask_on_wall: bool,
     approval: Option<Approval>,
     /// The page's walls, which its owner holds.
     walls: Walls,
@@ -530,8 +524,43 @@ async fn recorded(shared: &Shared, frame: &Frame, outcome: &Outcome) {
     match outcome.action {
         Action::Accepted => {
             if let Some(approval) = &shared.approval {
-                entry["domain"] = json!(approval.covers(&outcome.url));
+                let domain = approval
+                    .covers(&outcome.url)
+                    .or_else(|| domain_key(&outcome.url));
+                entry["domain"] = json!(domain);
                 entry["approval"] = json!({ "key": CONSENT_DOMAINS.name, "layer": approval.layer });
+                if let Some(domain_name) = domain {
+                    shared
+                        .accepted_domains
+                        .lock()
+                        .await
+                        .insert(domain_name.clone());
+                    let origin = Origin {
+                        actor: Actor::Engine,
+                        surface: None,
+                        layer: Some(approval.layer),
+                        run_id: Some(shared.identity.id().clone()),
+                    };
+                    let now = Timestamp::try_from(shared.identity.point_in_time())
+                        .unwrap_or(Timestamp::UNIX_EPOCH);
+                    if let Err(error) = shared
+                        .audit
+                        .record(
+                            &origin,
+                            &CONSENT_WALL_ACCEPTED,
+                            json!({
+                                "domain": domain_name,
+                                "key": CONSENT_DOMAINS.name,
+                                "layer": approval.layer,
+                                "url": outcome.url,
+                            }),
+                            now,
+                        )
+                        .await
+                    {
+                        tracing::warn!(%error, "could not record consent wall acceptance in Audit log");
+                    }
+                }
             }
         }
         Action::Wall => {
@@ -592,7 +621,13 @@ async fn left_wall(shared: &Shared, frame: &Frame, outcome: &Outcome) {
         && current
         && let Some(loader) = loader
     {
-        shared.walls.put(Wall { loader, rule });
+        if shared.ask_on_wall
+            && let Some(domain) = domain_key(&outcome.url)
+        {
+            shared.walls.put_ask(Wall { loader, rule }, domain);
+        } else {
+            shared.walls.put(Wall { loader, rule });
+        }
     }
 }
 

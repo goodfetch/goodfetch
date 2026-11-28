@@ -528,6 +528,13 @@ pub const HUMAN_PAUSE_ENDED: SharedTypeValue = kind(
     "A Human pause ended by a person's answer (Done, Hand back or Decline) or by its page or browser closing outside every Client (ADR 0113).",
 );
 
+/// A consent wall was accepted under an explicit `consent.domains` approval
+/// (ADR 0048; ticket #2380).
+pub const CONSENT_WALL_ACCEPTED: SharedTypeValue = kind(
+    "consent_wall_accepted",
+    "A consent wall was accepted under an explicit `consent.domains` approval (ADR 0048), naming the domain and the settings layer that approved it.",
+);
+
 /// Every entry this module defines.
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
@@ -562,5 +569,6 @@ pub const ENTRIES: Entries = Entries {
         PRESSING_HARDER_VALUE_SET,
         RUN_ROLLED_BACK,
         HUMAN_PAUSE_ENDED,
+        CONSENT_WALL_ACCEPTED,
     ],
 };

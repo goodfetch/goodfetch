@@ -72,6 +72,7 @@ enum FirstPass {
 #[derive(Default)]
 struct Page {
     wall: Option<Wall>,
+    ask_domain: Option<String>,
     pass: Option<FirstPass>,
 }
 
@@ -91,6 +92,23 @@ impl Walls {
     /// The page shows `wall`.
     pub(crate) fn put(&self, wall: Wall) {
         self.lock().wall = Some(wall);
+    }
+
+    /// The page shows `wall` under `consent.on_wall: ask` on `domain`: raises
+    /// a Human pause naming `domain` (ADR 0048; ticket #2380).
+    pub(crate) fn put_ask(&self, wall: Wall, domain: String) {
+        let mut page = self.lock();
+        page.wall = Some(wall);
+        page.ask_domain = Some(domain);
+    }
+
+    /// Takes the domain pending a `consent.on_wall: ask` Human pause, if any,
+    /// clearing the pending wall so it is not also raised as `blocked`.
+    pub(crate) fn take_ask_domain(&self) -> Option<String> {
+        let mut page = self.lock();
+        let domain = page.ask_domain.take()?;
+        page.wall = None;
+        Some(domain)
     }
 
     /// The wall the page showed, taken, so it is raised once.

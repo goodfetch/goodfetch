@@ -101,4 +101,5 @@ pub use egress_relay::capture::capture_application_settings;
 pub use egress_relay::{
     fuzz_client_hello as fuzz_relay_client_hello, fuzz_request_head as fuzz_relay_request_head,
 };
+pub use lending::fuzz_lent_cdp_frame;
 pub use state_import::{fuzz_cookies_txt, fuzz_storage_state};

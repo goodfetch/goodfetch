@@ -98,6 +98,8 @@ mod layout;
 #[cfg(target_os = "linux")]
 mod lazyfs;
 #[cfg(unix)]
+mod lending;
+#[cfg(unix)]
 mod live_view;
 mod locator;
 mod log;

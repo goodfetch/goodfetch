@@ -52,6 +52,7 @@ mod handles;
 mod helpers;
 mod launch_args;
 mod layer;
+mod lent_commands;
 mod members;
 mod names;
 mod open_values;
@@ -469,6 +470,7 @@ fn plan(
     );
     files.extend(facts::files(cargo, root)?);
     files.extend(cdp::generate(root)?);
+    files.extend(lent_commands::generate(root)?);
 
     let mut externals = Vec::new();
     let mut python_fields = Vec::new();

@@ -228,4 +228,17 @@ fn command_classification_enforces_adr_0089_table() {
         ),
         CommandDecision::Pass
     );
+    // Clearing a file input (empty files list) is allowed even under shared_host.
+    assert_eq!(
+        classify_command(
+            "DOM.setFileInputFiles",
+            Some("s1"),
+            &json!({ "files": [] }),
+            ctx,
+            true
+        ),
+        CommandDecision::Pass
+    );
 }
+
+goodfetch_test_support::fuzz_replay!(crate::fuzz_lent_cdp_frame, "fuzz/lent_cdp_frame");

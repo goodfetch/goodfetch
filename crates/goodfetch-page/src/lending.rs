@@ -105,12 +105,11 @@ pub(crate) fn validate_handshake(
     Ok(())
 }
 
+mod table;
+
 /// Classifies a CDP command sent by a lent library according to ADR 0089's
-/// command table (fail closed at browser level).
-#[expect(
-    clippy::too_many_lines,
-    reason = "single cohesive ADR 0089 command classification table"
-)]
+/// data-driven command table (`lending/command_table.json`, fail closed at
+/// browser level).
 pub(crate) fn classify_command(
     method: &str,
     session_id: Option<&str>,
@@ -118,129 +117,31 @@ pub(crate) fn classify_command(
     browser_context_id: &str,
     shared_host: bool,
 ) -> CommandDecision {
-    // 1. Ending the attach: never closes the real browser.
-    if method == "Browser.close" {
-        return CommandDecision::EndAttach;
-    }
-
-    // 2. Answered without effect: downloads stay the Run's.
-    if matches!(
+    table::CommandTable::global().classify(
         method,
-        "Browser.setDownloadBehavior" | "Page.setDownloadBehavior"
-    ) {
-        return CommandDecision::NoOp;
-    }
+        session_id,
+        params,
+        browser_context_id,
+        shared_host,
+    )
+}
 
-    // 3. Always refused on both browser and target sessions.
-    if method.starts_with("Extensions.") {
-        return CommandDecision::Refuse("the Extensions domain is refused on a Lent page");
-    }
-    match method {
-        "Target.createBrowserContext" | "Target.disposeBrowserContext" => {
-            return CommandDecision::Refuse(
-                "creating or disposing a browser context is refused on a Lent page",
-            );
-        }
-        "Target.attachToBrowserTarget" => {
-            return CommandDecision::Refuse(
-                "attaching to the browser target is refused on a Lent page",
-            );
-        }
-        "Target.exposeDevToolsProtocol" => {
-            return CommandDecision::Refuse(
-                "Target.exposeDevToolsProtocol is refused on a Lent page",
-            );
-        }
-        "Browser.crash" | "Browser.crashGpuProcess" => {
-            return CommandDecision::Refuse("crashing the browser is refused on a Lent page");
-        }
-        "Security.setIgnoreCertificateErrors" => {
-            return CommandDecision::Refuse(
-                "ignoring certificate errors is refused on a Lent page",
-            );
-        }
-        _ => {}
-    }
-
-    // 4. Shared-host restrictions (#1377 / ADR 0089): refuse local file reads.
-    if shared_host {
-        if method == "DOM.setFileInputFiles" {
-            return CommandDecision::Refuse(
-                "uploading files by engine path is refused under shared_host",
-            );
-        }
-        if method == "Page.navigate"
-            && params
-                .get("url")
-                .and_then(Value::as_str)
-                .is_some_and(|url| url.trim_start().to_ascii_lowercase().starts_with("file:"))
-        {
-            return CommandDecision::Refuse("file: navigation is refused under shared_host");
-        }
-    }
-
-    // 5. Context-bearing commands: verify context if specified, rescope if omitted.
-    if matches!(
-        method,
-        "Storage.getCookies"
-            | "Storage.setCookies"
-            | "Storage.clearCookies"
-            | "Browser.grantPermissions"
-            | "Browser.setPermission"
-            | "Browser.resetPermissions"
-    ) {
-        if let Some(named) = params.get("browserContextId").and_then(Value::as_str)
-            && named != browser_context_id
-        {
-            return CommandDecision::Refuse("command names another browser context");
-        }
-        return CommandDecision::RescopeContext;
-    }
-
-    // 6. Target management commands.
-    if matches!(
-        method,
-        "Target.getTargets"
-            | "Target.getBrowserContexts"
-            | "Target.setDiscoverTargets"
-            | "Target.setAutoAttach"
-            | "Target.attachToTarget"
-            | "Target.detachFromTarget"
-            | "Target.createTarget"
-            | "Target.closeTarget"
-            | "Target.activateTarget"
-            | "Target.getTargetInfo"
-            | "Target.sendMessageToTarget"
-    ) {
-        if method == "Target.createTarget"
-            && let Some(named) = params.get("browserContextId").and_then(Value::as_str)
-            && named != browser_context_id
-        {
-            return CommandDecision::Refuse("Target.createTarget names another browser context");
-        }
-        return CommandDecision::HandleTargets;
-    }
-
-    // 7. Browser-level commands fail closed unless explicitly classed above or
-    //    in the safe read-only / stream / window table below.
-    if session_id.is_none() {
-        return match method {
-            "Browser.getVersion"
-            | "Browser.getWindowForTarget"
-            | "Browser.getWindowBounds"
-            | "Browser.setWindowBounds"
-            | "Browser.setDockTile"
-            | "SystemInfo.getInfo"
-            | "IO.read"
-            | "IO.close" => CommandDecision::Pass,
-            _ => CommandDecision::Refuse(
-                "browser-level command is not allowed on a Lent page endpoint",
-            ),
-        };
-    }
-
-    // 8. Target-level commands on a verified visible session pass through.
-    CommandDecision::Pass
+/// Fuzz target entry point for the Lent page's CDP JSON-RPC framing and
+/// command classification (ADR 0067, ADR 0089; ticket #750).
+pub fn fuzz_lent_cdp_frame(data: &[u8]) {
+    let Ok(text) = std::str::from_utf8(data) else {
+        return;
+    };
+    let Ok(req) = serde_json::from_str::<Value>(text) else {
+        return;
+    };
+    let Some(method) = req.get("method").and_then(Value::as_str) else {
+        return;
+    };
+    let session_id = req.get("sessionId").and_then(Value::as_str);
+    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+    let _ = classify_command(method, session_id, &params, "ctx-fuzz", false);
+    let _ = classify_command(method, session_id, &params, "ctx-fuzz", true);
 }
 
 /// An active lending WebSocket endpoint bound to one page.
@@ -876,22 +777,17 @@ where
                 )
                 .await;
             }
-            match driver
-                .send_raw_cdp_on(None, method.to_owned(), params.clone(), &call)
-                .await
-            {
-                Ok(answer) => {
-                    if let Some(sid) = answer.get("sessionId").and_then(Value::as_str) {
-                        state.client_sessions.insert(sid.to_owned(), tid.to_owned());
-                        spawn_session_forwarder(
-                            driver,
-                            page,
-                            sid.to_owned(),
-                            state.event_tx.clone(),
-                            state.connection_stop.clone(),
-                        );
-                    }
-                    send_ws_result(ws_tx, id, session_id, answer).await
+            match driver.attach_lent_target(tid, &call).await {
+                Ok(sid) => {
+                    state.client_sessions.insert(sid.clone(), tid.to_owned());
+                    spawn_session_forwarder(
+                        driver,
+                        page,
+                        sid.clone(),
+                        state.event_tx.clone(),
+                        state.connection_stop.clone(),
+                    );
+                    send_ws_result(ws_tx, id, session_id, json!({ "sessionId": sid })).await
                 }
                 Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await,
             }
@@ -1064,25 +960,14 @@ where
     let call = Call::Action {
         operation: "page.lend",
     };
-    let Ok(attached) = driver
-        .send_raw_cdp_on(
-            None,
-            "Target.attachToTarget".to_owned(),
-            json!({ "targetId": target_id, "flatten": true }),
-            &call,
-        )
-        .await
-    else {
+    let Ok(sid) = driver.attach_lent_target(target_id, &call).await else {
         return Ok(());
     };
-    let Some(sid) = attached.get("sessionId").and_then(Value::as_str) else {
-        return Ok(());
-    };
-    client_sessions.insert(sid.to_owned(), target_id.to_owned());
+    client_sessions.insert(sid.clone(), target_id.to_owned());
     spawn_session_forwarder(
         driver,
         page,
-        sid.to_owned(),
+        sid.clone(),
         event_tx.clone(),
         connection_stop.clone(),
     );

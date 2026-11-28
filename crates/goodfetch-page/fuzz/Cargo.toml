@@ -50,6 +50,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "lent_cdp_frame"
+path = "fuzz_targets/lent_cdp_frame.rs"
+test = false
+doc = false
+bench = false
+
 # Goodfetch's forks of `dom_smoothie`, `rs-trafilatura` and the two crates
 # rs-trafilatura reads trees with, as the workspace's `[patch.crates-io]`
 # carries them.

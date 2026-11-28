@@ -1763,6 +1763,20 @@ impl PageDriver {
             .await
     }
 
+    /// Attaches a Lent page client's CDP session to `target_id` with
+    /// `flatten: true`, registering the session with `Popups` so the engine's
+    /// popup watcher does not detach it (ADR 0089; ticket #750).
+    pub(crate) async fn attach_lent_target(
+        &self,
+        target_id: &str,
+        call: &Call,
+    ) -> Result<String, CallError> {
+        self.browser
+            .attach_own(&target_id.to_owned(), call)
+            .await
+            .map(|session| session.0)
+    }
+
     /// Subscribes to raw CDP events on `session` (browser-level events when
     /// `None`) over `goodfetch-cdp`'s connection (ADR 0089, ticket #749).
     pub(crate) fn subscribe_raw_cdp(&self, session: Option<&str>) -> Subscription {

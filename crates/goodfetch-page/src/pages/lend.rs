@@ -86,8 +86,9 @@ pub(super) fn with_lend_handlers(contribution: Contribution, pages: &Pages) -> C
             &PAGE_LEND,
             move |params: PageLendParams, context: CallContext| {
                 let pages = lending.clone();
+                let exposed = context.exposed();
                 in_call((PAGE_LEND.name, context.form()), async move {
-                    pages.lend_page(params).await
+                    pages.lend_page(params, exposed).await
                 })
             },
         ))
@@ -104,7 +105,11 @@ pub(super) fn with_lend_handlers(contribution: Contribution, pages: &Pages) -> C
 
 impl Pages {
     /// Opens a scoped WebSocket CDP endpoint for `params.page_id` (ADR 0089).
-    async fn lend_page(&self, params: PageLendParams) -> Result<CdpEndpointOpened, CallError> {
+    async fn lend_page(
+        &self,
+        params: PageLendParams,
+        exposed: bool,
+    ) -> Result<CdpEndpointOpened, CallError> {
         let page = self.sessions.page(&params.page_id).await?;
         check_lend_chromium(&page)?;
 
@@ -116,7 +121,13 @@ impl Pages {
         self.sessions.begin_lend(&page.session)?;
 
         let cdp_endpoint_id = self.lends.next_id(&params.page_id);
-        let shared_host = false;
+        let resolved_settings = page
+            .run
+            .identity
+            .settings()
+            .map(goodfetch_engine::settings::RunSettings::resolved);
+        let shared_host =
+            exposed || goodfetch_engine::accounts::enabled(resolved_settings, exposed);
 
         let cleanup_pages = self.clone();
         let cleanup_id = cdp_endpoint_id.clone();

@@ -96,12 +96,6 @@ reason = "A review rule no test reaches: the pull request that adds a feature al
 link = "docs/testing/review-checklist.md"
 
 [[exception]]
-feature = "error:browser_host_outdated"
-evidence = "none"
-reason = "Declared for ADR 0069's exit-code table (#1188), but nothing raises it yet: the engine settles on the lower minor with a Browser host, and fails a Session that needs more with this code, in #755, whose Browser host cases test it and remove this exception."
-link = "https://github.com/goodfetch/goodfetch/issues/755"
-
-[[exception]]
 feature = "error:browser_host_unreachable"
 evidence = "none"
 reason = "Declared with the missing Error codes (#2949), but nothing raises it yet: an operator's hosted Browser host whose link is lost fails the call with this code in #756, whose test removes this exception."

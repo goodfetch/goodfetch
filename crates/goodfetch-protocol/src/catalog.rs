@@ -378,6 +378,33 @@ pub struct Operation {
     pub arrived_in: ProtocolVersion,
 }
 
+impl Operation {
+    /// Reads per-field `arrived_in` minor versions from this operation's
+    /// parameter JSON Schema (ADR 0096; ticket #755).
+    #[must_use]
+    pub fn param_field_minors(&self) -> std::collections::BTreeMap<String, ProtocolVersion> {
+        let mut generator = schemars::generate::SchemaSettings::draft2020_12().into_generator();
+        let schema = (self.params)(&mut generator);
+        let mut out = std::collections::BTreeMap::new();
+        let value = serde_json::to_value(schema).unwrap_or_default();
+        if let Some(props) = value
+            .as_object()
+            .and_then(|o| o.get("properties"))
+            .and_then(serde_json::Value::as_object)
+        {
+            for (name, prop) in props {
+                if let Some(raw) = prop.get("arrived_in").and_then(serde_json::Value::as_str)
+                    && let Some((major, minor)) = raw.split_once('.')
+                    && let (Ok(major), Ok(minor)) = (major.parse::<u16>(), minor.parse::<u16>())
+                {
+                    out.insert(name.clone(), ProtocolVersion { major, minor });
+                }
+            }
+        }
+        out
+    }
+}
+
 /// The stream of values a sequence's call takes from the Client (ADR
 /// 0024): the Client sends them in notifications, never more than the
 /// credits the engine granted the call, and a command line reads them from

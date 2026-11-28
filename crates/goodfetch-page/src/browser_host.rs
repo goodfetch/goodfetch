@@ -20,9 +20,11 @@
     reason = "AtomicI64 and AtomicUsize generate local JSON-RPC request IDs and track the single-session cap without a lock (ADR 0060)"
 )]
 
+mod negotiation;
+
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use goodfetch_engine::client::Client;
 use goodfetch_engine::events::Events;
@@ -120,6 +122,9 @@ pub(crate) struct BrowserHostLink {
     /// Latest governor pressure reported by the Browser host via
     /// `engine.system_info` (0 = normal, 1 = pressure, 2 = critical; ADR 0040).
     remote_pressure: AtomicU8,
+    /// Settled protocol minor and pre-built per-field minor table (ADR 0096;
+    /// ticket #755), initialized once after `hello`.
+    negotiated: OnceLock<negotiation::NegotiatedProtocol>,
     /// Owner of this link's reader/writer/event tasks.
     owner: TaskOwner,
 }
@@ -174,6 +179,7 @@ impl BrowserHostLink {
             handler_calls: Arc::clone(&handler_calls),
             shutdown: shutdown.clone(),
             remote_pressure: AtomicU8::new(PRESSURE_NORMAL),
+            negotiated: OnceLock::new(),
             owner,
         });
 
@@ -213,6 +219,12 @@ impl BrowserHostLink {
             link.shutdown().await;
             return Err(unreachable_error(message));
         }
+        let settled = negotiation::NegotiatedProtocol::settle(
+            goodfetch_protocol::catalog::PROTOCOL_VERSION,
+            hello_result.protocol_version,
+        )
+        .map_err(unreachable_error)?;
+        let _ = link.negotiated.set(settled);
 
         let start_params = json!({
             "run_id": run_id,
@@ -345,6 +357,9 @@ impl BrowserHostLink {
         handler: Option<(RequestId, Client)>,
         streaming: bool,
     ) -> Result<EnqueuedCall, CallError> {
+        if let Some(negotiated) = self.negotiated.get() {
+            negotiated.check_call(method, &params)?;
+        }
         let span = if with_trace {
             trace::client_span(method)
         } else {

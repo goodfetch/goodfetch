@@ -200,6 +200,21 @@ impl<T> Mutex<T> {
         }
     }
 
+    /// Mutable access when uniquely held; panics and tells the owner if
+    /// an earlier panic interrupted it.
+    #[cfg(not(all(test, goodfetch_loom)))]
+    pub fn get_mut(&mut self) -> &mut T {
+        let Self { inner, owner } = self;
+        if let Ok(value) = inner.get_mut() {
+            value
+        } else {
+            if let Some(owner) = owner {
+                owner.interrupted();
+            }
+            panic!("{INTERRUPTED}")
+        }
+    }
+
     #[cold]
     fn interrupted(&self) -> ! {
         if let Some(owner) = &self.owner {
@@ -819,6 +834,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "spawning a waiter OS thread directly exercises Condvar::wait_timeout poison notification"
+    )]
     fn condvar_wait_timeout_tells_owner_once_when_poisoned_during_wait() {
         let (owner, told) = counter_owner();
         let pair = std::sync::Arc::new((Mutex::owned(false, owner), Condvar::new()));
@@ -847,6 +866,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "spawning a reader OS thread directly exercises RwLock::read_if_live blocking under writer contention"
+    )]
     fn rwlock_read_if_live_blocks_on_writer_and_returns_none_when_interrupted() {
         let lock = std::sync::Arc::new(RwLock::new(1_u32));
         let writer = lock.write();

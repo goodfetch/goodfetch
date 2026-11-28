@@ -1001,6 +1001,8 @@ async fn start_or_resume_panicking_crawl(
                     settings: Some(settings.clone()),
                     retry_failed: false,
                     redeclared: true,
+                    accept_plugin_change: Vec::new(),
+                    accepted_by: None,
                 })
                 .await
                 .unwrap();
@@ -1029,7 +1031,7 @@ fn panicking_crawl_contribution(
     let wrote = Arc::new(Notify::new());
     let resumed_done = Arc::new(Notify::new());
     let resumed_notes = Arc::new(crate::sync::Mutex::new(Vec::<String>::new()));
-    let attempt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let attempt = Arc::new(crate::sync::Mutex::new(0_usize));
     let trigger_for_driver = Arc::clone(&trigger);
     let wrote_for_driver = Arc::clone(&wrote);
     let done_for_driver = Arc::clone(&resumed_done);
@@ -1041,7 +1043,13 @@ fn panicking_crawl_contribution(
         let resumed_done = Arc::clone(&done_for_driver);
         let resumed_notes = Arc::clone(&notes_for_driver);
         Box::pin(async move {
-            if attempt.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            let current = {
+                let mut count = attempt.lock();
+                let current = *count;
+                *count += 1;
+                current
+            };
+            if current == 0 {
                 run.state
                     .write(|connection| {
                         connection

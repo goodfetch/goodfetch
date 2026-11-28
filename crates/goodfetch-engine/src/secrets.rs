@@ -983,16 +983,19 @@ impl RunSecrets {
     /// when resolving a Secret provider Plugin's own environment so it cannot
     /// recurse into `plugin:` references.
     pub(crate) fn without_plugin_provider(&self) -> Self {
+        let owner = self.0.owner.clone();
+        let state_owner = owner.state_owner();
         Self(Arc::new(ForRun {
             secrets: self.0.secrets.clone(),
             timeout: self.0.timeout,
-            held: tokio::sync::Mutex::new(Vec::new()),
+            held: crate::sync::AsyncMutex::owned(Vec::new(), state_owner.clone()),
             exception_hosts: self.0.exception_hosts.clone(),
             mask: self.0.mask.clone(),
-            values: tokio::sync::Mutex::default(),
+            values: crate::sync::AsyncMutex::owned(BTreeMap::new(), state_owner),
             each_use: self.0.each_use.clone(),
             plugin_provider: std::sync::OnceLock::new(),
             caller: std::sync::OnceLock::new(),
+            owner,
         }))
     }
 

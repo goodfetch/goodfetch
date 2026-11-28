@@ -529,17 +529,16 @@ pub(super) fn masked_if_live(report: RunReport, masks: &Masks) -> Option<RunRepo
     if value == unmasked {
         return Some(report);
     }
-    match serde_json::from_value(value) {
-        Ok(masked) => Some(masked),
-        Err(_) => {
-            let mut report = report;
-            for warning in &mut report.warnings {
-                warning.message = masks
-                    .apply_if_live(&warning.message, Scope::Kept)?
-                    .into_owned();
-            }
-            Some(report)
+    if let Ok(masked) = serde_json::from_value(value) {
+        Some(masked)
+    } else {
+        let mut report = report;
+        for warning in &mut report.warnings {
+            warning.message = masks
+                .apply_if_live(&warning.message, Scope::Kept)?
+                .into_owned();
         }
+        Some(report)
     }
 }
 

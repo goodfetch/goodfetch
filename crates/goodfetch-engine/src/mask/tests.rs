@@ -656,6 +656,10 @@ fn apply_bytes_if_live_into_waits_for_writer_and_withholds_when_interrupted() {
     let release = std::sync::Arc::new(std::sync::Barrier::new(2));
     let entered_writer = std::sync::Arc::clone(&entered);
     let release_writer = std::sync::Arc::clone(&release);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "spawning two OS threads directly exercises blocking RwLock contention and poison behavior"
+    )]
     let writer = std::thread::spawn(move || {
         holding.write_for_test(|| {
             entered_writer.wait();
@@ -665,6 +669,10 @@ fn apply_bytes_if_live_into_waits_for_writer_and_withholds_when_interrupted() {
 
     entered.wait();
     let reader_masks = masks.clone();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "spawning a reader OS thread directly exercises blocking read_if_live under writer contention"
+    )]
     let reader = std::thread::spawn(move || {
         let mut out = Vec::new();
         let applied = reader_masks.apply_bytes_if_live_into(
@@ -697,7 +705,7 @@ fn apply_bytes_if_live_into_waits_for_writer_and_withholds_when_interrupted() {
         Scope::KeptOutput,
         &mut withheld,
     ));
-    assert!(withheld.is_empty());
+    assert_eq!(withheld, b"");
 
     let mut value = json!({ "msg": "super-secret-token" });
     assert!(!masks.apply_value_if_live(&mut value, Scope::Kept));

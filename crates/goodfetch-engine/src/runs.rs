@@ -6049,9 +6049,7 @@ impl Closing {
         self.record_and_finish().await
     }
 
-    /// Settles effects, gives back charging, writes the Run's end and report,
-    /// notifies observers, takes any stop Checkpoint, and releases the lock.
-    async fn record_and_finish(self) -> Ended {
+    async fn build_end_facts(&mut self) -> EndFacts {
         // Each declared Effect's body still running is cut short now, its
         // judgement in the report (ADR 0106).
         self.run
@@ -6059,7 +6057,8 @@ impl Closing {
             .send_window
             .settle(Some(self.clock.now()))
             .await;
-        let (stop_reason, error, finished) = match self.end {
+        let end = std::mem::replace(&mut self.end, End::WriterPanicked);
+        let (stop_reason, error, finished) = match end {
             End::Finished(reasons) => (None, None, reasons),
             End::Failed(error) => (None, Some(error), Vec::new()),
             End::Stopped(reason) => (Some(reason), None, Vec::new()),
@@ -6067,21 +6066,27 @@ impl Closing {
         };
         let limits = self.run.shared.charging.give_back(&self.writer).await;
         exceptions_used(&self.run, self.clock).await;
-        let facts = EndFacts {
+        EndFacts {
             run_id: self.run.identity.id().clone(),
             lifecycle: self.lifecycle,
             stop_reason,
             started_at: self.started_at,
             ended_at: self.clock.point_in_time(),
-            policy_version: self.policy_version,
-            weakened: self.weakened,
+            policy_version: self.policy_version.take(),
+            weakened: std::mem::take(&mut self.weakened),
             settings: kept_settings(&self.run),
             checkpoint: None,
             limits,
             error,
             finished,
             cache_mode: replay_cache_mode(&self.run.identity),
-        };
+        }
+    }
+
+    /// Settles effects, gives back charging, writes the Run's end and report,
+    /// notifies observers, takes any stop Checkpoint, and releases the lock.
+    async fn record_and_finish(mut self) -> Ended {
+        let facts = self.build_end_facts().await;
         let state = self.run.state.clone();
         let (run_id, folder) = (
             self.run.identity.id().clone(),
@@ -6146,7 +6151,7 @@ impl Closing {
             }
             WriteEnd::Failed(error) => {
                 tracing::warn!(%error, "the Run's end was not written to its run state");
-                (bare, Ended::Unwritten)
+                (Box::new(bare), Ended::Unwritten)
             }
         };
         report.checkpoint = self.last_checkpoint;
@@ -6167,7 +6172,7 @@ impl Closing {
         drop(state);
         self.writer.wait().await;
         drop(self.lock);
-        kept(Box::new(report))
+        kept(report)
     }
 }
 
@@ -6201,7 +6206,7 @@ async fn maybe_take_end_checkpoint(
 }
 
 enum WriteEnd {
-    Written(RunReport),
+    Written(Box<RunReport>),
     MasksInterrupted,
     Failed(RunStateError),
 }
@@ -6238,7 +6243,7 @@ async fn write_end_and_notify(
             })
             .await
         {
-            Ok(Some(report)) => WriteEnd::Written(report),
+            Ok(Some(report)) => WriteEnd::Written(Box::new(report)),
             Ok(None) => WriteEnd::MasksInterrupted,
             Err(error) => WriteEnd::Failed(error),
         };
@@ -6254,7 +6259,7 @@ async fn write_end_and_notify(
         })
         .await
     {
-        Ok(Some(report)) => WriteEnd::Written(report),
+        Ok(Some(report)) => WriteEnd::Written(Box::new(report)),
         Ok(None) => return WriteEnd::MasksInterrupted,
         Err(error) => WriteEnd::Failed(error),
     };

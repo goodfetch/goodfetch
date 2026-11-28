@@ -51,18 +51,17 @@ impl<T> Mutex<T> {
     /// Takes the lock, panicking and telling the owner if an earlier panic
     /// interrupted it.
     pub(crate) fn lock(&self) -> MutexGuard<'_, T> {
-        match self.inner.lock() {
-            Ok(guard) => MutexGuard {
+        if let Ok(guard) = self.inner.lock() {
+            MutexGuard {
                 guard: Some(guard),
                 owner: self.owner.as_ref(),
                 was_panicking: std::thread::panicking(),
-            },
-            Err(_) => {
-                if let Some(owner) = &self.owner {
-                    owner();
-                }
-                panic!("state interrupted by an earlier panic")
             }
+        } else {
+            if let Some(owner) = &self.owner {
+                owner();
+            }
+            panic!("state interrupted by an earlier panic")
         }
     }
 

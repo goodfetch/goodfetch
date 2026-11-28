@@ -397,18 +397,8 @@ pub(crate) async fn launch(
     {
         return Err(refusal);
     }
-    // Chromium's sandbox stays on unless switched off; where the startup
-    // probe refused it, no browser starts (ADR 0049).
     let sandbox = get_or_default(settings, &SECURITY_BROWSER_SANDBOX);
-    let probed = if sandbox {
-        let probe = run.engine.sandbox_probe().clone();
-        Some(on.owner().blocking(move || probe.probed().clone()).await)
-    } else {
-        None
-    };
-    if let Some(refusal) = probed.as_ref().and_then(Probed::refusal) {
-        return Err(refusal);
-    }
+    let probed = check_sandbox_probe(run, on, sandbox).await?;
     let (executable, held, kind) = executable(on, (home, pins), shell).await?;
     let data_folder = run
         .identity
@@ -489,6 +479,24 @@ pub(crate) async fn launch(
         process,
         released,
     })
+}
+
+/// Chromium's sandbox stays on unless switched off; where the startup
+/// probe refused it, no browser starts (ADR 0049).
+async fn check_sandbox_probe(
+    run: &BrowserRun,
+    on: &RunIdentity,
+    sandbox: bool,
+) -> Result<Option<Probed>, CallError> {
+    if !sandbox {
+        return Ok(None);
+    }
+    let probe = run.engine.sandbox_probe().clone();
+    let probed = on.owner().blocking(move || probe.probed().clone()).await;
+    if let Some(refusal) = probed.refusal() {
+        return Err(refusal);
+    }
+    Ok(Some(probed))
 }
 
 /// Launches a scripted browser of the Run: its end of a new pipe goes to

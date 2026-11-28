@@ -305,7 +305,7 @@ fn is_raw_lock_prefix(prefix: &[String]) -> bool {
     let slices: Vec<&str> = prefix.iter().map(String::as_str).collect();
     matches!(
         slices.as_slice(),
-        ["std", "sync"] | ["tokio", "sync"] | ["parking_lot", ..]
+        ["std" | "tokio", "sync"] | ["parking_lot", ..]
     )
 }
 

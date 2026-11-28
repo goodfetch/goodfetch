@@ -852,19 +852,7 @@ impl PluginInstance {
             Ok(result) => result,
             Err(deadline_error) => {
                 if enqueued.load(Ordering::Acquire) {
-                    let (ack_tx, ack_rx) = oneshot::channel();
-                    if self
-                        .cancels
-                        .send(Cancel {
-                            id,
-                            deadline: true,
-                            ack: Some(ack_tx),
-                        })
-                        .await
-                        .is_ok()
-                    {
-                        let _ = ack_rx.await;
-                    }
+                    self.cancel_at_deadline(id).await;
                 }
                 Err(CallFailure::DeadlineExceeded(deadline_error))
             }
@@ -958,6 +946,22 @@ impl PluginInstance {
     /// The failure of a call the instance can no longer carry out.
     fn end(&self) -> CallFailure {
         CallFailure::Unavailable(self.ended().unwrap_or_else(cancelled))
+    }
+
+    async fn cancel_at_deadline(&self, id: RequestId) {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self
+            .cancels
+            .send(Cancel {
+                id,
+                deadline: true,
+                ack: Some(ack_tx),
+            })
+            .await
+            .is_ok()
+        {
+            let _ = ack_rx.await;
+        }
     }
 }
 

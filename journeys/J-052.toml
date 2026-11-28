@@ -1,19 +1,23 @@
 #:schema ./journey.schema.json
 id = "J-052"
-title = "Install a Plugin from a local OCI registry, approve it and run with it"
+title = "Search for a Plugin, install and approve it, run with it, and update it with its permission diff"
 goal = """
-A person installs a toy Extractor Plugin from a local OCI registry, approves \
-its declared permissions in the Operator policy, and runs a page with it. \
-`plugin add` MUST download the platform artifact, verify its digest and \
-unpack it without running any build or script, pin it in the Plugin \
-lockfile, print its declared permissions once and write the approval to the \
-Operator policy only when the person confirms; and a run using the Plugin \
-MUST return its extracted content and record its call in the Run trace \
-(ADR 0033)."""
+A person searches the Plugin index for a toy Extractor Plugin, installs it \
+from a local OCI registry, approves its declared permissions in the Operator \
+policy, runs a page with it, and updates it to a newer release with wider \
+permissions. `plugin search` MUST list the Plugin's kinds, signer identity \
+and conformance results; `plugin add` MUST download the platform artifact, \
+verify its digest and unpack it without running any build or script, pin it \
+in the Plugin lockfile, print its declared permissions once and write the \
+approval to the Operator policy only when the person confirms; a run using \
+the Plugin MUST return its extracted content and record its call in the Run \
+trace; and `plugin update` MUST print the new digest, signer and permission \
+diff once with a single confirmation prompt and update the store, lockfile \
+and Operator policy on approval (ADR 0033)."""
 area = 7
 product = "collie"
 status = "active"
-covers = ["story:7-2"]
+covers = ["story:7-2", "story:7-10"]
 
 [proving_ground]
 seed = 52
@@ -22,13 +26,25 @@ seed = 52
 cli = "M4"
 
 [[steps]]
+text = "Search the Plugin index for the toy Extractor Plugin"
+
+[[steps]]
 text = "Install the toy Extractor Plugin from the local OCI registry and approve its permissions in the Operator policy"
 
 [[steps]]
 text = "Start a run, open a page with the installed Extractor Plugin, read its formats and finish the run"
+
+[[steps]]
+text = "Update the installed Plugin to a new release with wider permissions and approve the permission diff"
+
+[[expect]]
+text = "The Plugin index search finds the toy Plugin with its kinds, signer and conformance results"
 
 [[expect]]
 text = "The Plugin is unpacked in the store, pinned in the lockfile and approved in the Operator policy"
 
 [[expect]]
 text = "The page's formats come from the installed Extractor Plugin and the Run trace records its `extract.content` call"
+
+[[expect]]
+text = "The update showed the new digest, signer and permission diff once, and after approval the store, lockfile and Operator policy hold the new release"

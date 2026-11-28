@@ -11,7 +11,7 @@ use goodfetch_test_support::{JourneyRun, run_plugin_journey_add_and_run};
 
 const FOXHOUND: &str = env!("CARGO_BIN_EXE_goodfetch-foxhound");
 
-/// Covers: story:7-2
+/// Covers: story:7-2, story:7-10
 #[test]
 fn foxhound_cli() {
     let mut run = JourneyRun::start(

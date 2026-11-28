@@ -251,6 +251,64 @@ pub fn run_plugin_journey_add_and_run<C>(
             ("script.json", script.as_bytes(), 0o644),
         ],
     );
+    let manifest_v2 = json!({
+        "manifest_version": "0.1",
+        "name": "kettle",
+        "version": "2.0.0",
+        "kinds": ["extract"],
+        "protocol": { "min": "0.1", "max": "0.1" },
+        "entrypoint": "kettle",
+        "network_level": "none",
+        "permissions": {
+            "domains": ["*.shop.test", "extra.shop.test"],
+            "grants": ["effects"],
+        },
+    })
+    .to_string();
+    let v2_digest = stand_in.publish_plugin_bundle(
+        "goodfetch-plugin-kettle",
+        &[
+            ("goodfetch-plugin.json", manifest_v2.as_bytes(), 0o644),
+            ("kettle", &scripted_bin, 0o755),
+            ("script.json", script.as_bytes(), 0o644),
+        ],
+    );
+
+    let index_dir = run.env().home().join("plugin-index");
+    std::fs::create_dir_all(&index_dir).expect("invariant: plugin-index directory creates");
+    let index_fixture = json!({
+        "payload": {
+            "version": 1,
+            "signed_at": "2026-11-27T00:00:00Z",
+            "expires_at": "2099-12-31T00:00:00Z",
+            "plugins": [{
+                "name": "kettle",
+                "reference": format!("{}/goodfetch-plugin-kettle", stand_in.origin(host)),
+                "digest": v1_digest,
+                "kinds": ["extract"],
+                "signer": {
+                    "issuer": "https://token.actions.githubusercontent.com",
+                    "workflow": "https://github.com/vendor/kettle/.github/workflows/release.yml@refs/tags/v1.0.0",
+                    "repository": "github.com/vendor/kettle",
+                },
+                "origin": "third_party",
+                "conformance": [{
+                    "suite": "extract",
+                    "passed": true,
+                    "engine_version": "0.1.0",
+                }],
+            }],
+            "revocations": [],
+        },
+        "bundle": {
+            "key_id": "test-key",
+            "issuer": "https://token.actions.githubusercontent.com",
+            "workflow": "https://github.com/goodfetch/goodfetch/.github/workflows/plugin-index.yml@refs/heads/main",
+            "signature": "AAAA",
+        },
+    });
+    std::fs::write(index_dir.join("index.json"), index_fixture.to_string())
+        .expect("invariant: fixture plugin index writes");
 
     let proving_ground = run
         .proving_ground()
@@ -268,8 +326,24 @@ pub fn run_plugin_journey_add_and_run<C>(
         "{}/goodfetch-plugin-kettle@{v1_digest}",
         stand_in.origin(host)
     );
+    let v2_ref = format!(
+        "{}/goodfetch-plugin-kettle@{v2_digest}",
+        stand_in.origin(host)
+    );
+    let mut search_body = Value::Null;
     let mut add_shown = String::new();
+    let mut v1_unpacked = false;
+    let mut v1_lockfile = String::new();
+    let mut v1_policy = String::new();
     let mut formats = Value::Null;
+    let mut update_shown = String::new();
+
+    run.step(
+        "Search the Plugin index for the toy Extractor Plugin",
+        |run| {
+            search_body = run_cli_json(run, &["plugin", "search", "--query", "kettle", "--json"]);
+        },
+    );
 
     run.step(
         "Install the toy Extractor Plugin from the local OCI registry and approve its permissions in the Operator policy",
@@ -288,6 +362,13 @@ pub fn run_plugin_journey_add_and_run<C>(
             let output = proc.finish().expect("invariant: plugin add finishes");
             add_shown = output.stripped();
             assert_eq!(output.exit, Some(0), "{add_shown}");
+            let bundle = run.env().home().join("plugins").join("kettle").join("1.0.0");
+            v1_unpacked = bundle.join("goodfetch-plugin.json").exists() && bundle.join("kettle").exists();
+            v1_lockfile =
+                std::fs::read_to_string(run.env().folder().join("goodfetch-plugins.lock"))
+                    .expect("invariant: v1 lockfile reads");
+            v1_policy =
+                std::fs::read_to_string(policy_path).expect("invariant: v1 operator policy reads");
         },
     );
 
@@ -364,20 +445,59 @@ pub fn run_plugin_journey_add_and_run<C>(
         },
     );
 
+    run.step(
+        "Update the installed Plugin to a new release with wider permissions and approve the permission diff",
+        |run| {
+            // Allow the local stand-in's v2 digest in the Operator policy (the
+            // shipped binary has an empty bundled attestation root).
+            let current_policy = std::fs::read_to_string(policy_path)
+                .expect("invariant: operator policy reads before update");
+            let updated_policy = current_policy.replace(&v1_digest, &v2_digest);
+            std::fs::write(policy_path, updated_policy)
+                .expect("invariant: operator policy writes before update");
+
+            let mut proc = pty(run.env(), run.engine())
+                .args(["plugin", "update", &v2_ref])
+                .spawn()
+                .expect("invariant: plugin update spawns on PTY");
+            if let Err(err) = proc.expect("[y/N]") {
+                let out = proc.finish().map(|o| (o.exit, o.stripped()));
+                panic!("update prompt not shown: {err:?}; output: {out:?}");
+            }
+            proc.send_line("y").expect("send update confirmation");
+            let output = proc.finish().expect("invariant: plugin update finishes");
+            update_shown = output.stripped();
+            assert_eq!(output.exit, Some(0), "{update_shown}");
+        },
+    );
+
+    run.check(
+        "The Plugin index search finds the toy Plugin with its kinds, signer and conformance results",
+        |_| {
+            assert_eq!(search_body["plugins"][0]["name"], json!("kettle"), "{search_body}");
+            assert_eq!(search_body["plugins"][0]["digest"], json!(v1_digest), "{search_body}");
+            assert_eq!(search_body["plugins"][0]["kinds"], json!(["extract"]), "{search_body}");
+            assert_eq!(
+                search_body["plugins"][0]["signer"]["repository"],
+                json!("github.com/vendor/kettle"),
+                "{search_body}"
+            );
+            assert_eq!(
+                search_body["plugins"][0]["conformance"][0]["passed"],
+                json!(true),
+                "{search_body}"
+            );
+        },
+    );
+
     run.check(
         "The Plugin is unpacked in the store, pinned in the lockfile and approved in the Operator policy",
-        |run| {
-            let bundle = run.env().home().join("plugins").join("kettle").join("1.0.0");
-            let lockfile = std::fs::read_to_string(run.env().folder().join("goodfetch-plugins.lock"))
-                .expect("invariant: lockfile reads");
-            let policy =
-                std::fs::read_to_string(policy_path).expect("invariant: operator policy reads");
-            assert!(bundle.join("goodfetch-plugin.json").exists(), "{add_shown}");
-            assert!(bundle.join("kettle").exists(), "{add_shown}");
-            assert!(lockfile.contains(&v1_digest), "{lockfile}");
-            assert!(policy.contains("allow = true"), "{policy}");
-            assert!(policy.contains("effects"), "{policy}");
-            assert!(policy.contains(&v1_digest), "{policy}");
+        |_| {
+            assert!(v1_unpacked, "{add_shown}");
+            assert!(v1_lockfile.contains(&v1_digest), "{v1_lockfile}");
+            assert!(v1_policy.contains("allow = true"), "{v1_policy}");
+            assert!(v1_policy.contains("effects"), "{v1_policy}");
+            assert!(v1_policy.contains(&v1_digest), "{v1_policy}");
             assert!(add_shown.contains("Approved the Plugin kettle"), "{add_shown}");
         },
     );
@@ -403,6 +523,37 @@ pub fn run_plugin_journey_add_and_run<C>(
                 }),
                 "{trace_text}"
             );
+        },
+    );
+
+    run.check(
+        "The update showed the new digest, signer and permission diff once, and after approval the store, lockfile and Operator policy hold the new release",
+        |run| {
+            assert_eq!(update_shown.matches("[y/N]").count(), 1, "{update_shown}");
+            assert_eq!(
+                update_shown.matches("New digest:").count(),
+                1,
+                "{update_shown}"
+            );
+            assert_eq!(
+                update_shown.matches("Signer:").count(),
+                1,
+                "{update_shown}"
+            );
+            assert!(update_shown.contains(&v2_digest), "{update_shown}");
+            assert!(update_shown.contains("Added (1):"), "{update_shown}");
+            assert!(update_shown.contains("Widened (1):"), "{update_shown}");
+
+            let v2_bundle = run.env().home().join("plugins").join("kettle").join("2.0.0");
+            let lockfile =
+                std::fs::read_to_string(run.env().folder().join("goodfetch-plugins.lock"))
+                    .expect("invariant: v2 lockfile reads");
+            let policy =
+                std::fs::read_to_string(policy_path).expect("invariant: v2 operator policy reads");
+            assert!(v2_bundle.join("goodfetch-plugin.json").exists(), "{update_shown}");
+            assert!(lockfile.contains(&v2_digest), "{lockfile}");
+            assert!(policy.contains(&v2_digest), "{policy}");
+            assert!(policy.contains("extra.shop.test"), "{policy}");
         },
     );
 }

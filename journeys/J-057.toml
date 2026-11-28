@@ -1,0 +1,45 @@
+#:schema ./journey.schema.json
+id = "J-057"
+title = "Drive a remote browser through a Browser host with the same program as locally"
+goal = """
+Golden journey (ADRs 0022, 0040, 0063, 0075, 0089 and 0096; ticket #754): \
+start a Browser host with the `browser-host` command (on Collie or Foxhound), \
+drive a remote Session through it with the same program as locally, verify \
+egress policy, Filter lists, Clean-up rules, governor pressure admission, \
+raw CDP opt-in (`--allow-raw-cdp`), and refusal of `egress.local_addresses`."""
+area = 5
+product = "collie"
+status = "active"
+covers = [
+  "story:5-109",
+  "row:V3-05",
+  "row:SA-08",
+]
+
+[proving_ground]
+seed = 42
+tasks = [
+  { id = "rendered/1", digest = "fbe6cee05f944b27aaf5d560aeed6b8feecabfda8942f203ad03e2e6f4a13ccb" },
+  { id = "rendered/2", digest = "4f6e7127caea2dafd211eebf551b9c2825b1a3bef28bde6b42b72dc316e42c34" },
+]
+
+[surfaces]
+cli = "M3"
+sdk-typescript = "M3"
+
+[[steps]]
+text = "Start a Browser host (`browser-host --listen 127.0.0.1:0 --token-file <path>`) and configure `browser.host` on the engine"
+
+[[steps]]
+text = "Run the same Collie program against the Proving ground's rendered pages through the Browser host; verify private addresses are blocked by the Browser host's egress policy and Filter lists run beside the browser"
+
+[[steps]]
+text = "Verify `page.lend()` is refused when `--allow-raw-cdp` is omitted and succeeds when `--allow-raw-cdp` is passed, and that `egress.local_addresses` is refused with `local_address_unavailable`"
+
+[[expect]]
+text = "The remote Session drives the Proving ground pages identically to a local Session with egress, Clean-up rules, and governor pressure enforced on the Browser host"
+task = "rendered/1"
+
+[[expect]]
+text = "The Browser host serves only the Session's operations, Live view, and opt-in raw CDP endpoint, with no MCP server, HTTP listener, Run index, or Daemon"
+task = "rendered/2"

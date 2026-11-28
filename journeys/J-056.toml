@@ -1,19 +1,18 @@
 #:schema ./journey.schema.json
 id = "J-056"
-title = "Drive a remote browser through a Browser host with the same program as locally"
+title = "Lend a page to Playwright, let it act, and continue in Collie with the Session intact"
 goal = """
-Golden journey (ADRs 0022, 0040, 0063, 0075, 0089 and 0096; ticket #754): \
-start a Browser host with the `browser-host` command (on Collie or Foxhound), \
-drive a remote Session through it with the same program as locally, verify \
-egress policy, Filter lists, Clean-up rules, governor pressure admission, \
-raw CDP opt-in (`--allow-raw-cdp`), and refusal of `egress.local_addresses`."""
+Golden journey (ADRs 0063, 0075 and 0089; ticket #750): a Collie program lends \
+a page to Playwright through `page.lend()`, lets Playwright interact with the \
+rendered and interactive Proving ground pages while dangerous commands are \
+refused and interception holds, ends the attach, and continues driving the \
+same Session in Collie with emulation, permissions, and Identity profile \
+overrides re-applied."""
 area = 5
 product = "collie"
 status = "active"
 covers = [
-  "story:5-109",
-  "row:V3-05",
-  "row:SA-08",
+  "story:5-105",
 ]
 
 [proving_ground]
@@ -24,22 +23,25 @@ tasks = [
 ]
 
 [surfaces]
-cli = "M3"
 sdk-typescript = "M3"
+sdk-python = "M3"
 
 [[steps]]
-text = "Start a Browser host (`browser-host --listen 127.0.0.1:0 --token-file <path>`) and configure `browser.host` on the engine"
+text = "Open a Collie Session on the Proving ground's rendered page and lend the page via `page.lend()`"
 
 [[steps]]
-text = "Run the same Collie program against the Proving ground's rendered pages through the Browser host; verify private addresses are blocked by the Browser host's egress policy and Filter lists run beside the browser"
+text = "Connect Playwright over CDP with the returned URL and per-attach Authorization header, let it act on the lent page and create a tab rescoped to the lent Session"
 
 [[steps]]
-text = "Verify `page.lend()` is refused when `--allow-raw-cdp` is omitted and succeeds when `--allow-raw-cdp` is passed, and that `egress.local_addresses` is refused with `local_address_unavailable`"
+text = "Verify refused commands (`Target.createBrowserContext`, `Security.setIgnoreCertificateErrors`, `Extensions.loadUnpacked`) fail with `cdp_command_refused` and interception still blocks disallowed requests"
+
+[[steps]]
+text = "Close the Playwright connection (`Browser.close`), verify the attach ends without closing the browser, library-created tabs close, the token is revoked, and Collie continues on the intact Session"
 
 [[expect]]
-text = "The remote Session drives the Proving ground pages identically to a local Session with egress, Clean-up rules, and governor pressure enforced on the Browser host"
+text = "Playwright interacts with the lent page and its rescoped tab without seeing other Sessions or breaking the engine's interception"
 task = "rendered/1"
 
 [[expect]]
-text = "The Browser host serves only the Session's operations, Live view, and opt-in raw CDP endpoint, with no MCP server, HTTP listener, Run index, or Daemon"
+text = "After the attach ends, Collie continues driving the Session with emulation, permissions, and Identity profile overrides re-applied"
 task = "rendered/2"

@@ -215,13 +215,13 @@ fn a_requests_own_headers_stay_over_the_sessions() {
 #[case::a_plain_http_site("access.test")]
 #[case::a_site_in_a_secure_context("access.localhost")]
 fn a_page_request_on_the_http_tier_matches_one_from_a_browser_page(#[case] host: &str) {
+    // `{"ok":true}` in Base64.
+    const POST_BODY: &str = "eyJvayI6dHJ1ZX0=";
     if skipped_without_gui_session(
         "the `http` tier sends the full build's identity, where the headless shell shows `HeadlessChrome`",
     ) {
         return;
     }
-    // `{"ok":true}` in Base64.
-    const POST_BODY: &str = "eyJvayI6dHJ1ZX0=";
 
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
@@ -323,6 +323,10 @@ fn observed(proving_ground: &ProvingGround, host: &str, target: &str) -> Vec<Obs
 /// (ADRs 0021, 0045 and 0090; issue 2497).
 ///
 /// Covers: setting:identified.contact, setting:identified.signing_key, setting:identified.signature_agent, story:5-121
+#[expect(
+    clippy::doc_markdown,
+    reason = "Covers: lists bare Feature IDs (ADR 0072)"
+)]
 #[rstest]
 #[case::without_contact(None)]
 #[case::with_contact(Some("https://bot.example/contact"))]
@@ -437,4 +441,134 @@ fn an_identified_sessions_http_tier_sends_the_product_user_agent_and_signature(
             );
         }
     }
+}
+
+/// With `browser.locale: "fr-FR"`, a crawl request forced onto `http` sends
+/// the same `Accept-Language` as a Label forced onto `browser`, and its
+/// robots.txt read and redirect hops carry the same value while a request's
+/// own `Accept-Language` stays over the Session's (ADR 0021; issue 2533).
+///
+/// Covers: story:5-121, setting:browser.locale
+#[test]
+fn a_standard_sessions_http_tier_matches_browser_accept_language_for_locale() {
+    const HOST: &str = "access.test";
+    const REDIRECT_HOST: &str = "fetch-edge.test";
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+    let custom_url = proving_ground.url(HOST, "/identity?custom-lang");
+
+    let finished = crawl_declaring(
+        &mut engine,
+        "http-identity-locale",
+        &[
+            json!({ "url": proving_ground.url(HOST, "/identity?tier=http"), "label": "http" }),
+            json!({ "url": proving_ground.url(HOST, "/identity?tier=browser"), "label": "browser" }),
+            json!({ "url": proving_ground.url(REDIRECT_HOST, "/redirect/301"), "label": "http" }),
+        ],
+        &json!({
+            "http": { "settings": { "fetch": { "tier": "http" } } },
+            "browser": { "settings": { "fetch": { "tier": "browser" } } },
+        }),
+        &settings(
+            &proving_ground,
+            &json!({ "browser": { "locale": "fr-FR" } }),
+        ),
+        &mut |inside: &mut Inside<'_>, handle: &Value| {
+            if handle["crawl_request"]["url"]
+                .as_str()
+                .is_some_and(|url| url.contains("tier=http"))
+            {
+                let answer = inside.call(
+                    "page.request",
+                    &json!({
+                        "page_id": handle["page_id"],
+                        "url": custom_url,
+                        "headers": { "Accept-Language": "ja-JP,ja;q=0.9" },
+                    }),
+                );
+                assert_eq!(answer["result"]["status"], 200, "{answer}");
+            }
+            json!({ "result": { "records": [] } })
+        },
+    );
+    assert!(engine.finished());
+    assert_eq!(finished["result"]["requests"]["succeeded"], 3, "{finished}");
+
+    let over_http = received(&proving_ground, HOST, "/identity?tier=http");
+    let navigated = received(&proving_ground, HOST, "/identity?tier=browser");
+    assert_eq!((over_http.len(), navigated.len()), (1, 1));
+    let expected = header(&navigated[0], "accept-language");
+    assert_eq!(
+        header(&over_http[0], "accept-language"),
+        expected,
+        "http={over_http:?} browser={navigated:?}"
+    );
+    assert!(
+        expected.is_some_and(|value| value.starts_with("fr-FR")),
+        "browser={navigated:?}"
+    );
+
+    let robots = received(&proving_ground, REDIRECT_HOST, "/robots.txt");
+    let redirect = received(&proving_ground, REDIRECT_HOST, "/redirect/301");
+    let target = received(&proving_ground, REDIRECT_HOST, "/target");
+    assert_eq!(
+        (
+            header(&robots[0], "accept-language"),
+            header(&redirect[0], "accept-language"),
+            header(&target[0], "accept-language"),
+        ),
+        (expected, expected, expected)
+    );
+
+    let custom = received(&proving_ground, HOST, "/identity?custom-lang");
+    assert_eq!(
+        header(&custom[0], "accept-language"),
+        Some("ja-JP,ja;q=0.9")
+    );
+}
+
+/// With no `browser.locale` on a host whose `LANG` is not English, a crawl
+/// request forced onto `http` sends the same `Accept-Language` as a Label
+/// forced onto `browser` (ADR 0021; issue 2533).
+///
+/// Covers: story:5-121
+#[test]
+fn a_standard_sessions_http_tier_matches_browser_accept_language_for_host_lang() {
+    const HOST: &str = "access.test";
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = goodfetch_test_support::browser_cache(&env)
+        .expect("Playwright's Chrome for Testing is installed");
+    let mut engine = attached_with(&env, Some(Duration::from_secs(60)), |command| {
+        command
+            .env(goodfetch_protocol::settings::BROWSERS_PATH_VARIABLE, &cache)
+            .env("LANG", "fr_FR.UTF-8");
+    });
+
+    let finished = crawl_declaring(
+        &mut engine,
+        "http-identity-host-lang",
+        &[
+            json!({ "url": proving_ground.url(HOST, "/identity?tier=http"), "label": "http" }),
+            json!({ "url": proving_ground.url(HOST, "/identity?tier=browser"), "label": "browser" }),
+        ],
+        &json!({
+            "http": { "settings": { "fetch": { "tier": "http" } } },
+            "browser": { "settings": { "fetch": { "tier": "browser" } } },
+        }),
+        &settings(&proving_ground, &json!({})),
+        &mut reads_nothing(),
+    );
+    assert!(engine.finished());
+    assert_eq!(finished["result"]["requests"]["succeeded"], 2, "{finished}");
+
+    let over_http = received(&proving_ground, HOST, "/identity?tier=http");
+    let navigated = received(&proving_ground, HOST, "/identity?tier=browser");
+    assert_eq!((over_http.len(), navigated.len()), (1, 1));
+    assert_eq!(
+        header(&over_http[0], "accept-language"),
+        header(&navigated[0], "accept-language"),
+        "http={over_http:?} browser={navigated:?}"
+    );
 }

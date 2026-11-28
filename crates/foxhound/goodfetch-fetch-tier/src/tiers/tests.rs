@@ -59,7 +59,7 @@ fn kept_count(sessions: &SessionTransports) -> usize {
 /// builds a new one.
 #[test]
 fn after_the_last_session_for_a_local_source_closes_its_transport_is_dropped_and_rebuilt() {
-    let sessions = SessionTransports::new(config(), None);
+    let sessions = SessionTransports::new(config(), None, None);
     let local = source(2);
 
     let first = sessions.of(&session("s1"), &local).unwrap().0;
@@ -80,7 +80,7 @@ fn after_the_last_session_for_a_local_source_closes_its_transport_is_dropped_and
 /// Session closes.
 #[test]
 fn a_local_source_keeps_its_transport_while_another_open_session_holds_it() {
-    let sessions = SessionTransports::new(config(), None);
+    let sessions = SessionTransports::new(config(), None, None);
     let local = source(3);
 
     let first = sessions.of(&session("s1"), &local).unwrap().0;
@@ -101,4 +101,47 @@ fn a_local_source_keeps_its_transport_while_another_open_session_holds_it() {
 
     let fresh = sessions.of(&session("s4"), &local).unwrap().0;
     assert!(!Arc::ptr_eq(&first, &fresh));
+}
+
+/// Two Sessions of one Run with different `browser.locale` values each send
+/// their own `Accept-Language` on the transport, while keeping the rest of
+/// the Run's browser document request headers (ADR 0021; issue 2533).
+///
+/// Covers: story:5-121, setting:browser.locale
+#[test]
+fn two_sessions_of_one_run_with_different_locales_present_their_own_accept_language() {
+    use goodfetch_engine::browser_cache::BuildPlatform;
+    use goodfetch_page::document_request::DocumentRequest;
+    use url::Url;
+
+    use super::WithLocale;
+    use crate::driver::Transport;
+    use crate::transports::{Reqwest, TransportIdentity};
+
+    let doc = DocumentRequest::of_build("141.0.7390.54-linux64", BuildPlatform::LinuxX64).unwrap();
+    let run_transport: Arc<dyn Transport> = Arc::new(
+        Reqwest::new(config())
+            .unwrap()
+            .presenting(Some(TransportIdentity::Browser(doc))),
+    );
+    let french = WithLocale {
+        transport: Arc::clone(&run_transport),
+        accept_language: DocumentRequest::accept_language_for(Some("fr-FR"), None),
+    };
+    let german = WithLocale {
+        transport: Arc::clone(&run_transport),
+        accept_language: DocumentRequest::accept_language_for(Some("de-DE"), None),
+    };
+
+    for raw_url in ["http://access.test/page", "https://access.test/page"] {
+        let url = Url::parse(raw_url).unwrap();
+        let fr_headers = french.presents(&url);
+        let de_headers = german.presents(&url);
+        let run_headers = run_transport.presents(&url);
+
+        assert_eq!(fr_headers.get("accept-language"), Some("fr-FR"));
+        assert_eq!(de_headers.get("accept-language"), Some("de-DE"));
+        assert_eq!(fr_headers.get("user-agent"), run_headers.get("user-agent"));
+        assert_eq!(de_headers.get("user-agent"), run_headers.get("user-agent"));
+    }
 }

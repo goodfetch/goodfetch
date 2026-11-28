@@ -21,10 +21,12 @@
 //!   trustworthy origin, `https:` or loopback; elsewhere the browser also
 //!   asks for `gzip` and `deflate` alone.
 //!
-//! `Accept-Language` is what the build sends under its default locale,
-//! `en-US`. Foxhound's test of a `standard` Session's HTTP tier compares
-//! these headers with the pinned build's own navigation, so a pin whose
-//! browser sends another request fails it.
+//! `Accept-Language` is derived without launching a browser from the
+//! Session's resolved `browser.locale`, or from the host's `LANG` where
+//! nothing sets it, matching what the Session's browser sends (issue 2533).
+//! Foxhound's test of a `standard` Session's HTTP tier compares these
+//! headers with the pinned build's own navigation, so a pin whose browser
+//! sends another request fails it.
 
 use goodfetch_engine::browser_cache::{
     BrowserChoice, BrowserSource, BuildPlatform, Os, PinnedArtifact, Platform, browser_source,
@@ -253,6 +255,131 @@ impl DocumentRequest {
             &self.elsewhere
         }
     }
+
+    /// A copy of this document request whose `accept-language` header is set
+    /// to `accept_language`, preserving header order.
+    #[must_use]
+    pub fn with_accept_language(&self, accept_language: &str) -> Self {
+        let replace = |headers: &[(String, String)]| {
+            headers
+                .iter()
+                .map(|(name, value)| {
+                    if name == "accept-language" {
+                        (name.clone(), accept_language.to_owned())
+                    } else {
+                        (name.clone(), value.clone())
+                    }
+                })
+                .collect()
+        };
+        Self {
+            trustworthy: replace(&self.trustworthy),
+            elsewhere: replace(&self.elsewhere),
+        }
+    }
+
+    /// A copy of this document request whose `accept-language` header is
+    /// derived from `locale` (`browser.locale`) or, when `None`, from the
+    /// host's `LANG` (`host_lang`, ADR 0021; issue 2533).
+    #[must_use]
+    pub fn with_locale(&self, locale: Option<&str>, host_lang: Option<&str>) -> Self {
+        self.with_accept_language(&Self::accept_language_for(locale, host_lang))
+    }
+
+    /// The `Accept-Language` header value a `standard` Session's browser
+    /// sends on a navigation: derived from `locale` (`browser.locale`) when
+    /// set, or from the host's `LANG` (`host_lang`) otherwise (ADR 0021;
+    /// issue 2533).
+    #[must_use]
+    pub fn accept_language_for(locale: Option<&str>, host_lang: Option<&str>) -> String {
+        if let Some(locale) = locale.map(str::trim).filter(|value| !value.is_empty()) {
+            accept_language_from_locale(locale)
+        } else {
+            accept_language_from_host_lang(host_lang)
+        }
+    }
+}
+
+/// Formats a non-empty list of language tags as Chromium's
+/// `net::HttpUtil::GenerateAcceptLanguageHeader` does: first tag bare, each
+/// subsequent tag weighted by `0.9`, `0.8`, …, `0.1`.
+fn format_accept_language(tags: &[String]) -> String {
+    let mut formatted = String::new();
+    for (index, tag) in tags.iter().take(10).enumerate() {
+        if index > 0 {
+            formatted.push(',');
+        }
+        formatted.push_str(tag);
+        if index > 0 {
+            let tenth = 10 - index;
+            formatted.push_str(";q=0.");
+            formatted.push(char::from(b'0' + u8::try_from(tenth).unwrap_or(1)));
+        }
+    }
+    formatted
+}
+
+/// The `Accept-Language` header value Chromium sends when
+/// `Emulation.setUserAgentOverride` sets `acceptLanguage` to `locale`
+/// (`browser.locale`): comma-separated tags weighted as Chromium's
+/// `GenerateAcceptLanguageHeader` weights them.
+#[must_use]
+pub fn accept_language_from_locale(locale: &str) -> String {
+    let mut tags: Vec<String> = Vec::new();
+    for part in locale.split(',') {
+        let tag = part.split(';').next().unwrap_or_default().trim();
+        if tag.is_empty() {
+            continue;
+        }
+        if !tags
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(tag))
+        {
+            tags.push(tag.to_owned());
+        }
+    }
+    if tags.is_empty() {
+        ACCEPT_LANGUAGE.to_owned()
+    } else {
+        format_accept_language(&tags)
+    }
+}
+
+/// The `Accept-Language` header value Chromium sends when launched with no
+/// `browser.locale` override under host `LANG`: the normalized POSIX locale
+/// (plus its primary subtag if it has a region/script), followed by
+/// Chromium's `en-US,en` fallback, deduplicated and weighted with descending
+/// `q` values.
+#[must_use]
+pub fn accept_language_from_host_lang(lang: Option<&str>) -> String {
+    let normalized = lang
+        .map(str::trim)
+        .map(|raw| raw.split('@').next().unwrap_or_default())
+        .map(|raw| raw.split('.').next().unwrap_or_default())
+        .filter(|raw| {
+            !raw.is_empty() && !raw.eq_ignore_ascii_case("C") && !raw.eq_ignore_ascii_case("POSIX")
+        })
+        .map(|raw| raw.replace('_', "-"));
+
+    let mut tags: Vec<String> = Vec::new();
+    let mut push_unique = |tag: &str| {
+        if !tag.is_empty()
+            && !tags
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(tag))
+        {
+            tags.push(tag.to_owned());
+        }
+    };
+    if let Some(tag) = normalized {
+        push_unique(&tag);
+        if let Some((primary, _)) = tag.split_once('-') {
+            push_unique(primary);
+        }
+    }
+    push_unique("en-US");
+    push_unique("en");
+    format_accept_language(&tags)
 }
 
 /// Why an installed browser's document request could not be read.

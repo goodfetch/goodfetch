@@ -100,6 +100,17 @@ pub(crate) fn host_zone(environment: &BTreeMap<OsString, OsString>) -> String {
     "UTC".to_owned()
 }
 
+/// The host's `LANG` environment variable as read once from the engine's
+/// environment map (ADR 0059), when set and valid UTF-8.
+pub(crate) fn host_lang(environment: &BTreeMap<OsString, OsString>) -> Option<String> {
+    environment
+        .get(OsStr::new("LANG"))
+        .and_then(|value| value.to_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
 /// The user's folders a Plugin's confinement denies paths under (ADR
 /// 0033), from the engine's environment map: the home folder, `HOME` on
 /// macOS and Linux, `USERPROFILE` on Windows, with `APPDATA` and
@@ -147,6 +158,8 @@ pub(crate) struct Host {
     pub(crate) person: String,
     /// The host's time zone ([`host_zone`]).
     pub(crate) zone: String,
+    /// The host's `LANG` environment variable ([`host_lang`]).
+    pub(crate) lang: Option<String>,
     /// Whether the host names a display server ([`has_display`]).
     pub(crate) display: bool,
     /// The handlers' own stream of the engine's entropy.
@@ -262,6 +275,7 @@ pub struct EngineContext {
 struct Held {
     person: String,
     zone: String,
+    lang: Option<String>,
     display: bool,
     entropy: Mutex<Entropy>,
     places: Option<Arc<Places>>,
@@ -301,6 +315,7 @@ impl EngineContext {
         let Host {
             person,
             zone,
+            lang,
             display,
             entropy,
             places,
@@ -319,6 +334,7 @@ impl EngineContext {
             held: Arc::new(Held {
                 person,
                 zone,
+                lang,
                 display,
                 entropy: Mutex::new(entropy),
                 places: places.map(Arc::new),
@@ -326,6 +342,13 @@ impl EngineContext {
                 masks,
             }),
         }
+    }
+
+    /// The host's `LANG` environment variable as captured at engine start
+    /// (ADR 0059), when set.
+    #[must_use]
+    pub fn host_lang(&self) -> Option<&str> {
+        self.held.lang.as_deref()
     }
 
     /// The Goodfetch home the engine runs in.

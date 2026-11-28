@@ -37,7 +37,7 @@ use crate::controls::Controls;
 use crate::daemon::{self, DaemonEnd, DaemonOptions};
 use crate::endpoint::Refusals;
 use crate::engine_context::{
-    EngineContext, Host, Stores, ToTheDaemon, has_display, host_zone, os_user, places,
+    EngineContext, Host, Stores, ToTheDaemon, has_display, host_lang, host_zone, os_user, places,
 };
 use crate::entropy::Entropy;
 use crate::events::{Events, EventsOptions};
@@ -585,6 +585,7 @@ impl Engine {
             Host {
                 person: os_user(&dependencies.environment),
                 zone: host_zone(&dependencies.environment),
+                lang: host_lang(&dependencies.environment),
                 display: has_display(&dependencies.environment),
                 entropy: dependencies.entropy.stream(HANDLERS_STREAM),
                 places: places(&dependencies.home, &dependencies.environment),

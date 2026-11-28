@@ -67,7 +67,7 @@ use goodfetch_extractor::BuiltIn;
 use goodfetch_extractor::fields::Found;
 use goodfetch_page::HeaderPlaceholders;
 use goodfetch_page::blocks::Block;
-use goodfetch_page::document_request::Unread;
+use goodfetch_page::document_request::{DocumentRequest, Unread};
 use goodfetch_page::page_value::{
     BrowserPages, DiscoveredByClicking, HandlerPages, KeptFrom, KeptTree, Observer, OwnFetch,
     PageValue, PooledSession, ProgramPages, Reader, ServedDocument, ServedFormatsAhead,
@@ -97,6 +97,7 @@ use goodfetch_protocol::page::access_mode::{
     BROWSER_ACCESS_MODE, IDENTIFIED_CONTACT, IDENTIFIED_SIGNATURE_AGENT, IDENTIFIED_SIGNING_KEY,
     STEALTH_FINGERPRINT_METHOD, masks,
 };
+use goodfetch_protocol::page::emulation::BROWSER_LOCALE;
 use goodfetch_protocol::page::proxy::{PROXY_COUNTRY, PROXY_KIND, PROXY_PROVIDER, PROXY_SERVER};
 use goodfetch_protocol::page::read::PageField;
 use goodfetch_protocol::page::{
@@ -1162,6 +1163,7 @@ impl FetchTiers {
             self.served.browser.get(),
             run,
             &context.identity().product_version,
+            engine.host_lang(),
             settings,
         )
         .await?;
@@ -1210,7 +1212,11 @@ impl FetchTiers {
             bounds: FetchBounds::of(settings),
             redundant: Arc::new(Redundant::of(settings)),
             following: Following::of(settings),
-            sessions: Arc::new(SessionTransports::new(config, presents)),
+            sessions: Arc::new(SessionTransports::new(
+                config,
+                presents,
+                engine.host_lang().map(str::to_owned),
+            )),
             jars: Arc::new(Jars::new(identity.clock())),
         })
     }
@@ -2780,6 +2786,9 @@ struct SessionTransports {
     /// The identity each presents: its Sessions' browser document request or
     /// `identified` user agent and signer.
     presents: Option<TransportIdentity>,
+    /// The host's `LANG` captured at engine start (ADR 0059), for Sessions
+    /// whose `browser.locale` is unset.
+    host_lang: Option<String>,
     built: Mutex<Built>,
 }
 
@@ -2800,10 +2809,15 @@ struct Built {
 }
 
 impl SessionTransports {
-    fn new(config: TransportConfig, presents: Option<TransportIdentity>) -> Self {
+    fn new(
+        config: TransportConfig,
+        presents: Option<TransportIdentity>,
+        host_lang: Option<String>,
+    ) -> Self {
         Self {
             config,
             presents,
+            host_lang,
             built: Mutex::new(Built::default()),
         }
     }
@@ -2933,6 +2947,7 @@ async fn transport_identity(
     browser: Option<&Arc<dyn BrowserPages>>,
     run: &Arc<BrowserRun>,
     version: &goodfetch_protocol::connection::ProductVersion,
+    host_lang: Option<&str>,
     settings: &Resolved,
 ) -> Result<Option<TransportIdentity>, String> {
     if is_identified(settings) {
@@ -2996,7 +3011,63 @@ async fn transport_identity(
         },
         None => None,
     };
-    Ok(request.map(TransportIdentity::Browser))
+    let locale = settings
+        .value(&BROWSER_LOCALE)
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    Ok(request.map(|doc| TransportIdentity::Browser(doc.with_locale(locale, host_lang))))
+}
+
+/// A transport wrapper that overrides the presented `accept-language` header
+/// for a `standard` Session whose `browser.locale` differs from the Run's
+/// default (ADR 0021; issue 2533).
+struct WithLocale {
+    transport: Arc<dyn Transport>,
+    accept_language: String,
+}
+
+impl Transport for WithLocale {
+    fn send<'a>(
+        &'a self,
+        hop: &'a Hop,
+        reuse: crate::driver::Reuse,
+    ) -> crate::driver::Sending<'a, crate::driver::Sent> {
+        self.transport.send(hop, reuse)
+    }
+
+    fn presents(&self, url: &Url) -> crate::headers::Headers {
+        let mut headers = self.transport.presents(url);
+        let mut replaced = false;
+        let updated: crate::headers::Headers = headers
+            .as_pairs()
+            .iter()
+            .map(|(name, value)| {
+                if name == "accept-language" {
+                    replaced = true;
+                    (name.clone(), self.accept_language.clone())
+                } else {
+                    (name.clone(), value.clone())
+                }
+            })
+            .collect();
+        if replaced {
+            headers = updated;
+        }
+        headers
+    }
+
+    fn sign(&self, url: &Url) -> Option<goodfetch_engine::request_signing::SignedHeaders> {
+        self.transport.sign(url)
+    }
+
+    fn proxy(&self) -> Option<Url> {
+        self.transport.proxy()
+    }
+
+    fn tier(&self) -> FetchTier {
+        self.transport.tier()
+    }
 }
 
 /// `transport` answering from `caching` first, when the Run does not only
@@ -3084,6 +3155,37 @@ impl HttpTier {
         match proxy.ensure_open().await {
             Err(crate::driver::TransportFailure::Proxy(failure)) => Err(failure.0),
             Ok(()) | Err(_) => Ok(()),
+        }
+    }
+
+    /// The tier as a `standard` Session whose resolved `browser.locale` is
+    /// `locale` (or host `LANG` when `None`) sends on it: its document
+    /// requests, redirect hops and robots.txt reads carry the corresponding
+    /// `Accept-Language` header, while an `identified` Session's identity is
+    /// untouched (ADR 0021; issue 2533).
+    #[must_use]
+    pub fn with_locale(&self, locale: Option<&str>) -> HttpTier {
+        if !matches!(self.sessions.presents, Some(TransportIdentity::Browser(_))) {
+            return self.clone();
+        }
+        let accept_language =
+            DocumentRequest::accept_language_for(locale, self.sessions.host_lang.as_deref());
+        let uncached: Arc<dyn Transport> = Arc::new(WithLocale {
+            transport: Arc::clone(&self.uncached),
+            accept_language,
+        });
+        let cached = answering(self.caching.as_ref(), &uncached);
+        let transport: Arc<dyn Transport> = match &self.jar {
+            Some(jar) => Arc::new(WithJar {
+                transport: cached,
+                jar: Arc::clone(jar),
+            }),
+            None => cached,
+        };
+        HttpTier {
+            transport,
+            uncached,
+            ..self.clone()
         }
     }
 

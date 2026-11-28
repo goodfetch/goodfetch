@@ -397,6 +397,7 @@ keep_url_fragment = true
 
 [settings.crawl.continuous]
 enabled = true
+preset = "custom"
 max_entry_age = 30000
 retention = 30000
 merged_kept = 4
@@ -925,6 +926,7 @@ keep_url_fragment = true
 
 [lock.crawl.continuous]
 enabled = true
+preset = "custom"
 max_entry_age = 30000
 retention = 30000
 merged_kept = 4

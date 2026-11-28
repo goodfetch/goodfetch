@@ -98,7 +98,8 @@ pub const KIND_PARTS: [&KindPart; 1] = [&foxhound::progress::CRAWL_RUN_PROGRESS]
 
 /// Every setting value that yields to another setting, which
 /// `config explain` names in its `yields_to` (#2418).
-pub const YIELDING: [&Yielding; 39] = [
+pub const YIELDING: [&Yielding; 40] = [
+    &foxhound::continuous::CRAWL_CONTINUOUS_PRESET_YIELDS_TO_BATCH,
     &foxhound::continuous::REVISIT_POLICY_YIELDS_TO_BATCH,
     &foxhound::continuous::REVISIT_CHANGE_CHECK_YIELDS_TO_BATCH,
     &foxhound::continuous::REVISIT_ON_UNCHANGED_YIELDS_TO_BATCH,
@@ -138,6 +139,29 @@ pub const YIELDING: [&Yielding; 39] = [
     &page::access_mode::SIGNING_YIELDS_TO_THE_ACCESS_MODE[1],
     &page::emulation::LOCALE_YIELDS_TO_AN_IMPORT,
     &page::emulation::TIMEZONE_YIELDS_TO_AN_IMPORT,
+];
+
+/// A setting whose value unfolds into a named overlay of default values on
+/// other settings (ADR 0028, ADR 0139, ADR 0142).
+#[derive(Clone, Copy)]
+pub struct PresetSource {
+    /// The setting that selects the preset.
+    pub setting: &'static Setting,
+    /// Returns the preset values for a given value of `setting`.
+    pub values: fn(&str) -> &'static [run::durability::PresetValue],
+}
+
+/// Every preset-selecting setting across Products, resolved before the keys
+/// its presets unfold into (ADR 0139, ADR 0142).
+pub const PRESET_SOURCES: [PresetSource; 2] = [
+    PresetSource {
+        setting: &run::RUN_STATE_DURABILITY,
+        values: run::durability::durability_preset,
+    },
+    PresetSource {
+        setting: &foxhound::continuous::CRAWL_CONTINUOUS_PRESET,
+        values: foxhound::continuous::continuous_preset,
+    },
 ];
 
 /// The operations of `product`'s catalog: Collie's own for Collie, every

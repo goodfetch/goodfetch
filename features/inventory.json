@@ -9532,6 +9532,16 @@
       ]
     },
     {
+      "id": "setting:crawl.continuous.preset",
+      "kind": "setting",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "setting:crawl.continuous.retention",
       "kind": "setting",
       "area": 3,

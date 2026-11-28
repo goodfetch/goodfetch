@@ -253,6 +253,12 @@ export interface FoxhoundSettings {
        */
       readonly mergedKept?: number;
       /**
+       * Named overlay of default values for a Continuous crawl on ADR 0028's layers: `custom` (the default, no overlay), `news`, `monitoring`, or `archive`. Every key a preset sets stays overridable, and `config explain` names the preset as the origin. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `crawl.continuous.preset`.
+       */
+      readonly preset?: "custom" | "news" | "monitoring" | "archive";
+      /**
        * How long a Continuous crawl keeps Records in its run file after every Sink has acknowledged them, in whole milliseconds: 7 days (604,800,000 ms) by default. A Record no Sink acknowledged is never removed. Accepted on a batch crawl, where `config explain` marks it inactive.
        *
        * `crawl.continuous.retention`.
@@ -1860,6 +1866,12 @@ export interface CrawlSettings {
        * `crawl.continuous.merged_kept`.
        */
       readonly mergedKept?: number;
+      /**
+       * Named overlay of default values for a Continuous crawl on ADR 0028's layers: `custom` (the default, no overlay), `news`, `monitoring`, or `archive`. Every key a preset sets stays overridable, and `config explain` names the preset as the origin. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `crawl.continuous.preset`.
+       */
+      readonly preset?: "custom" | "news" | "monitoring" | "archive";
       /**
        * How long a Continuous crawl keeps Records in its run file after every Sink has acknowledged them, in whole milliseconds: 7 days (604,800,000 ms) by default. A Record no Sink acknowledged is never removed. Accepted on a batch crawl, where `config explain` marks it inactive.
        *
@@ -3473,6 +3485,7 @@ const SPELLING: Spelling = {
       forgetAfter: "forget_after",
       maxEntryAge: "max_entry_age",
       mergedKept: "merged_kept",
+      preset: "preset",
       retention: "retention",
     }],
     domainKeys: "domain_keys",

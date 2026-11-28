@@ -256,6 +256,17 @@ pub mod crawl {
             ],
         );
 
+        /// Named overlay of default values for a Continuous crawl on ADR 0028's layers: `custom` (the default, no overlay), `news`, `monitoring`, or `archive`. Every key a preset sets stays overridable, and `config explain` names the preset as the origin. Accepted on a batch crawl, where `config explain` marks it inactive.
+        ///
+        /// `crawl.continuous.preset`.
+        pub const PRESET: crate::settings::Setting<Preset> = crate::settings::Setting::new(
+            "crawl.continuous.preset",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+
         /// How long a Continuous crawl keeps Records in its run file after every Sink has acknowledged them, in whole milliseconds: 7 days (604,800,000 ms) by default. A Record no Sink acknowledged is never removed. Accepted on a batch crawl, where `config explain` marks it inactive.
         ///
         /// `crawl.continuous.retention`.
@@ -267,6 +278,30 @@ pub mod crawl {
                     ::goodfetch_protocol::catalog::SettingScope::Run,
                 ],
             );
+
+        /// A word a setting of this module takes, as the catalog spells it.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Preset {
+            /// `custom`.
+            Custom,
+            /// `news`.
+            News,
+            /// `monitoring`.
+            Monitoring,
+            /// `archive`.
+            Archive,
+        }
+
+        impl ::goodfetch_protocol::catalog::SettingWord for Preset {
+            fn word(&self) -> &'static str {
+                match self {
+                    Self::Custom => "custom",
+                    Self::News => "news",
+                    Self::Monitoring => "monitoring",
+                    Self::Archive => "archive",
+                }
+            }
+        }
     }
 
     /// The `crawl.handler.*` settings.

@@ -31989,6 +31989,15 @@
                         "minimum": 0,
                         "type": "integer"
                       },
+                      "preset": {
+                        "description": "Named overlay of default values for a Continuous crawl on ADR 0028's layers: `custom` (the default, no overlay), `news`, `monitoring`, or `archive`. Every key a preset sets stays overridable, and `config explain` names the preset as the origin. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                        "enum": [
+                          "custom",
+                          "news",
+                          "monitoring",
+                          "archive"
+                        ]
+                      },
                       "retention": {
                         "description": "How long a Continuous crawl keeps Records in its run file after every Sink has acknowledged them, in whole milliseconds: 7 days (604,800,000 ms) by default. A Record no Sink acknowledged is never removed. Accepted on a batch crawl, where `config explain` marks it inactive.",
                         "minimum": 0,
@@ -37869,6 +37878,15 @@
                         "description": "Maximum number of recent merged URLs kept per Learned rule in a Continuous crawl, beside its total count: 1,000 by default. Accepted on a batch crawl, where `config explain` marks it inactive.",
                         "minimum": 0,
                         "type": "integer"
+                      },
+                      "preset": {
+                        "description": "Named overlay of default values for a Continuous crawl on ADR 0028's layers: `custom` (the default, no overlay), `news`, `monitoring`, or `archive`. Every key a preset sets stays overridable, and `config explain` names the preset as the origin. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                        "enum": [
+                          "custom",
+                          "news",
+                          "monitoring",
+                          "archive"
+                        ]
                       },
                       "retention": {
                         "description": "How long a Continuous crawl keeps Records in its run file after every Sink has acknowledged them, in whole milliseconds: 7 days (604,800,000 ms) by default. A Record no Sink acknowledged is never removed. Accepted on a batch crawl, where `config explain` marks it inactive.",
@@ -43766,6 +43784,15 @@
                         "description": "Maximum number of recent merged URLs kept per Learned rule in a Continuous crawl, beside its total count: 1,000 by default. Accepted on a batch crawl, where `config explain` marks it inactive.",
                         "minimum": 0,
                         "type": "integer"
+                      },
+                      "preset": {
+                        "description": "Named overlay of default values for a Continuous crawl on ADR 0028's layers: `custom` (the default, no overlay), `news`, `monitoring`, or `archive`. Every key a preset sets stays overridable, and `config explain` names the preset as the origin. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                        "enum": [
+                          "custom",
+                          "news",
+                          "monitoring",
+                          "archive"
+                        ]
                       },
                       "retention": {
                         "description": "How long a Continuous crawl keeps Records in its run file after every Sink has acknowledged them, in whole milliseconds: 7 days (604,800,000 ms) by default. A Record no Sink acknowledged is never removed. Accepted on a batch crawl, where `config explain` marks it inactive.",

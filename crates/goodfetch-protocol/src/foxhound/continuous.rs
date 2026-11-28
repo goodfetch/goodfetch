@@ -16,6 +16,7 @@ use crate::catalog::{
     shape_json,
 };
 use crate::foxhound::crawl::CRAWL_KEEP_ALIVE;
+use crate::run::durability::PresetValue;
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
 
@@ -1554,6 +1555,98 @@ pub const REVISIT_SITE_HINTS_SY_UPDATE_PERIOD_YIELDS_TO_BATCH: Yielding = Yieldi
     reason: "a batch crawl does not revisit sources",
 };
 
+/// Allowed values of `crawl.continuous.preset` (ADR 0139, issue 1875).
+pub const CONTINUOUS_PRESET_VALUES: &[&str] = &["custom", "news", "monitoring", "archive"];
+
+/// `archive` preset maximum revisit interval: 90 days in milliseconds (ADR 0139).
+pub const ARCHIVE_REVISIT_MAX_MS: u64 = 90 * 24 * 60 * 60 * 1000;
+
+/// `archive` preset retention: 30 days in milliseconds (ADR 0139).
+pub const ARCHIVE_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+fn default_continuous_preset() -> Value {
+    Value::String("custom".to_owned())
+}
+
+fn never_policy() -> Value {
+    json!({ "kind": "never" })
+}
+
+fn archive_adaptive_policy() -> Value {
+    json!({
+        "kind": "adaptive",
+        "initial": REVISIT_DEFAULT_INITIAL_MS,
+        "min": REVISIT_DEFAULT_INITIAL_MS,
+        "max": ARCHIVE_REVISIT_MAX_MS,
+        "rate_changed": REVISIT_ADAPTIVE_DEFAULT_RATE_CHANGED,
+        "rate_unchanged": REVISIT_ADAPTIVE_DEFAULT_RATE_UNCHANGED,
+    })
+}
+
+fn archive_retention() -> Value {
+    json!(ARCHIVE_RETENTION_MS)
+}
+
+/// `crawl.continuous.preset` (ADR 0139, issue 1875).
+pub const CRAWL_CONTINUOUS_PRESET: Setting = Setting {
+    name: "crawl.continuous.preset",
+    description: "Named overlay of default values for a Continuous crawl on ADR 0028's layers: `custom` (the default, no overlay), `news`, `monitoring`, or `archive`. Every key a preset sets stays overridable, and `config explain` names the preset as the origin. Accepted on a batch crawl, where `config explain` marks it inactive.",
+    kind: ValueKind::Choice(CONTINUOUS_PRESET_VALUES),
+    default: default_continuous_preset,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `crawl.continuous.preset` yields to `crawl.continuous = false`.
+pub const CRAWL_CONTINUOUS_PRESET_YIELDS_TO_BATCH: Yielding = Yielding {
+    key: &CRAWL_CONTINUOUS_PRESET,
+    when: any_value,
+    to: &CRAWL_CONTINUOUS,
+    to_values: is_false,
+    unless: None,
+    reason: "a batch crawl does not use Continuous crawl presets",
+};
+
+const fn preset_value(setting: &'static Setting, value: fn() -> Value) -> PresetValue {
+    PresetValue { setting, value }
+}
+
+const NEWS_PRESET: &[PresetValue] = &[
+    preset_value(&REVISIT_POLICY, never_policy),
+    preset_value(&CRAWL_SYNDICATION_REVISIT, entry_rate_default_policy),
+    preset_value(&CRAWL_SITEMAP_NEWS_REVISIT, sitemap_news_default_policy),
+    preset_value(&CRAWL_CONTINUOUS_MAX_ENTRY_AGE, default_max_entry_age),
+    preset_value(&CRAWL_SYNDICATION_DISCOVER, yes),
+];
+
+const MONITORING_PRESET: &[PresetValue] = &[
+    preset_value(&REVISIT_POLICY, adaptive_default_policy),
+    preset_value(&REVISIT_ON_UNCHANGED, skip_unchanged),
+    preset_value(&CRAWL_SYNDICATION_DISCOVER, no),
+];
+
+const ARCHIVE_PRESET: &[PresetValue] = &[
+    preset_value(&REVISIT_POLICY, archive_adaptive_policy),
+    preset_value(&CRAWL_CONTINUOUS_RETENTION, archive_retention),
+];
+
+/// The keys the Continuous crawl preset `name` sets, each with its value
+/// (ADR 0139, issue 1875). Empty for `custom` or any unknown name.
+#[must_use]
+pub fn continuous_preset(name: &str) -> &'static [PresetValue] {
+    match name {
+        "news" => NEWS_PRESET,
+        "monitoring" => MONITORING_PRESET,
+        "archive" => ARCHIVE_PRESET,
+        _ => &[],
+    }
+}
+
 /// Every entry this module defines.
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
@@ -1565,6 +1658,7 @@ pub const ENTRIES: Entries = Entries {
     metrics: &[],
     settings: &[
         CRAWL_CONTINUOUS,
+        CRAWL_CONTINUOUS_PRESET,
         CRAWL_CONTINUOUS_MAX_ENTRY_AGE,
         CRAWL_CONTINUOUS_RETENTION,
         CRAWL_CONTINUOUS_MERGED_KEPT,

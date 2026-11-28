@@ -285,6 +285,12 @@ class ConnectionCrawlContinuousSettings(TypedDict):
     `crawl.continuous.merged_kept`.
     """
 
+    preset: NotRequired[Literal["custom", "news", "monitoring", "archive"]]
+    """Named overlay of default values for a Continuous crawl on ADR 0028's layers: `custom` (the default, no overlay), `news`, `monitoring`, or `archive`. Every key a preset sets stays overridable, and `config explain` names the preset as the origin. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.continuous.preset`.
+    """
+
     retention: NotRequired[timedelta]
     """How long a Continuous crawl keeps Records in its run file after every Sink has acknowledged them, in whole milliseconds: 7 days (604,800,000 ms) by default. A Record no Sink acknowledged is never removed. Accepted on a batch crawl, where `config explain` marks it inactive.
 
@@ -2891,6 +2897,12 @@ class RunCrawlContinuousSettings(TypedDict):
     """Maximum number of recent merged URLs kept per Learned rule in a Continuous crawl, beside its total count: 1,000 by default. Accepted on a batch crawl, where `config explain` marks it inactive.
 
     `crawl.continuous.merged_kept`.
+    """
+
+    preset: NotRequired[Literal["custom", "news", "monitoring", "archive"]]
+    """Named overlay of default values for a Continuous crawl on ADR 0028's layers: `custom` (the default, no overlay), `news`, `monitoring`, or `archive`. Every key a preset sets stays overridable, and `config explain` names the preset as the origin. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.continuous.preset`.
     """
 
     retention: NotRequired[timedelta]

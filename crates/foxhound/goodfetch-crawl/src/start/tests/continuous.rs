@@ -3768,3 +3768,155 @@ fn continuous_crawl_discovers_feeds_reads_by_entry_rate_and_brings_revisits_forw
         "discovered feed must appear in report.sources: {sources:?}"
     );
 }
+
+/// `news`, `monitoring`, and `archive` presets unfold through `config.explain`,
+/// reject unknown preset names with `setting_invalid`, and each template Recipe
+/// under `recipes/` validates and runs end to end (issue 1875, ADR 0139).
+///
+/// Covers: setting:crawl.continuous.preset, operation:config.explain
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Continuous preset and template Recipe scenario"
+)]
+fn continuous_presets_and_template_recipes_run_end_to_end() {
+    use goodfetch_engine::recipe;
+    use goodfetch_engine::settings::Recipe;
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::foxhound::declaration::CrawlDeclaration;
+
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+
+    // 1. Validate every template Recipe package, its manifest settings, and its CrawlDeclaration.
+    let mut declarations = Vec::new();
+    for preset in ["news", "monitoring", "archive"] {
+        let dir = repo_root.join("recipes").join(preset);
+        let pkg = recipe::package(&dir)
+            .unwrap_or_else(|err| panic!("template Recipe `{preset}` must be valid: {err:?}"));
+        assert_eq!(pkg.manifest.name, preset);
+        assert_eq!(pkg.manifest.product, Product::Foxhound);
+        Recipe::read(&pkg.manifest, Product::Foxhound)
+            .unwrap_or_else(|err| panic!("template Recipe `{preset}` settings invalid: {err:?}"));
+        let decl_text = std::fs::read_to_string(dir.join(pkg.manifest.entry.path()))
+            .unwrap_or_else(|err| panic!("reading `{preset}` crawl.json: {err}"));
+        let decl: CrawlDeclaration = serde_json::from_str(&decl_text)
+            .unwrap_or_else(|err| panic!("parsing `{preset}` CrawlDeclaration: {err}"));
+        declarations.push((preset, pkg.manifest.settings, decl));
+    }
+
+    let env = TestEnv::new();
+    let mut handler = |_: &Value| Reply::Records(Vec::new());
+
+    let (explained_news, explained_batch, unknown_err, reports) = crawl(
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let explained_news = client
+                .call(
+                    "config.explain",
+                    json!({
+                        "settings": {
+                            "crawl": { "continuous": { "enabled": true, "preset": "news" } }
+                        }
+                    }),
+                    &mut handler,
+                )
+                .await;
+
+            let explained_batch = client
+                .call(
+                    "config.explain",
+                    json!({
+                        "settings": {
+                            "crawl": { "continuous": { "enabled": false, "preset": "news" } }
+                        }
+                    }),
+                    &mut handler,
+                )
+                .await;
+
+            let unknown_err = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "seeds": [seed("https://shop.test/a")],
+                        "labels": { "page": {} },
+                        "settings": {
+                            "crawl": { "continuous": { "enabled": true, "preset": "does_not_exist" } }
+                        }
+                    }),
+                    &mut handler,
+                )
+                .await;
+
+            let mut reports = Vec::new();
+            for (preset, recipe_settings, decl) in declarations {
+                let first_label = decl.labels[0].name.clone();
+                let started = client
+                    .call(
+                        "crawl.start",
+                        json!({
+                            "seeds": [{ "url": "https://shop.test/a", "label": first_label }],
+                            "datasets": [],
+                            "declaration": decl,
+                            "settings": recipe_settings,
+                        }),
+                        &mut handler,
+                    )
+                    .await;
+                let run_id = started["result"]["run_id"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("preset `{preset}` start failed: {started}"))
+                    .to_owned();
+                let finished = client
+                    .call("run.finish", json!({ "run_id": run_id }), &mut handler)
+                    .await;
+                assert!(
+                    finished.get("error").is_none(),
+                    "preset `{preset}` finish failed: {finished}"
+                );
+                let report = client
+                    .call("run.report", json!({ "run_id": run_id }), &mut handler)
+                    .await;
+                reports.push((preset, report));
+            }
+
+            (explained_news, explained_batch, unknown_err, reports)
+        },
+    );
+
+    let news_settings = explained_news["result"]["settings"]
+        .as_array()
+        .expect("config.explain settings");
+    let revisit_policy = news_settings
+        .iter()
+        .find(|s| s["key"] == "revisit.policy")
+        .expect("revisit.policy in explain");
+    assert_eq!(revisit_policy["value"], json!({ "kind": "never" }));
+    assert_eq!(
+        revisit_policy["preset"],
+        json!({ "key": "crawl.continuous.preset", "value": "news" })
+    );
+
+    let batch_preset = explained_batch["result"]["settings"]
+        .as_array()
+        .expect("batch config.explain settings")
+        .iter()
+        .find(|s| s["key"] == "crawl.continuous.preset")
+        .expect("crawl.continuous.preset in explain");
+    assert_eq!(batch_preset["yields_to"]["key"], "crawl.continuous.enabled");
+
+    assert_eq!(unknown_err["error"]["data"]["code"], "setting_invalid");
+
+    for (preset, report) in reports {
+        assert_eq!(
+            report["result"]["lifecycle"], "finished",
+            "template Recipe `{preset}` should finish cleanly: {report}"
+        );
+    }
+}

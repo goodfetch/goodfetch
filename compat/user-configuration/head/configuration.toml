@@ -469,6 +469,13 @@ lastmod = "learned"
 ttl = true
 sy_update_period = true
 
+[settings.sink]
+reprobe_interval = 30000
+
+[settings.sink.files]
+rotate_size = 4
+rotate_after = 30000
+
 [settings.fetch]
 tier = "auto"
 tier_race = true

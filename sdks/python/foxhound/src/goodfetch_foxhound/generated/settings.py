@@ -672,13 +672,13 @@ class ConnectionCrawlSyndicationWebsubSettings(TypedDict):
     """The `crawl.syndication.websub` settings of `FoxhoundSettings`."""
 
     mode: NotRequired[Literal["off", "auto", "on"]]
-    """Whether a Continuous crawl subscribes to WebSub hubs advertised by syndication sources (`Link: rel="hub"` header or `<link rel="hub">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.
+    """Whether a Continuous crawl subscribes to `WebSub` hubs advertised by syndication sources (`Link: rel="hub"` header or `<link rel="hub">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.
 
     `crawl.syndication.websub.mode`.
     """
 
     poll_factor: NotRequired[int]
-    """Factor by which a syndication source's polling interval slows while verified WebSub pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.
+    """Factor by which a syndication source's polling interval slows while verified `WebSub` pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.
 
     `crawl.syndication.websub.poll_factor`.
     """
@@ -2222,6 +2222,34 @@ class ConnectionSessionSettings(TypedDict):
     """
 
 
+class ConnectionSinkFilesSettings(TypedDict):
+    """The `sink.files` settings of `FoxhoundSettings`."""
+
+    rotate_after: NotRequired[timedelta]
+    """Maximum age in milliseconds of an open Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 24 hours (86400000) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_age` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `sink.files.rotate_after`.
+    """
+
+    rotate_size: NotRequired[int]
+    """Maximum size in bytes of a Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 1 GiB (1073741824) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_bytes` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `sink.files.rotate_size`.
+    """
+
+
+class ConnectionSinkSettings(TypedDict):
+    """The `sink` settings of `FoxhoundSettings`."""
+
+    files: NotRequired[ConnectionSinkFilesSettings]
+
+    reprobe_interval: NotRequired[timedelta]
+    """How often a Continuous crawl probes its Sinks again while the Run goes on, in milliseconds: 24 hours (86400000) by default (ADR 0139). A failing reprobe follows `crawl.on_sink_failure` (`continue` marks the Sink failed and keeps collecting; `stop` stops the Run at the next safe point). Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `sink.reprobe_interval`.
+    """
+
+
 class SinksEntryBatch(TypedDict):
     """Its batch sizing: the destination's preset when left out."""
 
@@ -2700,6 +2728,8 @@ class FoxhoundSettings(TypedDict):
 
     session: NotRequired[ConnectionSessionSettings]
 
+    sink: NotRequired[ConnectionSinkSettings]
+
     sinks: NotRequired[Mapping[str, SinksEntry]]
     """The Sinks a crawl's Run delivers its Records to, each by its name, as `sinks.<name>.*`: `type`, the catalog destination, left out for a program's own Sink handler of that name; `datasets`, the Datasets it receives; `mode`, `append` (the default), `upsert`, `insert_only`, `replace` or `history`; `key`, the fields a keyed mode uses, each Dataset's own key when left out; `deliver`, `records`, `files` or `both`; `destination`, the Secret reference of its DSN, URL or credentials, a value given in its place being refused with `setting_invalid`; `target`, its table, collection, index, topic, queue, sheet or object prefix; and `files`, `schema`, `rate`, `batch`, `webhook`, `embedding` and `image`, which only some types take. Every delivery carries its delivery ID, the Record's Dataset and number and the run epoch. None by default. Set on a connection or a crawl's Run, from code, the project file, the CLI or a Recipe; a Label refuses it with `setting_not_applicable`.
 
@@ -3087,13 +3117,13 @@ class RunCrawlSyndicationWebsubSettings(TypedDict):
     """The `crawl.syndication.websub` settings of `CrawlSettings`."""
 
     mode: NotRequired[Literal["off", "auto", "on"]]
-    """Whether a Continuous crawl subscribes to WebSub hubs advertised by syndication sources (`Link: rel="hub"` header or `<link rel="hub">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.
+    """Whether a Continuous crawl subscribes to `WebSub` hubs advertised by syndication sources (`Link: rel="hub"` header or `<link rel="hub">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.
 
     `crawl.syndication.websub.mode`.
     """
 
     poll_factor: NotRequired[int]
-    """Factor by which a syndication source's polling interval slows while verified WebSub pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.
+    """Factor by which a syndication source's polling interval slows while verified `WebSub` pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.
 
     `crawl.syndication.websub.poll_factor`.
     """
@@ -4327,6 +4357,34 @@ class RunSessionSettings(TypedDict):
     """
 
 
+class RunSinkFilesSettings(TypedDict):
+    """The `sink.files` settings of `CrawlSettings`."""
+
+    rotate_after: NotRequired[timedelta]
+    """Maximum age in milliseconds of an open Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 24 hours (86400000) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_age` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `sink.files.rotate_after`.
+    """
+
+    rotate_size: NotRequired[int]
+    """Maximum size in bytes of a Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 1 GiB (1073741824) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_bytes` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `sink.files.rotate_size`.
+    """
+
+
+class RunSinkSettings(TypedDict):
+    """The `sink` settings of `CrawlSettings`."""
+
+    files: NotRequired[RunSinkFilesSettings]
+
+    reprobe_interval: NotRequired[timedelta]
+    """How often a Continuous crawl probes its Sinks again while the Run goes on, in milliseconds: 24 hours (86400000) by default (ADR 0139). A failing reprobe follows `crawl.on_sink_failure` (`continue` marks the Sink failed and keeps collecting; `stop` stops the Run at the next safe point). Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `sink.reprobe_interval`.
+    """
+
+
 class RunSitePreferencesSettings(TypedDict):
     """The `site_preferences` settings of `CrawlSettings`."""
 
@@ -4641,6 +4699,8 @@ class CrawlSettings(TypedDict):
     security: NotRequired[RunSecuritySettings]
 
     session: NotRequired[RunSessionSettings]
+
+    sink: NotRequired[RunSinkSettings]
 
     sinks: NotRequired[Mapping[str, SinksEntry]]
     """The Sinks a crawl's Run delivers its Records to, each by its name, as `sinks.<name>.*`: `type`, the catalog destination, left out for a program's own Sink handler of that name; `datasets`, the Datasets it receives; `mode`, `append` (the default), `upsert`, `insert_only`, `replace` or `history`; `key`, the fields a keyed mode uses, each Dataset's own key when left out; `deliver`, `records`, `files` or `both`; `destination`, the Secret reference of its DSN, URL or credentials, a value given in its place being refused with `setting_invalid`; `target`, its table, collection, index, topic, queue, sheet or object prefix; and `files`, `schema`, `rate`, `batch`, `webhook`, `embedding` and `image`, which only some types take. Every delivery carries its delivery ID, the Record's Dataset and number and the run epoch. None by default. Set on a connection or a crawl's Run, from code, the project file, the CLI or a Recipe; a Label refuses it with `setting_not_applicable`.

@@ -486,13 +486,13 @@ export interface FoxhoundSettings {
       readonly revisit?: { readonly kind: "never" } | { readonly interval: number; readonly kind: "every" } | { readonly initial?: number; readonly kind: "adaptive"; readonly max?: number; readonly min?: number; readonly rateChanged?: number; readonly rateUnchanged?: number } | { readonly initial?: number; readonly kind: "estimated"; readonly max?: number; readonly min?: number; readonly targetFreshness?: number } | { readonly kind: "entry_rate"; readonly max?: number; readonly min?: number };
       readonly websub?: {
         /**
-         * Whether a Continuous crawl subscribes to WebSub hubs advertised by syndication sources (`Link: rel="hub"` header or `<link rel="hub">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.
+         * Whether a Continuous crawl subscribes to `WebSub` hubs advertised by syndication sources (`Link: rel="hub"` header or `<link rel="hub">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.
          *
          * `crawl.syndication.websub.mode`.
          */
         readonly mode?: "off" | "auto" | "on";
         /**
-         * Factor by which a syndication source's polling interval slows while verified WebSub pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.
+         * Factor by which a syndication source's polling interval slows while verified `WebSub` pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.
          *
          * `crawl.syndication.websub.poll_factor`.
          */
@@ -1437,6 +1437,28 @@ export interface FoxhoundSettings {
      * `session.source`.
      */
     readonly source?: { readonly kind: "saved_identity"; readonly name: string } | { readonly domains?: readonly string[] | null; readonly format?: "storage_state" | "cookies_txt" | "cdp_cookies" | "session_export" | null; readonly key?: string | null; readonly kind: "state_file"; readonly path: string } | { readonly domain: string; readonly header: string; readonly kind: "cookie_header" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "profile_directory"; readonly path: string } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "installed_browser" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly domains: readonly string[]; readonly kind: "running_browser" } | { readonly domains?: readonly string[] | null; readonly exclusive?: boolean | null; readonly headers?: { readonly [key: string]: string } | null; readonly kind: "cdp_url"; readonly url: string } | null;
+  };
+  readonly sink?: {
+    readonly files?: {
+      /**
+       * Maximum age in milliseconds of an open Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 24 hours (86400000) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_age` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `sink.files.rotate_after`.
+       */
+      readonly rotateAfter?: number;
+      /**
+       * Maximum size in bytes of a Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 1 GiB (1073741824) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_bytes` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `sink.files.rotate_size`.
+       */
+      readonly rotateSize?: number;
+    };
+    /**
+     * How often a Continuous crawl probes its Sinks again while the Run goes on, in milliseconds: 24 hours (86400000) by default (ADR 0139). A failing reprobe follows `crawl.on_sink_failure` (`continue` marks the Sink failed and keeps collecting; `stop` stops the Run at the next safe point). Accepted on a batch crawl, where `config explain` marks it inactive.
+     *
+     * `sink.reprobe_interval`.
+     */
+    readonly reprobeInterval?: number;
   };
   /**
    * The Sinks a crawl's Run delivers its Records to, each by its name, as `sinks.<name>.*`: `type`, the catalog destination, left out for a program's own Sink handler of that name; `datasets`, the Datasets it receives; `mode`, `append` (the default), `upsert`, `insert_only`, `replace` or `history`; `key`, the fields a keyed mode uses, each Dataset's own key when left out; `deliver`, `records`, `files` or `both`; `destination`, the Secret reference of its DSN, URL or credentials, a value given in its place being refused with `setting_invalid`; `target`, its table, collection, index, topic, queue, sheet or object prefix; and `files`, `schema`, `rate`, `batch`, `webhook`, `embedding` and `image`, which only some types take. Every delivery carries its delivery ID, the Record's Dataset and number and the run epoch. None by default. Set on a connection or a crawl's Run, from code, the project file, the CLI or a Recipe; a Label refuses it with `setting_not_applicable`.
@@ -2132,13 +2154,13 @@ export interface CrawlSettings {
       readonly revisit?: { readonly kind: "never" } | { readonly interval: number; readonly kind: "every" } | { readonly initial?: number; readonly kind: "adaptive"; readonly max?: number; readonly min?: number; readonly rateChanged?: number; readonly rateUnchanged?: number } | { readonly initial?: number; readonly kind: "estimated"; readonly max?: number; readonly min?: number; readonly targetFreshness?: number } | { readonly kind: "entry_rate"; readonly max?: number; readonly min?: number };
       readonly websub?: {
         /**
-         * Whether a Continuous crawl subscribes to WebSub hubs advertised by syndication sources (`Link: rel="hub"` header or `<link rel="hub">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.
+         * Whether a Continuous crawl subscribes to `WebSub` hubs advertised by syndication sources (`Link: rel="hub"` header or `<link rel="hub">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.
          *
          * `crawl.syndication.websub.mode`.
          */
         readonly mode?: "off" | "auto" | "on";
         /**
-         * Factor by which a syndication source's polling interval slows while verified WebSub pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.
+         * Factor by which a syndication source's polling interval slows while verified `WebSub` pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.
          *
          * `crawl.syndication.websub.poll_factor`.
          */
@@ -3083,6 +3105,28 @@ export interface CrawlSettings {
      * `session.source`.
      */
     readonly source?: { readonly kind: "saved_identity"; readonly name: string } | { readonly domains?: readonly string[] | null; readonly format?: "storage_state" | "cookies_txt" | "cdp_cookies" | "session_export" | null; readonly key?: string | null; readonly kind: "state_file"; readonly path: string } | { readonly domain: string; readonly header: string; readonly kind: "cookie_header" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "profile_directory"; readonly path: string } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "installed_browser" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly domains: readonly string[]; readonly kind: "running_browser" } | { readonly domains?: readonly string[] | null; readonly exclusive?: boolean | null; readonly headers?: { readonly [key: string]: string } | null; readonly kind: "cdp_url"; readonly url: string } | null;
+  };
+  readonly sink?: {
+    readonly files?: {
+      /**
+       * Maximum age in milliseconds of an open Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 24 hours (86400000) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_age` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `sink.files.rotate_after`.
+       */
+      readonly rotateAfter?: number;
+      /**
+       * Maximum size in bytes of a Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 1 GiB (1073741824) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_bytes` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `sink.files.rotate_size`.
+       */
+      readonly rotateSize?: number;
+    };
+    /**
+     * How often a Continuous crawl probes its Sinks again while the Run goes on, in milliseconds: 24 hours (86400000) by default (ADR 0139). A failing reprobe follows `crawl.on_sink_failure` (`continue` marks the Sink failed and keeps collecting; `stop` stops the Run at the next safe point). Accepted on a batch crawl, where `config explain` marks it inactive.
+     *
+     * `sink.reprobe_interval`.
+     */
+    readonly reprobeInterval?: number;
   };
   /**
    * The Sinks a crawl's Run delivers its Records to, each by its name, as `sinks.<name>.*`: `type`, the catalog destination, left out for a program's own Sink handler of that name; `datasets`, the Datasets it receives; `mode`, `append` (the default), `upsert`, `insert_only`, `replace` or `history`; `key`, the fields a keyed mode uses, each Dataset's own key when left out; `deliver`, `records`, `files` or `both`; `destination`, the Secret reference of its DSN, URL or credentials, a value given in its place being refused with `setting_invalid`; `target`, its table, collection, index, topic, queue, sheet or object prefix; and `files`, `schema`, `rate`, `batch`, `webhook`, `embedding` and `image`, which only some types take. Every delivery carries its delivery ID, the Record's Dataset and number and the run epoch. None by default. Set on a connection or a crawl's Run, from code, the project file, the CLI or a Recipe; a Label refuses it with `setting_not_applicable`.
@@ -3959,6 +4003,13 @@ const SPELLING: Spelling = {
       sessionConcurrency: "session_concurrency",
     }],
     source: { setting: "source", value: { fields: { "chromium_profile": "chromiumProfile" } } },
+  }],
+  sink: ["sink", {
+    files: ["files", {
+      rotateAfter: "rotate_after",
+      rotateSize: "rotate_size",
+    }],
+    reprobeInterval: "reprobe_interval",
   }],
   sinks: { setting: "sinks", value: { values: { fields: { "batch": ["batch", { fields: { "max_bytes": "maxBytes", "max_records": "maxRecords" } }], "embedding": ["embedding", { fields: { "chunk_chars": "chunkChars" } }], "files": ["files", { fields: { "part": ["part", { fields: { "max_age": "maxAge", "max_bytes": "maxBytes", "max_records": "maxRecords" } }] } }], "rate": ["rate", { fields: { "per_second": "perSecond" } }], "webhook": ["webhook", { fields: { "max_batch_bytes": "maxBatchBytes", "signing_secret": "signingSecret" } }] } } } },
   sitePreferences: ["site_preferences", {

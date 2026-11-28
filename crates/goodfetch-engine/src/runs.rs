@@ -1984,16 +1984,32 @@ impl Runs {
     #[must_use]
     pub fn clean_up_refresher(&self, run: &RunParts, kind: RunKind) -> Option<CleanUpRefresher> {
         let rules = self.clean_up.as_ref()?;
-        Some(CleanUpRefresher {
-            versions: Arc::clone(&rules.versions),
-            run: run.clone(),
-            kind,
-            home: self.engine.home().clone(),
-            clock: self.engine.clock(),
-            product: self.limits.product,
-            product_version: rules.product_version.clone(),
-            owner: Arc::clone(&self.limits.owner),
-        })
+        let versions = Arc::clone(&rules.versions);
+        let run = run.clone();
+        let home = self.engine.home().clone();
+        let clock = self.engine.clock();
+        let product = self.limits.product;
+        let product_version = rules.product_version.clone();
+        let owner = Arc::clone(&self.limits.owner);
+        Some(CleanUpRefresher::new(move || {
+            let versions = Arc::clone(&versions);
+            let run = run.clone();
+            let home = home.clone();
+            let product_version = product_version.clone();
+            let owner = Arc::clone(&owner);
+            Box::pin(async move {
+                let context = RulesContext {
+                    settings: run.identity.settings(),
+                    kind,
+                    home: &home,
+                    clock,
+                    product,
+                    product_version: &product_version,
+                    owner: &owner,
+                };
+                versions.refresh(&run, context).await
+            })
+        }))
     }
 
     /// [`Runs::start`] once its Clean-up rules are chosen: a new Run whose
@@ -5134,7 +5150,7 @@ impl Registry {
         let (answer, answered) = oneshot::channel();
         self.ending_owner.spawn(async move {
             let aborted = match raw {
-                Some(mark) => trace::raw_call(mark, take_over.abort()).await,
+                Some(mark) => Box::pin(trace::raw_call(mark, take_over.abort())).await,
                 None => take_over.abort().await,
             };
             let _ = answer.send(aborted);

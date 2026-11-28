@@ -422,6 +422,9 @@ impl goodfetch_fetch_tier::Transport for ScriptedSite {
                 reused: false,
                 decoded: false,
                 certificate_exception: None,
+                custom_tls: false,
+                forwarded: false,
+                origin: None,
             };
             return Box::pin(std::future::ready(Ok(sent)));
         }
@@ -437,6 +440,9 @@ impl goodfetch_fetch_tier::Transport for ScriptedSite {
             reused: false,
             decoded: false,
             certificate_exception: None,
+            custom_tls: false,
+            forwarded: false,
+            origin: None,
         };
         Box::pin(std::future::ready(Ok(sent)))
     }
@@ -453,8 +459,10 @@ fn engine_with_site(site: std::sync::Arc<ScriptedSite>) -> goodfetch_engine::Eng
         .with(goodfetch_frontier::contribution())
         .with(goodfetch_session_pool::contribution())
         .with(goodfetch_dataset::contribution(crate::url_of))
+        .with(goodfetch_sink::contribution())
         .with(crate::contribution(
             goodfetch_fetch_tier::FetchTiers::serving(site),
+            goodfetch_sink::Sinks::new(),
         ));
     goodfetch_engine::Engine::new(identity, &composition).unwrap()
 }
@@ -1324,7 +1332,11 @@ fn engine_with_rules(rules: std::sync::Arc<SwitchableRules>) -> goodfetch_engine
         .with(goodfetch_frontier::contribution())
         .with(goodfetch_session_pool::contribution())
         .with(goodfetch_dataset::contribution(crate::url_of))
-        .with(crate::contribution(super::tiers()))
+        .with(goodfetch_sink::contribution())
+        .with(crate::contribution(
+            super::tiers(),
+            goodfetch_sink::Sinks::new(),
+        ))
         .with(goodfetch_engine::Contribution::new("test-clean-up").with_clean_up_versions(rules));
     goodfetch_engine::Engine::new(identity, &composition).unwrap()
 }
@@ -4252,5 +4264,288 @@ fn websub_refuses_without_listener_warns_on_auto_and_brings_source_forward_on_pu
     assert!(
         warnings.iter().any(|w| w["code"] == "websub_bad_signature"),
         "expected websub_bad_signature warning: {warnings:?}"
+    );
+}
+
+/// A Continuous crawl probes its Sinks again every `sink.reprobe_interval`
+/// (defaulting to 24 hours), following `crawl.on_sink_failure`: under `stop`,
+/// a failing reprobe stops the Run at the next safe point; under `continue`
+/// (the default), the Sink is marked `failed` while the Run keeps going
+/// (ADR 0139; issue 1864).
+///
+/// Covers: setting:sink.reprobe_interval, setting:sink.files.rotate_size, setting:sink.files.rotate_after
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Continuous crawl test verifies 24h default reprobe with stop, custom reprobe with continue, and batch config.explain yielding"
+)]
+#[test]
+fn continuous_crawl_reprobes_sinks_following_on_sink_failure() {
+    let env = TestEnv::new();
+    let stop_db = env.folder().join("reprobe-stop.sqlite");
+    let continue_db = env.folder().join("reprobe-continue.sqlite");
+    let stop_db_str = stop_db.to_string_lossy().into_owned();
+    let continue_db_str = continue_db.to_string_lossy().into_owned();
+
+    let site = std::sync::Arc::new(ScriptedSite {
+        recorded: std::sync::Mutex::new(Vec::new()),
+        respond: Box::new(|hop| {
+            let path = hop.url.path();
+            if path == "/robots.txt" {
+                return (
+                    200,
+                    vec![("content-type".to_owned(), "text/plain".to_owned())],
+                    String::new(),
+                );
+            }
+            (
+                200,
+                vec![("content-type".to_owned(), "text/html".to_owned())],
+                "<html><body>ok</body></html>".to_owned(),
+            )
+        }),
+    });
+    let engine = engine_with_site(std::sync::Arc::clone(&site));
+
+    let (explained_batch, stop_report, continue_report_so_far, continue_final) = super::crawl_on(
+        &engine,
+        || super::Dependencies {
+            environment: [
+                (
+                    std::ffi::OsString::from("SINK_STOP_DB"),
+                    std::ffi::OsString::from(&stop_db_str),
+                ),
+                (
+                    std::ffi::OsString::from("SINK_CONTINUE_DB"),
+                    std::ffi::OsString::from(&continue_db_str),
+                ),
+            ]
+            .into(),
+            ..dependencies(&env, RunStateOptions::default())
+        },
+        async |client| {
+            let mut handler = |_: &Value| Reply::Records(vec![json!({ "sku": "A1" })]);
+
+            // 1. Batch crawl: all 3 Continuous Sink settings yield to `crawl.continuous.enabled: false`.
+            let explained_batch = client
+                .call(
+                    "config.explain",
+                    json!({
+                        "keys": [
+                            "sink.reprobe_interval",
+                            "sink.files.rotate_size",
+                            "sink.files.rotate_after",
+                        ],
+                        "settings": {
+                            "crawl": { "continuous": { "enabled": false } },
+                            "sink": {
+                                "reprobe_interval": 60_000,
+                                "files": { "rotate_size": 1024, "rotate_after": 60_000 },
+                            },
+                        },
+                    }),
+                    &mut handler,
+                )
+                .await;
+
+            // 2. Default 24h reprobe + `crawl.on_sink_failure: "stop"`.
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "reprobe-stop-run",
+                        "seeds": [{ "url": "https://reprobe.test/item", "label": "page" }],
+                        "datasets": [{ "name": "pages" }],
+                        "labels": {
+                            "page": {
+                                "settings": {
+                                    "revisit": { "policy": { "kind": "every", "interval": 172_800_000 } }
+                                }
+                            }
+                        },
+                        "settings": {
+                            "crawl": {
+                                "continuous": { "enabled": true },
+                                "on_sink_failure": "stop",
+                            },
+                            "sinks": {
+                                "warehouse": {
+                                    "type": "sqlite",
+                                    "datasets": ["pages"],
+                                    "destination": "env:SINK_STOP_DB",
+                                }
+                            },
+                        },
+                    }),
+                    &mut handler,
+                )
+                .await;
+            assert!(started["result"].is_object(), "start failed: {started}");
+            let _ = progress_matching(
+                client,
+                "reprobe-stop-run",
+                |p| p["idle"] == json!(true),
+                &mut handler,
+            )
+            .await;
+
+            // Corrupt `_goodfetch_deliveries` so the next SQLite probe fails.
+            {
+                let conn = rusqlite::Connection::open(&stop_db).unwrap();
+                conn.execute_batch(
+                    "DROP TABLE _goodfetch_deliveries; CREATE TABLE _goodfetch_deliveries (broken INTEGER);",
+                )
+                .unwrap();
+            }
+
+            // At 12h (before the 24h default), the Run is still running.
+            advance(Duration::from_hours(12)).await;
+            let mid = client
+                .call(
+                    "run.report_so_far",
+                    json!({ "run_id": "reprobe-stop-run" }),
+                    &mut handler,
+                )
+                .await;
+            assert_eq!(
+                mid["result"]["lifecycle"], "running",
+                "Run must still be running before 24h reprobe: {mid}"
+            );
+
+            // At 24h, the reprobe fires, fails, and stops the Run under `on_sink_failure: stop`.
+            advance(Duration::from_hours(12) + Duration::from_secs(1)).await;
+            let stop_report = client
+                .call(
+                    "run.report",
+                    json!({ "run_id": "reprobe-stop-run" }),
+                    &mut handler,
+                )
+                .await;
+
+            // 3. Custom `sink.reprobe_interval` + `crawl.on_sink_failure: "continue"` (default).
+            let started2 = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "reprobe-continue-run",
+                        "seeds": [{ "url": "https://reprobe.test/item", "label": "page" }],
+                        "datasets": [{ "name": "pages" }],
+                        "labels": {
+                            "page": {
+                                "settings": {
+                                    "revisit": { "policy": { "kind": "every", "interval": 172_800_000 } }
+                                }
+                            }
+                        },
+                        "settings": {
+                            "crawl": {
+                                "continuous": { "enabled": true },
+                                "on_sink_failure": "continue",
+                            },
+                            "sink": { "reprobe_interval": 60_000 },
+                            "sinks": {
+                                "warehouse": {
+                                    "type": "sqlite",
+                                    "datasets": ["pages"],
+                                    "destination": "env:SINK_CONTINUE_DB",
+                                }
+                            },
+                        },
+                    }),
+                    &mut handler,
+                )
+                .await;
+            assert!(started2["result"].is_object(), "start2 failed: {started2}");
+            let _ = progress_matching(
+                client,
+                "reprobe-continue-run",
+                |p| p["idle"] == json!(true),
+                &mut handler,
+            )
+            .await;
+
+            {
+                let conn = rusqlite::Connection::open(&continue_db).unwrap();
+                conn.execute_batch(
+                    "DROP TABLE _goodfetch_deliveries; CREATE TABLE _goodfetch_deliveries (broken INTEGER);",
+                )
+                .unwrap();
+            }
+
+            // Advance past the 60s reprobe interval and wait for the Sink failure to be recorded.
+            advance(Duration::from_secs(65)).await;
+            let mut continue_report_so_far = Value::Null;
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+                let so_far = client
+                    .call(
+                        "run.report_so_far",
+                        json!({ "run_id": "reprobe-continue-run" }),
+                        &mut handler,
+                    )
+                    .await;
+                let failed = so_far["result"]["sinks"]
+                    .as_array()
+                    .is_some_and(|sinks| {
+                        sinks
+                            .iter()
+                            .any(|s| s["name"] == "warehouse" && s["status"] == "failed")
+                    });
+                continue_report_so_far = so_far;
+                if failed {
+                    break;
+                }
+                advance(Duration::from_millis(50)).await;
+            }
+
+            let continue_final = client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "reprobe-continue-run" }),
+                    &mut handler,
+                )
+                .await;
+            (
+                explained_batch,
+                stop_report,
+                continue_report_so_far,
+                continue_final,
+            )
+        },
+    )
+    .0;
+
+    for setting in explained_batch["result"]["settings"].as_array().unwrap() {
+        assert_eq!(
+            setting["yields_to"]["key"], "crawl.continuous.enabled",
+            "expected batch yielding for {setting}"
+        );
+    }
+    assert_eq!(
+        stop_report["result"]["lifecycle"], "failed",
+        "failing reprobe under on_sink_failure=stop must stop the Run: {stop_report}"
+    );
+    assert!(
+        stop_report["result"]["sinks"]
+            .as_array()
+            .is_some_and(|sinks| sinks
+                .iter()
+                .any(|s| s["name"] == "warehouse" && s["status"] == "failed")),
+        "failed Sink must be recorded in stop_report: {stop_report}"
+    );
+    assert_eq!(
+        continue_report_so_far["result"]["lifecycle"], "running",
+        "failing reprobe under on_sink_failure=continue must keep the Run running: {continue_report_so_far}"
+    );
+    assert!(
+        continue_report_so_far["result"]["sinks"]
+            .as_array()
+            .is_some_and(|sinks| sinks
+                .iter()
+                .any(|s| s["name"] == "warehouse" && s["status"] == "failed")),
+        "failed Sink must be recorded in run.report_so_far: {continue_report_so_far}"
+    );
+    assert_eq!(
+        continue_final["result"]["lifecycle"], "finished",
+        "continue run finishes cleanly when asked: {continue_final}"
     );
 }

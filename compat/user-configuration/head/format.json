@@ -1339,7 +1339,7 @@
                     "additionalProperties": false,
                     "properties": {
                       "mode": {
-                        "description": "Whether a Continuous crawl subscribes to WebSub hubs advertised by syndication sources (`Link: rel=\"hub\"` header or `<link rel=\"hub\">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.",
+                        "description": "Whether a Continuous crawl subscribes to `WebSub` hubs advertised by syndication sources (`Link: rel=\"hub\"` header or `<link rel=\"hub\">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.",
                         "enum": [
                           "off",
                           "auto",
@@ -1347,7 +1347,7 @@
                         ]
                       },
                       "poll_factor": {
-                        "description": "Factor by which a syndication source's polling interval slows while verified WebSub pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                        "description": "Factor by which a syndication source's polling interval slows while verified `WebSub` pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.",
                         "minimum": 1,
                         "type": "integer"
                       }
@@ -4851,6 +4851,33 @@
                   }
                 ],
                 "description": "Where a Session's login comes from: exactly one kind of ADR 0056's tagged union, or none for a fresh Session. Set at a Run or a connection, it is the default of the Sessions opened beneath; opening a Session takes its own as the call's `source`, and in that Session's own `settings` it is refused with `setting_not_applicable`. A Recipe never sets or locks it; it may only expose it to its users."
+              }
+            },
+            "type": "object"
+          },
+          "sink": {
+            "additionalProperties": false,
+            "properties": {
+              "files": {
+                "additionalProperties": false,
+                "properties": {
+                  "rotate_after": {
+                    "description": "Maximum age in milliseconds of an open Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 24 hours (86400000) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_age` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "rotate_size": {
+                    "description": "Maximum size in bytes of a Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 1 GiB (1073741824) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_bytes` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
+              "reprobe_interval": {
+                "description": "How often a Continuous crawl probes its Sinks again while the Run goes on, in milliseconds: 24 hours (86400000) by default (ADR 0139). A failing reprobe follows `crawl.on_sink_failure` (`continue` marks the Sink failed and keeps collecting; `stop` stops the Run at the next safe point). Accepted on a batch crawl, where `config explain` marks it inactive.",
+                "minimum": 0,
+                "type": "integer"
               }
             },
             "type": "object"

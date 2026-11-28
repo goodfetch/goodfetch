@@ -652,7 +652,7 @@ pub mod crawl {
         /// The `crawl.syndication.websub.*` settings.
         pub mod websub {
 
-            /// Whether a Continuous crawl subscribes to WebSub hubs advertised by syndication sources (`Link: rel="hub"` header or `<link rel="hub">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.
+            /// Whether a Continuous crawl subscribes to `WebSub` hubs advertised by syndication sources (`Link: rel="hub"` header or `<link rel="hub">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.
             ///
             /// `crawl.syndication.websub.mode`.
             pub const MODE: crate::settings::Setting<Mode> = crate::settings::Setting::new(
@@ -663,7 +663,7 @@ pub mod crawl {
                 ],
             );
 
-            /// Factor by which a syndication source's polling interval slows while verified WebSub pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.
+            /// Factor by which a syndication source's polling interval slows while verified `WebSub` pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.
             ///
             /// `crawl.syndication.websub.poll_factor`.
             pub const POLL_FACTOR: crate::settings::Setting<u64> = crate::settings::Setting::new(
@@ -1733,6 +1733,49 @@ pub mod session {
                 }
             }
         }
+    }
+}
+
+/// The `sink.*` settings.
+pub mod sink {
+
+    /// How often a Continuous crawl probes its Sinks again while the Run goes on, in milliseconds: 24 hours (86400000) by default (ADR 0139). A failing reprobe follows `crawl.on_sink_failure` (`continue` marks the Sink failed and keeps collecting; `stop` stops the Run at the next safe point). Accepted on a batch crawl, where `config explain` marks it inactive.
+    ///
+    /// `sink.reprobe_interval`.
+    pub const REPROBE_INTERVAL: crate::settings::Setting<::std::time::Duration> =
+        crate::settings::Setting::new(
+            "sink.reprobe_interval",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+
+    /// The `sink.files.*` settings.
+    pub mod files {
+
+        /// Maximum age in milliseconds of an open Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 24 hours (86400000) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_age` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.
+        ///
+        /// `sink.files.rotate_after`.
+        pub const ROTATE_AFTER: crate::settings::Setting<::std::time::Duration> =
+            crate::settings::Setting::new(
+                "sink.files.rotate_after",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
+
+        /// Maximum size in bytes of a Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 1 GiB (1073741824) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_bytes` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.
+        ///
+        /// `sink.files.rotate_size`.
+        pub const ROTATE_SIZE: crate::settings::Setting<u64> = crate::settings::Setting::new(
+            "sink.files.rotate_size",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
     }
 }
 

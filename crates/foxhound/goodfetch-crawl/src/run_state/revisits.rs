@@ -86,6 +86,17 @@ impl WholeRevisits {
         }
     }
 
+    fn get(&self, work_item: &str) -> Option<&RevisitRow> {
+        self.rows.get(work_item)
+    }
+
+    fn remove(&mut self, work_item: &str) {
+        if let Some(row) = self.rows.remove(work_item) {
+            self.remove_due(&row);
+            self.bytes = self.bytes.saturating_sub(ENTRY_BYTES);
+        }
+    }
+
     fn within(&self, beside: u64) -> bool {
         let cap = self.budget.bytes();
         cap > 0 && self.bytes.saturating_add(beside) <= cap
@@ -259,7 +270,7 @@ impl RevisitTracker {
         self.unwritten
             .get(work_item)
             .map(|(row, _)| row)
-            .or_else(|| self.whole.as_ref().and_then(|w| w.rows.get(work_item)))
+            .or_else(|| self.whole.as_ref().and_then(|w| w.get(work_item)))
     }
 
     /// Returns previous schedule state for `work_item` from memory if known.
@@ -507,11 +518,8 @@ impl RevisitTracker {
             return;
         }
         for id in work_items {
-            if let Some(whole) = &mut self.whole
-                && let Some(row) = whole.rows.remove(id)
-            {
-                whole.remove_due(&row);
-                whole.bytes = whole.bytes.saturating_sub(ENTRY_BYTES);
+            if let Some(whole) = &mut self.whole {
+                whole.remove(id);
             }
             self.unwritten.remove(id);
             self.templates.remove(id);

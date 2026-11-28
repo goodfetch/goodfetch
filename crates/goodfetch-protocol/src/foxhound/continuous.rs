@@ -1692,7 +1692,7 @@ fn default_websub_poll_factor() -> Value {
 /// `crawl.syndication.websub.mode` (ADR 0139, issue 1880).
 pub const CRAWL_SYNDICATION_WEBSUB_MODE: Setting = Setting {
     name: "crawl.syndication.websub.mode",
-    description: "Whether a Continuous crawl subscribes to WebSub hubs advertised by syndication sources (`Link: rel=\"hub\"` header or `<link rel=\"hub\">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.",
+    description: "Whether a Continuous crawl subscribes to `WebSub` hubs advertised by syndication sources (`Link: rel=\"hub\"` header or `<link rel=\"hub\">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.",
     kind: ValueKind::Choice(WEBSUB_MODE_VALUES),
     default: default_websub_mode,
     clearable: false,
@@ -1707,7 +1707,7 @@ pub const CRAWL_SYNDICATION_WEBSUB_MODE: Setting = Setting {
 /// `crawl.syndication.websub.poll_factor` (ADR 0139, issue 1880).
 pub const CRAWL_SYNDICATION_WEBSUB_POLL_FACTOR: Setting = Setting {
     name: "crawl.syndication.websub.poll_factor",
-    description: "Factor by which a syndication source's polling interval slows while verified WebSub pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.",
+    description: "Factor by which a syndication source's polling interval slows while verified `WebSub` pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.",
     kind: ValueKind::CountFromOne,
     default: default_websub_poll_factor,
     clearable: false,
@@ -1747,6 +1747,103 @@ pub const WEBSUB_LISTENER_REQUIRED: ErrorCodeDefinition = ErrorCodeDefinition {
     retryable: false,
     exit_code: None,
     arrived_in: ARRIVED_IN,
+};
+
+/// Default `sink.reprobe_interval` in a Continuous crawl: 24 hours (ADR 0139, issue 1864).
+pub const SINK_DEFAULT_REPROBE_INTERVAL_MS: u64 = 86_400_000;
+
+/// Default `sink.files.rotate_size` in a Continuous crawl: 1 GiB (ADR 0139, issue 1864).
+pub const SINK_FILES_DEFAULT_ROTATE_SIZE_BYTES: u64 = 1_073_741_824;
+
+/// Default `sink.files.rotate_after` in a Continuous crawl: 24 hours (ADR 0139, issue 1864).
+pub const SINK_FILES_DEFAULT_ROTATE_AFTER_MS: u64 = 86_400_000;
+
+fn default_sink_reprobe_interval() -> Value {
+    json!(SINK_DEFAULT_REPROBE_INTERVAL_MS)
+}
+
+fn default_sink_files_rotate_size() -> Value {
+    json!(SINK_FILES_DEFAULT_ROTATE_SIZE_BYTES)
+}
+
+fn default_sink_files_rotate_after() -> Value {
+    json!(SINK_FILES_DEFAULT_ROTATE_AFTER_MS)
+}
+
+/// `sink.reprobe_interval` (ADR 0139, issue 1864; spelled `sinks.reprobe_interval`
+/// in the ADR and nested under `sink` because `sinks` is a map of Sink entries).
+pub const SINK_REPROBE_INTERVAL: Setting = Setting {
+    name: "sink.reprobe_interval",
+    description: "How often a Continuous crawl probes its Sinks again while the Run goes on, in milliseconds: 24 hours (86400000) by default (ADR 0139). A failing reprobe follows `crawl.on_sink_failure` (`continue` marks the Sink failed and keeps collecting; `stop` stops the Run at the next safe point). Accepted on a batch crawl, where `config explain` marks it inactive.",
+    kind: ValueKind::Duration,
+    default: default_sink_reprobe_interval,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `sink.files.rotate_size` (ADR 0139, issue 1864).
+pub const SINK_FILES_ROTATE_SIZE: Setting = Setting {
+    name: "sink.files.rotate_size",
+    description: "Maximum size in bytes of a Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 1 GiB (1073741824) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_bytes` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.",
+    kind: ValueKind::CountFromOne,
+    default: default_sink_files_rotate_size,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `sink.files.rotate_after` (ADR 0139, issue 1864).
+pub const SINK_FILES_ROTATE_AFTER: Setting = Setting {
+    name: "sink.files.rotate_after",
+    description: "Maximum age in milliseconds of an open Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 24 hours (86400000) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_age` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.",
+    kind: ValueKind::Duration,
+    default: default_sink_files_rotate_after,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `sink.reprobe_interval` yields to `crawl.continuous = false`.
+pub const SINK_REPROBE_INTERVAL_YIELDS_TO_BATCH: Yielding = Yielding {
+    key: &SINK_REPROBE_INTERVAL,
+    when: any_value,
+    to: &CRAWL_CONTINUOUS,
+    to_values: is_false,
+    unless: None,
+    reason: "a batch crawl probes its Sinks only at its start",
+};
+
+/// `sink.files.rotate_size` yields to `crawl.continuous = false`.
+pub const SINK_FILES_ROTATE_SIZE_YIELDS_TO_BATCH: Yielding = Yielding {
+    key: &SINK_FILES_ROTATE_SIZE,
+    when: any_value,
+    to: &CRAWL_CONTINUOUS,
+    to_values: is_false,
+    unless: None,
+    reason: "a batch crawl uses per-Sink Files part bounds",
+};
+
+/// `sink.files.rotate_after` yields to `crawl.continuous = false`.
+pub const SINK_FILES_ROTATE_AFTER_YIELDS_TO_BATCH: Yielding = Yielding {
+    key: &SINK_FILES_ROTATE_AFTER,
+    when: any_value,
+    to: &CRAWL_CONTINUOUS,
+    to_values: is_false,
+    unless: None,
+    reason: "a batch crawl uses per-Sink Files part bounds",
 };
 
 /// Every entry this module defines.
@@ -1790,6 +1887,9 @@ pub const ENTRIES: Entries = Entries {
         REVISIT_SITE_HINTS_SY_UPDATE_PERIOD,
         CRAWL_REVISIT_ORDER,
         CRAWL_REVISIT_DOMAIN_SHARE,
+        SINK_REPROBE_INTERVAL,
+        SINK_FILES_ROTATE_SIZE,
+        SINK_FILES_ROTATE_AFTER,
     ],
     hook_stages: &[],
     shared_type_values: &[],

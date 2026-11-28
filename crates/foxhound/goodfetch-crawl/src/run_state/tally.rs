@@ -142,8 +142,8 @@ impl Tally {
     }
 
     /// Each syndication source's report, in the order the sources were added.
-    pub(crate) fn sources(&self) -> &[SourceReport] {
-        &self.sources
+    pub(crate) fn sources_snapshot(&self) -> Vec<SourceReport> {
+        self.sources.to_vec()
     }
 }
 

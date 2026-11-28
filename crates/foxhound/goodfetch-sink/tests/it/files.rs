@@ -504,3 +504,117 @@ async fn s3_files_mode_conformance_against_rustfs() {
         .unwrap();
     }
 }
+
+/// In a Continuous crawl, `sink.files.rotate_size` (default 1 GiB) and
+/// `sink.files.rotate_after` (default 24 hours) configure Files Sink part
+/// rolling, producing complete, independently readable parts without waiting
+/// for the Run to end; explicit per-Sink `files.part` bounds still override
+/// them (ADR 0139; issue 1864).
+///
+/// Covers: setting:sink.files.rotate_size, setting:sink.files.rotate_after
+#[tokio::test(start_paused = true)]
+async fn continuous_crawl_files_sink_rolls_by_rotate_size_and_rotate_after_without_ending() {
+    // Verify Continuous crawl defaults: 1 GiB size and 24 hours age.
+    let defaults = FilesConfig::from_settings_with_rotation(
+        None,
+        Some((
+            goodfetch_sink::CONTINUOUS_DEFAULT_ROTATE_SIZE,
+            goodfetch_sink::CONTINUOUS_DEFAULT_ROTATE_AFTER,
+        )),
+    );
+    assert_eq!(defaults.max_bytes, 1_073_741_824);
+    assert_eq!(defaults.max_age, Duration::from_hours(24));
+
+    // Per-Sink `files.part` overrides the Continuous crawl defaults.
+    let sink_files = goodfetch_protocol::foxhound::sink::SinkFiles {
+        format: Some(ExportFormat::Jsonl),
+        compression: Some(ExportCompression::None),
+        part: Some(goodfetch_protocol::foxhound::sink::SinkFilePart {
+            max_records: None,
+            max_bytes: Some(4096),
+            max_age: Some(60_000),
+        }),
+    };
+    let overridden = FilesConfig::from_settings_with_rotation(
+        Some(&sink_files),
+        Some((1_073_741_824, Duration::from_hours(24))),
+    );
+    assert_eq!(overridden.max_bytes, 4096);
+    assert_eq!(overridden.max_age, Duration::from_secs(60));
+
+    // Rolling by `sink.files.rotate_size` and `sink.files.rotate_after` with no `finish()`.
+    let clock = Clock::system();
+    let dest = MemoryFiles::new();
+    let config = FilesConfig::from_settings_with_rotation(
+        Some(&goodfetch_protocol::foxhound::sink::SinkFiles {
+            format: Some(ExportFormat::Jsonl),
+            compression: Some(ExportCompression::Zstd),
+            part: None,
+        }),
+        Some((90, Duration::from_hours(24))),
+    );
+    let sink = FilesSink::new(SINK, "continuous", config, clock, dest.clone());
+    let mut driver =
+        Driver::new(SINK, sink, copy(1), vec!["articles".to_owned()]).with_clock(clock);
+
+    // Commit 3 records whose serialized size exceeds 90 bytes -> rolls at least 1 complete part immediately.
+    let batch1 = vec![
+        json!({ "id": 1, "body": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }),
+        json!({ "id": 2, "body": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }),
+        json!({ "id": 3, "body": "cccccccccccccccccccccccccccccccccccccccc" }),
+    ];
+    let db = run_file(&[("articles", batch1.clone())]);
+    assert_eq!(driver.deliver(&db).unwrap(), Status::Complete);
+    let after_size_roll = dest.snapshot();
+    assert!(
+        after_size_roll.len() >= 2,
+        "rotate_size must roll complete parts without waiting for Run end: {:?}",
+        after_size_roll.keys().collect::<Vec<_>>()
+    );
+    let mut seen_ids: Vec<i64> = Vec::new();
+    for (key, bytes) in &after_size_roll {
+        let decoded = decode_jsonl(bytes, ExportCompression::Zstd);
+        assert!(
+            !decoded.is_empty(),
+            "rolled part {key} must be complete and non-empty"
+        );
+        for rec in decoded {
+            seen_ids.push(rec["id"].as_i64().unwrap());
+        }
+    }
+
+    // Commit 1 small record (under rotate_size) and advance paused clock by 24h -> rolls by rotate_after!
+    commit(&db, "articles", 4, &[json!({ "id": 4, "body": "small" })]);
+    assert_eq!(driver.deliver(&db).unwrap(), Status::Complete);
+    let before_age = dest.snapshot().len();
+    assert_eq!(
+        before_age,
+        after_size_roll.len(),
+        "small record should stay open before rotate_after elapses"
+    );
+
+    tokio::time::advance(Duration::from_hours(24)).await;
+    // Deliver with no new records flushes the expired part.
+    assert_eq!(driver.deliver(&db).unwrap(), Status::Complete);
+    let after_age_roll = dest.snapshot();
+    assert_eq!(
+        after_age_roll.len(),
+        before_age + 1,
+        "rotate_after (24h) must roll the open part without ending the Run"
+    );
+
+    // Every part on disk is complete and independently readable, and together hold all 4 records in order.
+    let mut all_ids = Vec::new();
+    for (key, bytes) in &after_age_roll {
+        let decoded = decode_jsonl(bytes, ExportCompression::Zstd);
+        assert!(
+            !decoded.is_empty(),
+            "part {key} must be complete and readable on its own"
+        );
+        for rec in decoded {
+            all_ids.push(rec["id"].as_i64().unwrap());
+        }
+    }
+    assert_eq!(all_ids, vec![1, 2, 3, 4]);
+    let _ = seen_ids;
+}

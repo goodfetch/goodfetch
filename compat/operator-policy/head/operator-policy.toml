@@ -469,6 +469,13 @@ lastmod = "learned"
 ttl = true
 sy_update_period = true
 
+[settings.sink]
+reprobe_interval = 30000
+
+[settings.sink.files]
+rotate_size = 4
+rotate_after = 30000
+
 [settings.fetch]
 tier = "auto"
 tier_race = true
@@ -1013,6 +1020,13 @@ lastmod = "learned"
 ttl = true
 sy_update_period = true
 
+[lock.sink]
+reprobe_interval = 30000
+
+[lock.sink.files]
+rotate_size = 4
+rotate_after = 30000
+
 [lock.fetch]
 tier = "auto"
 tier_race = true
@@ -1273,6 +1287,12 @@ max_size = 4
 
 [cap.revisit]
 on_error = 30000
+
+[cap.sink]
+reprobe_interval = 30000
+
+[cap.sink.files]
+rotate_after = 30000
 
 [cap.fetch.sample]
 count = 4

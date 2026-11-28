@@ -201,6 +201,9 @@ pub(super) struct Destination<'a> {
     pub(super) run_id: Option<&'a RunId>,
     /// Operator-configured HTTP endpoint for webhook Sinks.
     pub(super) endpoint: &'a NotificationEndpoint,
+    /// Continuous crawl Files-mode part rotation bounds (`sink.files.rotate_size`,
+    /// `sink.files.rotate_after`, ADR 0139); `None` for batch crawls.
+    pub(super) files_rotation: Option<(usize, Duration)>,
 }
 
 impl Destination<'_> {
@@ -462,7 +465,10 @@ impl Destination<'_> {
         let dest_str = resolved_dest.expose_secret();
         self.judge_destination_endpoint(dest_str)?;
         let prefix = self.settings.target.as_deref().unwrap_or_default();
-        let config = FilesConfig::from_settings(self.settings.files.as_ref());
+        let config = FilesConfig::from_settings_with_rotation(
+            self.settings.files.as_ref(),
+            self.files_rotation,
+        );
         match sink_type {
             SinkType::S3 | SinkType::Gcs | SinkType::AzureBlob => {
                 let backend = match sink_type {

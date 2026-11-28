@@ -744,7 +744,12 @@ pub(super) async fn attempt(
     };
     // Boxed: the attempt's future is large, and the watch holds it only
     // while it runs.
-    let ran = watch.ended(Box::pin(on.dispatch(&tiering))).await;
+    let ran = watch
+        .ended(Box::pin(async {
+            let (answer, sampled, raced) = on.dispatch(&tiering).await;
+            (record_stage_once(&on, answer).await, sampled, raced)
+        }))
+        .await;
     let (answer, sampled, (raced, transport_answered), ran) = match ran {
         Ok((answer, sampled, raced)) => (answer, sampled, raced, true),
         // What the attempt met before it panicked says nothing of its site:
@@ -1830,7 +1835,7 @@ impl On<'_> {
                 None,
             ) => without_http_tier("request"),
         };
-        (record_stage_once(self, answer).await, sampled, raced)
+        (answer, sampled, raced)
     }
 
     async fn record_discovered_feeds(&self, facts: &PageFacts) {

@@ -28,6 +28,12 @@ pub const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
 /// Default maximum age of an open part (5 minutes; ADR 0026).
 pub const DEFAULT_MAX_AGE: Duration = Duration::from_mins(5);
 
+/// Default maximum bytes per part in a Continuous crawl (`sink.files.rotate_size`, 1 GiB; ADR 0139).
+pub const CONTINUOUS_DEFAULT_ROTATE_SIZE: usize = 1024 * 1024 * 1024;
+
+/// Default maximum age of an open part in a Continuous crawl (`sink.files.rotate_after`, 24 hours; ADR 0139).
+pub const CONTINUOUS_DEFAULT_ROTATE_AFTER: Duration = Duration::from_hours(24);
+
 /// Configuration for Files-mode part rolling and Export encoding.
 #[derive(Clone, Debug)]
 pub struct FilesConfig {
@@ -62,7 +68,23 @@ impl FilesConfig {
     /// Builds a [`FilesConfig`] from protocol [`SinkFiles`] settings.
     #[must_use]
     pub fn from_settings(files: Option<&SinkFiles>) -> Self {
+        Self::from_settings_with_rotation(files, None)
+    }
+
+    /// Builds a [`FilesConfig`] from protocol [`SinkFiles`] settings, applying
+    /// Continuous crawl rotation bounds (`sink.files.rotate_size` and
+    /// `sink.files.rotate_after`, ADR 0139) as defaults when per-Sink
+    /// `files.part.max_bytes` / `files.part.max_age` are not explicitly set.
+    #[must_use]
+    pub fn from_settings_with_rotation(
+        files: Option<&SinkFiles>,
+        rotation: Option<(usize, Duration)>,
+    ) -> Self {
         let mut config = Self::default();
+        if let Some((rotate_size, rotate_after)) = rotation {
+            config.max_bytes = rotate_size.max(1);
+            config.max_age = rotate_after.max(Duration::from_millis(1));
+        }
         let Some(files) = files else {
             return config;
         };

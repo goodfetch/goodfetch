@@ -132,29 +132,22 @@ pub struct Switched {
 /// at a Safe point under `clean_up.follow_latest` (ADRs 0047 and 0139).
 #[derive(Clone)]
 pub struct CleanUpRefresher {
-    pub(super) versions: Arc<dyn CleanUpVersions>,
-    pub(super) run: RunParts,
-    pub(super) kind: RunKind,
-    pub(super) home: Home,
-    pub(super) clock: Clock,
-    pub(super) product: Product,
-    pub(super) product_version: ProductVersion,
-    pub(super) owner: Arc<TaskOwner>,
+    refresh_fn: Arc<dyn Fn() -> Answering<'static, Option<Switched>> + Send + Sync>,
 }
 
 impl CleanUpRefresher {
+    /// Wraps a Safe-point refresh closure for a live Run.
+    pub(super) fn new(
+        refresh_fn: impl Fn() -> Answering<'static, Option<Switched>> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            refresh_fn: Arc::new(refresh_fn),
+        }
+    }
+
     /// Checks for a newly published Clean-up rules version and adopts it at
     /// this Safe point when one is available.
     pub async fn refresh(&self) -> Option<Switched> {
-        let context = RulesContext {
-            settings: self.run.identity.settings(),
-            kind: self.kind,
-            home: &self.home,
-            clock: self.clock,
-            product: self.product,
-            product_version: &self.product_version,
-            owner: &self.owner,
-        };
-        self.versions.refresh(&self.run, context).await
+        (self.refresh_fn)().await
     }
 }

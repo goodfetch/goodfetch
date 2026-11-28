@@ -513,7 +513,7 @@ impl CrawlProgress {
             (&in_flight, listed),
             requests,
             counted.sitemaps(),
-            counted.sources(),
+            &counted.sources_snapshot(),
         );
         true
     }

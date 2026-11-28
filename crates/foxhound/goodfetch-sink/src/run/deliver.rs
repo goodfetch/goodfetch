@@ -287,6 +287,7 @@ async fn open_deliver_driver(
         write_timeout: sink_write_timeout(resolved),
         run_id: Some(run_id),
         endpoint: &endpoint,
+        files_rotation: None,
     };
     let run_copy = RunCopy {
         run_id: run_id.as_str().to_owned(),

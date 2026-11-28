@@ -34,8 +34,8 @@ how = "masked: a handler's failure is masked as `Scope::Kept` where the delivery
 
 [[writer]]
 path = "crates/foxhound/goodfetch-dataset/src/lib.rs"
-count = 3
-how = "masked: the Records a crawl commits, their Provenance and the rejection table's rejected Records with the check's reason and issues are written with every value the Run resolved as its `%name%` (`Scope::Kept`, in `records.rs`, #972); the Datasets a crawl declares (names, schemas, keys) are the program's own declarations"
+count = 4
+how = "masked: the Records a crawl commits, their Provenance and the rejection table's rejected Records with the check's reason and issues are written with every value the Run resolved as its `%name%` (`Scope::Kept`, in `records.rs`, #972); the Datasets a crawl declares (names, schemas, keys) are the program's own declarations, and the Sink acknowledgment watermark holds only Sink name, Dataset name and Record number"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-frontier/src/bounds.rs"
@@ -68,9 +68,14 @@ count = 1
 how = "holds no value: robots.txt rules a site published"
 
 [[writer]]
+path = "crates/foxhound/goodfetch-frontier/src/lastmod_trust.rs"
+count = 2
+how = "holds no value: per-host `<lastmod>` trust counts/verdicts and open work-item claim timestamps carry only host names, work-item IDs, claim kinds and numeric counters"
+
+[[writer]]
 path = "crates/foxhound/goodfetch-frontier/src/rules.rs"
-count = 12
-how = "holds no value: the crawl's scope and enqueue rules, from its inputs; the cursor links its listings' pages gave are URLs the crawl met, and the requests a learned rule ended only their IDs"
+count = 13
+how = "holds no value: the crawl's scope and enqueue rules, from its inputs; the cursor links its listings' pages gave are URLs the crawl met, and the requests a learned rule ended only their IDs (including bounded eviction in Continuous crawls)"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-frontier/src/scope.rs"

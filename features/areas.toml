@@ -1388,6 +1388,11 @@ prefix = "sinks"
 [[area]]
 number = 6
 kind = "setting"
+prefix = "sink."
+
+[[area]]
+number = 6
+kind = "setting"
 prefix = "crawl.min_sink_guarantee"
 
 [[area]]

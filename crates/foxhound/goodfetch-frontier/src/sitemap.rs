@@ -426,7 +426,7 @@ pub fn parse(body: &[u8]) -> Result<Document, Unreadable> {
                 state.push_text(&data.decode().map_err(|error| unreadable(&error))?);
             }
             Event::GeneralRef(reference) => {
-                if state.capture.is_some() {
+                if state.is_capturing() {
                     if let Some(character) = reference
                         .resolve_char_ref()
                         .map_err(|error| unreadable(&error))?
@@ -507,6 +507,10 @@ struct SitemapParser {
 }
 
 impl SitemapParser {
+    fn is_capturing(&self) -> bool {
+        self.capture.is_some()
+    }
+
     fn on_start(&mut self, element: &BytesStart<'_>) -> Result<(), Unreadable> {
         self.depth += 1;
         let name = element.local_name();

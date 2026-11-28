@@ -7,6 +7,10 @@
 //! and never forces one while the Run goes (spec #2138); the Run's end
 //! writes the last batch and waits for a last delivery. [`contribution`]
 //! answers `sink.probe`, a probe of one Sink outside any Run.
+//!
+//! Size: one Run-scoped Sink delivery coordinator (`Sinks`, `Delivery`,
+//! `Sink` probe/reprobe/deliver/finish, dead-letter retries, and Sink
+//! settings validation).
 
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
@@ -19,6 +23,11 @@ use goodfetch_engine::runs::{RunKeys, RunParts, Runs};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::tasks::TaskOwner;
 use goodfetch_engine::{CallError, Contribution, Handler, named};
+use goodfetch_protocol::foxhound::continuous::{
+    CRAWL_CONTINUOUS, SINK_DEFAULT_REPROBE_INTERVAL_MS, SINK_FILES_DEFAULT_ROTATE_AFTER_MS,
+    SINK_FILES_DEFAULT_ROTATE_SIZE_BYTES, SINK_FILES_ROTATE_AFTER, SINK_FILES_ROTATE_SIZE,
+    SINK_REPROBE_INTERVAL,
+};
 use goodfetch_protocol::foxhound::dataset::DatasetDeclaration;
 use goodfetch_protocol::foxhound::report::SinkStatus;
 use goodfetch_protocol::foxhound::sink::{
@@ -103,8 +112,12 @@ impl Sinks {
         daemon: Option<Arc<TaskOwner>>,
     ) -> Delivery {
         let layer = layer(settings);
+        let minimum = minimum(settings);
         let on_failure = on_sink_failure(settings);
         let write_timeout = sink_write_timeout(settings);
+        let continuous = settings.value(&CRAWL_CONTINUOUS).as_bool().unwrap_or(false);
+        let reprobe_interval = continuous.then(|| sink_reprobe_interval(settings));
+        let files_rotation = continuous.then(|| sink_files_rotation(settings));
         let endpoint = NotificationEndpoint::of(
             settings,
             run.identity.clock(),
@@ -117,7 +130,10 @@ impl Sinks {
                     name,
                     settings,
                     layer,
+                    minimum,
                     write_timeout,
+                    reprobe_interval,
+                    files_rotation,
                     endpoint: endpoint.clone(),
                     identity: run.identity.clone(),
                     state: run.state.clone(),
@@ -126,6 +142,7 @@ impl Sinks {
                     driver: OnceCell::new(),
                     delivering: AsyncMutex::new(()),
                     retried_dead_letters: OnceCell::new(),
+                    last_persisted: Mutex::new(None),
                     stopped: watch::Sender::new(false),
                     on_failure,
                     stop_requested: Arc::clone(&stop_requested),
@@ -134,7 +151,7 @@ impl Sinks {
             .collect();
         Delivery {
             sinks,
-            minimum: minimum(settings),
+            minimum,
             stop_requested,
             daemon,
         }
@@ -295,7 +312,10 @@ struct Sink {
     name: String,
     settings: SinkSettings,
     layer: SettingsLayer,
+    minimum: Option<GuaranteeClass>,
     write_timeout: Duration,
+    reprobe_interval: Option<Duration>,
+    files_rotation: Option<(usize, Duration)>,
     endpoint: NotificationEndpoint,
     identity: RunIdentity,
     state: RunState,
@@ -313,6 +333,9 @@ struct Sink {
     /// Set once dead letters from this Run and earlier ended Runs have
     /// been retried.
     retried_dead_letters: OnceCell<()>,
+    /// Last `sink_state` row written to the run file, so unchanged delivery
+    /// passes skip redundant writes that would re-trigger `commits.changed()`.
+    last_persisted: Mutex<Option<SinkStateRow>>,
     /// Whether its delivery stopped: failed, superseded, refused at the
     /// Run's start or finished; its delivery task watches it while it
     /// waits, since the run file's commits go on until the Run's tasks end.
@@ -367,6 +390,58 @@ impl Sink {
             })
             .await
             .map_err(|failure| probe_failed(&failure))
+    }
+
+    /// Periodically reprobes the destination during a Continuous crawl
+    /// (`sink.reprobe_interval`, ADR 0139). A failing reprobe or a class below
+    /// `crawl.min_sink_guarantee` follows `crawl.on_sink_failure`, marks the
+    /// Sink `failed`, and stops its delivery; returns `true` when healthy.
+    async fn reprobe(&self) -> bool {
+        let failure_cause = {
+            let _turn = self.delivering.lock().await;
+            let probed = self.probe().await;
+            let required = guarantee::require(self.minimum, &self.name, probed.clone());
+            if required.is_ok() && probed.is_ok() {
+                return true;
+            }
+            let cause = match (&probed, &required) {
+                (Err(cause), _) => cause.clone(),
+                (Ok(_), Err(error)) => error.message().to_owned(),
+                (Ok(_), Ok(())) => unreachable!("invariant: checked above"),
+            };
+            tracing::warn!(sink = %self.name, %cause, "a Sink's periodic reprobe failed");
+            let (guarantee_class, outside_dedup_window) = self
+                .driver
+                .get()
+                .and_then(|res| res.as_ref().ok())
+                .map_or((GuaranteeClass::AtLeastOnce, 0), |driver| {
+                    let guard = driver.lock().unwrap_or_else(PoisonError::into_inner);
+                    (
+                        guard.class().unwrap_or(GuaranteeClass::AtLeastOnce),
+                        guard.outside_dedup_window(),
+                    )
+                });
+            self.persist_state(
+                SinkStateRow {
+                    sink: self.name.clone(),
+                    guarantee_class,
+                    status: SinkStatus::Failed,
+                    paused_reason: None,
+                    outside_dedup_window,
+                    undeclared_datasets: Vec::new(),
+                },
+                Vec::new(),
+                Vec::new(),
+            )
+            .await;
+            self.stopped.send_replace(true);
+            cause
+        };
+        // Signal the crawl loop only after state is persisted, `stopped` is
+        // set, and `_turn` is released so `Delivery::finish` never races with
+        // this reprobe pass.
+        self.note_failure(&failure_cause);
+        false
     }
 
     /// Delivers what the run file has committed and says what follows.
@@ -457,7 +532,19 @@ impl Sink {
         rejected: Vec<dead_letters::DeadLetter>,
         notifications: Vec<crate::schedule::SinkNotification>,
     ) {
+        if rejected.is_empty()
+            && notifications.is_empty()
+            && self
+                .last_persisted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                == Some(&state_row)
+        {
+            return;
+        }
         let masks = self.keys.secrets().mask().masks().clone();
+        let persisted = state_row.clone();
         if let Err(error) = self
             .state
             .write(move |connection| {
@@ -472,6 +559,11 @@ impl Sink {
             .await
         {
             tracing::warn!(sink = %self.name, %error, "Sink state could not be recorded in the run file");
+        } else {
+            *self
+                .last_persisted
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(persisted);
         }
     }
 
@@ -602,6 +694,7 @@ impl Sink {
                     write_timeout: self.write_timeout,
                     run_id: Some(self.identity.id()),
                     endpoint: &self.endpoint,
+                    files_rotation: self.files_rotation,
                 };
                 destination
                     .open(
@@ -668,8 +761,15 @@ async fn keep_delivering(sink: Arc<Sink>) {
     let mut stopped = sink.stopped.subscribe();
     let clock = sink.identity.clock();
     let owner = sink.identity.owner().clone();
+    let mut next_reprobe_at = sink.reprobe_interval.map(|interval| clock.now() + interval);
     while !*stopped.borrow_and_update() {
         let next = sink.deliver().await;
+        if !matches!(next, Next::Stop) && next_reprobe_at.is_some_and(|due| clock.now() >= due) {
+            if !sink.reprobe().await {
+                return;
+            }
+            next_reprobe_at = sink.reprobe_interval.map(|interval| clock.now() + interval);
+        }
         let flush_after = sink.driver.get().and_then(|res| {
             res.as_ref().ok().and_then(|drv| {
                 drv.lock()
@@ -677,9 +777,14 @@ async fn keep_delivering(sink: Arc<Sink>) {
                     .next_flush_after()
             })
         });
+        let reprobe_after = next_reprobe_at.map(|due| due.saturating_duration_since(clock.now()));
+        let wake_after = match (flush_after, reprobe_after) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let goes_on = async {
             match next {
-                Next::Wait => match flush_after {
+                Next::Wait => match wake_after {
                     Some(after) => {
                         tokio::select! {
                             res = commits.changed() => res.is_ok(),
@@ -689,7 +794,8 @@ async fn keep_delivering(sink: Arc<Sink>) {
                     None => commits.changed().await.is_ok(),
                 },
                 Next::Retry(after) => {
-                    clock.sleep(after).await;
+                    let wait = reprobe_after.map_or(after, |reprobe| after.min(reprobe));
+                    clock.sleep(wait).await;
                     true
                 }
                 Next::Stop => false,
@@ -915,6 +1021,32 @@ pub(super) fn sink_write_timeout(settings: &Resolved) -> Duration {
         .value(&TIMEOUT_SINK_WRITE)
         .as_u64()
         .map_or(DEFAULT_WRITE_TIMEOUT, Duration::from_millis)
+}
+
+/// The Continuous crawl's `sink.reprobe_interval`, defaulting to 24 hours (ADR 0139).
+fn sink_reprobe_interval(settings: &Resolved) -> Duration {
+    let ms = settings
+        .value(&SINK_REPROBE_INTERVAL)
+        .as_u64()
+        .unwrap_or(SINK_DEFAULT_REPROBE_INTERVAL_MS);
+    Duration::from_millis(ms.max(1))
+}
+
+/// The Continuous crawl's `sink.files.rotate_size` (1 GiB) and
+/// `sink.files.rotate_after` (24 hours) defaults (ADR 0139).
+fn sink_files_rotation(settings: &Resolved) -> (usize, Duration) {
+    let size = settings
+        .value(&SINK_FILES_ROTATE_SIZE)
+        .as_u64()
+        .unwrap_or(SINK_FILES_DEFAULT_ROTATE_SIZE_BYTES);
+    let after_ms = settings
+        .value(&SINK_FILES_ROTATE_AFTER)
+        .as_u64()
+        .unwrap_or(SINK_FILES_DEFAULT_ROTATE_AFTER_MS);
+    (
+        usize::try_from(size).unwrap_or(usize::MAX).max(1),
+        Duration::from_millis(after_ms.max(1)),
+    )
 }
 
 /// The wire name of a value of one of the Sink entry's enums.

@@ -131,6 +131,8 @@ async fn conditional_revisit_304_ends_not_modified_with_zero_parses() {
         certificate_exception: None,
         text: None,
         pass: None,
+        forwarded: false,
+        origin: None,
     };
     let hop = Hop {
         url: fetched.url.clone(),

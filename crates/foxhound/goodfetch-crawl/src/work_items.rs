@@ -784,7 +784,7 @@ pub(crate) fn admit_discovered_feeds(
             )
         })?;
         if matches!(answer, Enqueued::Added { .. }) {
-            positions.syndication_seed = true;
+            positions.mark_syndication_seed();
         }
     }
     let waiting = changed.adds(&mut positions);
@@ -937,7 +937,7 @@ fn admit_syndication_seed(
     );
     positions.admitting = admitting;
     if matches!(answer, Ok(Enqueued::Added { .. })) {
-        positions.syndication_seed = true;
+        positions.mark_syndication_seed();
     }
     answer
 }
@@ -1265,6 +1265,17 @@ pub(crate) struct Positions {
 }
 
 impl Positions {
+    fn mark_syndication_seed(&mut self) {
+        self.syndication_seed = true;
+    }
+
+    fn apply_adds(&mut self, changed: &mut Changed) -> Vec<Waiting> {
+        changed.added += std::mem::take(&mut self.added);
+        changed.sitemap_seed |= std::mem::take(&mut self.sitemap_seed);
+        changed.syndication_seed |= std::mem::take(&mut self.syndication_seed);
+        self.keyed()
+    }
+
     /// The positions after everything the run file `connection` holds,
     /// admitting against the run file alone.
     pub(crate) fn of(connection: &Connection) -> rusqlite::Result<Self> {
@@ -2406,10 +2417,7 @@ impl Changed {
     /// Counts the work items `positions` added, and answers them keyed,
     /// in order, as [`Positions::keyed`] does.
     pub(crate) fn adds(&mut self, positions: &mut Positions) -> Vec<Waiting> {
-        self.added += std::mem::take(&mut positions.added);
-        self.sitemap_seed |= std::mem::take(&mut positions.sitemap_seed);
-        self.syndication_seed |= std::mem::take(&mut positions.syndication_seed);
-        positions.keyed()
+        positions.apply_adds(self)
     }
 
     /// Counts what another job, or another part of the same one, `other`,

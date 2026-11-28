@@ -430,19 +430,36 @@ impl RunPlugins {
             let mut running = self.running.lock().await;
             let matching: Vec<String> = running
                 .iter()
-                .filter(|(_, record)| {
+                .filter(|(name, record)| {
+                    let effective_signer = record.signer.as_ref().or_else(|| {
+                        index
+                            .entry(name)
+                            .filter(|entry| {
+                                record.digest.as_deref().is_none_or(|d| entry.digest == d)
+                            })
+                            .map(|entry| &entry.signer)
+                    });
                     index
-                        .revocation_for(record.digest.as_deref(), record.signer.as_ref())
+                        .revocation_for(record.digest.as_deref(), effective_signer)
                         .is_some()
                 })
                 .map(|(name, _)| name.clone())
                 .collect();
             for name in matching {
-                if let Some(record) = running.remove(&name)
-                    && let Some(revocation) =
-                        index.revocation_for(record.digest.as_deref(), record.signer.as_ref())
-                {
-                    to_stop.push((name, record, revocation.clone()));
+                if let Some(record) = running.remove(&name) {
+                    let effective_signer = record.signer.as_ref().or_else(|| {
+                        index
+                            .entry(&name)
+                            .filter(|entry| {
+                                record.digest.as_deref().is_none_or(|d| entry.digest == d)
+                            })
+                            .map(|entry| &entry.signer)
+                    });
+                    if let Some(revocation) =
+                        index.revocation_for(record.digest.as_deref(), effective_signer)
+                    {
+                        to_stop.push((name, record, revocation.clone()));
+                    }
                 }
             }
         }
@@ -850,6 +867,18 @@ impl RunPlugins {
         probe: &SandboxProbe,
         unavailable_error: impl Fn(&str) -> CallError,
     ) -> Result<(PluginInstance, Option<EffectsGate>), StartError> {
+        Box::pin(self.start_instance_inner(installed, settings, secrets, probe, unavailable_error))
+            .await
+    }
+
+    async fn start_instance_inner(
+        &self,
+        installed: Installed,
+        settings: Option<&Resolved>,
+        secrets: &RunSecrets,
+        probe: &SandboxProbe,
+        unavailable_error: impl Fn(&str) -> CallError,
+    ) -> Result<(PluginInstance, Option<EffectsGate>), StartError> {
         let name = installed.manifest.name.clone();
         let cannot_start = |reason: &dyn std::fmt::Display| {
             tracing::warn!(plugin = %name, %reason, "a Plugin cannot start");
@@ -863,7 +892,13 @@ impl RunPlugins {
                 .expect("invariant: the built-in defaults resolve");
             &defaults
         };
-        let origin = self.check_index(&name, installed.digest.as_deref()).await?;
+        let (origin, signer) = self
+            .check_index(
+                &name,
+                installed.digest.as_deref(),
+                installed.signer.as_ref(),
+            )
+            .await?;
         let entry = admitted(origin, resolved, &name, &installed, &unavailable_error)?;
         let network_level = installed.manifest.network_level;
         check_direct_approval(&name, network_level, origin, &entry)?;
@@ -871,7 +906,7 @@ impl RunPlugins {
             .check_confinement(&name, network_level, origin, &entry, probe)
             .await?;
         let (given, layer) = plugin_settings::given(settings, &name);
-        let (fetch, effects, environment) = self
+        let (fetch, effects, environment, direct_destinations) = self
             .prepare_gate_and_environment(
                 &name,
                 (&installed.manifest, &entry.approved, origin),
@@ -888,32 +923,20 @@ impl RunPlugins {
                 &unavailable_error,
             )
             .await?;
-        let folder = self.instances.join(format!("{}-{name}", self.run_id));
         let digest = installed.digest.clone();
-        let places = self.places.clone();
-        let cache_root = self.cache.root().to_path_buf();
-        let (launcher, is_helper) = self.select_launcher(probe, network_level, resolved).await?;
-        let plugin = self
-            .owner
-            .blocking(move || {
-                set_up(
-                    installed,
-                    environment,
-                    resolved_runtime,
-                    &folder,
-                    places.as_deref(),
-                    &cache_root,
-                    launcher,
-                    is_helper,
-                    reduced_confinement,
-                )
-            })
-            .await
-            .map_err(|reason| cannot_start(&reason))?;
-        let spend = self
-            .spend
-            .clone()
-            .map(|accountant| PluginSpend::new(accountant).with_overrides(entry.spend));
+        let (plugin, spend) = (
+            self.build_launch(
+                installed,
+                environment,
+                resolved_runtime,
+                (&name, probe, network_level, resolved, reduced_confinement),
+                &cannot_start,
+            )
+            .await?,
+            self.spend
+                .clone()
+                .map(|accountant| PluginSpend::new(accountant).with_overrides(entry.spend)),
+        );
         let instance = PluginInstance::start_with(
             &self.owner,
             instance::Plugin {
@@ -931,6 +954,7 @@ impl RunPlugins {
                 audit: self.audit.clone(),
                 quarantine_notifier: self.quarantine_notifier.clone(),
                 governor: self.governor.clone(),
+                direct_destinations,
                 ..InstanceHooks::default()
             },
         );
@@ -940,6 +964,7 @@ impl RunPlugins {
                 network_level,
                 origin,
                 digest,
+                signer,
                 confinement,
                 confinement_missing,
                 layer,
@@ -948,6 +973,42 @@ impl RunPlugins {
         )
         .await;
         Ok((instance, effects))
+    }
+
+    async fn build_launch(
+        &self,
+        installed: Installed,
+        environment: BTreeMap<String, String>,
+        resolved_runtime: Option<(PathBuf, PathBuf)>,
+        (name, probe, network_level, resolved, reduced_confinement): (
+            &str,
+            &SandboxProbe,
+            NetworkLevel,
+            &Resolved,
+            bool,
+        ),
+        cannot_start: &impl Fn(&dyn std::fmt::Display) -> StartError,
+    ) -> Result<SetUp, StartError> {
+        let folder = self.instances.join(format!("{}-{name}", self.run_id));
+        let places = self.places.clone();
+        let cache_root = self.cache.root().to_path_buf();
+        let (launcher, is_helper) = self.select_launcher(probe, network_level, resolved).await?;
+        self.owner
+            .blocking(move || {
+                set_up(
+                    installed,
+                    environment,
+                    resolved_runtime,
+                    &folder,
+                    places.as_deref(),
+                    &cache_root,
+                    launcher,
+                    is_helper,
+                    reduced_confinement,
+                )
+            })
+            .await
+            .map_err(|reason| cannot_start(&reason))
     }
 
     /// Selects the launcher executable for a process Plugin: the root-owned
@@ -1068,7 +1129,7 @@ impl RunPlugins {
                 })
                 .await;
         }
-        self.track_instance(started.name, started.digest, None, instance)
+        self.track_instance(started.name, started.digest, started.signer, instance)
             .await;
     }
 
@@ -1109,13 +1170,21 @@ impl RunPlugins {
         ),
         secrets: &RunSecrets,
         cannot_start: &impl Fn(&dyn std::fmt::Display) -> StartError,
-    ) -> Result<(PluginFetch, Option<EffectsGate>, BTreeMap<String, String>), StartError> {
+    ) -> Result<
+        (
+            PluginFetch,
+            Option<EffectsGate>,
+            BTreeMap<String, String>,
+            Vec<goodfetch_confinement::windows::broker::AllowedDestination>,
+        ),
+        StartError,
+    > {
         let checked_settings = PluginSettings::checked(name, manifest, given, layer)
             .map_err(|invalid| StartError::Refused(invalid.into()))?;
         let (fetch, effects) = self
             .build_fetch(name, manifest, approved, resolved, secrets)
             .map_err(|invalid| cannot_start(&invalid))?;
-        if manifest.network_level == NetworkLevel::Direct {
+        let direct_destinations = if manifest.network_level == NetworkLevel::Direct {
             fetch
                 .check_direct_destinations(
                     checked_settings.values(),
@@ -1123,8 +1192,10 @@ impl RunPlugins {
                     origin,
                 )
                 .await
-                .map_err(StartError::Refused)?;
-        }
+                .map_err(StartError::Refused)?
+        } else {
+            Vec::new()
+        };
         let environment = checked_settings
             .environment(
                 name,
@@ -1140,7 +1211,7 @@ impl RunPlugins {
                 }
                 ungranted @ EnvironmentError::Ungranted { .. } => cannot_start(&ungranted),
             })?;
-        Ok((fetch, effects, environment))
+        Ok((fetch, effects, environment, direct_destinations))
     }
 
     /// Records `plugin_direct_started` in the Audit log when a Plugin starts
@@ -1259,8 +1330,15 @@ impl RunPlugins {
     }
 
     /// Checks the cached Plugin index for revocations and expiry, auditing
-    /// any revocation refusal, and returns the Plugin's [`Origin`].
-    async fn check_index(&self, name: &str, digest: Option<&str>) -> Result<Origin, StartError> {
+    /// any revocation refusal, and returns the Plugin's [`Origin`] and
+    /// resolved [`SignerIdentity`] (from the installed store record or the
+    /// index entry matching `(name, digest)`).
+    async fn check_index(
+        &self,
+        name: &str,
+        digest: Option<&str>,
+        signer: Option<&SignerIdentity>,
+    ) -> Result<(Origin, Option<SignerIdentity>), StartError> {
         let index_store = self.index_store.clone();
         let now = self.clock.timestamp();
         let status = self
@@ -1271,8 +1349,15 @@ impl RunPlugins {
                 tracing::warn!(extractor = name, %error, "the Plugin index could not be read");
                 StartError::Refused(unavailable(name))
             })?;
-        match plugin_index::check_load(&status, name, digest, None) {
-            Ok(origin) => Ok(origin),
+        let effective_signer = signer.cloned().or_else(|| {
+            status
+                .index()
+                .and_then(|idx| idx.entry(name))
+                .filter(|entry| digest.is_none_or(|d| entry.digest == d))
+                .map(|entry| entry.signer.clone())
+        });
+        match plugin_index::check_load(&status, name, digest, effective_signer.as_ref()) {
+            Ok(origin) => Ok((origin, effective_signer)),
             Err(LoadRefusal::Revoked { revocation, error }) => {
                 if let Some(audit) = &self.audit {
                     plugin_index::audit_revocation(
@@ -1466,6 +1551,7 @@ struct StartedPlugin {
     network_level: NetworkLevel,
     origin: Origin,
     digest: Option<String>,
+    signer: Option<SignerIdentity>,
     confinement: PluginConfinement,
     confinement_missing: Vec<String>,
     layer: Option<goodfetch_protocol::settings::SettingsLayer>,

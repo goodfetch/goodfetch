@@ -134,20 +134,23 @@ pub(super) enum OwnPluginCommand {
         #[command(flatten)]
         engine: EngineFlags,
     },
-    /// Installs the root-owned, non-setuid `goodfetch-sandbox` helper and its
-    /// AppArmor profile on Ubuntu 23.10 and later after verifying their
-    /// Sigstore provenance attestation: a person's answer, asked at the
-    /// terminal, and refused with `person_required` under `--json` or when
-    /// stdin is no terminal.
+    /// Installs the host's attested confinement helper (`goodfetch-sandbox`
+    /// and its AppArmor profile on Ubuntu 23.10+, or `goodfetch-filter-broker`
+    /// and its Windows service on Windows) after verifying its Sigstore
+    /// provenance attestation: a person's answer, asked at the terminal, and
+    /// refused with `person_required` under `--json` or when stdin is no
+    /// terminal.
     Setup {
-        /// Path to the `goodfetch-sandbox` helper executable to verify and
+        /// Path to the confinement helper executable (`goodfetch-sandbox` on
+        /// Linux or `goodfetch-filter-broker.exe` on Windows) to verify and
         /// install.
         #[arg(long)]
         helper: PathBuf,
         /// Path to the Sigstore provenance attestation JSON for `--helper`.
         #[arg(long)]
         attestation: PathBuf,
-        /// Optional path to an AppArmor profile to verify and install.
+        /// Optional path to a Linux AppArmor profile to verify and install
+        /// alongside `goodfetch-sandbox`.
         #[arg(long)]
         profile: Option<PathBuf>,
         /// Path to the Sigstore provenance attestation JSON for `--profile`.
@@ -262,9 +265,11 @@ pub(super) fn run(
     }
 }
 
-/// Verifies and installs the Linux `goodfetch-sandbox` helper and its AppArmor
-/// profile after asking the person once at the terminal (ADRs 0033, 0039 and
-/// 0099; issue 884).
+/// Verifies and installs the host's attested confinement helper
+/// (`goodfetch-sandbox` + AppArmor profile on Linux, or
+/// `goodfetch-filter-broker` + `GoodfetchFilterBroker` Windows service on
+/// Windows) after asking the person once at the terminal (ADRs 0033, 0039 and
+/// 0099; issues 879 and 884).
 fn setup(
     engine: &Engine,
     dependencies: Dependencies,
@@ -276,11 +281,25 @@ fn setup(
     if let Err(exit) = SETUP.person_present(json, human) {
         return exit;
     }
-    let warning = "This verifies the Sigstore attestation of `goodfetch-sandbox` against the bundled trust root, then installs a non-setuid copy and loads its AppArmor profile granting `userns` only to that path.";
-    let question = format!(
-        "Verify and install the `goodfetch-sandbox` helper from {}?",
-        params.helper
-    );
+    let component = params
+        .component
+        .unwrap_or_else(goodfetch_engine::plugin_setup::default_component);
+    let (warning, question) = match component {
+        PluginSetupComponent::SandboxHelper => (
+            "This verifies the Sigstore attestation of `goodfetch-sandbox` against the bundled trust root, then installs a non-setuid copy and loads its AppArmor profile granting `userns` only to that path.",
+            format!(
+                "Verify and install the `goodfetch-sandbox` helper from {}?",
+                params.helper
+            ),
+        ),
+        PluginSetupComponent::FilterBroker => (
+            "This verifies the Sigstore attestation of `goodfetch-filter-broker` against the bundled trust root, then installs it and registers and starts the `GoodfetchFilterBroker` Windows service.",
+            format!(
+                "Verify and install `goodfetch-filter-broker` from {}?",
+                params.helper
+            ),
+        ),
+    };
     let yes = match SETUP.ask(&question, Some(warning), human) {
         Ok(yes) => yes,
         Err(exit) => return exit,

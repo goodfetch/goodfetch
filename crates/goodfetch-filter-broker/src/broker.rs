@@ -382,13 +382,22 @@ where
             &self.trust_root,
         ) {
             AttestationVerdict::Verified(_) => {
-                self.engines
-                    .entry(engine_id.clone())
-                    .or_insert_with(|| ConnectedEngine {
+                if self.engines.contains_key(&engine_id) {
+                    return error_response(
+                        "duplicate_engine_id",
+                        &format!(
+                            "engine `{engine_id}` is already registered on another connection"
+                        ),
+                    );
+                }
+                self.engines.insert(
+                    engine_id.clone(),
+                    ConnectedEngine {
                         caller_pid,
                         drained: false,
                         instances: BTreeMap::new(),
-                    });
+                    },
+                );
                 BrokerResponse::Authenticated { engine_id }
             }
             AttestationVerdict::Refused { reason, .. } => {
@@ -417,9 +426,16 @@ where
         proxy_port: Option<u16>,
         allowed_destinations: &[AllowedDestination],
     ) -> BrokerResponse {
-        let Some(caller_pid) = self.engines.get(engine_id).map(|engine| engine.caller_pid) else {
+        let Some(engine) = self.engines.get(engine_id) else {
             return error_response("unknown_engine", "engine is not registered");
         };
+        if engine.instances.contains_key(&instance_id) {
+            return error_response(
+                "duplicate_instance_id",
+                &format!("instance `{instance_id}` is already prepared for engine `{engine_id}`"),
+            );
+        }
+        let caller_pid = engine.caller_pid;
         let rules = match compile_rules(
             &app_container_name,
             &instance_id,

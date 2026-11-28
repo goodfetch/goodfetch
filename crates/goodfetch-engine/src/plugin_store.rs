@@ -29,6 +29,7 @@ use std::path::{Component, Path, PathBuf};
 use goodfetch_protocol::browser_cache::{ArtifactId, ArtifactKind, Pinner};
 use goodfetch_protocol::catalog::ProtocolVersion;
 use goodfetch_protocol::formats::{Compatibility, Rule};
+use goodfetch_protocol::plugin::index::SignerIdentity;
 use goodfetch_protocol::plugin::{
     FILE_NAME, MANIFEST_VERSION, ManifestError, PluginKindName, PluginManifest, Runtime,
 };
@@ -52,6 +53,10 @@ pub struct Installed {
     /// `<name>/<version>.digest`; none for a Plugin placed in the store
     /// otherwise, which an Operator policy's pin refuses.
     pub digest: Option<String>,
+    /// The verified signer identity recorded beside the bundle as
+    /// `<name>/<version>.signer` when `plugin add` / `plugin update` verified
+    /// provenance attestation.
+    pub signer: Option<SignerIdentity>,
 }
 
 /// The file beside the bundle `bundle` that records its digest.
@@ -61,17 +66,45 @@ fn digest_file(bundle: &Path) -> PathBuf {
     PathBuf::from(file)
 }
 
-/// Whether `entry`, of a Plugin's folder, records a bundle's digest rather
-/// than holding a version.
-fn is_digest_file(entry: &fs::DirEntry) -> bool {
+/// The file beside the bundle `bundle` that records its verified signer.
+fn signer_file(bundle: &Path) -> PathBuf {
+    let mut file = bundle.as_os_str().to_owned();
+    file.push(".signer");
+    PathBuf::from(file)
+}
+
+/// Whether `entry`, of a Plugin's folder, records bundle metadata (`.digest`
+/// or `.signer`) rather than holding a version folder.
+fn is_metadata_file(entry: &fs::DirEntry) -> bool {
     entry.file_type().is_ok_and(|kind| kind.is_file())
-        && entry.path().extension().is_some_and(|it| it == "digest")
+        && entry
+            .path()
+            .extension()
+            .is_some_and(|it| it == "digest" || it == "signer")
 }
 
 /// The digest recorded beside `bundle`, none when nothing records it.
 fn recorded_digest(name: &str, bundle: &Path) -> Result<Option<String>, StoreError> {
     match fs::read_to_string(digest_file(bundle)) {
         Ok(digest) => Ok(Some(digest.trim().to_owned())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(StoreError::Unreadable {
+            name: name.to_owned(),
+            source,
+        }),
+    }
+}
+
+/// The verified signer recorded beside `bundle`, none when nothing records it.
+fn recorded_signer(name: &str, bundle: &Path) -> Result<Option<SignerIdentity>, StoreError> {
+    match fs::read_to_string(signer_file(bundle)) {
+        Ok(raw) => match serde_json::from_str::<SignerIdentity>(&raw) {
+            Ok(signer) => Ok(Some(signer)),
+            Err(error) => {
+                tracing::warn!(plugin = name, %error, "ignoring unreadable Plugin signer record");
+                Ok(None)
+            }
+        },
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(source) => Err(StoreError::Unreadable {
             name: name.to_owned(),
@@ -431,7 +464,21 @@ impl PluginStore {
             bundle,
             manifest,
             digest: Some(digest.to_owned()),
+            signer: None,
         })
+    }
+
+    /// Persists the verified [`SignerIdentity`] beside an installed `bundle`
+    /// so runtime revocation enforcement knows the signer even when the Plugin
+    /// is later delisted from the index (ADR 0033, issue 911).
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS I/O error if writing `<bundle>.signer` fails.
+    pub fn record_signer(&self, bundle: &Path, signer: &SignerIdentity) -> io::Result<()> {
+        let _ = self;
+        let json = serde_json::to_vec(signer).map_err(io::Error::other)?;
+        fs::write(signer_file(bundle), json)
     }
 
     /// Replaces the currently installed version of `name` with the bundle
@@ -451,7 +498,11 @@ impl PluginStore {
     ) -> Result<Installed, StoreError> {
         let manifest = validate_staged(name, staged)?;
         self.check_scheme_conflict(name, &manifest)?;
-        let previous = self.installed(name).ok();
+        let previous = match self.installed(name) {
+            Ok(old) => Some(old),
+            Err(StoreError::NotInstalled(_)) => None,
+            Err(error) => return Err(error),
+        };
         let unreadable = |source| StoreError::Unreadable {
             name: name.to_owned(),
             source,
@@ -475,6 +526,7 @@ impl PluginStore {
                 let _ = fs::rename(&backup, &bundle);
                 return Err(unreadable(error));
             }
+            let _ = fs::remove_file(signer_file(&bundle));
             drop(backup_dir);
         } else {
             fs::write(&recorded, digest).map_err(unreadable)?;
@@ -485,12 +537,14 @@ impl PluginStore {
             if let Some(old) = previous {
                 let _ = fs::remove_dir_all(&old.bundle);
                 let _ = fs::remove_file(digest_file(&old.bundle));
+                let _ = fs::remove_file(signer_file(&old.bundle));
             }
         }
         Ok(Installed {
             bundle,
             manifest,
             digest: Some(digest.to_owned()),
+            signer: None,
         })
     }
 
@@ -530,7 +584,7 @@ impl PluginStore {
         let versions = match fs::read_dir(&folder) {
             Ok(entries) => entries
                 .filter_map(|entry| match entry {
-                    Ok(entry) if is_digest_file(&entry) => None,
+                    Ok(entry) if is_metadata_file(&entry) => None,
                     entry => Some(entry.map(|entry| entry.path())),
                 })
                 .collect::<Result<Vec<_>, _>>()
@@ -553,10 +607,12 @@ impl PluginStore {
             });
         }
         let digest = recorded_digest(name, &bundle)?;
+        let signer = recorded_signer(name, &bundle)?;
         Ok(Installed {
             bundle,
             manifest,
             digest,
+            signer,
         })
     }
 }

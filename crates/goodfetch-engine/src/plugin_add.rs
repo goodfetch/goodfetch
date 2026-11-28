@@ -407,29 +407,15 @@ pub async fn add_checked(
         None => None,
     };
     let pinned = pinned_signer.is_some();
-    let held = {
-        let (store, name) = (store.clone(), name.clone());
-        blocking.run(move || store.installed(&name)).await
-    };
-    match held {
-        Ok(held) if pinned => {
-            let signer = pinned_signer.flatten().and_then(|recorded| {
-                provenance
-                    .index
-                    .and_then(|idx| idx.entry(&name))
-                    .filter(|entry| entry.signer.to_string() == recorded)
-                    .map(|entry| entry.signer.clone())
-            });
-            return Ok(added(held, digest, lockfile, signer));
-        }
-        Ok(held) => return Err(installed(&name, &held.manifest.version)),
-        Err(StoreError::NotInstalled(_) | StoreError::Versions { versions: 0, .. }) => {}
-        Err(error) => {
-            return Err(CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!("the Plugin store cannot be read: {error}"),
-            ));
-        }
+    if let Some(existing) = check_existing_install(
+        blocking,
+        store,
+        (&name, &digest, lockfile),
+        (pinned, pinned_signer.flatten(), provenance.index),
+    )
+    .await?
+    {
+        return Ok(existing);
     }
     let verified_signer =
         check_provenance(reference, &name, &digest, provenance, fetching, store).await?;
@@ -463,6 +449,14 @@ pub async fn add_checked(
         .commit(blocking, store)
         .await
         .map_err(|error| refusal(error, reference, store))?;
+    persist_verified_signer(
+        blocking,
+        store,
+        &name,
+        &held.bundle,
+        verified_signer.as_ref(),
+    )
+    .await;
     if !pinned {
         pins.lock(LockedPlugin {
             name: name.clone(),
@@ -479,6 +473,56 @@ pub async fn add_checked(
             .map_err(|error| unwritten(&error, lockfile, &name))?;
     }
     Ok(added(held, digest, lockfile, verified_signer))
+}
+
+/// Checks whether `name` is already in `store`: returns `Ok(Some(_))` when
+/// pinned to the same digest, `Err(plugin_installed)` when unpinned, or
+/// `Ok(None)` when absent.
+async fn check_existing_install(
+    blocking: &BlockingThreads,
+    store: &PluginStore,
+    (name, digest, lockfile): (&str, &str, &Path),
+    (pinned, recorded_signer, index): (bool, Option<String>, Option<&PluginIndex>),
+) -> Result<Option<PluginAdded>, CallError> {
+    let (store, owned_name) = (store.clone(), name.to_owned());
+    match blocking.run(move || store.installed(&owned_name)).await {
+        Ok(held) if pinned => {
+            let signer = recorded_signer.and_then(|recorded| {
+                index
+                    .and_then(|idx| idx.entry(name))
+                    .filter(|entry| entry.signer.to_string() == recorded)
+                    .map(|entry| entry.signer.clone())
+            });
+            Ok(Some(added(held, digest.to_owned(), lockfile, signer)))
+        }
+        Ok(held) => Err(installed(name, &held.manifest.version)),
+        Err(StoreError::NotInstalled(_) | StoreError::Versions { versions: 0, .. }) => Ok(None),
+        Err(error) => Err(CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!("the Plugin store cannot be read: {error}"),
+        )),
+    }
+}
+
+/// Persists `signer` beside `bundle` in `store` when provenance verification
+/// produced a verified [`SignerIdentity`].
+pub(crate) async fn persist_verified_signer(
+    blocking: &BlockingThreads,
+    store: &PluginStore,
+    name: &str,
+    bundle: &Path,
+    signer: Option<&SignerIdentity>,
+) {
+    let Some(signer) = signer.cloned() else {
+        return;
+    };
+    let (store_clone, bundle) = (store.clone(), bundle.to_owned());
+    if let Err(error) = blocking
+        .run(move || store_clone.record_signer(&bundle, &signer))
+        .await
+    {
+        tracing::warn!(plugin = %name, %error, "could not persist Plugin signer record");
+    }
 }
 
 /// Fetches provenance attestations for `reference`, translating transport and

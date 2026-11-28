@@ -561,6 +561,63 @@ fn broker_adds_refusing_filters_first_and_holds_until_job_object_is_empty() {
     )));
 }
 
+/// A second caller authenticating with an already-registered `engine_id` is
+/// refused (`duplicate_engine_id`), and preparing a duplicate `instance_id` on
+/// an engine is refused (`duplicate_instance_id`) without leaking handles or
+/// WFP filters.
+///
+/// Covers: story:7-112
+#[test]
+fn broker_rejects_duplicate_engine_id_and_duplicate_instance_id() {
+    let h = Harness::new([0x79; 32]);
+    let mut broker = h.spawn_broker();
+    broker.start_and_reconcile_orphans().unwrap();
+    h.auth(&mut broker, 2001, "daemon-1");
+
+    // Second caller trying to adopt `daemon-1` is refused.
+    let hijack = broker.handle_request(
+        2002,
+        None,
+        BrokerRequest::Authenticate {
+            engine_id: "daemon-1".to_owned(),
+            attestation: h.att.clone(),
+        },
+    );
+    assert!(
+        matches!(hijack, BrokerResponse::Error { ref code, .. } if code == "duplicate_engine_id"),
+        "expected duplicate_engine_id, got {hijack:?}"
+    );
+
+    let filters = prepare_proxy(
+        &mut broker,
+        2001,
+        "daemon-1",
+        "inst-dup",
+        "goodfetch.plugin.dup.1",
+        101,
+        45011,
+    );
+    let count_before = h.wfp.filter_count();
+    let dup = broker.handle_request(
+        2001,
+        Some("daemon-1"),
+        BrokerRequest::PrepareInstance {
+            instance_id: "inst-dup".to_owned(),
+            app_container_name: "goodfetch.plugin.dup.2".to_owned(),
+            job_handle: 102,
+            network_level: NetworkLevel::ProxyTcp,
+            proxy_port: Some(45012),
+            allowed_destinations: Vec::new(),
+        },
+    );
+    assert!(
+        matches!(dup, BrokerResponse::Error { ref code, .. } if code == "duplicate_instance_id"),
+        "expected duplicate_instance_id, got {dup:?}"
+    );
+    assert_eq!(h.wfp.filter_count(), count_before);
+    assert_eq!(filters.len(), count_before);
+}
+
 /// When an engine exits, the broker terminates THAT engine's instances' Job
 /// Objects itself and removes only their filters, leaving separate Daemon and
 /// Attached engines' instances untouched.

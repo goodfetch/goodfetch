@@ -254,25 +254,18 @@ impl HookPageCallBack {
     async fn set_cookie(&self, params: Value) -> Result<Value, CallError> {
         let name = required_str(&params, "name", "page.set_cookie")?;
         let value = required_str(&params, "value", "page.set_cookie")?;
-        let url = params
-            .get("url")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| {
-                (self.current_url.scheme() == "http" || self.current_url.scheme() == "https")
-                    .then(|| self.current_url.to_string())
-            });
-        let domain = params
-            .get("domain")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let (url, domain) = validate_cookie_scope(
+            &self.current_url,
+            params.get("url").and_then(Value::as_str),
+            params.get("domain").and_then(Value::as_str),
+        )?;
         let path = params
             .get("path")
             .and_then(Value::as_str)
             .map(str::to_owned);
         self.page
             .driver
-            .set_cookie(name, value, url, domain, path, "page.set_cookie")
+            .set_cookie(name, value, Some(url), domain, path, "page.set_cookie")
             .await?;
         Ok(json!({}))
     }
@@ -351,4 +344,127 @@ fn required_str(params: &Value, field: &str, method: &str) -> Result<String, Cal
 
 fn call_back_refused(message: &str) -> CallError {
     CallError::new(&PLUGIN_CALL_BACK_REFUSED, message, &())
+}
+
+/// Validates that `page.set_cookie`'s target `url` and `domain` stay within the
+/// current page's `http`/`https` host (or registrable domain for `domain`),
+/// preventing a Hook on an unauthenticated page from injecting cookies onto
+/// another origin or domain in the browser context.
+fn validate_cookie_scope(
+    current_url: &Url,
+    requested_url: Option<&str>,
+    requested_domain: Option<&str>,
+) -> Result<(String, Option<String>), CallError> {
+    if !matches!(current_url.scheme(), "http" | "https") {
+        return Err(call_back_refused(&format!(
+            "`page.set_cookie` requires an `http` or `https` current page URL, not `{}`",
+            current_url.scheme()
+        )));
+    }
+    let Some(current_host) = current_url.host_str() else {
+        return Err(call_back_refused(
+            "`page.set_cookie` requires a current page URL with a host",
+        ));
+    };
+    let effective_url = match requested_url {
+        Some(raw) => {
+            let parsed = Url::parse(raw).map_err(|_| {
+                call_back_refused(&format!(
+                    "`page.set_cookie` refused invalid cookie URL `{raw}`"
+                ))
+            })?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return Err(call_back_refused(&format!(
+                    "`page.set_cookie` refused non-http(s) cookie URL `{raw}`"
+                )));
+            }
+            let Some(target_host) = parsed.host_str() else {
+                return Err(call_back_refused(&format!(
+                    "`page.set_cookie` refused cookie URL `{raw}` without a host"
+                )));
+            };
+            if !target_host.eq_ignore_ascii_case(current_host) {
+                return Err(call_back_refused(&format!(
+                    "`page.set_cookie` refused cross-host URL `{raw}` from page host `{current_host}`"
+                )));
+            }
+            parsed.to_string()
+        }
+        None => current_url.to_string(),
+    };
+    let effective_domain = match requested_domain {
+        Some(raw) => {
+            let bare = raw.strip_prefix('.').unwrap_or(raw);
+            if bare.is_empty() || !cookie_domain_matches_host(bare, current_host) {
+                return Err(call_back_refused(&format!(
+                    "`page.set_cookie` refused cross-domain cookie `{raw}` from page host `{current_host}`"
+                )));
+            }
+            Some(raw.to_owned())
+        }
+        None => None,
+    };
+    Ok((effective_url, effective_domain))
+}
+
+/// Returns `true` when `cookie_domain` (without leading `.`) is either an exact
+/// match for `current_host` or a non-public-suffix parent domain of
+/// `current_host` sharing its registrable domain.
+fn cookie_domain_matches_host(cookie_domain: &str, current_host: &str) -> bool {
+    let cookie_lower = cookie_domain.to_ascii_lowercase();
+    let host_lower = current_host.to_ascii_lowercase();
+    if cookie_lower == host_lower {
+        return true;
+    }
+    let Some(prefix) = host_lower.strip_suffix(&cookie_lower) else {
+        return false;
+    };
+    if !prefix.ends_with('.') {
+        return false;
+    }
+    match (
+        psl::domain(host_lower.as_bytes()),
+        psl::domain(cookie_lower.as_bytes()),
+    ) {
+        (Some(host_reg), Some(cookie_reg)) => host_reg.as_bytes() == cookie_reg.as_bytes(),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_cookie_scope_allows_same_host_and_registrable_parent_and_refuses_cross_domain() {
+        let current = Url::parse("https://www.shop.example.com/checkout").unwrap();
+        assert!(validate_cookie_scope(&current, None, None).is_ok());
+        assert!(
+            validate_cookie_scope(&current, Some("https://www.shop.example.com/cart"), None)
+                .is_ok()
+        );
+        assert!(validate_cookie_scope(&current, None, Some(".example.com")).is_ok());
+        assert!(validate_cookie_scope(&current, None, Some("www.shop.example.com")).is_ok());
+
+        for (url, domain) in [
+            (Some("https://bank.example.org/"), None),
+            (Some("https://other.example.com/"), None),
+            (Some("file:///etc/passwd"), None),
+            (None, Some("bank.example.org")),
+            (None, Some(".com")),
+            (None, Some("notshop.example.com")),
+        ] {
+            let err = validate_cookie_scope(&current, url, domain).unwrap_err();
+            assert_eq!(
+                err.code(),
+                PLUGIN_CALL_BACK_REFUSED.name,
+                "{url:?} {domain:?}"
+            );
+        }
+
+        let blank = Url::parse("about:blank").unwrap();
+        let err =
+            validate_cookie_scope(&blank, Some("https://bank.example.org/"), None).unwrap_err();
+        assert_eq!(err.code(), PLUGIN_CALL_BACK_REFUSED.name);
+    }
 }

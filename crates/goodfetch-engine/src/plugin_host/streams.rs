@@ -12,8 +12,8 @@
 )]
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use goodfetch_protocol::jsonrpc::RequestId;
 use goodfetch_protocol::plugin::net::{
@@ -41,9 +41,6 @@ pub(super) const INITIAL_CREDITS: u64 = 64 * 1024;
 /// (Base64-encoded stays comfortably below `MAX_MESSAGE_BYTES`).
 const CHUNK_BYTES: usize = 16 * 1024;
 
-/// Bounded per-stream channel capacity for Plugin -> Engine write chunks.
-const WRITE_QUEUE: usize = 16;
-
 /// Bounded channel capacity for outbound stream events to the instance loop.
 pub(super) const STREAM_EVENTS: usize = 64;
 
@@ -59,20 +56,24 @@ pub(super) enum StreamEvent {
     },
     /// Outbound `net.stream.data` line to write to the Plugin's stdin.
     Frame(Vec<u8>),
-    /// Outbound `net.stream.credits` line after the writer flushed `bytes`.
-    CreditsReturned {
-        stream_id: String,
-        bytes: u64,
-        frame: Vec<u8>,
-    },
     /// Outbound `net.stream.close` line after the stream ended.
     Closed { stream_id: String, frame: Vec<u8> },
 }
 
 /// One active `net.connect` stream owned by a Plugin instance.
 struct ActiveStream {
-    /// Writes opaque chunks from the Plugin to the TCP socket's write task.
-    writes: mpsc::Sender<Vec<u8>>,
+    /// Coalesced Plugin -> Engine write buffer, strictly bounded in length by
+    /// `INITIAL_CREDITS` (the Plugin's send credit window).
+    write_buf: Arc<Mutex<Vec<u8>>>,
+    /// Wakes the TCP writer task when new bytes are pushed into `write_buf`.
+    write_notify: Arc<Notify>,
+    /// Bytes flushed by `run_writer` awaiting a coalesced `net.stream.credits`
+    /// return from the actor loop (breaks the writer -> outbound channel cycle).
+    pending_return_credits: Arc<AtomicU64>,
+    /// Ensures at most one terminal `net.stream.close` frame is emitted even
+    /// when `on_data` closes the stream on `credits_exceeded` while `run_reader`
+    /// exits.
+    close_sent: Arc<AtomicBool>,
     /// Remaining write credits the Plugin is permitted to send to the engine.
     plugin_send_credits: u64,
     /// Shared credit counter granted by the Plugin for Engine -> Plugin reads.
@@ -88,6 +89,10 @@ pub(super) struct StreamRegistry {
     next_id: u64,
     streams: BTreeMap<String, ActiveStream>,
     outbound: mpsc::Sender<StreamEvent>,
+    /// Coalesced notification fired by any stream's `run_writer` after flushing
+    /// bytes so the actor loop emits `net.stream.credits` without blocking the
+    /// writer task on `outbound`.
+    credits_notify: Arc<Notify>,
 }
 
 impl StreamRegistry {
@@ -97,12 +102,34 @@ impl StreamRegistry {
             next_id: 0,
             streams: BTreeMap::new(),
             outbound,
+            credits_notify: Arc::new(Notify::new()),
         }
     }
 
     /// Sender handle for spawned `net.connect` tasks.
     pub(super) fn sender(&self) -> mpsc::Sender<StreamEvent> {
         self.outbound.clone()
+    }
+
+    /// Shared notifier woken whenever any writer task flushes bytes and has
+    /// return credits ready to drain.
+    pub(super) fn credits_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.credits_notify)
+    }
+
+    /// Drains all flushed write credits across active streams, replenishes
+    /// `plugin_send_credits`, and returns the `net.stream.credits` wire frames
+    /// to write to the Plugin's stdin.
+    pub(super) fn drain_returned_credits(&mut self) -> Vec<Vec<u8>> {
+        let mut frames = Vec::new();
+        for (stream_id, stream) in &mut self.streams {
+            let returned = stream.pending_return_credits.swap(0, Ordering::AcqRel);
+            if returned > 0 {
+                stream.plugin_send_credits = stream.plugin_send_credits.saturating_add(returned);
+                frames.push(credits_frame(stream_id, returned));
+            }
+        }
+        frames
     }
 
     /// Registers a newly connected TCP stream bound to `lease_token` (child of
@@ -127,7 +154,10 @@ impl StreamRegistry {
         let stream_id = format!("s-{}", self.next_id);
         let destination = format_destination(host, port);
         let cancel = lease_token.child_token();
-        let (write_tx, write_rx) = mpsc::channel::<Vec<u8>>(WRITE_QUEUE);
+        let write_buf = Arc::new(Mutex::new(Vec::new()));
+        let write_notify = Arc::new(Notify::new());
+        let pending_return_credits = Arc::new(AtomicU64::new(0));
+        let close_sent = Arc::new(AtomicBool::new(false));
         let engine_send_credits = Arc::new(AtomicU64::new(INITIAL_CREDITS));
         let read_credits_notify = Arc::new(Notify::new());
 
@@ -136,16 +166,19 @@ impl StreamRegistry {
         let started = clock.now();
 
         let write_cancel = cancel.clone();
-        let write_outbound = self.outbound.clone();
-        let write_id = stream_id.clone();
+        let tx_buf = Arc::clone(&write_buf);
+        let tx_notify = Arc::clone(&write_notify);
+        let writer_pending_credits = Arc::clone(&pending_return_credits);
+        let writer_credits_notify = Arc::clone(&self.credits_notify);
         let write_bytes = Arc::clone(&total_bytes);
         owner.spawn(async move {
             run_writer(
                 writer,
-                write_rx,
+                tx_buf,
+                tx_notify,
                 write_cancel,
-                write_outbound,
-                write_id,
+                writer_pending_credits,
+                writer_credits_notify,
                 write_bytes,
             )
             .await;
@@ -156,6 +189,7 @@ impl StreamRegistry {
         let read_id = stream_id.clone();
         let read_credits = Arc::clone(&engine_send_credits);
         let read_notify = Arc::clone(&read_credits_notify);
+        let read_close_sent = Arc::clone(&close_sent);
         let read_bytes = Arc::clone(&total_bytes);
         owner.spawn(async move {
             run_reader(
@@ -166,6 +200,7 @@ impl StreamRegistry {
                 read_id,
                 read_credits,
                 read_notify,
+                read_close_sent,
                 read_bytes,
                 StreamCloseContext {
                     plugin,
@@ -181,7 +216,10 @@ impl StreamRegistry {
         self.streams.insert(
             stream_id.clone(),
             ActiveStream {
-                writes: write_tx,
+                write_buf,
+                write_notify,
+                pending_return_credits,
+                close_sent,
                 plugin_send_credits: INITIAL_CREDITS,
                 engine_send_credits,
                 read_credits_notify,
@@ -191,40 +229,44 @@ impl StreamRegistry {
         stream_id
     }
 
-    /// Handles a `net.stream.data` notification from the Plugin.
-    pub(super) async fn on_data(&mut self, params: NetStreamDataParams) {
-        let Some(stream) = self.streams.get_mut(&params.stream_id) else {
-            return;
-        };
+    /// Handles a `net.stream.data` notification from the Plugin without
+    /// blocking the actor loop. Returns a `net.stream.close` frame to write
+    /// immediately if the Plugin exceeded its credit window.
+    pub(super) fn on_data(&mut self, params: NetStreamDataParams) -> Option<Vec<u8>> {
+        let stream = self.streams.get_mut(&params.stream_id)?;
         let bytes = params.data.into_bytes();
+        if bytes.is_empty() {
+            return None;
+        }
         let len = bytes.len() as u64;
         if len > stream.plugin_send_credits {
+            let emit = !stream.close_sent.swap(true, Ordering::AcqRel);
             stream.cancel.cancel();
             self.streams.remove(&params.stream_id);
-            let frame = close_frame(&params.stream_id, Some("credits_exceeded"));
-            let _ = self.outbound.try_send(StreamEvent::Closed {
-                stream_id: params.stream_id,
-                frame,
-            });
-            return;
+            return emit.then(|| close_frame(&params.stream_id, Some("credits_exceeded")));
         }
         stream.plugin_send_credits -= len;
-        let writes = stream.writes.clone();
-        let cancel = stream.cancel.clone();
-        let sent = cancel.run_until_cancelled(writes.send(bytes)).await;
-        if matches!(sent, Some(Err(_))) {
-            cancel.cancel();
-            self.streams.remove(&params.stream_id);
+        {
+            let mut guard = stream
+                .write_buf
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.extend_from_slice(&bytes);
         }
+        stream.write_notify.notify_one();
+        None
     }
 
     /// Handles a `net.stream.credits` notification from the Plugin, granting
-    /// additional bytes the engine may send on `net.stream.data`.
+    /// additional bytes the engine may send on `net.stream.data` (saturating
+    /// at `u64::MAX` so untrusted credit grants cannot wrap).
     pub(super) fn on_credits(&mut self, params: &NetStreamCreditsParams) {
         if let Some(stream) = self.streams.get(&params.stream_id) {
-            stream
-                .engine_send_credits
-                .fetch_add(params.bytes, Ordering::Relaxed);
+            let _ = stream.engine_send_credits.try_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |current| Some(current.saturating_add(params.bytes)),
+            );
             stream.read_credits_notify.notify_one();
         }
     }
@@ -233,13 +275,6 @@ impl StreamRegistry {
     pub(super) fn on_close(&mut self, params: &NetStreamCloseParams) {
         if let Some(stream) = self.streams.remove(&params.stream_id) {
             stream.cancel.cancel();
-        }
-    }
-
-    /// Replenishes `plugin_send_credits` after the writer task flushed bytes.
-    pub(super) fn credit_returned(&mut self, stream_id: &str, bytes: u64) {
-        if let Some(stream) = self.streams.get_mut(stream_id) {
-            stream.plugin_send_credits = stream.plugin_send_credits.saturating_add(bytes);
         }
     }
 
@@ -266,33 +301,40 @@ struct StreamCloseContext {
 
 async fn run_writer(
     mut writer: tokio::net::tcp::OwnedWriteHalf,
-    mut rx: mpsc::Receiver<Vec<u8>>,
+    write_buf: Arc<Mutex<Vec<u8>>>,
+    write_notify: Arc<Notify>,
     cancel: CancellationToken,
-    outbound: mpsc::Sender<StreamEvent>,
-    stream_id: String,
+    pending_return_credits: Arc<AtomicU64>,
+    credits_notify: Arc<Notify>,
     total_bytes: Arc<AtomicU64>,
 ) {
     loop {
-        let next = cancel.run_until_cancelled(rx.recv()).await;
-        let Some(Some(chunk)) = next else {
-            break;
+        let chunk = {
+            let mut guard = write_buf
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_empty() {
+                None
+            } else {
+                Some(std::mem::take(&mut *guard))
+            }
+        };
+        let Some(chunk) = chunk else {
+            if cancel
+                .run_until_cancelled(write_notify.notified())
+                .await
+                .is_none()
+            {
+                break;
+            }
+            continue;
         };
         let len = chunk.len() as u64;
         let written = cancel.run_until_cancelled(writer.write_all(&chunk)).await;
         if let Some(Ok(())) = written {
             total_bytes.fetch_add(len, Ordering::Relaxed);
-            let frame = credits_frame(&stream_id, len);
-            if outbound
-                .send(StreamEvent::CreditsReturned {
-                    stream_id: stream_id.clone(),
-                    bytes: len,
-                    frame,
-                })
-                .await
-                .is_err()
-            {
-                break;
-            }
+            pending_return_credits.fetch_add(len, Ordering::AcqRel);
+            credits_notify.notify_one();
         } else {
             cancel.cancel();
             break;
@@ -313,6 +355,7 @@ async fn run_reader(
     stream_id: String,
     credits: Arc<AtomicU64>,
     notify: Arc<Notify>,
+    close_sent: Arc<AtomicBool>,
     total_bytes: Arc<AtomicU64>,
     ctx: StreamCloseContext,
 ) {
@@ -371,13 +414,15 @@ async fn run_reader(
     };
 
     cancel.cancel();
-    let frame = close_frame(&stream_id, reason);
-    let _ = outbound
-        .send(StreamEvent::Closed {
-            stream_id: stream_id.clone(),
-            frame,
-        })
-        .await;
+    if !close_sent.swap(true, Ordering::AcqRel) {
+        let frame = close_frame(&stream_id, reason);
+        let _ = outbound
+            .send(StreamEvent::Closed {
+                stream_id: stream_id.clone(),
+                frame,
+            })
+            .await;
+    }
 
     if let Some(accountant) = ctx.accountant {
         let elapsed = ctx.clock.now().saturating_duration_since(ctx.started);

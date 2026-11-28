@@ -922,6 +922,182 @@ fn net_connect_stream_carries_frames_under_credits_closes_with_lease_and_records
     });
 }
 
+/// Sending many small `net.stream.data` frames while the upstream server
+/// simultaneously streams replies back (saturating `stream_events`) must never
+/// deadlock the `PluginInstance` actor loop (ADR 0033).
+///
+/// Covers: story:7-55
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercises full in-memory net.connect bidirectional frame burst without deadlocking"
+)]
+#[test]
+fn net_connect_many_small_bidirectional_frames_never_deadlock_instance_loop() {
+    let runtime = goodfetch_test_support::runtime();
+    runtime.block_on(async {
+        const FRAMES: usize = 128;
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let clock = Clock::system();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = listener.local_addr().unwrap();
+        owner.spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut remaining = FRAMES * 8;
+                let mut buf = [0_u8; 64];
+                while remaining > 0 {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            remaining = remaining.saturating_sub(n);
+                            if sock.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let endpoint_url = format!("http://{upstream_addr}/");
+        let settings = run_settings(json!({
+            "plugins": { PLUGIN: { "settings": { "api": endpoint_url } } }
+        }));
+        let fetch = Arc::new(plugin_fetch(&settings));
+        let manifest = PluginManifest::read(
+            json!({
+                "manifest_version": "0.1",
+                "name": PLUGIN,
+                "version": "1.0.0",
+                "kinds": ["proxy"],
+                "protocol": { "min": "0.1", "max": "0.1" },
+                "entrypoint": "plugin",
+                "network_level": "none",
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+
+        let (instance, mut peer) = PluginInstance::start_in_memory(
+            &owner,
+            InMemoryPlugin {
+                manifest,
+                product: Product::Collie,
+                fetch,
+                clock,
+                spend: None,
+            },
+            Scope::Task(None),
+        );
+
+        let mut from_engine = BufReader::new(peer.from_engine).lines();
+        answer_in_memory_hello(&mut from_engine, &mut peer.to_engine, "proxy").await;
+
+        let call_instance = instance.clone();
+        let (call_done_tx, call_done_rx) = tokio::sync::oneshot::channel();
+        owner.spawn(async move {
+            let outcome = call_instance
+                .call_under(
+                    "proxy.acquire",
+                    &json!({}),
+                    CallOptions {
+                        deadline: Some(Deadline::given(
+                            &TIMEOUT_PLUGIN,
+                            5_000,
+                            SettingsLayer::Default,
+                        )),
+                        ..CallOptions::default()
+                    },
+                )
+                .await;
+            let _ = call_done_tx.send(outcome);
+        });
+
+        let call_msg: Value =
+            serde_json::from_str(&from_engine.next_line().await.unwrap().unwrap()).unwrap();
+        let call_id = call_msg["id"].clone();
+
+        let connect_req = json!({
+            "jsonrpc": "2.0",
+            "id": 901,
+            "method": "net.connect",
+            "params": {
+                "call_id": call_id,
+                "host": "127.0.0.1",
+                "port": upstream_addr.port(),
+            }
+        });
+        peer.to_engine
+            .write_all(format!("{connect_req}\n").as_bytes())
+            .await
+            .unwrap();
+        let connect_reply: Value =
+            serde_json::from_str(&from_engine.next_line().await.unwrap().unwrap()).unwrap();
+        let stream_id = connect_reply["result"]["stream_id"]
+            .as_str()
+            .expect("net.connect must return stream_id")
+            .to_owned();
+
+        // Blast 128 small frames back-to-back without waiting for intermediate
+        // engine replies; previously deadlocked at >16 frames when
+        // `stream_events` / `WRITE_QUEUE` cycled.
+        let payload = goodfetch_protocol::plugin::net::NetFetchBody::new(b"01234567".to_vec());
+        let mut batch = String::new();
+        for _ in 0..FRAMES {
+            let notif = json!({
+                "jsonrpc": "2.0",
+                "method": "net.stream.data",
+                "params": {
+                    "stream_id": stream_id,
+                    "data": payload,
+                }
+            });
+            batch.push_str(&notif.to_string());
+            batch.push('\n');
+        }
+        peer.to_engine.write_all(batch.as_bytes()).await.unwrap();
+
+        let mut echoed = 0_usize;
+        let mut credits_returned = 0_u64;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while echoed < FRAMES * 8 {
+                let line = from_engine.next_line().await.unwrap().unwrap();
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                match msg["method"].as_str() {
+                    Some("net.stream.data") => {
+                        let body: goodfetch_protocol::plugin::net::NetFetchBody =
+                            serde_json::from_value(msg["params"]["data"].clone()).unwrap();
+                        echoed += body.into_bytes().len();
+                    }
+                    Some("net.stream.credits") => {
+                        credits_returned += msg["params"]["bytes"].as_u64().unwrap_or(0);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("bidirectional small-frame traffic must complete without deadlocking");
+
+        assert_eq!(echoed, FRAMES * 8);
+        assert!(credits_returned > 0);
+
+        let reply = json!({
+            "jsonrpc": "2.0",
+            "id": call_id,
+            "result": { "ok": true }
+        });
+        peer.to_engine
+            .write_all(format!("{reply}\n").as_bytes())
+            .await
+            .unwrap();
+        let _ = call_done_rx.await.unwrap();
+        instance.stop().await;
+        owner.stop().await;
+    });
+}
+
 /// Hooks and Extractors may declare only `none` and are always refused
 /// `net.connect` with `plugin_call_back_refused`.
 ///

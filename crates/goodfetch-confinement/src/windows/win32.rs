@@ -145,7 +145,11 @@ impl AppContainerProfile {
     fn create_unique() -> Result<Self, ConfineError> {
         let seq = INSTANCE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let name = format!("goodfetch.plugin.{}.{seq}", std::process::id());
-        let name_wide = to_wide_nul(OsStr::new(&name));
+        Self::create_named(&name)
+    }
+
+    fn create_named(name: &str) -> Result<Self, ConfineError> {
+        let name_wide = to_wide_nul(OsStr::new(name));
         let display = to_wide_nul(OsStr::new("Goodfetch Plugin"));
         let desc = to_wide_nul(OsStr::new("Goodfetch confined Plugin instance"));
         let mut sid: PSID = ptr::null_mut();
@@ -191,25 +195,6 @@ impl AppContainerProfile {
             name_wide,
             sid,
             owned_profile: true,
-        })
-    }
-
-    fn open_existing(name: &str) -> Result<Self, ConfineError> {
-        let name_wide = to_wide_nul(OsStr::new(name));
-        let mut sid: PSID = ptr::null_mut();
-        // SAFETY: `name_wide` is NUL-terminated.
-        let hr =
-            unsafe { DeriveAppContainerSidFromAppContainerName(name_wide.as_ptr(), &raw mut sid) };
-        if hr < 0 || sid.is_null() {
-            return Err(ConfineError::Unavailable(format!(
-                "DeriveAppContainerSidFromAppContainerName failed: HRESULT 0x{:08x}",
-                hr.cast_unsigned()
-            )));
-        }
-        Ok(Self {
-            name_wide,
-            sid,
-            owned_profile: false,
         })
     }
 
@@ -1015,7 +1000,7 @@ pub(super) fn run_confined(spec: &ProcessSpec<'_>) -> Result<i32, ConfineError> 
     let folder = std::fs::canonicalize(spec.folder).map_err(ConfineError::Folder)?;
 
     let profile = match spec.broker_grant {
-        Some(grant) => AppContainerProfile::open_existing(&grant.app_container_name)?,
+        Some(grant) => AppContainerProfile::create_named(&grant.app_container_name)?,
         None => AppContainerProfile::create_unique()?,
     };
     let mut grants = AclGrants::new(profile.sid());
@@ -1094,7 +1079,8 @@ pub(super) fn run_confined(spec: &ProcessSpec<'_>) -> Result<i32, ConfineError> 
 /// persistent WFP filters before child start and releases them on drop once
 /// the Job Object is empty.
 struct BrokerLease {
-    file: std::fs::File,
+    writer: std::fs::File,
+    reader: std::io::BufReader<std::fs::File>,
     instance_id: String,
 }
 
@@ -1107,6 +1093,11 @@ impl BrokerLease {
         use std::io::{BufRead as _, BufReader, Write as _};
         use std::os::windows::io::FromRawHandle as _;
 
+        let Some(attestation) = &grant.attestation else {
+            return Err(ConfineError::Unavailable(
+                "filter broker requires a Goodfetch release provenance attestation".to_owned(),
+            ));
+        };
         let pipe_name = grant.pipe_name.as_deref().unwrap_or(DEFAULT_PIPE_NAME);
         let wide = to_wide_nul(OsStr::new(pipe_name));
         // SAFETY: opens the broker's named pipe for read/write IPC.
@@ -1128,37 +1119,35 @@ impl BrokerLease {
             )));
         }
         // SAFETY: `handle` is an exclusive valid Win32 file handle.
-        let mut file = unsafe { std::fs::File::from_raw_handle(handle.cast()) };
-        let instance_id = format!(
-            "inst-{}-{}",
-            std::process::id(),
-            INSTANCE_COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
-        if let Some(attestation) = &grant.attestation {
-            let auth = BrokerRequest::Authenticate {
-                engine_id: format!("shim-{}", std::process::id()),
-                attestation: attestation.clone(),
-            };
-            let line = serde_json::to_string(&auth)
-                .map_err(|error| ConfineError::Confine(error.to_string()))?;
-            writeln!(file, "{line}")
-                .map_err(|error| ConfineError::Unavailable(error.to_string()))?;
-            let mut reply_line = String::new();
-            BufReader::new(&file)
-                .read_line(&mut reply_line)
-                .map_err(|error| ConfineError::Unavailable(error.to_string()))?;
-            match serde_json::from_str::<BrokerResponse>(&reply_line) {
-                Ok(BrokerResponse::Authenticated { .. }) => {}
-                Ok(BrokerResponse::Error { code, message }) => {
-                    return Err(ConfineError::Unavailable(format!(
-                        "filter broker refused authentication ({code}): {message}"
-                    )));
-                }
-                _ => {
-                    return Err(ConfineError::Unavailable(
-                        "filter broker returned unexpected authentication reply".to_owned(),
-                    ));
-                }
+        let mut writer = unsafe { std::fs::File::from_raw_handle(handle.cast()) };
+        let read_half = writer
+            .try_clone()
+            .map_err(|error| ConfineError::Unavailable(error.to_string()))?;
+        let mut reader = BufReader::new(read_half);
+        let seq = INSTANCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let instance_id = format!("inst-{}-{seq}", std::process::id());
+        let auth = BrokerRequest::Authenticate {
+            engine_id: format!("shim-{}-{seq}", std::process::id()),
+            attestation: attestation.clone(),
+        };
+        let line = serde_json::to_string(&auth)
+            .map_err(|error| ConfineError::Confine(error.to_string()))?;
+        writeln!(writer, "{line}").map_err(|error| ConfineError::Unavailable(error.to_string()))?;
+        let mut reply_line = String::new();
+        reader
+            .read_line(&mut reply_line)
+            .map_err(|error| ConfineError::Unavailable(error.to_string()))?;
+        match serde_json::from_str::<BrokerResponse>(&reply_line) {
+            Ok(BrokerResponse::Authenticated { .. }) => {}
+            Ok(BrokerResponse::Error { code, message }) => {
+                return Err(ConfineError::Unavailable(format!(
+                    "filter broker refused authentication ({code}): {message}"
+                )));
+            }
+            _ => {
+                return Err(ConfineError::Unavailable(
+                    "filter broker returned unexpected authentication reply".to_owned(),
+                ));
             }
         }
         let prep = BrokerRequest::PrepareInstance {
@@ -1171,13 +1160,17 @@ impl BrokerLease {
         };
         let line = serde_json::to_string(&prep)
             .map_err(|error| ConfineError::Confine(error.to_string()))?;
-        writeln!(file, "{line}").map_err(|error| ConfineError::Unavailable(error.to_string()))?;
-        let mut reply_line = String::new();
-        BufReader::new(&file)
+        writeln!(writer, "{line}").map_err(|error| ConfineError::Unavailable(error.to_string()))?;
+        reply_line.clear();
+        reader
             .read_line(&mut reply_line)
             .map_err(|error| ConfineError::Unavailable(error.to_string()))?;
         match serde_json::from_str::<BrokerResponse>(&reply_line) {
-            Ok(BrokerResponse::Prepared { .. }) => Ok(Self { file, instance_id }),
+            Ok(BrokerResponse::Prepared { .. }) => Ok(Self {
+                writer,
+                reader,
+                instance_id,
+            }),
             Ok(BrokerResponse::Error { code, message }) => Err(ConfineError::Unavailable(format!(
                 "filter broker refused instance filters ({code}): {message}"
             ))),
@@ -1190,16 +1183,16 @@ impl BrokerLease {
 
 impl Drop for BrokerLease {
     fn drop(&mut self) {
-        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::io::{BufRead as _, Write as _};
 
         let req = BrokerRequest::ReleaseInstance {
             instance_id: self.instance_id.clone(),
         };
         if let Ok(line) = serde_json::to_string(&req)
-            && writeln!(self.file, "{line}").is_ok()
+            && writeln!(self.writer, "{line}").is_ok()
         {
             let mut reply = String::new();
-            let _ = BufReader::new(&self.file).read_line(&mut reply);
+            let _ = self.reader.read_line(&mut reply);
         }
     }
 }

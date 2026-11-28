@@ -3090,6 +3090,35 @@ impl Runs {
         using
     }
 
+    /// Enforces Plugin revocations from `index` across every live Run, stopping
+    /// any running instance whose digest or signer is revoked and auditing each
+    /// stop (ADR 0033, issue 911).
+    pub(crate) async fn enforce_plugin_revocations(
+        &self,
+        index: &goodfetch_protocol::plugin::index::PluginIndex,
+    ) -> Vec<(RunId, Vec<String>)> {
+        let (answer, answered) = oneshot::channel();
+        if self
+            .commands
+            .send(Command::LivePlugins(answer))
+            .await
+            .is_err()
+        {
+            return Vec::new();
+        }
+        let Ok(live) = answered.await else {
+            return Vec::new();
+        };
+        let mut stopped = Vec::new();
+        for (run_id, plugins) in live {
+            let names = plugins.enforce_revocations(index).await;
+            if !names.is_empty() {
+                stopped.push((run_id, names));
+            }
+        }
+        stopped
+    }
+
     /// How many Runs are live; none once the registry has stopped.
     ///
     /// # Cancel safety

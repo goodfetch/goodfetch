@@ -297,3 +297,212 @@ fn plugin_search_lists_kinds_signer_and_conformance_results_on_every_surface() {
         json!("vault-bridge")
     );
 }
+
+/// Importing a signed Plugin index via `plugin.index_import` immediately stops
+/// any live running Plugin matching a revocation in active Runs and records
+/// `plugin_revoked` in the Audit log (ADR 0033, issue 911).
+///
+/// Covers: story:7-11
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end RPC test tracking a live in-memory Plugin instance across plugin.index_import"
+)]
+#[test]
+fn plugin_index_import_immediately_stops_live_revoked_plugin_and_audits() {
+    use std::sync::Arc;
+
+    use goodfetch_protocol::catalog::{
+        Operation, OperationClass, OperationKind, ProtocolVersion, Reach, Stability, schema_of,
+    };
+    use goodfetch_protocol::plugin::PluginManifest;
+    use goodfetch_protocol::plugin::index::PLUGIN_REVOKED_AUDIT;
+    use goodfetch_protocol::run::RunId;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    use crate::composition::{Contribution, Handler};
+    use crate::plugin_gate::PluginFetch;
+    use crate::plugin_host::instance::{InMemoryPlugin, PluginInstance, Scope};
+    use crate::settings::{Layers, resolve};
+
+    let env = TestEnv::new();
+    let (signer, trust) = signer_and_trust();
+    let now: Timestamp = "2026-01-05T09:00:00Z".parse().unwrap();
+    let fresh_exp = Timestamp::from_second(now.as_second() + 14 * 86_400).unwrap();
+    let mut rev_index = fixture_index(6, now, fresh_exp);
+    let target_signer = rev_index.plugins[0].signer.clone();
+    let target_digest = rev_index.plugins[0].digest.clone();
+    rev_index.revocations.push(Revocation {
+        digest: None,
+        signer: Some(target_signer.clone()),
+        reason: "compromised release signer".to_owned(),
+        revoked_at: now.to_string(),
+    });
+    let bundle = signer.sign(rev_index).unwrap();
+
+    let tracked_slot: Arc<tokio::sync::Mutex<Option<PluginInstance>>> =
+        Arc::new(tokio::sync::Mutex::new(None));
+    let slot_for_op = Arc::clone(&tracked_slot);
+    let signer_for_op = target_signer;
+    let digest_for_op = target_digest;
+    let track_op: &'static Operation = Box::leak(Box::new(Operation {
+        name: "test.track_live_plugin",
+        description: "Tracks a live in-memory Plugin instance on an active Run.",
+        class: OperationClass::Read,
+        kind: OperationKind::RoundTrip,
+        reach: Reach::AllSurfaces,
+        params: schema_of::<Value>,
+        result: schema_of::<Value>,
+        events: &[],
+        cancellable: false,
+        input: None,
+        bound: None,
+        stability: Stability::Experimental,
+        deprecated: None,
+        arrived_in: ProtocolVersion { major: 0, minor: 1 },
+    }));
+    let contribution = Contribution::new("test-track-live-plugin").with_handler(Handler::new(
+        track_op,
+        move |params: Value, context| {
+            let slot = Arc::clone(&slot_for_op);
+            let signer_id = signer_for_op.clone();
+            let digest_val = digest_for_op.clone();
+            async move {
+                let run_id: RunId = serde_json::from_value(params["run_id"].clone()).unwrap();
+                let parts = context.runs().live(run_id.clone()).await.unwrap();
+                let resolved =
+                    resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap();
+                let fetch = Arc::new(
+                    PluginFetch::of(
+                        &resolved,
+                        "kettle",
+                        context.engine().clock(),
+                        context.engine().owner().blocking_threads(),
+                    )
+                    .unwrap(),
+                );
+                let manifest = PluginManifest::read(
+                    json!({
+                        "manifest_version": "0.1",
+                        "name": "kettle",
+                        "version": "1.0.0",
+                        "kinds": ["extract"],
+                        "protocol": { "min": "0.1", "max": "0.1" },
+                        "entrypoint": "kettle",
+                        "network_level": "none",
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .unwrap();
+                let (instance, mut peer) = PluginInstance::start_in_memory(
+                    context.engine().owner(),
+                    InMemoryPlugin {
+                        manifest,
+                        product: Product::Collie,
+                        fetch,
+                        clock: context.engine().clock(),
+                        spend: None,
+                    },
+                    Scope::Run(run_id),
+                );
+                context.engine().owner().spawn(async move {
+                    let mut lines = BufReader::new(peer.from_engine).lines();
+                    if let Ok(Some(line)) = lines.next_line().await
+                        && let Ok(msg) = serde_json::from_str::<Value>(&line)
+                    {
+                        let reply = json!({
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "result": {
+                                "protocol_version": "0.1",
+                                "name": "kettle",
+                                "version": "1.0.0",
+                                "kinds": [{ "kind": "extract", "capabilities": [] }],
+                                "network_level": "none",
+                            }
+                        });
+                        let _ = peer
+                            .to_engine
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await;
+                        while let Ok(Some(_)) = lines.next_line().await {}
+                    }
+                });
+                parts
+                    .plugins
+                    .track_instance(
+                        "kettle".to_owned(),
+                        Some(digest_val),
+                        Some(signer_id),
+                        instance.clone(),
+                    )
+                    .await;
+                *slot.lock().await = Some(instance);
+                Ok::<_, crate::CallError>(json!({ "tracked": true }))
+            }
+        },
+    ));
+
+    let engine =
+        engine_with(Product::Collie, Some(contribution)).with_plugin_index_trust_root(trust);
+    let (imported, ended_code, audit) = attached_on(&engine, &env, |mut client| {
+        let bundle_val = serde_json::to_value(&bundle).unwrap();
+        let slot = Arc::clone(&tracked_slot);
+        async move {
+            client
+                .send(&[json!({
+                    "jsonrpc": "2.0", "id": 0, "method": "hello",
+                    "params": { "protocol_version": "0.1", "surface": "cli", "needs": "collie", "product_version": "1.4.0" },
+                })])
+                .await;
+            client.next().await.unwrap();
+            let _ = call(&mut client, 1, "run.start", json!({ "run_id": "rev-live" })).await;
+            let tracked = call(
+                &mut client,
+                2,
+                "test.track_live_plugin",
+                json!({ "run_id": "rev-live" }),
+            )
+            .await;
+            assert_eq!(tracked["result"]["tracked"], json!(true), "{tracked}");
+
+            let imported = call(
+                &mut client,
+                3,
+                "plugin.index_import",
+                json!({ "bundle": bundle_val }),
+            )
+            .await;
+            let ended_code = slot
+                .lock()
+                .await
+                .as_ref()
+                .and_then(|inst| inst.ended().map(|err| err.code().to_owned()));
+            let _ = call(
+                &mut client,
+                4,
+                "run.finish",
+                json!({ "run_id": "rev-live" }),
+            )
+            .await;
+            let audit = call(&mut client, 5, "audit.export", json!({})).await;
+            (imported, ended_code, audit)
+        }
+    });
+
+    assert_eq!(imported["result"]["version"], json!(6), "{imported}");
+    assert_eq!(
+        ended_code.as_deref(),
+        Some("plugin_revoked"),
+        "plugin.index_import must stop live revoked Plugin immediately"
+    );
+    let entries = audit["result"]["entries"].as_array().unwrap();
+    assert!(
+        entries.iter().any(|entry| {
+            entry["kind"] == json!(PLUGIN_REVOKED_AUDIT.name)
+                && entry["details"]["plugin"] == json!("kettle")
+                && entry["details"]["stopped_running"] == json!(true)
+        }),
+        "expected plugin_revoked audit entry: {audit}"
+    );
+}

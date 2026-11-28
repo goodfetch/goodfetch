@@ -136,6 +136,7 @@ pub fn unpack(
     let mut unpacking = Unpacking {
         into,
         made: BTreeMap::new(),
+        folded: BTreeMap::new(),
         links: Vec::new(),
         bytes: 0,
     };
@@ -149,12 +150,21 @@ pub fn unpack(
     unpacking.make_links()
 }
 
+/// Case-folds every path component so case-insensitive filesystems (APFS,
+/// NTFS) cannot collide on entries or traverse a symlink under another case.
+fn fold_parts(parts: &[String]) -> Vec<String> {
+    parts.iter().map(|part| part.to_lowercase()).collect()
+}
+
 /// An unpack in progress.
 struct Unpacking<'a> {
     into: &'a Path,
     /// Each path an entry made, or a folder made to hold one, as its
-    /// `/`-separated parts.
+    /// exact `/`-separated parts.
     made: BTreeMap<Vec<String>, Made>,
+    /// Case-folded mirror of `made` so case-colliding entries and
+    /// case-differing symlink traversals are refused on every OS.
+    folded: BTreeMap<Vec<String>, Made>,
     /// The symbolic links to make once every entry is known: each one's
     /// path and its target, as the archive gives it.
     links: Vec<(Vec<String>, String)>,
@@ -180,19 +190,23 @@ impl Unpacking<'_> {
                 Err(refused(Refusal::Unsafe(PathHazard::DotName)))
             };
         };
-        self.below_folders(&parts).map_err(refused)?;
-        self.make_folders(&parts).map_err(BundleError::Write)?;
-        let previous = self.made.get(&parts).copied();
-        match (previous, kind) {
-            (Some(Made::Folder), EntryType::Directory) => return Ok(()),
-            (Some(_), _) => return Err(refused(Refusal::Duplicate)),
-            (None, _) => {}
+        let folded = fold_parts(&parts);
+        self.below_folders(&parts, &folded).map_err(refused)?;
+        self.make_folders(&parts, &folded)
+            .map_err(BundleError::Write)?;
+        let exact_previous = self.made.get(&parts).copied();
+        let folded_previous = self.folded.get(&folded).copied();
+        match (exact_previous, folded_previous, kind) {
+            (Some(Made::Folder), _, EntryType::Directory) => return Ok(()),
+            (_, Some(_), _) => return Err(refused(Refusal::Duplicate)),
+            (_, None, _) => {}
         }
         let path = self.path(&parts);
         match kind {
             EntryType::Directory => {
                 fs::create_dir(&path).map_err(BundleError::Write)?;
                 self.made.insert(parts, Made::Folder);
+                self.folded.insert(folded, Made::Folder);
             }
             EntryType::Regular | EntryType::Continuous => {
                 self.bytes = self.bytes.saturating_add(entry.size());
@@ -203,6 +217,7 @@ impl Unpacking<'_> {
                 let mut file = create_new(&path, executable).map_err(BundleError::Write)?;
                 io::copy(entry, &mut file).map_err(BundleError::Archive)?;
                 self.made.insert(parts, Made::File);
+                self.folded.insert(folded, Made::File);
             }
             EntryType::Link => {
                 let target = entry
@@ -211,10 +226,14 @@ impl Unpacking<'_> {
                 let shown_target = String::from_utf8_lossy(&target).into_owned();
                 let target_parts = parts_of(&target)
                     .map_err(refused)?
-                    .filter(|target_parts| self.made.get(target_parts) == Some(&Made::File))
+                    .filter(|target_parts| {
+                        self.made.get(target_parts) == Some(&Made::File)
+                            && self.folded.get(&fold_parts(target_parts)) == Some(&Made::File)
+                    })
                     .ok_or_else(|| refused(Refusal::HardLinkTarget(shown_target)))?;
                 fs::hard_link(self.path(&target_parts), &path).map_err(BundleError::Write)?;
                 self.made.insert(parts, Made::File);
+                self.folded.insert(folded, Made::File);
             }
             EntryType::Symlink if cfg!(unix) => {
                 let target = entry
@@ -224,6 +243,7 @@ impl Unpacking<'_> {
                     .filter(|target| !target.contains('\\'))
                     .ok_or_else(|| refused(Refusal::Unportable))?;
                 self.made.insert(parts.clone(), Made::Link);
+                self.folded.insert(folded, Made::Link);
                 self.links.push((parts, target));
             }
             EntryType::Symlink => return Err(refused(Refusal::LinkUnsupported)),
@@ -232,27 +252,29 @@ impl Unpacking<'_> {
         Ok(())
     }
 
-    /// Refuses `parts` below a file or a link an earlier entry made.
-    fn below_folders(&self, parts: &[String]) -> Result<(), Refusal> {
-        let below_file_or_link = (1..parts.len()).any(|depth| {
-            matches!(
-                self.made.get(&parts[..depth]),
-                Some(Made::File | Made::Link)
-            )
-        });
-        if below_file_or_link {
-            return Err(Refusal::BelowFileOrLink);
+    /// Refuses `parts` below a file or a link an earlier entry made (under
+    /// exact or case-folded matching), or below a case-colliding folder name.
+    fn below_folders(&self, parts: &[String], folded: &[String]) -> Result<(), Refusal> {
+        for depth in 1..parts.len() {
+            match self.folded.get(&folded[..depth]) {
+                Some(Made::File | Made::Link) => return Err(Refusal::BelowFileOrLink),
+                Some(Made::Folder) if !self.made.contains_key(&parts[..depth]) => {
+                    return Err(Refusal::Duplicate);
+                }
+                _ => {}
+            }
         }
         Ok(())
     }
 
     /// Makes the folders that hold `parts` and no entry made yet.
-    fn make_folders(&mut self, parts: &[String]) -> io::Result<()> {
+    fn make_folders(&mut self, parts: &[String], folded: &[String]) -> io::Result<()> {
         for depth in 1..parts.len() {
-            let folder = &parts[..depth];
-            if !self.made.contains_key(folder) {
-                fs::create_dir(self.path(folder))?;
-                self.made.insert(folder.to_vec(), Made::Folder);
+            let segment = &parts[..depth];
+            if !self.made.contains_key(segment) {
+                fs::create_dir(self.path(segment))?;
+                self.made.insert(segment.to_vec(), Made::Folder);
+                self.folded.insert(folded[..depth].to_vec(), Made::Folder);
             }
         }
         Ok(())
@@ -261,7 +283,7 @@ impl Unpacking<'_> {
     /// Checks every symbolic link's target, then makes them all.
     fn make_links(self) -> Result<(), BundleError> {
         for (parts, target) in &self.links {
-            resolve_link(parts, target, &self.made).map_err(|refusal| BundleError::Entry {
+            resolve_link(parts, target, &self.folded).map_err(|refusal| BundleError::Entry {
                 path: parts.join("/"),
                 refusal,
             })?;
@@ -302,16 +324,16 @@ fn parts_of(raw: &[u8]) -> Result<Option<Vec<String>>, Refusal> {
 
 /// Resolves `target`, the target of the link at `parts`, from the link's
 /// folder: it must stay inside the bundle and pass through no link that
-/// `made` holds, though it may end at one.
+/// `folded` holds (compared case-insensitively), though it may end at one.
 fn resolve_link(
     parts: &[String],
     target: &str,
-    made: &BTreeMap<Vec<String>, Made>,
+    folded: &BTreeMap<Vec<String>, Made>,
 ) -> Result<(), Refusal> {
     if target.is_empty() || target.starts_with('/') {
         return Err(Refusal::LinkLeaves(target.to_owned()));
     }
-    let mut cursor = parts[..parts.len() - 1].to_vec();
+    let mut cursor = fold_parts(&parts[..parts.len() - 1]);
     let steps: Vec<&str> = target
         .split('/')
         .filter(|step| !step.is_empty() && *step != ".")
@@ -325,9 +347,9 @@ fn resolve_link(
         }
         check_path(step, PathShape::Name)
             .map_err(|unsafe_path| Refusal::Unsafe(unsafe_path.hazard))?;
-        cursor.push((*step).to_owned());
+        cursor.push(step.to_lowercase());
         let last = index + 1 == steps.len();
-        if !last && made.get(&cursor) == Some(&Made::Link) {
+        if !last && folded.get(&cursor) == Some(&Made::Link) {
             return Err(Refusal::LinkThroughLink(target.to_owned()));
         }
     }

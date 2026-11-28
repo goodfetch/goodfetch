@@ -368,40 +368,33 @@ fn attestation_refusal(
 }
 
 fn write_atomic(dest: &Path, bytes: &[u8], mode: u32) -> Result<(), CallError> {
+    use std::io::Write as _;
+
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)
         .map_err(|error| write_error(parent, &error, "creating installation folder"))?;
-    let file_name = dest
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("file");
-    let temp = parent.join(format!(".{file_name}.{}.tmp", std::process::id()));
-    if let Err(error) = write_temp_file(&temp, bytes, mode) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(write_error(dest, &error, "writing verified file"));
-    }
-    if let Err(error) = std::fs::rename(&temp, dest) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(write_error(dest, &error, "installing verified file"));
-    }
-    Ok(())
-}
-
-fn write_temp_file(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
-    use std::io::Write as _;
-
     // Strip any setuid/setgid bits defensively (ADR 0033).
     let safe_mode = mode & 0o0777;
-    let mut file = std::fs::File::create(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|error| write_error(dest, &error, "creating temporary file"))?;
+    temp.as_file_mut()
+        .write_all(bytes)
+        .map_err(|error| write_error(dest, &error, "writing verified file"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(safe_mode))?;
+        temp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(safe_mode))
+            .map_err(|error| write_error(dest, &error, "setting verified file permissions"))?;
     }
     #[cfg(not(unix))]
     let _ = safe_mode;
+    temp.as_file()
+        .sync_all()
+        .map_err(|error| write_error(dest, &error, "syncing verified file"))?;
+    temp.persist(dest)
+        .map_err(|error| write_error(dest, &error.error, "installing verified file"))?;
+    crate::durable::sync_folder(parent);
     Ok(())
 }
 

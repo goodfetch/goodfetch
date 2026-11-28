@@ -124,6 +124,20 @@ const READ_BYTES: usize = 64 * 1024;
 /// instance never grows without bound.
 const MAX_ABANDONED: usize = 1024;
 
+#[cfg(windows)]
+static WINDOWS_APPCONTAINER_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(windows)]
+fn unique_windows_app_container_name(plugin_name: &str) -> String {
+    let seq = WINDOWS_APPCONTAINER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let sanitized: String = plugin_name
+        .chars()
+        .map(|ch| if ch == ':' { '_' } else { ch })
+        .collect();
+    format!("goodfetch.plugin.{sanitized}.{}.{seq}", std::process::id())
+}
+
 /// What starts a process Plugin's instance.
 #[derive(Debug)]
 pub struct Plugin {
@@ -247,6 +261,17 @@ pub struct InstanceHooks {
     /// once under the crash rules, while `none` instances keep running (ADR 0033,
     /// issue 879).
     pub broker_stopping: Option<CancellationToken>,
+    /// Resolved ADR 0017-approved destinations for a `direct` Plugin, forwarded
+    /// into Windows `FilterBrokerGrant::allowed_destinations` so operator
+    /// private endpoints are permitted by the filter broker while unconfigured
+    /// private ranges stay blocked.
+    pub direct_destinations: Vec<goodfetch_confinement::windows::broker::AllowedDestination>,
+    /// Optional Goodfetch release provenance attestation used to authenticate
+    /// the launcher with `goodfetch-filter-broker` on Windows. When `None`, the
+    /// launcher looks for `GOODFETCH_BROKER_ATTESTATION` or a sidecar
+    /// `<launcher>.attestation.json` and fails closed if absent.
+    pub windows_broker_attestation:
+        Option<goodfetch_protocol::plugin::index::ProvenanceAttestation>,
 }
 
 /// Executes a `page.*` or `locator.*` call back made by a process-Plugin Hook
@@ -1444,10 +1469,8 @@ impl Running {
                     if launch.windows_broker.is_none() {
                         launch.windows_broker =
                             Some(goodfetch_confinement::windows::FilterBrokerGrant {
-                                app_container_name: format!(
-                                    "goodfetch.plugin.{}.{}",
-                                    self.config.manifest.name,
-                                    std::process::id()
+                                app_container_name: unique_windows_app_container_name(
+                                    &self.config.manifest.name,
                                 ),
                                 proxy_port: Some(addr.port()),
                                 allowed_destinations: Vec::new(),
@@ -1455,7 +1478,8 @@ impl Running {
                                     goodfetch_confinement::windows::broker::DEFAULT_PIPE_NAME
                                         .to_owned(),
                                 ),
-                                attestation: None,
+                                attestation: self
+                                    .resolve_windows_broker_attestation(&start.launcher),
                             });
                     }
                     let started =
@@ -1471,17 +1495,15 @@ impl Running {
                 && launch.windows_broker.is_none()
             {
                 launch.windows_broker = Some(goodfetch_confinement::windows::FilterBrokerGrant {
-                    app_container_name: format!(
-                        "goodfetch.plugin.{}.{}",
-                        self.config.manifest.name,
-                        std::process::id()
+                    app_container_name: unique_windows_app_container_name(
+                        &self.config.manifest.name,
                     ),
                     proxy_port: None,
-                    allowed_destinations: Vec::new(),
+                    allowed_destinations: self.hooks.direct_destinations.clone(),
                     pipe_name: Some(
                         goodfetch_confinement::windows::broker::DEFAULT_PIPE_NAME.to_owned(),
                     ),
-                    attestation: None,
+                    attestation: self.resolve_windows_broker_attestation(&start.launcher),
                 });
             }
             (
@@ -1490,6 +1512,29 @@ impl Running {
                 PluginProcess::start_with_env(&start.launcher, launch, &start.launcher_env),
             )
         }
+    }
+
+    #[cfg(windows)]
+    fn resolve_windows_broker_attestation(
+        &self,
+        launcher: &Path,
+    ) -> Option<goodfetch_protocol::plugin::index::ProvenanceAttestation> {
+        if let Some(attestation) = &self.hooks.windows_broker_attestation {
+            return Some(attestation.clone());
+        }
+        let candidate = std::env::var_os("GOODFETCH_BROKER_ATTESTATION")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let mut sidecar = launcher.as_os_str().to_owned();
+                sidecar.push(".attestation.json");
+                PathBuf::from(sidecar)
+            });
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "small local release attestation sidecar read once before launching a confined Windows process"
+        )]
+        let raw = std::fs::read_to_string(&candidate).ok()?;
+        serde_json::from_str(&raw).ok()
     }
 
     async fn run_process_generation(
@@ -1773,6 +1818,7 @@ impl Running {
             return exit;
         }
         let clock = self.clock;
+        let stream_credits = self.streams.credits_notify();
         loop {
             if self.state == InstanceState::Ready && next_ping.is_none() {
                 next_ping = Some(clock.now() + PING_INTERVAL);
@@ -1848,6 +1894,11 @@ impl Running {
                 }
                 Some(event) = stream_events.recv() => {
                     self.handle_stream_event(stdin, event).await;
+                }
+                () = stream_credits.notified() => {
+                    for frame in self.streams.drain_returned_credits() {
+                        write(&self.stopping, stdin, &frame).await;
+                    }
                 }
                 call = self.mailbox.recv() => {
                     let Some(call) = call else {
@@ -2225,14 +2276,6 @@ impl Running {
                 write(&self.stopping, stdin, &line).await;
             }
             StreamEvent::Frame(frame) => write(&self.stopping, stdin, &frame).await,
-            StreamEvent::CreditsReturned {
-                stream_id,
-                bytes,
-                frame,
-            } => {
-                self.streams.credit_returned(&stream_id, bytes);
-                write(&self.stopping, stdin, &frame).await;
-            }
             StreamEvent::Closed { stream_id, frame } => {
                 self.streams.remove(&stream_id);
                 write(&self.stopping, stdin, &frame).await;
@@ -2351,7 +2394,11 @@ impl Running {
 
     /// Handles a notification sent by the Plugin (`usage.report` or
     /// `net.stream.*`).
-    async fn received_notification(&mut self, call: &crate::framing::Call) {
+    async fn received_notification<W: AsyncWrite + Unpin>(
+        &mut self,
+        stdin: &mut W,
+        call: &crate::framing::Call,
+    ) {
         let params = call.params().unwrap_or("{}");
         match call.method() {
             USAGE_REPORT => {
@@ -2360,7 +2407,11 @@ impl Running {
                 }
             }
             NET_STREAM_DATA => match serde_json::from_str::<NetStreamDataParams>(params) {
-                Ok(parsed) => self.streams.on_data(parsed).await,
+                Ok(parsed) => {
+                    if let Some(close_frame) = self.streams.on_data(parsed) {
+                        write(&self.stopping, stdin, &close_frame).await;
+                    }
+                }
                 Err(error) => stray(&format!("invalid `{NET_STREAM_DATA}`: {error}")),
             },
             NET_STREAM_CREDITS => match serde_json::from_str::<NetStreamCreditsParams>(params) {
@@ -2401,7 +2452,7 @@ impl Running {
                 return None;
             }
             Ok(Incoming::Notification(call)) => {
-                self.received_notification(&call).await;
+                self.received_notification(stdin, &call).await;
                 return None;
             }
             Err(error) => match error.id {

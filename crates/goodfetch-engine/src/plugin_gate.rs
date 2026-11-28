@@ -265,7 +265,7 @@ impl PluginFetch {
         values: &serde_json::Map<String, Value>,
         secret_paths: &[Vec<String>],
         origin: PluginOrigin,
-    ) -> Result<(), CallError> {
+    ) -> Result<Vec<goodfetch_confinement::windows::broker::AllowedDestination>, CallError> {
         direct::check_direct_destinations(
             self.settings_class,
             &self.settings,

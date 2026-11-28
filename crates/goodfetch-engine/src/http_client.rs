@@ -697,7 +697,7 @@ impl EndpointSettings {
         named: &str,
         host: &str,
         port: u16,
-    ) -> Result<(), WholeFailure> {
+    ) -> Result<Vec<SocketAddr>, WholeFailure> {
         let judged = gate
             .judge_host(host, named)
             .map_err(WholeFailure::Refused)?;
@@ -709,7 +709,8 @@ impl EndpointSettings {
         let found = addresses(&server, &self.resolve)
             .await
             .map_err(WholeFailure::of)?;
-        judged.addresses(&found).map_err(WholeFailure::Refused)
+        judged.addresses(&found).map_err(WholeFailure::Refused)?;
+        Ok(found)
     }
 
     /// Resolves `host` and checks every resolved address through `gate`; when

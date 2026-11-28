@@ -14,6 +14,9 @@ product = "collie"
 status = "active"
 covers = ["story:7-98"]
 
+[proving_ground]
+seed = 51
+
 [surfaces]
 cli = "M4"
 

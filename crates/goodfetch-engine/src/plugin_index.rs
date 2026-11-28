@@ -321,13 +321,19 @@ pub fn check_load(
     digest: Option<&str>,
     signer: Option<&SignerIdentity>,
 ) -> Result<Origin, LoadRefusal> {
-    if let Some(index) = status.index()
-        && let Some(revocation) = index.revocation_for(digest, signer)
-    {
-        return Err(LoadRefusal::Revoked {
-            revocation: Box::new(revocation.clone()),
-            error: Box::new(revoked_error(name, digest, revocation)),
+    if let Some(index) = status.index() {
+        let effective_signer = signer.or_else(|| {
+            index
+                .entry(name)
+                .filter(|entry| digest.is_none_or(|d| entry.digest == d))
+                .map(|entry| &entry.signer)
         });
+        if let Some(revocation) = index.revocation_for(digest, effective_signer) {
+            return Err(LoadRefusal::Revoked {
+                revocation: Box::new(revocation.clone()),
+                error: Box::new(revoked_error(name, digest, revocation)),
+            });
+        }
     }
     let origin = status
         .index()

@@ -57,6 +57,7 @@ async fn import_operation(
         .run(move || PluginIndexStore::new(folder).apply(bundle, &trust, now))
         .await
         .map_err(IndexError::into_call_error)?;
+    let _ = context.runs().enforce_plugin_revocations(&applied).await;
     let origin = audit::Origin {
         actor: Actor::Person {
             name: context.person(),

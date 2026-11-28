@@ -92,7 +92,11 @@ impl ProcessHook {
         current_url: &url::Url,
     ) -> Result<Option<Box<dyn crate::plugin_gate::PluginEffectEntry>>, CallError> {
         let Some(gate) = &self.effects else {
-            return Ok(None);
+            return Err(CallError::new(
+                &goodfetch_protocol::plugin::net::PLUGIN_CALL_BACK_REFUSED,
+                "Hook page callbacks require an active EffectsGate",
+                &(),
+            ));
         };
         gate.authorize_page_call(method, Some(stage), logged_in, current_url, None)
             .await
@@ -539,6 +543,44 @@ mod tests {
             "expected timeout.hook in: {}",
             error.message()
         );
+        owner.stop().await;
+    }
+
+    /// A [`ProcessHook`] constructed without an [`EffectsGate`] fails closed
+    /// with `plugin_call_back_refused` rather than authorizing page callbacks.
+    ///
+    /// Covers: story:7-49
+    #[tokio::test]
+    async fn authorize_page_call_fails_closed_without_effects_gate() {
+        let clock = Clock::paused(std::time::UNIX_EPOCH);
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let resolved = resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap();
+        let fetch =
+            PluginFetch::of(&resolved, "guard-hook", clock, owner.blocking_threads()).unwrap();
+        let (instance, _peer) = PluginInstance::start_in_memory(
+            &owner,
+            InMemoryPlugin {
+                manifest: hook_manifest(),
+                product: Product::Collie,
+                fetch: Arc::new(fetch),
+                clock,
+                spend: None,
+            },
+            Scope::Run(run_id("hook-no-gate")),
+        );
+        let hook = ProcessHook::new(
+            "guard-hook".to_owned(),
+            instance,
+            None,
+            BTreeSet::from([HookStageName::PAGE_READY]),
+        );
+        let url = url::Url::parse("https://shop.test/").unwrap();
+        let err = hook
+            .authorize_page_call("page.evaluate", HookStageName::PAGE_READY, false, &url)
+            .await
+            .err()
+            .expect("missing EffectsGate must fail closed");
+        assert_eq!(err.code(), PLUGIN_CALL_BACK_REFUSED.name);
         owner.stop().await;
     }
 }

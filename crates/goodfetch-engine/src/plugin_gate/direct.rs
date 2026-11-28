@@ -1,6 +1,7 @@
 //! Pre-start ADR 0017 destination extraction and verification for `direct`
 //! Plugins (ADR 0033, issue 855).
 
+use goodfetch_confinement::windows::broker::AllowedDestination;
 use goodfetch_protocol::egress::EgressRule;
 use goodfetch_protocol::plugin::approvals::Origin as PluginOrigin;
 use serde_json::{Map, Value};
@@ -31,7 +32,9 @@ pub(crate) enum DirectDestination {
 }
 
 /// Checks every configured destination in `values` (skipping `secret_paths`)
-/// under ADR 0017 before a `direct` Plugin starts.
+/// under ADR 0017 before a `direct` Plugin starts, returning the resolved
+/// allowed destinations (for Windows `goodfetch-filter-broker` WFP permit
+/// rules).
 pub(crate) async fn check_direct_destinations(
     settings_class: EgressClass,
     endpoint_settings: &EndpointSettings,
@@ -40,10 +43,10 @@ pub(crate) async fn check_direct_destinations(
     secret_paths: &[Vec<String>],
     origin: PluginOrigin,
     on_failure: impl Fn(&str, EgressClass, WholeFailure) -> CallError,
-) -> Result<(), CallError> {
+) -> Result<Vec<AllowedDestination>, CallError> {
     let destinations = extract_direct_destinations(values, secret_paths);
     if destinations.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let class = if settings_class == EgressClass::OperatorConfigured
         || origin == PluginOrigin::FirstParty
@@ -59,6 +62,7 @@ pub(crate) async fn check_direct_destinations(
             kind: RequestKind::Fetch,
         },
     };
+    let mut allowed = Vec::new();
     for destination in destinations {
         match destination {
             DirectDestination::ForbiddenScheme(url) => {
@@ -94,16 +98,23 @@ pub(crate) async fn check_direct_destinations(
                 .error());
             }
             DirectDestination::Host { named, host, port } => {
-                if let Err(failure) = endpoint_settings
+                let resolved = endpoint_settings
                     .check_host(gate, &named, &host, port)
                     .await
-                {
-                    return Err(on_failure(&named, class, failure));
+                    .map_err(|failure| on_failure(&named, class, failure))?;
+                for addr in resolved {
+                    let entry = AllowedDestination {
+                        ip: addr.ip(),
+                        port: (port > 1).then_some(port),
+                    };
+                    if !allowed.contains(&entry) {
+                        allowed.push(entry);
+                    }
                 }
             }
         }
     }
-    Ok(())
+    Ok(allowed)
 }
 
 /// Extracts every configured destination from `values`, skipping fields whose

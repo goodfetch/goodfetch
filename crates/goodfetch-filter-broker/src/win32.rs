@@ -37,12 +37,12 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::io::{self, BufRead as _, BufReader, Write as _};
+use std::io::{self, BufRead as _, BufReader, Read as _, Write as _};
 use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::io::FromRawHandle as _;
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -53,13 +53,14 @@ use goodfetch_confinement::windows::broker::{
     pipe_sddl_for_user_sid,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, ERROR_BROKEN_PIPE, ERROR_PIPE_CONNECTED, FALSE, HANDLE,
-    INVALID_HANDLE_VALUE, LocalFree, MAX_PATH,
+    CloseHandle, DuplicateHandle, ERROR_BROKEN_PIPE, ERROR_PIPE_CONNECTED,
+    ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_EXISTS, FALSE, HANDLE, INVALID_HANDLE_VALUE,
+    LocalFree, MAX_PATH,
 };
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
-    FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_ARRAY16, FWP_CONDITION_VALUE0,
-    FWP_CONDITION_VALUE0_0, FWP_MATCH_EQUAL, FWP_SID, FWP_UINT8, FWP_UINT16, FWP_V4_ADDR_AND_MASK,
-    FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0,
+    FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0,
+    FWP_MATCH_EQUAL, FWP_SID, FWP_UINT8, FWP_UINT16, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK,
+    FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0,
     FWPM_CONDITION_ALE_PACKAGE_ID, FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS,
     FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0,
     FWPM_FILTER_ENUM_TEMPLATE0, FWPM_FILTER_FLAG_PERSISTENT, FWPM_FILTER0,
@@ -101,12 +102,12 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::Win32::System::ProcessStatus::EnumProcesses;
 use windows_sys::Win32::System::Services::{
-    CloseServiceHandle, ControlService, CreateServiceW, DeleteService, OpenSCManagerW,
-    OpenServiceW, RegisterServiceCtrlHandlerExW, SC_HANDLE, SC_MANAGER_ALL_ACCESS,
+    ChangeServiceConfigW, CloseServiceHandle, ControlService, CreateServiceW, DeleteService,
+    OpenSCManagerW, OpenServiceW, RegisterServiceCtrlHandlerExW, SC_HANDLE, SC_MANAGER_ALL_ACCESS,
     SERVICE_ACCEPT_STOP, SERVICE_AUTO_START, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL,
-    SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_HANDLE,
-    SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS,
-    SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
+    SERVICE_NO_CHANGE, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
+    SERVICE_STATUS_HANDLE, SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_TABLE_ENTRYW,
+    SERVICE_WIN32_OWN_PROCESS, SetServiceStatus, StartServiceCtrlDispatcherW, StartServiceW,
 };
 use windows_sys::Win32::System::SystemServices::{JOB_OBJECT_QUERY, JOB_OBJECT_TERMINATE};
 use windows_sys::Win32::System::Threading::{
@@ -131,6 +132,10 @@ const FWP_E_SUBLAYER_NOT_FOUND: u32 = 0x8032_0007;
 const FWP_E_FILTER_NOT_FOUND: u32 = 0x8032_0003;
 /// `SERVICE_ALL_ACCESS` = `0x000F_01FF`.
 const SERVICE_ALL_ACCESS: u32 = 0x000F_01FF;
+/// Maximum concurrent named-pipe client threads served by the broker.
+const MAX_PIPE_CLIENTS: usize = 64;
+/// Maximum bytes read for a single newline-delimited JSON broker request.
+const MAX_IPC_LINE_BYTES: u64 = 64 * 1024;
 
 fn to_wide_nul(text: &str) -> Vec<u16> {
     OsStr::new(text)
@@ -448,9 +453,6 @@ impl WfpStore for Win32WfpStore {
                 "FwpmTransactionCommit0 failed: 0x{commit:08x}"
             )));
         }
-        let _ = FWP_BYTE_ARRAY16 {
-            byteArray16: [0; 16],
-        };
         Ok(filter_id)
     }
 
@@ -1009,6 +1011,7 @@ pub fn serve_pipe_loop(
     }
 
     let pipe_wide = to_wide_nul(pipe_name);
+    let active_clients = Arc::new(AtomicUsize::new(0));
     let mut first = true;
     while !stop_flag.load(Ordering::Acquire) {
         let sa = SECURITY_ATTRIBUTES {
@@ -1054,12 +1057,36 @@ pub fn serve_pipe_loop(
                 continue;
             }
         }
+        let active_clients = Arc::clone(&active_clients);
+        let acquired = active_clients
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < MAX_PIPE_CLIENTS).then_some(count + 1)
+            })
+            .is_ok();
+        if !acquired {
+            // SAFETY: refuses excess concurrent clients when at capacity.
+            unsafe {
+                DisconnectNamedPipe(pipe);
+                CloseHandle(pipe);
+            }
+            continue;
+        }
         let broker_ref = Arc::clone(&broker);
         let stop_ref = Arc::clone(stop_flag);
         let pipe_raw = pipe as usize;
-        let _ = std::thread::spawn(move || {
+        if std::thread::spawn(move || {
             handle_pipe_client(pipe_raw as HANDLE, &broker_ref, &stop_ref);
-        });
+            active_clients.fetch_sub(1, Ordering::AcqRel);
+        })
+        .is_err()
+        {
+            active_clients.fetch_sub(1, Ordering::AcqRel);
+            // SAFETY: closes pipe if thread spawn failed.
+            unsafe {
+                DisconnectNamedPipe(pipe);
+                CloseHandle(pipe);
+            }
+        }
     }
 
     if let Ok(mut guard) = broker.lock() {
@@ -1088,20 +1115,36 @@ fn handle_pipe_client(
         return;
     }
     // SAFETY: takes exclusive ownership of `pipe` for buffered line I/O.
-    let mut file = unsafe { std::fs::File::from_raw_handle(pipe.cast()) };
+    let mut writer = unsafe { std::fs::File::from_raw_handle(pipe.cast()) };
+    let Ok(read_half) = writer.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(read_half);
     let mut authenticated_engine: Option<String> = None;
     let mut line = String::new();
     loop {
         if stop_flag.load(Ordering::Acquire) {
             if let Ok(notice) = serde_json::to_string(&BrokerResponse::ServiceStopping) {
-                let _ = writeln!(file, "{notice}");
+                let _ = writeln!(writer, "{notice}");
             }
             break;
         }
         line.clear();
-        let read_res = BufReader::new(&file).read_line(&mut line);
+        let read_res = (&mut reader)
+            .take(MAX_IPC_LINE_BYTES + 1)
+            .read_line(&mut line);
         match read_res {
             Ok(0) => break,
+            Ok(bytes) if bytes as u64 > MAX_IPC_LINE_BYTES => {
+                let err = BrokerResponse::Error {
+                    code: "request_too_large".to_owned(),
+                    message: format!("broker request exceeded {MAX_IPC_LINE_BYTES} bytes"),
+                };
+                if let Ok(encoded) = serde_json::to_string(&err) {
+                    let _ = writeln!(writer, "{encoded}");
+                }
+                break;
+            }
             Ok(_) => {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
@@ -1128,7 +1171,7 @@ fn handle_pipe_client(
                     },
                 };
                 if let Ok(encoded) = serde_json::to_string(&response)
-                    && writeln!(file, "{encoded}").is_err()
+                    && writeln!(writer, "{encoded}").is_err()
                 {
                     break;
                 }
@@ -1193,19 +1236,63 @@ pub fn install_windows_service(
         )
     };
     if service.is_null() {
+        let create_err = io::Error::last_os_error();
+        if create_err.raw_os_error() != Some(ERROR_SERVICE_EXISTS.cast_signed()) {
+            // SAFETY: closes SCM handle before returning error.
+            unsafe {
+                CloseServiceHandle(scm);
+            }
+            return Err(format!("CreateServiceW failed: {create_err}"));
+        }
         // SAFETY: opens existing service entry when `CreateServiceW` saw a duplicate.
         service = unsafe { OpenServiceW(scm, service_name.as_ptr(), SERVICE_ALL_ACCESS) };
-    }
-    if service.is_null() {
-        let err = io::Error::last_os_error();
-        // SAFETY: closes SCM handle before returning error.
-        unsafe {
-            CloseServiceHandle(scm);
+        if service.is_null() {
+            let err = io::Error::last_os_error();
+            // SAFETY: closes SCM handle before returning error.
+            unsafe {
+                CloseServiceHandle(scm);
+            }
+            return Err(format!("OpenServiceW failed: {err}"));
         }
-        return Err(format!("CreateServiceW/OpenServiceW failed: {err}"));
+        // SAFETY: updates existing service's binary path and start type so
+        // binary path / `--user-sid` changes take effect on reinstall.
+        let changed = unsafe {
+            ChangeServiceConfigW(
+                service,
+                SERVICE_NO_CHANGE,
+                SERVICE_AUTO_START,
+                SERVICE_NO_CHANGE,
+                cmd_wide.as_ptr(),
+                ptr::null(),
+                ptr::null_mut(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                display_name.as_ptr(),
+            )
+        };
+        if changed == FALSE {
+            let err = io::Error::last_os_error();
+            // SAFETY: closes service and SCM handles before returning error.
+            unsafe {
+                CloseServiceHandle(service);
+                CloseServiceHandle(scm);
+            }
+            return Err(format!("ChangeServiceConfigW failed: {err}"));
+        }
     }
     // SAFETY: starts the service if not already running.
-    let _ = unsafe { StartServiceW(service, 0, ptr::null()) };
+    if unsafe { StartServiceW(service, 0, ptr::null()) } == FALSE {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(ERROR_SERVICE_ALREADY_RUNNING.cast_signed()) {
+            // SAFETY: closes service and SCM handles before returning error.
+            unsafe {
+                CloseServiceHandle(service);
+                CloseServiceHandle(scm);
+            }
+            return Err(format!("StartServiceW failed: {err}"));
+        }
+    }
     // SAFETY: closes service and SCM handles.
     unsafe {
         CloseServiceHandle(service);

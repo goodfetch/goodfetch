@@ -306,6 +306,7 @@ async fn commit_staged_update(
         .commit_replace(blocking, store)
         .await
         .map_err(|error| plugin_add::refusal(error, reference, store))?;
+    plugin_add::persist_verified_signer(blocking, store, name, &held.bundle, verified_signer).await;
     pins.replace(LockedPlugin {
         name: name.to_owned(),
         version: held.manifest.version.clone(),

@@ -478,3 +478,104 @@ fn navigation_scope_enforces_registrable_and_declared_domains_and_run_domain_pol
         "{answer}"
     );
 }
+
+/// Resuming a Run creates a fresh [`RunEffectJournal`] against the same
+/// `run.sqlite` `effect_journal` table; re-running the same `(plugin, method)`
+/// Effect after resume must allocate a strictly monotonic sequence rather than
+/// colliding on `UNIQUE (namespace, key)` (ADR 0106).
+///
+/// Covers: story:7-49
+#[test]
+fn plugin_effect_journal_continues_after_run_resume() {
+    let op = test_op("test.plugin_effect_resume");
+    let contribution = Contribution::new("test-plugin-effect-resume").with_handler(Handler::new(
+        op,
+        move |params: Value, context| async move {
+            let run_id: RunId = serde_json::from_value(params["run_id"].clone()).unwrap();
+            let parts = context.runs().live(run_id.clone()).await.unwrap();
+            let resolved = resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap();
+            let page_policy = Policy::of(&resolved).unwrap().for_plugin();
+            let manifest = manifest_with(&["effects"], &[]);
+            let mut approved = Approvals::default();
+            approved.effects.insert("shop.test".to_owned());
+            let page_url = Url::parse("https://www.shop.test/checkout").unwrap();
+
+            let journal = RunEffectJournal::new(parts.state.clone(), context.engine().clock());
+            let gate = make_gate(&context, &run_id, manifest, approved, page_policy, journal);
+            let entry = gate
+                .authorize_page_call("locator.click", None, false, &page_url, None)
+                .await?
+                .expect("effects call should produce a journal entry");
+            entry.done().await?;
+            Ok::<_, crate::CallError>(json!({
+                "ok": true,
+                "folder": parts.identity.folder(),
+            }))
+        },
+    ));
+
+    let env = TestEnv::new();
+    let engine = engine_with(Product::Collie, Some(contribution));
+    let (first, second) = attached_on(&engine, &env, |mut client| async move {
+        send_hello(&mut client).await;
+        let _ = call(
+            &mut client,
+            1,
+            "run.start",
+            json!({ "run_id": "resume-fx" }),
+        )
+        .await;
+        let first = call(
+            &mut client,
+            2,
+            "test.plugin_effect_resume",
+            json!({ "run_id": "resume-fx" }),
+        )
+        .await;
+        let _ = call(
+            &mut client,
+            3,
+            "run.pause",
+            json!({ "run_id": "resume-fx" }),
+        )
+        .await;
+        let _ = call(
+            &mut client,
+            4,
+            "run.start",
+            json!({ "run_id": "resume-fx" }),
+        )
+        .await;
+        let second = call(
+            &mut client,
+            5,
+            "test.plugin_effect_resume",
+            json!({ "run_id": "resume-fx" }),
+        )
+        .await;
+        let _ = call(
+            &mut client,
+            6,
+            "run.finish",
+            json!({ "run_id": "resume-fx" }),
+        )
+        .await;
+        (first, second)
+    });
+    assert_eq!(first["result"]["ok"], json!(true), "{first}");
+    assert_eq!(second["result"]["ok"], json!(true), "{second}");
+
+    let run_folder = PathBuf::from(first["result"]["folder"].as_str().unwrap());
+    let rows = journal_rows(&run_folder);
+    assert_eq!(
+        rows.len(),
+        2,
+        "expected two distinct journal rows across resume: {rows:?}"
+    );
+    assert_ne!(
+        rows[0].0, rows[1].0,
+        "journal keys must be distinct: {rows:?}"
+    );
+    assert_eq!(rows[0].1, "done");
+    assert_eq!(rows[1].1, "done");
+}

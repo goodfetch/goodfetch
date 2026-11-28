@@ -23,7 +23,6 @@ use crate::stored_time::StoredTime;
 pub struct RunEffectJournal {
     state: RunState,
     clock: Clock,
-    next: Arc<tokio::sync::Mutex<u64>>,
 }
 
 impl fmt::Debug for RunEffectJournal {
@@ -38,11 +37,7 @@ impl RunEffectJournal {
     /// Creates an Effect journal writer backed by `state` and `clock`.
     #[must_use]
     pub fn new(state: RunState, clock: Clock) -> Arc<Self> {
-        Arc::new(Self {
-            state,
-            clock,
-            next: Arc::new(tokio::sync::Mutex::new(1)),
-        })
+        Arc::new(Self { state, clock })
     }
 }
 
@@ -56,20 +51,16 @@ impl PluginEffectJournal for RunEffectJournal {
         let now = StoredTime(std::time::SystemTime::from(self.clock.timestamp()));
         let state = self.state.clone();
         let clock = self.clock;
-        let next = Arc::clone(&self.next);
         let command = format!("plugin:{plugin}:{method} {target}");
         let plugin = plugin.to_owned();
         let method = method.to_owned();
         Box::pin(async move {
-            let seq = {
-                let mut guard = next.lock().await;
-                let seq = *guard;
-                *guard = guard.saturating_add(1);
-                seq
-            };
-            let key = format!("plugin:{plugin}:{seq}:{method}");
             let entry: i64 = state
                 .write(move |connection| {
+                    let seq: i64 = connection
+                        .prepare_cached("SELECT COALESCE(MAX(entry), 0) + 1 FROM effect_journal")?
+                        .query_row([], |row| row.get(0))?;
+                    let key = format!("plugin:{plugin}:{seq}:{method}");
                     connection
                         .prepare_cached(
                             "INSERT INTO effect_journal \

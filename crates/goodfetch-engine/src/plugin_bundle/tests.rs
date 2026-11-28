@@ -181,8 +181,11 @@ fn an_entry_the_unpack_does_not_make_is_refused(
 #[case::the_bundle_itself(vec![Entry::Symlink("l", ".")], Refusal::LinkLeaves(".".to_owned()))]
 #[case::through_a_link(vec![Entry::Folder("a"), Entry::Symlink("s", "a"), Entry::Symlink("l", "s/../../x")], Refusal::LinkThroughLink("s/../../x".to_owned()))]
 #[case::through_a_later_link(vec![Entry::Symlink("l", "s/x"), Entry::Symlink("s", ".")], Refusal::LinkThroughLink("s/x".to_owned()))]
+#[case::through_a_case_differing_link(vec![Entry::Symlink("a/b/c/Dir", "../.."), Entry::Symlink("a/b/c/escape", "dir/../../..")], Refusal::LinkThroughLink("dir/../../..".to_owned()))]
 #[case::below_a_link(vec![Entry::Symlink("s", "a"), Entry::File("s/x", b"x", 0o644)], Refusal::BelowFileOrLink)]
+#[case::below_a_case_differing_link(vec![Entry::Symlink("Dir", "a"), Entry::File("dir/x", b"x", 0o644)], Refusal::BelowFileOrLink)]
 #[case::a_link_over_a_file(vec![Entry::File("a", b"x", 0o644), Entry::Symlink("a", "b")], Refusal::Duplicate)]
+#[case::case_colliding_link_over_file(vec![Entry::File("Alpha", b"x", 0o644), Entry::Symlink("alpha", "b")], Refusal::Duplicate)]
 fn a_link_that_leaves_the_bundle_is_refused(#[case] entries: Vec<Entry>, #[case] refusal: Refusal) {
     let (_outer, into, result) = unpacked(&entries);
 

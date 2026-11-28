@@ -22,7 +22,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU8, AtomicUsize, Ordering};
 
 use goodfetch_engine::client::Client;
 use goodfetch_engine::events::Events;
@@ -117,9 +117,16 @@ pub(crate) struct BrowserHostLink {
     /// Cancelled only when `shutdown()` tears down the link (after `run.finish`
     /// has been sent), independent of the parent Run's cancellation token.
     shutdown: CancellationToken,
+    /// Latest governor pressure reported by the Browser host via
+    /// `engine.system_info` (0 = normal, 1 = pressure, 2 = critical; ADR 0040).
+    remote_pressure: AtomicU8,
     /// Owner of this link's reader/writer/event tasks.
     owner: TaskOwner,
 }
+
+const PRESSURE_NORMAL: u8 = 0;
+const PRESSURE_HIGH: u8 = 1;
+const PRESSURE_CRITICAL: u8 = 2;
 
 impl BrowserHostLink {
     /// Connects to `connection`, exchanges `hello` announcing `Product::Collie`
@@ -166,6 +173,7 @@ impl BrowserHostLink {
             streams: Arc::clone(&streams),
             handler_calls: Arc::clone(&handler_calls),
             shutdown: shutdown.clone(),
+            remote_pressure: AtomicU8::new(PRESSURE_NORMAL),
             owner,
         });
 
@@ -266,6 +274,10 @@ impl BrowserHostLink {
                     let Some(data) = envelope.get("data") else {
                         continue;
                     };
+                    // Track Browser host governor pressure for page admission (ADR 0040; issue 754).
+                    if name == "engine.system_info" {
+                        link.update_pressure(data);
+                    }
                     // Register any newly announced page_id (popups, session pages)
                     // BEFORE publishing the event to subscribers.
                     register_announced_pages(data, &link, &remote).await;
@@ -295,6 +307,32 @@ impl BrowserHostLink {
                 }
             }
         });
+    }
+
+    /// Updates the cached governor pressure reported by the Browser host
+    /// (`engine.system_info`).
+    fn update_pressure(&self, data: &Value) {
+        let level = match data
+            .get("pressure")
+            .or_else(|| data.get("level"))
+            .and_then(Value::as_str)
+        {
+            Some("critical") => PRESSURE_CRITICAL,
+            Some("pressure" | "high") => PRESSURE_HIGH,
+            _ => PRESSURE_NORMAL,
+        };
+        self.remote_pressure.store(level, Ordering::Relaxed);
+    }
+
+    /// Checks whether the Browser host's reported governor pressure admits
+    /// opening another page (ADR 0040; issue 754).
+    fn admits_new_page(&self) -> Result<(), CallError> {
+        if self.remote_pressure.load(Ordering::Relaxed) >= PRESSURE_CRITICAL {
+            return Err(unreachable_error(
+                "the Browser host's Resource governor is at critical memory pressure; wait for pages to close and retry",
+            ));
+        }
+        Ok(())
     }
 
     /// Synchronously assigns an ID, attaches `_meta` Trace context, and queues
@@ -904,6 +942,11 @@ impl RemoteSessions {
             let link = state.lookup(&key)?;
             drop(state);
 
+            if operation.name == SESSION_NEW_PAGE.name
+                && let Err(error) = link.admits_new_page()
+            {
+                return Some(Box::pin(async move { Err(error) }));
+            }
             let is_streaming = operation.kind == OperationKind::Event;
             let handler = if operation.name == PAGE_ROUTE.name
                 || operation.name == SESSION_ROUTE.name
@@ -1044,7 +1087,11 @@ impl RemoteSessions {
                 }
             } else if let Some(cid) = result.get("cdp_session_id").and_then(Value::as_str) {
                 state.cdp_sessions.insert(cid.to_owned(), Arc::clone(&link));
-            } else if let Some(eid) = result.get("endpoint_id").and_then(Value::as_str) {
+            } else if let Some(eid) = result
+                .get("cdp_endpoint_id")
+                .or_else(|| result.get("endpoint_id"))
+                .and_then(Value::as_str)
+            {
                 state.lends.insert(eid.to_owned(), Arc::clone(&link));
             }
         }
@@ -1294,6 +1341,29 @@ fn unreachable_error(message: impl Into<String>) -> CallError {
             "fix": "Ensure the Browser host is running and reachable at `browser.host.address` with the matching token.",
         }),
     )
+}
+
+/// Guard for a Browser host when `--allow-raw-cdp` is not set: refuses
+/// `page.lend` with `capability_unavailable` (ADRs 0022 and 0089; issue 754).
+pub(crate) fn raw_cdp_disabled_guard() -> Guard {
+    Arc::new(move |operation, _params, _read, _context| {
+        if operation.name != goodfetch_protocol::page::lend::PAGE_LEND.name {
+            return None;
+        }
+        Some(Box::pin(async {
+            Err(CallError::new(
+                &CAPABILITY_UNAVAILABLE,
+                "lending a hosted page (`page.lend()`) requires starting `browser-host` with `--allow-raw-cdp` (ADRs 0022 and 0089)",
+                &CapabilityUnavailableDetails {
+                    key: goodfetch_protocol::page::lend::PAGE_LEND.name.to_owned(),
+                    layer: SettingsLayer::Run,
+                    kind: "raw_cdp_disabled".to_owned(),
+                    fix: "start `browser-host` with `--allow-raw-cdp` to enable raw CDP lending"
+                        .to_owned(),
+                },
+            ))
+        }))
+    })
 }
 
 /// Guard for a listening Browser host (`browser-host --listen`) enforcing that

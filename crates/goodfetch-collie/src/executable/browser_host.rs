@@ -48,6 +48,9 @@ pub(super) struct Arguments {
     /// Path to the file containing the shared authentication token.
     #[arg(long, value_name = "PATH")]
     pub(super) token_file: PathBuf,
+    /// Enable the scoped raw CDP lending endpoint (`page.lend()`) on hosted pages.
+    #[arg(long)]
+    pub(super) allow_raw_cdp: bool,
     #[command(flatten)]
     pub(super) _colour: ColourFlag,
 }

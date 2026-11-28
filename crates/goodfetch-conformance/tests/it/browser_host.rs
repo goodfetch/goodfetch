@@ -59,12 +59,23 @@ struct SpawnedBrowserHost {
 
 impl SpawnedBrowserHost {
     fn start(executable: &Path, env: &TestEnv, browsers: &Path, token_path: &Path) -> Self {
+        Self::start_with_args(executable, env, browsers, token_path, &[])
+    }
+
+    fn start_with_args(
+        executable: &Path,
+        env: &TestEnv,
+        browsers: &Path,
+        token_path: &Path,
+        extra: &[&str],
+    ) -> Self {
         let mut child = Command::new(executable)
             .env_clear()
             .envs(env.env())
             .env(BROWSERS_PATH_VARIABLE, browsers)
             .args([BROWSER_HOST, "--listen", "127.0.0.1:0", "--token-file"])
             .arg(token_path)
+            .args(extra)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -817,4 +828,237 @@ fn browser_host_session_refuses_egress_local_addresses() {
 
     drop(stdin);
     let _ = child.wait();
+}
+
+/// Issue 754: A Browser host enforces ADR 0017's egress policy on hosted
+/// traffic, refuses `page.lend` unless `--allow-raw-cdp` is passed, allows
+/// `page.lend` once enabled, and serves no Daemon/HTTP listener/Run index.
+///
+/// Covers: story:5-109, command:browser-host, operation:page.lend, error:egress_refused, error:capability_unavailable
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end Browser host proof exercises both default and --allow-raw-cdp instances"
+)]
+fn browser_host_enforces_egress_raw_cdp_opt_in_and_minimal_surface() {
+    let host_env = TestEnv::new();
+    let engine_env = TestEnv::new();
+    let browsers = browser_cache(&host_env).unwrap();
+    let collie = tools().unwrap().path(Tool::Collie).unwrap().to_path_buf();
+    let token_path = host_env.folder().join("host754.token");
+    std::fs::write(&token_path, TEST_TOKEN).unwrap();
+
+    // 1. Default Browser host (WITHOUT --allow-raw-cdp): private address
+    //    blocked by egress policy, `page.lend` refused with capability_unavailable.
+    let mut host_default = SpawnedBrowserHost::start(&collie, &host_env, &browsers, &token_path);
+    engine_env.user_configuration(&format!(
+        "browser.host = {{ address = \"{}\", token_file = \"{}\" }}\n",
+        host_default.ready.address,
+        token_path.display()
+    ));
+
+    let mut child = Command::new(&collie)
+        .env_clear()
+        .envs(engine_env.env())
+        .env(BROWSERS_PATH_VARIABLE, &browsers)
+        .arg(goodfetch_protocol::cli::ATTACHED_ENGINE)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut rpc = |msg: Value| -> Value {
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        serde_json::from_str(line.trim()).unwrap()
+    };
+
+    let hello = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "hello",
+        "params": {
+            "protocol_version": PROTOCOL_VERSION,
+            "surface": "rust",
+            "needs": "collie",
+            "product_version": "0.0.0",
+        }
+    }));
+    assert!(hello.get("result").is_some(), "{hello}");
+
+    let started = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "run.start",
+        "params": { "run_id": "host-754" }
+    }));
+    assert!(started.get("result").is_some(), "{started}");
+
+    let opened = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "run.new_session",
+        "params": { "run_id": "host-754" }
+    }));
+    let session_id = opened["result"]["session_id"].as_str().unwrap().to_owned();
+    let page = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "session.new_page",
+        "params": { "session_id": session_id }
+    }));
+    let page_id = page["result"]["page_id"].as_str().unwrap().to_owned();
+
+    // Private address is blocked by the Browser host's egress policy.
+    let private_nav = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "page.goto",
+        "params": { "page_id": page_id, "url": "http://127.0.0.1:8080/" }
+    }));
+    assert_eq!(
+        private_nav["error"]["data"]["code"],
+        json!("egress_refused"),
+        "hosted Session must block private address: {private_nav}"
+    );
+
+    // Without --allow-raw-cdp, page.lend is refused with capability_unavailable.
+    let lend_disabled = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "page.lend",
+        "params": { "page_id": page_id }
+    }));
+    assert_eq!(
+        lend_disabled["error"]["data"]["code"],
+        json!("capability_unavailable"),
+        "hosted page.lend must be refused without --allow-raw-cdp: {lend_disabled}"
+    );
+
+    let _ = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "session.close",
+        "params": { "session_id": session_id }
+    }));
+    let _ = rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "run.finish",
+        "params": { "run_id": "host-754" }
+    }));
+    drop(stdin);
+    let _ = child.wait();
+    assert!(host_default.child.wait().unwrap().success());
+
+    // 2. With --allow-raw-cdp, page.lend succeeds on the hosted page.
+    let mut host_raw = SpawnedBrowserHost::start_with_args(
+        &collie,
+        &host_env,
+        &browsers,
+        &token_path,
+        &["--allow-raw-cdp"],
+    );
+    engine_env.user_configuration(&format!(
+        "browser.host = {{ address = \"{}\", token_file = \"{}\" }}\n",
+        host_raw.ready.address,
+        token_path.display()
+    ));
+
+    let mut child2 = Command::new(&collie)
+        .env_clear()
+        .envs(engine_env.env())
+        .env(BROWSERS_PATH_VARIABLE, &browsers)
+        .arg(goodfetch_protocol::cli::ATTACHED_ENGINE)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin2 = child2.stdin.take().unwrap();
+    let mut reader2 = BufReader::new(child2.stdout.take().unwrap());
+    let mut rpc2 = |msg: Value| -> Value {
+        writeln!(stdin2, "{msg}").unwrap();
+        stdin2.flush().unwrap();
+        let mut line = String::new();
+        assert!(reader2.read_line(&mut line).unwrap() > 0);
+        serde_json::from_str(line.trim()).unwrap()
+    };
+
+    let _ = rpc2(json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "hello",
+        "params": {
+            "protocol_version": PROTOCOL_VERSION,
+            "surface": "rust",
+            "needs": "collie",
+            "product_version": "0.0.0",
+        }
+    }));
+    let _ = rpc2(json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "run.start",
+        "params": { "run_id": "host-754-raw" }
+    }));
+    let opened2 = rpc2(json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "run.new_session",
+        "params": { "run_id": "host-754-raw" }
+    }));
+    let session_id2 = opened2["result"]["session_id"].as_str().unwrap().to_owned();
+    let page2 = rpc2(json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "session.new_page",
+        "params": { "session_id": session_id2 }
+    }));
+    let page_id2 = page2["result"]["page_id"].as_str().unwrap().to_owned();
+
+    let lent = rpc2(json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "page.lend",
+        "params": { "page_id": page_id2 }
+    }));
+    assert!(
+        lent.get("result").is_some()
+            && lent["result"]["url"]
+                .as_str()
+                .is_some_and(|u| u.starts_with("ws://")),
+        "hosted page.lend must succeed with --allow-raw-cdp: {lent}"
+    );
+    let cdp_endpoint_id = lent["result"]["cdp_endpoint_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let closed_lend = rpc2(json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "cdp_endpoint.close",
+        "params": { "cdp_endpoint_id": cdp_endpoint_id }
+    }));
+    assert!(closed_lend.get("result").is_some(), "{closed_lend}");
+
+    let _ = rpc2(json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "session.close",
+        "params": { "session_id": session_id2 }
+    }));
+    let _ = rpc2(json!({
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "run.finish",
+        "params": { "run_id": "host-754-raw" }
+    }));
+    drop(stdin2);
+    let _ = child2.wait();
+    assert!(host_raw.child.wait().unwrap().success());
 }

@@ -597,7 +597,10 @@ fn build_engine(
                 product: Product::Collie,
                 ..identity
             },
-            crate::composition::browser_host_composition(arguments.listen.is_some()),
+            crate::composition::browser_host_composition(
+                arguments.listen.is_some(),
+                arguments.allow_raw_cdp,
+            ),
         ),
         _ => (identity, (start.composition)()),
     };

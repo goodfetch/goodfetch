@@ -176,8 +176,12 @@ pub fn browser_host_contribution(
     pins: Vec<PinnedArtifact>,
     blocks: Arc<dyn BlockClassifier>,
     single_session: bool,
+    allow_raw_cdp: bool,
 ) -> Contribution {
-    let contribution = contribution_with((pins, Launcher::Executable), ProgramPages, blocks);
+    let mut contribution = contribution_with((pins, Launcher::Executable), ProgramPages, blocks);
+    if !allow_raw_cdp {
+        contribution = contribution.guarded(&browser_host::raw_cdp_disabled_guard());
+    }
     if single_session {
         contribution.guarded(&browser_host::single_session_guard())
     } else {

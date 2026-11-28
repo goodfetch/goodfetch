@@ -108,6 +108,7 @@ Options:
       --listen <ADDRESS>      Address to listen on (`host:port`, `ws://...`, or `wss://...`). Serves one Session, wipes its profile, and exits
       --connect <ENGINE_URL>  Engine URL to connect out to (`ws://...` or `wss://...`)
       --token-file <PATH>     Path to the file containing the shared authentication token
+      --allow-raw-cdp         Enable the scoped raw CDP lending endpoint (`page.lend()`) on hosted pages
       --color <WHEN>          When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
   -h, --help                  Print help
 

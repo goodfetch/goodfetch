@@ -115,6 +115,7 @@ postcard = { version = "1" }
 potential_utf = { version = "0.1", default-features = false, features = ["alloc", "zerovec"] }
 primeorder = { version = "0.14", default-features = false, features = ["basepoint-table", "std"] }
 proc-macro2 = { version = "1", default-features = false, features = ["span-locations"] }
+proptest = { version = "1" }
 psl = { version = "2" }
 quick-xml = { version = "0.41", features = ["overlapped-lists", "serialize"] }
 rand = { version = "0.8" }

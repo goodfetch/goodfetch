@@ -326,6 +326,16 @@ class ConnectionCrawlScopeSettings(TypedDict):
     """
 
 
+class ConnectionCrawlTrapLinksSettings(TypedDict):
+    """The `crawl.trap_links` settings of `FoxhoundSettings`."""
+
+    avoid: NotRequired[bool]
+    """Whether the Frontier avoids links a person cannot see (ADR 0035), set for the Run or for one of its Labels, whose own value wins for its requests. On by default: on the browser tier, invisible trap links are not added, with `trap_link`, and on the HTTP tier, markup-hidden links are marked as suspected traps that a browser tier never follows (`decoy`). Off, `trap_links::judge` runs on no link of a links batch and nothing of it is written, so hidden links are added and followed like any other; Site preferences such as robots.txt and use signals are still obeyed (ADR 0086). Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, and carries the warning `trap_links_off` (ADR 0023).
+
+    `crawl.trap_links.avoid`.
+    """
+
+
 class ConnectionCrawlSettings(TypedDict):
     """The `crawl` settings of `FoxhoundSettings`."""
 
@@ -438,6 +448,8 @@ class ConnectionCrawlSettings(TypedDict):
     """
 
     scope: NotRequired[ConnectionCrawlScopeSettings]
+
+    trap_links: NotRequired[ConnectionCrawlTrapLinksSettings]
 
 
 class ConnectionDatasetQuerySettings(TypedDict):
@@ -555,6 +567,22 @@ class ConnectionEgressSettings(TypedDict):
     """
 
     rotation_block: NotRequired[ConnectionEgressRotationBlockSettings]
+
+
+class ConnectionEscalationSettings(TypedDict):
+    """The `escalation` settings of `FoxhoundSettings`."""
+
+    proxy_kinds: NotRequired[list[Literal["datacenter", "isp", "residential", "mobile"]] | None]
+    """The ordered proxy kinds (`datacenter`, `isp`, `residential`, `mobile`) a crawl's Session pool climbs on a 401, 403 or 429 without a challenge page: unset, the kinds the Run's Proxy provider configures, cheapest first, so a run with no paid pool configured spends nothing; set, it narrows that list. A Recipe may set it, as `proxy.kind` is; a Client acting for a model is refused with `setting_locked`.
+
+    `escalation.proxy_kinds`.
+    """
+
+    trial_interval: NotRequired[timedelta | None]
+    """How often an escalated domain sends one trial request through a Session at the proxy kind below, stepping back down when it succeeds and keeping the costlier kind when it is blocked: 600 s (10 minutes). Unset (`null`), no periodic trial runs.
+
+    `escalation.trial_interval`.
+    """
 
 
 class ConnectionExportCsvSettings(TypedDict):
@@ -1384,7 +1412,7 @@ class ConnectionSecretsSettings(TypedDict):
     """The `secrets` settings of `FoxhoundSettings`."""
 
     placeholders: NotRequired[Mapping[str, SecretsPlaceholdersEntry1 | SecretsPlaceholdersEntry2]]
-    """Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
+    """Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
 
     `secrets.placeholders`.
     """
@@ -2108,6 +2136,8 @@ class FoxhoundSettings(TypedDict):
 
     egress: NotRequired[ConnectionEgressSettings]
 
+    escalation: NotRequired[ConnectionEscalationSettings]
+
     export: NotRequired[ConnectionExportSettings]
 
     extraction: NotRequired[ConnectionExtractionSettings]
@@ -2423,6 +2453,16 @@ class RunCrawlScopeSettings(TypedDict):
     """
 
 
+class RunCrawlTrapLinksSettings(TypedDict):
+    """The `crawl.trap_links` settings of `CrawlSettings`."""
+
+    avoid: NotRequired[bool]
+    """Whether the Frontier avoids links a person cannot see (ADR 0035), set for the Run or for one of its Labels, whose own value wins for its requests. On by default: on the browser tier, invisible trap links are not added, with `trap_link`, and on the HTTP tier, markup-hidden links are marked as suspected traps that a browser tier never follows (`decoy`). Off, `trap_links::judge` runs on no link of a links batch and nothing of it is written, so hidden links are added and followed like any other; Site preferences such as robots.txt and use signals are still obeyed (ADR 0086). Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, and carries the warning `trap_links_off` (ADR 0023).
+
+    `crawl.trap_links.avoid`.
+    """
+
+
 class RunCrawlSettings(TypedDict):
     """The `crawl` settings of `CrawlSettings`."""
 
@@ -2536,6 +2576,8 @@ class RunCrawlSettings(TypedDict):
 
     scope: NotRequired[RunCrawlScopeSettings]
 
+    trap_links: NotRequired[RunCrawlTrapLinksSettings]
+
 
 class RunDatasetQuerySettings(TypedDict):
     """The `dataset.query` settings of `CrawlSettings`."""
@@ -2643,6 +2685,22 @@ class RunEgressSettings(TypedDict):
     """
 
     rotation_block: NotRequired[RunEgressRotationBlockSettings]
+
+
+class RunEscalationSettings(TypedDict):
+    """The `escalation` settings of `CrawlSettings`."""
+
+    proxy_kinds: NotRequired[list[Literal["datacenter", "isp", "residential", "mobile"]] | None]
+    """The ordered proxy kinds (`datacenter`, `isp`, `residential`, `mobile`) a crawl's Session pool climbs on a 401, 403 or 429 without a challenge page: unset, the kinds the Run's Proxy provider configures, cheapest first, so a run with no paid pool configured spends nothing; set, it narrows that list. A Recipe may set it, as `proxy.kind` is; a Client acting for a model is refused with `setting_locked`.
+
+    `escalation.proxy_kinds`.
+    """
+
+    trial_interval: NotRequired[timedelta | None]
+    """How often an escalated domain sends one trial request through a Session at the proxy kind below, stepping back down when it succeeds and keeping the costlier kind when it is blocked: 600 s (10 minutes). Unset (`null`), no periodic trial runs.
+
+    `escalation.trial_interval`.
+    """
 
 
 class RunExportCsvSettings(TypedDict):
@@ -3421,7 +3479,7 @@ class RunSecretsSettings(TypedDict):
     """The `secrets` settings of `CrawlSettings`."""
 
     placeholders: NotRequired[Mapping[str, SecretsPlaceholdersEntry1 | SecretsPlaceholdersEntry2]]
-    """Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
+    """Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
 
     `secrets.placeholders`.
     """
@@ -3810,6 +3868,8 @@ class CrawlSettings(TypedDict):
 
     egress: NotRequired[RunEgressSettings]
 
+    escalation: NotRequired[RunEscalationSettings]
+
     export: NotRequired[RunExportSettings]
 
     extraction: NotRequired[RunExtractionSettings]
@@ -3887,6 +3947,16 @@ class LabelCrawlRetrySettings(TypedDict):
     """
 
 
+class LabelCrawlTrapLinksSettings(TypedDict):
+    """The `crawl.trap_links` settings of `LabelSettings`."""
+
+    avoid: NotRequired[bool]
+    """Whether the Frontier avoids links a person cannot see (ADR 0035), set for the Run or for one of its Labels, whose own value wins for its requests. On by default: on the browser tier, invisible trap links are not added, with `trap_link`, and on the HTTP tier, markup-hidden links are marked as suspected traps that a browser tier never follows (`decoy`). Off, `trap_links::judge` runs on no link of a links batch and nothing of it is written, so hidden links are added and followed like any other; Site preferences such as robots.txt and use signals are still obeyed (ADR 0086). Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, and carries the warning `trap_links_off` (ADR 0023).
+
+    `crawl.trap_links.avoid`.
+    """
+
+
 class LabelCrawlSettings(TypedDict):
     """The `crawl` settings of `LabelSettings`."""
 
@@ -3903,6 +3973,8 @@ class LabelCrawlSettings(TypedDict):
     """
 
     retry: NotRequired[LabelCrawlRetrySettings]
+
+    trap_links: NotRequired[LabelCrawlTrapLinksSettings]
 
 
 class LabelFetchKeptResponsesSettings(TypedDict):
@@ -3936,6 +4008,16 @@ class LabelFetchSettings(TypedDict):
     """The tier that fetches each crawl request's document, set for the Run or for one of its Labels: `auto` (the default) lets the engine choose, whether set or left at the built-in default: it learns the tier per Label on each domain by sample comparison, the first `fetch.sample.count` requests (3) of a Label on a domain each run on `http` and then on `browser`, whose run commits (sent from one Session, or from two that share nothing where `fetch.http_from` sends the Label's HTTP from the transport), and, under `fetch.http_from: learned`, where its `http` run differed, once more on `browser_fetch` from the hop page of the browser run's Session, its run discarded, the Label moving to `http` once all of them staged the same Records (compared after Unicode NFC and whitespace normalization of their strings, in any order) and the same enqueues, the browser's run never matching where it ended on another URL or read its document in another `document.characterSet`, and staying on `browser` for the Run where its browser sample met a consent wall; split by the first segment of its URL paths when its samples disagree by segment (a segment whose own samples disagree stays on `browser`; at most 16 segments per Label and domain, the rest on `browser`), to `browser_fetch` under `learned` once every sample matched there or over `http`, and on `browser` otherwise; a choice is sampled again as `fetch.sample.refresh_after` says; the choice is kept in the run file, so a resumed crawl takes it again, and Provenance records the tier that sent each attempt's document, `browser_fetch` where a document tier's request left from inside the Session's browser, as it does under `auto` unless `fetch.http_from` sends it from the Session's own transport, and whether it was forced; a request on `http` escalates to the browser at the first call that tier cannot serve exactly, in a Session of its own whose client is its browser where the request was sent from a Session's own transport; `http` and `browser` force those tiers, nothing escalating, and a call the forced tier cannot serve fails with `browser_required`; a `standard` Session forced onto `http` sends from its own transport, which presents its browser's `User-Agent` and document request headers (where the browser is an installed one, such as the distribution's Chromium on Linux arm64 and musl, those of the version its executable prints for `--version`, read once per Run without starting a browser; none, with the Run warned `browser_version_unread`, where no browser is installed or it does not print a version and exit within 10 seconds), as do the reads of robots.txt, sitemaps and AI-use signal files that transport sends under every tier, and keeps the Session's cookies in a jar of its own, over reqwest's TLS fingerprint, not the browser's; `light_browser` forces the Lightpanda tier where `fetch.light_browser` allows it, and under `auto` a Run that allows it also runs a sample on `light_browser` where its `http` run differed, the Label moving to `light_browser` once every sample matched there or over `http`; under `auto`, a sample whose `http` run escalated at a network wait also runs on `discovered_api` once its browser run answered: the JSON calls the browser's page made, read as a page-number or cursor plan, are replayed over HTTP for the same request, from the client its `http` run was sent from, and under `fetch.http_from: learned` once more from inside the Session's browser where that replay differed, each replayed call passing the navigation gate, a `page.wait_for_response` armed before a navigation of its page answered from the calls that navigation replays and any other escalating, and a Label whose samples all matched there, or over `http`, moves to `discovered_api`, its later requests replaying the plan for their own pages from the client every sample's replay matched from, its own transport where each matched there and the browser otherwise, which Provenance names in `calls_sent_on`; `browser_fetch` forces the HTTP tier sent from inside the Session's browser context, the one tier that sends HTTP with the browser's own TLS fingerprint, its cookies the Session's, nothing escalating; forcing `discovered_api` is refused with `capability_unavailable` at the crawl's start until a forced tier takes its browser sample.
 
     `fetch.tier`.
+    """
+
+
+class LabelSecretsSettings(TypedDict):
+    """The `secrets` settings of `LabelSettings`."""
+
+    placeholders: NotRequired[Mapping[str, SecretsPlaceholdersEntry1 | SecretsPlaceholdersEntry2]]
+    """Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
+
+    `secrets.placeholders`.
     """
 
 
@@ -3977,6 +4059,8 @@ class LabelSettings(TypedDict):
     crawl: NotRequired[LabelCrawlSettings]
 
     fetch: NotRequired[LabelFetchSettings]
+
+    secrets: NotRequired[LabelSecretsSettings]
 
     session: NotRequired[LabelSessionSettings]
 

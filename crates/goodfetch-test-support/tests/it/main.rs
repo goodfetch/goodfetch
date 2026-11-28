@@ -30,6 +30,7 @@ mod extra_loopback;
 mod hostile_tables;
 mod identity_consistency;
 mod journey_run;
+mod journey_surfaces;
 #[cfg(target_os = "linux")]
 mod lazyfs;
 mod local_model;

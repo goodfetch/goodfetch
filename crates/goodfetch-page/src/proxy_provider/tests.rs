@@ -20,7 +20,7 @@ use serde_json::json;
 use super::failure::{ProviderAnswer, ProviderFailure};
 use super::{
     Chosen, Endpoint, Offer, ProxyDriver, ProxyProvider, Refusal, Sticky, Wanted, apify,
-    bright_data, list, oxylabs, priced,
+    bright_data, oxylabs, priced,
 };
 
 /// A provider with one proxy of two kinds, its exits in two countries,
@@ -73,7 +73,7 @@ fn country(code: &str) -> CountryCode {
 }
 
 fn fake() -> ProxyDriver {
-    ProxyDriver::new("fake", Fake::new())
+    ProxyDriver::new("fake", Fake::new(), None)
 }
 
 fn wanted(kind: Option<ProxyKind>, country_code: Option<&str>) -> Wanted {
@@ -173,7 +173,7 @@ fn listed(servers: &serde_json::Value) -> ProxyDriver {
         "servers": servers,
     }))
     .unwrap();
-    ProxyDriver::new("list", list::List::new(&configuration))
+    ProxyDriver::open("list", &configuration).unwrap()
 }
 
 /// What a Session opened `ordinal`-th was given: its server, kind and
@@ -341,14 +341,7 @@ fn account(account: Option<&str>, extra: &serde_json::Value) -> ProxyProviderCon
 /// `extra` fields.
 fn adapter(name: &str, extra: &serde_json::Value) -> ProxyDriver {
     let configuration = account(Some("me"), extra);
-    match name {
-        bright_data::NAME => {
-            ProxyDriver::new(name, bright_data::BrightData::new(&configuration).unwrap())
-        }
-        oxylabs::NAME => ProxyDriver::new(name, oxylabs::Oxylabs::new(&configuration).unwrap()),
-        apify::NAME => ProxyDriver::new(name, apify::Apify::new(&configuration)),
-        other => panic!("no adapter `{other}`"),
-    }
+    ProxyDriver::open(name, &configuration).unwrap()
 }
 
 /// What a Session was given: its server, kind, username and lifetime in
@@ -586,5 +579,59 @@ fn a_known_failure_is_proxy_provider_unavailable_naming_it_but_bad_credentials(
     assert_eq!(
         error.map(|error| (error.code(), error.details().unwrap()["failure"].clone())),
         named.map(|named| ("proxy_provider_unavailable", json!(named)))
+    );
+}
+
+/// `offered_kinds` filters endpoints by `proxy.country` with the same
+/// predicate as `choose`, so country-tagged `list` providers never advertise a
+/// kind with zero matching exits or falsely mark a kind `rotatable = true`
+/// when only one exit matches; hosted providers serve any country and stay
+/// rotatable (spec #600).
+///
+/// Covers: story:8-221, story:8-222, setting:proxy.country
+#[test]
+fn offered_kinds_filters_by_country_and_computes_rotatable_per_matching_exits() {
+    let driver = listed(&json!([
+        { "server": "http://127.0.0.1:3001", "kind": "datacenter", "country": "US" },
+        { "server": "http://127.0.0.1:3002", "kind": "datacenter", "country": "US" },
+        { "server": "http://127.0.0.1:3003", "kind": "datacenter", "country": "DE" },
+        { "server": "http://127.0.0.1:3004", "kind": "residential", "country": "US" },
+        { "server": "http://127.0.0.1:3005", "kind": "isp" },
+    ]));
+
+    assert_eq!(
+        driver.offered_kinds(None),
+        vec![
+            (ProxyKind::Datacenter, true),
+            (ProxyKind::Isp, false),
+            (ProxyKind::Residential, false),
+        ]
+    );
+    let de = country("DE");
+    assert_eq!(
+        driver.offered_kinds(Some(&de)),
+        vec![(ProxyKind::Datacenter, false)],
+        "DE has only 1 datacenter exit (not rotatable) and 0 isp/residential exits"
+    );
+    let us = country("US");
+    assert_eq!(
+        driver.offered_kinds(Some(&us)),
+        vec![
+            (ProxyKind::Datacenter, true),
+            (ProxyKind::Residential, false),
+        ],
+        "US has 2 datacenter exits (rotatable) and 1 residential exit"
+    );
+    let fr = country("FR");
+    assert_eq!(driver.offered_kinds(Some(&fr)), Vec::new());
+
+    let hosted = adapter("apify", &json!({}));
+    assert_eq!(
+        hosted.offered_kinds(Some(&de)),
+        vec![
+            (ProxyKind::Datacenter, true),
+            (ProxyKind::Residential, true),
+        ],
+        "hosted providers serve any country and rotate via sticky sessions"
     );
 }

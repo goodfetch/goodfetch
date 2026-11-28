@@ -29,7 +29,8 @@ import {
   type JourneyFacts,
   type JourneyResultDocument,
 } from "./journey-document.ts";
-import type { ProcessRecord, RecordedProcess } from "./process-record.ts";
+import type { DaemonDescription } from "./daemon.ts";
+import type { ProcessRecord, RecordedProcess, SpawnOptions } from "./process-record.ts";
 import { productEnv, type Product } from "./product-env.ts";
 import { judgeTask, type ProvingGroundDescription, type TaskResult } from "./proving-ground.ts";
 import { ajv } from "./schemas.ts";
@@ -90,12 +91,24 @@ export interface JourneyRunStart {
    * (#665): `served` for a variant whose engine downloads its browser.
    */
   readonly browserDownload?: BrowserDownload | undefined;
+  /** Whether to start the Product's Daemon in the Journey's home (defaults to `true` for `integration-*` surfaces). */
+  readonly daemon?: boolean | undefined;
+  /** Whether the started Daemon enables its HTTP JSON-RPC listener (defaults to `true` for `integration-*` surfaces). */
+  readonly httpListener?: boolean | undefined;
+  /** Whether the Journey's home lays out a Browser cache (`--browser`). */
+  readonly browser?: boolean | undefined;
 }
 
 /** How a `journey()` variant's home is laid out. */
 export interface JourneyOptions {
   /** As `JourneyRunStart`'s `browserDownload`. */
   readonly browserDownload?: BrowserDownload | undefined;
+  /** As `JourneyRunStart`'s `daemon`. */
+  readonly daemon?: boolean | undefined;
+  /** As `JourneyRunStart`'s `httpListener`. */
+  readonly httpListener?: boolean | undefined;
+  /** As `JourneyRunStart`'s `browser`. */
+  readonly browser?: boolean | undefined;
 }
 
 /** A tool's result for one check's task, without the task: what the oracle judges. */
@@ -122,8 +135,12 @@ export interface JourneyRun {
   readonly env: Readonly<Record<string, string>>;
   /** The Proving ground started on the Journey's seed, for a Journey with a `[proving_ground]` table. */
   readonly provingGround: ProvingGroundDescription | undefined;
+  /** The Daemon started in the Journey's home, when requested or for an `integration-*` surface. */
+  readonly daemon: DaemonDescription | undefined;
   /** Runs the executable with `args` in the home: how a step pinned `on = "cli"` runs in any variant. */
   command(args: readonly string[]): RecordedProcess;
+  /** Spawns an arbitrary command recorded in this Journey run's process record (e.g. a fixture server). */
+  spawn(program: string, args: readonly string[], options?: SpawnOptions): RecordedProcess;
   /** Records the surface's package, such as an `sdk-typescript` variant's npm package and its version. */
   surfacePackage(name: string, version: string): void;
   /**
@@ -198,6 +215,8 @@ export async function startJourneyRun(start: JourneyRunStart): Promise<JourneyRu
       `${variant.id} lists no surface \`${start.surface}\`: it lists ${Object.keys(variant.surfaces).join(", ")}`,
     );
   }
+  const wantsDaemon = start.daemon ?? start.surface.startsWith("integration-");
+  const wantsHttpListener = start.httpListener ?? start.surface.startsWith("integration-");
   const started = await startTestEnv({
     processes: start.processes,
     testName: start.testName,
@@ -205,6 +224,9 @@ export async function startJourneyRun(start: JourneyRunStart): Promise<JourneyRu
     env: start.env,
     // The Journey's own seed, never the test's (ADR 0063).
     provingGroundSeed: variant.proving_ground?.seed,
+    daemon: wantsDaemon ? variant.product : undefined,
+    httpListener: wantsDaemon && wantsHttpListener,
+    browser: start.browser,
     browserDownload: start.browserDownload,
   });
   try {
@@ -212,6 +234,15 @@ export async function startJourneyRun(start: JourneyRunStart): Promise<JourneyRu
     const engine = toolPath(testEnv.tools, variant.product);
     const command = (args: readonly string[]): RecordedProcess =>
       start.processes.spawn(engine, args, { env: testEnv.env, cwd: testEnv.folder });
+    const spawn = (
+      program: string,
+      args: readonly string[],
+      options?: SpawnOptions,
+    ): RecordedProcess =>
+      start.processes.spawn(program, args, {
+        env: options?.env ?? testEnv.env,
+        cwd: options?.cwd ?? testEnv.folder,
+      });
     const executable = await reportedVersion(command, engine);
     return new Run({
       journey: variant,
@@ -220,6 +251,7 @@ export async function startJourneyRun(start: JourneyRunStart): Promise<JourneyRu
       testEnv,
       executable,
       command,
+      spawn,
       close: (outcome) => started.close(outcome),
     });
   } catch (error) {
@@ -255,6 +287,9 @@ export function journey(
       testName: task.fullName,
       toolManifest,
       browserDownload: options.browserDownload,
+      daemon: options.daemon,
+      httpListener: options.httpListener,
+      browser: options.browser,
     });
     let failed = true;
     try {
@@ -366,7 +401,13 @@ class Run implements JourneyRun {
   readonly testEnv: TestEnvDescription;
   readonly env: Readonly<Record<string, string>>;
   readonly provingGround: ProvingGroundDescription | undefined;
+  readonly daemon: DaemonDescription | undefined;
   readonly command: (args: readonly string[]) => RecordedProcess;
+  readonly spawn: (
+    program: string,
+    args: readonly string[],
+    options?: SpawnOptions,
+  ) => RecordedProcess;
   readonly close: (outcome?: { readonly failed: boolean }) => Promise<void>;
   readonly #journey: JourneyFile;
   readonly #executable: { readonly product: Product; readonly version: string };
@@ -391,6 +432,11 @@ class Run implements JourneyRun {
     readonly testEnv: TestEnvDescription;
     readonly executable: { readonly product: Product; readonly version: string };
     readonly command: (args: readonly string[]) => RecordedProcess;
+    readonly spawn: (
+      program: string,
+      args: readonly string[],
+      options?: SpawnOptions,
+    ) => RecordedProcess;
     readonly close: (outcome?: { readonly failed: boolean }) => Promise<void>;
   }) {
     const { journey: file, testEnv } = start;
@@ -399,9 +445,11 @@ class Run implements JourneyRun {
     this.engine = start.engine;
     this.testEnv = testEnv;
     this.command = start.command;
+    this.spawn = start.spawn;
     this.close = start.close;
     this.product = file.product;
     this.provingGround = file.proving_ground == null ? undefined : testEnv.proving_ground;
+    this.daemon = testEnv.daemon;
     this.env = productEnv(testEnv, file.product);
     this.#journey = file;
     this.#executable = start.executable;

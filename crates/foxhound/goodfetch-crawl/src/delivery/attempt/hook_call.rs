@@ -12,19 +12,49 @@
 //! [`ended_in_stage`] runs a request or page stage's chain, the Record
 //! stage's `record_stage`.
 
+use std::collections::BTreeMap;
+
 use goodfetch_engine::client::ClientRequestError;
+use goodfetch_engine::{CallContext, CallError, hostile_input};
 use goodfetch_protocol::foxhound::crawl::{CrawlRequest, HANDLER_FAILED, PushedRecord};
 use goodfetch_protocol::foxhound::hook::{
     CRAWL_HOOK_HANDLE, CrawlHookDeclaration, CrawlHookHandled, CrawlHookStage,
 };
 use goodfetch_protocol::hook::{HOOK_FAILED, HookFailedDetails};
+use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use goodfetch_protocol::page::request::SecretHeader;
 use goodfetch_protocol::run::RunId;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use super::{Answer, On, given_back};
+use super::{Answer, failed, given_back};
+use crate::crawl_run::CrawlRun;
 use crate::delivery::failure::AttemptFailure;
+use crate::hooks::Hooks;
+use crate::lease::WorkItemLease;
 use crate::policy::lease_for;
+use crate::work_items::Leased;
+
+/// What one Hook call needs from its attempt, borrowed without pulling the
+/// rest of the attempt into this module.
+#[derive(Clone, Copy)]
+pub(super) struct HookTarget<'a> {
+    pub(super) run: &'a CrawlRun,
+    pub(super) context: &'a CallContext,
+    pub(super) leased: &'a Leased,
+    pub(super) lease: &'a WorkItemLease,
+    pub(super) hooks: &'a Hooks,
+}
+
+/// Plain headers and Secret placeholder headers accumulated across an
+/// attempt's `before_request` Hooks (ADRs 0092 and 0104): placeholders stay
+/// unresolved until after the last Hook, and no later Hook can read or
+/// overwrite an earlier Hook's secret header.
+#[derive(Clone, Debug, Default)]
+pub(super) struct BeforeRequestChanges {
+    pub(super) headers: BTreeMap<String, String>,
+    pub(super) secret_headers: BTreeMap<String, SecretHeader>,
+}
 
 /// What one call of a Hook sends, borrowed from the attempt: written as
 /// `crawl_hook.handle`'s params are.
@@ -38,16 +68,112 @@ struct Calling<'a> {
     lease_epoch: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     record: Option<&'a PushedRecord>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    secret_headers: &'a BTreeMap<String, SecretHeader>,
+}
+
+/// Runs the attempt's `before_request` Hook chain in declaration order,
+/// accumulating plain `headers` and Secret-placeholder `secret_headers`
+/// without resolving any Secret value (ADRs 0092 and 0104). Returns `Ok(None)`
+/// without cloning when no `before_request` Hook matches the request's Label.
+pub(super) async fn before_request(
+    target: HookTarget<'_>,
+) -> Result<Option<BeforeRequestChanges>, Answer> {
+    let label = target.leased.crawl_request.label.as_str();
+    let hooks: Vec<&CrawlHookDeclaration> = target
+        .hooks
+        .on_request(&CrawlHookStage::BeforeRequest, label)
+        .collect();
+    if hooks.is_empty() {
+        return Ok(None);
+    }
+    let mut request = target.leased.crawl_request.clone();
+    let mut secret_headers: BTreeMap<String, SecretHeader> = BTreeMap::new();
+    for hook in hooks {
+        let handled = call_hook(target, hook, &request, &secret_headers, None).await?;
+        let claimed_before: Vec<String> = secret_headers.keys().cloned().collect();
+        if let Some(returned) = handled.headers {
+            for (name, value) in returned {
+                hostile_input::check_header_value(&name, &name)
+                    .map_err(|invalid| failed(&invalid.error()))?;
+                hostile_input::check_header_value(&name, &value)
+                    .map_err(|invalid| failed(&invalid.error()))?;
+                // A later Hook cannot overwrite a header an earlier Hook
+                // claimed as a Secret placeholder.
+                if claimed_before
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&name))
+                {
+                    continue;
+                }
+                request
+                    .headers
+                    .retain(|existing, _| !existing.eq_ignore_ascii_case(&name));
+                request.headers.insert(name, value);
+            }
+        }
+        if let Some(returned) = handled.secret_headers {
+            let mut added_by_hook: Vec<String> = Vec::new();
+            for (name, secret_header) in returned {
+                hostile_input::check_header_value(&name, &name)
+                    .map_err(|invalid| failed(&invalid.error()))?;
+                if added_by_hook
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&name))
+                {
+                    return Err(failed(&CallError::protocol(
+                        ProtocolFailure::InvalidParams,
+                        format!("the header `{name}` is named twice in `secret_headers`"),
+                    )));
+                }
+                // A later Hook cannot overwrite an earlier Hook's secret
+                // header.
+                if claimed_before
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&name))
+                {
+                    continue;
+                }
+                added_by_hook.push(name.clone());
+                request
+                    .headers
+                    .retain(|existing, _| !existing.eq_ignore_ascii_case(&name));
+                secret_headers.insert(name, secret_header);
+            }
+        }
+    }
+    Ok(Some(BeforeRequestChanges {
+        headers: request.headers,
+        secret_headers,
+    }))
 }
 
 /// The attempt through the Hooks of the request or page stage `stage` its
 /// request's Label reaches, in the order declared, each after the one
 /// before returned: `None` once every one returned, none when no Hook is
 /// there, else how the first that did not ended the attempt.
-pub(super) async fn ended_in_stage(on: &On<'_>, stage: &CrawlHookStage) -> Option<Answer> {
-    let label = on.leased.crawl_request.label.as_str();
-    for hook in on.hooks.on_request(stage, label) {
-        if let Some(answer) = called(on, hook, None).await {
+pub(super) async fn ended_in_stage(
+    target: HookTarget<'_>,
+    before: Option<BeforeRequestChanges>,
+    stage: &CrawlHookStage,
+) -> Option<Answer> {
+    let label = target.leased.crawl_request.label.as_str();
+    let hooks: Vec<&CrawlHookDeclaration> = target.hooks.on_request(stage, label).collect();
+    if hooks.is_empty() {
+        return None;
+    }
+    let (request, secret_headers) = match before {
+        Some(changes) => (
+            CrawlRequest {
+                headers: changes.headers,
+                ..target.leased.crawl_request.clone()
+            },
+            changes.secret_headers,
+        ),
+        None => (target.leased.crawl_request.clone(), BTreeMap::new()),
+    };
+    for hook in hooks {
+        if let Err(answer) = call_hook(target, hook, &request, &secret_headers, None).await {
             return Some(answer);
         }
     }
@@ -57,55 +183,72 @@ pub(super) async fn ended_in_stage(on: &On<'_>, stage: &CrawlHookStage) -> Optio
 /// One call of `hook`, on `record` at the Record stage: `None` once it
 /// returned, else how the attempt ends.
 pub(super) async fn called(
-    on: &On<'_>,
+    target: HookTarget<'_>,
     hook: &CrawlHookDeclaration,
     record: Option<&PushedRecord>,
 ) -> Option<Answer> {
-    let label = on.leased.crawl_request.label.as_str();
+    let empty = BTreeMap::new();
+    call_hook(target, hook, &target.leased.crawl_request, &empty, record)
+        .await
+        .err()
+}
+
+/// Sends one `crawl_hook.handle` call for `hook` with `crawl_request`,
+/// `secret_headers` (placeholders only) and optional `record`.
+async fn call_hook(
+    target: HookTarget<'_>,
+    hook: &CrawlHookDeclaration,
+    crawl_request: &CrawlRequest,
+    secret_headers: &BTreeMap<String, SecretHeader>,
+    record: Option<&PushedRecord>,
+) -> Result<CrawlHookHandled, Answer> {
+    let label = target.leased.crawl_request.label.as_str();
     let stage = &hook.stage;
     let calling = Calling {
-        run_id: on.run.identity.id(),
+        run_id: target.run.identity.id(),
         hook: &hook.name,
         stage,
-        crawl_request: &on.leased.crawl_request,
-        attempt: on.leased.attempt,
-        lease_epoch: on.leased.lease_epoch,
+        crawl_request,
+        attempt: target.leased.attempt,
+        lease_epoch: target.leased.lease_epoch,
         record,
+        secret_headers,
     };
-    let deadline = on.hooks.deadline(label);
-    on.lease
-        .renew(on.lease.length().max(lease_for(deadline.duration())));
-    let Ok(mut sent) = on
+    let deadline = target.hooks.deadline(label);
+    target
+        .lease
+        .renew(target.lease.length().max(lease_for(deadline.duration())));
+    let Ok(mut sent) = target
         .context
         .client()
         .send::<CrawlHookHandled>(&CRAWL_HOOK_HANDLE, &calling)
         .await
     else {
-        return Some(Answer::ClientGone);
+        return Err(Answer::ClientGone);
     };
-    let clock = on.run.identity.clock();
+    let clock = target.run.identity.clock();
     let raised = |code, message: &str, details: &Map<String, Value>| {
         Answer::failed(raised(stage, (&hook.name, label), code, message, details))
     };
     tokio::select! {
         biased;
         answer = deadline.within(&clock, stage.waited_for(), sent.answer()) => match answer {
-            Ok(Ok(CrawlHookHandled {})) => None,
+            Ok(Ok(handled)) => Ok(handled),
             Ok(Err(ClientRequestError::Failed { code, details, .. })) if given_back(&code, &details) => {
-                Some(Answer::Released)
+                Err(Answer::Released)
             }
             Ok(Err(ClientRequestError::Failed { code, retryable, message, details })) => {
-                Some(raised((code, retryable), &message, &details))
+                Err(raised((code, retryable), &message, &details))
             }
-            Ok(Err(ClientRequestError::Malformed(message))) => Some(raised(
+            Ok(Err(ClientRequestError::Malformed(message))) => Err(raised(
                 (HOOK_FAILED.name.to_owned(), true),
                 &message,
                 &Map::new(),
             )),
-            Ok(Err(_)) => Some(Answer::ClientGone),
+            Ok(Err(_)) => Err(Answer::ClientGone),
             Err(exceeded) => {
                 sent.cancel().await;
-                Some(Answer::failed(AttemptFailure::entered(
+                Err(Answer::failed(AttemptFailure::entered(
                     exceeded.code().to_owned(),
                     exceeded.retryable(),
                     exceeded.message().to_owned(),
@@ -113,9 +256,9 @@ pub(super) async fn called(
                 )))
             }
         },
-        _ = on.lease.ended() => {
+        _ = target.lease.ended() => {
             sent.cancel().await;
-            Some(Answer::LeaseEnded)
+            Err(Answer::LeaseEnded)
         }
     }
 }

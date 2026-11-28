@@ -67,6 +67,7 @@ pub use clean_up_versions::manifest_file;
 pub use fingerprint_method::{WPT_IDENTITY_SEED, WptLaunchArgs, wpt_launch_args};
 pub use human_input::{CURSORY_NAME, cursory_pin};
 pub use pages::{contribution, contribution_with};
+pub use placeholders::HeaderPlaceholders;
 /// The proxy-or-site rule (spec #577): who answered a request sent through
 /// a proxy, which Foxhound's fetch tiers apply to their own answers too
 /// (spec #579).
@@ -74,7 +75,9 @@ pub use proxy::{Answer as ProxyAnswer, Party, party};
 /// A Session's proxy as a fetch tier's own HTTP transport sends through
 /// it (#1640), opened from the same settings and Proxy-provider driver as
 /// a browser Session's.
-pub use proxy::{ProxyRoute, TransportPermit, TransportProxy};
+pub use proxy::{
+    OfferedProxyKind, ProxyRoute, TransportPermit, TransportProxy, offered_proxy_kinds,
+};
 pub use trace::provenance;
 
 /// What every relay of a browser's connections holds to, which Foxhound's

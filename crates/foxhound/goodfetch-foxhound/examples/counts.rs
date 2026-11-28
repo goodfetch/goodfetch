@@ -208,8 +208,8 @@ use goodfetch_test_support::CountingVfs;
 use goodfetch_test_support::callgrind;
 use plants::{Counted as PlantOn, politeness_plant, run_state_plant};
 use scenarios::{
-    AfterStart, BARRIER_CALLS, Frontier, Handler, Navigation, Options, Origins, PAGES, Plant,
-    body_bytes, crawl_with, entries, page_analysis_plant, run_trace_plant,
+    AfterStart, BARRIER_CALLS, Escalation, Frontier, Handler, Navigation, Options, Origins, PAGES,
+    Plant, body_bytes, crawl_with, entries, page_analysis_plant, run_trace_plant,
 };
 use serde_json::{Map, Value, json};
 
@@ -726,9 +726,38 @@ fn varying_parameter() -> Cell {
 }
 
 /// A glob in the Scope, which is what a Frontier's reads of it compile.
+/// Preserves any other subkeys already set under `"crawl"`.
 fn scoped(mut settings: Value) -> Value {
-    settings["crawl"] = json!({ "scope": { "exclude": ["http://pages.test/never/**"] } });
+    let crawl = settings
+        .as_object_mut()
+        .expect("invariant: a cell's settings are an object")
+        .entry("crawl")
+        .or_insert_with(|| json!({}));
+    crawl["scope"] = json!({ "exclude": ["http://pages.test/never/**"] });
     settings
+}
+
+/// The cell whose site answers `/page-0` with a 403 once so the domain climbs
+/// from `datacenter` to `isp` and commits its tier change in the attempt's
+/// outcome transaction (issue 1137).
+const ESCALATING_403_CELL: &str = "escalating_403";
+
+/// The cell [`ESCALATING_403_CELL`]: B1's fixture with a 403 that escalates
+/// across two configured `list` proxy kinds (`datacenter` -> `isp`) so
+/// `F2.transactions`, `F2.writer_reads` and `F2.prepares` are held across a
+/// proxy-tier climb (issue 1137).
+fn escalating_403() -> Cell {
+    Cell {
+        name: ESCALATING_403_CELL,
+        settings: scoped(json!({
+            "proxy": { "provider": "list" },
+        })),
+        frontier: FRONTIER,
+        removes: &[],
+        removes_syncs: false,
+        handler: false,
+        limit: false,
+    }
 }
 
 /// The cell `name` of the Durability level `level`, on the fixture's own
@@ -919,7 +948,7 @@ fn undelegated_at(name: &'static str, settings: Value) -> Cell {
 /// then reads no document (#1921); and the Block classification with
 /// `frontier.learning` off, scenario 1's combination, whose pages no reader
 /// needs a tree of and which then hands none to the analysis pool (#2189).
-fn switched_off() -> [Cell; 4] {
+fn switched_off() -> [Cell; 5] {
     [
         Cell {
             name: "provenance_off",
@@ -965,6 +994,15 @@ fn switched_off() -> [Cell; 4] {
                 Row::PageBlockClassifications,
                 Row::PageAnalysisHandoffs,
             ],
+            removes_syncs: false,
+            handler: false,
+            limit: false,
+        },
+        Cell {
+            name: "trap_links_avoid_off",
+            settings: scoped(json!({ "crawl": { "trap_links": { "avoid": false } } })),
+            frontier: FRONTIER,
+            removes: &[],
             removes_syncs: false,
             handler: false,
             limit: false,
@@ -1099,7 +1137,11 @@ fn cells() -> Vec<Cell> {
         two_origins(),
     ];
     cells.extend(undelegated());
-    cells.extend(switched_off().into_iter().chain([varying_parameter()]));
+    cells.extend(
+        switched_off()
+            .into_iter()
+            .chain([varying_parameter(), escalating_403()]),
+    );
     cells
 }
 
@@ -1268,6 +1310,11 @@ fn crawl(
                 Origins::Two
             } else {
                 Origins::One
+            },
+            escalation: if cell.name == ESCALATING_403_CELL {
+                Escalation::FirstPage403
+            } else {
+                Escalation::None
             },
         },
     );

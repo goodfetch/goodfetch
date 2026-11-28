@@ -144,6 +144,7 @@ use crate::clean_up_versions::{ListsRun, Versions};
 use crate::page_children::{Child, ChildKind, OnChild};
 use crate::page_events::Refusals;
 use crate::page_value::OwnFetch;
+use crate::placeholders::HeaderPlaceholders;
 use crate::url_pattern::UrlPattern;
 
 /// `browser.service_workers`'s value that keeps every service worker from
@@ -645,6 +646,10 @@ struct OwnSent {
     overrides: Overrides,
     /// Extra headers merged onto the browser's request headers.
     extra_headers: BTreeMap<String, String>,
+    /// Secret placeholder headers returned by `before_request` Hooks, checked
+    /// and resolved at every hop of the main-frame navigation (ADRs 0092 and
+    /// 0104).
+    secret_headers: Option<Arc<HeaderPlaceholders>>,
 }
 
 impl PageState {
@@ -669,6 +674,14 @@ impl PageState {
             overrides.headers = Some(merged);
         }
         Some(overrides)
+    }
+
+    /// Secret placeholder headers active on the current crawl request's own
+    /// main-frame navigation (every hop, redirects included).
+    fn own_secrets(&self) -> Option<Arc<HeaderPlaceholders>> {
+        lock(&self.own)
+            .as_ref()
+            .and_then(|own| own.secret_headers.as_ref().map(Arc::clone))
     }
 
     /// Records `Set-Cookie` headers delivered by
@@ -1580,8 +1593,12 @@ impl PageInterception {
     /// body, until the [`OwnFetchSent`] answered goes: each request for its
     /// URL that no redirect sent, the load once more with blocking off
     /// included. A bodiless `GET` changes nothing.
-    pub(crate) fn send_own(&self, own: OwnFetch<'_>) -> OwnFetchSent {
-        if own.is_bodiless_get() {
+    pub(crate) fn send_own(
+        &self,
+        own: OwnFetch<'_>,
+        secret_headers: Option<HeaderPlaceholders>,
+    ) -> OwnFetchSent {
+        if own.is_bodiless_get() && secret_headers.is_none() {
             return OwnFetchSent(None);
         }
         let Ok(mut url) = url::Url::parse(own.url) else {
@@ -1599,6 +1616,7 @@ impl PageInterception {
                     ..Overrides::default()
                 },
                 extra_headers: own.headers.cloned().unwrap_or_default(),
+                secret_headers: secret_headers.map(Arc::new),
             });
         }
         OwnFetchSent(state)

@@ -129,6 +129,16 @@ fn a_labels_tier_forces_its_own_requests_over_the_runs(
 #[case::a_stealth_item(json!({ "stealth": { "fingerprint_method": "engine" } }), "setting_not_applicable", "stealth.fingerprint_method")]
 #[case::a_hook_timeout_not_a_duration(json!({ "timeout": { "hook": "fast" } }), "setting_invalid", "timeout.hook")]
 #[case::a_retry_not_a_boolean(json!({ "crawl": { "retry": { "handler_failed": "yes" } } }), "setting_invalid", "crawl.retry.handler_failed")]
+#[case::a_secret_placeholder_raw_value(
+    json!({ "secrets": { "placeholders": { "api": { "reference": "raw-secret-not-a-ref", "domains": ["example.com"] } } } }),
+    "setting_invalid",
+    "secrets.placeholders"
+)]
+#[case::a_secret_placeholder_subdomain(
+    json!({ "secrets": { "placeholders": { "api": { "reference": "env:API", "domains": ["www.example.com"] } } } }),
+    "setting_invalid",
+    "secrets.placeholders"
+)]
 fn a_label_setting_it_cannot_take_is_refused(
     #[case] settings: Value,
     #[case] code: &str,
@@ -252,6 +262,35 @@ fn a_requests_http_leaves_from_its_labels_choice_else_the_runs(
         ),
         (expected, Choosing::Engine)
     );
+}
+
+/// A Label accepts `crawl.trap_links.avoid` as a Boolean and refuses a
+/// non-Boolean with `setting_invalid`.
+///
+/// Covers: setting:crawl.trap_links.avoid
+#[test]
+fn a_label_sets_crawl_trap_links_avoid_as_a_boolean() {
+    let labels = LabelSettings::of(&declared(&[
+        (
+            "traps",
+            json!({ "crawl": { "trap_links": { "avoid": false } } }),
+        ),
+        (
+            "strict",
+            json!({ "crawl": { "trap_links": { "avoid": true } } }),
+        ),
+        ("plain", json!({})),
+    ]))
+    .unwrap();
+    let entries: Vec<(&str, bool)> = labels.avoid_trap_links().collect();
+    assert_eq!(entries, vec![("strict", true), ("traps", false)]);
+
+    let error = LabelSettings::of(&declared(&[(
+        "bad",
+        json!({ "crawl": { "trap_links": { "avoid": "off" } } }),
+    )]))
+    .unwrap_err();
+    assert_eq!(error.code(), "setting_invalid");
 }
 
 /// The Run's `fetch.http_from` under `run`, its Run layer, and whether the

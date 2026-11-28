@@ -307,7 +307,29 @@ enum Opener {
     /// Run reopens none of them, the pool opening each again at its next
     /// page. Its egress relay binds the rotation position the pool gave
     /// it, when it gave one.
-    Pool { address_ordinal: Option<u64> },
+    Pool {
+        address_ordinal: Option<u64>,
+        proxy_kind: Option<goodfetch_protocol::page::proxy::ProxyKind>,
+    },
+}
+
+impl Opener {
+    fn proxy_kind(self) -> Option<goodfetch_protocol::page::proxy::ProxyKind> {
+        match self {
+            Self::Pool { proxy_kind, .. } => proxy_kind,
+            Self::Default => None,
+        }
+    }
+
+    fn address_ordinal(self, position: u32) -> u64 {
+        match self {
+            Self::Pool {
+                address_ordinal: Some(ordinal),
+                ..
+            } => ordinal,
+            Self::Default | Self::Pool { .. } => rotation_ordinal(position),
+        }
+    }
 }
 
 /// The Provenance action of a Session held to the policy by interception
@@ -593,21 +615,14 @@ impl Sessions {
     /// now, launching the Run's browser when no Session has.
     pub(crate) async fn new_session(
         &self,
-        params: NewSessionParams,
+        mut params: NewSessionParams,
         context: &CallContext,
     ) -> Result<SessionOpened, CallError> {
         let run = live(&params.run_id, context).await?;
-        let settings = own_settings(&params.settings, &run, context)?;
-        let own_source = params.source.is_some();
-        let named = named_source(&run, params.source, context);
-        // A Session's own source meets the rule `session.source` meets in
-        // every layer (ADR 0056), in the layer `named_source` gives it; the
-        // Run's met it when the Run started.
-        if own_source && let Some(named) = &named {
-            check_session_source(&named.source, Some(named.layer))
-                .map_err(|error| settings_error(&error, context))?;
-        }
-        let settings = extractor_installed(settings, &run, context).await?;
+        let named = checked_new_source(&run, &mut params, context)?;
+        let settings = self
+            .session_settings_for(&run, &params.settings, context)
+            .await?;
         let (identity, emulation) =
             session_plans(&settings, &run.identity, named.as_ref(), context)?;
         let seed = IdentitySeed(run.entropy.fork().await.next_u64());
@@ -619,7 +634,7 @@ impl Sessions {
         let (position, pool, human_cell) = taken(&mut *self.state.lock().await, &run)?;
         let human_input = human_input_of(&human_cell, &run, &identity, context).await;
         let owner = run.identity.owner().child();
-        let proxy = open_proxy((&run, &owner), &settings, context, position).await?;
+        let proxy = open_proxy((&run, &owner), &settings, context, position, None).await?;
         no_proxy_under(borrowed.as_ref(), proxy.as_deref())?;
         let relay = open_relay(
             (&run, &owner),
@@ -703,6 +718,17 @@ impl Sessions {
         })
     }
 
+    /// Reads a new Run-level Session's own settings and checks its extractor.
+    async fn session_settings_for(
+        &self,
+        run: &Arc<BrowserRun>,
+        raw: &Map<String, Value>,
+        context: &CallContext,
+    ) -> Result<Values, CallError> {
+        let own = own_settings(raw, run, context)?;
+        extractor_installed(own, run, context).await
+    }
+
     /// Opens a page in the default Session of the live Run `run_id`, opened
     /// now when the Run has none; `closed` once it is closed.
     pub(crate) async fn new_default_page(
@@ -758,31 +784,41 @@ impl Sessions {
         &self,
         run: &Arc<BrowserRun>,
         borrowed: Option<&CdpUrl>,
-        (identity, emulation): (&SessionIdentityPlan, &SessionEmulation),
+        plans: (&SessionIdentityPlan, &SessionEmulation),
         opener: Opener,
         context: &CallContext,
     ) -> Result<u32, CallError> {
-        let default_settings = Values::default();
-        no_local_address_on(run, &default_settings, source_of(borrowed))?;
+        self.open_held_with_settings(run, borrowed, plans, &Values::default(), opener, context)
+            .await
+    }
+
+    /// [`Self::open_held`] carrying `own`, the Label-scoped Session settings
+    /// (such as `secrets.placeholders`, ADR 0093) that a pool Session takes
+    /// over its Run's settings.
+    async fn open_held_with_settings(
+        &self,
+        run: &Arc<BrowserRun>,
+        borrowed: Option<&CdpUrl>,
+        (identity, emulation): (&SessionIdentityPlan, &SessionEmulation),
+        own: &Values,
+        opener: Opener,
+        context: &CallContext,
+    ) -> Result<u32, CallError> {
+        no_local_address_on(run, own, source_of(borrowed))?;
         let signing = open_signing(run, identity.signing.as_ref(), context).await?;
         let seed = IdentitySeed(run.entropy.fork().await.next_u64());
-        let fingerprint = fingerprint_of(run, &default_settings, identity, seed, context).await?;
+        let fingerprint = fingerprint_of(run, own, identity, seed, context).await?;
         let (position, pool, human_cell) = taken(&mut *self.state.lock().await, run)?;
         let human_input = human_input_of(&human_cell, run, identity, context).await;
         let owner = run.identity.owner().child();
-        let proxy = open_proxy((run, &owner), &default_settings, context, position).await?;
+        let proxy = open_proxy((run, &owner), own, context, position, opener.proxy_kind()).await?;
         no_proxy_under(borrowed, proxy.as_deref())?;
         // A pool Session's relay binds the position its pool gave it, which
         // its HTTP requests leave from too (ADR 0044's #682 note).
-        let address_ordinal = match opener {
-            Opener::Pool {
-                address_ordinal: Some(ordinal),
-            } => ordinal,
-            Opener::Default | Opener::Pool { .. } => rotation_ordinal(position),
-        };
+        let address_ordinal = opener.address_ordinal(position);
         let relay = open_relay(
             (run, &owner),
-            &default_settings,
+            own,
             proxy.as_ref(),
             borrowed.is_some(),
             &pool,
@@ -793,7 +829,7 @@ impl Sessions {
         let seat = match borrowed {
             Some(cdp_url) => pool.borrowed_seat(cdp_url.clone(), TaskStarter::clone(&owner)),
             None => pool.seat(
-                placement(run, &default_settings, fingerprint.as_ref()),
+                placement(run, own, fingerprint.as_ref()),
                 egress(proxy.as_ref(), relay.as_ref()),
                 emulation.clone(),
                 TaskStarter::clone(&owner),
@@ -803,7 +839,7 @@ impl Sessions {
             self.record(
                 run,
                 SessionRow::the_default(position, seed),
-                &Values::default(),
+                own,
                 borrowed,
                 context,
             )
@@ -832,7 +868,7 @@ impl Sessions {
             run: Arc::clone(run),
             position,
             seat,
-            settings: Values::default(),
+            settings: own.clone(),
             life: SessionLife::new(session.clone(), attributes, SessionState::Open),
             proxy,
             egress_marked: OnceCell::new(),
@@ -963,6 +999,21 @@ impl Sessions {
         Box::pin(self.new_page(&session, &Map::new(), &pooled.place, context)).await
     }
 
+    /// Whether the pooled Session `pooled` names in `run_id` has already
+    /// opened its browser context (spec #600; ADR 0102).
+    pub(crate) async fn is_pool_session_open(
+        &self,
+        run_id: &RunId,
+        pooled: &PooledSession,
+    ) -> bool {
+        let state = self.state.lock().await;
+        state
+            .runs
+            .get(run_id)
+            .and_then(|run| run.pooled.get(&pooled.id))
+            .is_some_and(|cell| cell.initialized())
+    }
+
     /// The Session a crawl's Session pool names `pooled` in the live Run
     /// `run_id`, opened as [`Sessions::new_pool_page`] opens it when it has
     /// no browser context yet.
@@ -974,8 +1025,8 @@ impl Sessions {
     ) -> Result<SessionId, CallError> {
         let run = live(run_id, context).await?;
         let named = named_source(&run, pooled.source.clone(), context);
-        let (identity, emulation) =
-            session_plans(&Values::default(), &run.identity, named.as_ref(), context)?;
+        let own = self.handler_pages.session_settings(run_id, &pooled.id);
+        let (identity, emulation) = session_plans(&own, &run.identity, named.as_ref(), context)?;
         let borrowed = opening_source(named)?;
         self.reach(&run, context).await?;
         let cell = Arc::clone(
@@ -986,13 +1037,15 @@ impl Sessions {
         );
         let opener = Opener::Pool {
             address_ordinal: pooled.address_ordinal,
+            proxy_kind: pooled.proxy_kind,
         };
         let position = *cell
             .get_or_try_init(|| {
-                self.open_held(
+                self.open_held_with_settings(
                     &run,
                     borrowed.as_ref(),
                     (&identity, &emulation),
+                    &own,
                     opener,
                     context,
                 )
@@ -1683,6 +1736,7 @@ async fn open_proxy(
     own: &Values,
     context: &CallContext,
     position: u32,
+    proxy_kind: Option<goodfetch_protocol::page::proxy::ProxyKind>,
 ) -> Result<Option<Arc<SessionProxy>>, CallError> {
     let Some(settings) = run.identity.settings() else {
         return match own.keys().next() {
@@ -1724,6 +1778,7 @@ async fn open_proxy(
         session: &session,
         ordinal: u64::from(position),
         currencies: &currencies,
+        proxy_kind,
     };
     Ok(
         SessionProxy::open(&resolved, &proxy_run(run, tasks), &opening)
@@ -1954,6 +2009,23 @@ async fn reopened_session(
         page_listeners: session_pages::PageListeners::default(),
         run_index: context.engine().run_index().clone(),
     })
+}
+
+/// Checks a Session's own source against the `session.source` rules (ADR 0056)
+/// while passing the Run's already-checked source through unchanged.
+fn checked_new_source(
+    run: &Arc<BrowserRun>,
+    params: &mut NewSessionParams,
+    context: &CallContext,
+) -> Result<Option<NamedSource>, CallError> {
+    let own = params.source.take();
+    let own_source = own.is_some();
+    let named = named_source(run, own, context);
+    if own_source && let Some(named) = &named {
+        check_session_source(&named.source, Some(named.layer))
+            .map_err(|error| settings_error(&error, context))?;
+    }
+    Ok(named)
 }
 
 /// The Session source a Session of `run` opens from: `own`, the call's own
@@ -2292,7 +2364,7 @@ async fn reopened_egress(
     if borrowed.is_some() {
         return (None, None, None);
     }
-    let proxy = match open_proxy((run, tasks), settings, context, position).await {
+    let proxy = match open_proxy((run, tasks), settings, context, position, None).await {
         Ok(proxy) => proxy,
         Err(error) => return (None, None, Some(error)),
     };

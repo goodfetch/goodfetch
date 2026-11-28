@@ -62,6 +62,24 @@ impl NotificationEndpoint {
         self.endpoint.judge(url.as_str())
     }
 
+    /// Judges `host` on `port`, resolving its addresses when
+    /// `egress.no_private_endpoints` is on, for operator-configured endpoints
+    /// whose drivers connect directly (such as SQL, object-storage, FTP and
+    /// SFTP Sinks, ADR 0017).
+    ///
+    /// # Errors
+    ///
+    /// [`WholeFailure::Refused`] when the host or any resolved address is
+    /// refused; [`WholeFailure::Network`] when lookup fails while
+    /// `egress.no_private_endpoints` is on.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future abandons the lookup without opening a connection.
+    pub async fn judge_host(&self, named: &str, host: &str, port: u16) -> Result<(), WholeFailure> {
+        self.endpoint.judge_host(named, host, port).await
+    }
+
     /// Sends `request`, whose URI is the channel's absolute URL, and
     /// answers the whole answer.
     ///

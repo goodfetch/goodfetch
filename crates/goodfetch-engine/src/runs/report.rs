@@ -10,20 +10,25 @@
 //! place of the Run's handle (ADR 0145).
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use futures_util::future::BoxFuture;
 use goodfetch_protocol::page::proxy::ProxyKind;
+use goodfetch_protocol::plugin::approvals::Origin;
 use goodfetch_protocol::run::completeness::{FAILED, STOPPED};
+use goodfetch_protocol::run::warning::PLUGIN_FIGURES;
 use goodfetch_protocol::run::{
     AppliedLimit, AxisReason, Checkpoint, Completeness, EndingError, KindUsage, Lifecycle,
-    NothingDone, PluginUsage, ProxyKindBytes, RunId, RunReport, RunUsage, RunWarning, StopReason,
+    NothingDone, PluginConfinement, PluginForm, PluginRun, PluginStreamUsage, PluginUnitUsage,
+    PluginUsage, ProxyKindBytes, RunId, RunReport, RunUsage, RunWarning, StopReason,
     UNCERTAIN_EFFECTS, UsageAmount, Verdict,
 };
 use goodfetch_protocol::settings::{ExplainedSetting, WeakenedSetting};
 use goodfetch_protocol::usage::{
-    BROWSER_TIME, CACHE_HITS, MODEL_CALLS, MODEL_TOKENS, PAID_SOLVES, PLUGIN_CALLS, PLUGIN_TIME,
-    PROXY_BYTES, REQUESTS,
+    BROWSER_TIME, CACHE_HITS, MODEL_CALLS, MODEL_TOKENS, PAID_SOLVES, PLUGIN_CALLS,
+    PLUGIN_STREAM_BYTES, PLUGIN_STREAM_TIME, PLUGIN_TIME, PLUGIN_UNITS, PROXY_BYTES, REQUESTS,
 };
 use rusqlite::{Connection, OptionalExtension as _};
 
@@ -88,6 +93,20 @@ pub(super) fn assemble(
     report.usage = usage;
     report.warnings = warnings(connection)?;
     report.nothing_done = nothing_done(connection)?;
+    report.plugins = run_plugins(connection)?;
+    if !report.usage.plugin_units.is_empty()
+        && !report
+            .warnings
+            .iter()
+            .any(|warning| warning.code == PLUGIN_FIGURES)
+    {
+        report.warnings.push(RunWarning {
+            code: PLUGIN_FIGURES.to_owned(),
+            message: "Usage figures come from a Plugin.".to_owned(),
+            sessions: Vec::new(),
+            folder: None,
+        });
+    }
     for part in parts {
         if let Err(error) = part.fill(connection, &mut report) {
             tracing::warn!(%error, run_id = %report.run_id, "a part of the Run's report could not be read; the report goes without it");
@@ -259,6 +278,8 @@ pub(super) fn usage(
             .and_then(|mut cached| cached.query_row([], |row| row.get(0)))?,
         proxy_bytes_by_kind: proxy_bytes_by_kind(connection)?,
         plugins: plugins(connection)?,
+        plugin_units: plugin_units(connection)?,
+        plugin_streams: plugin_streams(connection)?,
         ..RunUsage::default()
     };
     let mut statement = connection.prepare_cached(
@@ -288,8 +309,9 @@ pub(super) fn usage(
             (CACHE_HITS, None) => usage.cache_hits = amount,
             (PAID_SOLVES, currency) => usage.paid_solves.push(UsageAmount { currency, amount }),
             (PAID_FETCH, currency) => usage.paid_fetches.push(UsageAmount { currency, amount }),
-            // `plugins` holds them, by implementation.
-            (PLUGIN_CALLS | PLUGIN_TIME, None) => {}
+            // `plugins`, `plugin_units` and `plugin_streams` hold them.
+            (PLUGIN_CALLS | PLUGIN_TIME | PLUGIN_STREAM_BYTES | PLUGIN_STREAM_TIME, None)
+            | (PLUGIN_UNITS, _) => {}
             (_, currency) => usage.other.push(KindUsage {
                 usage_kind,
                 currency,
@@ -363,6 +385,94 @@ fn plugins(connection: &Connection) -> rusqlite::Result<Vec<PluginUsage>> {
         }
     }
     Ok(plugins)
+}
+
+/// Opaque stream bytes and duration per destination (`host:port`), in
+/// destination order: the parts of `plugin_stream_bytes` and
+/// `plugin_stream_time` (ADR 0033, issue 833).
+fn plugin_streams(connection: &Connection) -> rusqlite::Result<Vec<PluginStreamUsage>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT part, usage_kind, amount FROM usage_parts WHERE usage_kind IN (?1, ?2) ORDER BY part",
+    )?;
+    let parts = statement.query_map([PLUGIN_STREAM_BYTES, PLUGIN_STREAM_TIME], |row| {
+        let amount: i64 = row.get(2)?;
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            u64::try_from(amount).unwrap_or(0),
+        ))
+    })?;
+    let mut streams: Vec<PluginStreamUsage> = Vec::new();
+    for part in parts {
+        let (destination, usage_kind, amount) = part?;
+        if streams
+            .last()
+            .is_none_or(|last| last.destination != destination)
+        {
+            streams.push(PluginStreamUsage {
+                destination,
+                bytes: 0,
+                time: 0,
+            });
+        }
+        let usage = streams
+            .last_mut()
+            .expect("invariant: the destination's entry is the last");
+        if usage_kind == PLUGIN_STREAM_BYTES {
+            usage.bytes = amount;
+        } else {
+            usage.time = amount;
+        }
+    }
+    Ok(streams)
+}
+
+/// What the Run used of each Plugin's declared spend units, in Plugin then
+/// unit order: the parts of `plugin_units`.
+fn plugin_units(connection: &Connection) -> rusqlite::Result<Vec<PluginUnitUsage>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT part, amount FROM usage_parts WHERE usage_kind = ?1 ORDER BY part",
+    )?;
+    let rows = statement.query_map([PLUGIN_UNITS], |row| {
+        let amount: i64 = row.get(1)?;
+        Ok((row.get::<_, String>(0)?, u64::try_from(amount).unwrap_or(0)))
+    })?;
+    let mut by_key: BTreeMap<(String, String), (u64, Option<UsageAmount>)> = BTreeMap::new();
+    for row in rows {
+        let (part, amount) = row?;
+        if let Some(rest) = part.strip_prefix("qty:")
+            && let Some((plugin, unit)) = rest.split_once(':')
+        {
+            let entry = by_key
+                .entry((plugin.to_owned(), unit.to_owned()))
+                .or_insert((0, None));
+            entry.0 = entry.0.saturating_add(amount);
+        } else if let Some(rest) = part.strip_prefix("price:")
+            && let Some((plugin, rest)) = rest.split_once(':')
+            && let Some((currency, unit)) = rest.split_once(':')
+        {
+            let entry = by_key
+                .entry((plugin.to_owned(), unit.to_owned()))
+                .or_insert((0, None));
+            entry.1 = Some(UsageAmount {
+                currency: Some(currency.to_owned()),
+                amount,
+            });
+        }
+    }
+    Ok(by_key
+        .into_iter()
+        .filter(|(_, (quantity, price))| {
+            *quantity > 0 || price.as_ref().is_some_and(|priced| priced.amount > 0)
+        })
+        .map(|((plugin, unit), (quantity, price))| PluginUnitUsage {
+            plugin,
+            unit,
+            quantity,
+            price,
+            from_plugin: true,
+        })
+        .collect())
 }
 
 /// Adds `delta` to what the Run used of `part` of `usage_kind`.
@@ -608,4 +718,163 @@ fn nothing_done(connection: &Connection) -> rusqlite::Result<Option<NothingDone>
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
     })
     .transpose()
+}
+
+/// Records a Plugin or SDK handler that ran in the Run's `run_plugins` table
+/// (ADRs 0016, 0033 and 0104).
+fn record_plugin(connection: &Connection, plugin: &PluginRun) -> rusqlite::Result<()> {
+    let missing = serde_json::to_string(&plugin.confinement_missing)
+        .expect("invariant: confinement_missing encodes");
+    let origin = plugin.origin.map(Origin::as_str);
+    connection
+        .prepare_cached(
+            "INSERT OR REPLACE INTO run_plugins \
+             (name, form, kind, origin, digest, network_level, confinement, confinement_missing) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .and_then(|mut cached| {
+            cached.execute((
+                &plugin.name,
+                plugin.form.as_str(),
+                &plugin.kind,
+                origin,
+                &plugin.digest,
+                &plugin.network_level,
+                plugin.confinement.as_str(),
+                missing,
+            ))
+        })?;
+    Ok(())
+}
+
+/// Every Plugin recorded in the Run's `run_plugins` table, in name order;
+/// `None` when none ran.
+pub(super) fn run_plugins(connection: &Connection) -> rusqlite::Result<Option<Vec<PluginRun>>> {
+    let mut statement = connection.prepare_cached(
+        "SELECT name, form, kind, origin, digest, network_level, confinement, confinement_missing \
+         FROM run_plugins ORDER BY name",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            let form: String = row.get(1)?;
+            let kind: Option<String> = row.get(2)?;
+            let origin: Option<String> = row.get(3)?;
+            let confinement: String = row.get(6)?;
+            let missing: String = row.get(7)?;
+            Ok(PluginRun {
+                name: row.get(0)?,
+                form: PluginForm::from_stored(&form),
+                kind,
+                origin: origin.as_deref().and_then(Origin::from_stored),
+                digest: row.get(4)?,
+                network_level: row.get(5)?,
+                confinement: PluginConfinement::from_stored(&confinement),
+                confinement_missing: serde_json::from_str(&missing)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok((!rows.is_empty()).then_some(rows))
+}
+
+/// Records an accepted third-party Plugin digest change in the Run's state
+/// and updates `run_plugins` to the accepted digest (ADR 0033).
+pub(super) fn record_plugin_change_acceptance(
+    connection: &Connection,
+    run_epoch: u64,
+    plugin: &str,
+    previous_digest: &str,
+    new_digest: Option<&str>,
+    accepted_at: &str,
+) -> rusqlite::Result<()> {
+    let epoch = i64::try_from(run_epoch).unwrap_or(i64::MAX);
+    connection
+        .prepare_cached(
+            "INSERT OR REPLACE INTO plugin_change_acceptances \
+             (run_epoch, plugin, previous_digest, new_digest, accepted_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .and_then(|mut cached| {
+            cached.execute((epoch, plugin, previous_digest, new_digest, accepted_at))
+        })?;
+    connection
+        .prepare_cached("UPDATE run_plugins SET digest = ?1 WHERE name = ?2")
+        .and_then(|mut cached| cached.execute((new_digest, plugin)))?;
+    Ok(())
+}
+
+/// Persists started Plugins into a live Run's [`RunState`] so
+/// `RunReport::plugins` lists them when the Run ends (ADRs 0016 and 0033).
+pub(super) struct RunPluginRecorder {
+    state: RunState,
+}
+
+impl RunPluginRecorder {
+    /// A recorder writing to `state`.
+    pub(super) fn new(state: RunState) -> Arc<Self> {
+        Arc::new(Self { state })
+    }
+}
+
+impl crate::plugin_kinds::run_plugins::PluginRunRecorder for RunPluginRecorder {
+    fn record(&self, plugin: PluginRun) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if let Err(error) = self
+                .state
+                .write(move |connection| record_plugin(connection, &plugin))
+                .await
+            {
+                tracing::warn!(%error, "could not record started Plugin in run state");
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use goodfetch_protocol::plugin::approvals::Origin;
+    use goodfetch_protocol::run::{PluginConfinement, PluginForm, PluginRun};
+
+    use super::{record_plugin, run_plugins};
+
+    /// Recording a Plugin at `direct` in `run_plugins` populates
+    /// `RunReport::plugins` in name order when the Run report is assembled.
+    ///
+    /// Covers: story:7-56, story:7-25
+    #[test]
+    fn recorded_direct_plugin_appears_in_run_report_plugins() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE run_plugins (
+                    name TEXT NOT NULL PRIMARY KEY,
+                    form TEXT NOT NULL DEFAULT 'process',
+                    kind TEXT,
+                    origin TEXT,
+                    digest TEXT,
+                    network_level TEXT NOT NULL,
+                    confinement TEXT NOT NULL DEFAULT 'full',
+                    confinement_missing TEXT NOT NULL DEFAULT '[]'
+                ) STRICT",
+            )
+            .unwrap();
+        assert_eq!(run_plugins(&connection).unwrap(), None);
+
+        let direct = PluginRun {
+            name: "pager".to_owned(),
+            form: PluginForm::Process,
+            kind: None,
+            origin: Some(Origin::ThirdParty),
+            digest: Some(
+                "sha256:0000000000000000000000000000000000000000000000000000000000000001"
+                    .to_owned(),
+            ),
+            network_level: "direct".to_owned(),
+            confinement: PluginConfinement::Full,
+            confinement_missing: Vec::new(),
+        };
+        record_plugin(&connection, &direct).unwrap();
+
+        assert_eq!(run_plugins(&connection).unwrap(), Some(vec![direct]));
+    }
 }

@@ -280,6 +280,16 @@ fn seed_inputs(
     inputs
 }
 
+fn check_client_start(params: &CrawlStartParams, context: &CallContext) -> Result<(), CallError> {
+    client_start(
+        &params.tags,
+        params.detached,
+        in_program(params),
+        &params.settings,
+        context,
+    )
+}
+
 async fn start(
     mut params: CrawlStartParams,
     context: CallContext,
@@ -289,7 +299,7 @@ async fn start(
     pages: code_free::Pages,
 ) -> Result<CrawlStarted, CallError> {
     let (run_id, checkpoint) = parse_start_identity(&mut params)?;
-    client_start(&params.tags, params.detached, in_program(&params), &context)?;
+    check_client_start(&params, &context)?;
     let given = std::mem::take(&mut params.limits);
     let limits = StartLimits::checked(given, run_id.as_ref(), &context).await?;
     let work = context.runs().metrics().counted_work().clone();
@@ -866,6 +876,7 @@ async fn resume_started(
         ResumeSource::Start {
             redeclared: redeclared_hooks,
         },
+        Vec::new(),
     )
     .await
     {

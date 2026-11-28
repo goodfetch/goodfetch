@@ -11,7 +11,9 @@
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::plugin_kinds::Failure;
 use goodfetch_engine::plugin_kinds::extractor::ExtractorDriver;
+use goodfetch_engine::plugin_kinds::run_plugins::StartError;
 use goodfetch_engine::run::accounts::RunAccounts;
+use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::settings::{Resolved, RunSettings, Values};
 use goodfetch_engine::{CallError, named};
 use goodfetch_extractor::BuiltIn;
@@ -101,7 +103,8 @@ pub(super) fn cleaned_request(
 /// # Errors
 ///
 /// `extractor_unavailable` when no installed Extractor Plugin has the name
-/// or it cannot start, and the call's failure, as the Extractor's driver
+/// or it cannot start, `setting_invalid` naming the field of its settings
+/// its schema refuses, and the call's failure, as the Extractor's driver
 /// reads it, when the Plugin fails it or the Run's Usage refuses it.
 pub(super) async fn answered(
     run: &BrowserRun,
@@ -125,12 +128,17 @@ pub(super) async fn answered(
             format!("the page's URL does not parse: {error}"),
         )
     })?;
-    let extractor = run.plugins.extractor(name).await?;
+    let settings = run.identity.settings().map(RunSettings::resolved);
+    let extractor = run
+        .plugins
+        .extractor_for_run(name, settings, run.keys.secrets())
+        .await
+        .map_err(|error| match error {
+            StartError::Refused(error) => error,
+            StartError::Secret(error) => secret_error(&error),
+        })?;
     let clock = run.identity.clock();
-    let deadline = Deadline::of_resolved(
-        run.identity.settings().map(RunSettings::resolved),
-        &TIMEOUT_PLUGIN,
-    );
+    let deadline = Deadline::of_resolved(settings, &TIMEOUT_PLUGIN);
     let accounts = RunAccounts {
         identity: &run.identity,
         charging: &run.charging,
@@ -141,6 +149,24 @@ pub(super) async fn answered(
             .content(&url, cleaned)
             .await
             .map_err(Failure::into_error)?;
+    let confinement = extractor.confinement();
+    let (form, confined) = if extractor.is_sdk_handler() {
+        ("sdk_handler", false)
+    } else {
+        ("process", true)
+    };
+    crate::trace::provenance(
+        &run.trace,
+        serde_json::json!({
+            "action": "extract_content",
+            "extractor": name,
+            "form": form,
+            "confined": confined,
+            "confinement": confinement.as_str(),
+            "url": url.as_str(),
+        }),
+    )
+    .await;
     let found = !text.trim().is_empty() || !markdown.trim().is_empty();
     Ok(PageFormats {
         main_content: Some(if found {

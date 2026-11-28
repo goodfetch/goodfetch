@@ -246,6 +246,36 @@ number = 7
 kind = "error"
 prefix = "confinement_unavailable"
 
+# Each Plugin's settings, by its name (ADR 0033, issue 861), the Plugin index
+# setting (`plugin.index.url`, issue 916), and settings-named Hooks (`hooks`,
+# ADR 0104, issue 954).
+[[area]]
+number = 7
+kind = "setting"
+prefix = "plugins"
+
+[[area]]
+number = 7
+kind = "setting"
+prefix = "plugin."
+
+[[area]]
+number = 7
+kind = "setting"
+prefix = "hooks"
+
+# `goodfetch plugin add`, its command and the operation it calls (ADR 0033,
+# issue 889).
+[[area]]
+number = 7
+kind = "command"
+prefix = "plugin."
+
+[[area]]
+number = 7
+kind = "operation"
+prefix = "plugin."
+
 # The plugin protocol and the Plugin manifest (ADRs 0033 and 0066, spec #596).
 [[area]]
 number = 7
@@ -263,6 +293,18 @@ prefix = "extract_handler_failed"
 number = 7
 kind = "error"
 prefix = "extractor_unavailable"
+
+# A Notification channel's answer the engine cannot take, and a Notification
+# channel no one answers for (ADRs 0027, 0104 and 0127, issue 1023).
+[[area]]
+number = 7
+kind = "error"
+prefix = "notification_handler_failed"
+
+[[area]]
+number = 7
+kind = "error"
+prefix = "notification_channel_unavailable"
 
 [[area]]
 number = 3
@@ -2092,6 +2134,16 @@ prefix = "sample_"
 number = 7
 kind = "plugin-kind"
 prefix = "extract"
+
+[[area]]
+number = 7
+kind = "plugin-kind"
+prefix = "secret"
+
+[[area]]
+number = 7
+kind = "plugin-kind"
+prefix = "notification"
 
 # Area 6, Collection (spec #582): every built-in Sink.
 [[area]]

@@ -33,7 +33,9 @@ use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::provenance::ResponseOrigin;
 use url::Url;
 
-use crate::driver::{Body, CallFailure, Hop, Reuse, Sending, Sent, Transport, TransportFailure};
+use crate::driver::{
+    Body, CallFailure, Finishing, Hop, Reuse, Sending, Sent, Transport, TransportFailure,
+};
 use crate::headers::Headers;
 
 /// One completed HTTP response held in memory until Block classification and
@@ -143,6 +145,7 @@ fn kept(
         body: Box::new(Teed {
             body: sent.body,
             read: BytesMut::new(),
+            ended: false,
             storing: Some(Storing {
                 caching: Arc::clone(caching),
                 deferred: deferred.cloned(),
@@ -353,12 +356,14 @@ struct Storing {
     record_live: bool,
 }
 
-/// A body read on, its bytes kept until it ends whole (when they are stored
-/// and/or recorded) or breaks off (when a recording Run records the cut
-/// response with `WARC-Truncated: disconnect` and the cache stores nothing).
+/// A body read on, its bytes kept until the driver finishes decoding it
+/// whole (when they are stored and/or recorded) or it breaks off (when a
+/// recording Run records the cut response with `WARC-Truncated: disconnect`
+/// and the cache stores nothing).
 struct Teed {
     body: Box<dyn Body>,
     read: BytesMut,
+    ended: bool,
     storing: Option<Storing>,
 }
 
@@ -371,35 +376,7 @@ impl Body for Teed {
                     Ok(Some(chunk))
                 }
                 Ok(None) => {
-                    if let Some(storing) = self.storing.take() {
-                        let body = std::mem::take(&mut self.read).freeze();
-                        if storing.record_live {
-                            storing
-                                .caching
-                                .record(
-                                    storing.request.clone(),
-                                    storing.head.clone(),
-                                    body.clone(),
-                                    false,
-                                )
-                                .await;
-                        }
-                        if storing.store_in_cache {
-                            if let Some(deferred) = storing.deferred {
-                                deferred.push(PendingStore {
-                                    caching: storing.caching,
-                                    request: storing.request,
-                                    head: storing.head,
-                                    body,
-                                });
-                            } else {
-                                storing
-                                    .caching
-                                    .store(&storing.request, &storing.head, body)
-                                    .await;
-                            }
-                        }
-                    }
+                    self.ended = true;
                     Ok(None)
                 }
                 Err(error) => {
@@ -414,6 +391,57 @@ impl Body for Teed {
                     }
                     Err(error)
                 }
+            }
+        })
+    }
+
+    fn finish(&mut self) -> Finishing<'_> {
+        Box::pin(async move {
+            if !self.ended {
+                return;
+            }
+            if let Some(storing) = self.storing.take() {
+                let body = std::mem::take(&mut self.read).freeze();
+                if storing.record_live {
+                    storing
+                        .caching
+                        .record(
+                            storing.request.clone(),
+                            storing.head.clone(),
+                            body.clone(),
+                            false,
+                        )
+                        .await;
+                }
+                if storing.store_in_cache {
+                    if let Some(deferred) = storing.deferred {
+                        deferred.push(PendingStore {
+                            caching: storing.caching,
+                            request: storing.request,
+                            head: storing.head,
+                            body,
+                        });
+                    } else {
+                        storing
+                            .caching
+                            .store(&storing.request, &storing.head, body)
+                            .await;
+                    }
+                }
+            }
+        })
+    }
+
+    fn truncated(&mut self) -> Finishing<'_> {
+        Box::pin(async move {
+            if let Some(storing) = self.storing.take()
+                && storing.record_live
+            {
+                let body = std::mem::take(&mut self.read).freeze();
+                storing
+                    .caching
+                    .record(storing.request, storing.head, body, true)
+                    .await;
             }
         })
     }

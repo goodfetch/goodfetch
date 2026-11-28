@@ -39,6 +39,7 @@ const TEXT: &str = "Content coding page 8, decoded once and as labelled.";
 pub(crate) enum Case {
     HttpTierHandsTheDocumentOnAPage,
     CutBodiesFailTheirAttempt,
+    Http2CutBodyFailsItsAttempt,
     CloseDelimitedBodyIsWhole,
     UnprocessedRequestIsResent,
     RedirectLoopCostsItsCountAndOne,
@@ -76,6 +77,9 @@ impl Case {
             }
             "a-cut-body-fails-its-attempt-with-response-truncated-and-never-reaches-the-handler" => {
                 Some(Self::CutBodiesFailTheirAttempt)
+            }
+            "an-http2-cut-body-fails-its-attempt-with-response-truncated-and-never-reaches-the-handler" => {
+                Some(Self::Http2CutBodyFailsItsAttempt)
             }
             "a-body-its-connections-close-delimits-reaches-the-handler-whole" => {
                 Some(Self::CloseDelimitedBodyIsWhole)
@@ -172,6 +176,9 @@ impl Case {
         match self {
             Self::HttpTierHandsTheDocumentOnAPage => http_tier(connection, site, checks),
             Self::CutBodiesFailTheirAttempt => edge::cut_bodies(connection, site, checks),
+            Self::Http2CutBodyFailsItsAttempt => {
+                edge::cut_body_http2(connection, home, site, checks)
+            }
             Self::CloseDelimitedBodyIsWhole => edge::close_delimited(connection, site, checks),
             Self::UnprocessedRequestIsResent => edge::resent(connection, site, checks),
             Self::RedirectLoopCostsItsCountAndOne => chain::redirect_loop(connection, site, checks),

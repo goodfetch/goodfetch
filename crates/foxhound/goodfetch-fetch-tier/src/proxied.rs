@@ -32,7 +32,9 @@ use goodfetch_protocol::page::proxy::ProxyKind;
 use tokio::sync::OnceCell;
 use url::Url;
 
-use crate::driver::{Body, CallFailure, Hop, Reuse, Sending, Sent, Transport, TransportFailure};
+use crate::driver::{
+    Body, CallFailure, Finishing, Hop, Reuse, Sending, Sent, Transport, TransportFailure,
+};
 use crate::headers::Headers;
 use crate::transports::{LocalSource, Reqwest, TransportConfig, TransportIdentity};
 
@@ -305,5 +307,13 @@ impl Body for Holding {
             }
             chunk
         })
+    }
+
+    fn finish(&mut self) -> Finishing<'_> {
+        self.body.finish()
+    }
+
+    fn truncated(&mut self) -> Finishing<'_> {
+        self.body.truncated()
     }
 }

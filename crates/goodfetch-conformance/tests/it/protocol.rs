@@ -327,9 +327,10 @@ fn the_suite_runs_unchanged_against_collies_attached_engine_and_daemon(
 }
 
 /// The fetch suite's cases, in their order.
-const FETCH_CASES: [&str; 28] = [
+const FETCH_CASES: [&str; 29] = [
     "a-request-fetched-over-http-hands-its-handler-the-document-on-a-page",
     "a-cut-body-fails-its-attempt-with-response-truncated-and-never-reaches-the-handler",
+    "an-http2-cut-body-fails-its-attempt-with-response-truncated-and-never-reaches-the-handler",
     "a-body-its-connections-close-delimits-reaches-the-handler-whole",
     "a-request-the-site-never-processed-is-sent-once-more-and-counted-nowhere",
     "a-redirect-loop-fails-with-too-many-redirects-at-a-cost-of-fetch-redirect-max-and-one-requests",

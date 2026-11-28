@@ -121,10 +121,26 @@ impl Hop {
 /// A boxed future the primitives answer, so a transport stays object-safe.
 pub type Sending<'a, T> = Pin<Box<dyn Future<Output = Result<T, TransportFailure>> + Send + 'a>>;
 
+/// A boxed future a [`Body`] hook answers, so a body stays object-safe.
+pub type Finishing<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
 /// A body still arriving, as a transport reads it.
 pub trait Body: Send {
     /// Its next bytes; `None` once it ended whole.
     fn chunk(&mut self) -> Sending<'_, Option<Bytes>>;
+
+    /// Commits any side effect held until the body decoded whole (default:
+    /// no-op).
+    fn finish(&mut self) -> Finishing<'_> {
+        Box::pin(async {})
+    }
+
+    /// Reports that the body broke off during decoding (default: no-op), so
+    /// a recording Run still records it truncated while the Response cache
+    /// stores nothing (ADR 0118).
+    fn truncated(&mut self) -> Finishing<'_> {
+        Box::pin(async {})
+    }
 }
 
 /// A hop's answer, its head read and its body still arriving.
@@ -838,6 +854,7 @@ async fn fetch_on(
         if decoding::still_compressed(declared.as_deref(), &body) {
             return Err(TransportFailure::ContentDecodingFailed.error(url).into());
         }
+        sent.body.finish().await;
         let (text, pass) = own_read.map_or((None, None), |own_read| own_read.finish(&body));
         // An untyped body shorter than the sniffer reads is judged whole.
         let unaccepted = match (accepts, &declared) {
@@ -944,9 +961,12 @@ async fn read_body(
         limits
             .judge_decoded(url, u64::try_from(received).unwrap_or(u64::MAX), None)
             .map_err(|exceeded| exceeded.error())?;
-        decoding
-            .push(&chunk)
-            .map_err(|failure| failed(failure, received))?;
+        if let Err(failure) = decoding.push(&chunk) {
+            if matches!(failure, BodyFailure::Cut) {
+                body.truncated().await;
+            }
+            return Err(failed(failure, received));
+        }
         if decoding.is_full() {
             break;
         }
@@ -963,9 +983,15 @@ async fn read_body(
             sniffing = None;
         }
     }
-    let body = decoding
-        .finish()
-        .map_err(|failure| failed(failure, received))?;
+    let body = match decoding.finish() {
+        Ok(body) => body,
+        Err(failure) => {
+            if matches!(failure, BodyFailure::Cut) {
+                body.truncated().await;
+            }
+            return Err(failed(failure, received));
+        }
+    };
     Ok(Read::Whole(Bytes::from(body)))
 }
 

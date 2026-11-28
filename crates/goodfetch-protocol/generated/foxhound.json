@@ -3777,6 +3777,32 @@
       "description": "What `crawl_request.push` answers once every Record is staged.",
       "type": "object"
     },
+    "CrawlRequestRef": {
+      "description": "A crawl request named by an uncertain Effect (ADR 0106).",
+      "properties": {
+        "id": {
+          "arrived_in": "0.1",
+          "description": "The crawl request's ID.",
+          "type": "string"
+        },
+        "label": {
+          "arrived_in": "0.1",
+          "description": "The crawl request's Label.",
+          "type": "string"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The crawl request's URL.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "url",
+        "label"
+      ],
+      "type": "object"
+    },
     "CrawlRunProgress": {
       "additionalProperties": true,
       "description": "A crawl's progress (ADR 0102): what a crawl adds to every Run's, a part\nno area supplied being absent.",
@@ -6844,6 +6870,14 @@
           "minimum": 0,
           "type": "integer"
         },
+        "personal_columns": {
+          "arrived_in": "0.1",
+          "description": "The Dataset's fields marked with `\"x-goodfetch-personal\": true` in its\nJSON Schema, sorted (ADR 0016); empty when none are marked.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "records": {
           "arrived_in": "0.1",
           "description": "How many Records it holds.",
@@ -7654,6 +7688,41 @@
         {
           "const": "label",
           "description": "The setting of the request's Label.",
+          "type": "string"
+        }
+      ]
+    },
+    "Form": {
+      "description": "The form a Client's user writes names in (ADR 0099), which the engine\nrenders the names and targets of its messages in.",
+      "oneOf": [
+        {
+          "const": "typescript",
+          "description": "The TypeScript SDK, and Code mode.",
+          "type": "string"
+        },
+        {
+          "const": "python",
+          "description": "The Python SDK.",
+          "type": "string"
+        },
+        {
+          "const": "rust",
+          "description": "A Rust program.",
+          "type": "string"
+        },
+        {
+          "const": "cli",
+          "description": "The CLI.",
+          "type": "string"
+        },
+        {
+          "const": "tool",
+          "description": "The MCP server and the Framework adapters.",
+          "type": "string"
+        },
+        {
+          "const": "catalog",
+          "description": "The catalog's own names: Integrations and the HTTP\nlistener.",
           "type": "string"
         }
       ]
@@ -11622,6 +11691,104 @@
       ],
       "type": "object"
     },
+    "NotificationSubscribeParams": {
+      "additionalProperties": false,
+      "description": "What `notification.subscribe` takes (ADR 0027; spec #608, issue 1403):\nregisters a `webhook` channel named for an Integration's trigger with a\nthin payload and a signing secret returned once.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "channel": {
+          "description": "The webhook channel name (named for the Integration's trigger).",
+          "type": "string"
+        },
+        "events": {
+          "arrived_in": "0.1",
+          "description": "The Notification events this subscription receives; attention set when omitted.",
+          "items": {
+            "$ref": "#/$defs/NotificationEvent"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "url": {
+          "description": "The webhook destination URL; checked against ADR 0017's endpoint rule.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "channel",
+        "url"
+      ],
+      "type": "object"
+    },
+    "NotificationSubscribeResult": {
+      "additionalProperties": false,
+      "description": "What `notification.subscribe` answers (ADR 0027; spec #608, issue 1403).",
+      "properties": {
+        "channel": {
+          "description": "The subscribed channel name.",
+          "type": "string"
+        },
+        "created": {
+          "description": "Whether this call created a new subscription (`false` on idempotent repeat).",
+          "type": "boolean"
+        },
+        "secret": {
+          "arrived_in": "0.1",
+          "description": "The Standard Webhooks `whsec_` signing secret, returned once when `created` is `true`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "channel",
+        "created"
+      ],
+      "type": "object"
+    },
+    "NotificationUnsubscribeParams": {
+      "additionalProperties": false,
+      "description": "What `notification.unsubscribe` takes (ADR 0027; spec #608, issue 1403).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "channel": {
+          "description": "The webhook channel name to remove.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "channel"
+      ],
+      "type": "object"
+    },
+    "NotificationUnsubscribeResult": {
+      "additionalProperties": false,
+      "description": "What `notification.unsubscribe` answers (ADR 0027; spec #608, issue 1403).",
+      "properties": {
+        "channel": {
+          "description": "The channel name.",
+          "type": "string"
+        },
+        "removed": {
+          "description": "Whether a subscription was removed (`false` when already absent).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "channel",
+        "removed"
+      ],
+      "type": "object"
+    },
     "Now": {
       "description": "The word `now`: from the next commit on.",
       "oneOf": [
@@ -15288,6 +15455,18 @@
       "additionalProperties": false,
       "description": "What a request's `_meta` holds (ADR 0132), which its runtime writes and\nnever a program: its Trace context, with no Baggage, and the raw mark of\na call a program made through the raw `call` (ADR 0099). A closed\nobject: the engine refuses any other key. The schema checks only that\neach Trace context field is a string: a receiver drops a value it cannot\nuse, and never fails the call for it.",
       "properties": {
+        "form": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Form"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Optional per-call naming form override (ADR 0099): a Framework adapter\nriding on an SDK's Connection sends `tool` here so the engine renders\nnames in error messages and `fix` hints in tool form."
+        },
         "raw": {
           "arrived_in": "0.1",
           "description": "Whether the program sent the call through the raw `call`, the way\ndown to an operation its SDK does not generate (ADR 0099): an SDK\nsets it on that call alone, and refuses a `_meta` the program writes\ninto its params, so a program neither forges nor removes it. The\nengine validates and enforces a raw call as any other.",
@@ -16454,6 +16633,95 @@
       },
       "required": [
         "run_id"
+      ],
+      "type": "object"
+    },
+    "RunEraseParams": {
+      "additionalProperties": false,
+      "description": "What `run.erase` takes: a Run no engine runs, and a value or key (or both)\nwhose matching data is erased across the Run's stored Records, Baseline\nrows, Checkpoint fields and Response cache entries (ADR 0016).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "key": {
+          "arrived_in": "0.1",
+          "description": "A field name or dotted path (or key value) to erase across the Run's\nstored data.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The crawl's Run, which no engine runs."
+        },
+        "value": {
+          "arrived_in": "0.1",
+          "description": "A value to erase wherever it appears across the Run's stored data.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "run_id"
+      ],
+      "type": "object"
+    },
+    "RunErased": {
+      "description": "What `run.erase` answers once the matching data is erased across the Run.",
+      "properties": {
+        "baseline_rows": {
+          "arrived_in": "0.1",
+          "description": "How many Baseline rows it erased.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "checkpoint_entries": {
+          "arrived_in": "0.1",
+          "description": "How many Checkpoint entries or fields it erased.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "records": {
+          "arrived_in": "0.1",
+          "description": "How many committed Records it erased.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rejected_records": {
+          "arrived_in": "0.1",
+          "description": "How many rejected Records it erased.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "response_cache_entries": {
+          "arrived_in": "0.1",
+          "description": "How many Response cache entries it erased.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The crawl's Run."
+        }
+      },
+      "required": [
+        "run_id",
+        "records",
+        "rejected_records",
+        "baseline_rows",
+        "checkpoint_entries",
+        "response_cache_entries"
       ],
       "type": "object"
     },
@@ -22618,14 +22886,6 @@
     "UncertainEffect": {
       "description": "An Effect a Run left uncertain (ADR 0106), until a person reconciles it.",
       "properties": {
-        "crawl_request": {
-          "arrived_in": "0.1",
-          "description": "The crawl request it ran for, in a crawl.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "entry": {
           "arrived_in": "0.1",
           "description": "Its Effect journal entry.",
@@ -22659,6 +22919,18 @@
           "arrived_in": "0.1",
           "description": "Why it is uncertain.",
           "type": "string"
+        },
+        "request": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CrawlRequestRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The crawl request it ran for, in a crawl; `null` on a Collie Run."
         },
         "since": {
           "$ref": "#/$defs/PointInTime",
@@ -24411,7 +24683,10 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "An Effect may or may not have happened (ADRs 0091 and 0106): its body sent something and did not return a value the Effect journal keeps, so the engine never runs it again until a person reconciles it (\"it happened\", \"it did not happen\" or \"leave uncertain\"). The details name the Effect journal `entry`, the `key`, the `crawl_request`, the `reason` (`failed_after_send`, `interrupted` or `journal_incomplete`), the `first_command` sent and `since` when.",
+      "description": "An Effect may or may not have happened (ADRs 0091 and 0106): its body sent something and did not return a value the Effect journal keeps, so the engine never runs it again until a person reconciles it (\"it happened\", \"it did not happen\" or \"leave uncertain\"). The details name the Effect journal `entry`, the `key`, the `request` (the crawl request's `id`, `url` and `label`, or `null` on a Collie Run), the `reason` (`failed_after_send`, `interrupted` or `journal_incomplete`), the `first_command` sent and `since` when.",
+      "details": {
+        "$ref": "#/$defs/UncertainEffect"
+      },
       "exit_code": null,
       "group": "page",
       "json_rpc_class": -32003,
@@ -27613,7 +27888,7 @@
       "cancellable": false,
       "class": "idempotent_write",
       "deprecated": null,
-      "description": "Erases every Record of one Dataset of a run that no engine runs, a person's answer that applies at once: its committed and rejected Records and their full-text index rows are deleted from the run file, their pages overwritten, and the run's kept Exports, written before, are deleted too, while the crawl still declares the Dataset, which reads empty from then on. It cannot be undone. It is offered to a person only, never to an agent or a program (ADR 0031): any other surface is refused with `person_required`. A run this engine runs fails with `run_live`, one another engine writes with `run_in_use`, a Dataset the crawl does not declare with `dataset_unknown`, and a run that does not exist with `run_not_found`.",
+      "description": "Erases every Record of one Dataset of a run that no engine runs, a person's answer that applies at once: its committed and rejected Records and their full-text index rows are deleted from the run file, their pages overwritten, and the run's kept Exports, written before, are deleted too, while the crawl still declares the Dataset, which reads empty from then on. Each erase writes an Audit log entry. It cannot be undone. It is offered to a person only, never to an agent or a program (ADR 0031): any other surface is refused with `person_required`. A run this engine runs fails with `run_live`, one another engine writes with `run_in_use`, a Dataset the crawl does not declare with `dataset_unknown`, and a run that does not exist with `run_not_found`.",
       "events": [],
       "kind": "round_trip",
       "name": "dataset.erase",
@@ -28247,6 +28522,44 @@
         "$ref": "#/$defs/RefetchDomainRemoved"
       },
       "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "idempotent_write",
+      "deprecated": null,
+      "description": "Registers a `webhook` Notification channel named for an Integration's trigger with a thin payload and a Standard Webhooks signing secret returned once on creation. Idempotent when called again for the same channel; the destination URL passes ADR 0017's endpoint rule, so `egress.no_private_endpoints` refuses a private address. Offered on the HTTP listener and the CLI, and kept off every agent surface.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "notification.subscribe",
+      "params": {
+        "$ref": "#/$defs/NotificationSubscribeParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/NotificationSubscribeResult"
+      },
+      "stability": "stable"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "idempotent_write",
+      "deprecated": null,
+      "description": "Removes a `webhook` Notification channel registered by `notification.subscribe`. Idempotent when the channel is already absent. Offered on the HTTP listener and the CLI, and kept off every agent surface.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "notification.unsubscribe",
+      "params": {
+        "$ref": "#/$defs/NotificationUnsubscribeParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/NotificationUnsubscribeResult"
+      },
+      "stability": "stable"
     },
     {
       "arrived_in": "0.1",
@@ -28912,6 +29225,25 @@
       "reach": "sdk_only",
       "result": {
         "$ref": "#/$defs/RunDiscarded"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "idempotent_write",
+      "deprecated": null,
+      "description": "Erases every matching Record, Baseline row, Checkpoint field and Response cache entry of one run that no engine runs, matching by `value`, `key` or both (at least one must be non-empty): its matching committed and rejected Records and full-text index rows are deleted with secure deletion, matching Checkpoint fields and kept Exports are scrubbed or deleted, matching Response cache entries and unheld bodies are purged, and an Audit log entry is written without repeating the erased personal value. It cannot be undone. It is offered to a person only, in an interactive CLI prompt, the Kennel or a person-attended Client, never under `--json`, a Recipe, an agent or a program (ADR 0016): any other surface is refused with `person_required`. A run this engine runs fails with `run_live`, one another engine writes with `run_in_use`, and a run that does not exist with `run_not_found`.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "run.erase",
+      "params": {
+        "$ref": "#/$defs/RunEraseParams"
+      },
+      "product": "foxhound",
+      "reach": "person_only",
+      "result": {
+        "$ref": "#/$defs/RunErased"
       },
       "stability": "experimental"
     },
@@ -31894,6 +32226,46 @@
     },
     {
       "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": {},
+      "deprecated": null,
+      "description": "Per-Dataset settings, each by its Dataset's name, as `datasets.<name>.*`: `retention`, how long in milliseconds the engine keeps committed Records of that Dataset before deleting them (none by default: nothing is deleted). Applied when the Run starts and then on a timer task of the Run's tasks, never on a Record's commit or an attempt (ADRs 0016 and 0140). Empty by default. Set on a connection or a crawl's Run; a Label refuses it with `setting_not_applicable`.",
+      "fixed_for_run": false,
+      "name": "datasets",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "additionalProperties": {
+          "additionalProperties": false,
+          "description": "Per-Dataset settings, as `datasets.<name>.*` (ADR 0016).",
+          "properties": {
+            "retention": {
+              "arrived_in": "0.1",
+              "description": "How long, in milliseconds, the engine keeps committed Records of this\nDataset before deleting them; none by default (nothing is deleted).",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "type": "object"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
       "authority": "fixed",
       "clearable": false,
       "default": true,
@@ -33945,6 +34317,75 @@
     },
     {
       "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "The expected OAuth 2.1 audience (`aud` claim and RFC 9728 `resource` identifier) a remote Streamable HTTP MCP server requires on incoming bearer tokens. Unset by default; required alongside `mcp.oauth.issuer` and TLS (`daemon.tls.*`) whenever `mcp --http` binds a non-loopback address. Tokens with another audience are refused and never passed to the engine or a Daemon. Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "mcp.oauth.audience",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "The OAuth 2.1 authorization server issuer URL (`https://…`; plain `http://` only for a loopback test stub) a remote Streamable HTTP MCP server trusts and publishes in its RFC 9728 protected-resource metadata (`authorization_servers`). Unset by default; required alongside `mcp.oauth.audience` and TLS (`daemon.tls.*`) whenever `mcp --http` binds a non-loopback address. Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "mcp.oauth.issuer",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "configuration",
+      "clearable": false,
+      "default": "browser",
+      "deprecated": null,
+      "description": "Which tool profile `mcp` serves when `--profile` is not passed: `browser` (the default), `agent`, `run`, `code` or `full`. A Collie profile offers the same tools in both Collie and Foxhound executables.",
+      "fixed_for_run": false,
+      "name": "mcp.profile",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "enum": [
+          "browser",
+          "agent",
+          "run",
+          "code",
+          "full"
+        ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
       "authority": "every",
       "clearable": false,
       "default": 67108864,
@@ -34720,11 +35161,11 @@
     },
     {
       "arrived_in": "0.1",
-      "authority": "every",
+      "authority": "not_weakened_by_model",
       "clearable": false,
       "default": true,
       "deprecated": null,
-      "description": "Whether a domain that answers 429, 502, 503 or 504, or does not answer in time, is backed off, and its `Retry-After` waited out, for every run of the user that shares Politeness. Off, the run ignores both, and it is listed in the run's result.",
+      "description": "Whether a domain that answers 429, 502, 503 or 504, or does not answer in time, is backed off, and its `Retry-After` waited out, for every run of the user that shares Politeness. Off, the run ignores both, and it is listed in the run's result; a Client acting for a model never switches it off unless the layers below already do.",
       "fixed_for_run": false,
       "name": "politeness.backoff.enabled",
       "product": "foxhound",
@@ -34747,11 +35188,11 @@
     },
     {
       "arrived_in": "0.1",
-      "authority": "every",
+      "authority": "not_weakened_by_model",
       "clearable": false,
       "default": 2000,
       "deprecated": null,
-      "description": "The shortest wait of a domain's backoff: each wait is drawn at random between it and three times the previous wait (the first between it and three times it), never above `politeness.backoff.max`: 2 s. A shorter value is listed in the run's result.",
+      "description": "The shortest wait of a domain's backoff: each wait is drawn at random between it and three times the previous wait (the first between it and three times it), never above `politeness.backoff.max`: 2 s. A shorter value is listed in the run's result; a Client acting for a model never sets a value shorter than 2 s and shorter than the layers below.",
       "fixed_for_run": false,
       "name": "politeness.backoff.initial",
       "product": "foxhound",
@@ -34774,11 +35215,11 @@
     },
     {
       "arrived_in": "0.1",
-      "authority": "every",
+      "authority": "not_weakened_by_model",
       "clearable": false,
       "default": 60000,
       "deprecated": null,
-      "description": "The longest wait of a domain's backoff: 60 s. A `Retry-After` may hold the domain longer, up to `politeness.retry_after.max`. A shorter value is listed in the run's result.",
+      "description": "The longest wait of a domain's backoff: 60 s. A `Retry-After` may hold the domain longer, up to `politeness.retry_after.max`. A shorter value is listed in the run's result; a Client acting for a model never sets a value shorter than 60 s and shorter than the layers below.",
       "fixed_for_run": false,
       "name": "politeness.backoff.max",
       "product": "foxhound",
@@ -34895,11 +35336,11 @@
     },
     {
       "arrived_in": "0.1",
-      "authority": "every",
+      "authority": "not_weakened_by_model",
       "clearable": true,
       "default": 1,
       "deprecated": null,
-      "description": "How many requests may be in flight at once on one domain key, counted across every run of the user that shares Politeness: a run admits one only while that combined count is below its own value. 1 by default (ADR 0086). A value above 1 (or `null`) is listed in the run's result as one that presses a site harder.",
+      "description": "How many requests may be in flight at once on one domain key, counted across every run of the user that shares Politeness: a run admits one only while that combined count is below its own value. 1 by default (ADR 0086). A value above 1 (or `null`) is listed in the run's result as one that presses a site harder; a Client acting for a model never sets a value harder than 1 and the layers below.",
       "fixed_for_run": false,
       "name": "politeness.domain.concurrency",
       "product": "foxhound",
@@ -34921,11 +35362,11 @@
     },
     {
       "arrived_in": "0.1",
-      "authority": "every",
+      "authority": "not_weakened_by_model",
       "clearable": true,
       "default": 1000,
       "deprecated": null,
-      "description": "How long a run waits after the last request start on a domain key, by any run of the user that shares Politeness, before it starts another there. 1 s by default (ADR 0086); 0 means no delay. A value below 1 s (or `null`) is listed in the run's result as one that presses a site harder.",
+      "description": "How long a run waits after the last request start on a domain key, by any run of the user that shares Politeness, before it starts another there. 1 s by default (ADR 0086); 0 means no delay. A value below 1 s (or `null`) is listed in the run's result as one that presses a site harder; a Client acting for a model never sets a value shorter than 1 s (or `null`) and shorter than the layers below.",
       "fixed_for_run": false,
       "name": "politeness.domain.delay",
       "product": "foxhound",
@@ -38675,11 +39116,11 @@
     },
     {
       "arrived_in": "0.1",
-      "authority": "every",
+      "authority": "not_weakened_by_model",
       "clearable": false,
       "default": true,
       "deprecated": null,
-      "description": "Whether every crawl request, start URLs and sitemap entries included, and every navigation a handler makes, obeys the site's robots.txt (RFC 9309): a request it disallows, or one waiting on a robots.txt that answers 429 or 5xx or no answer, with no earlier copy, until its retries ran out, ends `skipped` with `robots_txt` and its handler never runs. On by default. Off, robots.txt is neither fetched, read nor stored, and no Crawl-delay is recorded from it, unless `site_preferences.mark_robots_txt_ignored` marks the Records taken against it, the AI-use signals read its `Content-Signal` lines, or a sitemap seed names it for its `Sitemap` lines; its rules are then not applied, and it is listed in the run's result as a value that presses a site harder.",
+      "description": "Whether every crawl request, start URLs and sitemap entries included, and every navigation a handler makes, obeys the site's robots.txt (RFC 9309): a request it disallows, or one waiting on a robots.txt that answers 429 or 5xx or no answer, with no earlier copy, until its retries ran out, ends `skipped` with `robots_txt` and its handler never runs. On by default. Off, robots.txt is neither fetched, read nor stored, and no Crawl-delay is recorded from it, unless `site_preferences.mark_robots_txt_ignored` marks the Records taken against it, the AI-use signals read its `Content-Signal` lines, or a sitemap seed names it for its `Sitemap` lines; its rules are then not applied, and it is listed in the run's result as a value that presses a site harder; a Client acting for a model never switches it off unless the layers below already do.",
       "fixed_for_run": false,
       "name": "site_preferences.respect_robots_txt",
       "product": "foxhound",
@@ -38726,11 +39167,11 @@
     },
     {
       "arrived_in": "0.1",
-      "authority": "every",
+      "authority": "not_by_model",
       "clearable": true,
       "default": null,
       "deprecated": null,
-      "description": "The operator's own robots.txt product token, letters, `_` and `-`: a crawl obeys the robots.txt groups naming it merged with those naming `goodfetch-foxhound`, each matched as a whole token in any case, and the `*` group only when neither has one. None by default. A value is listed in the run's result as one that presses a site harder.",
+      "description": "The operator's own robots.txt product token, letters, `_` and `-`: a crawl obeys the robots.txt groups naming it merged with those naming `goodfetch-foxhound`, each matched as a whole token in any case, and the `*` group only when neither has one. None by default. A value is listed in the run's result as one that presses a site harder; a Client acting for a model never sets it.",
       "fixed_for_run": false,
       "name": "site_preferences.robots_txt_user_agent",
       "product": "foxhound",
@@ -39774,6 +40215,13 @@
   "shared_type_values": [
     {
       "arrived_in": "0.1",
+      "description": "The `browser` MCP profile plus `page_agent`.",
+      "name": "agent",
+      "product": "collie",
+      "type": "mcp_profile"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A Run waits for a person's approval.",
       "name": "approval_requested",
       "product": "collie",
@@ -39813,6 +40261,13 @@
       "name": "block_resources_visible",
       "product": "collie",
       "type": "run_warning_code"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Collie's default MCP profile: Run lifecycle, Session and page opening/closing, navigation and reading, locator actions, and Saved identity listing.",
+      "name": "browser",
+      "product": "collie",
+      "type": "mcp_profile"
     },
     {
       "arrived_in": "0.1",
@@ -39932,6 +40387,13 @@
       "name": "clean_up_rules_stale",
       "product": "collie",
       "type": "run_warning_code"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Code mode (`code_mode_run`) and product documentation resources, with no per-operation tools.",
+      "name": "code",
+      "product": "collie",
+      "type": "mcp_profile"
     },
     {
       "arrived_in": "0.1",
@@ -40170,6 +40632,13 @@
       "name": "fingerprint_none",
       "product": "collie",
       "type": "run_warning_code"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Every agent-surface operation of the Product, excluding person-only and granting operations.",
+      "name": "full",
+      "product": "collie",
+      "type": "mcp_profile"
     },
     {
       "arrived_in": "0.1",
@@ -40495,10 +40964,24 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "Runs, Run reports, `recipe_start`, `catalog_run_start`, `schedule_*`, `usage_*`, and Run index reads, with no page tools.",
+      "name": "run",
+      "product": "collie",
+      "type": "mcp_profile"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The Run whose program gave the Limit at its start; it has no period.",
       "name": "run",
       "product": "collie",
       "type": "limit_scope"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A person erased data from a Run's stored Records, Baseline rows, Checkpoint or Response cache entries (`dataset.erase` or `run.erase`, ADR 0016), recording the operation and counts without repeating any erased personal value.",
+      "name": "run_data_erased",
+      "product": "foxhound",
+      "type": "audit_kind"
     },
     {
       "arrived_in": "0.1",

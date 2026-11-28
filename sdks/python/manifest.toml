@@ -2386,6 +2386,15 @@ form = "read"
 [[member]]
 package = "goodfetch_foxhound"
 receiver = "AsyncExport"
+member = "personal_columns"
+entry = "none"
+reason = "The Dataset's fields marked with x-goodfetch-personal in its JSON Schema (ADR 0016)."
+words = ["personal", "columns"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "AsyncExport"
 member = "save_as"
 entry = "export.save_as"
 words = ["save", "as"]
@@ -2577,6 +2586,15 @@ member = "run_epoch"
 entry = "none"
 reason = "The run epoch of the Run's state the Export was written from (ADR 0003)."
 words = ["run", "epoch"]
+form = "read"
+
+[[member]]
+package = "goodfetch_foxhound"
+receiver = "Export"
+member = "personal_columns"
+entry = "none"
+reason = "The Dataset's fields marked with x-goodfetch-personal in its JSON Schema (ADR 0016)."
+words = ["personal", "columns"]
 form = "read"
 
 [[member]]
@@ -4304,3 +4322,7 @@ package = "goodfetch-collie-client"
 name = "goodfetch.engine.<area>"
 constant = "none"
 reason = "Each `$/log` event of the engine, at its level (`trace` at 5), with `target`, `fields` and `dropped` as the record's attributes."
+
+[[unreached]]
+entries = ["notification.subscribe", "notification.unsubscribe"]
+reason = "Offered on the HTTP listener and the CLI for Integration triggers, not as an SDK method (ADR 0027; issue 1403)."

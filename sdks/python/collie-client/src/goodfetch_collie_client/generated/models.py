@@ -716,6 +716,20 @@ class CpuReading(BaseModel):
     """The Tokio workers' busy time since the last sample, in percent."""
 
 
+class CrawlRequestRef(BaseModel):
+    """A crawl request named by an uncertain Effect (ADR 0106)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    id: str
+    """The crawl request's ID."""
+    label: str
+    """The crawl request's Label."""
+    url: str
+    """The crawl request's URL."""
+
+
 class CronTrigger(BaseModel):
     """
     A cron expression: five fields (minute, hour, day of month, month, day
@@ -2352,6 +2366,61 @@ class NothingDone3(BaseModel):
         extra="allow",
     )
     reason: Literal["nothing_pending"]
+
+
+class NotificationSubscribeParams(BaseModel):
+    """
+    What `notification.subscribe` takes (ADR 0027; spec #608, issue 1403):
+    registers a `webhook` channel named for an Integration's trigger with a
+    thin payload and a signing secret returned once.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    channel: str
+    """The webhook channel name (named for the Integration's trigger)."""
+    events: list[NotificationEvent] | None = None
+    """The Notification events this subscription receives; attention set when omitted."""
+    url: str
+    """The webhook destination URL; checked against ADR 0017's endpoint rule."""
+
+
+class NotificationSubscribeResult(BaseModel):
+    """What `notification.subscribe` answers (ADR 0027; spec #608, issue 1403)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    channel: str
+    """The subscribed channel name."""
+    created: bool
+    """Whether this call created a new subscription (`false` on idempotent repeat)."""
+    secret: str | None = None
+    """The Standard Webhooks `whsec_` signing secret, returned once when `created` is `true`."""
+
+
+class NotificationUnsubscribeParams(BaseModel):
+    """What `notification.unsubscribe` takes (ADR 0027; spec #608, issue 1403)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    channel: str
+    """The webhook channel name to remove."""
+
+
+class NotificationUnsubscribeResult(BaseModel):
+    """What `notification.unsubscribe` answers (ADR 0027; spec #608, issue 1403)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    channel: str
+    """The channel name."""
+    removed: bool
+    """Whether a subscription was removed (`false` when already absent)."""
 
 
 class OverloadedBound(StrEnum):
@@ -5642,8 +5711,6 @@ class UncertainEffect(BaseModel):
         extra="allow",
         arbitrary_types_allowed=True,
     )
-    crawl_request: str | None = None
-    """The crawl request it ran for, in a crawl."""
     entry: str
     """Its Effect journal entry."""
     first_command: str | None = None
@@ -5654,6 +5721,8 @@ class UncertainEffect(BaseModel):
     """Its key, for a declared Effect."""
     reason: str
     """Why it is uncertain."""
+    request: CrawlRequestRef | None = None
+    """The crawl request it ran for, in a crawl; `null` on a Collie Run."""
     since: PointInTime
     """Since when it is uncertain."""
 

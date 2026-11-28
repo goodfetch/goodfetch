@@ -2559,6 +2559,32 @@
       ],
       "type": "object"
     },
+    "CrawlRequestRef": {
+      "description": "A crawl request named by an uncertain Effect (ADR 0106).",
+      "properties": {
+        "id": {
+          "arrived_in": "0.1",
+          "description": "The crawl request's ID.",
+          "type": "string"
+        },
+        "label": {
+          "arrived_in": "0.1",
+          "description": "The crawl request's Label.",
+          "type": "string"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The crawl request's URL.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "url",
+        "label"
+      ],
+      "type": "object"
+    },
     "CronTrigger": {
       "additionalProperties": false,
       "description": "A cron expression: five fields (minute, hour, day of month, month, day\nof week) plus optional seconds first, `L`, `W`, `#` and the\n`@daily`-style macros (ADR 0036).",
@@ -4374,6 +4400,41 @@
         "value"
       ],
       "type": "object"
+    },
+    "Form": {
+      "description": "The form a Client's user writes names in (ADR 0099), which the engine\nrenders the names and targets of its messages in.",
+      "oneOf": [
+        {
+          "const": "typescript",
+          "description": "The TypeScript SDK, and Code mode.",
+          "type": "string"
+        },
+        {
+          "const": "python",
+          "description": "The Python SDK.",
+          "type": "string"
+        },
+        {
+          "const": "rust",
+          "description": "A Rust program.",
+          "type": "string"
+        },
+        {
+          "const": "cli",
+          "description": "The CLI.",
+          "type": "string"
+        },
+        {
+          "const": "tool",
+          "description": "The MCP server and the Framework adapters.",
+          "type": "string"
+        },
+        {
+          "const": "catalog",
+          "description": "The catalog's own names: Integrations and the HTTP\nlistener.",
+          "type": "string"
+        }
+      ]
     },
     "FormatVersionUnsupportedDetails": {
       "description": "What `format_version_unsupported` details.",
@@ -7711,6 +7772,104 @@
       ],
       "type": "object"
     },
+    "NotificationSubscribeParams": {
+      "additionalProperties": false,
+      "description": "What `notification.subscribe` takes (ADR 0027; spec #608, issue 1403):\nregisters a `webhook` channel named for an Integration's trigger with a\nthin payload and a signing secret returned once.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "channel": {
+          "description": "The webhook channel name (named for the Integration's trigger).",
+          "type": "string"
+        },
+        "events": {
+          "arrived_in": "0.1",
+          "description": "The Notification events this subscription receives; attention set when omitted.",
+          "items": {
+            "$ref": "#/$defs/NotificationEvent"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "url": {
+          "description": "The webhook destination URL; checked against ADR 0017's endpoint rule.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "channel",
+        "url"
+      ],
+      "type": "object"
+    },
+    "NotificationSubscribeResult": {
+      "additionalProperties": false,
+      "description": "What `notification.subscribe` answers (ADR 0027; spec #608, issue 1403).",
+      "properties": {
+        "channel": {
+          "description": "The subscribed channel name.",
+          "type": "string"
+        },
+        "created": {
+          "description": "Whether this call created a new subscription (`false` on idempotent repeat).",
+          "type": "boolean"
+        },
+        "secret": {
+          "arrived_in": "0.1",
+          "description": "The Standard Webhooks `whsec_` signing secret, returned once when `created` is `true`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "channel",
+        "created"
+      ],
+      "type": "object"
+    },
+    "NotificationUnsubscribeParams": {
+      "additionalProperties": false,
+      "description": "What `notification.unsubscribe` takes (ADR 0027; spec #608, issue 1403).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "channel": {
+          "description": "The webhook channel name to remove.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "channel"
+      ],
+      "type": "object"
+    },
+    "NotificationUnsubscribeResult": {
+      "additionalProperties": false,
+      "description": "What `notification.unsubscribe` answers (ADR 0027; spec #608, issue 1403).",
+      "properties": {
+        "channel": {
+          "description": "The channel name.",
+          "type": "string"
+        },
+        "removed": {
+          "description": "Whether a subscription was removed (`false` when already absent).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "channel",
+        "removed"
+      ],
+      "type": "object"
+    },
     "OperatorPolicyRead": {
       "description": "The Operator policy as `config.policy_read` reads it.",
       "properties": {
@@ -10540,6 +10699,18 @@
       "additionalProperties": false,
       "description": "What a request's `_meta` holds (ADR 0132), which its runtime writes and\nnever a program: its Trace context, with no Baggage, and the raw mark of\na call a program made through the raw `call` (ADR 0099). A closed\nobject: the engine refuses any other key. The schema checks only that\neach Trace context field is a string: a receiver drops a value it cannot\nuse, and never fails the call for it.",
       "properties": {
+        "form": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Form"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Optional per-call naming form override (ADR 0099): a Framework adapter\nriding on an SDK's Connection sends `tool` here so the engine renders\nnames in error messages and `fix` hints in tool form."
+        },
         "raw": {
           "arrived_in": "0.1",
           "description": "Whether the program sent the call through the raw `call`, the way\ndown to an operation its SDK does not generate (ADR 0099): an SDK\nsets it on that call alone, and refuses a `_meta` the program writes\ninto its params, so a program neither forges nor removes it. The\nengine validates and enforces a raw call as any other.",
@@ -16027,14 +16198,6 @@
     "UncertainEffect": {
       "description": "An Effect a Run left uncertain (ADR 0106), until a person reconciles it.",
       "properties": {
-        "crawl_request": {
-          "arrived_in": "0.1",
-          "description": "The crawl request it ran for, in a crawl.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "entry": {
           "arrived_in": "0.1",
           "description": "Its Effect journal entry.",
@@ -16068,6 +16231,18 @@
           "arrived_in": "0.1",
           "description": "Why it is uncertain.",
           "type": "string"
+        },
+        "request": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CrawlRequestRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The crawl request it ran for, in a crawl; `null` on a Collie Run."
         },
         "since": {
           "$ref": "#/$defs/PointInTime",
@@ -17573,7 +17748,10 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "An Effect may or may not have happened (ADRs 0091 and 0106): its body sent something and did not return a value the Effect journal keeps, so the engine never runs it again until a person reconciles it (\"it happened\", \"it did not happen\" or \"leave uncertain\"). The details name the Effect journal `entry`, the `key`, the `crawl_request`, the `reason` (`failed_after_send`, `interrupted` or `journal_incomplete`), the `first_command` sent and `since` when.",
+      "description": "An Effect may or may not have happened (ADRs 0091 and 0106): its body sent something and did not return a value the Effect journal keeps, so the engine never runs it again until a person reconciles it (\"it happened\", \"it did not happen\" or \"leave uncertain\"). The details name the Effect journal `entry`, the `key`, the `request` (the crawl request's `id`, `url` and `label`, or `null` on a Collie Run), the `reason` (`failed_after_send`, `interrupted` or `journal_incomplete`), the `first_command` sent and `since` when.",
+      "details": {
+        "$ref": "#/$defs/UncertainEffect"
+      },
       "exit_code": null,
       "group": "page",
       "json_rpc_class": -32003,
@@ -20758,6 +20936,44 @@
         "$ref": "#/$defs/RefetchDomainRemoved"
       },
       "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "idempotent_write",
+      "deprecated": null,
+      "description": "Registers a `webhook` Notification channel named for an Integration's trigger with a thin payload and a Standard Webhooks signing secret returned once on creation. Idempotent when called again for the same channel; the destination URL passes ADR 0017's endpoint rule, so `egress.no_private_endpoints` refuses a private address. Offered on the HTTP listener and the CLI, and kept off every agent surface.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "notification.subscribe",
+      "params": {
+        "$ref": "#/$defs/NotificationSubscribeParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/NotificationSubscribeResult"
+      },
+      "stability": "stable"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "idempotent_write",
+      "deprecated": null,
+      "description": "Removes a `webhook` Notification channel registered by `notification.subscribe`. Idempotent when the channel is already absent. Offered on the HTTP listener and the CLI, and kept off every agent surface.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "notification.unsubscribe",
+      "params": {
+        "$ref": "#/$defs/NotificationUnsubscribeParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/NotificationUnsubscribeResult"
+      },
+      "stability": "stable"
     },
     {
       "arrived_in": "0.1",
@@ -24695,6 +24911,75 @@
           "stdout",
           "file",
           "none"
+        ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "The expected OAuth 2.1 audience (`aud` claim and RFC 9728 `resource` identifier) a remote Streamable HTTP MCP server requires on incoming bearer tokens. Unset by default; required alongside `mcp.oauth.issuer` and TLS (`daemon.tls.*`) whenever `mcp --http` binds a non-loopback address. Tokens with another audience are refused and never passed to the engine or a Daemon. Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "mcp.oauth.audience",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "The OAuth 2.1 authorization server issuer URL (`https://…`; plain `http://` only for a loopback test stub) a remote Streamable HTTP MCP server trusts and publishes in its RFC 9728 protected-resource metadata (`authorization_servers`). Unset by default; required alongside `mcp.oauth.audience` and TLS (`daemon.tls.*`) whenever `mcp --http` binds a non-loopback address. Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "mcp.oauth.issuer",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "configuration",
+      "clearable": false,
+      "default": "browser",
+      "deprecated": null,
+      "description": "Which tool profile `mcp` serves when `--profile` is not passed: `browser` (the default), `agent`, `run`, `code` or `full`. A Collie profile offers the same tools in both Collie and Foxhound executables.",
+      "fixed_for_run": false,
+      "name": "mcp.profile",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "enum": [
+          "browser",
+          "agent",
+          "run",
+          "code",
+          "full"
         ]
       },
       "weakening": null,
@@ -29029,6 +29314,13 @@
   "shared_type_values": [
     {
       "arrived_in": "0.1",
+      "description": "The `browser` MCP profile plus `page_agent`.",
+      "name": "agent",
+      "product": "collie",
+      "type": "mcp_profile"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A Run waits for a person's approval.",
       "name": "approval_requested",
       "product": "collie",
@@ -29061,6 +29353,13 @@
       "name": "block_resources_visible",
       "product": "collie",
       "type": "run_warning_code"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Collie's default MCP profile: Run lifecycle, Session and page opening/closing, navigation and reading, locator actions, and Saved identity listing.",
+      "name": "browser",
+      "product": "collie",
+      "type": "mcp_profile"
     },
     {
       "arrived_in": "0.1",
@@ -29173,6 +29472,13 @@
       "name": "clean_up_rules_stale",
       "product": "collie",
       "type": "run_warning_code"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Code mode (`code_mode_run`) and product documentation resources, with no per-operation tools.",
+      "name": "code",
+      "product": "collie",
+      "type": "mcp_profile"
     },
     {
       "arrived_in": "0.1",
@@ -29320,6 +29626,13 @@
       "name": "fingerprint_none",
       "product": "collie",
       "type": "run_warning_code"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Every agent-surface operation of the Product, excluding person-only and granting operations.",
+      "name": "full",
+      "product": "collie",
+      "type": "mcp_profile"
     },
     {
       "arrived_in": "0.1",
@@ -29551,6 +29864,13 @@
       "name": "requests",
       "product": "collie",
       "type": "usage_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Runs, Run reports, `recipe_start`, `catalog_run_start`, `schedule_*`, `usage_*`, and Run index reads, with no page tools.",
+      "name": "run",
+      "product": "collie",
+      "type": "mcp_profile"
     },
     {
       "arrived_in": "0.1",

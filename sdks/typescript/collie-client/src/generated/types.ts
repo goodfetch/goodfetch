@@ -3627,6 +3627,26 @@ export interface CpuReading {
   tokioBusy: number;
 }
 /**
+ * A crawl request named by an uncertain Effect (ADR 0106).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "CrawlRequestRef".
+ */
+export interface CrawlRequestRef {
+  /**
+   * The crawl request's ID.
+   */
+  id: string;
+  /**
+   * The crawl request's Label.
+   */
+  label: string;
+  /**
+   * The crawl request's URL.
+   */
+  url: string;
+}
+/**
  * What `$/credit` grants: more events, or chunks, for a streaming call;
  * sent by the engine, more seeds a `run.add_seeds` call takes.
  *
@@ -4313,10 +4333,6 @@ export interface EffectCloseParams {
  */
 export interface UncertainEffect {
   /**
-   * The crawl request it ran for, in a crawl.
-   */
-  crawlRequest?: string | null;
-  /**
    * Its Effect journal entry.
    */
   entry: string;
@@ -4336,6 +4352,10 @@ export interface UncertainEffect {
    * Why it is uncertain.
    */
   reason: string;
+  /**
+   * The crawl request it ran for, in a crawl; `null` on a Collie Run.
+   */
+  request?: CrawlRequestRef | null;
   /**
    * Since when it is uncertain.
    */
@@ -6974,6 +6994,76 @@ export interface NotificationPayload {
    * `notification.run_failed`.
    */
   type: string;
+}
+/**
+ * What `notification.subscribe` takes (ADR 0027; spec #608, issue 1403):
+ * registers a `webhook` channel named for an Integration's trigger with a
+ * thin payload and a signing secret returned once.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "NotificationSubscribeParams".
+ */
+export interface NotificationSubscribeParams {
+  /**
+   * The webhook channel name (named for the Integration's trigger).
+   */
+  channel: string;
+  /**
+   * The Notification events this subscription receives; attention set when omitted.
+   */
+  events?: NotificationEvent[] | null;
+  /**
+   * The webhook destination URL; checked against ADR 0017's endpoint rule.
+   */
+  url: string;
+}
+/**
+ * What `notification.subscribe` answers (ADR 0027; spec #608, issue 1403).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "NotificationSubscribeResult".
+ */
+export interface NotificationSubscribeResult {
+  /**
+   * The subscribed channel name.
+   */
+  channel: string;
+  /**
+   * Whether this call created a new subscription (`false` on idempotent repeat).
+   */
+  created: boolean;
+  /**
+   * The Standard Webhooks `whsec_` signing secret, returned once when `created` is `true`.
+   */
+  secret?: string | null;
+}
+/**
+ * What `notification.unsubscribe` takes (ADR 0027; spec #608, issue 1403).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "NotificationUnsubscribeParams".
+ */
+export interface NotificationUnsubscribeParams {
+  /**
+   * The webhook channel name to remove.
+   */
+  channel: string;
+}
+/**
+ * What `notification.unsubscribe` answers (ADR 0027; spec #608, issue 1403).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "NotificationUnsubscribeResult".
+ */
+export interface NotificationUnsubscribeResult {
+  /**
+   * The channel name.
+   */
+  channel: string;
+  /**
+   * Whether a subscription was removed (`false` when already absent).
+   */
+  removed: boolean;
 }
 /**
  * The Operator policy as `config.policy_read` reads it.

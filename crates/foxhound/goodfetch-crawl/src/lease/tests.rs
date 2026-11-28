@@ -359,7 +359,7 @@ fn a_handlers_timeout_starts_when_the_handler_call_is_sent() {
         let leases =
             leases.handled_under(Deadline::given(&TIMEOUT_HANDLER, 1_000, SettingsLayer::Run));
         let start = clock.now();
-        let lease = leases.grant("1", 1, Duration::from_secs(11));
+        let lease = leases.grant(request("1"), 1, Duration::from_secs(11));
         clock.sleep(Duration::from_secs(2)).await;
         lease.handler_sent(RequestId::Number(4));
         let handler = lease.enclosing().expect("a handler call was sent");

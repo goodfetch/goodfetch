@@ -41,6 +41,7 @@ const J001_SDK_TYPESCRIPT: &str = "--tags-filter=(J-001 && sdk-typescript)";
 const J003_SDK_TYPESCRIPT: &str = "--tags-filter=(J-003 && sdk-typescript)";
 const BOTH_SDK_TYPESCRIPT: &str =
     "--tags-filter=(J-001 && sdk-typescript) || (J-003 && sdk-typescript)";
+const J003_ADAPTER_LANGCHAIN: &str = "--tags-filter=(J-003 && adapter-langchain)";
 const J003_SDK_PYTHON: &str = "journey(id=\"J-003\", surface=\"sdk-python\")";
 
 /// The fixture catalog: J-001 is Collie's, area 3, `cli` at M1, so also
@@ -95,6 +96,9 @@ const J003_SDK_PYTHON: &str = "journey(id=\"J-003\", surface=\"sdk-python\")";
 #[case::id_and_surface_intersect(&["--id", "J-001", "--surface", "cli"], vec![
     ("nextest", format!("--filterset={J001_CLI}")),
 ])]
+#[case::adapter_surface(&["--milestone", "M4"], vec![
+    ("vitest", J003_ADAPTER_LANGCHAIN.to_owned()),
+])]
 fn each_flag_prints_the_filter_of_its_variants_per_runner(
     #[case] flags: &[&str],
     #[case] expected: Vec<(&str, String)>,
@@ -107,17 +111,28 @@ fn each_flag_prints_the_filter_of_its_variants_per_runner(
     assert_eq!(outcome.code, 0, "{}", outcome.stderr);
 }
 
-/// No runner runs `adapter-*` variants yet, so they are named on stderr and
-/// left out of the filters.
+/// `integration-make` runs only in Make's cloud and has no automated runner
+/// (ADR 0070), so it is named on stderr and left out of the filters while
+/// `adapter-langchain` on the same milestone selects Vitest.
 #[test]
 fn variant_no_runner_runs_yet_is_left_out() {
     let workspace = Workspace::from_fixture("journeys");
+    workspace.edit(
+        "journeys/J-003.toml",
+        "adapter-langchain = \"M4\"\n",
+        "adapter-langchain = \"M4\"\nintegration-make = \"M4\"\n",
+    );
 
     let outcome = select(&workspace, &["--milestone", "M4"]);
 
-    assert_eq!(filters(&outcome), vec![], "{}", outcome.stderr);
+    assert_eq!(
+        filters(&outcome),
+        pairs(&[("vitest", J003_ADAPTER_LANGCHAIN.to_owned())]),
+        "{}",
+        outcome.stderr
+    );
     assert!(
-        outcome.stderr.contains("J-003@adapter-langchain"),
+        outcome.stderr.contains("J-003@integration-make"),
         "{}",
         outcome.stderr
     );
@@ -258,4 +273,94 @@ fn select_with_listings_names_each_chosen_variant_no_test_carries(
         .filter_map(|line| line.split(':').next())
         .collect();
     assert_eq!(named, untested, "{}", outcome.stderr);
+}
+
+/// `xtask journeys select --listings` selects the new ADR 0070 surfaces
+/// (`mcp-stdio`, `mcp-http`, `skills`, `adapter-*`, `integration-*`) across
+/// nextest, Vitest, and pytest.
+#[test]
+fn select_with_listings_routes_mcp_skills_adapter_and_integration_surfaces() {
+    let workspace = Workspace::from_fixture("journey-listings");
+    workspace.edit(
+        "journeys/J-001.toml",
+        "sdk-python = \"M2\"\n",
+        concat!(
+            "sdk-python = \"M2\"\n",
+            "mcp-stdio = \"M2\"\n",
+            "mcp-http = \"M2\"\n",
+            "skills = \"M2\"\n",
+            "adapter-ai-sdk = \"M4\"\n",
+            "adapter-langchain-python = \"M4\"\n",
+            "integration-n8n = \"M4\"\n",
+            "integration-airbyte = \"M4\"\n",
+        ),
+    );
+    workspace.write(
+        "listings/nextest.json",
+        br#"{ "rust-suites": { "journeyed::it": { "package-name": "journeyed", "kind": "test", "binary-name": "it", "testcases": {
+            "journeys::j001::mcp_stdio": {},
+            "journeys::j001::mcp_http": {},
+            "journeys::j001::skills": {}
+        } } } }"#,
+    );
+    workspace.write(
+        "listings/vitest.json",
+        br#"[
+            { "file": "a.test.ts", "name": "J-001@adapter-ai-sdk", "tags": ["J-001", "adapter-ai-sdk"] },
+            { "file": "b.test.ts", "name": "J-001@integration-n8n", "tags": ["J-001", "integration-n8n"] }
+        ]"#,
+    );
+    workspace.write(
+        "listings/pytest.json",
+        br#"{ "tests": [
+            { "id": "test_a.py::t1", "journey": [{ "id": "J-001", "surface": "adapter-langchain-python" }] },
+            { "id": "test_b.py::t2", "journey": [{ "id": "J-001", "surface": "integration-airbyte" }] }
+        ] }"#,
+    );
+
+    let outcome = select(
+        &workspace,
+        &[
+            "--id",
+            "J-001",
+            "--surface",
+            "mcp-stdio",
+            "--surface",
+            "mcp-http",
+            "--surface",
+            "skills",
+            "--surface",
+            "adapter-ai-sdk",
+            "--surface",
+            "adapter-langchain-python",
+            "--surface",
+            "integration-n8n",
+            "--surface",
+            "integration-airbyte",
+            "--listings",
+            "listings",
+        ],
+    );
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(
+        filters(&outcome),
+        pairs(&[
+            (
+                "nextest",
+                "--filterset=test(/(^|::)journeys::j001::mcp_http$/) | test(/(^|::)journeys::j001::mcp_stdio$/) | test(/(^|::)journeys::j001::skills$/)".to_owned(),
+            ),
+            (
+                "vitest",
+                "--tags-filter=(J-001 && adapter-ai-sdk) || (J-001 && integration-n8n)".to_owned(),
+            ),
+            ("pytest", "-m".to_owned()),
+            (
+                "pytest",
+                "journey(id=\"J-001\", surface=\"adapter-langchain-python\") or journey(id=\"J-001\", surface=\"integration-airbyte\")".to_owned(),
+            ),
+        ]),
+        "{}",
+        outcome.stderr
+    );
 }

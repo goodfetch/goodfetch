@@ -209,25 +209,11 @@ impl LabelSettings {
                     continue;
                 }
                 if key == FETCH_KEPT_RESPONSES_URLS.name {
-                    let Some(patterns) = value
-                        .as_array()
-                        .filter(|patterns| patterns.iter().all(Value::is_string))
-                    else {
-                        return Err(invalid(name, &key, &value, "is no list of URL patterns"));
-                    };
-                    kept_responses.insert(name.clone(), !patterns.is_empty());
+                    kept_responses.insert(name.clone(), kept_responses_of(name, &key, &value)?);
                     continue;
                 }
                 if key == CONTENT_EXTRACTOR.name {
-                    let Some(extractor) = value.as_str().and_then(BuiltIn::named) else {
-                        return Err(invalid(
-                            name,
-                            &key,
-                            &value,
-                            &format!("is none of {}", CONTENT_EXTRACTORS.join(", ")),
-                        ));
-                    };
-                    extractors.insert(name.clone(), extractor);
+                    extractors.insert(name.clone(), extractor_of(name, &key, &value)?);
                     continue;
                 }
                 if key == TIMEOUT_HOOK.name {
@@ -761,6 +747,27 @@ pub(crate) fn undeclared(tier: FetchTier, forced: &Forced, url: &str) -> CallErr
             fix: "`fetch.encoding` set to the document's encoding, or `fetch.tier: auto` or `fetch.tier: browser`".to_owned(),
         },
     )
+}
+
+fn kept_responses_of(label: &str, key: &str, value: &Value) -> Result<bool, CallError> {
+    let Some(patterns) = value
+        .as_array()
+        .filter(|patterns| patterns.iter().all(Value::is_string))
+    else {
+        return Err(invalid(label, key, value, "is no list of URL patterns"));
+    };
+    Ok(!patterns.is_empty())
+}
+
+fn extractor_of(label: &str, key: &str, value: &Value) -> Result<BuiltIn, CallError> {
+    value.as_str().and_then(BuiltIn::named).ok_or_else(|| {
+        invalid(
+            label,
+            key,
+            value,
+            &format!("is none of {}", CONTENT_EXTRACTORS.join(", ")),
+        )
+    })
 }
 
 #[cfg(test)]

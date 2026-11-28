@@ -970,6 +970,16 @@ impl On<'_> {
         }
     }
 
+    pub(super) fn hook_target(&self) -> hook_call::HookTarget<'_> {
+        hook_call::HookTarget {
+            run: self.run,
+            context: self.context,
+            leased: self.leased,
+            lease: self.lease,
+            hooks: self.hooks,
+        }
+    }
+
     /// The attempt through the Hooks in code of each of `stages` in turn
     /// ([`hook_call::ended_in_stage`]): `None` once every call returned,
     /// else how the first that did not ended the attempt. Stages before a
@@ -978,12 +988,17 @@ impl On<'_> {
     async fn ended_in(&self, stages: &[CrawlHookStage]) -> Option<Answer> {
         for stage in stages {
             if *stage == CrawlHookStage::BeforeRequest {
-                match hook_call::before_request(self).await {
+                match hook_call::before_request(self.hook_target()).await {
                     Ok(changes) => *self.before_request.lock().await = Some(changes),
                     Err(ended) => return Some(ended),
                 }
-            } else if let Some(ended) = hook_call::ended_in_stage(self, stage).await {
-                return Some(ended);
+            } else {
+                let before = self.before_request.lock().await.clone();
+                if let Some(ended) =
+                    hook_call::ended_in_stage(self.hook_target(), before, stage).await
+                {
+                    return Some(ended);
+                }
             }
         }
         if stages.contains(&CrawlHookStage::BeforeRequest) {

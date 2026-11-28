@@ -32,7 +32,7 @@ pub(super) async fn passed(on: &On<'_>, handled: CrawlRequestHandled) -> Answer 
     let mut ended = None;
     'records: for record in records {
         for hook in on.hooks.on_record(label, &record.dataset) {
-            if let Some(answer) = called(on, hook, Some(record)).await {
+            if let Some(answer) = called(on.hook_target(), hook, Some(record)).await {
                 ended = Some(answer);
                 break 'records;
             }

@@ -1,0 +1,38 @@
+#:schema ./journey.schema.json
+id = "J-061"
+title = "Start a Recipe run and read its report from a workflow tool"
+goal = """
+A workflow-tool user (n8n or Activepieces) connects to Collie's Daemon HTTP \
+listener with its bearer token, subscribes to Run-finished notifications, \
+runs a browser read on the Proving ground's catalog page, reads progress and \
+the finished Run report through the workflow tool's actions, receives the \
+signed completion webhook, and receives a typed Error with fix when calling \
+startRecipe (ADRs 0027, 0063, 0070, 0095; spec #609, issue 1459)."""
+area = 11
+product = "collie"
+status = "active"
+covers = ["story:11-249", "story:11-252"]
+
+[proving_ground]
+seed = 61
+tasks = []
+
+[surfaces]
+integration-n8n = "M4"
+integration-activepieces = "M4"
+
+[[steps]]
+text = "Connect the workflow tool to Collie's Daemon HTTP listener and subscribe to run_finished notifications"
+
+[[steps]]
+text = "Start a Run, read the Proving ground catalog page, check progress through the workflow tool, and finish the Run"
+
+[[steps]]
+text = "Read the finished Run report, verify the signed webhook delivery, and call startRecipe to verify typed Error handling"
+
+[[expect]]
+text = "The Run reads the Proving ground catalog product fields accurately"
+task = "catalog/2"
+
+[[expect]]
+text = "The workflow tool reads Run progress and the finished Run report, verifies the signed webhook once, and surfaces startRecipe's typed Error with fix"

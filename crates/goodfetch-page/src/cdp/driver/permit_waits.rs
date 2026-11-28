@@ -10,7 +10,7 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 /// The waits of one page, on its Run's clock.
-pub(crate) struct PermitWaits {
+pub(super) struct PermitWaits {
     clock: Clock,
     state: watch::Sender<Waits>,
 }
@@ -26,7 +26,7 @@ struct Waits {
 }
 
 /// One wait under way, which ends when dropped.
-pub(crate) struct Waiting(Arc<PermitWaits>);
+pub(super) struct Waiting(Arc<PermitWaits>);
 
 impl Drop for Waiting {
     fn drop(&mut self) {
@@ -44,11 +44,11 @@ impl Drop for Waiting {
 
 /// A deadline that passed.
 #[derive(Debug)]
-pub(crate) struct Elapsed;
+pub(super) struct Elapsed;
 
 impl PermitWaits {
     /// The waits of a page whose Run reads time from `clock`.
-    pub(crate) fn new(clock: Clock) -> Arc<Self> {
+    pub(super) fn new(clock: Clock) -> Arc<Self> {
         Arc::new(Self {
             clock,
             state: watch::Sender::new(Waits::default()),
@@ -56,7 +56,7 @@ impl PermitWaits {
     }
 
     /// Starts a wait, under way until the answer drops.
-    pub(crate) fn begin(self: &Arc<Self>) -> Waiting {
+    pub(super) fn begin(self: &Arc<Self>) -> Waiting {
         let now = self.clock.now();
         self.state.send_modify(|waits| {
             waits.pending += 1;
@@ -80,7 +80,7 @@ impl PermitWaits {
     /// # Errors
     ///
     /// [`Elapsed`] once `limit` passed outside the waits.
-    pub(crate) async fn within<F: Future>(
+    pub(super) async fn within<F: Future>(
         &self,
         limit: Duration,
         future: F,

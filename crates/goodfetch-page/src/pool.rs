@@ -1351,10 +1351,7 @@ impl SeatShared {
     /// Reads the events of `page`, one of its Session's pages, taking its
     /// documents' origins as its own, until they end or its Session ends.
     fn read(&self, page: &PageDriver) {
-        let (reading, ended) = (
-            page.reading(Some(self.origins.clone().watcher())),
-            self.tasks.child_token(),
-        );
+        let (reading, ended) = (page.reading(Some(&self.origins)), self.tasks.child_token());
         self.spawn(async move {
             tokio::select! {
                 () = reading => {}

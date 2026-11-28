@@ -40,7 +40,7 @@ struct Watched {
 /// a capture's ask with once it read every event the connection handed it
 /// (`page_reader`): a page's origins watcher.
 #[derive(Debug)]
-pub(crate) struct Watcher {
+pub(super) struct Watcher {
     origins: Origins,
     asked: mpsc::Receiver<oneshot::Sender<()>>,
 }
@@ -104,7 +104,7 @@ impl Origins {
     /// page's session with, until it ends: its main frame's and its
     /// frames'. A capture waits for it from now on, whether or not its
     /// reader started reading.
-    pub(crate) fn watcher(self) -> Watcher {
+    pub(super) fn watcher(self) -> Watcher {
         let (asks, asked) = mpsc::channel(WATCHER_ASKS);
         {
             let mut watched = self.watched();

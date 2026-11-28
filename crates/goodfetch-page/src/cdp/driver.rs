@@ -81,7 +81,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::sync::AsyncMutex as Mutex;
 
-pub(crate) use self::carry::{Carried, Origins, Watcher};
+pub(crate) use self::carry::{Carried, Origins};
 pub(crate) use self::ending::{ENDING_KNOWN_WITHIN, Lost};
 pub(crate) use self::gestures::GestureWatch;
 use self::hidden_pages::HiddenPages;
@@ -1680,8 +1680,9 @@ impl PageDriver {
     /// parts and, given `origins`, watches the origins its documents show:
     /// spawned once, where the page is taken in. A later call's ends at
     /// once.
-    pub(crate) fn reading(&self, origins: Option<Watcher>) -> impl Future<Output = ()> + use<> {
-        self.page_reader.reading(origins)
+    pub(crate) fn reading(&self, origins: Option<&Origins>) -> impl Future<Output = ()> + use<> {
+        self.page_reader
+            .reading(origins.cloned().map(Origins::watcher))
     }
 
     /// Sends `params` on the page's target as one of the commands that open the page: a failure raises

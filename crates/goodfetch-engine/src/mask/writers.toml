@@ -209,8 +209,8 @@ how = "masked: a copy of the run file, whose texts were masked as `Scope::Kept` 
 
 [[writer]]
 path = "crates/goodfetch-engine/src/crash_report.rs"
-count = 1
-how = "masked: each report is masked as `Scope::Kept`"
+count = 2
+how = "masked: OpenOptions::create_new and write_all write one report masked as `Scope::Kept` (or withheld when masks are interrupted)"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/daemon/files.rs"

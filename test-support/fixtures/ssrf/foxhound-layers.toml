@@ -84,5 +84,16 @@ summary = "The Fetch backend's traffic (ADR 0017; #693), which meets the run's e
 pending = { joins = "#693 (A04-82)", families = ["encoding", "ipv6_form", "special_purpose_block", "mixed_answers", "redirect", "rebinding", "upstream_proxy"] }
 
 [layers.sinks_and_webhooks]
-summary = "Sinks and Sink webhooks under `egress.no_private_endpoints` (ADR 0017; #692), as rows of the `operator_endpoint` family."
-pending = { joins = "#692 (A04-81)", families = ["operator_endpoint"] }
+summary = "Foxhound's Sinks and Sink webhooks (`WebhookSink` over `NotificationEndpoint`, ADR 0017; #692) under an Operator policy setting `egress.no_private_endpoints`, against the Proving ground whose connection record is the oracle: each case's URL as the webhook Sink's destination with its lookups in `network.resolve`; the positive control is the loopback webhook with the switch off."
+runners = [
+    { test = "crates/foxhound/goodfetch-foxhound/tests/it/sinks_security.rs::every_operator_endpoint_case_of_the_ssrf_table_is_refused_for_sink_webhooks", families = [
+        "operator_endpoint",
+        "encoding",
+        "ipv6_form",
+        "special_purpose_block",
+        "mixed_answers",
+    ] },
+]
+not_run.redirect = "A Sink webhook's request follows no redirect (`http_client::ConfiguredEndpoint`)."
+not_run.rebinding = "A Sink webhook looks its host up and judges the answers before each delivery (`egress::Gate::Endpoint`); a Sink's own destination is the Operator's, which crawled pages cannot answer."
+not_run.upstream_proxy = "A Sink or Sink webhook is an Operator-configured endpoint and goes direct, never through a crawl's upstream proxy (ADR 0017's endpoint class)."

@@ -295,6 +295,7 @@ async fn start(
     let own_sinks = run_own_sinks(&params.settings);
     let settings = opened_settings(&mut params, &context).await?;
     let label_settings = goodfetch_fetch_tier::LabelSettings::of(&params.labels)?;
+    check_label_session_settings(&settings, &label_settings, &context)?;
     servable::check(settings.resolved(), &label_settings)?;
     let fragments = labels::Fragments::of(settings.resolved(), &label_settings);
     let avoid_trap_links = labels::TrapLinksAvoidance::of(settings.resolved(), &label_settings);
@@ -398,6 +399,25 @@ fn run_own_sinks(settings: &serde_json::Map<String, serde_json::Value>) -> BTree
         }
     }
     names
+}
+
+fn check_label_session_settings(
+    settings: &RunSettings,
+    label_settings: &goodfetch_fetch_tier::LabelSettings,
+    context: &CallContext,
+) -> Result<(), CallError> {
+    for (_, own) in label_settings.labels_with_session_values() {
+        let own = if context.surface().acts_for_model() {
+            own.from_model()
+        } else {
+            own
+        };
+        settings
+            .resolved()
+            .beneath(&own)
+            .map_err(|error| goodfetch_engine::run::settings_error(&error, context))?;
+    }
+    Ok(())
 }
 
 async fn open_replay(

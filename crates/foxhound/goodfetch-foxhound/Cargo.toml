@@ -125,6 +125,7 @@ insta.workspace = true
 # The multi-process writer-lock test's named seed cases (tests/it/writer_lock.rs).
 rstest.workspace = true
 rusqlite.workspace = true
+secrecy.workspace = true
 serde_json.workspace = true
 # The Journey files a Journey variant's document is read back against
 # (tests/it/journeys/).
@@ -136,7 +137,6 @@ tokio = { workspace = true, features = ["rt", "io-util", "macros", "time"] }
 goodfetch-page.workspace = true
 # J-054 verifies `records_changed` delivery and ledger deduplication directly.
 goodfetch-notification.workspace = true
-secrecy.workspace = true
 # The tracer crawl served from an axum handler, its Router driven as a
 # tower Service (tests/it/sdk/crawl.rs).
 axum.workspace = true

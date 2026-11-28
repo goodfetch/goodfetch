@@ -57,8 +57,10 @@ use goodfetch_engine::governor;
 pub use goodfetch_engine::lease::{LeaseCheck, LeaseEnded, PermitWait};
 use goodfetch_engine::response_limits::LimitExceeded;
 use goodfetch_engine::run_identity::RunIdentity;
+use goodfetch_engine::settings::Values;
 use goodfetch_engine::{CallContext, CallError, GuardAnswer, ReadParams};
 use goodfetch_extractor::BuiltIn;
+use goodfetch_protocol::page::request::SecretHeader;
 use goodfetch_protocol::page::{
     FormatsRequest, Navigated, PageFormats, PageId, PageResponse, SessionId, SitePreference,
 };
@@ -988,6 +990,27 @@ pub trait HandlerPages: Send + Sync {
     fn reader(&self, run: &RunId, session: &SessionId) -> Option<Reader> {
         let _ = (run, session);
         None
+    }
+
+    /// The Label-scoped Session settings (such as `secrets.placeholders`,
+    /// ADRs 0092 and 0093) that a crawl's Label hands to the Sessions opened
+    /// for its requests, over the Run's settings and beneath a Session's own.
+    /// Empty by default.
+    fn session_settings(&self, run: &RunId, session: &SessionId) -> Values {
+        let _ = (run, session);
+        Values::default()
+    }
+
+    /// Secret placeholder headers returned by a crawl request's
+    /// `before_request` Hooks (ADRs 0092 and 0104), to be bound and checked at
+    /// every hop of the request's browser navigation. Empty by default.
+    fn own_secret_headers(
+        &self,
+        run: &RunId,
+        session: &SessionId,
+    ) -> BTreeMap<String, SecretHeader> {
+        let _ = (run, session);
+        BTreeMap::new()
     }
 
     /// The document the page `page_id` serves, when a fetch tier opened it

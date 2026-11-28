@@ -50,12 +50,13 @@ const SESSION_SETTINGS: [&Setting; 9] = [
 /// 0093): its fetch tier, where its HTTP leaves from, its encoding, the
 /// responses it keeps for its handler, the content types it takes, whether
 /// it keeps its URLs' fragments (ADR 0120), whether a failed handler is
-/// tried again, its main-content step, its Hooks' time, its page check and
-/// its Session source, which gives it a Session pool of its own. A Label
-/// is refused every other key: the Run's proxy, Politeness and bounds
+/// tried again, its main-content step, its Hooks' time, its page check,
+/// its Secret placeholders' bindings (ADR 0092) and its Session source,
+/// each of the last two giving it a Session pool of its own. A Label is
+/// refused every other key: the Run's proxy, Politeness and bounds
 /// always, and the rest of ADR 0093's Label settings until this engine
 /// applies them (issue 1472).
-pub const LABEL_SETTINGS: [&Setting; 12] = [
+pub const LABEL_SETTINGS: [&Setting; 13] = [
     &FETCH_TIER,
     &FETCH_HTTP_FROM,
     &FETCH_ENCODING,
@@ -68,6 +69,7 @@ pub const LABEL_SETTINGS: [&Setting; 12] = [
     &TIMEOUT_HOOK,
     &SESSION_PAGE_CHECK,
     &SESSION_SOURCE,
+    &SECRETS_PLACEHOLDERS,
 ];
 
 /// The scopes whose own `settings` may set `setting`, outermost first:

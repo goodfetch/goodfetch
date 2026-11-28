@@ -9061,6 +9061,12 @@ export interface PluginRun {
    */
   form?: PluginForm & string;
   /**
+   * The Plugin kind for an SDK handler (`extract`, `notification`, `secret`,
+   * etc.), so resuming a Run checks registration under the recorded kind;
+   * absent for process Plugins.
+   */
+  kind?: string | null;
+  /**
    * Its name.
    */
   name: string;

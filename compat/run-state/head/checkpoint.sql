@@ -336,6 +336,7 @@ CREATE TABLE run_key (
 CREATE TABLE run_plugins (
         name TEXT NOT NULL PRIMARY KEY,
         form TEXT NOT NULL DEFAULT 'process',
+        kind TEXT,
         origin TEXT,
         digest TEXT,
         network_level TEXT NOT NULL,

@@ -336,13 +336,14 @@ INSERT INTO "run_key" VALUES(1,X'0100254A6F94B9DE03284D7297BCE1062B50759ABFE4092
 CREATE TABLE run_plugins (
         name TEXT NOT NULL PRIMARY KEY,
         form TEXT NOT NULL DEFAULT 'process',
+        kind TEXT,
         origin TEXT,
         digest TEXT,
         network_level TEXT NOT NULL,
         confinement TEXT NOT NULL DEFAULT 'full',
         confinement_missing TEXT NOT NULL DEFAULT '[]'
     ) STRICT;
-INSERT INTO "run_plugins" VALUES('pager','process','third_party','sha256:0000000000000000000000000000000000000000000000000000000000000001','direct','full','[]');
+INSERT INTO "run_plugins" VALUES('pager','process',NULL,'third_party','sha256:0000000000000000000000000000000000000000000000000000000000000001','direct','full','[]');
 CREATE TABLE scope (
             id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
             strategy TEXT NOT NULL,

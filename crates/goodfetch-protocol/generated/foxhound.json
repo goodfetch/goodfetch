@@ -15373,6 +15373,14 @@
           "default": "process",
           "description": "The form it ran in (`process`, `sdk_handler`, `rust_trait` or\n`script_hook`)."
         },
+        "kind": {
+          "arrived_in": "0.1",
+          "description": "The Plugin kind for an SDK handler (`extract`, `notification`, `secret`,\netc.), so resuming a Run checks registration under the recorded kind;\nabsent for process Plugins.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "name": {
           "arrived_in": "0.1",
           "description": "Its name.",

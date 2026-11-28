@@ -3679,6 +3679,12 @@ class PluginRun(BaseModel):
     The form it ran in (`process`, `sdk_handler`, `rust_trait` or
     `script_hook`).
     """
+    kind: str | None = None
+    """
+    The Plugin kind for an SDK handler (`extract`, `notification`, `secret`,
+    etc.), so resuming a Run checks registration under the recorded kind;
+    absent for process Plugins.
+    """
     name: str
     """Its name."""
     network_level: str

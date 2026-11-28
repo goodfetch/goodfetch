@@ -538,6 +538,10 @@ pub(crate) struct EnginePage {
     in_browser: Option<InBrowser>,
     /// Its Session's owner, which its close runs on when it is dropped.
     owner: TaskStarter,
+    /// Whether `browser_fetch` continued a document response into Blink, so
+    /// teardown must stop Blink's parser and block paused subresources before
+    /// `Target.closeTarget` detaches `Fetch` (issue 1636).
+    document_continued: bool,
 }
 
 impl EnginePage {
@@ -546,9 +550,21 @@ impl EnginePage {
         &self.driver
     }
 
-    /// Closes it now.
+    /// Its driver and a mutable flag set by `browser_fetch` once a document
+    /// response is handed to Blink (and cleared if the target is lost first).
+    pub(crate) fn fetch_parts(&mut self) -> (&PageDriver, &mut bool) {
+        (&self.driver, &mut self.document_continued)
+    }
+
+    /// Closes it now, stopping subresources first if a document was handed to
+    /// Blink.
     pub(crate) async fn close(mut self) {
         if let Some(in_browser) = self.in_browser.take() {
+            if self.document_continued {
+                crate::cdp::CdpPage::of(&self.driver)
+                    .stop_subresources()
+                    .await;
+            }
             self.driver.close().await;
             drop(in_browser);
         }
@@ -559,7 +575,11 @@ impl Drop for EnginePage {
     fn drop(&mut self) {
         if let Some(in_browser) = self.in_browser.take() {
             let driver = self.driver.clone();
+            let stop = self.document_continued;
             self.owner.spawn(async move {
+                if stop {
+                    crate::cdp::CdpPage::of(&driver).stop_subresources().await;
+                }
                 driver.close().await;
                 drop(in_browser);
             });
@@ -1286,6 +1306,7 @@ impl Sessions {
             driver: driver.with_value(value.clone(), open.run.identity.clock()),
             in_browser: Some(in_browser),
             owner: TaskStarter::clone(&open.owner),
+            document_continued: false,
         })
     }
 
@@ -2185,14 +2206,20 @@ async fn fingerprint_of(
 /// The Secret's error when its reference gives no value, and
 /// `setting_invalid` naming the setting, never its value, when the key
 /// cannot sign.
-async fn open_signing(
+/// Builds a [`RequestSigner`] for `run` from `plan`, resolving its Secret
+/// reference and validating its Ed25519 JWK and `identified.signature_agent`
+/// (ADR 0045; issues 1551 and 2497).
+///
+/// # Errors
+///
+/// The Secret provider's own error when the reference cannot be resolved, and
+/// `setting_invalid` naming the setting (never its value) when the key or
+/// agent cannot sign.
+pub async fn open_signing_plan(
     run: &Arc<BrowserRun>,
-    plan: Option<&SigningPlan>,
+    plan: &SigningPlan,
     context: &CallContext,
-) -> Result<Option<Arc<RequestSigner>>, CallError> {
-    let Some(plan) = plan else {
-        return Ok(None);
-    };
+) -> Result<Arc<RequestSigner>, CallError> {
     let purpose = Purpose {
         placeholder: IDENTIFIED_SIGNING_KEY.name,
         domain: None,
@@ -2224,7 +2251,18 @@ async fn open_signing(
                 context,
             )
         })?;
-    Ok(Some(Arc::new(signer)))
+    Ok(Arc::new(signer))
+}
+
+async fn open_signing(
+    run: &Arc<BrowserRun>,
+    plan: Option<&SigningPlan>,
+    context: &CallContext,
+) -> Result<Option<Arc<RequestSigner>>, CallError> {
+    let Some(plan) = plan else {
+        return Ok(None);
+    };
+    open_signing_plan(run, plan, context).await.map(Some)
 }
 
 /// The Borrowed browser a Session opens on from the source `named`: none

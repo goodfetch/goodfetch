@@ -45,14 +45,12 @@ use goodfetch_engine::egress::Policy;
 use goodfetch_engine::happy_eyeballs::Delays;
 use goodfetch_engine::home::Home;
 use goodfetch_engine::known_certificates::ExceptionKind;
-use goodfetch_engine::request_signing::RequestSigner;
 use goodfetch_engine::retry_after::{self, RetryAfter};
 use goodfetch_engine::robots_txt::{Answer, MAX_SIZE};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_engine::runs::{ReportWarnings, RunKeys};
-use goodfetch_engine::secrets::Purpose;
-use goodfetch_engine::settings::{Effective, Resolved, RunSettings, get_or_default, value_as};
+use goodfetch_engine::settings::{Effective, Resolved, RunSettings, get_or_default};
 use goodfetch_engine::tls::{
     CertificateExceptions, ClientCertificates, ExceptionUsed, PinBook, Trust,
 };
@@ -80,7 +78,7 @@ use goodfetch_protocol::foxhound::crawl::{
 };
 use goodfetch_protocol::foxhound::fetch::{
     FETCH_ENCODING, FETCH_HEDGE_ENABLED, FETCH_LIGHT_BROWSER, FETCH_REDIRECT_MAX, FETCH_TIER,
-    FETCH_TIER_RACE, FetchTier, REDIRECT_MAX_LIMIT,
+    FETCH_TIER_RACE, FetchTier, IDENTIFIED_CONTACT, REDIRECT_MAX_LIMIT,
 };
 use goodfetch_protocol::foxhound::frontier::{CRAWL_REQUEST_LINKS, HttpBody};
 use goodfetch_protocol::foxhound::outcomes::SkipReason;
@@ -93,10 +91,6 @@ use goodfetch_protocol::foxhound::provenance::{
 use goodfetch_protocol::foxhound::report::BROWSER_VERSION_UNREAD;
 use goodfetch_protocol::foxhound::settings::FETCH_BLOCK_CLASSIFICATION;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
-use goodfetch_protocol::page::access_mode::{
-    BROWSER_ACCESS_MODE, IDENTIFIED_CONTACT, IDENTIFIED_SIGNATURE_AGENT, IDENTIFIED_SIGNING_KEY,
-    STEALTH_FINGERPRINT_METHOD, masks,
-};
 use goodfetch_protocol::page::emulation::BROWSER_LOCALE;
 use goodfetch_protocol::page::proxy::{PROXY_COUNTRY, PROXY_KIND, PROXY_PROVIDER, PROXY_SERVER};
 use goodfetch_protocol::page::read::PageField;
@@ -105,7 +99,6 @@ use goodfetch_protocol::page::{
     PageResponse, SessionId,
 };
 use goodfetch_protocol::run::{RunId, RunWarning};
-use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::settings::page_check::PageCheck;
 use goodfetch_protocol::settings::{
     CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SETTING_INVALID, SettingInvalidDetails,
@@ -1023,7 +1016,12 @@ impl FetchTiers {
     /// and a `fetch.redirect.max` outside 1 to 19 (ADR 0118);
     /// `setting_not_applicable` for hedges or `fetch.tier_race` switched on
     /// while a domain admits one request at a time (ADR 0086).
-    pub fn check(settings: &Resolved, labels: &LabelSettings) -> Result<(), CallError> {
+    pub fn check(
+        settings: &Resolved,
+        labels: &LabelSettings,
+        context: &CallContext,
+    ) -> Result<(), CallError> {
+        goodfetch_page::run_signing_plan(settings, context)?;
         goodfetch_frontier::refuse_second_copies(settings, &FETCH_HEDGE_ENABLED)?;
         goodfetch_frontier::refuse_second_copies(settings, &FETCH_TIER_RACE)?;
         refuse_redirect_max(settings)?;
@@ -1129,10 +1127,11 @@ impl FetchTiers {
         context: &CallContext,
         settings: &Resolved,
         local: Option<LocalSource>,
-    ) -> Result<HttpTier, String> {
+    ) -> Result<HttpTier, BuiltError> {
         let engine = context.engine();
         let identity = &run.identity;
-        let egress = Policy::of(settings).map_err(|error| error.to_string())?;
+        let egress =
+            Policy::of(settings).map_err(|error| BuiltError::Unavailable(error.to_string()))?;
         let trust = Trust::of(settings, identity.owner()).await;
         let client_certificates = ClientCertificates::listed(
             settings.value(&TLS_CLIENT_CERTIFICATES),
@@ -1142,7 +1141,7 @@ impl FetchTiers {
                 .map(|effective| effective.layer),
             Some(identity.id().clone()),
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| BuiltError::Unavailable(error.to_string()))?;
         let config = TransportConfig {
             trust,
             exceptions: exceptions_of((identity, &run.keys), engine, settings),
@@ -1162,13 +1161,14 @@ impl FetchTiers {
         let presents = transport_identity(
             self.served.browser.get(),
             run,
-            &context.identity().product_version,
+            context,
             engine.host_lang(),
             settings,
         )
-        .await?;
+        .await
+        .map_err(BuiltError::Call)?;
         let reqwest = Reqwest::new(config.clone())
-            .map_err(|error| error.to_string())?
+            .map_err(|error| BuiltError::Unavailable(error.to_string()))?
             .presenting(presents.clone());
         let addresses = reqwest.address_check();
         let (transport, proxies): (Arc<dyn Transport>, _) = match &self.served.transport {
@@ -2922,23 +2922,15 @@ impl SessionTransports {
     }
 }
 
-/// Whether `settings` resolves the Run's Access mode to `identified`.
-fn is_identified(settings: &Resolved) -> bool {
-    let mode: &str = settings.get(&BROWSER_ACCESS_MODE);
-    if mode != "identified" {
-        return false;
-    }
-    let method = settings.value(&STEALTH_FINGERPRINT_METHOD);
-    if !masks(method) {
-        return true;
-    }
-    let mode_layer = settings
-        .effective(&BROWSER_ACCESS_MODE)
-        .map_or(SettingsLayer::Default, |effective| effective.layer);
-    let method_layer = settings
-        .effective(&STEALTH_FINGERPRINT_METHOD)
-        .map_or(SettingsLayer::Default, |effective| effective.layer);
-    mode_layer >= method_layer
+/// Why a Run's [`HttpTier`] could not be built (issue 2497).
+#[derive(Debug)]
+pub enum BuiltError {
+    /// A typed protocol error (such as `setting_invalid` or a Secret
+    /// provider error) whose own code and details end the Run.
+    Call(CallError),
+    /// A transport or environment fault whose message ends the Run as
+    /// `run_state_unavailable`.
+    Unavailable(String),
 }
 
 /// The identity `run`'s HTTP transport presents on each hop (ADRs 0021, 0045
@@ -2946,60 +2938,19 @@ fn is_identified(settings: &Resolved) -> bool {
 async fn transport_identity(
     browser: Option<&Arc<dyn BrowserPages>>,
     run: &Arc<BrowserRun>,
-    version: &goodfetch_protocol::connection::ProductVersion,
+    context: &CallContext,
     host_lang: Option<&str>,
     settings: &Resolved,
-) -> Result<Option<TransportIdentity>, String> {
-    if is_identified(settings) {
+) -> Result<Option<TransportIdentity>, CallError> {
+    if let Some(plan) = goodfetch_page::run_signing_plan(settings, context)? {
+        let signer = goodfetch_page::open_signing_plan(run, &plan, context).await?;
         let product = Product::Foxhound.executable_name();
+        let version = &context.identity().product_version;
         let user_agent = match settings.value(&IDENTIFIED_CONTACT).as_str() {
             Some(contact) => format!("{product}/{version} (+{contact})"),
             None => format!("{product}/{version}"),
         };
-        let key_ref: Option<SecretReference> = value_as(
-            &IDENTIFIED_SIGNING_KEY,
-            settings.value(&IDENTIFIED_SIGNING_KEY),
-        );
-        let key_ref = key_ref.ok_or_else(|| {
-            format!(
-                "an `identified` Session signs each request, with `{}` and `{}`: set `{}`, or open the Session `standard`",
-                IDENTIFIED_SIGNING_KEY.name,
-                IDENTIFIED_SIGNATURE_AGENT.name,
-                IDENTIFIED_SIGNING_KEY.name
-            )
-        })?;
-        let agent = settings
-            .value(&IDENTIFIED_SIGNATURE_AGENT)
-            .as_str()
-            .ok_or_else(|| {
-                format!(
-                    "an `identified` Session signs each request, with `{}` and `{}`: set `{}`, or open the Session `standard`",
-                    IDENTIFIED_SIGNING_KEY.name,
-                    IDENTIFIED_SIGNATURE_AGENT.name,
-                    IDENTIFIED_SIGNATURE_AGENT.name
-                )
-            })?;
-        let purpose = Purpose {
-            placeholder: IDENTIFIED_SIGNING_KEY.name,
-            domain: None,
-            domains: &[],
-            layer: settings
-                .effective(&IDENTIFIED_SIGNING_KEY)
-                .map(|effective| effective.layer),
-            run_id: Some(run.identity.id()),
-        };
-        let key = run
-            .keys
-            .secrets()
-            .resolve(&key_ref, &purpose)
-            .await
-            .map_err(|error| error.to_string())?;
-        let signer = RequestSigner::new(&key, agent, run.entropy.fork().await)
-            .map_err(|error| error.to_string())?;
-        return Ok(Some(TransportIdentity::Identified {
-            user_agent,
-            signer: Some(Arc::new(signer)),
-        }));
+        return Ok(Some(TransportIdentity::Identified { user_agent, signer }));
     }
     let request = match browser {
         Some(pages) => match pages.document_request(&run.identity).await {
@@ -3038,22 +2989,7 @@ impl Transport for WithLocale {
 
     fn presents(&self, url: &Url) -> crate::headers::Headers {
         let mut headers = self.transport.presents(url);
-        let mut replaced = false;
-        let updated: crate::headers::Headers = headers
-            .as_pairs()
-            .iter()
-            .map(|(name, value)| {
-                if name == "accept-language" {
-                    replaced = true;
-                    (name.clone(), self.accept_language.clone())
-                } else {
-                    (name.clone(), value.clone())
-                }
-            })
-            .collect();
-        if replaced {
-            headers = updated;
-        }
+        headers.replace_in_place("accept-language", &self.accept_language);
         headers
     }
 
@@ -3085,10 +3021,13 @@ const ROBOTS_TXT_REDIRECTS: usize = 5;
 
 impl HttpTier {
     /// The tier as the pool Session `session`, holding the local addresses
-    /// `local`, sends on it: its connections and DNS queries leave from
-    /// them (ADR 0044), from the Run's for `None`, and, when the Run sets
-    /// a proxy, its hops go through the proxy the Session took on its first
-    /// hop, which it holds until it retires (#1640).
+    /// `local` and resolved `browser.locale` `locale`, sends on it: its
+    /// connections and DNS queries leave from `local` (ADR 0044), from the
+    /// Run's for `None`; when the Run sets a proxy, its hops go through the
+    /// proxy the Session took on its first hop, which it holds until it
+    /// retires (#1640); and on a `standard` Session, a Session-specific
+    /// `locale` overrides the Run's presented `Accept-Language` on its
+    /// documents, redirect hops and robots.txt reads (ADR 0021; issue 2533).
     ///
     /// # Errors
     ///
@@ -3098,6 +3037,7 @@ impl HttpTier {
         session: &SessionId,
         proxy_kind: Option<goodfetch_protocol::page::proxy::ProxyKind>,
         local: Option<&LocalSource>,
+        locale: Option<&str>,
     ) -> Result<HttpTier, String> {
         let own = local.filter(|local| self.sessions.config.local.as_ref() != Some(*local));
         let (direct, addresses) = match own {
@@ -3107,26 +3047,51 @@ impl HttpTier {
             }
             None => (None, self.addresses.clone()),
         };
-        let (uncached, session_proxy) = match (&self.proxies, direct) {
+        let (mut uncached, session_proxy, rebuilt) = match (&self.proxies, direct) {
             (Some(proxies), direct) => {
                 let bound = proxies.of(session, proxy_kind, own.cloned(), direct);
                 let session_proxy = Arc::clone(&bound);
-                (bound as Arc<dyn Transport>, Some(session_proxy))
+                (bound as Arc<dyn Transport>, Some(session_proxy), true)
             }
-            (None, Some(direct)) => (direct, None),
+            (None, Some(direct)) => (direct, None, true),
+            (None, None) => (Arc::clone(&self.uncached), None, false),
+        };
+        let accept_language = match locale {
+            Some(locale)
+                if matches!(self.sessions.presents, Some(TransportIdentity::Browser(_))) =>
+            {
+                Some(DocumentRequest::accept_language_for(
+                    Some(locale),
+                    self.sessions.host_lang.as_deref(),
+                ))
+            }
+            _ => None,
+        };
+        if let Some(accept_language) = accept_language {
+            uncached = Arc::new(WithLocale {
+                transport: uncached,
+                accept_language,
+            });
+        } else if !rebuilt {
             // The Run's own transport, already answering from its source.
-            (None, None) => {
-                return Ok(HttpTier {
-                    addresses,
-                    ..self.clone()
-                });
-            }
+            return Ok(HttpTier {
+                addresses,
+                ..self.clone()
+            });
+        }
+        let cached = answering(self.caching.as_ref(), &uncached);
+        let transport: Arc<dyn Transport> = match &self.jar {
+            Some(jar) => Arc::new(WithJar {
+                transport: cached,
+                jar: Arc::clone(jar),
+            }),
+            None => cached,
         };
         Ok(HttpTier {
-            transport: answering(self.caching.as_ref(), &uncached),
+            transport,
             uncached,
-            session_proxy,
             addresses,
+            session_proxy,
             ..self.clone()
         })
     }
@@ -3155,37 +3120,6 @@ impl HttpTier {
         match proxy.ensure_open().await {
             Err(crate::driver::TransportFailure::Proxy(failure)) => Err(failure.0),
             Ok(()) | Err(_) => Ok(()),
-        }
-    }
-
-    /// The tier as a `standard` Session whose resolved `browser.locale` is
-    /// `locale` (or host `LANG` when `None`) sends on it: its document
-    /// requests, redirect hops and robots.txt reads carry the corresponding
-    /// `Accept-Language` header, while an `identified` Session's identity is
-    /// untouched (ADR 0021; issue 2533).
-    #[must_use]
-    pub fn with_locale(&self, locale: Option<&str>) -> HttpTier {
-        if !matches!(self.sessions.presents, Some(TransportIdentity::Browser(_))) {
-            return self.clone();
-        }
-        let accept_language =
-            DocumentRequest::accept_language_for(locale, self.sessions.host_lang.as_deref());
-        let uncached: Arc<dyn Transport> = Arc::new(WithLocale {
-            transport: Arc::clone(&self.uncached),
-            accept_language,
-        });
-        let cached = answering(self.caching.as_ref(), &uncached);
-        let transport: Arc<dyn Transport> = match &self.jar {
-            Some(jar) => Arc::new(WithJar {
-                transport: cached,
-                jar: Arc::clone(jar),
-            }),
-            None => cached,
-        };
-        HttpTier {
-            transport,
-            uncached,
-            ..self.clone()
         }
     }
 
@@ -3677,11 +3611,11 @@ async fn fetch_secret_hop(
     own: OwnDocument<'_>,
 ) -> Result<Fetched, FetchFailure> {
     placeholders.admit(hop.url.as_str())?;
-    let mut pairs: Vec<(String, String)> = std::mem::take(&mut hop.headers).into_iter().collect();
+    let mut pairs = std::mem::take(&mut hop.headers).into_pairs();
     placeholders
         .apply_to_headers(hop.url.as_str(), &mut pairs)
         .await?;
-    hop.headers = pairs.into_iter().collect();
+    hop.headers = crate::headers::Headers::from_pairs(pairs);
     fetch_accepting(transport, hop, bounds, clock, Some(own)).await
 }
 

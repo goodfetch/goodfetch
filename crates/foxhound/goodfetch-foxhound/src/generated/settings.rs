@@ -991,6 +991,22 @@ pub mod frontier {
     );
 }
 
+/// The `identified.*` settings.
+pub mod identified {
+    pub use ::goodfetch_collie_client::settings::identified::*;
+
+    /// The contact address an `identified` Session's HTTP transport appends to its product `User-Agent`, as `goodfetch-foxhound/<version> (+<address>)`, such as `https://bot.example/contact` or `ops@bot.example`. None by default, in which case the header ends at the version. When the Access mode is not `identified`, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
+    ///
+    /// `identified.contact`. `None` clears it.
+    pub const CONTACT: crate::settings::Setting<Option<String>> = crate::settings::Setting::new(
+        "identified.contact",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+        ],
+    );
+}
+
 /// The `paid_fetch.*` settings.
 pub mod paid_fetch {
 

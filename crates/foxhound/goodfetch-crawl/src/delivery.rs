@@ -259,15 +259,14 @@ pub(crate) async fn drive(
                 )
                 .await
         }
-        Err(error) => Err(error),
+        Err(error) => Err(goodfetch_fetch_tier::BuiltError::Unavailable(error)),
     };
     let http = match built {
         Ok(http) => Some(http),
         // Every request may take the `http` tier, forced or by the engine's
         // choice: the Run cannot go on.
         Err(error) => {
-            tracing::error!(%error, run_id = %run.identity.id(), "the crawl's HTTP tier could not be built");
-            run.end(failed(&run.identity, &error)).await;
+            run.end(built_failed(&run.identity, error)).await;
             crawls.close(run.identity.id()).await;
             return;
         }
@@ -729,6 +728,32 @@ async fn answered(
     true
 }
 
+/// The ending of a crawl whose HTTP tier could not be built: preserves a typed
+/// [`CallError`]'s code and details (such as `setting_invalid` or a Secret
+/// provider error), falling back to [`failed`] (`run_state_unavailable`) for
+/// transport or environment faults (issue 2497).
+fn built_failed(run: &RunIdentity, error: goodfetch_fetch_tier::BuiltError) -> Ending {
+    match error {
+        goodfetch_fetch_tier::BuiltError::Call(error) => {
+            tracing::error!(
+                code = %error.code(),
+                message = %error.message(),
+                run_id = %run.id(),
+                "the crawl's HTTP tier could not be built"
+            );
+            Ending::Failed(EndingError {
+                code: error.code().to_owned(),
+                message: error.message().to_owned(),
+                details: error.details().cloned().unwrap_or_default(),
+            })
+        }
+        goodfetch_fetch_tier::BuiltError::Unavailable(error) => {
+            tracing::error!(%error, run_id = %run.id(), "the crawl's HTTP tier could not be built");
+            failed(run, &error)
+        }
+    }
+}
+
 /// The ending of a crawl whose state or admission failed with `error`, or
 /// whose start could not give it its Limits: `failed`, its ending calls
 /// raising `run_state_unavailable` (ADR 0102).
@@ -1111,7 +1136,7 @@ impl Fetching<'_> {
                 return None;
             }
         };
-        http.of_session(&session.id, session.proxy_tier.kind(), source.as_ref())
+        http.of_session(&session.id, session.proxy_tier.kind(), source.as_ref(), None)
             .inspect_err(|error| tracing::warn!(%error, "a Session's HTTP transport could not be built; its HTTP fetches fail"))
             .ok()
     }

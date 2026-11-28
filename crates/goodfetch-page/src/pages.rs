@@ -1195,12 +1195,13 @@ impl BrowserPages for Opener {
                 placeholders: None,
             };
             // A cancelled fetch closes the engine's page as it drops.
-            let engine_page = self
+            let mut engine_page = self
                 .pages
                 .sessions
                 .engine_page(&session, &value, EngineWork::Request)
                 .await?;
-            let fetched = browser_fetch::send(engine_page.driver(), &steps, &sent).await;
+            let (driver, document_continued) = engine_page.fetch_parts();
+            let fetched = browser_fetch::send(driver, document_continued, &steps, &sent).await;
             let forwarded = fetched.as_ref().is_ok_and(|fetched| {
                 !fetched.response.from_service_worker
                     && engine_page
@@ -1628,13 +1629,19 @@ impl Pages {
         page.sending(PAGE_REQUEST.name).await?;
         // A cancelled call closes the engine's page as it drops.
         // A command its lease check withheld ends the page (P31).
-        let engine_page = self
+        let mut engine_page = self
             .sessions
             .engine_page(&page.session, &page.driver.value(), EngineWork::Request)
             .await
             .map_err(|error| page.life.withheld(error))?;
-        let fetched =
-            browser_fetch::send(&engine_page.driver().having_spent(spent), &steps, &request).await;
+        let (driver, document_continued) = engine_page.fetch_parts();
+        let fetched = browser_fetch::send(
+            &driver.having_spent(spent),
+            document_continued,
+            &steps,
+            &request,
+        )
+        .await;
         engine_page.close().await;
         let fetched = fetched.map_err(|error| page.life.withheld(error))?;
         // A page a program opened records what the response's robots.txt

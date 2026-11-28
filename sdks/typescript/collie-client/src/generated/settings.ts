@@ -370,12 +370,6 @@ export interface Settings {
   };
   readonly identified?: {
     /**
-     * The contact address an `identified` Session appends to its product `User-Agent`, as `goodfetch-foxhound/<version> (+<address>)`, such as `https://bot.example/contact` or `ops@bot.example`. None by default, in which case the header ends at the version. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
-     *
-     * `identified.contact`.
-     */
-    readonly contact?: string | null;
-    /**
      * Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent`, in the string form Cloudflare accepts: the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
      *
      * `identified.signature_agent`.
@@ -1252,12 +1246,6 @@ export interface RunSettings {
   };
   readonly identified?: {
     /**
-     * The contact address an `identified` Session appends to its product `User-Agent`, as `goodfetch-foxhound/<version> (+<address>)`, such as `https://bot.example/contact` or `ops@bot.example`. None by default, in which case the header ends at the version. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
-     *
-     * `identified.contact`.
-     */
-    readonly contact?: string | null;
-    /**
      * Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent`, in the string form Cloudflare accepts: the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
      *
      * `identified.signature_agent`.
@@ -1924,12 +1912,6 @@ export interface SessionSettings {
   };
   readonly identified?: {
     /**
-     * The contact address an `identified` Session appends to its product `User-Agent`, as `goodfetch-foxhound/<version> (+<address>)`, such as `https://bot.example/contact` or `ops@bot.example`. None by default, in which case the header ends at the version. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
-     *
-     * `identified.contact`.
-     */
-    readonly contact?: string | null;
-    /**
      * Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent`, in the string form Cloudflare accepts: the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
      *
      * `identified.signature_agent`.
@@ -2242,7 +2224,6 @@ const SPELLING: Spelling = {
     port: "port",
   }],
   identified: ["identified", {
-    contact: "contact",
     signatureAgent: "signature_agent",
     signingKey: "signing_key",
   }],

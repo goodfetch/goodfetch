@@ -61,6 +61,7 @@ mod trace;
 pub mod url_pattern;
 mod version_check;
 
+pub use access_mode::{SigningPlan, run_signing_plan};
 pub use browser_run::BrowserRun;
 pub use cdp::launch::{Launcher, Scripted, ScriptedBrowsers};
 pub use clean_up_versions::manifest_file;
@@ -78,6 +79,7 @@ pub use proxy::{Answer as ProxyAnswer, Party, party};
 pub use proxy::{
     OfferedProxyKind, ProxyRoute, TransportPermit, TransportProxy, offered_proxy_kinds,
 };
+pub use sessions::open_signing_plan;
 pub use trace::provenance;
 
 /// What every relay of a browser's connections holds to, which Foxhound's

@@ -732,9 +732,110 @@ fn a_standard_sessions_http_tier_matches_browser_accept_language_for_host_lang()
     let over_http = received(&proving_ground, HOST, "/identity?tier=http");
     let navigated = received(&proving_ground, HOST, "/identity?tier=browser");
     assert_eq!((over_http.len(), navigated.len()), (1, 1));
+    let expected = header(&navigated[0], "accept-language");
     assert_eq!(
         header(&over_http[0], "accept-language"),
-        header(&navigated[0], "accept-language"),
+        expected,
         "http={over_http:?} browser={navigated:?}"
+    );
+    assert!(
+        expected.is_some_and(|value| value.starts_with("fr-FR")),
+        "browser={navigated:?}"
+    );
+}
+
+/// An `identified` crawl missing `identified.signing_key`, or combining
+/// `browser.access_mode: "identified"` with a masking `stealth.fingerprint_method`
+/// in the same layer, fails `crawl.start` synchronously with `setting_invalid`
+/// rather than starting and failing asynchronously with `run_state_unavailable`
+/// (ADRs 0021 and 0045; issue 2497).
+///
+/// Covers: setting:browser.access_mode, setting:identified.signing_key
+#[expect(
+    clippy::doc_markdown,
+    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
+)]
+#[rstest]
+#[case::unsigned_identified(json!({
+    "fetch": { "tier": "http" },
+    "browser": { "access_mode": "identified" },
+}))]
+#[case::identified_beside_masking_method(json!({
+    "fetch": { "tier": "http" },
+    "browser": { "access_mode": "identified" },
+    "stealth": { "fingerprint_method": "basic" },
+    "identified": {
+        "signing_key": "env:BOT_TEST_UNUSED_KEY",
+        "signature_agent": "https://bot.example",
+    },
+}))]
+fn identified_crawl_with_invalid_access_mode_settings_fails_crawl_start_synchronously(
+    #[case] extra: Value,
+) {
+    const HOST: &str = "access.test";
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "start",
+        "method": "crawl.start",
+        "params": {
+            "run_id": "http-identity-invalid",
+            "seeds": [{ "url": proving_ground.url(HOST, "/identity"), "label": "page" }],
+            "labels": { "page": {} },
+            "settings": settings(&proving_ground, &extra),
+        },
+    }));
+    let answer = engine.next().expect("crawl.start reply");
+    assert_eq!(
+        answer["error"]["data"]["code"], "setting_invalid",
+        "{answer}"
+    );
+}
+
+/// An `identified` `fetch.tier: http` crawl whose `identified.signing_key`
+/// Secret reference cannot be resolved ends the Run with the Secret
+/// provider's own error code rather than `run_state_unavailable` (ADR 0045;
+/// issue 2497).
+///
+/// Covers: setting:identified.signing_key
+#[expect(
+    clippy::doc_markdown,
+    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
+)]
+#[test]
+fn identified_http_crawl_with_missing_signing_secret_fails_with_secret_error() {
+    const HOST: &str = "access.test";
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    let finished = crawl_with(
+        &mut engine,
+        "http-identity-missing-secret",
+        &[json!({ "url": proving_ground.url(HOST, "/identity"), "label": "page" })],
+        &settings(
+            &proving_ground,
+            &json!({
+                "fetch": { "tier": "http" },
+                "browser": { "access_mode": "identified" },
+                "identified": {
+                    "signing_key": "env:GOODFETCH_MISSING_IDENTIFIED_KEY_2497",
+                    "signature_agent": "https://bot.example",
+                },
+            }),
+        ),
+        &mut reads_nothing(),
+    );
+    assert!(engine.finished());
+    assert_eq!(
+        finished["error"]["data"]["code"], "secret_unavailable",
+        "{finished}"
+    );
+    assert_eq!(
+        finished["error"]["data"]["failure"], "missing",
+        "{finished}"
     );
 }

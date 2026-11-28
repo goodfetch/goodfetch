@@ -117,7 +117,7 @@ const NOTHING: Value = Value::Null;
 /// Covers: setting:browser.access_mode, setting:stealth.fingerprint_method, setting:stealth.generated_identity, setting:browser.headless_shell
 /// Covers: setting:stealth.identity.os, setting:stealth.identity.device, setting:stealth.identity.brand
 /// Covers: setting:stealth.human_input, setting:stealth.chromium_build, setting:stealth.allow_runtime
-/// Covers: setting:identified.signing_key, setting:identified.signature_agent, setting:identified.contact
+/// Covers: setting:identified.signing_key, setting:identified.signature_agent
 #[rstest]
 // Modes, on a fresh Session of the Chromium family.
 #[case::nothing_set_is_standard(json!({}), json!({}), json!({}), NOTHING, BrowserFamily::Chromium, Ok(standard(SettingsLayer::Default)))]
@@ -169,9 +169,7 @@ const NOTHING: Value = Value::Null;
 #[case::a_masking_item_is_refused_before_a_missing_key(json!({ "browser": { "access_mode": "identified" }, "stealth": { "human_input": true } }), json!({}), json!({}), NOTHING, BrowserFamily::Chromium, Err(Refusal::MaskingOnIdentified { key: "stealth.human_input" }))]
 #[case::a_signing_item_set_on_a_standard_session(json!({ "identified": { "signing_key": "env:BOT_KEY" } }), json!({}), json!({}), NOTHING, BrowserFamily::Chromium, Err(Refusal::SigningNotIdentified { key: "identified.signing_key", mode: AccessMode::Standard }))]
 #[case::a_signing_item_set_on_a_stealth_session(json!({ "browser": { "access_mode": "stealth" }, "identified": { "signature_agent": "https://bot.example" } }), json!({}), json!({}), NOTHING, BrowserFamily::Chromium, Err(Refusal::SigningNotIdentified { key: "identified.signature_agent", mode: AccessMode::Stealth }))]
-#[case::a_contact_set_on_a_standard_session(json!({ "identified": { "contact": "https://bot.example/contact" } }), json!({}), json!({}), NOTHING, BrowserFamily::Chromium, Err(Refusal::SigningNotIdentified { key: "identified.contact", mode: AccessMode::Standard }))]
-#[case::identified_with_a_contact(json!({ "browser": { "access_mode": "identified" }, "identified": { "signing_key": "env:BOT_KEY", "signature_agent": "https://bot.example", "contact": "https://bot.example/contact" } }), json!({}), json!({}), NOTHING, BrowserFamily::Chromium, Ok(identified(RUN, RUN)))]
-#[case::inherited_signing_items_yield_to_standard(json!({}), json!({ "identified": { "signing_key": "env:BOT_KEY", "signature_agent": "https://bot.example", "contact": "https://bot.example/contact" } }), json!({}), NOTHING, BrowserFamily::Chromium, Ok(standard(SettingsLayer::Default)))]
+#[case::inherited_signing_items_yield_to_standard(json!({}), json!({ "identified": { "signing_key": "env:BOT_KEY", "signature_agent": "https://bot.example" } }), json!({}), NOTHING, BrowserFamily::Chromium, Ok(standard(SettingsLayer::Default)))]
 // Sources.
 #[case::stealth_on_a_saved_identity(json!({ "browser": { "access_mode": "stealth" } }), json!({}), json!({}), json!({ "kind": "saved_identity", "name": "shop" }), BrowserFamily::Chromium, Ok(stealth(RUN, defaults)))]
 #[case::identified_on_a_saved_identity(json!({ "browser": { "access_mode": "identified" } }), json!({ "identified": { "signing_key": "env:BOT_KEY", "signature_agent": "https://bot.example" } }), json!({}), json!({ "kind": "saved_identity", "name": "shop" }), BrowserFamily::Chromium, Ok(identified(RUN, RUN)))]

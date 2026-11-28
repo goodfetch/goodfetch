@@ -254,7 +254,7 @@ pub enum TransportIdentity {
         user_agent: String,
         /// Signs each request with `Signature-Agent`, `Signature-Input` and
         /// `Signature`.
-        signer: Option<Arc<RequestSigner>>,
+        signer: Arc<RequestSigner>,
     },
 }
 
@@ -657,20 +657,6 @@ fn client_certificate_failure(failure: &ClientCertificateFailure) -> TransportFa
     })
 }
 
-/// Whether `error` is hyper-util's `UserUnsupportedVersion`, returned before
-/// any request byte is written when a `Version::HTTP_2` request lands on a
-/// connection whose ALPN negotiated HTTP/1.1 (issue 2534).
-fn is_http2_unsupported(error: &(dyn Error + 'static)) -> bool {
-    let mut next = Some(error);
-    while let Some(source) = next {
-        if source.to_string() == "client error (UserUnsupportedVersion)" {
-            return true;
-        }
-        next = source.source();
-    }
-    false
-}
-
 /// The TLS error down `error`'s chain of sources, if its handshake ended
 /// with one.
 fn tls_error(error: &(dyn Error + 'static)) -> Option<rustls::Error> {
@@ -679,11 +665,7 @@ fn tls_error(error: &(dyn Error + 'static)) -> Option<rustls::Error> {
         if let Some(tls) = error.downcast_ref::<rustls::Error>() {
             return Some(tls.clone());
         }
-        next = match error.downcast_ref::<std::io::Error>() {
-            // An `io::Error`'s `source` skips the error it wraps.
-            Some(io) => io.get_ref().map(|inner| inner as &(dyn Error + 'static)),
-            None => error.source(),
-        };
+        next = next_source(error);
     }
     None
 }
@@ -719,10 +701,7 @@ impl Transport for Reqwest {
 
     fn sign(&self, url: &Url) -> Option<SignedHeaders> {
         match self.identity.as_ref() {
-            Some(TransportIdentity::Identified {
-                signer: Some(signer),
-                ..
-            }) => signer.sign(url),
+            Some(TransportIdentity::Identified { signer, .. }) => signer.sign(url),
             _ => None,
         }
     }
@@ -1135,6 +1114,15 @@ pub(crate) fn classify(error: &(dyn Error + 'static)) -> TransportFailure {
     walk(error, named)
 }
 
+/// The next error in `error`'s source chain, including the inner error wrapped
+/// by a [`std::io::Error`] (whose `Error::source` skips `get_ref`).
+fn next_source<'a>(error: &'a (dyn Error + 'static)) -> Option<&'a (dyn Error + 'static)> {
+    match error.downcast_ref::<std::io::Error>() {
+        Some(io) => io.get_ref().map(|inner| inner as &(dyn Error + 'static)),
+        None => error.source(),
+    }
+}
+
 /// The failure `error` is, read down its chain of sources with
 /// `library`'s names for its own errors beside those every transport
 /// shares: the first one a variant names decides; anything else is the
@@ -1151,11 +1139,7 @@ fn walk(
         {
             return failure;
         }
-        next = match error.downcast_ref::<std::io::Error>() {
-            // An `io::Error`'s `source` skips the error it wraps.
-            Some(io) => io.get_ref().map(|inner| inner as &(dyn Error + 'static)),
-            None => error.source(),
-        };
+        next = next_source(error);
     }
     TransportFailure::Other
 }
@@ -1236,6 +1220,20 @@ fn tunnel_failure(text: &str) -> Option<TransportFailure> {
         "failed to create underlying connection" => Some(TransportFailure::ProxyUnreachable),
         _ => None,
     }
+}
+
+/// Whether `error` is hyper-util's private `UserUnsupportedVersion`, returned
+/// before any request byte is written when a `Version::HTTP_2` request lands
+/// on a connection whose ALPN negotiated HTTP/1.1 (ADR 0127; issue 2534).
+fn is_http2_unsupported(error: &(dyn Error + 'static)) -> bool {
+    let mut next = Some(error);
+    while let Some(source) = next {
+        if source.to_string() == "client error (UserUnsupportedVersion)" {
+            return true;
+        }
+        next = next_source(source);
+    }
+    false
 }
 
 #[cfg(test)]

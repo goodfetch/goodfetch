@@ -947,7 +947,7 @@ class ConnectionIdentifiedSettings(TypedDict):
     """The `identified` settings of `FoxhoundSettings`."""
 
     contact: NotRequired[str | None]
-    """The contact address an `identified` Session appends to its product `User-Agent`, as `goodfetch-foxhound/<version> (+<address>)`, such as `https://bot.example/contact` or `ops@bot.example`. None by default, in which case the header ends at the version. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
+    """The contact address an `identified` Session's HTTP transport appends to its product `User-Agent`, as `goodfetch-foxhound/<version> (+<address>)`, such as `https://bot.example/contact` or `ops@bot.example`. None by default, in which case the header ends at the version. When the Access mode is not `identified`, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
 
     `identified.contact`.
     """
@@ -3061,7 +3061,7 @@ class RunIdentifiedSettings(TypedDict):
     """The `identified` settings of `CrawlSettings`."""
 
     contact: NotRequired[str | None]
-    """The contact address an `identified` Session appends to its product `User-Agent`, as `goodfetch-foxhound/<version> (+<address>)`, such as `https://bot.example/contact` or `ops@bot.example`. None by default, in which case the header ends at the version. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
+    """The contact address an `identified` Session's HTTP transport appends to its product `User-Agent`, as `goodfetch-foxhound/<version> (+<address>)`, such as `https://bot.example/contact` or `ops@bot.example`. None by default, in which case the header ends at the version. When the Access mode is not `identified`, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
 
     `identified.contact`.
     """

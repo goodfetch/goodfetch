@@ -83,6 +83,41 @@ impl Headers {
     pub fn as_pairs(&self) -> &[(String, String)] {
         &self.0
     }
+
+    /// Consumes the list and returns its `(lower_cased_name, value)` pairs
+    /// without allocating or re-lowercasing.
+    #[must_use]
+    pub fn into_pairs(self) -> Vec<(String, String)> {
+        self.0
+    }
+
+    /// Builds a [`Headers`] from `pairs` by lower-casing header names in
+    /// place, reusing the `Vec` allocation.
+    #[must_use]
+    pub fn from_pairs(mut pairs: Vec<(String, String)>) -> Self {
+        for (name, _) in &mut pairs {
+            name.make_ascii_lowercase();
+        }
+        Self(pairs)
+    }
+
+    /// Replaces the value of every existing entry matching `name` (ASCII
+    /// case-insensitively) in place without allocating for other headers.
+    pub fn replace_in_place(&mut self, name: &str, value: &str) {
+        for (header, existing) in &mut self.0 {
+            if header.eq_ignore_ascii_case(name) {
+                existing.clear();
+                existing.push_str(value);
+            }
+        }
+    }
+
+    /// Appends an entry whose `name` is already ASCII lowercase (for moving
+    /// entries from another [`Headers`] without re-lowercasing).
+    pub(crate) fn push_lowercased(&mut self, name: String, value: String) {
+        debug_assert!(name.bytes().all(|byte| !byte.is_ascii_uppercase()));
+        self.0.push((name, value));
+    }
 }
 
 impl<K: Into<String>, V: Into<String>> FromIterator<(K, V)> for Headers {

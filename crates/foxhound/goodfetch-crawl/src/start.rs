@@ -295,7 +295,7 @@ async fn start(
     let labels = labels::Declared::of(&params.labels, fragments.clone(), settings.resolved())?;
     labels.sends_from_login_pools(settings.resolved())?;
     let datasets = pages.map_or_else(|| Datasets::declare(&params.datasets), Ok)?;
-    FetchTiers::check(settings.resolved(), &labels.settings)?;
+    FetchTiers::check(settings.resolved(), &labels.settings, &context)?;
     sinks.check(settings.resolved(), datasets.declarations())?;
     let invariants = Invariants::of_settings(
         settings.resolved(),

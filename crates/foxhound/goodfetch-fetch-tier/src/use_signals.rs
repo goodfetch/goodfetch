@@ -33,6 +33,8 @@ use quick_xml::events::{BytesStart, Event};
 use tokio::sync::{Mutex, OnceCell};
 use url::Url;
 
+use crate::headers::Headers;
+
 /// The path of `TDMRep`'s well-known file on an origin.
 pub(crate) const TDMREP_FILE: &str = "/.well-known/tdmrep.json";
 
@@ -97,8 +99,6 @@ impl Purpose {
     }
 }
 
-use crate::headers::Headers;
-
 /// The AI-use signals of one response: its headers and, read with
 /// [`UseSignals::with_markup_read`], its document's markup.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -118,13 +118,19 @@ pub struct UseSignals {
 impl UseSignals {
     /// The signals `headers` carry; a value it cannot read says nothing.
     pub fn of(headers: &Headers) -> Self {
+        Self::of_pairs(headers.as_pairs())
+    }
+
+    /// The signals raw `(name, value)` header pairs carry without allocating a
+    /// [`Headers`] list (Shared path `C4`; issue 1730).
+    pub fn of_pairs(headers: &[(String, String)]) -> Self {
         let mut signals = Self::default();
         for (name, value) in headers {
-            if name == "tdm-reservation" {
+            if name.eq_ignore_ascii_case("tdm-reservation") {
                 if value.trim() == "1" {
                     signals.reserved = Some("TDMRep's `tdm-reservation: 1` header");
                 }
-            } else if name == "content-usage" {
+            } else if name.eq_ignore_ascii_case("content-usage") {
                 signals.usage.extend(value.split(',').filter_map(|member| {
                     let (category, preference) = member.split_once('=')?;
                     let allowed = match preference.trim() {
@@ -134,7 +140,7 @@ impl UseSignals {
                     };
                     Some((category.trim().to_ascii_lowercase(), allowed))
                 }));
-            } else if name == "link" && signals.license_header.is_none() {
+            } else if name.eq_ignore_ascii_case("link") && signals.license_header.is_none() {
                 signals.license_header = rsl_link(value).map(str::to_owned);
             }
         }

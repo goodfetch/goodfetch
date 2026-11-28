@@ -112,7 +112,7 @@ pub const YIELDING: [&Yielding; 14] = [
     &page::access_mode::ITEMS_YIELD_TO_THE_ACCESS_MODE[7],
     &page::access_mode::SIGNING_YIELDS_TO_THE_ACCESS_MODE[0],
     &page::access_mode::SIGNING_YIELDS_TO_THE_ACCESS_MODE[1],
-    &page::access_mode::SIGNING_YIELDS_TO_THE_ACCESS_MODE[2],
+    &foxhound::fetch::CONTACT_YIELDS_TO_THE_ACCESS_MODE,
     &page::emulation::LOCALE_YIELDS_TO_AN_IMPORT,
     &page::emulation::TIMEZONE_YIELDS_TO_AN_IMPORT,
 ];

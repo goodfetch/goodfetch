@@ -8,10 +8,7 @@ use goodfetch_engine::egress::Policy;
 use goodfetch_engine::tls::{CertificateExceptions, Trust};
 use url::Url;
 
-use super::{
-    HTTP1_ORIGINS, Http1Origins, LocalSource, Resolver, TransportConfig, classify,
-    is_http2_unsupported,
-};
+use super::{HTTP1_ORIGINS, Http1Origins, LocalSource, Resolver, TransportConfig, classify};
 use crate::driver::TransportFailure;
 
 /// A failure no library named.
@@ -135,19 +132,4 @@ fn a_sessions_lookups_take_the_engines_resolver_when_it_holds_a_local_address(
     let resolver = Resolver::new(&holding(local)).unwrap();
 
     assert_eq!(resolver.route, route);
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("client error (UserUnsupportedVersion)")]
-struct UnsupportedVersion;
-
-#[derive(Debug, thiserror::Error)]
-#[error("wrapped")]
-struct Wrapped(#[source] UnsupportedVersion);
-
-#[test]
-fn detects_hyper_util_unsupported_version_down_the_error_chain() {
-    assert!(is_http2_unsupported(&UnsupportedVersion));
-    assert!(is_http2_unsupported(&Wrapped(UnsupportedVersion)));
-    assert!(!is_http2_unsupported(&Unknown));
 }

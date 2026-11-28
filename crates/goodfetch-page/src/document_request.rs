@@ -336,7 +336,7 @@ fn format_accept_language(tags: &[String]) -> String {
 /// (`browser.locale`): comma-separated tags weighted as Chromium's
 /// `GenerateAcceptLanguageHeader` weights them.
 #[must_use]
-pub fn accept_language_from_locale(locale: &str) -> String {
+fn accept_language_from_locale(locale: &str) -> String {
     let mut tags: Vec<String> = Vec::new();
     for part in locale.split(',') {
         let tag = part.split(';').next().unwrap_or_default().trim();
@@ -363,7 +363,7 @@ pub fn accept_language_from_locale(locale: &str) -> String {
 /// Chromium's `en-US,en` fallback, deduplicated and weighted with descending
 /// `q` values.
 #[must_use]
-pub fn accept_language_from_host_lang(lang: Option<&str>) -> String {
+fn accept_language_from_host_lang(lang: Option<&str>) -> String {
     let normalized = lang
         .map(str::trim)
         .map(|raw| raw.split('@').next().unwrap_or_default())

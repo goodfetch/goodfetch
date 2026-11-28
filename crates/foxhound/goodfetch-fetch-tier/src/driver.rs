@@ -741,25 +741,33 @@ fn asked(transport: &dyn Transport, hop: &Hop) -> Hop {
         .iter()
         .position(|(name, _)| NETWORK_TAIL.contains(&name))
         .unwrap_or(presented.len());
-    let push_presented = |slice: &[(String, String)], headers: &mut Headers| {
-        for (name, value) in slice {
-            if !hop.headers.contains(name) {
-                headers.push(name.as_str(), value.as_str());
-            } else if !headers.contains(name) {
-                for own_value in hop.headers.all(name) {
-                    headers.push(name.as_str(), own_value);
+    let mut presented_head = presented.into_pairs();
+    let presented_tail = presented_head.split_off(tail);
+    let push_presented = |entries: Vec<(String, String)>, headers: &mut Headers| {
+        for (name, value) in entries {
+            if !hop.headers.contains(&name) {
+                headers.push_lowercased(name, value);
+            } else if !headers.contains(&name) {
+                for own_value in hop.headers.all(&name) {
+                    headers.push_lowercased(name.clone(), own_value.to_owned());
                 }
             }
         }
     };
-    let pairs = presented.as_pairs();
-    push_presented(&pairs[..tail], &mut headers);
+    push_presented(presented_head, &mut headers);
+    let head_len = headers.len();
     for (name, value) in &hop.headers {
-        if !presented.contains(name) {
-            headers.push(name, value);
+        let in_head = headers.as_pairs()[..head_len]
+            .iter()
+            .any(|(existing, _)| existing.eq_ignore_ascii_case(name));
+        let in_tail = presented_tail
+            .iter()
+            .any(|(tail_name, _)| tail_name.eq_ignore_ascii_case(name));
+        if !in_head && !in_tail {
+            headers.push_lowercased(name.to_owned(), value.to_owned());
         }
     }
-    push_presented(&pairs[tail..], &mut headers);
+    push_presented(presented_tail, &mut headers);
     if !headers.contains("accept-encoding") {
         headers.push("accept-encoding", ACCEPT_ENCODING);
     }

@@ -103,45 +103,125 @@ fn a_local_source_keeps_its_transport_while_another_open_session_holds_it() {
     assert!(!Arc::ptr_eq(&first, &fresh));
 }
 
-/// Two Sessions of one Run with different `browser.locale` values each send
-/// their own `Accept-Language` on the transport, while keeping the rest of
-/// the Run's browser document request headers (ADR 0021; issue 2533).
+fn raw_header(raw: &str, name: &str) -> Option<String> {
+    raw.lines().skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case(name)
+            .then(|| value.trim().to_owned())
+    })
+}
+
+/// Two Sessions of one Run bound through [`HttpTier::of_session`] with
+/// different `browser.locale` values each send their own `Accept-Language`
+/// over the wire (whether holding a Session-specific local address or sharing
+/// the Run's transport, and keeping per-Session cookies), while preserving
+/// the Run's browser `User-Agent` (ADR 0021; issue 2533).
 ///
 /// Covers: story:5-121, setting:browser.locale
-#[test]
-fn two_sessions_of_one_run_with_different_locales_present_their_own_accept_language() {
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test builds a test runtime for a local loopback HTTP fixture"
+)]
+#[tokio::test]
+async fn two_sessions_of_one_run_with_different_locales_present_their_own_accept_language() {
     use goodfetch_engine::browser_cache::BuildPlatform;
+    use goodfetch_engine::settings::{Layers, resolve};
     use goodfetch_page::document_request::DocumentRequest;
+    use goodfetch_protocol::catalog::Product;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
     use url::Url;
 
-    use super::WithLocale;
-    use crate::driver::Transport;
+    use super::{HttpTier, Jars};
+    use crate::chain::Following;
+    use crate::driver::{FetchBounds, Hop, Transport, fetch};
+    use crate::redundant::Redundant;
     use crate::transports::{Reqwest, TransportIdentity};
 
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let resolved = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+    let bounds = FetchBounds::of(&resolved);
+    let mut cfg = config();
+    cfg.egress = Policy::new(&["*"], &[] as &[&str])
+        .unwrap()
+        .with_private_ranges(&["127.0.0.1"])
+        .unwrap();
     let doc = DocumentRequest::of_build("141.0.7390.54-linux64", BuildPlatform::LinuxX64).unwrap();
-    let run_transport: Arc<dyn Transport> = Arc::new(
-        Reqwest::new(config())
-            .unwrap()
-            .presenting(Some(TransportIdentity::Browser(doc))),
+    let presents = Some(TransportIdentity::Browser(doc));
+    let reqwest = Reqwest::new(cfg.clone())
+        .unwrap()
+        .presenting(presents.clone());
+    let addresses = reqwest.address_check();
+    let base: Arc<dyn Transport> = Arc::new(reqwest);
+    let run_tier = HttpTier {
+        transport: Arc::clone(&base),
+        uncached: base,
+        egress: cfg.egress.clone(),
+        addresses,
+        bounds: bounds.clone(),
+        redundant: Arc::new(Redundant::of(&resolved)),
+        following: Following::of(&resolved),
+        sessions: Arc::new(SessionTransports::new(cfg, presents, None)),
+        jars: Arc::new(Jars::new(Clock::system())),
+        proxies: None,
+        session_proxy: None,
+        caching: None,
+        jar: None,
+    };
+
+    let french_id = session("s-fr");
+    let german_id = session("s-de");
+    let french = run_tier
+        .of_session(&french_id, None, Some(&source(1)), Some("fr-FR"))
+        .unwrap()
+        .keeping_cookies_of(&french_id);
+    let german = run_tier
+        .of_session(&german_id, None, None, Some("de-DE"))
+        .unwrap()
+        .keeping_cookies_of(&german_id);
+
+    let url = Url::parse(&format!("http://{addr}/page")).unwrap();
+    let hop = Hop::get(url);
+    let clock = Clock::system();
+    let server = async {
+        let mut captured = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0_u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let raw = String::from_utf8_lossy(&buf[..n]).into_owned();
+            captured.push(raw);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await
+                .unwrap();
+        }
+        captured
+    };
+    let client = async {
+        let fr_res = fetch(french.transport.as_ref(), &hop, &bounds, &clock).await;
+        assert!(fr_res.is_ok(), "{fr_res:?}");
+        let de_res = fetch(german.transport.as_ref(), &hop, &bounds, &clock).await;
+        assert!(de_res.is_ok(), "{de_res:?}");
+    };
+    let (raw_requests, ()) = tokio::join!(server, client);
+    assert_eq!(
+        raw_header(&raw_requests[0], "accept-language").as_deref(),
+        Some("fr-FR")
     );
-    let french = WithLocale {
-        transport: Arc::clone(&run_transport),
-        accept_language: DocumentRequest::accept_language_for(Some("fr-FR"), None),
-    };
-    let german = WithLocale {
-        transport: Arc::clone(&run_transport),
-        accept_language: DocumentRequest::accept_language_for(Some("de-DE"), None),
-    };
-
-    for raw_url in ["http://access.test/page", "https://access.test/page"] {
-        let url = Url::parse(raw_url).unwrap();
-        let fr_headers = french.presents(&url);
-        let de_headers = german.presents(&url);
-        let run_headers = run_transport.presents(&url);
-
-        assert_eq!(fr_headers.get("accept-language"), Some("fr-FR"));
-        assert_eq!(de_headers.get("accept-language"), Some("de-DE"));
-        assert_eq!(fr_headers.get("user-agent"), run_headers.get("user-agent"));
-        assert_eq!(de_headers.get("user-agent"), run_headers.get("user-agent"));
-    }
+    assert_eq!(
+        raw_header(&raw_requests[1], "accept-language").as_deref(),
+        Some("de-DE")
+    );
+    assert_eq!(
+        raw_header(&raw_requests[0], "user-agent"),
+        raw_header(&raw_requests[1], "user-agent"),
+    );
+    assert!(
+        raw_header(&raw_requests[0], "user-agent")
+            .as_deref()
+            .is_some_and(|ua| ua.contains("Chrome/141."))
+    );
 }

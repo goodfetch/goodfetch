@@ -153,18 +153,28 @@ fn an_http2_stream_reset_after_its_headers_fails_with_response_truncated(
     assert_eq!(requests[0]["delivery"]["end"]["kind"], "stream_reset");
 }
 
-/// Under `cache.mode: "revalidate"`, a response whose fetch ended
+/// Under `cache.mode: "revalidate"`, a response carrying fresh caching
+/// headers (`Cache-Control: public, max-age=60`, `ETag`) whose fetch ended
 /// `response_truncated` (cut wire transfer, cut gzip stream in a whole
 /// transfer, or HTTP/2 stream reset) is never stored and never served: the
-/// next fetch of the URL reaches the Proving ground (ADR 0118; pitfall H15).
+/// next fetch of the URL reaches the Proving ground instead of returning a
+/// fresh cache hit, and zero files are written to the Response cache folder
+/// (ADR 0118; pitfall H15).
+///
+/// Note: the TLS HTTP/2 reset case runs against the Proving ground's trusted
+/// CA (`custom_tls = true`), which ADR 0046 already excludes from the
+/// Response cache; the four plain-HTTP cases exercise `Teed` with
+/// `store_in_cache = true` directly against the Proving ground (and
+/// `cached::tests::a_cut_body_is_not_stored_and_a_second_fetch_reaches_the_site`
+/// exercises `Teed` on mid-stream body errors).
 ///
 /// Covers: story:5-126
 #[rstest]
-#[case::content_length(Over::Plain, "/cut/content-length")]
-#[case::chunked(Over::Plain, "/cut/chunked")]
-#[case::gzip(Over::Plain, "/cut/gzip")]
-#[case::gzip_content_length(Over::Plain, "/cut/gzip-content-length")]
-#[case::http2_reset(Over::Tls, "/cut/reset")]
+#[case::content_length(Over::Plain, "/cut/cached/content-length")]
+#[case::chunked(Over::Plain, "/cut/cached/chunked")]
+#[case::gzip(Over::Plain, "/cut/cached/gzip")]
+#[case::gzip_content_length(Over::Plain, "/cut/cached/gzip-content-length")]
+#[case::http2_reset(Over::Tls, "/cut/cached/reset")]
 fn a_cut_response_is_never_stored_or_served_under_revalidate(
     #[case] over: Over,
     #[case] path: &str,
@@ -181,8 +191,9 @@ fn a_cut_response_is_never_stored_or_served_under_revalidate(
 
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache_dir = env.home().join("0.1").join("response-cache");
     let cache = ResponseCache::of(
-        env.home().join("0.1").join("response-cache"),
+        cache_dir.clone(),
         None,
         Arc::new(TaskOwner::root(BlockingPolicy::Inline)),
         CountedWork::default(),
@@ -209,6 +220,19 @@ fn a_cut_response_is_never_stored_or_served_under_revalidate(
 
     let requests = requests_for(&proving_ground, HOST, path);
     assert_eq!(requests.len(), 2, "{requests:?}");
+
+    let bodies_dir = cache_dir.join("bodies");
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test verifies the response cache wrote no body file to disk"
+    )]
+    let stored_bodies = std::fs::read_dir(&bodies_dir).map_or(0, std::iter::Iterator::count);
+    assert_eq!(
+        stored_bodies,
+        0,
+        "a cut response must never write a body file into {}",
+        bodies_dir.display()
+    );
 }
 
 /// Covers: story:5-127, story:5-122

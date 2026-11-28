@@ -320,8 +320,25 @@ fn retry_after(rest: &str, first: bool, path: &str) -> Answer {
 
 /// `/cut/<rest>`: a body broken off halfway; under `/cut/late/`, by a
 /// connection closed a while after that half, once a client reading the
-/// body as it arrives read it (#1732).
+/// body as it arrives read it (#1732); under `/cut/cached/`, carrying fresh
+/// `Cache-Control` and `ETag` headers so a Response cache that wrongly stored
+/// a cut body would serve it fresh on the next fetch (#2382).
 fn cut(rest: &str, path: &str) -> Answer {
+    if let Some(cached) = rest.strip_prefix("cached/") {
+        let with_cache = |page: Page| {
+            page.with("cache-control", "public, max-age=60")
+                .with("etag", "\"cut-v1\"")
+        };
+        return match cut(cached, path) {
+            Answer::Page(page) => Answer::Page(with_cache(page)),
+            Answer::Cut { page, sent, cut } => Answer::Cut {
+                page: with_cache(page),
+                sent,
+                cut,
+            },
+            other => other,
+        };
+    }
     if let Some(late) = rest.strip_prefix("late/") {
         return match cut(late, path) {
             Answer::Cut {

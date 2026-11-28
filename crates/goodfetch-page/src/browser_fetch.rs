@@ -215,6 +215,7 @@ pub(crate) enum Body {
 /// dropped.
 pub(crate) async fn send(
     driver: &PageDriver,
+    document_continued: &mut bool,
     sender: &EngineRequests,
     request: &Request<'_>,
 ) -> Result<Fetched, CallError> {
@@ -225,7 +226,7 @@ pub(crate) async fn send(
     driver
         .within_navigation_deadline(
             WaitedFor::RESPONSE,
-            Load::new((driver, &page), sender, request).follow(events),
+            Load::new((driver, &page, document_continued), sender, request).follow(events),
         )
         .await?
 }
@@ -235,6 +236,9 @@ struct Load<'a> {
     driver: &'a PageDriver,
     /// The primitives the load's page sends and follows.
     page: &'a CdpPage,
+    /// Set once a document response is handed to Blink so `EnginePage`'s
+    /// teardown stops subresources before `Target.closeTarget` (issue 1636).
+    document_continued: &'a mut bool,
     sender: &'a EngineRequests,
     request: &'a Request<'a>,
     /// The browser's ID of the load, once its first hop paused.
@@ -262,13 +266,14 @@ struct Load<'a> {
 
 impl<'a> Load<'a> {
     fn new(
-        (driver, page): (&'a PageDriver, &'a CdpPage),
+        (driver, page, document_continued): (&'a PageDriver, &'a CdpPage, &'a mut bool),
         sender: &'a EngineRequests,
         request: &'a Request<'a>,
     ) -> Self {
         Self {
             driver,
             page,
+            document_continued,
             sender,
             request,
             network_id: None,
@@ -294,10 +299,11 @@ impl<'a> Load<'a> {
         // sends no event more: the load ends with it.
         let lost = self.driver.lost();
         let mut lost = std::pin::pin!(lost);
-        let result = loop {
+        loop {
             tokio::select! {
                 _ = &mut lost => {
-                    break Err(network_error(self.request.url, "the browser closed the request's page"));
+                    *self.document_continued = false;
+                    return Err(network_error(self.request.url, "the browser closed the request's page"));
                 }
                 navigated = &mut navigate, if navigating => {
                     navigating = false;
@@ -305,27 +311,23 @@ impl<'a> Load<'a> {
                         // A load that never reached the network, such as
                         // one to a URL the browser refuses, pauses nothing.
                         Ok(Some(error)) if self.network_id.is_none() => {
-                            break Err(network_error(self.request.url, error.name()));
+                            return Err(network_error(self.request.url, error.name()));
                         }
                         Ok(_) => {}
-                        Err(failure) => break Err(network_error(self.request.url, &failure.to_string())),
+                        Err(failure) => return Err(network_error(self.request.url, &failure.to_string())),
                     }
                 }
                 event = events.next() => {
                     let Some(event) = event else {
-                        break Err(network_error(self.request.url, "the browser closed the request's page"));
+                        *self.document_continued = false;
+                        return Err(network_error(self.request.url, "the browser closed the request's page"));
                     };
                     if let Some(ended) = self.event(event).await {
-                        break ended;
+                        return ended;
                     }
                 }
             }
-        };
-        // Stop Blink's parser and cancel any subresource paused in `Fetch`
-        // before `Target.closeTarget` detaches the CDP session and lets
-        // Chromium resume paused requests onto the network (issue 1636).
-        self.page.stop_subresources().await;
-        result
+        }
     }
 
     /// Acts on one of the page's events; answers the outcome once the load
@@ -846,8 +848,13 @@ impl<'a> Load<'a> {
         });
         self.recording_headers = raw_headers;
         self.answered = Some((response, bytes));
-        if let Err(failure) = self.page.continue_response_with(&paused, headers).await {
-            tracing::debug!(%failure, "the response went before it was sent on");
+        match self.page.continue_response_with(&paused, headers).await {
+            Ok(()) => {
+                *self.document_continued = true;
+            }
+            Err(failure) => {
+                tracing::debug!(%failure, "the response went before it was sent on");
+            }
         }
         None
     }

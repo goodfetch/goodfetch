@@ -287,10 +287,12 @@ pub(super) fn cut_body_http2(
         return Ok(());
     };
     let file = major.join(AUTHORITY_FILE);
-    checks.read(
+    let Some(()) = checks.needs(
         "the Proving ground's authority is written beside the user configuration",
         place(&file, Some(&authority)),
-    );
+    ) else {
+        return Ok(());
+    };
     let Some(before) = checks.needs(
         "user configuration trusts the Proving ground's authority for `fetch-edge.test`",
         walls::configure(

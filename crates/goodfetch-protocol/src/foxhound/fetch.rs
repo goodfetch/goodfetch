@@ -8,12 +8,13 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::catalog::{
     Authority, Entries, ErrorCodeDefinition, ErrorGroup, ProtocolVersion, Setting, ValueKind,
     ValueShape, Yielding,
 };
+use crate::page::access_mode::BROWSER_ACCESS_MODE;
 use crate::settings::SESSION_SOURCE;
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
@@ -490,6 +491,79 @@ pub const FETCH_SAMPLE_REFRESH_AFTER: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// The longest `identified.contact` value, enough for a URL or email
+/// address placed in a `User-Agent` comment.
+const CONTACT_LIMIT: usize = 512;
+
+/// `identified.contact`'s values: a contact URL or email address appended
+/// to an `identified` Session's product `User-Agent` as ` (+<address>)`,
+/// so printable non-whitespace ASCII without `(`, `)` or `\`.
+pub const CONTACT_SHAPE: ValueShape = ValueShape {
+    name: "IdentifiedContact",
+    check: |value| {
+        let Some(text) = value.as_str() else {
+            return Err(format!("a contact URL or email address, found `{value}`"));
+        };
+        if text.is_empty() {
+            return Err("a non-empty contact URL or email address".to_owned());
+        }
+        if text.len() > CONTACT_LIMIT {
+            return Err(format!(
+                "at most {CONTACT_LIMIT} bytes, found {}",
+                text.len()
+            ));
+        }
+        match text.chars().find(|character| {
+            !matches!(character, '!'..='~') || matches!(character, '(' | ')' | '\\')
+        }) {
+            Some(character) => Err(format!(
+                "printable ASCII without spaces, `(`, `)` or `\\`, found {character:?}"
+            )),
+            None => Ok(()),
+        }
+    },
+    schema: || {
+        json!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": CONTACT_LIMIT,
+            "pattern": "^[!-'*-\\[\\]-~]+$",
+            "description": "A contact URL or email address appended to an `identified` Session's product `User-Agent` as ` (+<address>)`.",
+        })
+    },
+    examples: || vec![json!("https://bot.example/contact")],
+};
+
+/// `identified.contact` (ADRs 0021 and 0090; #2497).
+pub const IDENTIFIED_CONTACT: Setting = Setting {
+    name: "identified.contact",
+    description: "The contact address an `identified` Session's HTTP transport appends to its product `User-Agent`, as `goodfetch-foxhound/<version> (+<address>)`, such as `https://bot.example/contact` or `ops@bot.example`. None by default, in which case the header ends at the version. When the Access mode is not `identified`, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.",
+    kind: ValueKind::Shape(&CONTACT_SHAPE),
+    default: null,
+    clearable: true,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// Whether an Access mode is one `identified.contact` yields to.
+fn not_identified(mode: &Value) -> bool {
+    mode.as_str().is_some_and(|mode| mode != "identified")
+}
+
+/// `identified.contact` yields to an Access mode that is not `identified`.
+pub const CONTACT_YIELDS_TO_THE_ACCESS_MODE: Yielding = Yielding {
+    key: &IDENTIFIED_CONTACT,
+    when: set,
+    to: &BROWSER_ACCESS_MODE,
+    to_values: not_identified,
+    unless: None,
+    reason: "only an `identified` Session declares a contact address",
+};
+
 /// Every entry this module defines.
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
@@ -513,6 +587,7 @@ pub const ENTRIES: Entries = Entries {
         FETCH_REDIRECT_MAX,
         FETCH_REFRESH_MAX_DELAY,
         FETCH_KEPT_RESPONSES_URLS,
+        IDENTIFIED_CONTACT,
     ],
     hook_stages: &[],
     shared_type_values: &[],

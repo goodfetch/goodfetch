@@ -3,12 +3,14 @@
 //! `trace/calls.jsonl`, marked raw, with its operation, when it arrived and
 //! how it ended, whether it names its Run by its Run ID or by a page; a
 //! generated call, the same operation without the mark, writes nothing
-//! there; and a `_meta` the engine refuses is refused as before, the call
-//! never reaching its handler or the trace.
+//! there; and a raw call naming a live Run that the engine refuses before its
+//! handler (`invalid_params`, `not_in_product`, `person_required`, or
+//! `too_many_calls`) is recorded in that Run's trace with its Error code.
 
 use std::future::{Future, ready};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use goodfetch_protocol::catalog::{
     Operation, OperationClass, OperationKind, PROTOCOL_VERSION, Product, Reach, Stability,
@@ -19,12 +21,15 @@ use goodfetch_protocol::run::RunId;
 use goodfetch_test_support::{TestEnv, raw_call_lines};
 use rstest::rstest;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 use super::run::{call, run_folder};
 use super::takeover::killed_after;
-use super::{Client, attached_on, engine_with, hello};
+use super::trace::asking;
+use super::{Client, IN_FLIGHT_CAP, attached_on, engine_with, hello, owed, request};
 use crate::call_error::CallError;
 use crate::composition::{CallContext, Contribution, Handler, RunOfCall};
+use crate::runs::{RunEndHandler, RunEndObserver, RunEndedContext};
 
 /// A call that names its page, and answers.
 const ON_PAGE: Operation = Operation {
@@ -337,5 +342,144 @@ fn a_raw_run_start_is_recorded_in_the_run_it_starts(#[case] explicit: Option<&st
     assert_eq!(
         raw_call_lines(&run_folder(&env, &started_id).join(RUN_TRACE_CALLS)),
         [json!({ "operation": "run.start", "raw": true, "ended": "answered" })]
+    );
+}
+
+/// Blocks `Closing::end` after `live.run.take()` and before `finish_trace` so a
+/// test can send a raw ending call strictly while the Run is already closing.
+struct ClosingGate {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl RunEndHandler for ClosingGate {
+    fn on_run_end<'a>(
+        &'a self,
+        _context: &'a RunEndedContext<'a>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            self.entered.notify_one();
+            self.release.notified().await;
+        })
+    }
+}
+
+/// A raw ending call arriving after `live.run.take()` — while `Closing::end` is
+/// still in flight — is still recorded in the Run's trace before the trace
+/// writer stops (ADR 0099, issue 3183).
+/// Covers: story:11-181
+#[test]
+fn a_raw_ending_call_arriving_while_a_run_is_closing_is_recorded_in_its_trace() {
+    let env = TestEnv::new();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let contribution = pages().with_run_end_observer(RunEndObserver::new(ClosingGate {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    }));
+    let engine = engine_with(Product::Collie, Some(contribution));
+
+    let replies = attached_on(&engine, &env, |mut client: Client| async move {
+        client.send(&[hello("collie", "0.1")]).await;
+        client.next().await;
+        call(&mut client, 1, "run.start", json!({ "run_id": RUN })).await;
+        client
+            .send(&[json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "run.finish",
+                "params": { "run_id": RUN },
+            })])
+            .await;
+        // Wait until Closing::end is inside `run_end_observers`, strictly after
+        // `live.run.take()` (so `Runs::live` now returns `NotFound`).
+        entered.notified().await;
+        client
+            .send(&[json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "run.abort",
+                "params": raw(&json!({ "run_id": RUN })),
+            })])
+            .await;
+        // Let the paused runtime drive the raw abort through `RawCall::recorded`
+        // and `Registry::ending_line` / `Registry::abort` before releasing close.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        release.notify_one();
+        vec![client.next().await.unwrap(), client.next().await.unwrap()]
+    });
+
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert!(
+        replies
+            .iter()
+            .all(|reply| reply["result"]["lifecycle"] == json!("finished")),
+        "{replies:?}"
+    );
+    assert_eq!(
+        raw_call_lines(&run_folder(&env, RUN).join(RUN_TRACE_CALLS)),
+        [json!({ "operation": "run.abort", "raw": true, "ended": "answered" })]
+    );
+}
+
+/// A raw call refused at the connection's in-flight cap (`too_many_calls`) is
+/// recorded in the trace of the live Run it names (ADR 0099, issue 3183).
+/// Covers: story:11-181, error:too_many_calls
+#[test]
+fn a_raw_call_refused_with_too_many_calls_is_recorded_in_its_runs_trace() {
+    let env = TestEnv::new();
+    let engine = engine_with(Product::Collie, Some(asking()));
+
+    let refused = attached_on(&engine, &env, |mut client: Client| async move {
+        client.send(&[hello("collie", "0.1")]).await;
+        client.next().await;
+        call(&mut client, 1, "run.start", json!({ "run_id": RUN })).await;
+        let waits: Vec<Value> = (2..=IN_FLIGHT_CAP)
+            .map(|id| request(id, "test.wait"))
+            .collect();
+        client.send(&waits).await;
+        client.send(&[request(IN_FLIGHT_CAP + 1, "test.ask")]).await;
+        let asked = client.next().await.expect("test.ask sends handler request");
+        client
+            .send(&[json!({
+                "jsonrpc": "2.0",
+                "id": IN_FLIGHT_CAP + 2,
+                "method": "run.usage",
+                "params": raw(&json!({ "run_id": RUN })),
+            })])
+            .await;
+        let refused = owed(&mut client).await.expect("too_many_calls reply");
+        // Free one slot by answering `test.ask`, then finish the Run so its
+        // trace flushes before closing.
+        client
+            .send(&[json!({ "jsonrpc": "2.0", "id": asked["id"], "result": { "ok": true } })])
+            .await;
+        let _ = owed(&mut client).await;
+        client
+            .send(&[json!({
+                "jsonrpc": "2.0",
+                "id": IN_FLIGHT_CAP + 3,
+                "method": "run.finish",
+                "params": { "run_id": RUN },
+            })])
+            .await;
+        let finished = owed(&mut client).await.expect("run.finish reply");
+        assert_eq!(finished["result"]["lifecycle"], json!("finished"));
+        client.close().await;
+        refused
+    });
+
+    assert_eq!(
+        refused["error"]["data"]["code"],
+        json!("too_many_calls"),
+        "{refused}"
+    );
+    assert_eq!(
+        raw_call_lines(&run_folder(&env, RUN).join(RUN_TRACE_CALLS)),
+        [json!({
+            "operation": "run.usage",
+            "raw": true,
+            "ended": { "failed": "too_many_calls" },
+        })]
     );
 }

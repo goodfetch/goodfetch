@@ -257,3 +257,83 @@ fn parse_html_keeps_normal_documents_within_depth_512_unchanged() {
     let img = work.literal_selector(Row::PageSelectorCompilations, "img");
     assert_eq!(parsed.select_matcher(&img).length(), 1);
 }
+
+#[test]
+fn parse_html_preserves_trailing_structure_after_unclosed_tags_at_depth_512() {
+    let work = CountedWork::default();
+    let depth = super::MAX_HTML_NESTING_DEPTH - 2; // html(1) + body(2) + 510 divs = 512
+    for (label, inner) in [
+        ("unclosed_p", "<p>Deep text"),
+        ("unclosed_li", "<ul><li>Deep item"),
+        ("unclosed_span", "<span>Deep <em>inline"),
+    ] {
+        let html = format!(
+            "<!doctype html><html><body>{}{inner}{}<a href=\"/next\">Next</a><p id=\"after\">After</p></body></html>",
+            "<div>".repeat(depth),
+            "</div>".repeat(depth),
+        );
+        let parsed = work.parse_html(Row::PageParses, &html);
+        assert!(
+            max_element_depth(&parsed) <= super::MAX_HTML_NESTING_DEPTH,
+            "{label}: exceeded max depth"
+        );
+        let link = work.literal_selector(Row::PageSelectorCompilations, "body > a[href='/next']");
+        assert_eq!(
+            parsed.select_matcher(&link).text().as_ref(),
+            "Next",
+            "{label}: trailing link was swallowed"
+        );
+        let after = work.literal_selector(Row::PageSelectorCompilations, "body > p#after");
+        assert_eq!(
+            parsed.select_matcher(&after).text().as_ref(),
+            "After",
+            "{label}: trailing paragraph was swallowed"
+        );
+    }
+}
+
+#[test]
+fn parse_html_bounds_foster_parented_adversarial_html_in_linear_time() {
+    let work = CountedWork::default();
+    let html = format!(
+        "<body><table><div>{}{}</body>",
+        "<div>".repeat(509),
+        "</span><div>".repeat(10_000),
+    );
+    let parsed = work.parse_html(Row::PageParses, &html);
+    assert!(
+        max_element_depth(&parsed) <= super::MAX_HTML_NESTING_DEPTH,
+        "foster-parented adversarial HTML exceeded depth cap: {}",
+        max_element_depth(&parsed)
+    );
+}
+
+proptest::proptest! {
+    #![proptest_config(goodfetch_test_support::proptest_config())]
+
+    #[test]
+    fn parse_html_matches_dom_query_within_depth_512(
+        tokens in proptest::collection::vec(
+            proptest::sample::select(vec![
+                "<div>", "</div>", "<p>", "</p>", "<span>", "</span>",
+                "<ul>", "</ul>", "<li>", "</li>", "<table>", "</table>",
+                "<tr>", "</tr>", "<td>", "</td>", "<b>", "</b>",
+                "<a href=\"/x\">", "</a>", "<br>", "<img src=\"x\">",
+                "<template>", "</template>", "text ",
+            ]),
+            1..80,
+        )
+    ) {
+        let html = format!("<!doctype html><html><head><title>T</title></head><body>{}</body></html>", tokens.concat());
+        #[expect(
+            clippy::disallowed_types,
+            reason = "proptest compares depth-capped parse_html against uncapped dom_query::Document (issue 3614)"
+        )]
+        let expected = dom_query::Document::from(html.as_str());
+        let work = CountedWork::default();
+        let actual = work.parse_html(Row::PageParses, &html);
+        let actual_html = actual.html();
+        let expected_html = expected.html();
+        proptest::prop_assert_eq!(actual_html.as_ref(), expected_html.as_ref());
+    }
+}

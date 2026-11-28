@@ -27,9 +27,9 @@
 //! or the Run's end writes, so the file holds for sure only the Records
 //! answered before the last such barrier the model knows of, the abort,
 //! and the others it shows are each Dataset's next ones in commit order.
-//! 6 cases in the Quick suite and 256 in the Pre-merge suite
-//! (`model_proptest_config`, keeping the deterministic seed of
-//! `proptest_config`).
+//! 4 cases in the Quick suite (plus the persisted regression seeds) and 256 in
+//! the Pre-merge suite (`model_proptest_config`, keeping the deterministic seed
+//! of `proptest_config`).
 //! Each case's folder lies in memory (`TestEnv::in_memory`): on a busy
 //! disk its files' syncs passed the Quick kill (fix-queue 123).
 
@@ -734,13 +734,14 @@ fn next_from_engine(subject: &mut Subject) -> Value {
     }
 }
 
-/// Runs 6 cases in the Quick suite (keeping this full engine + SQLite +
-/// crash-VFS state-machine test comfortably under the 1 s Quick slow mark)
-/// and preserves the full 256 cases in the Pre-merge and Release suites, on
-/// the test's deterministic fixed seed (issue 3815).
+/// Runs 4 novel cases in the Quick suite (plus the persisted regression seeds,
+/// keeping this full engine + SQLite + crash-VFS state-machine test comfortably
+/// under the 1 s Quick slow mark without sharing `Engine` state) and preserves
+/// the full 256 cases in the Pre-merge and Release suites, on the test's
+/// deterministic fixed seed (issue 3815).
 fn model_proptest_config() -> proptest::test_runner::Config {
     let config = goodfetch_test_support::proptest_config();
-    let cases = if config.cases == 16 { 6 } else { config.cases };
+    let cases = if config.cases == 16 { 4 } else { config.cases };
     proptest::test_runner::Config { cases, ..config }
 }
 

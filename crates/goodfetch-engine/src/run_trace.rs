@@ -204,7 +204,17 @@ impl RunTrace {
     /// Appends one raw call line to `run_folder`'s `trace/calls.jsonl` and
     /// flushes it, for a dead-owner takeover where no live `RunTrace` actor is
     /// running (ADR 0099, issue 3183).
-    pub async fn write_raw_call_once(
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error if encoding, opening, appending, or flushing
+    /// `trace/calls.jsonl` fails.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future only stops waiting; the blocking file write runs to
+    /// completion once scheduled.
+    pub(crate) async fn write_raw_call_once(
         owner: Arc<TaskOwner>,
         run_folder: &Path,
         work: CountedWork,

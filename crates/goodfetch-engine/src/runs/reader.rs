@@ -222,6 +222,10 @@ impl RunReader {
     ///
     /// `Unavailable` when `work` itself fails on a readable Checkpoint of the
     /// expected kind.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future only stops waiting: the read runs to its end.
     pub async fn read_checkpoint<T, F>(
         &self,
         path: PathBuf,

@@ -12,7 +12,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use dom_query::{Document, NodeId};
 use html5ever::buffer_queue::BufferQueue;
@@ -103,6 +103,11 @@ struct DepthCappedTokenSink {
     /// Per-tag multiplicity in `skipped` so mismatched end tags check
     /// membership in O(1) without scanning `skipped`.
     skipped_counts: RefCell<HashMap<LocalName, usize>>,
+    /// Tag names currently open in `tree_builder` when `skipped` was entered,
+    /// so an ancestor end tag (e.g. `</div>` closing over an unclosed `<p>` at
+    /// depth 512) clears `skipped` and forwards to `tree_builder` while stray
+    /// unmatched end tags drop in O(1).
+    open_at_cap: RefCell<HashSet<LocalName>>,
     raw_skip: RefCell<Option<RawSkip>>,
 }
 
@@ -112,6 +117,7 @@ impl DepthCappedTokenSink {
             tree_builder,
             skipped: RefCell::new(Vec::new()),
             skipped_counts: RefCell::new(HashMap::new()),
+            open_at_cap: RefCell::new(HashSet::new()),
             raw_skip: RefCell::new(None),
         }
     }
@@ -215,6 +221,10 @@ impl DepthCappedTokenSink {
             return TokenSinkResult::Continue;
         }
 
+        if self.skipped.borrow().is_empty() {
+            let open_names = self.tree_builder.sink.sync_open_depth(&self.tree_builder);
+            *self.open_at_cap.borrow_mut() = open_names;
+        }
         *self
             .skipped_counts
             .borrow_mut()
@@ -224,10 +234,32 @@ impl DepthCappedTokenSink {
         TokenSinkResult::Continue
     }
 
-    fn skip_end_tag(&self, name: &LocalName) {
+    fn clear_skipped(&self) {
+        self.skipped.borrow_mut().clear();
+        self.skipped_counts.borrow_mut().clear();
+        self.open_at_cap.borrow_mut().clear();
+    }
+
+    /// Handles an end tag while `skipped` is non-empty:
+    /// - If `tag.name` matches a skipped start tag, pops `skipped` through it.
+    /// - Else if `tag.name` closes an open ancestor in `tree_builder` (e.g.
+    ///   `</div>` over an unclosed `<p>` at depth 512), clears `skipped` and
+    ///   forwards the end tag to `tree_builder` so the rest of the document is
+    ///   parsed normally.
+    /// - Else drops the stray unmatched end tag in O(1).
+    fn skip_end_tag(&self, tag: Tag, line_number: u64) -> TokenSinkResult<NodeId> {
         let mut counts = self.skipped_counts.borrow_mut();
-        if counts.get(name).copied().unwrap_or(0) == 0 {
-            return;
+        if counts.get(&tag.name).copied().unwrap_or(0) == 0 {
+            drop(counts);
+            if self.open_at_cap.borrow().contains(&tag.name) {
+                self.clear_skipped();
+                let result = self
+                    .tree_builder
+                    .process_token(Token::TagToken(tag), line_number);
+                let _ = self.tree_builder.sink.sync_open_depth(&self.tree_builder);
+                return result;
+            }
+            return TokenSinkResult::Continue;
         }
         let mut skipped = self.skipped.borrow_mut();
         while let Some(popped) = skipped.pop() {
@@ -237,10 +269,17 @@ impl DepthCappedTokenSink {
                     counts.remove(&popped);
                 }
             }
-            if &popped == name {
+            if popped == tag.name {
                 break;
             }
         }
+        let now_empty = skipped.is_empty();
+        drop(skipped);
+        drop(counts);
+        if now_empty {
+            self.open_at_cap.borrow_mut().clear();
+        }
+        TokenSinkResult::Continue
     }
 
     fn finish(self) -> Document {
@@ -259,16 +298,12 @@ impl TokenSink for DepthCappedTokenSink {
         if !self.skipped.borrow().is_empty() {
             return match token {
                 Token::TagToken(tag) if tag.kind == TagKind::StartTag => self.skip_start_tag(tag),
-                Token::TagToken(tag) => {
-                    self.skip_end_tag(&tag.name);
-                    TokenSinkResult::Continue
-                }
+                Token::TagToken(tag) => self.skip_end_tag(tag, line_number),
                 Token::CharacterTokens(_) | Token::NullCharacterToken => {
                     self.tree_builder.process_token(token, line_number)
                 }
                 Token::EOFToken => {
-                    self.skipped.borrow_mut().clear();
-                    self.skipped_counts.borrow_mut().clear();
+                    self.clear_skipped();
                     self.tree_builder.process_token(token, line_number)
                 }
                 Token::CommentToken(_) | Token::DoctypeToken(_) | Token::ParseError(_) => {
@@ -286,7 +321,7 @@ impl TokenSink for DepthCappedTokenSink {
                 let result = self
                     .tree_builder
                     .process_token(Token::TagToken(tag), line_number);
-                self.tree_builder.sink.sync_open_depth(&self.tree_builder);
+                let _ = self.tree_builder.sink.sync_open_depth(&self.tree_builder);
                 result
             }
             Token::TagToken(tag) if tag.kind == TagKind::StartTag && tag.self_closing => {
@@ -312,13 +347,35 @@ impl TokenSink for DepthCappedTokenSink {
     }
 }
 
-/// Traces the contiguous parent-linked prefix of `TreeBuilder::trace_handles`
-/// (`doc_handle`, then `open_elems`) to determine the live stack depth.
+/// Traces the `open_elems` prefix of `TreeBuilder::trace_handles` (`doc_handle`,
+/// then `open_elems`, before `active_formatting` / `head_elem` / `form_elem`)
+/// across both direct parent-child links, `<template>` contents, and
+/// foster-parented table siblings (issue 3614).
 struct OpenDepthTracer<'a> {
     sink: &'a DepthCappedTreeSink,
-    prev: Cell<Option<NodeId>>,
-    open_depth: Cell<usize>,
+    seen: RefCell<HashSet<NodeId>>,
+    open_names: RefCell<HashSet<LocalName>>,
+    open_len: Cell<usize>,
+    max_dom_depth: Cell<usize>,
     stopped: Cell<bool>,
+}
+
+impl<'a> OpenDepthTracer<'a> {
+    fn new(sink: &'a DepthCappedTreeSink) -> Self {
+        Self {
+            sink,
+            seen: RefCell::new(HashSet::new()),
+            open_names: RefCell::new(HashSet::new()),
+            open_len: Cell::new(0),
+            max_dom_depth: Cell::new(0),
+            stopped: Cell::new(false),
+        }
+    }
+
+    fn finish(self) -> (usize, HashSet<LocalName>) {
+        let effective = self.open_len.get().max(self.max_dom_depth.get());
+        (effective, self.open_names.into_inner())
+    }
 }
 
 impl Tracer for OpenDepthTracer<'_> {
@@ -328,17 +385,39 @@ impl Tracer for OpenDepthTracer<'_> {
         if self.stopped.get() {
             return;
         }
-        let Some(prev) = self.prev.get() else {
-            self.prev.set(Some(*node));
-            self.open_depth.set(self.sink.depth_of(*node));
+        let mut seen = self.seen.borrow_mut();
+        if seen.is_empty() {
+            // First handle from `TreeBuilder::trace_handles` is `doc_handle`.
+            seen.insert(*node);
             return;
-        };
-        let parent = self.sink.parent_of(*node);
-        let matches_prev = parent == Some(prev)
-            || parent.is_some() && parent == self.sink.template_contents_of(prev);
-        if matches_prev {
-            self.prev.set(Some(*node));
-            self.open_depth.set(self.sink.depth_of(*node));
+        }
+        // `open_elems` contains distinct, currently-open nodes; hitting a
+        // duplicate, a popped node, or `<head>` past `<html>` marks the start
+        // of `active_formatting` / `head_elem` / `form_elem`.
+        if seen.contains(node)
+            || self.sink.was_popped(*node)
+            || (self.open_len.get() >= 2 && self.sink.is_html_head(*node))
+        {
+            self.stopped.set(true);
+            return;
+        }
+        let linked = self
+            .sink
+            .parent_of(*node)
+            .is_some_and(|p| seen.contains(&p));
+        if linked {
+            seen.insert(*node);
+            if let Some(contents) = self.sink.template_contents_of(*node) {
+                seen.insert(contents);
+            }
+            drop(seen);
+            if let Some(local) = self.sink.local_name_of(*node) {
+                self.open_names.borrow_mut().insert(local);
+            }
+            self.open_len.set(self.open_len.get() + 1);
+            let dom_depth = self.sink.depth_of(*node);
+            self.max_dom_depth
+                .set(self.max_dom_depth.get().max(dom_depth));
         } else {
             self.stopped.set(true);
         }
@@ -351,6 +430,7 @@ impl Tracer for OpenDepthTracer<'_> {
 struct DepthCappedTreeSink {
     inner: Document,
     depths: RefCell<HashMap<NodeId, usize>>,
+    popped: RefCell<HashSet<NodeId>>,
     current_depth: Cell<usize>,
 }
 
@@ -362,6 +442,7 @@ impl DepthCappedTreeSink {
         Self {
             inner,
             depths: RefCell::new(depths),
+            popped: RefCell::new(HashSet::new()),
             current_depth: Cell::new(0),
         }
     }
@@ -371,17 +452,15 @@ impl DepthCappedTreeSink {
     }
 
     /// Recomputes `current_depth` from `TreeBuilder`'s live open-elements stack
-    /// after an end tag is forwarded at the depth cap (`html5ever`'s
-    /// `pop_until_named` / `truncate` pops without calling `TreeSink::pop`).
-    fn sync_open_depth(&self, tree_builder: &TreeBuilder<NodeId, Self>) {
-        let tracer = OpenDepthTracer {
-            sink: self,
-            prev: Cell::new(None),
-            open_depth: Cell::new(0),
-            stopped: Cell::new(false),
-        };
+    /// (both stack length and DOM depth) and returns the set of open tag names
+    /// (`html5ever`'s `pop_until_named` / `truncate` pops without calling
+    /// `TreeSink::pop`).
+    fn sync_open_depth(&self, tree_builder: &TreeBuilder<NodeId, Self>) -> HashSet<LocalName> {
+        let tracer = OpenDepthTracer::new(self);
         tree_builder.trace_handles(&tracer);
-        self.current_depth.set(tracer.open_depth.get());
+        let (effective_depth, open_names) = tracer.finish();
+        self.current_depth.set(effective_depth);
+        open_names
     }
 
     fn preserving_depth_if<R>(&self, preserve: bool, run: impl FnOnce() -> R) -> R {
@@ -391,6 +470,21 @@ impl DepthCappedTreeSink {
             self.current_depth.set(depth_before);
         }
         result
+    }
+
+    fn was_popped(&self, id: NodeId) -> bool {
+        self.popped.borrow().contains(&id)
+    }
+
+    fn is_html_head(&self, id: NodeId) -> bool {
+        self.inner
+            .tree
+            .get_name(&id)
+            .is_some_and(|qual| qual.ns == ns!(html) && qual.local == local_name!("head"))
+    }
+
+    fn local_name_of(&self, id: NodeId) -> Option<LocalName> {
+        self.inner.tree.get_name(&id).map(|qual| qual.local.clone())
     }
 
     fn depth_of(&self, id: NodeId) -> usize {
@@ -577,11 +671,15 @@ impl TreeSink for DepthCappedTreeSink {
     }
 
     fn append_before_sibling(&self, sibling: &NodeId, child: NodeOrText<NodeId>) {
-        if let NodeOrText::AppendNode(child_id) = &child
-            && self.inner.tree.get_name(child_id).is_some()
+        if let NodeOrText::AppendNode(child_id) = child
+            && self.inner.tree.get_name(&child_id).is_some()
         {
             let depth = self.depth_of(*sibling);
-            self.record_element_depth(*child_id, depth);
+            self.record_element_depth(child_id, depth);
+            self.inner
+                .append_before_sibling(sibling, NodeOrText::AppendNode(child_id));
+            self.normalize_reparented_subtree(child_id);
+            return;
         }
         self.inner.append_before_sibling(sibling, child);
     }
@@ -601,6 +699,7 @@ impl TreeSink for DepthCappedTreeSink {
     }
 
     fn pop(&self, elem: &NodeId) {
+        self.popped.borrow_mut().insert(*elem);
         self.current_depth
             .set(self.depth_of(*elem).saturating_sub(1));
         self.inner.pop(elem);

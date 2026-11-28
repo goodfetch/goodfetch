@@ -30,7 +30,6 @@ use goodfetch_protocol::connection::{StoppedBy, WaitedFor};
 use goodfetch_protocol::entries::operations_of;
 use goodfetch_protocol::formats::{Compatibility, Format};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
-use goodfetch_protocol::run::Recording;
 use goodfetch_protocol::run::{
     Checkpoint, Lifecycle, RESOURCES_EXHAUSTED, Resource, ResourcesExhaustedDetails,
 };
@@ -50,6 +49,7 @@ use goodfetch_protocol::run::{
 use goodfetch_protocol::run::{
     RUN_STATE_FILESYSTEM_UNSUPPORTED, RUN_STATE_LOCATION, RunStateFilesystemUnsupportedDetails,
 };
+use goodfetch_protocol::run::{Recording, RecordingMode};
 use goodfetch_protocol::secret_reference::SecretReference;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -1141,6 +1141,24 @@ async fn check_run_extractor_known(
         .await
 }
 
+/// Where run-layer values from `surface` come from (ADR 0083; issue 1403):
+/// an Integration reaching the HTTP listener supplies values from its form;
+/// every other surface supplies values from its `settings` option.
+pub(crate) fn run_origin(surface: goodfetch_protocol::connection::Surface) -> RunOrigin {
+    match surface {
+        goodfetch_protocol::connection::Surface::HttpListener => RunOrigin::Form,
+        goodfetch_protocol::connection::Surface::SdkTypescript
+        | goodfetch_protocol::connection::Surface::SdkPython
+        | goodfetch_protocol::connection::Surface::Rust
+        | goodfetch_protocol::connection::Surface::Cli
+        | goodfetch_protocol::connection::Surface::Mcp
+        | goodfetch_protocol::connection::Surface::Kennel
+        | goodfetch_protocol::connection::Surface::Cloud
+        | goodfetch_protocol::connection::Surface::BrowserHost
+        | goodfetch_protocol::connection::Surface::Worker => RunOrigin::Settings,
+    }
+}
+
 async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarted, CallError> {
     if !params.accept_plugin_change.is_empty() && context.surface().acts_for_model() {
         let executable = context.identity().product.executable_name();
@@ -1166,6 +1184,8 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
                 .transpose()
         })
         .transpose()?;
+    let recording_mode = params.recording.clone();
+    let recording_bytes = params.recording_bytes;
     let inputs = start_inputs(params.plan, params.recording);
     let limits = StartLimits::checked(params.limits, run_id.as_ref(), &context).await?;
     let (settings, _) = context
@@ -1176,7 +1196,7 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
             project: params.project,
             recipe: None,
             settings: run_layer(&params.settings, &context)?,
-            origin: Some(RunOrigin::Settings),
+            origin: Some(run_origin(context.surface())),
             registered: context.registered_settings().clone(),
             acting_for_model: context.surface().acts_for_model(),
             exposed: context.exposed(),
@@ -1185,6 +1205,13 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
         .map_err(|error| settings_error(&error, &context))?;
     check_run_plugins_in_product(&params.settings, &context).await?;
     check_run_extractor_known(settings.resolved(), &context).await?;
+    let prepared = prepare_recording(
+        recording_mode,
+        recording_bytes,
+        settings.resolved(),
+        &context,
+    )
+    .await?;
     let timeout = given_timeout.unwrap_or_else(|| settings.resolved().get(&TIMEOUT_RUN));
     let started = context
         .runs()
@@ -1208,15 +1235,18 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
         .await
         .map_err(start_error)?;
     let started = match started {
-        Started::New(run) => RunStarted {
-            run_id: run.identity.id().clone(),
-            started_as: StartedAs::New,
-            lifecycle: goodfetch_protocol::run::Lifecycle::Running,
-            needs: Product::Collie,
-        },
+        Started::New(run) => {
+            prepared.attach(&context, run.identity.id(), Some(run.state.clone()));
+            RunStarted {
+                run_id: run.identity.id().clone(),
+                started_as: StartedAs::New,
+                lifecycle: goodfetch_protocol::run::Lifecycle::Running,
+                needs: Product::Collie,
+            }
+        }
         // The resumed Run counts its timeout on a fresh clock (ADR 0102).
         Started::Interrupted(run_id) => {
-            resume_run(
+            let started = resume_run(
                 &context,
                 run_id,
                 None,
@@ -1225,12 +1255,140 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
                 true,
                 params.accept_plugin_change,
             )
-            .await?
+            .await?;
+            let state = context
+                .runs()
+                .live(started.run_id.clone())
+                .await
+                .ok()
+                .map(|live| live.state.clone());
+            prepared.attach(&context, &started.run_id, state);
+            started
         }
         Started::Ended(ended) => ended,
     };
     limits.give(&started, &context).await?;
     Ok(started)
+}
+
+struct PreparedRecording {
+    replayed: Option<crate::response_recording::Replayed>,
+    record_path: Option<String>,
+    software: String,
+}
+
+async fn restore_recording(
+    run: &crate::runs::RunParts,
+    settings: &crate::settings::Resolved,
+    context: &CallContext,
+) -> Result<(), CallError> {
+    let inputs_json: Option<String> = run
+        .state
+        .read(|connection| {
+            use rusqlite::OptionalExtension as _;
+            connection
+                .prepare_cached("SELECT inputs FROM run")?
+                .query_row([], |row| row.get(0))
+                .optional()
+        })
+        .await
+        .ok()
+        .flatten();
+    let Some(inputs_json) = inputs_json else {
+        return Ok(());
+    };
+    let Ok(inputs) = serde_json::from_str::<BTreeMap<StartInput, Value>>(&inputs_json) else {
+        return Ok(());
+    };
+    let Some(recording_val) = inputs.get(&StartInput::Recording) else {
+        return Ok(());
+    };
+    let Ok(recording) = serde_json::from_value::<Recording>(recording_val.clone()) else {
+        return Ok(());
+    };
+    let prepared = prepare_recording(Some(recording), None, settings, context).await?;
+    prepared.attach(context, run.identity.id(), Some(run.state.clone()));
+    Ok(())
+}
+
+async fn prepare_recording(
+    recording: Option<Recording>,
+    recording_bytes: Option<String>,
+    settings: &crate::settings::Resolved,
+    context: &CallContext,
+) -> Result<PreparedRecording, CallError> {
+    let replayed = match recording.as_ref() {
+        Some(recording) if recording.mode == RecordingMode::Replay => {
+            if let Some(encoded) = recording_bytes {
+                let bytes = data_encoding::BASE64
+                    .decode(encoded.as_bytes())
+                    .map_err(|error| {
+                        crate::response_recording::recording_invalid_error(
+                            &recording.path,
+                            format!("invalid base64 recording bytes: {error}"),
+                        )
+                    })?;
+                Some(
+                    context
+                        .engine()
+                        .open_replay_bytes(&recording.path, bytes::Bytes::from(bytes), settings)
+                        .await?,
+                )
+            } else {
+                Some(
+                    context
+                        .engine()
+                        .open_replay(&recording.path, settings)
+                        .await?,
+                )
+            }
+        }
+        _ => None,
+    };
+    let record_path = recording
+        .filter(|recording| recording.mode == RecordingMode::Record)
+        .map(|recording| recording.path);
+    let software = format!(
+        "{} {}",
+        context.identity().product.name(),
+        context.identity().product_version
+    );
+    Ok(PreparedRecording {
+        replayed,
+        record_path,
+        software,
+    })
+}
+
+impl PreparedRecording {
+    fn attach(
+        self,
+        context: &CallContext,
+        run_id: &RunId,
+        state: Option<crate::run_state::RunState>,
+    ) {
+        if let Some(replayed) = self.replayed {
+            context
+                .engine()
+                .recordings()
+                .attach(run_id.clone(), replayed);
+        } else if let Some(path) = self.record_path {
+            let recorder = context.engine().new_recorder(
+                path,
+                run_id.clone(),
+                self.software,
+                false,
+                context.daemon().is_none(),
+            );
+            if let Some(state) = state {
+                recorder.attach_run_state(state);
+            }
+            context
+                .engine()
+                .recordings()
+                .attach_recorder(run_id.clone(), recorder);
+        }
+    }
 }
 
 /// A Collie Run's inputs, which a start naming it again gives unchanged
@@ -1401,7 +1559,7 @@ async fn resume(params: RunResumeParams, context: CallContext) -> Result<RunStar
             project: params.project,
             recipe: None,
             settings: run_layer(&params.settings, &context)?,
-            origin: Some(RunOrigin::Settings),
+            origin: Some(run_origin(context.surface())),
             registered: context.registered_settings().clone(),
             acting_for_model: context.surface().acts_for_model(),
             exposed: context.exposed(),
@@ -1485,6 +1643,9 @@ pub async fn resume_run(
         Resumed::New {
             run, kind, needs, ..
         } => {
+            if !redeclared {
+                restore_recording(&run, settings.resolved(), context).await?;
+            }
             let identity = &run.identity;
             let started = RunStarted {
                 run_id: identity.id().clone(),

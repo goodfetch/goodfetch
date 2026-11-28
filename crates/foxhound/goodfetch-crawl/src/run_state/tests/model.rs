@@ -989,6 +989,7 @@ fn seed(page: usize) -> Seed {
         forefront: false,
         method: HttpMethod::get(),
         body: None,
+        headers: std::collections::BTreeMap::new(),
         key: None,
     })
 }
@@ -1256,8 +1257,14 @@ impl Subject {
             .expect("invariant: the crawl runs until the case ends");
         let asking = crawl.asking.clone();
         self.runtime
-            .block_on(crawl.asks(asking.seeds(seeds)))
-            .map(|answers| refused(&answers.expect("the model's seeds are valid")))
+            .block_on(crawl.asks(asking.seeds(seeds, None)))
+            .map(|answers| {
+                refused(
+                    &answers
+                        .expect("no attempt")
+                        .expect("the model's seeds are valid"),
+                )
+            })
     }
 
     /// The attempt at `index` enqueues `page`.
@@ -1279,6 +1286,7 @@ impl Subject {
                 forefront: false,
                 method: HttpMethod::get(),
                 body: None,
+                headers: std::collections::BTreeMap::new(),
                 key: None,
                 page_id: None,
             },
@@ -1424,9 +1432,11 @@ impl Subject {
         leased
             .into_iter()
             .map(|leased| {
-                let lease = crawl
-                    .leases
-                    .grant(&leased.crawl_request.id, leased.lease_epoch, LEASE);
+                let lease = crawl.leases.grant(
+                    crate::lease::request_ref(&leased.crawl_request),
+                    leased.lease_epoch,
+                    LEASE,
+                );
                 let page = page(&leased.crawl_request.url);
                 crawl.attempts.push(Running {
                     leased,

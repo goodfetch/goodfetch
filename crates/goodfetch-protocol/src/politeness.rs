@@ -12,7 +12,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::catalog::{Authority, Entries, ProtocolVersion, Setting, ValueKind};
+use crate::catalog::{
+    Authority, Entries, ProtocolVersion, Setting, SharedType, SharedTypeValue, ValueKind,
+};
 
 pub mod store;
 
@@ -97,6 +99,25 @@ pub const POLITENESS_PROXY_RATE: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+fn ten_minutes() -> Value {
+    serde_json::json!(600_000)
+}
+
+/// `politeness.degraded_max` (ADRs 0053 and 0086).
+pub const POLITENESS_DEGRADED_MAX: Setting = Setting {
+    name: "politeness.degraded_max",
+    description: "The longest an engine cut off from its Politeness store stays in degraded mode, admitting one request at a time per domain, before it stops admitting new requests until the store answers again: 10 minutes. Set in user configuration or an Operator policy only; a program's `settings` refuses it with `setting_not_applicable`, and `explainSettings` still shows it.",
+    kind: ValueKind::Duration,
+    default: ten_minutes,
+    clearable: false,
+    authority: Authority::Machine,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: Some("politeness_store"),
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// One Permit in the per-user Politeness file (ADR 0053): a request in
 /// flight under one key, such as a domain key, with the Run and run epoch
 /// that hold it, so an engine reclaims the Permits of a Run whose writer
@@ -126,6 +147,16 @@ pub struct PermitRow {
     pub taken_at: i64,
 }
 
+/// The Audit log kind of a Politeness or Site-preferences value that
+/// presses a site harder than its built-in default (ADRs 0086 and 0088),
+/// recorded once per run per key.
+pub const POLITENESS_WEAKENED: SharedTypeValue = SharedTypeValue {
+    shared_type: SharedType::AuditKind,
+    name: "politeness_weakened",
+    description: "A run set a Politeness or Site-preferences value that presses a site harder than its built-in default, or a `site_preferences.robots_txt_user_agent`, once per run per key, with the key, its value, its built-in default and the layer that set it (ADR 0086).",
+    arrived_in: ARRIVED_IN,
+};
+
 /// Every entry this module defines.
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
@@ -140,8 +171,9 @@ pub const ENTRIES: Entries = Entries {
         POLITENESS_DELEGATION,
         POLITENESS_PROXY_CONCURRENCY,
         POLITENESS_PROXY_RATE,
+        POLITENESS_DEGRADED_MAX,
         store::POLITENESS_STORE,
     ],
     hook_stages: &[],
-    shared_type_values: &[],
+    shared_type_values: &[POLITENESS_WEAKENED],
 };

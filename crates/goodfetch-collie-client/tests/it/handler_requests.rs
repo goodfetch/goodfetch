@@ -611,7 +611,7 @@ fn named_sdk_handler_streams_route_reject_duplicates_and_fail_unavailable_on_dro
 
             let mut beta = connection.extractor_requests("beta").unwrap();
             let mut pager = connection.notification_requests("pager").unwrap();
-            let mut vault = connection.secret_requests("vault").unwrap();
+            let mut vault = connection.secret_provider_requests("vault").unwrap();
             ready_tx.send(()).unwrap();
 
             let call10 = alpha.next().await.unwrap().unwrap();

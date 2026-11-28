@@ -27,8 +27,8 @@ use goodfetch_protocol::run::{
 };
 use goodfetch_protocol::settings::{ExplainedSetting, WeakenedSetting};
 use goodfetch_protocol::usage::{
-    BROWSER_TIME, MODEL_CALLS, MODEL_TOKENS, PAID_SOLVES, PLUGIN_CALLS, PLUGIN_STREAM_BYTES,
-    PLUGIN_STREAM_TIME, PLUGIN_TIME, PLUGIN_UNITS, PROXY_BYTES, REQUESTS,
+    BROWSER_TIME, CACHE_HITS, MODEL_CALLS, MODEL_TOKENS, PAID_SOLVES, PLUGIN_CALLS,
+    PLUGIN_STREAM_BYTES, PLUGIN_STREAM_TIME, PLUGIN_TIME, PLUGIN_UNITS, PROXY_BYTES, REQUESTS,
 };
 use rusqlite::{Connection, OptionalExtension as _};
 
@@ -72,6 +72,9 @@ pub(super) struct EndFacts {
     /// Why a `finished` Run's driver found its results short of its scope,
     /// if it did (ADRs 0093, 0118 and 0120).
     pub(super) finished: Vec<CompletenessReason>,
+    /// Set to `Some("replay")` when the Run used `cache.mode: replay`
+    /// (ADR 0046); `None` otherwise.
+    pub(super) cache_mode: Option<String>,
 }
 
 /// The report of a Run that ended as `ended` says, from its state on
@@ -150,6 +153,7 @@ impl EndFacts {
             plugins: None,
             warnings: Vec::new(),
             recording: None,
+            cache_mode: self.cache_mode.clone(),
             checkpoint: self.checkpoint.clone(),
             nothing_done: None,
             uncertain_effects: None,
@@ -302,6 +306,7 @@ pub(super) fn usage(
                 amount,
             }),
             (REQUESTS, None) => usage.requests = amount,
+            (CACHE_HITS, None) => usage.cache_hits = amount,
             (PAID_SOLVES, currency) => usage.paid_solves.push(UsageAmount { currency, amount }),
             (PAID_FETCH, currency) => usage.paid_fetches.push(UsageAmount { currency, amount }),
             // `plugins`, `plugin_units` and `plugin_streams` hold them.

@@ -116,8 +116,8 @@ pub use self::progress::{PartValue, PauseHeld, Progress, ProgressPart, TypedPart
 pub use self::reader::{RunFileOpener, RunReader};
 pub use self::reindex::{Reindexed, reindex};
 pub use self::report::{ReportPart, ReportWarnings};
-pub use self::send_window::RunSendWindow;
 pub(crate) use self::send_window::SendWindow;
+pub use self::send_window::{ActiveEffects, RunSendWindow};
 pub use self::writer::{Writer, test_writer};
 pub use crate::run_state::UnsupportedFolder;
 
@@ -187,6 +187,59 @@ const MACHINE_FILE: &str = "machine-id";
 /// How many commands wait for the registry before their senders wait.
 const COMMANDS: usize = 256;
 
+/// Facts passed to a [`RunEndObserver`] once a Run's end has been recorded,
+/// while its [`RunState`] writer is still open so durable per-Run tables (such
+/// as the Notification delivery ledger, ADR 0027) can commit before close.
+pub struct RunEndedContext<'a> {
+    /// The Run's assembled report.
+    pub report: &'a RunReport,
+    /// The Run's open state writer.
+    pub state: &'a RunState,
+    /// The engine's shared context (settings, clock, blocking pool).
+    pub engine: &'a EngineContext,
+    /// The Product running this engine.
+    pub product: Product,
+}
+
+/// Callback invoked once a Run's end is recorded and while its [`RunState`] is
+/// still open (ADR 0027).
+pub trait RunEndHandler: Send + Sync + 'static {
+    /// Whether this handler currently has active work (such as registered
+    /// webhook subscriptions) that needs the [`RunState`] writer to stay open
+    /// after the end record is written. Returning `false` lets Run close use a
+    /// single `write_last` transaction without advancing the journal position.
+    fn has_work(&self) -> Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
+        Box::pin(async { true })
+    }
+
+    /// Observes the ended Run.
+    fn on_run_end<'a>(
+        &'a self,
+        context: &'a RunEndedContext<'a>,
+    ) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
+}
+
+/// Newtype hiding dynamic dispatch for a [`RunEndHandler`] (STYLE.md).
+#[derive(Clone)]
+pub struct RunEndObserver(Arc<dyn RunEndHandler>);
+
+impl RunEndObserver {
+    /// Wraps `handler` as a [`RunEndObserver`].
+    pub fn new(handler: impl RunEndHandler) -> Self {
+        Self(Arc::new(handler))
+    }
+
+    /// Whether the underlying handler has work for a Run's end.
+    pub(crate) async fn has_work(&self) -> bool {
+        self.0.has_work().await
+    }
+
+    /// Invokes the underlying handler for `context`.
+    pub(crate) async fn on_run_end(&self, context: &RunEndedContext<'_>) {
+        self.0.on_run_end(context).await;
+    }
+}
+
 /// What the registry starts from.
 pub(crate) struct RunsSetup {
     /// What the engine gives its Runs: its home, clock and settings, and
@@ -246,6 +299,9 @@ pub(crate) struct RunsSetup {
     /// The switchable controls the composition registered, which each new
     /// Run reports when its settings switch one off.
     pub(crate) controls: Controls,
+    /// Observers notified once a Run's end is recorded, while its run state is
+    /// still open (ADR 0027).
+    pub(crate) run_end_observers: Vec<RunEndObserver>,
 }
 
 /// How a live action reaches the engine that owns a Run (ADR 0031).
@@ -1468,6 +1524,9 @@ pub struct Runs {
     /// What the engine gives its Runs.
     engine: EngineContext,
     connection: Option<ConnectionId>,
+    /// The Client of the Connection this handle serves, which answers `caller:`
+    /// Secret references for Runs started or resumed through it (ADR 0092).
+    caller: Option<crate::client::Client>,
     limits: Arc<Limits>,
     /// The Secret-provider driver, which each Run resolves through.
     secrets: Secrets,
@@ -1767,6 +1826,7 @@ impl Runs {
             commands,
             engine: setup.engine.clone(),
             connection: None,
+            caller: None,
             limits: Arc::new(limits),
             secrets: setup.secrets.clone(),
             clean_up: CleanUpRules::of(&setup),
@@ -1831,8 +1891,9 @@ impl Runs {
     /// The Secret-provider driver, and what a call outside any Run resolves
     /// through: the engine's providers, each bounded by `timeout.secret`'s
     /// default, its values masked. `signing_key.*` makes and reads keys
-    /// through them (ADR 0045).
-    pub(crate) fn outside_a_run(&self) -> (&Secrets, RunSecrets) {
+    /// through them (ADR 0045), and `sink.probe` resolves a Sink's
+    /// destination through them (ADR 0026).
+    pub fn outside_a_run(&self) -> (&Secrets, RunSecrets) {
         (&self.secrets, run_secrets(&self.secrets, None))
     }
 
@@ -1956,7 +2017,13 @@ impl Runs {
             .as_ref()
             .map(|settings| self.controls.switched_off(settings.resolved()))
             .unwrap_or_default();
-        if start.run_id.is_none() && switched.unchains() {
+        let needs_caller_id = self.caller.is_some()
+            && keys::layer_set_key_reference(start.settings.as_ref()).is_some_and(
+                |(reference, _)| {
+                    reference.provider() == goodfetch_protocol::secret_reference::Provider::Caller
+                },
+            );
+        if start.run_id.is_none() && (switched.unchains() || needs_caller_id) {
             let (answer, answered) = oneshot::channel();
             self.commands
                 .send(Command::GenerateId(answer))
@@ -1996,6 +2063,9 @@ impl Runs {
     /// [`Runs::start_chosen`] before its switched-off controls are reported.
     async fn start_reported(&self, start: Start) -> Result<Started, StartError> {
         let secrets = run_secrets(&self.secrets, start.settings.as_ref());
+        if let (Some(run_id), Some(client)) = (&start.run_id, &self.caller) {
+            secrets.answered_by(run_id.clone(), client.clone());
+        }
         // Only a reference a layer set resolves here: the default's item,
         // in the OS keychain or the encrypted local file, is the engine's
         // own, made when run state first wraps a data key with it (#617).
@@ -2025,7 +2095,13 @@ impl Runs {
             ))
             .await
             .map_err(|_| StartError::Stopped)?;
-        answered.await.map_err(|_| StartError::Stopped)?
+        let started = answered.await.map_err(|_| StartError::Stopped)??;
+        if let (Started::New(run), Some(client)) = (&started, &self.caller) {
+            run.keys
+                .secrets()
+                .answered_by(run.identity.id().clone(), client.clone());
+        }
+        Ok(started)
     }
 
     /// Lets the Run `run_id` finish, and answers its Run report once it
@@ -2348,6 +2424,9 @@ impl Runs {
     /// [`Runs::resume`] once its entries' chaining is set.
     async fn resume_unchained(&self, resume: Resume) -> Result<Resumed, RunError> {
         let secrets = run_secrets(&self.secrets, resume.settings.as_ref());
+        if let Some(client) = &self.caller {
+            secrets.answered_by(resume.run_id.clone(), client.clone());
+        }
         let unwrapped = self.unwrapped_key(&resume, &secrets).await?;
         let (stored, key) = match unwrapped {
             Some(Unwrapped { stored, key }) => (Some(stored), Some(key)),
@@ -2531,6 +2610,43 @@ impl Runs {
             .await
             .map_err(|error| KeepError::io(&error, "write the Export in the Run's folder"))?;
         Ok(KeptExport { sha256, size })
+    }
+
+    /// Packages the Run `run_id`'s `trace/` folder into a whole ZIP copy in
+    /// the Run's folder (`trace-copies/<sha256>`), or answers `None` when the
+    /// Run keeps no trace files yet (ADRs 0102, 0116 and 0122). While the Run
+    /// folder's filesystem is at the `critical` storage level, fails at once
+    /// before writing anything.
+    ///
+    /// # Errors
+    ///
+    /// `Storage` when the folder cannot take the file or is at `critical`;
+    /// `State` never.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future may leave a hidden temporary file beside the trace
+    /// copies, never a partial copy.
+    pub async fn keep_trace_copy(
+        &self,
+        run_id: RunId,
+    ) -> Result<Option<goodfetch_protocol::run_trace::RunTrace>, KeepError> {
+        let stopped = || KeepError::Storage {
+            reason: "other",
+            os_code: None,
+            message: "the engine's Runs have stopped".to_owned(),
+        };
+        let folder = self.folder(run_id.clone()).await.map_err(|_| stopped())?;
+        let (answer, answered) = oneshot::channel();
+        self.commands
+            .send(Command::Governor(answer))
+            .await
+            .map_err(|_| stopped())?;
+        let governor = answered.await.map_err(|_| stopped())?;
+        let owner = Arc::clone(&self.limits.owner);
+        owner
+            .blocking(move || build_trace_copy(&folder, &run_id, &governor))
+            .await
     }
 
     /// A reader of the committed state of the Run `run_id`, which never
@@ -2812,11 +2928,46 @@ impl Runs {
         editing.edit(work).await
     }
 
+    /// Runs `work` in one transaction of the ended Run `run_id`'s state,
+    /// under its writer lock and a new run epoch, keeping its kept Exports
+    /// intact: for post-Run delivery bookkeeping such as removing retried
+    /// dead letters (ADR 0026).
+    ///
+    /// # Errors
+    ///
+    /// As [`Runs::edit`].
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future may leave `work` committed.
+    pub async fn update_ended<T, F>(&self, run_id: RunId, work: F) -> Result<T, RunError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&rusqlite::Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let (answer, answered) = oneshot::channel();
+        self.commands
+            .send(Command::Edit(run_id, answer))
+            .await
+            .map_err(|_| RunError::Stopped)?;
+        let editing = answered.await.map_err(|_| RunError::Stopped)??;
+        editing.update(work).await
+    }
+
     /// The same Runs, each Run started through them belonging to the
     /// Daemon's Connection `connection`.
     pub(crate) fn on_connection(&self, connection: ConnectionId) -> Self {
         Self {
             connection: Some(connection),
+            ..self.clone()
+        }
+    }
+
+    /// The same Runs, each Run started or resumed through them resolving
+    /// `caller:` Secret references through `client` (ADR 0092).
+    pub(crate) fn for_client(&self, client: crate::client::Client) -> Self {
+        Self {
+            caller: Some(client),
             ..self.clone()
         }
     }
@@ -4747,6 +4898,7 @@ impl Registry {
                 .expect("invariant: the registry runs while a handle sends to it"),
             engine: self.setup.engine.clone(),
             connection,
+            caller: None,
             limits: Arc::clone(&self.limits),
             secrets: self.setup.secrets.clone(),
             clean_up: CleanUpRules::of(&self.setup),
@@ -4841,6 +4993,9 @@ impl Registry {
             last_checkpoint: live.checkpoint.clone(),
             parts: self.setup.report_parts.clone(),
             governor: self.setup.governor.clone(),
+            run_end_observers: self.setup.run_end_observers.clone(),
+            engine: self.setup.engine.clone(),
+            product: self.setup.product,
         };
         let recording = Recording {
             index: self.setup.engine.run_index().clone(),
@@ -5605,6 +5760,13 @@ struct Closing {
     parts: Vec<Arc<dyn ReportPart>>,
     /// What reads the filesystem of a stop its run file could not record.
     governor: Governor,
+    /// Observers notified once the Run's end is recorded, while its run state
+    /// is still open (ADR 0027).
+    run_end_observers: Vec<RunEndObserver>,
+    /// Shared engine context handed to `run_end_observers`.
+    engine: EngineContext,
+    /// Product running this engine.
+    product: Product,
 }
 
 impl Closing {
@@ -5635,6 +5797,9 @@ impl Closing {
             last_checkpoint,
             parts,
             governor,
+            run_end_observers,
+            engine,
+            product,
         } = self;
         if let End::Stopped(reason) = &end {
             // Kept, unless one was asked before, as what a call in flight
@@ -5666,6 +5831,7 @@ impl Closing {
             limits,
             error,
             finished,
+            cache_mode: replay_cache_mode(&run.identity),
         };
         let state = run.state.clone();
         let (run_id, folder) = (run.identity.id().clone(), run.identity.folder().to_owned());
@@ -5674,14 +5840,17 @@ impl Closing {
         let mask = run.shared.keys.secrets().mask().clone();
         drop(run);
         let bare = report::masked(facts.bare(), mask.masks());
-        let ended = state
-            .write_last(move |connection| {
-                let report =
-                    report::masked(report::assemble(connection, &facts, &parts)?, mask.masks());
-                write_end(connection, &report)?;
-                Ok(report)
-            })
-            .await;
+        let ended = write_end_and_notify(
+            &state,
+            facts,
+            parts,
+            mask,
+            &run_end_observers,
+            &engine,
+            product,
+            &run_id,
+        )
+        .await;
         let written = ended.is_ok();
         // A report its run file holds, or the bare one, the only one there is.
         let (mut report, kept): (_, fn(Box<RunReport>) -> Ended) = match ended {
@@ -5703,30 +5872,106 @@ impl Closing {
         if let Some(to) = checkpoint_to
             && written
         {
-            let taking = Taking {
+            maybe_take_end_checkpoint(
+                &mut report,
+                to,
                 run_id,
-                destination: to.destination,
-                vfs: to.vfs,
-                nonce: to.nonce,
-                clock,
-                events: to.events,
-                tasks: Arc::clone(&writer),
                 folder,
-                governor: to.governor,
-                sealing: None,
-            };
-            match taking.take(Some(state.epoch())).await {
-                Ok(checkpoint) => report.checkpoint = Some(checkpoint),
-                Err(error) => {
-                    tracing::warn!(%error, "the stopping Run's Checkpoint was not written; its run file resumes it");
-                }
-            }
+                clock,
+                &writer,
+                state.epoch(),
+            )
+            .await;
         }
         drop(state);
         writer.wait().await;
         drop(lock);
         kept(Box::new(report))
     }
+}
+
+async fn maybe_take_end_checkpoint(
+    report: &mut RunReport,
+    to: CheckpointTo,
+    run_id: RunId,
+    folder: PathBuf,
+    clock: Clock,
+    writer: &Arc<TaskOwner>,
+    epoch: u64,
+) {
+    let taking = Taking {
+        run_id,
+        destination: to.destination,
+        vfs: to.vfs,
+        nonce: to.nonce,
+        clock,
+        events: to.events,
+        tasks: Arc::clone(writer),
+        folder,
+        governor: to.governor,
+        sealing: None,
+    };
+    match taking.take(Some(epoch)).await {
+        Ok(checkpoint) => report.checkpoint = Some(checkpoint),
+        Err(error) => {
+            tracing::warn!(%error, "the stopping Run's Checkpoint was not written; its run file resumes it");
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper splitting `end()` so run-end observation stays readable"
+)]
+async fn write_end_and_notify(
+    state: &RunState,
+    facts: EndFacts,
+    parts: Vec<Arc<dyn ReportPart>>,
+    mask: crate::mask::Mask,
+    observers: &[RunEndObserver],
+    engine: &EngineContext,
+    product: Product,
+    run_id: &RunId,
+) -> Result<RunReport, RunStateError> {
+    let mut active_observers = Vec::new();
+    for observer in observers {
+        if observer.has_work().await {
+            active_observers.push(observer);
+        }
+    }
+    if active_observers.is_empty() {
+        return state
+            .write_last(move |connection| {
+                let report =
+                    report::masked(report::assemble(connection, &facts, &parts)?, mask.masks());
+                write_end(connection, &report)?;
+                Ok(report)
+            })
+            .await;
+    }
+    let written = state
+        .write(move |connection| {
+            let report =
+                report::masked(report::assemble(connection, &facts, &parts)?, mask.masks());
+            write_end(connection, &report)?;
+            Ok(report)
+        })
+        .await;
+    if let Ok(ref report) = written {
+        let context = RunEndedContext {
+            report,
+            state,
+            engine,
+            product,
+        };
+        for observer in active_observers {
+            observer.on_run_end(&context).await;
+        }
+    }
+    if let Err(error) = state.write_last(|_| Ok(())).await {
+        tracing::warn!(%error, run_id = %run_id, "the Run's state writer did not close cleanly after run-end observers");
+    }
+    written
 }
 
 mod beside;
@@ -5835,4 +6080,131 @@ fn holder_gone(folder: &Path, epoch: u64) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// Returns `Some("replay")` when the Run ran under `cache.mode: replay`
+/// (ADR 0046, issue 803); `None` otherwise.
+fn replay_cache_mode(identity: &RunIdentity) -> Option<String> {
+    identity
+        .settings()
+        .and_then(|settings| {
+            goodfetch_protocol::response_cache::CacheMode::parse(
+                settings
+                    .resolved()
+                    .get(&goodfetch_protocol::response_cache::CACHE_MODE),
+            )
+        })
+        .filter(|mode| *mode == goodfetch_protocol::response_cache::CacheMode::Replay)
+        .map(|mode| mode.as_str().to_owned())
+}
+
+/// Collects every regular file under `dir`, returning `(relative_posix_path, path)` sorted.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs on the Runs TaskOwner blocking policy"
+)]
+fn collect_trace_files(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            collect_trace_files(root, &path, out)?;
+        } else if file_type.is_file() {
+            let relative = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            out.push((relative, path));
+        }
+    }
+    Ok(())
+}
+
+/// Packages `<folder>/trace/` into a deterministic ZIP stored atomically under
+/// `<folder>/trace-copies/<sha256>`, or returns `Ok(None)` when no trace files exist.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs on the Runs TaskOwner blocking policy"
+)]
+fn build_trace_copy(
+    folder: &Path,
+    run_id: &RunId,
+    governor: &Governor,
+) -> Result<Option<goodfetch_protocol::run_trace::RunTrace>, KeepError> {
+    use std::io::{Cursor, Write as _};
+
+    let trace_dir = folder.join("trace");
+    let mut files = Vec::new();
+    collect_trace_files(&trace_dir, &trace_dir, &mut files)
+        .map_err(|error| KeepError::io(&error, "read the Run trace folder"))?;
+    if files.is_empty() {
+        return Ok(None);
+    }
+    if governor
+        .storage_at(folder)
+        .is_some_and(|filesystem| filesystem.is_critical())
+    {
+        return Err(KeepError::Storage {
+            reason: "storage_full",
+            os_code: None,
+            message: format!(
+                "the filesystem of `{}` is at the critical storage level",
+                folder.display()
+            ),
+        });
+    }
+    files.sort_by(|(left, _), (right, _)| left.cmp(right));
+    let mut buffer = Cursor::new(Vec::new());
+    {
+        let mut archive = zip::ZipWriter::new(&mut buffer);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .last_modified_time(zip::DateTime::default());
+        for (name, path) in files {
+            let bytes = std::fs::read(&path)
+                .map_err(|error| KeepError::io(&error, "read a Run trace file"))?;
+            archive
+                .start_file(name, options)
+                .map_err(|error| KeepError::Storage {
+                    reason: "other",
+                    os_code: None,
+                    message: format!("could not write the Run trace archive: {error}"),
+                })?;
+            archive
+                .write_all(&bytes)
+                .map_err(|error| KeepError::io(&error, "write the Run trace archive"))?;
+        }
+        archive.finish().map_err(|error| KeepError::Storage {
+            reason: "other",
+            os_code: None,
+            message: format!("could not finish the Run trace archive: {error}"),
+        })?;
+    }
+    let bytes = buffer.into_inner();
+    let mut cursor = Cursor::new(bytes);
+    let (digest, size) = run_files::store_trace(folder, &mut cursor)
+        .map_err(|error| KeepError::io(&error, "write the Run trace copy in the Run's folder"))?;
+    let location = run_files::trace_copy_file(folder, &digest)
+        .expect("invariant: store_trace returns a lowercase hex SHA-256")
+        .display()
+        .to_string();
+    Ok(Some(goodfetch_protocol::run_trace::RunTrace {
+        run_id: run_id.clone(),
+        location,
+        size,
+        digest,
+    }))
 }

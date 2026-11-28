@@ -47,9 +47,9 @@ use goodfetch_protocol::secrets::placeholders::{BoundPlaceholder, SECRETS_PLACEH
 use goodfetch_protocol::secrets::{
     KEY_REFERENCE_IN_FILE, KEY_REFERENCE_IN_KEYCHAIN, RUN_STATE_KEY_REFERENCE,
     SECRET_DOMAIN_NOT_ALLOWED, SECRET_INPUT_REFUSED, SECRET_UNAVAILABLE, SECRET_UNBOUND,
-    SECRETS_RESOLVE_EACH_USE, SecretDomainNotAllowedDetails, SecretFailure,
-    SecretInputRefusedDetails, SecretInputRefusedReason, SecretUnavailableDetails,
-    SecretUnboundDetails, TIMEOUT_SECRET,
+    SECRETS_RESOLVE, SECRETS_RESOLVE_EACH_USE, SecretDomainNotAllowedDetails, SecretFailure,
+    SecretInputRefusedDetails, SecretInputRefusedReason, SecretResolved, SecretUnavailableDetails,
+    SecretUnboundDetails, SecretsResolveParams, TIMEOUT_SECRET,
 };
 use goodfetch_protocol::security::SECURITY_REDACTION;
 use goodfetch_protocol::settings::SettingsLayer;
@@ -62,6 +62,7 @@ pub use keychain::Keychain;
 
 use crate::audit::{AuditError, AuditLog, Origin};
 use crate::call_error::CallError;
+use crate::client::{Client, ClientRequestError};
 use crate::clock::Clock;
 use crate::entropy::Entropy;
 use crate::home::Home;
@@ -799,6 +800,7 @@ impl Secrets {
             values: tokio::sync::Mutex::default(),
             each_use,
             plugin_provider: std::sync::OnceLock::new(),
+            caller: std::sync::OnceLock::new(),
         }))
     }
 }
@@ -886,11 +888,28 @@ struct ForRun {
     /// The Run's process-Plugin Secret provider (`plugin:<scheme>:<rest>`),
     /// set once when the Run opens (ADR 0033).
     plugin_provider: std::sync::OnceLock<Arc<dyn SecretProvider>>,
+    /// The Run and the Client of the Connection that opened it, which
+    /// alone answers its `caller:` references (ADR 0092); none until it is
+    /// opened from one.
+    caller: std::sync::OnceLock<(RunId, Client)>,
 }
 
 /// A value a Run resolved once for a reference and placeholder, or the
 /// resolution of it in flight, which its later uses wait for.
 type Reused = Arc<tokio::sync::OnceCell<SecretString>>;
+
+/// The option that answers `caller:` references in each language, which a
+/// `resolver_failed`'s fix names (ADR 0092).
+const RESOLVER_OPTION: &str = "`resolveSecret` in `connect()` (`resolve_secret` in Python, `ConnectOptions::resolve_secret()` and `gf.secret_requests()` in Rust)";
+
+/// The fix of a `caller:` reference whose resolver gave no answer within
+/// `timeout`, its `timeout.secret`.
+fn silent(reference: &SecretReference, timeout: Duration) -> String {
+    format!(
+        "The program's {RESOLVER_OPTION} gave no answer for `{reference}` within `timeout.secret` ({} ms); make it answer sooner, or raise `timeout.secret`.",
+        timeout.as_millis()
+    )
+}
 
 impl std::fmt::Debug for RunSecrets {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -942,7 +961,15 @@ impl RunSecrets {
             values: tokio::sync::Mutex::default(),
             each_use: self.0.each_use.clone(),
             plugin_provider: std::sync::OnceLock::new(),
+            caller: std::sync::OnceLock::new(),
         }))
+    }
+
+    /// Makes `client`, of the Connection that opened the Run `run_id`, the
+    /// one Client asked for the Run's `caller:` references; a Run already
+    /// answered by its opener keeps it.
+    pub fn answered_by(&self, run_id: RunId, client: Client) {
+        let _ = self.0.caller.set((run_id, client));
     }
 
     /// The value `reference` points to for `purpose`: refused for a domain
@@ -1034,6 +1061,12 @@ impl RunSecrets {
             failure,
             fix,
         };
+        if reference.provider() == Provider::Caller {
+            return self
+                .ask_caller(reference, purpose)
+                .await
+                .map_err(|fix| unavailable(SecretFailure::ResolverFailed, fix));
+        }
         let scheme = reference.provider().as_str();
         let provider: Arc<dyn SecretProvider> = if reference.provider() == Provider::Plugin {
             match self.0.plugin_provider.get() {
@@ -1095,6 +1128,70 @@ impl RunSecrets {
                     return Err(unavailable(failure, fix));
                 }
             }
+        }
+    }
+
+    /// The value of the `caller:` reference `reference`, asked now with
+    /// `secrets.resolve` of the Client of the Connection that opened the
+    /// Run, and of no other, within `timeout.secret`: a request left
+    /// unanswered is cancelled. Nothing the program sent when its resolver
+    /// failed, its message or its code, is repeated, as it may hold the
+    /// value.
+    ///
+    /// # Errors
+    ///
+    /// The fix of a `resolver_failed`: no Client answers the Run, it has no
+    /// `resolveSecret`, its resolver failed, gave something that is no
+    /// value, or no answer in time, or its Connection ended.
+    async fn ask_caller(
+        &self,
+        reference: &SecretReference,
+        purpose: &Purpose<'_>,
+    ) -> Result<SecretString, String> {
+        let Some((run_id, client)) = self.0.caller.get() else {
+            return Err(format!(
+                "No program's Connection opened this Run to answer `caller:` references; start it from a program that passes {RESOLVER_OPTION}, or use another reference."
+            ));
+        };
+        let params = SecretsResolveParams {
+            name: reference.rest().to_owned(),
+            run_id: run_id.clone(),
+            domain: purpose.domain.map(str::to_owned),
+        };
+        let gone = || {
+            format!(
+                "The program that opened the Run left before its {RESOLVER_OPTION} answered; keep its Connection open while the Run uses `{reference}`."
+            )
+        };
+        let clock = self.0.secrets.0.clock;
+        let deadline = clock.now() + self.0.timeout;
+        let mut sent = tokio::select! {
+            sent = client.send::<SecretResolved>(&SECRETS_RESOLVE, &params) => sent.map_err(|_| gone())?,
+            () = clock.sleep_until(deadline) => return Err(silent(reference, self.0.timeout)),
+        };
+        let answer = tokio::select! {
+            answer = sent.answer() => answer,
+            () = clock.sleep_until(deadline) => {
+                sent.cancel().await;
+                return Err(silent(reference, self.0.timeout));
+            }
+        };
+        match answer {
+            Ok(SecretResolved { value }) => Ok(SecretString::from(value)),
+            Err(ClientRequestError::Gone) => Err(gone()),
+            Err(ClientRequestError::Failed { code, .. })
+                if code == ProtocolFailure::MethodNotFound.name() =>
+            {
+                Err(format!(
+                    "The program that opened the Run has no resolver; pass {RESOLVER_OPTION}, answering `{reference}`."
+                ))
+            }
+            Err(ClientRequestError::Failed { .. }) => Err(format!(
+                "The program's {RESOLVER_OPTION} failed for `{reference}`; make it answer that name."
+            )),
+            Err(ClientRequestError::Malformed(_)) => Err(format!(
+                "The program's {RESOLVER_OPTION} answered `{reference}` with no text value; make it return the value as a string."
+            )),
         }
     }
 

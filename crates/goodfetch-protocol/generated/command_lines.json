@@ -157,6 +157,10 @@
         "name": "daemon"
       },
       {
+        "commands": [],
+        "name": "mcp"
+      },
+      {
         "commands": [
           {
             "commands": [],
@@ -259,6 +263,19 @@
           }
         ],
         "name": "events"
+      },
+      {
+        "commands": [
+          {
+            "commands": [],
+            "name": "subscribe"
+          },
+          {
+            "commands": [],
+            "name": "unsubscribe"
+          }
+        ],
+        "name": "notification"
       },
       {
         "commands": [
@@ -651,6 +668,10 @@
         "name": "daemon"
       },
       {
+        "commands": [],
+        "name": "mcp"
+      },
+      {
         "commands": [
           {
             "commands": [],
@@ -753,6 +774,19 @@
           }
         ],
         "name": "events"
+      },
+      {
+        "commands": [
+          {
+            "commands": [],
+            "name": "subscribe"
+          },
+          {
+            "commands": [],
+            "name": "unsubscribe"
+          }
+        ],
+        "name": "notification"
       },
       {
         "commands": [
@@ -1057,6 +1091,23 @@
           }
         ],
         "name": "dataset"
+      },
+      {
+        "commands": [
+          {
+            "commands": [],
+            "name": "probe"
+          },
+          {
+            "commands": [],
+            "name": "list"
+          },
+          {
+            "commands": [],
+            "name": "deliver"
+          }
+        ],
+        "name": "sink"
       },
       {
         "commands": [

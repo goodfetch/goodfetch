@@ -278,6 +278,7 @@ fn the_registry_lists_every_format_under_its_rule() {
             ("plugin-manifest", Rule::Default),
             ("plugin-lockfile", Rule::Default),
             ("notification-payload", Rule::FrozenMajor),
+            ("warc", Rule::Default),
             ("published-catalog", Rule::Default),
         ]
     );

@@ -585,7 +585,7 @@ fn rust_handler_event_stream_is_executor_free() {
             let collie = Collie::connect(options).await.unwrap();
             let mut ext = collie.extractor_requests("exec_free_ext").unwrap();
             let _notif = collie.notification_requests("exec_free_notif").unwrap();
-            let _secret = collie.secret_requests("exec_free_secret").unwrap();
+            let _secret = collie.secret_provider_requests("exec_free_secret").unwrap();
             let run = collie.start().await.unwrap();
             run.finish().await.unwrap();
             collie.close().await.unwrap();

@@ -53,11 +53,13 @@ use crate::plugin_provenance::AttestationTrustRoot;
 use crate::plugin_shim::PluginShim;
 use crate::politeness::{PolitenessOptions, PolitenessTables};
 use crate::product::Identity;
+use crate::response_recording::Recordings;
 use crate::rpc::{self, Access, Dispatch};
 use crate::run_state::install::InstallDatabase;
 use crate::run_state::{RunStateOptions, RunStateTables};
 use crate::runs::{
-    CleanUpVersions, Driving, PanicStop, ProgressPart, ReportPart, Runs, RunsSetup, SendWindow,
+    CleanUpVersions, Driving, PanicStop, ProgressPart, ReportPart, RunEndObserver, Runs, RunsSetup,
+    SendWindow,
 };
 use crate::sandbox_probe::{self, SandboxProbe};
 use crate::secrets::{self, Carried, DriverSlot, Keychain, ProviderFactory, Secrets};
@@ -91,6 +93,7 @@ pub struct Engine {
     secret_providers: Vec<(Provider, ProviderFactory)>,
     user_stores: Vec<&'static UserStoreKind>,
     controls: Controls,
+    run_end_observers: Vec<RunEndObserver>,
     events: EventsOptions,
     metrics: Metrics,
     system: Option<System>,
@@ -157,6 +160,7 @@ impl Engine {
             secret_providers: composition.secret_providers(),
             user_stores: composition.user_stores(),
             controls: composition.controls(),
+            run_end_observers: composition.run_end_observers(),
             events: EventsOptions::default(),
             metrics,
             system: None,
@@ -369,6 +373,12 @@ impl Engine {
     /// loop stopped waiting for a panic, as it stopped: then
     /// [`DaemonEnd::Panicked`], which exits 1 like any other such panic
     /// (ADR 0148). A handover keeps its end, the next Daemon serving on.
+    fn run_tables(&self) -> Vec<RunStateTables> {
+        let mut tables = self.tables.clone();
+        tables.push(crate::response_recording::TABLES);
+        tables
+    }
+
     fn late_panic(&self, owner: &TaskOwner, ended: DaemonEnd) -> DaemonEnd {
         match ended {
             DaemonEnd::Idle
@@ -461,7 +471,77 @@ impl Engine {
             (self.metrics.counted_work().clone(), &governor),
             &self.user_stores,
         );
-        let needs_you = NeedsYou::start(
+        let needs_you =
+            self.start_needs_you(&dependencies, &governor, &stores, &settings, &events, owner);
+        let forwarder = Arc::new(ToOwner {
+            home: dependencies.home.clone(),
+            version: self.identity().product_version.clone(),
+            clock: dependencies.clock,
+            settings: settings.clone(),
+        });
+        let daemon = self.to_the_daemon(reached_at.as_ref(), &forwarder);
+        let mut report_parts = self.report_parts.clone();
+        report_parts.push(Arc::new(RecordingReportPart(stores.recordings().clone())));
+        let (context, secrets) = self.engine_context(
+            &mut dependencies,
+            settings,
+            (needs_you, sandbox_probe, stores, daemon),
+            owner,
+        );
+        let run_state = match &install {
+            Some(install) => RunStateOptions {
+                vfs: Some(install.vfs().to_owned()),
+                ..dependencies.run_state
+            },
+            None => dependencies.run_state,
+        };
+        let runs = Runs::start_registry(
+            RunsSetup {
+                engine: context.clone(),
+                secrets,
+                product: self.identity().product,
+                reached_at,
+                forwarder,
+                version: self.identity().product_version.clone(),
+                location: dependencies.run_state_location,
+                run_state,
+                install: install.map(Arc::new),
+                tables: self.run_tables(),
+                driving: self.driving.clone(),
+                report_parts,
+                progress_parts: self.progress_parts.clone(),
+                clean_up: self.clean_up.clone(),
+                send_window: self.send_window.clone(),
+                gates: self.gates.clone(),
+                politeness: dependencies.politeness,
+                politeness_tables: self.politeness_tables.clone(),
+                entropy: dependencies.entropy,
+                events: events.clone(),
+                metrics: self.metrics.clone(),
+                governor,
+                controls: self.controls.clone(),
+                run_end_observers: self.run_end_observers.clone(),
+                masks: self.dispatch.masks.clone(),
+            },
+            Box::pin(write_managed(
+                context.clone(),
+                self.identity().product_version.clone(),
+            )),
+            owner,
+        );
+        (runs, events, context)
+    }
+
+    fn start_needs_you(
+        &self,
+        dependencies: &Dependencies,
+        governor: &Governor,
+        stores: &Stores,
+        settings: &Settings,
+        events: &Events,
+        owner: &TaskOwner,
+    ) -> NeedsYou {
+        NeedsYou::start(
             &self.needs_you_sources,
             SourceContext {
                 clock: dependencies.clock,
@@ -474,60 +554,7 @@ impl Engine {
             },
             events.clone(),
             owner,
-        );
-        let forwarder = Arc::new(ToOwner {
-            home: dependencies.home.clone(),
-            version: self.identity().product_version.clone(),
-            clock: dependencies.clock,
-            settings: settings.clone(),
-        });
-        let daemon = self.to_the_daemon(reached_at.as_ref(), &forwarder);
-        let (context, secrets) = self.engine_context(
-            &mut dependencies,
-            settings,
-            (needs_you, sandbox_probe, stores, daemon),
-            owner,
-        );
-        let runs = Runs::start_registry(
-            RunsSetup {
-                engine: context.clone(),
-                secrets,
-                product: self.identity().product,
-                reached_at,
-                forwarder,
-                version: self.identity().product_version.clone(),
-                location: dependencies.run_state_location,
-                run_state: match &install {
-                    Some(install) => RunStateOptions {
-                        vfs: Some(install.vfs().to_owned()),
-                        ..dependencies.run_state
-                    },
-                    None => dependencies.run_state,
-                },
-                install: install.map(Arc::new),
-                tables: self.tables.clone(),
-                driving: self.driving.clone(),
-                report_parts: self.report_parts.clone(),
-                progress_parts: self.progress_parts.clone(),
-                clean_up: self.clean_up.clone(),
-                send_window: self.send_window.clone(),
-                gates: self.gates.clone(),
-                politeness: dependencies.politeness,
-                politeness_tables: self.politeness_tables.clone(),
-                entropy: dependencies.entropy,
-                events: events.clone(),
-                metrics: self.metrics.clone(),
-                governor,
-                controls: self.controls.clone(),
-                masks: self.dispatch.masks.clone(),
-            },
-            Box::pin(write_managed(
-                context.clone(),
-                self.identity().product_version.clone(),
-            )),
-            owner,
-        );
-        (runs, events, context)
+        )
     }
 
     /// What sends the calls the major's Daemon keeps to it, through the
@@ -602,6 +629,7 @@ impl Engine {
                     .plugin_shim
                     .clone()
                     .with_environment(&dependencies.environment),
+                masks: self.dispatch.masks.clone(),
             },
         );
         let secrets = Secrets::new(
@@ -1101,6 +1129,20 @@ async fn accept_private_connections(
             }
             its_owner.stop().await;
         });
+    }
+}
+
+/// Adds the Run's Response recording summary to its report when it ends
+/// (ADR 0105).
+struct RecordingReportPart(Recordings);
+
+impl ReportPart for RecordingReportPart {
+    fn fill(
+        &self,
+        connection: &rusqlite::Connection,
+        report: &mut goodfetch_protocol::run::RunReport,
+    ) -> rusqlite::Result<()> {
+        self.0.apply_to_report(connection, report)
     }
 }
 

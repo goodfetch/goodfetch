@@ -6,7 +6,7 @@
 
 use goodfetch_collie_client::{
     ClientConnection, Connection, Error, EventStream, HandlerCall, HandlerlessStart, Query,
-    RawCall, RunView, Schedules, Start,
+    RawCall, RunView, Schedules, SecretRequest, Start,
 };
 use goodfetch_protocol::run::{CatalogTarget, RunId};
 use goodfetch_protocol::settings::{ConfigExplainParams, SettingsExplanation};
@@ -273,6 +273,18 @@ impl Collie {
         self.linked.connection().schedules()
     }
 
+    /// The engine's `secrets.resolve` requests for `caller:<name>` Secret
+    /// references opened by Runs on this connection (ADRs 0092 and 0104).
+    ///
+    /// # Errors
+    ///
+    /// `setting_invalid` when [`ConnectOptions::resolve_secret`] was not
+    /// declared or when another `secret_requests()` stream is already active,
+    /// and `closed` once the connection is closed.
+    pub fn secret_requests(&self) -> Result<EventStream<SecretRequest>, Error> {
+        self.linked.connection().secret_requests()
+    }
+
     /// Shows each setting's effective value, the layer that set it and the
     /// layer that locked it, from the built-in defaults, the Operator
     /// policy, user configuration, the project configuration given and the
@@ -332,8 +344,8 @@ impl Collie {
     ///
     /// `setting_invalid` when `name` was not declared or another stream is
     /// open for `name`, and `closed` once the connection is closed.
-    pub fn secret_requests(&self, name: &str) -> Result<EventStream<HandlerCall>, Error> {
-        self.linked.connection().secret_requests(name)
+    pub fn secret_provider_requests(&self, name: &str) -> Result<EventStream<HandlerCall>, Error> {
+        self.linked.connection().secret_provider_requests(name)
     }
 
     /// Closes the connection for every clone: first every Run it started

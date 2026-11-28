@@ -25,4 +25,7 @@ pub mod plugin_channel;
 pub mod plugin_quarantine;
 pub mod rate_limit;
 pub mod sns;
+pub mod subscriptions;
 pub mod webhook;
+
+pub use subscriptions::contribution;

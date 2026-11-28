@@ -21,7 +21,7 @@ use goodfetch_test_client::HomeLayout;
 use goodfetch_test_support::{
     Canaries, Output, Placement, ProvingGround, SecretKind, TestEnv, Tool, browser_cache, tools,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::page::{opened, started, started_with};
 use crate::plugin_host::hello;
@@ -599,5 +599,118 @@ fn a_secret_a_plugin_fetches_with_by_reference_is_found_nowhere_once_its_run_is_
             (vec![], true)
         ),
         "{formats}\n{kept}\n{discarded}"
+    );
+}
+
+/// An Extractor Plugin replaces only main-content extraction (`markdown` and
+/// `text`): `links` and `metadata` come from the built-in passes unchanged.
+/// When the chosen Plugin fails or times out, `page.formats` ends with the
+/// Extractor kind's error (`extract_handler_failed` or `deadline_exceeded`),
+/// never with the built-in's output.
+///
+/// Covers: story:6-11, setting:content.extractor, operation:page.formats, error:extract_handler_failed, error:deadline_exceeded
+#[test]
+fn an_extractor_plugin_keeps_links_and_metadata_and_surfaces_failures_and_timeouts() {
+    let env = TestEnv::new();
+    install_as(
+        env.home(),
+        "scripted",
+        &json!({ "result": {
+            "title": "Plugin Title",
+            "text": "Plugin text body",
+            "markdown": "# Plugin markdown body",
+            "metadata": {},
+        } }),
+        &json!({}),
+    );
+    install_as(
+        env.home(),
+        "failing",
+        &json!({ "error": { "code": -32000, "message": "extractor crashed" } }),
+        &json!({}),
+    );
+    install_as(env.home(), "slow", &json!({ "silent": true }), &json!({}));
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).unwrap();
+    let mut settings = Map::new();
+    settings.insert("timeout".to_owned(), json!({ "plugin": 500 }));
+    let mut engine = started_with(
+        &env,
+        &cache,
+        &proving_ground,
+        "plugin-formats",
+        &settings,
+        |_| {},
+    );
+    let product = proving_ground.url("extraction.test", "/markdown/mixed/product");
+
+    let mut open_at = |id: u64, extractor: Option<&str>| {
+        let params = match extractor {
+            Some(name) => {
+                json!({ "run_id": "plugin-formats", "settings": { "content": { "extractor": name } } })
+            }
+            None => json!({ "run_id": "plugin-formats" }),
+        };
+        let page = opened(&engine.ask(id, "run.new_page", &params));
+        engine.ask(
+            id + 10,
+            "page.goto",
+            &json!({ "page_id": page.page_id, "url": product }),
+        );
+        page
+    };
+    let by_plugin = open_at(2, Some("scripted"));
+    let built_in = open_at(3, None);
+    let failing = open_at(4, Some("failing"));
+    let slow = open_at(5, Some("slow"));
+
+    let formats = json!({ "markdown": true, "text": true, "links": true, "metadata": true });
+    let from_plugin = engine.ask(
+        20,
+        "page.formats",
+        &json!({ "page_id": by_plugin.page_id, "formats": formats }),
+    );
+    let from_built_in = engine.ask(
+        21,
+        "page.formats",
+        &json!({ "page_id": built_in.page_id, "formats": formats }),
+    );
+    let from_failing = engine.ask(
+        22,
+        "page.formats",
+        &json!({ "page_id": failing.page_id, "formats": { "markdown": true } }),
+    );
+    let from_slow = engine.ask(
+        23,
+        "page.formats",
+        &json!({ "page_id": slow.page_id, "formats": { "markdown": true } }),
+    );
+    engine.ask(24, "run.finish", &json!({ "run_id": "plugin-formats" }));
+    let (rest, exited) = engine.finish();
+
+    assert_eq!(
+        (
+            &from_plugin["result"]["markdown"],
+            &from_plugin["result"]["text"],
+            &from_plugin["result"]["links"],
+            &from_plugin["result"]["metadata"],
+            &from_failing["error"]["data"]["code"],
+            from_failing.get("result"),
+            &from_slow["error"]["data"]["code"],
+            from_slow.get("result"),
+            (rest, exited),
+        ),
+        (
+            &json!("# Plugin markdown body"),
+            &json!("Plugin text body"),
+            &from_built_in["result"]["links"],
+            &from_built_in["result"]["metadata"],
+            &json!("extract_handler_failed"),
+            None,
+            &json!("deadline_exceeded"),
+            None,
+            (vec![], true),
+        ),
+        "plugin={from_plugin}\nbuilt_in={from_built_in}\nfailing={from_failing}\nslow={from_slow}"
     );
 }

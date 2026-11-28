@@ -317,6 +317,16 @@ form = "read"
 [[member]]
 crate = "goodfetch-foxhound"
 receiver = "StartCrawl"
+member = "checkpoint"
+entry = "none"
+reason = "The Checkpoint path the crawl resumes from, sent with `crawl.start`, with no round trip of its own (ADRs 0002 and 0104)."
+only = "TypeScript's `startCrawl` takes it as its options' `checkpoint`."
+words = ["checkpoint"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "StartCrawl"
 member = "tags"
 entry = "none"
 reason = "Tags the Run, in place of any tags given before, as `Start::tags` does (ADR 0036)."
@@ -1721,6 +1731,16 @@ entry = "none"
 reason = "The Run ID the crawl starts under, sent with `crawl.start`, with no round trip of its own."
 only = "TypeScript's `startCrawl` takes it as its options' `runId`."
 words = ["run", "id"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::StartCrawl"
+member = "checkpoint"
+entry = "none"
+reason = "The Checkpoint path the crawl resumes from, as `crate::StartCrawl::checkpoint` does (ADRs 0002 and 0104)."
+only = "TypeScript's `startCrawl` takes it as its options' `checkpoint`."
+words = ["checkpoint"]
 form = "read"
 
 [[member]]

@@ -594,6 +594,7 @@ fn start_params(seeds: Vec<SeedRequest>) -> Result<CrawlStartParams, Error> {
     };
     Ok(CrawlStartParams {
         run_id: None,
+        checkpoint: None,
         tags: Tags::default(),
         seeds,
         labels: BTreeMap::new(),

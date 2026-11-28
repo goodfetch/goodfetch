@@ -17,15 +17,25 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use goodfetch_protocol::run::RunId;
+use goodfetch_protocol::run::{RunId, RunKind};
 use rusqlite::Connection;
 use tokio::sync::watch;
 
 use super::folder::open_reader;
 use super::{Ended, RUN_FILE, RunError, Writer, test_writer};
+use crate::checkpoint;
 use crate::clock::Clock;
 use crate::run_state::RunStateReaders;
 use crate::tasks::TaskOwner;
+
+/// What [`RunReader::read_checkpoint`] found in a Checkpoint.
+#[derive(Debug)]
+pub enum CheckpointRead<T> {
+    /// The Checkpoint held this Run of the expected kind, and the read ran on it.
+    Matched(T),
+    /// The Checkpoint held this Run, but of another [`RunKind`].
+    WrongKind,
+}
 
 /// How often a reader looks at the run file again while another engine's
 /// writer works the Run, whose commits it is not told of.
@@ -198,6 +208,59 @@ impl RunReader {
                 error: error.to_string(),
             }),
         }
+    }
+
+    /// Runs `work` on a read-only connection of the Checkpoint at `path` under
+    /// the engine's blocking policy, once the Checkpoint's format version is
+    /// readable and it holds this reader's Run. Returns `Ok(None)` when `path`
+    /// cannot be opened or read or holds another Run (leaving `Runs::resume`
+    /// to report the Checkpoint's canonical error), `Ok(Some(CheckpointRead::WrongKind))`
+    /// when it holds a Run of another [`RunKind`], and `Ok(Some(CheckpointRead::Matched(..)))`
+    /// when `work` succeeded.
+    ///
+    /// # Errors
+    ///
+    /// `Unavailable` when `work` itself fails on a readable Checkpoint of the
+    /// expected kind.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future only stops waiting: the read runs to its end.
+    pub async fn read_checkpoint<T, F>(
+        &self,
+        path: PathBuf,
+        expected_kind: RunKind,
+        work: F,
+    ) -> Result<Option<CheckpointRead<T>>, RunError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let run_id = self.run_id.clone();
+        let folder = self.folder.clone();
+        self.tasks
+            .blocking(move || {
+                let Ok(connection) = checkpoint::open_checkpoint(&path) else {
+                    return Ok(None);
+                };
+                let Ok(held) = checkpoint::read(&connection, &path) else {
+                    return Ok(None);
+                };
+                if held.run_id != run_id.as_str() {
+                    return Ok(None);
+                }
+                if held.kind != expected_kind {
+                    return Ok(Some(CheckpointRead::WrongKind));
+                }
+                work(&connection)
+                    .map(|answer| Some(CheckpointRead::Matched(answer)))
+                    .map_err(|error| RunError::Unavailable {
+                        run_id,
+                        folder,
+                        error: error.to_string(),
+                    })
+            })
+            .await
     }
 
     /// Runs `work` as [`RunReader::read`] does, on a connection opened for

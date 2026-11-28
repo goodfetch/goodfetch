@@ -5,7 +5,7 @@
 //! fails; each text is English only (ADR 0073), and an operation's
 //! description, which an MCP tool's description copies, holds at most 2,048
 //! characters. The fixture is the one of `xtask sdk-exports`.
-//! Covers: story:11-193, story:11-194, story:11-196
+//! Covers: story:11-193, story:11-194, story:11-196, story:11-173
 
 use rstest::rstest;
 

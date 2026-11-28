@@ -165,6 +165,16 @@ impl StartCrawl {
         self
     }
 
+    /// Resumes the crawl from the Checkpoint at `path` on the engine's
+    /// machine while declaring this crawl's Labels, Datasets and Hooks in
+    /// code again (ADRs 0002 and 0104). Requires [`Self::run_id`].
+    pub fn checkpoint(mut self, path: impl Into<String>) -> Self {
+        if let Ok(params) = &mut self.params {
+            params.checkpoint = Some(path.into());
+        }
+        self
+    }
+
     /// Tags the Run, in place of any tags given before, as
     /// [`Start::tags`](crate::Start::tags) does (ADR 0036).
     pub fn tags(mut self, tags: Tags) -> Self {

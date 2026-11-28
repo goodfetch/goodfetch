@@ -2605,6 +2605,14 @@ export interface SinkReport {
  */
 export interface CrawlStartParams {
   /**
+   * A Checkpoint to resume from, a path on the engine's machine, which
+   * becomes the Run's state in this engine's run folder (ADRs 0002 and
+   * 0104): lets a program whose crawl declares Hooks in code resume the
+   * Run from a Checkpoint on another engine while declaring its Hooks
+   * again. Requires `run_id`.
+   */
+  checkpoint?: string | null;
+  /**
    * The crawl's Datasets, each with its JSON Schema and its key (ADR
    * 0103): a second of one name fails the start with
    * `dataset_duplicate`, and a key on a field the schema does not

@@ -1,0 +1,53 @@
+#:schema ./journey.schema.json
+id = "J-058"
+title = "Connect a coding agent to the MCP server, read a page, finish a Run, and see it in the CLI"
+goal = """
+A coding agent connects to Collie's MCP server over stdio or Streamable HTTP \
+with one configuration line, receives the `browser` profile's tools, starts a \
+Run, opens and reads a rendered page on the Proving ground, and finishes the \
+Run. The finished Run MUST then be visible through Collie's CLI (ADRs 0063, \
+0070, 0137; spec #609, issue 1452)."""
+area = 11
+product = "collie"
+status = "active"
+covers = [
+  "story:11-220",
+  "story:11-221",
+  "story:11-223",
+  "story:11-236",
+  "row:AI-07",
+  "row:integ-mcp-agent-tooling",
+]
+
+[proving_ground]
+seed = 58
+tasks = [
+  { id = "rendered/2", digest = "807abb66d4c90406b53fa411e2fc87903f470512bec60bd23efd02f1727303be" },
+]
+
+[surfaces]
+mcp-stdio = "M3"
+mcp-http = "M3"
+
+[[steps]]
+text = "Configure local Proving ground host resolution (including the Fake model host) with no external model credentials"
+
+[[steps]]
+text = "Connect an MCP client to Collie's MCP server with one config line and list the offered tools"
+
+[[steps]]
+text = "Start a Run, open a rendered page on the Proving ground, read its script-rendered fields, and finish the Run over MCP"
+
+[[steps]]
+on = "cli"
+text = "List Runs through Collie's CLI to see the finished Run"
+
+[[expect]]
+text = "The MCP client connects with one config line and receives the browser profile's tools"
+
+[[expect]]
+text = "The MCP server reads the script-rendered item fields (shadow DOM name, AJAX price, and iframe description) accurately"
+task = "rendered/2"
+
+[[expect]]
+text = "The finished Run is visible in the CLI's run list"

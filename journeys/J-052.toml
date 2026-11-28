@@ -1,0 +1,34 @@
+#:schema ./journey.schema.json
+id = "J-052"
+title = "Install a Plugin from a local OCI registry, approve it and run with it"
+goal = """
+A person installs a toy Extractor Plugin from a local OCI registry, approves \
+its declared permissions in the Operator policy, and runs a page with it. \
+`plugin add` MUST download the platform artifact, verify its digest and \
+unpack it without running any build or script, pin it in the Plugin \
+lockfile, print its declared permissions once and write the approval to the \
+Operator policy only when the person confirms; and a run using the Plugin \
+MUST return its extracted content and record its call in the Run trace \
+(ADR 0033)."""
+area = 7
+product = "collie"
+status = "active"
+covers = ["story:7-2"]
+
+[proving_ground]
+seed = 52
+
+[surfaces]
+cli = "M4"
+
+[[steps]]
+text = "Install the toy Extractor Plugin from the local OCI registry and approve its permissions in the Operator policy"
+
+[[steps]]
+text = "Start a run, open a page with the installed Extractor Plugin, read its formats and finish the run"
+
+[[expect]]
+text = "The Plugin is unpacked in the store, pinned in the lockfile and approved in the Operator policy"
+
+[[expect]]
+text = "The page's formats come from the installed Extractor Plugin and the Run trace records its `extract.content` call"

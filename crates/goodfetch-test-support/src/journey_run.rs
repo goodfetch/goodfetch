@@ -430,13 +430,12 @@ impl<C> JourneyRun<C> {
     /// Merges `egress.private_ranges` and `network.resolve` for the Proving
     /// ground into `0.0/configuration.toml` inside the run's home, preserving
     /// any settings already configured (such as `log.level = "trace"`).
-    pub(crate) fn write_proving_ground_configuration(&self) -> io::Result<()> {
+    pub(crate) fn write_proving_ground_configuration(&self) {
         let Some(pg) = &self.proving_ground else {
-            return Ok(());
+            return;
         };
         self.env
             .append_user_configuration(&pg.description().reaching());
-        Ok(())
     }
 
     /// Spawns `program` (or the Journey's own engine when `None`) in a clean

@@ -89,8 +89,8 @@ pub enum JourneySurfaceError {
 pub fn configure_journey_proving_ground_access<C>(
     run: &JourneyRun<C>,
 ) -> Result<(), JourneySurfaceError> {
-    run.write_proving_ground_configuration()
-        .map_err(|err| JourneySurfaceError::Setup(format!("write configuration.toml: {err}")))
+    run.write_proving_ground_configuration();
+    Ok(())
 }
 
 /// Lightweight stdio MCP client for `mcp-stdio` and `skills` Journey variants,

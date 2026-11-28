@@ -515,6 +515,15 @@ impl StartCrawl {
         }
     }
 
+    /// Resumes the crawl from the Checkpoint at `path`, as
+    /// [`crate::StartCrawl::checkpoint`] does.
+    pub fn checkpoint(self, path: impl Into<String>) -> Self {
+        Self {
+            start: self.start.checkpoint(path),
+            ..self
+        }
+    }
+
     /// Tags the Run, as [`crate::StartCrawl::tags`] does.
     pub fn tags(self, tags: Tags) -> Self {
         Self {

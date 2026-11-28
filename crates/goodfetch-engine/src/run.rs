@@ -1197,7 +1197,15 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
         }
         // The resumed Run counts its timeout on a fresh clock (ADR 0102).
         Started::Interrupted(run_id) => {
-            let started = resume_run(&context, run_id, None, settings, timeout, true).await?;
+            let started = resume_run(
+                &context,
+                run_id,
+                None,
+                settings,
+                timeout,
+                ResumeSource::Start { redeclared: true },
+            )
+            .await?;
             let state = context
                 .runs()
                 .live(started.run_id.clone())
@@ -1617,20 +1625,37 @@ async fn resume(params: RunResumeParams, context: CallContext) -> Result<RunStar
         checkpoint,
         settings,
         timeout,
-        false,
+        ResumeSource::Resume,
     )
     .await
+}
+
+/// How [`resume_run`] was reached: directly from `run.resume` (which runs
+/// [`Driving::reopen_check`](crate::runs::Driving::reopen_check) and restores
+/// any persisted Response recording), or from a `*.start` operation (which
+/// owns its own Response recording and skips `reopen_check` only when
+/// `redeclared` is `true`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeSource {
+    /// `run.resume`: runs `reopen_check` and restores any persisted recording.
+    Resume,
+    /// `run.start` or `crawl.start`: owns its own recording; skips
+    /// `reopen_check` only when `redeclared` is `true`.
+    Start {
+        /// Whether this start redeclared what `reopen_check` guards.
+        redeclared: bool,
+    },
 }
 
 /// Resumes the Run `run_id` from its run file, or the Checkpoint at
 /// `checkpoint`, under `settings`, bounded by `timeout` on a fresh clock,
 /// and starts its kind's driver, as `run.resume` does and a start under
-/// the ID of an interrupted Run does (ADR 0102), `redeclared` for a
-/// start's, which declared again what its program holds: a Run this
-/// engine runs already raises `run_in_use`, a finished one is answered as
-/// it ended, and one its kind's
+/// the ID of an interrupted Run does (ADR 0102), `source` naming whether
+/// a start redeclared what its program holds: a Run this engine runs
+/// already raises `run_in_use`, a finished one is answered as it ended,
+/// and one its kind's
 /// [`Driving::reopen_check`](crate::runs::Driving::reopen_check) refuses
-/// when no start `redeclared` stays as it is.
+/// when no start redeclared stays as it is.
 ///
 /// # Errors
 ///
@@ -1641,8 +1666,9 @@ pub async fn resume_run(
     checkpoint: Option<FromCheckpoint>,
     settings: RunSettings,
     timeout: Option<std::time::Duration>,
-    redeclared: bool,
+    source: ResumeSource,
 ) -> Result<RunStarted, CallError> {
+    let redeclared = matches!(source, ResumeSource::Start { redeclared: true });
     let resumed = context
         .runs()
         .resume(Resume {
@@ -1660,7 +1686,7 @@ pub async fn resume_run(
         Resumed::New {
             run, kind, needs, ..
         } => {
-            if !redeclared {
+            if matches!(source, ResumeSource::Resume) {
                 restore_recording(&run, settings.resolved(), context).await?;
             }
             let identity = &run.identity;

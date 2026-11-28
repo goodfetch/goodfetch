@@ -4248,6 +4248,14 @@
           "$ref": "#/$defs/RequestMeta",
           "arrived_in": "0.1"
         },
+        "checkpoint": {
+          "arrived_in": "0.1",
+          "description": "A Checkpoint to resume from, a path on the engine's machine, which\nbecomes the Run's state in this engine's run folder (ADRs 0002 and\n0104): lets a program whose crawl declares Hooks in code resume the\nRun from a Checkpoint on another engine while declaring its Hooks\nagain. Requires `run_id`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "datasets": {
           "arrived_in": "0.1",
           "description": "The crawl's Datasets, each with its JSON Schema and its key (ADR\n0103): a second of one name fails the start with\n`dataset_duplicate`, and a key on a field the schema does not\nrequire with `dataset_key_invalid`. Its handlers push Records only\ninto these.",
@@ -24918,7 +24926,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "`run.resume` or `run.retry_failed` would reopen a Run whose crawl declared Hooks in code, which run in its program and which no start under its ID declared again, so the Run was not reopened and nothing was done: its Hooks would be skipped. The details name the Run and the Hooks its run file records. Resume the Run with `crawl.start` and its Run ID from the program that declares them; to retry an ended Run's failures, call `crawl.start` with its Run ID first, then `run.retry_failed`. `crawl.start` takes no Checkpoint yet, so a Checkpoint of such a Run cannot be resumed.",
+      "description": "`run.resume` or `run.retry_failed` would reopen a Run whose crawl declared Hooks in code, which run in its program and which no start under its ID declared again, so the Run was not reopened and nothing was done: its Hooks would be skipped. The details name the Run and the Hooks its run file records. Resume the Run with `crawl.start` and its Run ID (passing `checkpoint` to resume from a Checkpoint) from the program that declares them; to retry an ended Run's failures, call `crawl.start` with its Run ID first, then `run.retry_failed`.",
       "details": {
         "$ref": "#/$defs/HookUndeclaredDetails"
       },

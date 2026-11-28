@@ -3581,6 +3581,14 @@ class CrawlStartParams(BaseModel):
         extra="forbid",
         arbitrary_types_allowed=True,
     )
+    checkpoint: str | None = None
+    """
+    A Checkpoint to resume from, a path on the engine's machine, which
+    becomes the Run's state in this engine's run folder (ADRs 0002 and
+    0104): lets a program whose crawl declares Hooks in code resume the
+    Run from a Checkpoint on another engine while declaring its Hooks
+    again. Requires `run_id`.
+    """
     datasets: list[DatasetDeclaration] | None = None
     """
     The crawl's Datasets, each with its JSON Schema and its key (ADR

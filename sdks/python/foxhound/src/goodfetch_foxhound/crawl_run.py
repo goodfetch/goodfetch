@@ -17,6 +17,7 @@ TypeScript's `crawl-run.ts` is its twin.
 from __future__ import annotations
 
 import functools
+import os
 import traceback
 import weakref
 from dataclasses import dataclass, field
@@ -1783,6 +1784,7 @@ class CrawlRuns:
         *,
         seeds: Iterable[RequestSeed | SitemapSeed],
         run_id: str | None,
+        checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None,
         limits: Limits | None,
         settings: CrawlSettings | None,
@@ -1806,6 +1808,7 @@ class CrawlRuns:
             functools.partial(self._opened, served, detached),
             seeds=seeds,
             run_id=run_id,
+            checkpoint=checkpoint,
             tags=tags,
             limits=limits,
             settings=settings,
@@ -1820,6 +1823,7 @@ class CrawlRuns:
         *,
         seeds: Iterable[RequestSeed | SitemapSeed],
         run_id: str | None,
+        checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None,
         limits: Limits | None,
         settings: CrawlSettings | None,
@@ -1850,6 +1854,7 @@ class CrawlRuns:
             opened,
             seeds=seeds,
             run_id=run_id,
+            checkpoint=checkpoint,
             tags=tags,
             limits=limits,
             settings=settings,
@@ -1865,6 +1870,7 @@ class CrawlRuns:
         *,
         seeds: Iterable[RequestSeed | SitemapSeed],
         run_id: str | None,
+        checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None,
         limits: Limits | None,
         settings: CrawlSettings | None,
@@ -1899,6 +1905,8 @@ class CrawlRuns:
         fields["seeds"] = [_wire(sent) for sent in sent_seeds]
         if run_id is not None:
             fields["run_id"] = run_id
+        if checkpoint is not None:
+            fields["checkpoint"] = os.fspath(checkpoint)
         if tags is not None:
             fields["tags"] = list(tags)
         run_limits = limit_list(limits)

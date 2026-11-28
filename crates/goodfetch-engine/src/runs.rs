@@ -110,7 +110,7 @@ pub(crate) use self::end::StopPhase;
 pub use self::import::fuzz_run_state_import;
 pub use self::keys::RunKeys;
 pub use self::progress::{PartValue, PauseHeld, Progress, ProgressPart, TypedPart, TypedParts};
-pub use self::reader::{RunFileOpener, RunReader};
+pub use self::reader::{CheckpointRead, RunFileOpener, RunReader};
 pub use self::reindex::{Reindexed, reindex};
 pub use self::report::{ReportPart, ReportWarnings};
 pub(crate) use self::send_window::SendWindow;

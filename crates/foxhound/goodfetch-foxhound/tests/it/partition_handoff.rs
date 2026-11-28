@@ -412,10 +412,10 @@ fn membership_changes_hand_off_domains_fenced_with_no_concurrent_fetches() {
     assert_no_duplicate_fetches_after_live_handoff(&proving_ground);
 
     if let Some(domain) = planted_domain {
-        let worker_b_part_id = format!("{crawl_id}-p2");
+        let joined_worker_part_id = format!("{crawl_id}-p2");
         assert_live_handoff_state_transferred(
             &domain,
-            &[(&lead, &lead_part_id), (&worker_b, &worker_b_part_id)],
+            &[(&lead, &lead_part_id), (&worker_b, &joined_worker_part_id)],
         );
     }
 

@@ -164,16 +164,16 @@ impl CreditWindow {
         }
     }
 
-    /// Enqueues a link to send to this target Partition, returning `Err(link)`
-    /// if the bounded pending queue has reached its capacity so the caller can
-    /// apply backpressure.
+    /// Enqueues a link to send to this target Partition, returning
+    /// `Err(Box::new(link))` if the bounded pending queue has reached its
+    /// capacity so the caller can apply backpressure.
     ///
     /// # Errors
     ///
-    /// Returns `Err(link)` when `self.pending.len() >= self.max_pending`.
-    pub fn push(&mut self, link: ForwardedLink) -> Result<(), ForwardedLink> {
+    /// Returns `Err(Box::new(link))` when `self.pending.len() >= self.max_pending`.
+    pub fn push(&mut self, link: ForwardedLink) -> Result<(), Box<ForwardedLink>> {
         if self.pending.len() >= self.max_pending {
-            return Err(link);
+            return Err(Box::new(link));
         }
         self.pending.push_back(link);
         Ok(())

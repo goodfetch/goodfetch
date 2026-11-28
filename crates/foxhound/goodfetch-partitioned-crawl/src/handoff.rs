@@ -805,6 +805,73 @@ fn mark_kept_partition_adopted(folder: &Path) {
 /// standalone Run (ADRs 0052, 0054 and 0055).
 pub struct PartitionAdoptHook;
 
+async fn adopt_one_domain_snapshot(
+    peer: &Arc<dyn AdoptPeerClient>,
+    crawl_id: &RunId,
+    partition_index: u32,
+    departed: &str,
+    map: &PartitionMap,
+    snapshot: DomainHandoffSnapshot,
+    stops: Vec<TransferredRefetchStop>,
+) -> Result<Option<AdoptedRun>, CallError> {
+    let domain_key = snapshot.domain_key.clone();
+    let owner = map.owner_of(&domain_key).clone();
+    // Align with `PartitionHandoff.tla` (`AdoptHandoff` requires
+    // `handoffState[d] \in {"fenced", "drained"}`).
+    trace_fence_domain(&domain_key, departed, &owner.member, map.map_epoch);
+    let req = HandoffDomainRequest {
+        crawl_id: crawl_id.clone(),
+        from_partition: partition_index,
+        from_member: departed.to_owned(),
+        to_partition: owner.partition,
+        to_run_id: owner.run_id.clone(),
+        to_member: owner.member.clone(),
+        map_epoch: map.map_epoch,
+        sender_run_epoch: 1,
+        snapshot,
+        refetch_stops: stops,
+        adopted: true,
+    };
+    let raw = peer
+        .call_member_extension(
+            owner.member.clone(),
+            owner.peer_address.clone(),
+            PEER_HANDOFF_DOMAIN.to_owned(),
+            serde_json::to_value(&req).expect("invariant: HandoffDomainRequest encodes"),
+        )
+        .await?;
+    let ack: HandoffDomainResponse = serde_json::from_value(raw).map_err(|error| {
+        CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!("decoding handoff ack during `runs adopt` failed: {error}"),
+        )
+    })?;
+    if !ack.acked {
+        return Ok(None);
+    }
+    trace_adopt_handoff(&domain_key, departed, &owner.member, map.map_epoch);
+    let activate = ActivateDomainRequest {
+        crawl_id: crawl_id.clone(),
+        target_run_id: owner.run_id.clone(),
+        member: owner.member.clone(),
+        domain_key,
+        map_epoch: map.map_epoch,
+    };
+    let _ = peer
+        .call_member_extension(
+            owner.member.clone(),
+            owner.peer_address.clone(),
+            PEER_ACTIVATE_DOMAIN.to_owned(),
+            serde_json::to_value(&activate).expect("invariant: ActivateDomainRequest encodes"),
+        )
+        .await?;
+    Ok(Some(AdoptedRun {
+        run_id: owner.run_id,
+        owner: owner.member,
+        run_epoch: map.map_epoch,
+    }))
+}
+
 impl RunAdoptHook for PartitionAdoptHook {
     fn try_adopt_folder(
         &self,
@@ -851,75 +918,23 @@ impl RunAdoptHook for PartitionAdoptHook {
             let mut adopted = Vec::new();
             let mut handed_to_members = BTreeSet::new();
             for snapshot in export.snapshots {
-                let domain_key = snapshot.domain_key.clone();
-                let owner = map_resp.map.owner_of(&domain_key).clone();
-                let stops = export.refetch_stops.remove(&domain_key).unwrap_or_default();
-                // Align with `PartitionHandoff.tla` (`AdoptHandoff` requires
-                // `handoffState[d] \in {"fenced", "drained"}`).
-                trace_fence_domain(
-                    &domain_key,
+                let stops = export
+                    .refetch_stops
+                    .remove(&snapshot.domain_key)
+                    .unwrap_or_default();
+                if let Some(run) = adopt_one_domain_snapshot(
+                    &peer,
+                    &export.crawl_id,
+                    export.partition_index,
                     &departed,
-                    &owner.member,
-                    map_resp.map.map_epoch,
-                );
-                let req = HandoffDomainRequest {
-                    crawl_id: export.crawl_id.clone(),
-                    from_partition: export.partition_index,
-                    from_member: departed.clone(),
-                    to_partition: owner.partition,
-                    to_run_id: owner.run_id.clone(),
-                    to_member: owner.member.clone(),
-                    map_epoch: map_resp.map.map_epoch,
-                    sender_run_epoch: 1,
+                    &map_resp.map,
                     snapshot,
-                    refetch_stops: stops,
-                    adopted: true,
-                };
-                let raw = peer
-                    .call_member_extension(
-                        owner.member.clone(),
-                        owner.peer_address.clone(),
-                        PEER_HANDOFF_DOMAIN.to_owned(),
-                        serde_json::to_value(&req)
-                            .expect("invariant: HandoffDomainRequest encodes"),
-                    )
-                    .await?;
-                let ack: HandoffDomainResponse = serde_json::from_value(raw).map_err(|error| {
-                    CallError::protocol(
-                        ProtocolFailure::InternalError,
-                        format!("decoding handoff ack during `runs adopt` failed: {error}"),
-                    )
-                })?;
-                if ack.acked {
-                    trace_adopt_handoff(
-                        &domain_key,
-                        &departed,
-                        &owner.member,
-                        map_resp.map.map_epoch,
-                    );
-                    let activate = ActivateDomainRequest {
-                        crawl_id: export.crawl_id.clone(),
-                        target_run_id: owner.run_id.clone(),
-                        member: owner.member.clone(),
-                        domain_key: domain_key.clone(),
-                        map_epoch: map_resp.map.map_epoch,
-                    };
-                    let _ = peer
-                        .call_member_extension(
-                            owner.member.clone(),
-                            owner.peer_address.clone(),
-                            PEER_ACTIVATE_DOMAIN.to_owned(),
-                            serde_json::to_value(&activate)
-                                .expect("invariant: ActivateDomainRequest encodes"),
-                        )
-                        .await?;
-                    if handed_to_members.insert(owner.run_id.clone()) {
-                        adopted.push(AdoptedRun {
-                            run_id: owner.run_id.clone(),
-                            owner: owner.member.clone(),
-                            run_epoch: map_resp.map.map_epoch,
-                        });
-                    }
+                    stops,
+                )
+                .await?
+                    && handed_to_members.insert(run.run_id.clone())
+                {
+                    adopted.push(run);
                 }
             }
             mark_kept_partition_adopted(&folder);

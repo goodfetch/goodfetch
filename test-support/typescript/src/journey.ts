@@ -100,8 +100,6 @@ export interface JourneyRunStart {
   readonly daemon?: boolean | undefined;
   /** Whether the started Daemon enables its HTTP JSON-RPC listener (defaults to `true` for `integration-*` surfaces). */
   readonly httpListener?: boolean | undefined;
-  /** Whether the Journey's home lays out a Browser cache (`--browser`). */
-  readonly browser?: boolean | undefined;
 }
 
 /** How a `journey()` variant's home is laid out. */
@@ -114,8 +112,6 @@ export interface JourneyOptions {
   readonly daemon?: boolean | undefined;
   /** As `JourneyRunStart`'s `httpListener`. */
   readonly httpListener?: boolean | undefined;
-  /** As `JourneyRunStart`'s `browser`. */
-  readonly browser?: boolean | undefined;
 }
 
 /** A tool's result for one check's task, without the task: what the oracle judges. */
@@ -297,7 +293,6 @@ export function journey(
       browserDownload: options.browserDownload,
       daemon: options.daemon,
       httpListener: options.httpListener,
-      browser: options.browser,
     });
     let failed = true;
     try {

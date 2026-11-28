@@ -490,6 +490,26 @@ impl State {
         Ok(())
     }
 
+    async fn fence_live_domains(&self, source_run_id: &RunId, domains: Vec<String>) {
+        if self.runtime.is_live(source_run_id).await {
+            let _ = self.runtime.fence_domains(source_run_id, domains).await;
+        }
+    }
+
+    async fn wait_until_not_live(
+        &self,
+        run_id: &RunId,
+        clock: &goodfetch_engine::clock::Clock,
+        deadline: tokio::time::Instant,
+    ) {
+        while self.runtime.is_live(run_id).await {
+            if clock.now() >= deadline {
+                break;
+            }
+            clock.sleep(Duration::from_millis(15)).await;
+        }
+    }
+
     async fn drain_live_domains(
         &self,
         source_run_id: &RunId,
@@ -721,22 +741,16 @@ impl PartitionRouter for LivePartitionRouter {
         if items.is_empty() {
             return;
         }
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-                let _ = tokio::task::block_in_place(|| self.outbound.blocking_send(items));
+        if tokio::runtime::Handle::try_current().is_ok() {
+            if let Err(mpsc::error::TrySendError::Full(items)) = self.outbound.try_send(items) {
+                tracing::warn!(
+                    partition = self.local_partition,
+                    dropped = items.len(),
+                    "bounded forwarder channel full on inline runtime"
+                );
             }
-            Ok(_) => {
-                if let Err(mpsc::error::TrySendError::Full(items)) = self.outbound.try_send(items) {
-                    tracing::warn!(
-                        partition = self.local_partition,
-                        dropped = items.len(),
-                        "bounded forwarder channel full on single-threaded runtime"
-                    );
-                }
-            }
-            Err(_) => {
-                let _ = self.outbound.blocking_send(items);
-            }
+        } else {
+            let _ = self.outbound.blocking_send(items);
         }
     }
 
@@ -788,7 +802,7 @@ fn spawn_forwarder(
         local_partition: target.local_partition,
         member_name: peer.member_name().to_owned(),
         map: Arc::clone(&target.map),
-        domain_keys: target.domain_keys,
+        domain_keys: Arc::clone(&target.domain_keys),
         outbound: tx,
         active_fetches: Mutex::new(BTreeMap::new()),
     });
@@ -813,15 +827,18 @@ fn spawn_forwarder(
                     loop {
                         let map = Arc::clone(&target.map.read().unwrap_or_else(PoisonError::into_inner));
                         let mut overflow = enqueue_outbound_items(&mut windows, pending_items, &map);
+                        let forwarder_ctx = ForwarderDrainContext {
+                            target: &target,
+                            runtime: &runtime,
+                            peer: &peer,
+                            clock: &clock,
+                            starter: &task_starter,
+                        };
                         if !drain_outbound_windows(
                             &mut windows,
                             &mut rx,
                             &mut overflow,
-                            (&target.crawl_id, target.local_partition, &target.local_run_id),
-                            &target.map,
-                            &runtime,
-                            &peer,
-                            (&clock, &task_starter),
+                            &forwarder_ctx,
                         )
                         .await
                         {
@@ -866,57 +883,80 @@ fn enqueue_outbound_items(
     overflow
 }
 
+struct ForwarderDrainContext<'a> {
+    target: &'a ForwarderTarget,
+    runtime: &'a CrawlRuntime,
+    peer: &'a Arc<dyn GroupPeer>,
+    clock: &'a goodfetch_engine::clock::Clock,
+    starter: &'a goodfetch_engine::tasks::TaskStarter,
+}
+
+fn absorb_ready_outbound(
+    windows: &mut BTreeMap<u32, CreditWindow>,
+    rx: &mut mpsc::Receiver<Vec<ForwardedItem>>,
+    deferred: &mut Vec<ForwardedItem>,
+    map: &PartitionMap,
+) {
+    if !deferred.is_empty() {
+        return;
+    }
+    while !windows.values().any(CreditWindow::is_full) {
+        match rx.try_recv() {
+            Ok(more) => {
+                let extra = enqueue_outbound_items(windows, more, map);
+                if !extra.is_empty() {
+                    deferred.extend(extra);
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn reclassify_removed_target(
+    windows: &mut BTreeMap<u32, CreditWindow>,
+    target: u32,
+    local_partition: u32,
+    map: &PartitionMap,
+) {
+    if let Some(mut stale) = windows.remove(&target) {
+        while let Some(batch) = stale.take_batch() {
+            for link in batch {
+                let next_owner = map.owner_of(&link.domain_key).partition;
+                if next_owner != local_partition {
+                    let _ = windows.entry(next_owner).or_default().push(link);
+                }
+            }
+            stale.acknowledge(64);
+        }
+    }
+}
+
 async fn drain_outbound_windows(
     windows: &mut BTreeMap<u32, CreditWindow>,
     rx: &mut mpsc::Receiver<Vec<ForwardedItem>>,
     deferred: &mut Vec<ForwardedItem>,
-    (crawl_id, local_partition, local_run_id): (&RunId, u32, &RunId),
-    map_handle: &Arc<RwLock<Arc<PartitionMap>>>,
-    runtime: &CrawlRuntime,
-    peer: &Arc<dyn GroupPeer>,
-    (clock, starter): (
-        &goodfetch_engine::clock::Clock,
-        &goodfetch_engine::tasks::TaskStarter,
-    ),
+    ctx: &ForwarderDrainContext<'_>,
 ) -> bool {
+    let crawl_id = &ctx.target.crawl_id;
+    let local_partition = ctx.target.local_partition;
+    let local_run_id = &ctx.target.local_run_id;
+    let map_handle = &ctx.target.map;
+    let runtime = ctx.runtime;
+    let peer = ctx.peer;
+    let clock = ctx.clock;
+    let starter = ctx.starter;
     let mut not_live_streak: BTreeMap<u32, u32> = BTreeMap::new();
     loop {
         let map = Arc::clone(&map_handle.read().unwrap_or_else(PoisonError::into_inner));
-        // Absorb any newly queued items while draining so healthy targets
-        // keep making progress even if one peer is transiently partitioned,
-        // without dropping anything when a target's bounded CreditWindow fills.
-        if deferred.is_empty() {
-            while !windows.values().any(CreditWindow::is_full) {
-                match rx.try_recv() {
-                    Ok(more) => {
-                        let extra = enqueue_outbound_items(windows, more, &map);
-                        if !extra.is_empty() {
-                            deferred.extend(extra);
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        }
+        absorb_ready_outbound(windows, rx, deferred, &map);
         let mut any_sent = false;
         let mut any_failed = false;
         let targets: Vec<u32> = windows.keys().copied().collect();
         for target in targets {
             let Some(slot) = map.slot(target) else {
-                // Target Partition was removed from the map: re-classify its
-                // queued links under the current map.
-                if let Some(mut stale) = windows.remove(&target) {
-                    while let Some(batch) = stale.take_batch() {
-                        for link in batch {
-                            let next_owner = map.owner_of(&link.domain_key).partition;
-                            if next_owner != local_partition {
-                                let _ = windows.entry(next_owner).or_default().push(link);
-                            }
-                        }
-                        stale.acknowledge(64);
-                    }
-                }
+                reclassify_removed_target(windows, target, local_partition, &map);
                 continue;
             };
             let Some(window) = windows.get_mut(&target) else {
@@ -1708,6 +1748,46 @@ impl PeerExtensionHandler for ArchivePartitionHandler {
 /// 4. Removes transferred refetch stops from old owner's `run_index` and sends
 ///    `partition.activate_domain` so the new owner starts admitting ONLY after
 ///    acknowledgement (ADR 0054).
+async fn send_handoff_with_retry(
+    peer: &Arc<dyn GroupPeer>,
+    mv: &crate::handoff::DomainMove,
+    payload: &Value,
+) -> Result<HandoffDomainResponse, CallError> {
+    let mut last_err = None;
+    let mut raw_opt = None;
+    for attempt in 0..8_u32 {
+        match peer
+            .call_member_extension(
+                mv.to_member.clone(),
+                mv.to_peer_address.clone(),
+                PEER_HANDOFF_DOMAIN.to_owned(),
+                payload.clone(),
+            )
+            .await
+        {
+            Ok(raw) => {
+                raw_opt = Some(raw);
+                break;
+            }
+            Err(error) => {
+                last_err = Some(error);
+                if attempt + 1 < 8 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+    let Some(raw) = raw_opt else {
+        return Err(last_err.expect("invariant: loop ran at least once"));
+    };
+    serde_json::from_value(raw).map_err(|error| {
+        CallError::protocol(
+            ProtocolFailure::InternalError,
+            format!("decoding handoff ack failed: {error}"),
+        )
+    })
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "handoff coordinator helper passing peer, run_index, crawl/run ids, epoch and domain moves"
@@ -1730,12 +1810,9 @@ async fn execute_domain_handoffs(
     // Fence moving domains in the Admission gate first so no new fetch can
     // start after `trace_fence_domain` is emitted, keeping `PartitionHandoff.tla`
     // (`fenced` -> `drained` -> `sent` -> `acked` -> `admit`) exact.
-    if state.runtime.is_live(source_run_id).await {
-        let _ = state
-            .runtime
-            .fence_domains(source_run_id, domains.clone())
-            .await;
-    }
+    state
+        .fence_live_domains(source_run_id, domains.clone())
+        .await;
     for mv in &moves {
         trace_fence_domain(&mv.domain_key, &from_member, &mv.to_member, map_epoch);
     }
@@ -1780,44 +1857,7 @@ async fn execute_domain_handoffs(
             adopted: false,
         };
         let payload = serde_json::to_value(&req).expect("invariant: HandoffDomainRequest encodes");
-        let mut last_err = None;
-        let mut raw_opt = None;
-        for attempt in 0..8_u32 {
-            match peer
-                .call_member_extension(
-                    mv.to_member.clone(),
-                    mv.to_peer_address.clone(),
-                    PEER_HANDOFF_DOMAIN.to_owned(),
-                    payload.clone(),
-                )
-                .await
-            {
-                Ok(raw) => {
-                    raw_opt = Some(raw);
-                    break;
-                }
-                Err(error) => {
-                    last_err = Some(error);
-                    if attempt + 1 < 8 {
-                        #[expect(
-                            clippy::disallowed_methods,
-                            reason = "peer handoff retry waits briefly for a transient network partition to heal"
-                        )]
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                }
-            }
-        }
-        let raw = match raw_opt {
-            Some(raw) => raw,
-            None => return Err(last_err.expect("invariant: loop ran at least once")),
-        };
-        let ack: HandoffDomainResponse = serde_json::from_value(raw).map_err(|error| {
-            CallError::protocol(
-                ProtocolFailure::InternalError,
-                format!("decoding handoff ack failed: {error}"),
-            )
-        })?;
+        let ack = send_handoff_with_retry(peer, &mv, &payload).await?;
         if ack.acked {
             if let Some(ri) = run_index {
                 let _ = ri.remove_refetch_stop(source_run_id, &mv.domain_key).await;
@@ -2274,12 +2314,9 @@ impl GroupMembershipHook for PartitionMembershipHook {
                     // to reach `Lifecycle::Finished` before returning to
                     // `runs.drain`, then archive its final outputs on Lead
                     // (ADR 0054).
-                    while state.runtime.is_live(&part_run_id).await {
-                        if ctx.clock.now() >= deadline {
-                            break;
-                        }
-                        ctx.clock.sleep(Duration::from_millis(15)).await;
-                    }
+                    state
+                        .wait_until_not_live(&part_run_id, &ctx.clock, deadline)
+                        .await;
                     archive_departing_partition(
                         &state,
                         &ctx.peer,
@@ -2300,6 +2337,56 @@ impl GroupMembershipHook for PartitionMembershipHook {
             handled_runs
         })
     }
+}
+
+fn read_partition_records_from_sqlite(
+    db_path: &std::path::Path,
+    dataset_names: Vec<String>,
+) -> BTreeMap<String, Vec<DatasetRecord>> {
+    let mut by_name = BTreeMap::new();
+    let Ok(conn) = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return by_name;
+    };
+    let names = if dataset_names.is_empty() {
+        conn.prepare("SELECT DISTINCT dataset FROM records")
+            .and_then(|mut s| {
+                s.query_map([], |r| r.get::<_, String>(0))
+                    .map(|rows| rows.flatten().collect())
+            })
+            .unwrap_or_default()
+    } else {
+        dataset_names
+    };
+    for dataset in names {
+        let mut all = Vec::new();
+        let mut cursor = 0_u64;
+        loop {
+            let Ok(page) = goodfetch_dataset::read(
+                &conn,
+                Query {
+                    dataset: &dataset,
+                    after: cursor,
+                    through: None,
+                    wall: None,
+                },
+                512,
+            ) else {
+                break;
+            };
+            let page_len = page.len();
+            if let Some(last) = page.last() {
+                cursor = last.number;
+            }
+            all.extend(page);
+            if page_len < 512 {
+                break;
+            }
+        }
+        if !all.is_empty() {
+            by_name.insert(dataset, all);
+        }
+    }
+    by_name
 }
 
 /// Archives a departing Partition's final `RunReport`, `RunUsage`,
@@ -2359,54 +2446,9 @@ async fn archive_departing_partition(
     if let Some(folder) = state.run_folder(run_id) {
         let db_path = folder.join("run.sqlite");
         let dataset_names: Vec<String> = datasets.iter().map(|d| d.name.clone()).collect();
-        let read_all = move || -> BTreeMap<String, Vec<DatasetRecord>> {
-            let mut by_name = BTreeMap::new();
-            let Ok(conn) = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            else {
-                return by_name;
-            };
-            let names = if dataset_names.is_empty() {
-                conn.prepare("SELECT DISTINCT dataset FROM records")
-                    .and_then(|mut s| {
-                        s.query_map([], |r| r.get::<_, String>(0))
-                            .map(|rows| rows.flatten().collect())
-                    })
-                    .unwrap_or_default()
-            } else {
-                dataset_names
-            };
-            for dataset in names {
-                let mut all = Vec::new();
-                let mut cursor = 0_u64;
-                loop {
-                    let Ok(page) = goodfetch_dataset::read(
-                        &conn,
-                        Query {
-                            dataset: &dataset,
-                            after: cursor,
-                            through: None,
-                            wall: None,
-                        },
-                        512,
-                    ) else {
-                        break;
-                    };
-                    let page_len = page.len();
-                    if let Some(last) = page.last() {
-                        cursor = last.number;
-                    }
-                    all.extend(page);
-                    if page_len < 512 {
-                        break;
-                    }
-                }
-                if !all.is_empty() {
-                    by_name.insert(dataset, all);
-                }
-            }
-            by_name
-        };
-        records = state.run_blocking(read_all).await;
+        records = state
+            .run_blocking(move || read_partition_records_from_sqlite(&db_path, dataset_names))
+            .await;
     }
     let archived = ArchivedPartition {
         partition,

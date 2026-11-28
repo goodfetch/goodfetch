@@ -545,6 +545,10 @@ proptest! {
 ///
 /// Covers: story:3-118
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end handoff unit test covering request_counts, UnwrittenVisits eviction, and canonical identities in one scenario"
+)]
 fn handoff_preserves_request_counts_canonical_identity_and_evicts_unwritten_visits() {
     use goodfetch_frontier::canonical_identity;
     use goodfetch_protocol::foxhound::block::BlockCause;

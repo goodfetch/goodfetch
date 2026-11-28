@@ -190,10 +190,10 @@ fn setup_two_member_group(lead: &TestEnv, worker_a: &TestEnv, settings: &Value) 
 
 fn code_free_start_params(
     run_id: &str,
-    partitions: Value,
-    seeds: Vec<Value>,
-    settings: Value,
-    limits: Vec<Value>,
+    partitions: &Value,
+    seeds: &[Value],
+    settings: &Value,
+    limits: &[Value],
 ) -> Value {
     json!({
         "run_id": run_id,
@@ -222,6 +222,14 @@ fn code_free_start_params(
 ///
 /// Covers: story:3-116, story:3-120, error:partitions_need_group, error:partitions_exceed_group_members, error:session_bound_to_machine, error:browser_borrowed
 #[test]
+#[expect(
+    clippy::doc_markdown,
+    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end live multi-Daemon refusal matrix and auto placement test"
+)]
 fn partitioned_crawl_refusals_and_auto_placement() {
     let solo = TestEnv::new();
     let _stop_solo = StopsDaemon(&solo);
@@ -243,13 +251,7 @@ fn partitioned_crawl_refusals_and_auto_placement() {
         let reply = solo_client.call(
             id,
             "crawl.start",
-            &code_free_start_params(
-                &format!("solo-refused-{id}"),
-                part,
-                seeds.clone(),
-                settings.clone(),
-                vec![],
-            ),
+            &code_free_start_params(&format!("solo-refused-{id}"), &part, &seeds, &settings, &[]),
         );
         assert_eq!(
             reply["error"]["data"]["code"],
@@ -269,13 +271,7 @@ fn partitioned_crawl_refusals_and_auto_placement() {
     let too_many = lead_client.call(
         10,
         "crawl.start",
-        &code_free_start_params(
-            "refused-exceed",
-            json!(3),
-            seeds.clone(),
-            settings.clone(),
-            vec![],
-        ),
+        &code_free_start_params("refused-exceed", &json!(3), &seeds, &settings, &[]),
     );
     assert_eq!(
         too_many["error"]["data"]["code"],
@@ -296,13 +292,7 @@ fn partitioned_crawl_refusals_and_auto_placement() {
     let prof_reply = lead_client.call(
         11,
         "crawl.start",
-        &code_free_start_params(
-            "refused-profile",
-            json!(2),
-            seeds.clone(),
-            prof_settings,
-            vec![],
-        ),
+        &code_free_start_params("refused-profile", &json!(2), &seeds, &prof_settings, &[]),
     );
     assert_eq!(
         prof_reply["error"]["data"]["code"],
@@ -324,10 +314,10 @@ fn partitioned_crawl_refusals_and_auto_placement() {
         "crawl.start",
         &code_free_start_params(
             "refused-state-file",
-            json!(2),
-            seeds.clone(),
-            state_file_settings,
-            vec![],
+            &json!(2),
+            &seeds,
+            &state_file_settings,
+            &[],
         ),
     );
     assert_eq!(
@@ -347,7 +337,7 @@ fn partitioned_crawl_refusals_and_auto_placement() {
     let cdp_reply = lead_client.call(
         13,
         "crawl.start",
-        &code_free_start_params("refused-cdp", json!(2), seeds.clone(), cdp_settings, vec![]),
+        &code_free_start_params("refused-cdp", &json!(2), &seeds, &cdp_settings, &[]),
     );
     assert_eq!(
         cdp_reply["error"]["data"]["code"],
@@ -359,7 +349,7 @@ fn partitioned_crawl_refusals_and_auto_placement() {
     let auto_started = lead_client.call(
         14,
         "crawl.start",
-        &code_free_start_params("auto-placed", json!("auto"), seeds, settings, vec![]),
+        &code_free_start_params("auto-placed", &json!("auto"), &seeds, &settings, &[]),
     );
     assert!(auto_started.get("error").is_none(), "{auto_started}");
     let parts = auto_started["result"]["partitions"].as_array().unwrap();
@@ -411,10 +401,10 @@ fn partitioned_crawl_checkpoint_abort_and_binding_limit() {
         "crawl.start",
         &code_free_start_params(
             "part-cp-abort",
-            json!(2),
-            seeds.clone(),
-            keep_alive_settings,
-            vec![],
+            &json!(2),
+            &seeds,
+            &keep_alive_settings,
+            &[],
         ),
     );
     assert!(started.get("error").is_none(), "{started}");
@@ -453,10 +443,10 @@ fn partitioned_crawl_checkpoint_abort_and_binding_limit() {
         "crawl.start",
         &code_free_start_params(
             "part-binding-limit",
-            json!(2),
-            seeds,
-            slow_settings,
-            vec![json!({ "usage_kind": "requests", "amount": 3 })],
+            &json!(2),
+            &seeds,
+            &slow_settings,
+            &[json!({ "usage_kind": "requests", "amount": 3 })],
         ),
     );
     assert!(limited.get("error").is_none(), "{limited}");

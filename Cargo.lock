@@ -3763,7 +3763,6 @@ dependencies = [
  "goodfetch-dataset",
  "goodfetch-dev-workspace-hack",
  "goodfetch-engine",
- "goodfetch-fetch-tier",
  "goodfetch-frontier",
  "goodfetch-memory-site",
  "goodfetch-protocol",

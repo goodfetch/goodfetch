@@ -1367,6 +1367,34 @@ impl<'a> Pooled<'a> {
 /// a work item leased waits for its Session of the browser client to be
 /// drawn, the Run draws those again first, in their turn, and admits no
 /// other work item, so no more wait than its Connections have room for
+async fn record_in_flight_start(
+    run: &std::sync::Arc<CrawlRun>,
+    pooled: &Pooled<'_>,
+    leased: &crate::work_items::Leased,
+    fetches: Option<FetchTier>,
+) {
+    pooled.fetching.in_flight.lock().await.began(
+        run,
+        InFlightRequest {
+            request_id: leased.crawl_request.id.clone(),
+            url: leased.crawl_request.url.clone(),
+            phase: if fetches.is_some() {
+                InFlightPhase::Fetching
+            } else {
+                InFlightPhase::Handling
+            },
+            tier: fetches.map(|tier| tier.as_str().to_owned()),
+            attempt: leased.attempt,
+            started_at: run.identity.point_in_time(),
+        },
+    );
+    if let Some(router) = pooled.state.stored().partition_router() {
+        router.on_start_fetch(&leased.waiting.key);
+    }
+}
+
+/// Leases ready work items to every handler server with room, up to
+/// `handler_concurrency`, and starts each attempt on `pages`.
 /// (#2178).
 async fn lease_to_servers(
     run: &std::sync::Arc<CrawlRun>,
@@ -1446,24 +1474,7 @@ async fn lease_to_servers(
                 reader.as_ref(),
             );
             let fetches = tiering.tier().or(leased.sitemap.then_some(FetchTier::Http));
-            pooled.fetching.in_flight.lock().await.began(
-                run,
-                InFlightRequest {
-                    request_id: leased.crawl_request.id.clone(),
-                    url: leased.crawl_request.url.clone(),
-                    phase: if fetches.is_some() {
-                        InFlightPhase::Fetching
-                    } else {
-                        InFlightPhase::Handling
-                    },
-                    tier: fetches.map(|tier| tier.as_str().to_owned()),
-                    attempt: leased.attempt,
-                    started_at: run.identity.point_in_time(),
-                },
-            );
-            if let Some(router) = pooled.state.stored().partition_router() {
-                router.on_start_fetch(&leased.waiting.key);
-            }
+            record_in_flight_start(run, &pooled, &leased, fetches).await;
             pages.start(Box::new(Start {
                 server: (place, server.context.clone()),
                 leased: (leased, (session, in_browser), leased_count(&run.identity)),

@@ -198,11 +198,6 @@ count = 1
 how = "masked: a copy of the run file, whose texts were masked as `Scope::Kept` when written"
 
 [[writer]]
-path = "crates/goodfetch-engine/src/checkpoint_storage.rs"
-count = 1
-how = "masked: stages a downloaded copy of the Checkpoint run file, whose texts were masked as `Scope::Kept` when written; no object-storage credential is written to disk"
-
-[[writer]]
 path = "crates/goodfetch-engine/src/crash_report.rs"
 count = 1
 how = "masked: each report is masked as `Scope::Kept`"
@@ -379,8 +374,8 @@ how = "holds no value: Checkpoint file bytes already masked and written by the R
 
 [[writer]]
 path = "crates/goodfetch-engine/src/group/store.rs"
-count = 7
-how = "holds no value: group membership metadata, mTLS certificates, revocation lists, join token SHA-256 hashes, and lead epoch state"
+count = 8
+how = "holds no value: group membership metadata, mTLS certificates, revocation lists, join token SHA-256 hashes, lead epoch state, replicated store snapshots (settings by reference), and pending erasure target IDs (Run IDs and Saved identity names)"
 
 [[writer]]
 path = "crates/foxhound/goodfetch-partitioned-crawl/src/store.rs"

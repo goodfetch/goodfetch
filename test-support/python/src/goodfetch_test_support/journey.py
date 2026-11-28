@@ -571,7 +571,6 @@ def start_journey_run(
     browser_download: BrowserDownload | None = None,
     daemon: bool | None = None,
     http_listener: bool | None = None,
-    browser: bool = False,
 ) -> JourneyRun:
     """Starts the variant on `surface` of the Journey `file` holds.
 
@@ -592,7 +591,6 @@ def start_journey_run(
             (defaults to `True` for `integration-*` surfaces).
         http_listener: Whether the started Daemon enables its HTTP JSON-RPC
             listener (defaults to `True` for `integration-*` surfaces).
-        browser: Whether to lay out a Browser cache in the Journey's home.
 
     Raises:
         JourneyUnreadable: The file cannot be read.
@@ -674,7 +672,6 @@ def journey(
                 browser_download=browser_download,
                 daemon=daemon,
                 http_listener=http_listener,
-                browser=browser,
             ) as run:
                 if run.id != journey_id:
                     message = (

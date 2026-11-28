@@ -288,6 +288,10 @@ mod tests {
 
     /// Covers: story:3-120, error:session_bound_to_machine, error:browser_borrowed
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers all ADR 0056 SessionSource refusal matrix cases in one test"
+    )]
     fn adr_0056_session_source_refusals() {
         let multi = Some(Partitions::Count(NonZeroU32::new(2).unwrap()));
 

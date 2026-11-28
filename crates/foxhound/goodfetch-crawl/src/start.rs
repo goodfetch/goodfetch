@@ -693,6 +693,38 @@ async fn start(
     .await
 }
 
+struct UnpackedPartitionOptions {
+    extra_limit_scopes: Vec<goodfetch_protocol::run::LimitScope>,
+    router: Option<Arc<dyn PartitionRouter>>,
+    membership_writer: Option<MembershipWriter>,
+    initial_held_domains: Vec<String>,
+}
+
+impl UnpackedPartitionOptions {
+    fn from_option(options: Option<PartitionStartOptions>) -> Self {
+        match options {
+            Some(opts) => Self {
+                extra_limit_scopes: opts.extra_limit_scopes,
+                router: Some(opts.router),
+                membership_writer: opts.membership_writer,
+                initial_held_domains: opts.initial_held_domains,
+            },
+            None => Self {
+                extra_limit_scopes: Vec::new(),
+                router: None,
+                membership_writer: None,
+                initial_held_domains: Vec::new(),
+            },
+        }
+    }
+}
+
+fn record_output_path(recording: Option<&goodfetch_protocol::run::Recording>) -> Option<String> {
+    recording
+        .filter(|r| r.mode == goodfetch_protocol::run::RecordingMode::Record)
+        .map(|r| r.path.clone())
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper uniting crawl.start and Partitioned crawl member starts without duplicating validation"
@@ -724,39 +756,22 @@ async fn start_with_options(
     let datasets = pages.map_or_else(|| Datasets::declare(&params.datasets), Ok)?;
     FetchTiers::check(settings.resolved(), &labels.settings)?;
     sinks.check(settings.resolved(), datasets.declarations())?;
-    let (extra_limit_scopes, partition_router, membership_writer, initial_held_domains) =
-        match partition_options {
-            Some(opts) => (
-                opts.extra_limit_scopes,
-                Some(opts.router),
-                opts.membership_writer,
-                opts.initial_held_domains,
-            ),
-            None => (Vec::new(), None, None, Vec::new()),
-        };
+    let unpacked = UnpackedPartitionOptions::from_option(partition_options);
     let invariants = Invariants::of_settings(
         settings.resolved(),
         &params.labels,
         fragments,
         avoid_trap_links.clone(),
     )?
-    .with_partition_router(partition_router.clone());
+    .with_partition_router(unpacked.router.clone());
     let egress = domain_policy(settings.resolved())?;
     let existing_seeds =
         schema_unchanged(&context, run_id.as_ref(), &invariants, &datasets).await?;
-    let seeding = egress.clone();
-    // Each seed is keyed in the write that adds it, as its gate will key
-    // it, so the crawl opens with no work item to key (#2168).
     let keys = context.runs().keys(settings.resolved());
     let seeds: Vec<Seed> = override_seeds.unwrap_or_else(|| params.seeds.iter().cloned().collect());
-    let record_path = params
-        .recording
-        .as_ref()
-        .filter(|r| r.mode == goodfetch_protocol::run::RecordingMode::Record)
-        .map(|r| r.path.clone());
+    let record_path = record_output_path(params.recording.as_ref());
     let inputs = seed_inputs(&seeds, params.recording.as_ref());
     let replayed = open_replay(params.recording.as_ref(), settings.resolved(), &context).await?;
-    // A Run that exists goes on with its seeds admitted once (ADR 0102).
     let checked = if existing_seeds.is_some() {
         Vec::new()
     } else {
@@ -765,7 +780,6 @@ async fn start_with_options(
     let (declared, opening, serving) = (params.labels, datasets.clone(), invariants.clone());
     let admitted = code_free::admitted(params.extraction.as_ref(), checked);
     let crawl = CodeFreeCrawl::of(params.extraction, params.declaration);
-    let recording = crawl.clone();
     let hooks = params.hooks;
     let new_answers: Arc<OnceLock<Vec<Enqueued>>> = Arc::default();
     let weakened = weakened_settings(settings.resolved(), &avoid_trap_links);
@@ -781,11 +795,11 @@ async fn start_with_options(
                 ended_by: DRIVING.ended_by,
                 initialize: Some(initialize(
                     invariants,
-                    (declared.clone(), datasets, recording, hooks.clone()),
+                    (declared.clone(), datasets, crawl.clone(), hooks.clone()),
                     keys,
-                    seeding,
+                    egress.clone(),
                     admitted,
-                    membership_writer,
+                    unpacked.membership_writer,
                     Arc::clone(&new_answers),
                 )),
                 policy_version: settings.resolved().policy_version().map(str::to_owned),
@@ -797,14 +811,14 @@ async fn start_with_options(
                 settings: Some(settings.clone()),
                 detached: params.detached,
             },
-            extra_limit_scopes,
+            unpacked.extra_limit_scopes,
         )
         .await
         .map_err(start_error)?;
     finish_started(
         started,
         (replayed, record_path),
-        (partition_router, initial_held_domains),
+        (unpacked.router, unpacked.initial_held_domains),
         context,
         crawls,
         (tiers, sinks),

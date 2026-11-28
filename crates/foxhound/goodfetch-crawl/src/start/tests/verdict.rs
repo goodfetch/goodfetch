@@ -11,7 +11,7 @@ use goodfetch_engine::run_state::RunStateOptions;
 use goodfetch_test_support::TestEnv;
 use serde_json::{Value, json};
 
-use super::{Reply, answer_all, crawl, default_dependencies, dependencies, seeds};
+use super::{Reply, answer_all, crawl, default_dependencies, seeds};
 
 /// The report of the crawl `run_id` of two seeds, started with `settings`,
 /// once `run.finish` drained it.
@@ -217,7 +217,7 @@ fn an_unwritten_crawl_with_block_classification_off_needs_review_naming_the_key(
     let env = TestEnv::new();
     let home = env.home().to_owned();
     let reply = crawl(
-        || dependencies(&env, RunStateOptions::default()),
+        || default_dependencies(&env, RunStateOptions::default()),
         async |client| {
             client
                 .call(
@@ -226,6 +226,7 @@ fn an_unwritten_crawl_with_block_classification_off_needs_review_naming_the_key(
                         "run_id": "unwritten-unclassified",
                         "seeds": seeds(1),
                         "settings": {
+                            "timeout": { "handler": 1000 },
                             "run_state": { "durability": "full" },
                             "fetch": { "block_classification": false },
                         },
@@ -263,7 +264,7 @@ fn an_unwritten_crawl_with_nothing_switched_off_does_not_claim_verified() {
     let env = TestEnv::new();
     let home = env.home().to_owned();
     let reply = crawl(
-        || dependencies(&env, RunStateOptions::default()),
+        || default_dependencies(&env, RunStateOptions::default()),
         async |client| {
             client
                 .call(
@@ -271,7 +272,10 @@ fn an_unwritten_crawl_with_nothing_switched_off_does_not_claim_verified() {
                     json!({
                         "run_id": "unwritten-checked",
                         "seeds": seeds(1),
-                        "settings": { "run_state": { "durability": "full" } },
+                        "settings": {
+                            "timeout": { "handler": 1000 },
+                            "run_state": { "durability": "full" },
+                        },
                         "labels": { "page": {} },
                     }),
                     &mut |_| Reply::Silent,

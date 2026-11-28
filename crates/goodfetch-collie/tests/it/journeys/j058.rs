@@ -134,36 +134,16 @@ fn non_empty_str(values: &Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn exercise_browser_session(client: &mut McpClient, rendered_url: &str) -> (String, Value, String) {
-    let started = client.call_structured("run_start", &json!({}));
-    let run_id = started["run_id"]
-        .as_str()
-        .expect("run_start returns run_id")
-        .to_owned();
-
-    let session = client.call_structured("run_new_session", &json!({ "run_id": run_id }));
-    let session_id = session["session_id"]
-        .as_str()
-        .expect("run_new_session returns session_id")
-        .to_owned();
-
-    let opened = client.call_structured("session_new_page", &json!({ "session_id": session_id }));
-    let page_id = opened["page_id"]
-        .as_str()
-        .expect("session_new_page returns page_id")
-        .to_owned();
-
-    let _ = client.call_structured(
-        "page_goto",
-        &json!({ "page_id": page_id, "url": rendered_url }),
-    );
-
-    // `ITEM_SCRIPT` populates the shadow-root `h1.name` and AJAX `span.price`
-    // asynchronously after `load`; poll `page_read` within a short deadline
-    // until the AJAX-populated `span.price` is present, then read the shadow
-    // DOM heading from `page_formats`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous Journey test polls MCP page_read with a bounded deadline while ITEM_SCRIPT finishes its local AJAX fetch"
+)]
+fn wait_for_rendered_item_fields(
+    client: &mut McpClient,
+    page_id: &str,
+) -> (String, String, String) {
     let deadline = Instant::now() + Duration::from_secs(10);
-    let (id, price, details_url) = loop {
+    loop {
         let read = client.call_structured(
             "page_read",
             &json!({
@@ -190,14 +170,41 @@ fn exercise_browser_session(client: &mut McpClient, rendered_url: &str) -> (Stri
             non_empty_str(values, "price"),
             non_empty_str(values, "details_url"),
         ) {
-            break (id, price, details_url);
+            return (id, price, details_url);
         }
         assert!(
             Instant::now() < deadline,
             "timed out waiting for rendered/2 script fields; last read: {read}"
         );
         thread::sleep(Duration::from_millis(50));
-    };
+    }
+}
+
+fn exercise_browser_session(client: &mut McpClient, rendered_url: &str) -> (String, Value, String) {
+    let started = client.call_structured("run_start", &json!({}));
+    let run_id = started["run_id"]
+        .as_str()
+        .expect("run_start returns run_id")
+        .to_owned();
+
+    let session = client.call_structured("run_new_session", &json!({ "run_id": run_id }));
+    let session_id = session["session_id"]
+        .as_str()
+        .expect("run_new_session returns session_id")
+        .to_owned();
+
+    let opened = client.call_structured("session_new_page", &json!({ "session_id": session_id }));
+    let page_id = opened["page_id"]
+        .as_str()
+        .expect("session_new_page returns page_id")
+        .to_owned();
+
+    let _ = client.call_structured(
+        "page_goto",
+        &json!({ "page_id": page_id, "url": rendered_url }),
+    );
+
+    let (id, price, details_url) = wait_for_rendered_item_fields(client, &page_id);
 
     let formats = client.call_structured(
         "page_formats",
@@ -213,10 +220,10 @@ fn exercise_browser_session(client: &mut McpClient, rendered_url: &str) -> (Stri
         .lines()
         .find_map(|line| line.trim().strip_prefix("# ").map(str::trim))
         .filter(|heading| !heading.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            panic!("rendered/2 shadow-root h1.name missing from markdown: {markdown:?}")
-        });
+        .map_or_else(
+            || panic!("rendered/2 shadow-root h1.name missing from markdown: {markdown:?}"),
+            str::to_owned,
+        );
 
     let _ = client.call_structured(
         "page_goto",
@@ -251,10 +258,6 @@ fn exercise_browser_session(client: &mut McpClient, rendered_url: &str) -> (Stri
     (run_id, record, lifecycle)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "a Journey variant is one test of its every step and check, in its file's order (TESTING.md, Journeys)"
-)]
 fn run_variant(surface: &str, transport: Transport) {
     let mut run = JourneyRun::start("J-058", surface, Path::new(COLLIE), ResultDocument::journey)
         .unwrap_or_else(|error| panic!("J-058 {surface} starts: {error}"));

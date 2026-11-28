@@ -53,3 +53,17 @@ regexes = ['''0123456789abcdef''']
 [[allowlists]]
 description = "The name of the environment variable the Proving ground's online copy reads its Anubis signing key from (#168), in its module docs and settings: a variable's name, not its value"
 regexes = ['''PROVING_GROUND_ANUBIS_HS512_SECRET''']
+
+[[rules]]
+id = "generic-api-key"
+
+[[rules.allowlists]]
+description = "Synthetic RFC 2606 .test host:port URLs in JUnit result documents (#3322): Proving ground hosts such as 1.access-policy.test and 1.access.test trigger generic-api-key on the ephemeral port and path"
+condition = "AND"
+paths = [
+  '''(^|/)result-documents/[^/]+\.json$''',
+]
+regexTarget = "match"
+regexes = [
+  '''^[a-zA-Z0-9._-]+\.test:[0-9]{1,5}(/[a-zA-Z0-9._/%-]*)?["'`)\],\s.;]*$''',
+]

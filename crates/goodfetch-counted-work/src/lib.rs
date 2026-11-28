@@ -15,7 +15,10 @@
 //! table of rows.
 
 mod compiled;
+mod html;
 mod sync;
+
+pub use html::MAX_HTML_NESTING_DEPTH;
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -554,15 +557,12 @@ impl CountedWork {
     }
 
     /// `html` parsed into a tree, counted on `row`: the one function an HTML
-    /// parse goes through (ADR 0140).
+    /// parse goes through (ADR 0140). Element nesting depth is capped at
+    /// [`MAX_HTML_NESTING_DEPTH`] at parse time (#3614).
     #[must_use]
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the one counted function of an HTML parse (ADR 0140)"
-    )]
     pub fn parse_html(&self, row: Row, html: &str) -> ParsedHtml {
         self.count(row);
-        dom_query::Document::from(html)
+        html::parse_html(html)
     }
 
     /// A copy of the tree `tree`, counted on `row`: the one function a parsed

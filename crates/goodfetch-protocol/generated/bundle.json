@@ -5232,6 +5232,14 @@
           "$ref": "#/$defs/RequestMeta",
           "arrived_in": "0.1"
         },
+        "checkpoint": {
+          "arrived_in": "0.1",
+          "description": "A Checkpoint to resume from, a path on the engine's machine, which\nbecomes the Run's state in this engine's run folder (ADRs 0002 and\n0104): lets a program whose crawl declares Hooks in code resume the\nRun from a Checkpoint on another engine while declaring its Hooks\nagain. Requires `run_id`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "datasets": {
           "arrived_in": "0.1",
           "description": "The crawl's Datasets, each with its JSON Schema and its key (ADR\n0103): a second of one name fails the start with\n`dataset_duplicate`, and a key on a field the schema does not\nrequire with `dataset_key_invalid`. Its handlers push Records only\ninto these.",
@@ -34511,7 +34519,7 @@
                     "type": "integer"
                   },
                   "close": {
-                    "description": "One bound for a stop of a Run: how long `run.stop` or a scope's close waits for its next safe point before it fails with `deadline_exceeded`, the Run still stopping there, and how long that safe point then waits for each running Effect body's `effect.close` before it cuts the body short, in a drain no later than half of `daemon.drain_grace` from the drain's start: 30 s.",
+                    "description": "How long each phase of a Run's stop may wait: how long `run.stop` or a scope's close waits for the Run's next safe point before failing with `deadline_exceeded` (the Run still stopping there), and how long that safe point then waits for each running Effect body's `effect.close` before cutting the body short (in a drain, no later than half of `daemon.drain_grace` from the drain's start): 30 s.",
                     "minimum": 0,
                     "type": "integer"
                   },
@@ -39767,7 +39775,7 @@
                     "type": "integer"
                   },
                   "close": {
-                    "description": "One bound for a stop of a Run: how long `run.stop` or a scope's close waits for its next safe point before it fails with `deadline_exceeded`, the Run still stopping there, and how long that safe point then waits for each running Effect body's `effect.close` before it cuts the body short, in a drain no later than half of `daemon.drain_grace` from the drain's start: 30 s.",
+                    "description": "How long each phase of a Run's stop may wait: how long `run.stop` or a scope's close waits for the Run's next safe point before failing with `deadline_exceeded` (the Run still stopping there), and how long that safe point then waits for each running Effect body's `effect.close` before cutting the body short (in a drain, no later than half of `daemon.drain_grace` from the drain's start): 30 s.",
                     "minimum": 0,
                     "type": "integer"
                   },
@@ -45139,7 +45147,7 @@
                     "type": "integer"
                   },
                   "close": {
-                    "description": "One bound for a stop of a Run: how long `run.stop` or a scope's close waits for its next safe point before it fails with `deadline_exceeded`, the Run still stopping there, and how long that safe point then waits for each running Effect body's `effect.close` before it cuts the body short, in a drain no later than half of `daemon.drain_grace` from the drain's start: 30 s.",
+                    "description": "How long each phase of a Run's stop may wait: how long `run.stop` or a scope's close waits for the Run's next safe point before failing with `deadline_exceeded` (the Run still stopping there), and how long that safe point then waits for each running Effect body's `effect.close` before cutting the body short (in a drain, no later than half of `daemon.drain_grace` from the drain's start): 30 s.",
                     "minimum": 0,
                     "type": "integer"
                   },
@@ -50527,7 +50535,7 @@
                     "type": "integer"
                   },
                   "close": {
-                    "description": "One bound for a stop of a Run: how long `run.stop` or a scope's close waits for its next safe point before it fails with `deadline_exceeded`, the Run still stopping there, and how long that safe point then waits for each running Effect body's `effect.close` before it cuts the body short, in a drain no later than half of `daemon.drain_grace` from the drain's start: 30 s.",
+                    "description": "How long each phase of a Run's stop may wait: how long `run.stop` or a scope's close waits for the Run's next safe point before failing with `deadline_exceeded` (the Run still stopping there), and how long that safe point then waits for each running Effect body's `effect.close` before cutting the body short (in a drain, no later than half of `daemon.drain_grace` from the drain's start): 30 s.",
                     "minimum": 0,
                     "type": "integer"
                   },

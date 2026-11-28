@@ -7,7 +7,7 @@
 //! pass. The tests run the pinned cargo-semver-checks on a workspace of
 //! three small crates under the Products' crates' names, and the protocol
 //! crate that two of them depend on by path.
-//! Covers: story:1-30
+//! Covers: story:1-30, story:11-175
 
 use crate::workspace::{Workspace, finding};
 

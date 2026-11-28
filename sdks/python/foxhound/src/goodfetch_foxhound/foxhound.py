@@ -347,6 +347,7 @@ class AsyncFoxhound(AsyncConnection):
         *,
         seeds: Iterable[RequestSeed | SitemapSeed],
         run_id: str | None = None,
+        checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
         settings: CrawlSettings | None = None,
@@ -359,6 +360,7 @@ class AsyncFoxhound(AsyncConnection):
         *,
         seeds: Iterable[RequestSeed | SitemapSeed],
         run_id: str | None = None,
+        checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
         settings: CrawlSettings | None = None,
@@ -370,6 +372,7 @@ class AsyncFoxhound(AsyncConnection):
         *,
         seeds: Iterable[RequestSeed | SitemapSeed],
         run_id: str | None = None,
+        checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
         settings: CrawlSettings | None = None,
@@ -405,6 +408,9 @@ class AsyncFoxhound(AsyncConnection):
                 resumes the Run if it was interrupted, or returns it as it
                 ended (`started_as` says which); the engine generates one
                 when it is left out (ADR 0102).
+            checkpoint: A Checkpoint path on the engine's machine to resume
+                from while declaring this crawl's Hooks in code again
+                (ADRs 0002 and 0104). Requires `run_id`.
             tags: Opaque Run tags (at most 16, each at most 64 characters).
             limits: The Run's own Limits (ADR 0080).
             settings: The Run's own settings, Collie's and Foxhound's.
@@ -443,6 +449,7 @@ class AsyncFoxhound(AsyncConnection):
             crawl,
             seeds=seeds,
             run_id=run_id,
+            checkpoint=checkpoint,
             tags=tags,
             limits=limits,
             settings=settings,
@@ -771,6 +778,7 @@ class Foxhound(Connection):
         *,
         seeds: Iterable[RequestSeed | SitemapSeed],
         run_id: str | None = None,
+        checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
         settings: CrawlSettings | None = None,
@@ -783,6 +791,7 @@ class Foxhound(Connection):
         *,
         seeds: Iterable[RequestSeed | SitemapSeed],
         run_id: str | None = None,
+        checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
         settings: CrawlSettings | None = None,
@@ -794,6 +803,7 @@ class Foxhound(Connection):
         *,
         seeds: Iterable[RequestSeed | SitemapSeed],
         run_id: str | None = None,
+        checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
         settings: CrawlSettings | None = None,
@@ -829,6 +839,9 @@ class Foxhound(Connection):
                 resumes the Run if it was interrupted, or returns it as it
                 ended (`started_as` says which); the engine generates one
                 when it is left out (ADR 0102).
+            checkpoint: A Checkpoint path on the engine's machine to resume
+                from while declaring this crawl's Hooks in code again
+                (ADRs 0002 and 0104). Requires `run_id`.
             tags: Opaque Run tags (at most 16, each at most 64 characters).
             limits: The Run's own Limits (ADR 0080).
             settings: The Run's own settings, Collie's and Foxhound's.
@@ -855,6 +868,7 @@ class Foxhound(Connection):
             crawl,
             seeds=list(seeds),
             run_id=run_id,
+            checkpoint=checkpoint,
             tags=None if tags is None else list(tags),
             limits=limits,
             settings=settings,

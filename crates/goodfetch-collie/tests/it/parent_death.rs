@@ -3,9 +3,10 @@
 //! started the engine is killed (`kill -9`, `TerminateProcess` on Windows)
 //! at a moment drawn from the test's seed among the `$/events` it observed,
 //! while its stdin stays open, as when a forked child still holds it, and
-//! the engine still ends: the kernel kills it on Linux (`PR_SET_PDEATHSIG`)
-//! and on Windows (a kill-on-close Job Object), and its kqueue `NOTE_EXIT`
-//! watch stops it on macOS. Each Run's writer lock is then free. Fixed
+//! the engine still ends: its `pidfd_open` watch stops it on Linux
+//! (issue 3372), its kqueue `NOTE_EXIT` watch stops it on macOS, and the
+//! kernel kills it on Windows (a kill-on-close Job Object). Each Run's
+//! writer lock is then free. Fixed
 //! seeds run in the Pre-merge suite and on every OS in the Release suite;
 //! the case seeded by `GOODFETCH_TEST_SEED` takes new seeds in the
 //! nightly-only job.
@@ -159,5 +160,93 @@ fn an_attached_engine_ends_when_its_client_is_killed_without_closing_its_stdin(
         writers,
         vec![Writer::None; started.len()],
         "the killed Client's engine still writes its Runs"
+    );
+}
+
+/// Spawning an Attached engine from a worker thread that then exits must not
+/// kill the engine: only the parent process exiting ends it (#3372).
+///
+/// Covers: story:3-14
+#[test]
+fn an_attached_engine_survives_the_exit_of_the_thread_that_spawned_it() {
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let env = TestEnv::new();
+    let mut command = env.process_command(COLLIE);
+    command
+        .arg("attached-engine")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // Spawn the Attached engine from a worker thread that stays alive until
+    // the engine has started up and answered `hello` (so its parent watch is
+    // installed), then exits while the parent process keeps running.
+    let (spawned_tx, spawned_rx) = mpsc::channel();
+    let (exit_tx, exit_rx) = mpsc::channel();
+    let spawner = std::thread::spawn(move || {
+        let child = command.spawn().unwrap();
+        spawned_tx.send(child).unwrap();
+        let _ = exit_rx.recv();
+    });
+    let mut engine = KillOnDrop(spawned_rx.recv().unwrap());
+    let mut stdin = engine.0.stdin.take().unwrap();
+    let stdout = engine.0.stdout.take().unwrap();
+    let (lines, messages) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if lines.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let next = || -> Value {
+        match messages.recv_timeout(DEADLINE) {
+            Ok(line) => serde_json::from_str(&line.unwrap()).unwrap(),
+            Err(RecvTimeoutError::Disconnected) => {
+                panic!("the engine ended when its spawning thread exited")
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                panic!("the engine sent nothing within {DEADLINE:?}")
+            }
+        }
+    };
+
+    send(
+        &mut stdin,
+        &Hello::needing(Product::Collie).id("hello").message(),
+    );
+    let hello = next();
+    assert_eq!(hello["id"], json!("hello"));
+    assert!(hello.get("result").is_some(), "hello failed: {hello}");
+
+    // Now exit the spawning OS thread and wait until it is gone.
+    exit_tx.send(()).unwrap();
+    spawner.join().unwrap();
+
+    // Verify the engine still serves requests after the spawning thread exited.
+    send(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "id": 1, "method": "run.start", "params": { "run_id": "after-thread-exit" } }),
+    );
+    let started = next();
+    assert_eq!(started["id"], json!(1));
+    assert!(
+        started.get("result").is_some(),
+        "run.start failed: {started}"
+    );
+
+    // Closing stdin ends the Attached engine cleanly.
+    drop(stdin);
+    let status = engine.0.wait().unwrap();
+    let _ = reader.join();
+    assert!(
+        status.success(),
+        "the Attached engine did not exit cleanly after stdin closed: {status:?}"
     );
 }

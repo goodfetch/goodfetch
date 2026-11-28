@@ -33,8 +33,12 @@
 //! by its handler or a Hook, or on an engine that is no Daemon, with
 //! `detach_unsupported`, before the Run begins; a code-free crawl started
 //! detached on a Daemon outlives its Connection.
+//!
+//! Size: one concern — `crawl.start`'s admission, settings/schema validation,
+//! Checkpoint resume, and handoff into the crawl delivery loop.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use goodfetch_dataset::{Began, Datasets};
@@ -42,10 +46,13 @@ use goodfetch_engine::admission::Keys;
 use goodfetch_engine::audit::Origin;
 use goodfetch_engine::egress::Policy;
 use goodfetch_engine::run::{
-    InProgram, StartLimits, checkpoint_interval, client_start, resume_run, run_error, run_id,
-    run_layer, settings_error, start_error,
+    InProgram, ResumeSource, StartLimits, checkpoint_interval, client_start, resume_run, run_error,
+    run_id, run_layer, settings_error, start_error,
 };
-use goodfetch_engine::runs::{Driving, EndedBy, Initialize, RunError, Start, Started};
+use goodfetch_engine::runs::{
+    CheckpointRead, Driving, EndedBy, FromCheckpoint, Initialize, RunError, Start, StartError,
+    Started,
+};
 use goodfetch_engine::settings::{Opening, Resolved, RunSettings};
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
 use goodfetch_fetch_tier::FetchTiers;
@@ -62,6 +69,7 @@ use goodfetch_protocol::foxhound::hook::CrawlHookDeclaration;
 use goodfetch_protocol::foxhound::settings::{
     FEATURE_SWITCHED_OFF, PROVENANCE_LOG, SWITCHED_OFF_FEATURES,
 };
+use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::warning::PERSONAL_DATA_NOTICE as PERSONAL_DATA_WARNING;
 use goodfetch_protocol::run::{
     Lifecycle, RUN_NOT_FOUND, RunDetails, RunId, RunKind, RunParams, RunReport, RunStarted,
@@ -327,7 +335,7 @@ async fn start(
     redeclared: Redeclared,
     pages: code_free::Pages,
 ) -> Result<CrawlStarted, CallError> {
-    let run_id = run_id(params.run_id.as_deref())?;
+    let (run_id, checkpoint) = parse_start_identity(&mut params)?;
     check_client_start(&params, &context)?;
     let given = std::mem::take(&mut params.limits);
     let limits = StartLimits::checked(given, run_id.as_ref(), &context).await?;
@@ -352,8 +360,14 @@ async fn start(
         avoid_trap_links.clone(),
     )?;
     let egress = domain_policy(settings.resolved())?;
-    let existing_seeds =
-        schema_unchanged(&context, run_id.as_ref(), &invariants, &datasets).await?;
+    let existing_seeds = schema_unchanged(
+        &context,
+        run_id.as_ref(),
+        checkpoint.as_deref(),
+        &invariants,
+        &datasets,
+    )
+    .await?;
     let seeding = egress.clone();
     // Each seed is keyed in the write that adds it, as its gate will key
     // it, so the crawl opens with no work item to key (#2168).
@@ -366,47 +380,44 @@ async fn start(
         .map(|r| r.path.clone());
     let inputs = seed_inputs(&seeds, params.recording.as_ref());
     let replayed = open_replay(params.recording.as_ref(), settings.resolved(), &context).await?;
-    // A Run that exists goes on with its seeds admitted once (ADR 0102).
+    let (declared, opening, serving) = (params.labels, datasets.clone(), invariants.clone());
+    let crawl = CodeFreeCrawl::of(params.extraction.clone(), params.declaration.clone());
+    let hooks = params.hooks;
+    if let Some(checkpoint) = checkpoint {
+        let run_id = run_id.expect("invariant: checkpoint requires run_id, checked above");
+        return resume_from_start(
+            (&context, run_id, Some(checkpoint)),
+            (replayed, record_path, software_label(&context)),
+            (settings, limits),
+            (redeclared, &crawls),
+            (opening, declared, serving.payloads().clone(), crawl),
+            hooks,
+            existing_seeds.unwrap_or_default(),
+        )
+        .await;
+    }
     let checked = if existing_seeds.is_some() {
         Vec::new()
     } else {
         work_items::check_seeds(&invariants, seeds, &work)?
     };
-    let (declared, opening, serving) = (params.labels, datasets.clone(), invariants.clone());
     let admitted = code_free::admitted(params.extraction.as_ref(), checked);
-    let crawl = CodeFreeCrawl::of(params.extraction, params.declaration);
-    let recording = crawl.clone();
-    let hooks = params.hooks;
     let new_answers: Arc<OnceLock<Vec<Enqueued>>> = Arc::default();
-    let weakened = weakened_settings(settings.resolved(), &avoid_trap_links);
-    let started = context
-        .runs()
-        .start(Start {
-            run_id,
-            tags: params.tags,
-            kind: RunKind::Crawl,
-            needs: Product::Foxhound,
-            inputs,
-            ended_by: DRIVING.ended_by,
-            initialize: Some(initialize(
-                invariants,
-                (declared.clone(), datasets, recording, hooks.clone()),
-                keys,
-                seeding,
-                admitted,
-                Arc::clone(&new_answers),
-            )),
-            policy_version: settings.resolved().policy_version().map(str::to_owned),
-            weakened,
-            binding: None,
-            clean_up_digest: None,
-            checkpoint_interval: checkpoint_interval(settings.resolved()),
-            timeout: settings.resolved().get(&TIMEOUT_RUN),
-            settings: Some(settings.clone()),
-            detached: params.detached,
-        })
-        .await
-        .map_err(start_error)?;
+    let started = open_crawl_run(
+        &context,
+        (run_id, params.tags, inputs, params.detached),
+        &settings,
+        &avoid_trap_links,
+        initialize(
+            invariants,
+            (declared.clone(), datasets, crawl.clone(), hooks.clone()),
+            keys,
+            seeding,
+            admitted,
+            Arc::clone(&new_answers),
+        ),
+    )
+    .await?;
     finish_started(
         started,
         replayed,
@@ -440,6 +451,64 @@ fn run_own_sinks(settings: &serde_json::Map<String, serde_json::Value>) -> BTree
         }
     }
     names
+}
+
+fn parse_start_identity(
+    params: &mut CrawlStartParams,
+) -> Result<(Option<RunId>, Option<PathBuf>), CallError> {
+    let run_id = run_id(params.run_id.as_deref())?;
+    let checkpoint = params.checkpoint.take().map(PathBuf::from);
+    if checkpoint.is_some() && run_id.is_none() {
+        return Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            "`checkpoint` requires `run_id` to name the Run it resumes.",
+        ));
+    }
+    Ok((run_id, checkpoint))
+}
+
+async fn open_crawl_run(
+    context: &CallContext,
+    (run_id, tags, inputs, detached): (
+        Option<RunId>,
+        goodfetch_protocol::run::Tags,
+        BTreeMap<StartInput, serde_json::Value>,
+        bool,
+    ),
+    settings: &RunSettings,
+    avoid_trap_links: &labels::TrapLinksAvoidance,
+    init: Initialize,
+) -> Result<Started, CallError> {
+    let weakened = weakened_settings(settings.resolved(), avoid_trap_links);
+    context
+        .runs()
+        .start(Start {
+            run_id,
+            tags,
+            kind: RunKind::Crawl,
+            needs: Product::Foxhound,
+            inputs,
+            ended_by: DRIVING.ended_by,
+            initialize: Some(init),
+            policy_version: settings.resolved().policy_version().map(str::to_owned),
+            weakened,
+            binding: None,
+            clean_up_digest: None,
+            checkpoint_interval: checkpoint_interval(settings.resolved()),
+            timeout: settings.resolved().get(&TIMEOUT_RUN),
+            settings: Some(settings.clone()),
+            detached,
+        })
+        .await
+        .map_err(start_error)
+}
+
+fn software_label(context: &CallContext) -> String {
+    format!(
+        "{} {}",
+        context.identity().product.name(),
+        context.identity().product_version
+    )
 }
 
 fn check_label_session_settings(
@@ -505,11 +574,7 @@ async fn finish_started(
 ) -> Result<CrawlStarted, CallError> {
     let (opening, declared, serving, crawl, labels, hooks) = declarations;
     let (new_answers, existing_seeds) = seeds;
-    let software = format!(
-        "{} {}",
-        context.identity().product.name(),
-        context.identity().product_version
-    );
+    let software = software_label(&context);
     match started {
         Started::New(run) => {
             if let Some(replayed) = replayed {
@@ -542,26 +607,9 @@ async fn finish_started(
         // An interrupted Run resumes under the declarations this start
         // checked (ADR 0102), its driver recording them.
         Started::Interrupted(run_id) => {
-            if let Some(replayed) = replayed {
-                context
-                    .engine()
-                    .recordings()
-                    .attach(run_id.clone(), replayed);
-            } else if let Some(path) = record_path {
-                let recorder = context.engine().new_recorder(
-                    path,
-                    run_id.clone(),
-                    software,
-                    true,
-                    !context.is_daemon(),
-                );
-                context
-                    .engine()
-                    .recordings()
-                    .attach_recorder(run_id.clone(), recorder);
-            }
-            match resume_started(
-                (&context, run_id.clone()),
+            resume_from_start(
+                (&context, run_id, None),
+                (replayed, record_path, software),
                 (settings, limits),
                 (redeclared, &crawls),
                 (opening, declared, serving.payloads().clone(), crawl),
@@ -569,13 +617,6 @@ async fn finish_started(
                 existing_seeds.unwrap_or_default(),
             )
             .await
-            {
-                Ok(resumed) => Ok(resumed),
-                Err(error) => {
-                    let _ = context.engine().recordings().take_report_of(&run_id);
-                    Err(error)
-                }
-            }
         }
         Started::Ended(ended) => {
             let kept = (opening, declared, serving.payloads().clone(), crawl);
@@ -807,9 +848,16 @@ fn mark_initial_idle(run: &CrawlRun, settings: &RunSettings, seeds: &[Enqueued])
     }
 }
 
-/// Resumes an interrupted crawl under the declarations checked by `crawl.start`.
-async fn resume_started(
-    (context, run_id): (&CallContext, RunId),
+/// Attaches any Response recording for a resuming `crawl.start`, resumes the
+/// Run (from its local run file or `checkpoint`), and detaches the recording
+/// if the resume fails.
+async fn resume_from_start(
+    (context, run_id, checkpoint): (&CallContext, RunId, Option<PathBuf>),
+    (replayed, record_path, software): (
+        Option<goodfetch_engine::response_recording::Replayed>,
+        Option<String>,
+        String,
+    ),
     (settings, limits): (RunSettings, StartLimits),
     (redeclared, crawls): (Redeclared, &Crawls),
     kept: (
@@ -821,20 +869,83 @@ async fn resume_started(
     hooks: Vec<CrawlHookDeclaration>,
     seeds: Vec<Enqueued>,
 ) -> Result<CrawlStarted, CallError> {
+    if let Some(replayed) = replayed {
+        context
+            .engine()
+            .recordings()
+            .attach(run_id.clone(), replayed);
+    } else if let Some(path) = record_path {
+        let recorder = context.engine().new_recorder(
+            path,
+            run_id.clone(),
+            software,
+            true,
+            !context.is_daemon(),
+        );
+        context
+            .engine()
+            .recordings()
+            .attach_recorder(run_id.clone(), recorder);
+    }
+    match resume_started(
+        (context, run_id.clone(), checkpoint),
+        (settings, limits),
+        (redeclared, crawls),
+        kept,
+        hooks,
+        seeds,
+    )
+    .await
+    {
+        Ok(resumed) => Ok(resumed),
+        Err(error) => {
+            let _ = context.engine().recordings().take_report_of(&run_id);
+            Err(error)
+        }
+    }
+}
+
+/// Resumes an interrupted crawl under the declarations checked by `crawl.start`.
+async fn resume_started(
+    (context, run_id, checkpoint): (&CallContext, RunId, Option<PathBuf>),
+    (settings, limits): (RunSettings, StartLimits),
+    (redeclared, crawls): (Redeclared, &Crawls),
+    kept: (
+        Datasets,
+        BTreeMap<String, LabelDeclaration>,
+        goodfetch_frontier::payload::PayloadRules,
+        Option<CodeFreeCrawl>,
+    ),
+    hooks: Vec<CrawlHookDeclaration>,
+    seeds: Vec<Enqueued>,
+) -> Result<CrawlStarted, CallError> {
+    let has_hooks = !hooks.is_empty();
     // A crawl still ending the Run keeps nothing: the reopen is then
     // checked as no start's (ADR 0104's note of #2912). Stage directly for
     // the resumed driver so a concurrent `run.retry_failed` cannot claim it.
     let pending = redeclared
         .keep_for_resume(&run_id, kept, hooks, crawls)
         .await;
+    // When resuming from a Checkpoint, skip `Driving::reopen_check` only when
+    // the start kept its declarations AND declared Hooks in code (ADR 0104's
+    // note of #3541): a Checkpoint of a crawl with no Hooks still passes
+    // `hooks::undeclared`, while a start that declares no Hooks (such as the
+    // CLI) cannot silently bypass a Checkpoint's recorded Hooks.
+    let redeclared_hooks = pending.is_some() && (checkpoint.is_none() || has_hooks);
+    let from_checkpoint = checkpoint.map(|path| FromCheckpoint {
+        path,
+        rollback: None,
+    });
     let timeout = settings.resolved().get(&TIMEOUT_RUN);
     let resumed = match resume_run(
         context,
         run_id,
-        None,
+        from_checkpoint,
         settings,
         timeout,
-        pending.is_some(),
+        ResumeSource::Start {
+            redeclared: redeclared_hooks,
+        },
         Vec::new(),
     )
     .await
@@ -941,6 +1052,7 @@ fn initialize(
 async fn schema_unchanged(
     context: &CallContext,
     run_id: Option<&RunId>,
+    checkpoint: Option<&Path>,
     invariants: &Invariants,
     datasets: &Datasets,
 ) -> Result<Option<Vec<Enqueued>>, CallError> {
@@ -954,27 +1066,41 @@ async fn schema_unchanged(
         Err(RunError::NotFound(_)) => return Ok(None),
         Err(error) => return Err(failed(error)),
     };
-    let (changed, seeds) = match reader
-        .read(move |connection| {
-            let began = labels::Fragments::read(connection)?;
-            let pending = work_items::pending_labels(connection)?;
-            let changed = declared.schema_changed(connection, |label| {
-                work_items::pending_of(connection, label)
-            })?;
-            let seeds = goodfetch_frontier::seeds::read(connection)?;
-            Ok((began, Began::read(connection)?, pending, changed, seeds))
-        })
-        .await
-    {
-        Ok((began, began_with, pending, changed, seeds)) => {
-            invariants.payloads().resumes(&pending, run_id.as_str())?;
-            invariants.fragments().unchanged(&began, run_id)?;
-            datasets.resumes(&began_with, run_id.as_str())?;
-            (changed, seeds)
-        }
-        Err(RunError::NotFound(_)) => return Ok(None),
-        Err(error) => return Err(failed(error)),
+    let inspect = move |connection: &rusqlite::Connection| {
+        let began = labels::Fragments::read(connection)?;
+        let pending = work_items::pending_labels(connection)?;
+        let changed = declared.schema_changed(connection, |label| {
+            work_items::pending_of(connection, label)
+        })?;
+        let seeds = goodfetch_frontier::seeds::read(connection)?;
+        Ok((began, Began::read(connection)?, pending, changed, seeds))
     };
+    let found = if let Some(checkpoint) = checkpoint {
+        match reader
+            .read_checkpoint(checkpoint.to_path_buf(), RunKind::Crawl, inspect)
+            .await
+        {
+            Ok(Some(CheckpointRead::Matched(found))) => found,
+            Ok(Some(CheckpointRead::WrongKind)) => {
+                return Err(start_error(StartError::Conflict {
+                    run_id: run_id.clone(),
+                    differences: vec![StartInput::Kind],
+                }));
+            }
+            Ok(None) => return Ok(None),
+            Err(error) => return Err(failed(error)),
+        }
+    } else {
+        match reader.read(inspect).await {
+            Ok(found) => found,
+            Err(RunError::NotFound(_)) => return Ok(None),
+            Err(error) => return Err(failed(error)),
+        }
+    };
+    let (began, began_with, pending, changed, seeds) = found;
+    invariants.payloads().resumes(&pending, run_id.as_str())?;
+    invariants.fragments().unchanged(&began, run_id)?;
+    datasets.resumes(&began_with, run_id.as_str())?;
     match changed {
         None => Ok(Some(seeds)),
         Some(changed) => Err(CallError::new(

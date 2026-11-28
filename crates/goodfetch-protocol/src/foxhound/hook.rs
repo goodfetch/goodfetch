@@ -260,10 +260,10 @@ pub struct HookUnknownDetails {
 }
 
 /// A reopen with no start of a Run whose crawl declared Hooks in code
-/// (ADR 0104's note of #2912).
+/// (ADR 0104's note of #2912 and #3541).
 pub const HOOK_UNDECLARED: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "hook_undeclared",
-    description: "`run.resume` or `run.retry_failed` would reopen a Run whose crawl declared Hooks in code, which run in its program and which no start under its ID declared again, so the Run was not reopened and nothing was done: its Hooks would be skipped. The details name the Run and the Hooks its run file records. Resume the Run with `crawl.start` and its Run ID from the program that declares them; to retry an ended Run's failures, call `crawl.start` with its Run ID first, then `run.retry_failed`. `crawl.start` takes no Checkpoint yet, so a Checkpoint of such a Run cannot be resumed.",
+    description: "`run.resume` or `run.retry_failed` would reopen a Run whose crawl declared Hooks in code, which run in its program and which no start under its ID declared again, so the Run was not reopened and nothing was done: its Hooks would be skipped. The details name the Run and the Hooks its run file records. Resume the Run with `crawl.start` and its Run ID (passing `checkpoint` to resume from a Checkpoint) from the program that declares them; to retry an ended Run's failures, call `crawl.start` with its Run ID first, then `run.retry_failed`.",
     group: ErrorGroup::Program,
     retryable: false,
     exit_code: None,

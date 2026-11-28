@@ -109,6 +109,8 @@ export interface StartCrawlOptions {
   readonly seeds: readonly [Seed, ...Seed[]];
   /** Names the Run for good: a start with an existing Run ID resumes the Run if it was interrupted, or returns it as it ended (`startedAs()` says which); the engine generates one when it is left out (ADR 0102). */
   readonly runId?: string | undefined;
+  /** A Checkpoint path on the engine's machine to resume from while declaring this crawl's Hooks in code again (ADRs 0002 and 0104). Requires `runId`. */
+  readonly checkpoint?: string | undefined;
   /** Its tags: at most 16, each at most 64 characters (ADR 0036). */
   readonly tags?: readonly string[] | undefined;
   /** Its own Limits (ADR 0080), Foxhound's Paid fetches included. */
@@ -374,6 +376,7 @@ export class Foxhound implements Connection {
       ...crawlShape(target),
       seeds: [...options.seeds],
       ...(options.runId === undefined ? {} : { runId: options.runId }),
+      ...(options.checkpoint === undefined ? {} : { checkpoint: options.checkpoint }),
       ...(options.tags === undefined ? {} : { tags: [...options.tags] }),
       ...(limits.length === 0 ? {} : { limits }),
       ...(settings === undefined ? {} : { settings }),

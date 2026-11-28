@@ -11,12 +11,15 @@ publish.workspace = true
 [dependencies]
 dom_query.workspace = true
 glob.workspace = true
+html5ever.workspace = true
 lol_html.workspace = true
 moka.workspace = true
 regex.workspace = true
 goodfetch-workspace-hack.workspace = true
 
 [dev-dependencies]
+goodfetch-test-support.workspace = true
+proptest.workspace = true
 tempfile.workspace = true
 goodfetch-dev-workspace-hack.workspace = true
 

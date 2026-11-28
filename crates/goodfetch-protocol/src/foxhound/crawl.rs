@@ -388,6 +388,14 @@ pub struct CrawlStartParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1", "pattern" = RUN_ID_PATTERN))]
     pub run_id: Option<String>,
+    /// A Checkpoint to resume from, a path on the engine's machine, which
+    /// becomes the Run's state in this engine's run folder (ADRs 0002 and
+    /// 0104): lets a program whose crawl declares Hooks in code resume the
+    /// Run from a Checkpoint on another engine while declaring its Hooks
+    /// again. Requires `run_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub checkpoint: Option<String>,
     /// The Run's opaque tags.
     #[serde(default, skip_serializing_if = "Tags::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]

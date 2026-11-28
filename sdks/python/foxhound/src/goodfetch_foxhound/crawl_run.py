@@ -17,6 +17,7 @@ TypeScript's `crawl-run.ts` is its twin.
 from __future__ import annotations
 
 import functools
+import os
 import traceback
 import weakref
 from dataclasses import dataclass, field
@@ -835,10 +836,12 @@ class AsyncCrawlRun(AsyncRun):
 
         Stops a Run at its next safe point with a Checkpoint, `stopped` and `incomplete`
         as an abort by its program, resumable by its Run ID, and answers its Run report;
-        an ended Run's report is answered as it is. The wait is bounded by
-        `timeout.close`, or the call's `timeout`: past it, the call fails with
-        `deadline_exceeded` and the Run still stops at its next safe point. A Run that
-        ended `failed` fails the call as `run.finish` does.
+        an ended Run's report is answered as it is. By default, waiting for the safe
+        point is bounded by `timeout.close` and the safe point then waits up to
+        `timeout.close` for any running Effect bodies to settle; an explicit `timeout`
+        bounds the whole wait (or `null` for no bound). Past the bound, the call fails
+        with `deadline_exceeded` and the Run still stops. A Run that ended `failed`
+        fails the call as `run.finish` does.
 
         No attempt in flight commits, and its work items return to pending.
 
@@ -1490,10 +1493,12 @@ class CrawlRun(Run):
 
         Stops a Run at its next safe point with a Checkpoint, `stopped` and `incomplete`
         as an abort by its program, resumable by its Run ID, and answers its Run report;
-        an ended Run's report is answered as it is. The wait is bounded by
-        `timeout.close`, or the call's `timeout`: past it, the call fails with
-        `deadline_exceeded` and the Run still stops at its next safe point. A Run that
-        ended `failed` fails the call as `run.finish` does.
+        an ended Run's report is answered as it is. By default, waiting for the safe
+        point is bounded by `timeout.close` and the safe point then waits up to
+        `timeout.close` for any running Effect bodies to settle; an explicit `timeout`
+        bounds the whole wait (or `null` for no bound). Past the bound, the call fails
+        with `deadline_exceeded` and the Run still stops. A Run that ended `failed`
+        fails the call as `run.finish` does.
 
         No attempt in flight commits, and its work items return to pending.
 
@@ -1779,6 +1784,7 @@ class CrawlRuns:
         *,
         seeds: Iterable[RequestSeed | SitemapSeed],
         run_id: str | None,
+        checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None,
         limits: Limits | None,
         settings: CrawlSettings | None,
@@ -1802,6 +1808,7 @@ class CrawlRuns:
             functools.partial(self._opened, served, detached),
             seeds=seeds,
             run_id=run_id,
+            checkpoint=checkpoint,
             tags=tags,
             limits=limits,
             settings=settings,
@@ -1816,6 +1823,7 @@ class CrawlRuns:
         *,
         seeds: Iterable[RequestSeed | SitemapSeed],
         run_id: str | None,
+        checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None,
         limits: Limits | None,
         settings: CrawlSettings | None,
@@ -1846,6 +1854,7 @@ class CrawlRuns:
             opened,
             seeds=seeds,
             run_id=run_id,
+            checkpoint=checkpoint,
             tags=tags,
             limits=limits,
             settings=settings,
@@ -1861,6 +1870,7 @@ class CrawlRuns:
         *,
         seeds: Iterable[RequestSeed | SitemapSeed],
         run_id: str | None,
+        checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None,
         limits: Limits | None,
         settings: CrawlSettings | None,
@@ -1895,6 +1905,8 @@ class CrawlRuns:
         fields["seeds"] = [_wire(sent) for sent in sent_seeds]
         if run_id is not None:
             fields["run_id"] = run_id
+        if checkpoint is not None:
+            fields["checkpoint"] = os.fspath(checkpoint)
         if tags is not None:
             fields["tags"] = list(tags)
         run_limits = limit_list(limits)

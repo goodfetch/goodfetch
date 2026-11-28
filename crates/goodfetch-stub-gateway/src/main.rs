@@ -20,6 +20,7 @@ mod engines;
 mod index;
 mod relay;
 mod site;
+mod sync;
 
 use std::ffi::OsString;
 use std::path::PathBuf;

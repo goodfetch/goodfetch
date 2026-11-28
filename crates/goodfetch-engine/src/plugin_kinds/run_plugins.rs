@@ -38,7 +38,7 @@ pub struct RunPlugins {
     owner: Arc<TaskOwner>,
     /// The Extractors started, by name: only those that started, so a
     /// Plugin installed after a failed start is found on the next call.
-    extractors: tokio::sync::Mutex<BTreeMap<String, ProcessExtractor>>,
+    extractors: crate::sync::AsyncMutex<BTreeMap<String, ProcessExtractor>>,
 }
 
 impl std::fmt::Debug for RunPlugins {
@@ -67,8 +67,8 @@ impl RunPlugins {
             places,
             product,
             run_id,
+            extractors: crate::sync::AsyncMutex::owned(BTreeMap::new(), owner.state_owner()),
             owner,
-            extractors: tokio::sync::Mutex::new(BTreeMap::new()),
         }
     }
 

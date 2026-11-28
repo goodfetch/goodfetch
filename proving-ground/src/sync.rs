@@ -4,7 +4,7 @@
     reason = "the sync module is the one place that names std's locks (ADR 0060)"
 )]
 
-use std::sync::MutexGuard;
+pub(crate) use std::sync::MutexGuard;
 
 /// A mutual-exclusion lock whose holder never panics while holding it.
 #[derive(Default)]

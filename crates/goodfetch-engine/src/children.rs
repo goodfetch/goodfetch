@@ -223,7 +223,8 @@ mod windows {
     use std::io;
 
     use std::os::windows::io::{AsRawHandle as _, OwnedHandle};
-    use std::sync::PoisonError;
+
+    use crate::sync::StaticMutex;
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, FALSE, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
@@ -236,11 +237,7 @@ mod windows {
 
     /// Held for each start, so the handles one child inherits are
     /// inheritable while it starts only.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "held across a process start, which loom cannot model; the CPU pool's sync module is for loom's (ADR 0060)"
-    )]
-    static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static STARTING: StaticMutex<()> = StaticMutex::new(());
 
     /// Starts `command`, the child inheriting `handles`, which close once it
     /// started or failed to.
@@ -248,7 +245,7 @@ mod windows {
         command: &mut tokio::process::Command,
         handles: Vec<OwnedHandle>,
     ) -> io::Result<tokio::process::Child> {
-        let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+        let _starting = STARTING.lock();
         for handle in &handles {
             // SAFETY: the handle is live while borrowed, and the call only
             // sets its inheritance flag.

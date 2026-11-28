@@ -5,13 +5,11 @@
 //! to the one that just gave it, so the first Run to grow never starves the
 //! rest; within a Run, its gate in admission orders its domains (ADR 0004).
 //! A Run holds at most its share of a kind's target, at least one.
-#![expect(
-    clippy::disallowed_types,
-    reason = "a Permit gives its admission back as it drops, which cannot wait: one Mutex guards the counts for a few comparisons, with nothing else under it, so there is no lock order for loom to test (ADR 0060)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
+
+use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_protocol::governor::{GovernorLevel, WorkKind};
 use tokio::sync::{Notify, watch};
@@ -116,7 +114,7 @@ impl Shares {
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock()
     }
 
     /// A Run joins with `share`, in percent of each kind's target.

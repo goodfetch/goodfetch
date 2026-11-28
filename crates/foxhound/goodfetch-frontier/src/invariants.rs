@@ -9,14 +9,11 @@
 //! admission with no narrowing writes it in the same transaction, and a
 //! check looks it up there by a URL's measures.
 
-#![expect(
-    clippy::disallowed_types,
-    reason = "the sitemap rules a running crawl's seeds add, guarded for one lookup or insert inside a writer job, never held with another lock or across an await, so there is no lock order to test under loom"
-)]
-
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
+
+use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::metrics::Metrics;
@@ -335,10 +332,8 @@ impl Invariants {
         Ok(compiled)
     }
 
-    fn known(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Rules>>> {
-        self.sitemap_rules
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn known(&self) -> MutexGuard<'_, HashMap<String, Arc<Rules>>> {
+        self.sitemap_rules.lock()
     }
 }
 

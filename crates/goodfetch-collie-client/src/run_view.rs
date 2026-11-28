@@ -8,7 +8,6 @@
 use std::future::IntoFuture as _;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::PoisonError;
 use std::task::{Context, Poll, ready};
 
 use goodfetch_protocol::key_value_store::{
@@ -241,12 +240,7 @@ impl futures_core::Stream for ViewProgress {
                 Call::new(following.core.sender(), RUN_PROGRESS_READ.name, params).into_future(),
             )
         });
-        let answer = ready!(
-            read.get_mut()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_mut()
-                .poll(context)
-        );
+        let answer = ready!(read.get_mut().as_mut().poll(context));
         following.read = None;
         match &answer {
             Ok(value) if !value.last => following.after = Some(value.position),

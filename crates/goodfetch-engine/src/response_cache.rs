@@ -65,7 +65,7 @@ mod upkeep;
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
@@ -904,7 +904,7 @@ impl CacheFile {
     /// Records `entry`'s use at `now`; whether no flush is on its way yet,
     /// the caller then starting one.
     fn used(&self, entry: &Entry, now: SystemTime) -> bool {
-        let mut uses = self.uses.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut uses = self.uses.lock();
         uses.pending.push(Use {
             partition: entry.partition.clone(),
             kept_in: entry.kept_in.clone(),
@@ -922,8 +922,7 @@ impl CacheFile {
     fn flush(&self, connection: &Connection) -> rusqlite::Result<()> {
         // Cleared with the taking: a use recorded from now on starts
         // another flush.
-        let uses =
-            std::mem::take(&mut *self.uses.lock().unwrap_or_else(PoisonError::into_inner)).pending;
+        let uses = std::mem::take(&mut *self.uses.lock()).pending;
         let mut statement = connection.prepare_cached(USED)?;
         for used in uses {
             statement.execute(rusqlite::params![
@@ -1215,7 +1214,7 @@ impl CacheFile {
             let _ = self.bodies_made.set(());
         }
         let number = {
-            let mut partials = self.partials.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut partials = self.partials.lock();
             *partials += 1;
             *partials
         };

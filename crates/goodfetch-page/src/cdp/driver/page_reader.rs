@@ -27,13 +27,11 @@
 //! page's session shows, and answers a capture's ask the same way, so the
 //! capture lists every origin the browser reported before an answer the
 //! capture already holds.
-#![expect(
-    clippy::disallowed_types,
-    reason = "the sessions a reader is listed under are changed one at a time, the connection's joining list locked inside for the one listing, which never takes this lock, and never across an `.await`, so there is no lock order to test under loom (ADR 0060)"
-)]
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
+
+use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_cdp::generated::target;
 use goodfetch_cdp::{
@@ -79,7 +77,7 @@ struct Shared {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    mutex.lock()
 }
 
 impl PageReader {

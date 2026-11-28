@@ -47,6 +47,7 @@ mod sniffing;
 #[cfg(test)]
 #[path = "sniffing/tests.rs"]
 mod sniffing_tests;
+mod sync;
 mod tiers;
 mod transports;
 mod untouched;

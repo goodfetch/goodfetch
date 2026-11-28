@@ -2,13 +2,10 @@
 //! name the call, a streaming call's sends under the credits its Client
 //! grants, and the input a call takes, bounded by the room its handler
 //! declares.
-#![expect(
-    clippy::disallowed_types,
-    reason = "a poll cannot await: one Mutex guards a call's input receiver, held only while one poll of it runs, with nothing else under it, so there is no lock order for loom to test (ADR 0060)"
-)]
 
 use std::io::Read as _;
-use std::sync::{Mutex, PoisonError};
+
+use crate::sync::Mutex;
 
 use goodfetch_protocol::jsonrpc::{ProtocolFailure, RequestId};
 use goodfetch_protocol::page::{CHUNK, CHUNK_BYTES, Chunk};
@@ -279,13 +276,7 @@ impl CallInput {
         if self.overflowed.is_cancelled() {
             return Err(self.overflow());
         }
-        let next = std::future::poll_fn(|context| {
-            self.incoming
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .poll_recv(context)
-        })
-        .await;
+        let next = std::future::poll_fn(|context| self.incoming.lock().poll_recv(context)).await;
         match next {
             Some(params) => Ok(Some(params)),
             None if self.overflowed.is_cancelled() => Err(self.overflow()),

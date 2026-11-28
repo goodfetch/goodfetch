@@ -131,7 +131,9 @@ use goodfetch_protocol::settings::page_check::PageCheck;
 use goodfetch_session_pool::escalation::{self, Action, Met};
 use goodfetch_session_pool::{Effect, PoolKey, PoolSettings, SendsFrom};
 use serde_json::{Map, Value};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::oneshot;
+
+use crate::sync::AsyncMutex as Mutex;
 
 use super::document_answer::{self, Document};
 use super::failure::{AttemptFailure, Why};

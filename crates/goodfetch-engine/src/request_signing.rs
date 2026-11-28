@@ -13,7 +13,6 @@
 //! (`signing-key create` and `signing-key directory`, ADR 0045).
 
 use std::fmt;
-use std::sync::PoisonError;
 use std::time::Duration;
 
 use data_encoding::{BASE64, BASE64URL_NOPAD};
@@ -484,7 +483,7 @@ impl RequestSigner {
     fn nonce(&self) -> String {
         let mut bytes = [0; NONCE_BYTES];
         {
-            let mut entropy = self.entropy.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut entropy = self.entropy.lock();
             for chunk in bytes.as_chunks_mut::<8>().0 {
                 *chunk = entropy.next_u64().to_le_bytes();
             }

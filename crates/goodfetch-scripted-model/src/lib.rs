@@ -16,6 +16,7 @@
 
 mod reply;
 mod scripted;
+mod sync;
 
 pub use reply::Reply;
 pub use scripted::{ScriptExhausted, ScriptedModel};

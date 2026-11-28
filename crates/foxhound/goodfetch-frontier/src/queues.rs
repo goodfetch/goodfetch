@@ -564,10 +564,7 @@ impl Gate for DomainQueues {
                 // A request that ended well changes nothing of a domain
                 // whose state is clear, so most endings draw no lock.
                 if !(matches!(ending, Ending::Done) && domain.limits.is_clear()) {
-                    let mut entropy = self
-                        .entropy
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut entropy = self.entropy.lock();
                     domain.limits = domain.limits.ended(
                         others,
                         ending,

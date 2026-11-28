@@ -379,7 +379,7 @@ struct Shared {
     /// Every live Run's resolved values, which each Run's own join.
     masks: Masks,
     /// Where the waits before a busy provider is asked again draw from.
-    entropy: Arc<tokio::sync::Mutex<Entropy>>,
+    entropy: Arc<crate::sync::AsyncMutex<Entropy>>,
 }
 
 impl std::fmt::Debug for Secrets {
@@ -475,7 +475,7 @@ impl Secrets {
             key_lock,
             made: Arc::default(),
             masks: Masks::new(),
-            entropy: Arc::new(tokio::sync::Mutex::new(carried.entropy)),
+            entropy: Arc::new(crate::sync::AsyncMutex::new(carried.entropy)),
         }))
     }
 
@@ -724,10 +724,10 @@ impl Secrets {
         RunSecrets(Arc::new(ForRun {
             secrets: self.clone(),
             timeout,
-            held: tokio::sync::Mutex::new(Vec::new()),
+            held: crate::sync::AsyncMutex::new(Vec::new()),
             exception_hosts: ExceptionHosts::default(),
             mask: self.0.masks.for_run(redaction),
-            values: tokio::sync::Mutex::default(),
+            values: crate::sync::AsyncMutex::default(),
             each_use,
             caller: std::sync::OnceLock::new(),
         }))
@@ -742,7 +742,7 @@ impl Secrets {
 /// whatever its case, IDNA spelling and trailing dot.
 /// Clones share it.
 #[derive(Clone, Debug, Default)]
-pub struct ExceptionHosts(Arc<tokio::sync::Mutex<BTreeMap<String, (KeyHash, ExceptionKind)>>>);
+pub struct ExceptionHosts(Arc<crate::sync::AsyncMutex<BTreeMap<String, (KeyHash, ExceptionKind)>>>);
 
 impl ExceptionHosts {
     /// The key `host` presented, when the Run reached it through an
@@ -801,7 +801,7 @@ pub struct RunSecrets(Arc<ForRun>);
 struct ForRun {
     secrets: Secrets,
     timeout: Duration,
-    held: tokio::sync::Mutex<Vec<Held>>,
+    held: crate::sync::AsyncMutex<Vec<Held>>,
     /// The hosts the Run reached through an invalid-certificate exception,
     /// which get no value.
     exception_hosts: ExceptionHosts,
@@ -810,7 +810,7 @@ struct ForRun {
     /// The value resolved for each reference and placeholder, reused for
     /// the rest of the Run; a resolution in flight is waited for, so
     /// resolutions of one reference at once make one call.
-    values: tokio::sync::Mutex<BTreeMap<(String, String), Reused>>,
+    values: crate::sync::AsyncMutex<BTreeMap<(String, String), Reused>>,
     /// The references resolved again at each use, its
     /// `secrets.resolve_each_use`.
     each_use: BTreeSet<String>,

@@ -76,8 +76,10 @@ use goodfetch_protocol::page::BrowserExit;
 use goodfetch_protocol::settings::{
     TIMEOUT_ACTION, TIMEOUT_CLOSE, TIMEOUT_LAUNCH, TIMEOUT_NAVIGATION,
 };
-use tokio::sync::{Mutex, OnceCell, watch};
+use tokio::sync::{OnceCell, watch};
 use tokio_util::sync::CancellationToken;
+
+use crate::sync::AsyncMutex as Mutex;
 
 pub(crate) use self::carry::{Carried, Origins, Watcher};
 pub(crate) use self::ending::{ENDING_KNOWN_WITHIN, Lost};

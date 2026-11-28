@@ -30,13 +30,13 @@ use goodfetch_protocol::notifications::{
 use goodfetch_protocol::run::{RunAxes, RunId};
 use secrecy::SecretString;
 use sha2::{Digest as _, Sha256};
-use tokio::sync::Mutex;
 use url::Url;
 
 use crate::driver::Driver;
 use crate::ledger::{Entry, Ledger};
 use crate::message::{EVENT_ID_MAX, EventId, Message};
 use crate::rate_limit::RateLimit;
+use crate::sync::AsyncMutex as Mutex;
 use crate::webhook::{Payload, Webhook};
 
 /// Maximum number of active `notification.subscribe` channels held in one

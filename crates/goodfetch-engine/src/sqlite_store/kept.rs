@@ -4,15 +4,12 @@
 //! beside the writer's, so a read never waits behind a write. A call that
 //! fails lets its connection go, and the next opens the file again.
 
-#![expect(
-    clippy::disallowed_types,
-    reason = "the reads' connection is taken only inside a blocking read, with nothing else under it and never across an `.await`, so there is no lock order for loom to test (ADR 0060)"
-)]
-
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use rusqlite::Connection;
+
+use crate::sync::Mutex;
 
 use crate::tasks::{ActorStopped, StateActor, TaskOwner};
 
@@ -92,13 +89,7 @@ impl<F: StoreFile> KeptStore<F> {
         self.writer
             .owner()
             .blocking(move || {
-                // A read that panicked may have left its connection anywhere:
-                // the next opens the file again.
-                let mut kept = reader.lock().unwrap_or_else(|poisoned| {
-                    let mut kept = poisoned.into_inner();
-                    *kept = None;
-                    kept
-                });
+                let mut kept = reader.lock();
                 match missing {
                     Some(missing) if kept.is_none() && !file.exists() => Ok(missing),
                     _ => on(&*file, &mut kept, F::open_read, work),

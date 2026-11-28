@@ -12,7 +12,7 @@ use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 
 use goodfetch_confinement::deny_list::Places;
 use goodfetch_counted_work::CountedWork;
@@ -537,11 +537,7 @@ impl EngineContext {
     /// A draw of 64 random bits from the handlers' own stream of the
     /// engine's entropy (ADR 0059), such as the random part of a ULID.
     pub fn draw_u64(&self) -> u64 {
-        self.held
-            .entropy
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .next_u64()
+        self.held.entropy.lock().next_u64()
     }
 
     /// The user's store `kind`, which a contribution declared with
@@ -567,6 +563,11 @@ impl EngineContext {
     /// minute (`endpoint`).
     pub fn refusals(&self) -> Refusals {
         self.refusals.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn masks(&self) -> &Masks {
+        &self.held.masks
     }
 }
 

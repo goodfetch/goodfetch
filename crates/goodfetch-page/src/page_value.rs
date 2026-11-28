@@ -428,31 +428,17 @@ pub struct PooledSession {
 /// copies share it: the first page to open takes it. Two are equal when
 /// they are copies of one, or both hold none.
 #[derive(Clone, Debug, Default)]
-pub struct HeldPlace(
-    #[expect(
-        clippy::disallowed_types,
-        reason = "one value taken in one step, never held across another lock or an `.await` (ADR 0060)"
-    )]
-    Option<Arc<std::sync::Mutex<Option<governor::Permit>>>>,
-);
+pub struct HeldPlace(Option<Arc<crate::sync::Mutex<Option<governor::Permit>>>>);
 
 impl HeldPlace {
     /// `permit`, held for a Session's first page.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "one value taken in one step, never held across another lock or an `.await` (ADR 0060)"
-    )]
     pub fn holding(permit: governor::Permit) -> Self {
-        Self(Some(Arc::new(std::sync::Mutex::new(Some(permit)))))
+        Self(Some(Arc::new(crate::sync::Mutex::new(Some(permit)))))
     }
 
     /// The place, once: `None` when it held none or a page took it.
     pub fn take(&self) -> Option<governor::Permit> {
-        self.0
-            .as_ref()?
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+        self.0.as_ref()?.lock().take()
     }
 }
 
@@ -826,11 +812,7 @@ pub(crate) struct SiteResponse {
 #[derive(Clone, Debug)]
 pub struct Reader {
     inner: Arc<dyn DocumentReader>,
-    #[expect(
-        clippy::disallowed_types,
-        reason = "one value read or written in one step, never held across another lock or an `.await` (ADR 0060)"
-    )]
-    held: Arc<std::sync::Mutex<Held>>,
+    held: Arc<crate::sync::Mutex<Held>>,
 }
 
 /// What a page's [`Reader`] holds between its documents.
@@ -860,10 +842,8 @@ impl Reader {
     }
 
     /// What it holds, for one step.
-    fn held(&self) -> std::sync::MutexGuard<'_, Held> {
-        self.held
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn held(&self) -> crate::sync::MutexGuard<'_, Held> {
+        self.held.lock()
     }
 
     /// Marks the page's next document as its crawl request's own.

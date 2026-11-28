@@ -39,12 +39,13 @@ use goodfetch_protocol::run::{RUN_LIST, RUN_START};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{Mutex, OnceCell, mpsc};
+use tokio::sync::{OnceCell, mpsc};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::engines::{Engine, Engines, Line, Relayed, version};
 use crate::index::RunIndex;
+use crate::sync::AsyncMutex as Mutex;
 
 /// The operations that start a run, each on an engine of the Product the
 /// routing rule picks, the Client's for a new run: `run.start`, and a

@@ -237,11 +237,7 @@ struct Parse {
 }
 
 /// The readings in flight, by origin.
-#[expect(
-    clippy::disallowed_types,
-    reason = "the map is read or written in one step, never across an `.await` or another lock, so there is no lock order to test under loom (ADR 0060)"
-)]
-type InFlight = Arc<std::sync::Mutex<HashMap<String, Reading>>>;
+type InFlight = Arc<crate::sync::Mutex<HashMap<String, Reading>>>;
 
 /// One origin's reading: what applies, once its first reader read it.
 type Reading = Arc<OnceCell<Arc<Fetched>>>;
@@ -259,13 +255,7 @@ impl Held {
     /// A hold on `origin`'s reading in `in_flight`, which starts it when
     /// none is in flight.
     fn on(in_flight: &InFlight, origin: String) -> Self {
-        let reading = Arc::clone(
-            in_flight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .entry(origin.clone())
-                .or_default(),
-        );
+        let reading = Arc::clone(in_flight.lock().entry(origin.clone()).or_default());
         Self {
             in_flight: Arc::clone(in_flight),
             origin,
@@ -282,10 +272,9 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        let mut in_flight = self
-            .in_flight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(mut in_flight) = self.in_flight.lock_on_drop() else {
+            return;
+        };
         // Every hold is taken and dropped under the lock, so the count
         // seen here is exact: the map's and this hold's.
         if let Some(reading) = self.reading.take()

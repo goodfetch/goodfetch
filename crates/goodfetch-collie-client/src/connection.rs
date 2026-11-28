@@ -21,7 +21,7 @@ use std::panic;
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, PoisonError, Weak};
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
@@ -908,14 +908,11 @@ impl Core {
     }
 
     fn log_level(&self) -> MutexGuard<'_, LogLevel> {
-        self.0
-            .log_level
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.0.log_level.lock()
     }
 
     fn runs(&self) -> MutexGuard<'_, Vec<Weak<dyn Closes>>> {
-        self.0.runs.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.runs.lock()
     }
 }
 

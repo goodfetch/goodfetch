@@ -13,13 +13,11 @@
 //! stages and scopes recorded in the same write, never their code (ADR
 //! 0104 and its note of #2912). A start under the ID of a crawl this engine
 //! works changes none of its declarations.
-#![expect(
-    clippy::disallowed_types,
-    reason = "Claim and PendingDelivery release or restore their entries on Drop, which cannot wait, and no lock guard crosses an await: one Mutex guards the two in-memory maps alone, so there is no lock order for loom to test (ADR 0060)"
-)]
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
+
+use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_dataset::Datasets;
 use goodfetch_engine::run_state::RunState;
@@ -186,7 +184,7 @@ impl Drop for PendingDelivery {
 
 impl Redeclared {
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.lock()
     }
 
     /// Keeps `datasets`, the Labels `labels` and their Payload rules

@@ -212,7 +212,7 @@ impl PageListeners {
 /// only their popups are the Session's, since the person's own windows share
 /// its browser context (ADR 0056).
 #[derive(Clone, Default)]
-pub(super) struct HeldFrames(Arc<tokio::sync::Mutex<BTreeSet<TargetId>>>);
+pub(super) struct HeldFrames(Arc<crate::sync::AsyncMutex<BTreeSet<TargetId>>>);
 
 /// What a Session does with the page targets its browser context's pages
 /// open: in a browser context of its own, each is its popup; on a Borrowed

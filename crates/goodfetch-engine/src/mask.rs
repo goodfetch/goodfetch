@@ -33,13 +33,9 @@
 //! The automata are built from the values' forms, which they hold in their
 //! own tables until the next rebuild drops them: that memory is freed, not
 //! zeroized.
-#![expect(
-    clippy::disallowed_types,
-    reason = "a log writer masks from any thread and a Run's values leave as its last handle drops, which cannot wait: one RwLock guards the values and their automata, with nothing else under it, so there is no lock order for loom to test (ADR 0060)"
-)]
 
 use std::borrow::Cow;
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
+use std::sync::Arc;
 
 use aho_corasick::{AhoCorasick, MatchKind};
 use indexmap::IndexMap;
@@ -50,6 +46,8 @@ use serde::{Serialize, Serializer};
 use serde_json::Value;
 use serde_json::value::RawValue;
 use subtle::ConstantTimeEq as _;
+
+use crate::sync::{OwnerSlot, RwLock, RwLockReadGuard, RwLockWriteGuard, StateOwner};
 
 /// The length, in characters, under which a value is masked only where it
 /// was typed and in what the engine keeps (spec #564's shape: fixed, not a
@@ -97,9 +95,17 @@ pub enum Redaction {
 #[derive(Clone, Default)]
 pub struct Masks(Arc<Shared>);
 
-#[derive(Default)]
 struct Shared {
+    owner: OwnerSlot,
     state: RwLock<State>,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        let owner = OwnerSlot::new();
+        let state = RwLock::owned(State::default(), owner.state_owner());
+        Self { owner, state }
+    }
 }
 
 #[derive(Default)]
@@ -307,6 +313,12 @@ impl Masks {
         Self::default()
     }
 
+    /// Binds `owner` so a panic that interrupts a change of the engine's masks
+    /// ends the engine through its panic rule (ADR 0148).
+    pub(crate) fn bind_owner(&self, owner: StateOwner) {
+        self.0.owner.bind(owner);
+    }
+
     /// A new Run's mask, its values masked in [`Scope::KeptOutput`] unless
     /// `redaction` is off. Its values leave once its last handle drops.
     pub fn for_run(&self, redaction: Redaction) -> Mask {
@@ -327,14 +339,11 @@ impl Masks {
         utf8(self.apply_bytes(text.as_bytes(), scope), text)
     }
 
-    /// As [`Masks::apply`], without waiting: none while a value joins or a
-    /// Run's values leave, as when a panic broke off that change.
+    /// As [`Masks::apply`], without waiting and without panicking: none while
+    /// a value joins or a Run's values leave, or once a panic interrupted such
+    /// a change (ADR 0148).
     pub fn try_apply<'t>(&self, text: &'t str, scope: Scope) -> Option<Cow<'t, str>> {
-        let state = match self.0.state.try_read() {
-            Ok(state) => state,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(TryLockError::WouldBlock) => return None,
-        };
+        let state = self.0.state.try_read_if_live()?;
         let masked = match state
             .automaton(scope)
             .map(|automaton| automaton.replace(text.as_bytes()))
@@ -368,6 +377,21 @@ impl Masks {
             Some(automaton) => automaton.replace_into(bytes, out),
             None => out.extend_from_slice(bytes),
         }
+    }
+
+    /// As [`Masks::apply_bytes_into`], without waiting and without panicking:
+    /// returns `false` when a change holds the lock or a panic interrupted it
+    /// (ADR 0148), so a tracing log writer in a panic hook or during unwind
+    /// neither deadlocks nor double-panics.
+    pub fn try_apply_bytes_into(&self, bytes: &[u8], scope: Scope, out: &mut Vec<u8>) -> bool {
+        let Some(state) = self.0.state.try_read_if_live() else {
+            return false;
+        };
+        match state.automaton(scope) {
+            Some(automaton) => automaton.replace_into(bytes, out),
+            None => out.extend_from_slice(bytes),
+        }
+        true
     }
 
     /// `text`, a read of a field where the values named `typed` were
@@ -517,7 +541,9 @@ impl Masks {
     }
 
     fn leave(&self, run: u64) {
-        let mut state = self.write();
+        let Some(mut state) = self.0.state.write_if_live() else {
+            return;
+        };
         let before = state.entries.len();
         state.entries.retain(|entry| entry.run != run);
         if state.entries.len() != before {
@@ -526,11 +552,17 @@ impl Masks {
     }
 
     fn read(&self) -> RwLockReadGuard<'_, State> {
-        self.0.state.read().unwrap_or_else(PoisonError::into_inner)
+        self.0.state.read()
     }
 
     fn write(&self) -> RwLockWriteGuard<'_, State> {
-        self.0.state.write().unwrap_or_else(PoisonError::into_inner)
+        self.0.state.write()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn write_for_test(&self, work: impl FnOnce()) {
+        let _guard = self.write();
+        work();
     }
 }
 

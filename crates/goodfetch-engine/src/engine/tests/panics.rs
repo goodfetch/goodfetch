@@ -912,7 +912,7 @@ const DRIVER_NOTES_TABLES: RunStateTables = RunStateTables {
 };
 
 /// Records each Run end observed by the notification seam (`RunEndObserver`).
-struct ObservedEnds(Arc<tokio::sync::Mutex<Vec<(String, Lifecycle)>>>);
+struct ObservedEnds(Arc<crate::sync::AsyncMutex<Vec<(String, Lifecycle)>>>);
 
 impl RunEndHandler for ObservedEnds {
     fn has_work(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
@@ -1023,7 +1023,7 @@ async fn start_or_resume_panicking_crawl(
 
 fn panicking_crawl_contribution(
     trigger: Arc<Notify>,
-    observed: Arc<tokio::sync::Mutex<Vec<(String, Lifecycle)>>>,
+    observed: Arc<crate::sync::AsyncMutex<Vec<(String, Lifecycle)>>>,
 ) -> Contribution {
     let trigger_for_start = Arc::clone(&trigger);
     let resume_driver: Driver = Arc::new(|run: RunParts, _: CallContext, _: RunSettings| {
@@ -1148,7 +1148,7 @@ fn a_crawl_whose_driver_panics_ends_failed_is_resumable_and_other_runs_go_on() {
     let folder = env.home().join("crashes");
     let (metrics, registry, _provider) = metering();
     let trigger = Arc::new(Notify::new());
-    let observed = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let observed = Arc::new(crate::sync::AsyncMutex::new(Vec::new()));
     let engine = engine_with(
         Product::Collie,
         Some(panicking_crawl_contribution(trigger, Arc::clone(&observed))),
@@ -1374,5 +1374,204 @@ fn a_run_whose_run_file_writer_panics_is_interrupted_and_resumable(#[case] polic
             true,
         ),
         "report={report}\nindex={listed_before_resume}\nresumed={resumed}\nfinished={finished}"
+    );
+}
+
+/// A call that panics while changing the engine's masks.
+const PANIC_IN_MASKS: Operation = Operation {
+    name: "test.panic_in_masks",
+    description: "Panics while holding the engine's masks write lock.",
+    ..PANIC
+};
+
+/// A call that starts a Run and panics while holding that Run's charging lock.
+const PANIC_IN_RUN_STATE: Operation = Operation {
+    name: "test.panic_in_run_state",
+    description: "Panics while holding one Run's own charging lock.",
+    ..PANIC
+};
+
+/// A call that panics while changing the engine's masks stops the engine
+/// through its table (`Err(Panicked)` -> exit code 1) with a crash report whose
+/// text is withheld, and no later reader reads on past the interrupted masks
+/// (ADR 0148, #2430).
+#[test]
+fn a_call_that_panics_while_changing_the_engines_masks_stops_the_engine_with_withheld_report() {
+    let env = TestEnv::new();
+    let folder = env.home().join("crashes");
+    let masks = Masks::new();
+    let (metrics, registry, _provider) = metering();
+    let contribution = Contribution::new("test_panic_in_masks").with_handler(Handler::new(
+        &PANIC_IN_MASKS,
+        |_: Value, context: CallContext| async move {
+            context
+                .engine()
+                .masks()
+                .write_for_test(|| panic!("{PANIC_TEXT}"));
+            Ok::<Value, CallError>(json!({}))
+        },
+    ));
+    let engine = engine_with(Product::Collie, Some(contribution))
+        .with_metrics(metrics)
+        .with_masks(masks.clone());
+
+    let (served, closed) = goodfetch_test_support::runtime().block_on(async {
+        let deps = dependencies(&env);
+        record_panics(
+            folder.clone(),
+            "goodfetch-collie 0.1.0".to_owned(),
+            deps.clock,
+            masks.clone(),
+        );
+        let (network, dialer) = transport::in_memory();
+        let talk = async {
+            let (reader, writer) = dialer.connect().await.unwrap().split();
+            let mut client = Client {
+                lines: BufReader::new(reader).lines(),
+                writer,
+            };
+            opened(&mut client).await;
+            call(
+                &mut client,
+                1,
+                "run.start",
+                json!({ "run_id": "masks-stopped" }),
+            )
+            .await;
+            client.send(&[request(2, "test.panic_in_masks")]).await;
+            let (_, closed) = until_closed(&mut client).await;
+            if !closed {
+                client.close().await;
+            }
+            closed
+        };
+        let (served, closed) = tokio::join!(
+            tokio::time::timeout(OWED, engine.run_attached(Network::InMemory(network), deps),),
+            talk
+        );
+        (served.map(|result| format!("{result:?}")), closed)
+    });
+    let _ = std::panic::take_hook();
+
+    let reports: Vec<String> = std::fs::read_dir(&folder)
+        .into_iter()
+        .flatten()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    let next_read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = masks.apply("still-secret", crate::mask::Scope::Kept);
+    }));
+    let (_, resumed) = reported_then_resumed(&env, "masks-stopped");
+    assert_eq!(
+        (
+            served.ok(),
+            closed,
+            resumed["result"]["started_as"].clone(),
+            reports.len(),
+            reports
+                .first()
+                .is_some_and(|text| text.contains("(withheld:") && !text.contains(PANIC_TEXT)),
+            next_read.is_err(),
+            series(&registry).contains(r#"goodfetch_engine_panics_total{ended="engine"} 1"#),
+        ),
+        (
+            Some("Err(Panicked)".to_owned()),
+            true,
+            json!("resumed"),
+            1,
+            true,
+            true,
+            true,
+        ),
+        "reports={reports:#?}\nresumed={resumed}"
+    );
+}
+
+/// A call that panics while changing one Run's own state fails that Run alone
+/// with `engine_panicked` and leaves another live Run and the engine running
+/// (ADR 0148, #2430).
+#[test]
+fn a_panic_while_changing_one_runs_own_state_fails_that_run_and_no_other() {
+    let env = TestEnv::new();
+    let (metrics, registry, _provider) = metering();
+    let contribution = Contribution::new("test_panic_in_run_state").with_handler(Handler::new(
+        &PANIC_IN_RUN_STATE,
+        |params: Value, context: CallContext| async move {
+            let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+            let started = context
+                .runs()
+                .start(Start {
+                    run_id: Some(run_id),
+                    tags: Tags::default(),
+                    kind: RunKind::Collie,
+                    needs: Product::Collie,
+                    inputs: BTreeMap::new(),
+                    ended_by: EndedBy::Finish,
+                    initialize: None,
+                    policy_version: None,
+                    weakened: Vec::new(),
+                    binding: None,
+                    clean_up_digest: None,
+                    checkpoint_interval: None,
+                    timeout: None,
+                    settings: None,
+                    detached: false,
+                })
+                .await
+                .unwrap();
+            let Started::New(run) = started else {
+                panic!("expected new Run");
+            };
+            run.charging.lock_for_test(|| panic!("{PANIC_TEXT}"));
+            Ok::<Value, CallError>(json!({}))
+        },
+    ));
+    let engine = engine_with(Product::Collie, Some(contribution)).with_metrics(metrics);
+
+    let (failed_call, failed_finish, healthy_finish) =
+        attached_on(&engine, &env, |mut client: Client| async move {
+            opened(&mut client).await;
+            call(&mut client, 1, "run.start", json!({ "run_id": "healthy" })).await;
+            let failed_call = call(
+                &mut client,
+                2,
+                "test.panic_in_run_state",
+                json!({ "run_id": "interrupted" }),
+            )
+            .await;
+            client
+                .send(&[json!({
+                    "jsonrpc": "2.0", "id": 3, "method": "run.finish",
+                    "params": { "run_id": "interrupted" },
+                })])
+                .await;
+            let failed_finish = tokio::time::timeout(OWED, reply(&mut client, 3)).await.ok();
+            let healthy_finish =
+                call(&mut client, 4, "run.finish", json!({ "run_id": "healthy" })).await;
+            (failed_call, failed_finish, healthy_finish)
+        });
+
+    let failed_finish = failed_finish.expect("interrupted Run should have failed");
+    let interrupted_row = run_row(&run_folder(&env, "interrupted"));
+    assert_eq!(
+        (
+            &failed_call["error"]["data"]["code"],
+            &failed_finish["error"]["data"]["code"],
+            &failed_finish["error"]["data"]["ended"],
+            &failed_finish["error"]["data"]["id"],
+            &interrupted_row["lifecycle"],
+            &healthy_finish["result"]["lifecycle"],
+            series(&registry).contains(r#"goodfetch_engine_panics_total{ended="run"} 1"#),
+        ),
+        (
+            &json!("engine_panicked"),
+            &json!("engine_panicked"),
+            &json!("run"),
+            &json!("interrupted"),
+            &json!("failed"),
+            &json!("finished"),
+            true,
+        ),
+        "failed_call={failed_call}\nfailed_finish={failed_finish}\nhealthy_finish={healthy_finish}"
     );
 }

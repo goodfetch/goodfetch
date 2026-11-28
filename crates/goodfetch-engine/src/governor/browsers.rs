@@ -7,13 +7,11 @@
 //! or recycles each browser shed. A Run's footprint, which the last resort
 //! weighs, is its browsers', since Runs never share a browser process. A
 //! Borrowed browser never joins, so it is neither shed nor counted.
-#![expect(
-    clippy::disallowed_types,
-    reason = "a browser leaves the table as its handle drops, which cannot wait: one Mutex guards the table for a few reads and writes, with nothing else under it, so there is no lock order for loom to test (ADR 0060)"
-)]
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
+
+use crate::sync::{Mutex, MutexGuard};
 
 use tokio::sync::watch;
 
@@ -77,7 +75,7 @@ pub struct GovernedBrowser {
 
 impl Browsers {
     fn table(&self) -> MutexGuard<'_, Table> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.lock()
     }
 
     /// The browser running as `process` joins for the Run `run`.

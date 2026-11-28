@@ -6,7 +6,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use rustls::ServerConfig;
@@ -165,7 +165,7 @@ impl ServingCertificate {
     /// What it serves with now; it is read or replaced in one step, never
     /// held across an `.await`.
     fn lock(&self) -> MutexGuard<'_, Current> {
-        self.current.lock().unwrap_or_else(PoisonError::into_inner)
+        self.current.lock()
     }
 }
 

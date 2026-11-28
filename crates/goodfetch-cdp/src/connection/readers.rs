@@ -10,19 +10,15 @@
 //! read as it started, so one that started before the driver took an event
 //! in gets it, through a handout too, and one that started after does not,
 //! though the reader handing it on had not reached it yet.
-#![expect(
-    clippy::disallowed_types,
-    reason = "a joining list is shared by every handle and its driver or handing reader, each lock held for one list operation, never across an `.await`, and never inside another lock, so there is no lock order to test under loom; a subscriber's count of the bytes it holds is one counter, which orders no other memory (ADR 0060)"
-)]
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 
 use goodfetch_counted_work::{CountedWork, Row};
 use tokio::sync::{mpsc, oneshot};
 
 use super::{Event, SessionId};
+use crate::sync::{AtomicUsize, Mutex, MutexGuard, Ordering};
 
 /// How many events wait for a subscriber before the driver ends its
 /// subscription: one that falls this far behind is no longer read, and the
@@ -213,10 +209,10 @@ pub(super) struct Joining {
 /// reader.
 pub(super) type Shared = Arc<Mutex<Joining>>;
 
-/// The joining subscriptions, a panic in another holder notwithstanding:
-/// each change is one list operation, so none leaves the list half changed.
+/// The joining subscriptions; never reads past a lock a panic interrupted
+/// (ADR 0148).
 pub(super) fn lock(joining: &Shared) -> MutexGuard<'_, Joining> {
-    joining.lock().unwrap_or_else(PoisonError::into_inner)
+    joining.lock()
 }
 
 /// A subscription that joins `joining` for the events of `session`, those
@@ -391,9 +387,17 @@ impl Readers {
     }
 
     /// Ends every reader, saying `why`, and the joining list `joining`, so a
-    /// subscription that joins after ends at once.
+    /// subscription that joins after ends at once. During an unwind (such as
+    /// `DriverCleanup::drop` or `Handing::drop`), skips reading `joining` if
+    /// an earlier panic interrupted it so clean-up neither reads interrupted
+    /// state nor double-panics (ADR 0148).
     pub(super) fn end(&mut self, why: SubscriptionEnd, joining: &Shared) {
-        let joined = {
+        let joined = if std::thread::panicking() {
+            joining.lock_if_live().map_or_else(Vec::new, |mut joining| {
+                joining.ended = Some(why);
+                std::mem::take(&mut joining.list)
+            })
+        } else {
             let mut joining = lock(joining);
             joining.ended = Some(why);
             std::mem::take(&mut joining.list)
@@ -413,7 +417,7 @@ impl Readers {
 /// subscribed. Any task may clone it.
 #[derive(Clone, Debug)]
 pub struct Handout {
-    joining: Shared,
+    pub(super) joining: Shared,
     /// The connection's joining list, which numbers its events.
     numbered: Shared,
 }

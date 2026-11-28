@@ -25,13 +25,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use crate::sync::AsyncMutex as Mutex;
 use goodfetch_protocol::audit::{Actor, CERTIFICATE_ANY_USED, CERTIFICATE_PINNED};
 use goodfetch_protocol::catalog::SharedTypeValue;
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::tls::{CERTIFICATE_CHANGED, CertificateChangedDetails, CertificateFailure};
 use jiff::Timestamp;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
 
 use super::InvalidDomain;
 use crate::audit::{AuditLog, Origin};

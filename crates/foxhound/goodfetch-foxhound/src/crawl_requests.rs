@@ -8,7 +8,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::mem;
 use std::pin::pin;
-use std::sync::PoisonError;
 
 use goodfetch_collie_client::{ClientConnection, Error, HandlerCall, HandlerRequests};
 use goodfetch_protocol::foxhound::crawl::CRAWL_REQUEST_HANDLE;
@@ -115,7 +114,7 @@ impl CrawlRequests {
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock()
     }
 }
 
@@ -159,13 +158,12 @@ impl Reader<'_> {
 
 impl Drop for Reader<'_> {
     fn drop(&mut self) {
-        let mut state = self.owner.state();
-        if let Some(requests) = self.requests.take()
+        if let Some(mut state) = self.owner.state.lock_on_drop()
+            && let Some(requests) = self.requests.take()
             && matches!(state.stream, Stream::Reading)
         {
             state.stream = Stream::Idle(requests);
         }
-        drop(state);
         self.owner.changed.notify_waiters();
     }
 }

@@ -95,7 +95,9 @@ pub(crate) mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Weak};
+
+use crate::sync::{Mutex, MutexGuard};
 
 use data_encoding::BASE64;
 use goodfetch_clean_up_rules::matching::{Choices, ResourceKind};
@@ -949,9 +951,7 @@ impl Drop for ListsOff {
 
 /// Locks `mutex`, whose holders never panic while they hold it.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex.lock()
 }
 
 impl Interception {

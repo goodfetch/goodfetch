@@ -110,7 +110,7 @@ struct Opening {
     shared: Arc<SharedPoliteness>,
     opened: OnceCell<Politeness>,
     /// The Politeness of its own that its admission comes to hold.
-    own: tokio::sync::Mutex<OwnHolding>,
+    own: crate::sync::AsyncMutex<OwnHolding>,
     run_id: String,
     epoch: u64,
     folder: PathBuf,
@@ -140,7 +140,7 @@ impl RunPoliteness {
         Self(Arc::new(Opening {
             shared: parts.shared,
             opened: OnceCell::new(),
-            own: tokio::sync::Mutex::new(if parts.admits {
+            own: crate::sync::AsyncMutex::new(if parts.admits {
                 OwnHolding::Before
             } else {
                 OwnHolding::After

@@ -17,14 +17,10 @@
 //! the Resource governor, and a request charged in Usage. The first copy
 //! that answers wins, the other cancelled; Provenance records the hedge.
 
-#![expect(
-    clippy::disallowed_types,
-    reason = "each table is read and written in one step, before any `.await` and never under another lock, so there is no lock order to test under loom (ADR 0060)"
-)]
-
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+
+use crate::sync::{Mutex, MutexGuard};
 
 use bytes::Bytes;
 use goodfetch_engine::admission::{Room, SecondCopies};
@@ -140,7 +136,7 @@ impl Identity {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    mutex.lock()
 }
 
 impl Redundant {

@@ -23,13 +23,10 @@
 //! through [`SharedTrust::verdict`] and [`SharedTrust::decide_presented`]:
 //! `wreq`, whose custom verification runs during its handshake (spec #565).
 
-#![expect(
-    clippy::disallowed_types,
-    reason = "rustls's verifier is synchronous and cannot await: one Mutex guards the hosts' states, read or written in one step with nothing else under it, so there is no lock order for loom to test (ADR 0060)"
-)]
-
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
+
+use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_protocol::tls::CertificateFailure;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -273,7 +270,7 @@ impl SharedTrust {
     }
 
     fn known(&self) -> MutexGuard<'_, BTreeMap<String, Known>> {
-        self.known.lock().unwrap_or_else(PoisonError::into_inner)
+        self.known.lock()
     }
 }
 

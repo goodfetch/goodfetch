@@ -48,6 +48,7 @@ mod gate;
 mod git;
 mod github;
 mod image_pins;
+mod interrupted_locks;
 mod issues;
 mod journeys;
 mod judged_commits;
@@ -330,6 +331,9 @@ enum Command {
     /// Fails on a writer in a Product's crates that the Mask's list of writers
     /// does not hold as it is found (spec #564).
     MaskWriters,
+    /// Fails on any production Rust code that reads past an interrupted lock
+    /// or bypasses a crate's `sync` module (ADR 0148).
+    InterruptedLocks,
     /// Fails when `uv.lock` holds a mocking library such as pytest-mock (ADR 0062).
     MockingLockfile,
     /// Checks the model manifest, `test-support/fixtures/models.toml`, for
@@ -756,6 +760,7 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
         Command::Gate { command } => gate::run(command, environment),
         Command::FixtureSize => Ok(check::report(&fixture_size::check(root)?)),
         Command::ImagePins => Ok(check::report(&image_pins::check(root)?)),
+        Command::InterruptedLocks => Ok(check::report(&interrupted_locks::check(root)?)),
         Command::Journeys { command } => {
             journeys::run(&command, environment, features::manual_exceptions)
         }

@@ -29,7 +29,7 @@ const VAULT: &str = "vault:secret/shop#password";
 struct Busy {
     times: u32,
     retry_after: Option<Duration>,
-    asked: tokio::sync::Mutex<Vec<tokio::time::Instant>>,
+    asked: crate::sync::AsyncMutex<Vec<tokio::time::Instant>>,
 }
 
 impl Busy {
@@ -37,7 +37,7 @@ impl Busy {
         Self {
             times,
             retry_after,
-            asked: tokio::sync::Mutex::default(),
+            asked: crate::sync::AsyncMutex::default(),
         }
     }
 }

@@ -57,6 +57,7 @@ mod proxy_status;
 mod recovery;
 pub mod robots_txt;
 mod sessions;
+mod sync;
 mod trace;
 pub mod url_pattern;
 mod version_check;

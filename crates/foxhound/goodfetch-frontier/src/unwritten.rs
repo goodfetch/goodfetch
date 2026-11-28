@@ -61,8 +61,10 @@
 )]
 
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::metrics::{Level, Metrics, Occurrences};
@@ -585,7 +587,9 @@ impl Drop for Pending {
         if self.done || self.inserted.is_empty() {
             return;
         }
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(mut held) = self.held.lock_on_drop() else {
+            return;
+        };
         for (space, identity) in self.inserted.drain(..) {
             if let Some(id) = held.entries.find(space, &identity)
                 && held.entries.state(id) == State::Pending
@@ -666,7 +670,7 @@ impl UnwrittenVisits {
     /// snapshot holds each one forgotten.
     pub(crate) fn lock(&self) -> Holding<'_> {
         let committed = (self.committed)();
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = self.held.lock();
         held.prune(committed);
         Holding {
             visits: self,
@@ -711,7 +715,6 @@ impl UnwrittenVisits {
     pub fn widened_since(&self, committed: u64) -> bool {
         self.held
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .widened
             .is_some_and(|widened| widened >= committed)
     }
@@ -739,13 +742,13 @@ impl fmt::Debug for Watch {
 
 impl Watch {
     fn began_on(held: &Mutex<Held>) {
-        let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = held.lock();
         held.journal.clear();
         held.entries.reuse();
     }
 
     fn failed_on(held: &Mutex<Held>) {
-        let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = held.lock();
         held.undo();
         held.report();
     }

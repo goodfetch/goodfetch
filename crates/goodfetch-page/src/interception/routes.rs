@@ -4,12 +4,10 @@
 //! and its subscription ends when its handler fails, its table closes, or
 //! its page's request part, which a page's routes belong to, is replaced
 //! (ADR 0146).
-#![expect(
-    clippy::disallowed_types,
-    reason = "routes are armed and answers delivered as their call arrives, before any `.await`: each lock guards one table or map for one operation, never across another lock or an `.await`, so there is no lock order to test under loom (ADR 0060)"
-)]
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use crate::sync::Mutex;
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::client::Client;

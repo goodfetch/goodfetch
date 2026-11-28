@@ -452,11 +452,7 @@ pub struct RunCopies {
 }
 
 /// What a Run's copies hold in memory.
-#[expect(
-    clippy::disallowed_types,
-    reason = "the memory is read or written in one step, never across an `.await` or another lock, so there is no lock order to test under loom (ADR 0060)"
-)]
-type Memory = Arc<std::sync::Mutex<InMemory>>;
+type Memory = Arc<crate::sync::Mutex<InMemory>>;
 
 #[derive(Debug, Default)]
 struct InMemory {
@@ -543,10 +539,8 @@ impl Drop for Held {
 }
 
 /// `memory`, locked.
-fn lock(memory: &Memory) -> std::sync::MutexGuard<'_, InMemory> {
-    memory
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+fn lock(memory: &Memory) -> crate::sync::MutexGuard<'_, InMemory> {
+    memory.lock()
 }
 
 impl RunCopies {

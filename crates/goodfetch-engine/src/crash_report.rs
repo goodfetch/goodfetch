@@ -60,6 +60,17 @@ pub(crate) fn take_written() -> Option<String> {
     LAST_WRITTEN.take()
 }
 
+/// A copy of the file name of this thread's latest crash report without
+/// clearing it: used when an interrupted lock's guard tells its owner during
+/// unwind, so the call watch still reads the name too (ADR 0148).
+pub(crate) fn last_written() -> Option<String> {
+    LAST_WRITTEN.with(|written| {
+        let name = written.take();
+        written.set(name.clone());
+        name
+    })
+}
+
 /// `engine_panicked` for a panic the caller just caught, on the thread that
 /// panicked, which ended what `ended` names, as `message` tells it: counted
 /// on `metrics`, it names the crash report the panic left, when one was

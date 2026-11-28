@@ -16,7 +16,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 
 use goodfetch_protocol::events::EventEnvelope;
@@ -435,7 +435,7 @@ impl<F: CallFlow> Call<F> {
 
 /// Takes `mutex`, whose holders never panic while they hold it.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    mutex.lock()
 }
 
 #[cfg(all(test, goodfetch_loom))]

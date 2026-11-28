@@ -11,13 +11,14 @@
 
 #![expect(
     clippy::disallowed_types,
-    reason = "the mailbox is taken in one step and the panic flag set or read in one, never across an `.await` or another lock, so there is no lock order for loom to test (ADR 0060)"
+    reason = "the panic flag is set or read in one atomic step, so there is no lock order for loom to test (ADR 0060)"
 )]
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 
 use super::TaskOwner;
+use crate::sync::Mutex;
 
 mod mailbox;
 
@@ -46,10 +47,11 @@ pub(crate) struct ActorStopped(String);
 impl<S: Default + Send + 'static> StateActor<S> {
     /// The actor named `name` of `owner`, which no job started yet.
     pub(crate) fn of(name: &'static str, owner: Arc<TaskOwner>) -> Self {
+        let mailbox = Mutex::owned(None, owner.state_owner());
         Self {
             name,
             owner,
-            mailbox: Mutex::new(None),
+            mailbox,
             panicked: Arc::default(),
         }
     }
@@ -83,7 +85,7 @@ impl<S: Default + Send + 'static> StateActor<S> {
     /// The actor's mailbox, the actor started now if it is not running and
     /// may start.
     fn mailbox(&self) -> Result<Mailbox<S>, ActorStopped> {
-        let mut mailbox = self.mailbox.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut mailbox = self.mailbox.lock();
         if let Some(open) = mailbox.as_ref().filter(|mailbox| !mailbox.is_closed()) {
             return Ok(open.clone());
         }

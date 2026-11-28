@@ -325,7 +325,7 @@ pub(crate) struct RunState {
     /// has not heard yet: no page waits for one (#2168). Only `&mut self`
     /// reaches them, so their lock is never contended: it only lets a
     /// shared Run state cross threads.
-    claims: tokio::sync::Mutex<FuturesUnordered<Claim>>,
+    claims: crate::sync::AsyncMutex<FuturesUnordered<Claim>>,
     /// The work items leased whose request needs the browser and waits
     /// for a Session of the browser client to have room, or for a
     /// browser-page place, in the order they were leased (#2178).
@@ -360,7 +360,7 @@ impl RunState {
             tally: Arc::new(tally),
             stored,
             kept: Kept::new(whole),
-            claims: tokio::sync::Mutex::new(FuturesUnordered::new()),
+            claims: crate::sync::AsyncMutex::new(FuturesUnordered::new()),
             undrawn: VecDeque::new(),
             escalations: BTreeMap::new(),
             transport_refusals: BTreeSet::new(),

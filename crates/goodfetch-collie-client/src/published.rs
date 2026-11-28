@@ -13,7 +13,7 @@
 //! `events.resync` rather than wait, and the events in between are gone,
 //! which is logged.
 
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use goodfetch_protocol::error_code::ErrorCode;
@@ -483,7 +483,7 @@ fn copied(error: &Error) -> Error {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    mutex.lock()
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@
 //! context whose calls push Records and enqueue requests under its lease.
 
 use std::future::Future;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 
 use goodfetch_collie_client::{BoxError, ClientConnection, Error, Locator, Page, Run};
 use goodfetch_protocol::foxhound::crawl::{
@@ -136,10 +136,7 @@ impl Attempt {
 
     /// How the handler ended the attempt itself, if it did.
     pub(super) fn ending(&self) -> Option<Ending> {
-        self.ended
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.ended.lock().clone()
     }
 
     /// Ends the attempt as `ending` and returns the error the handler
@@ -147,7 +144,7 @@ impl Attempt {
     /// a skip. Once the handler ended it, the attempt stays as it was and
     /// the call is `attempt_ended`.
     fn end(&self, ending: Ending) -> BoxError {
-        let mut ended = self.ended.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut ended = self.ended.lock();
         let error = match (&*ended, &ending) {
             (None, Ending::RetryRequested(message)) => retry_requested(message),
             (None, Ending::Skipped(_)) | (Some(_), _) => attempt_ended(self),

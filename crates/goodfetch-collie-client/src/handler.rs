@@ -7,7 +7,7 @@
 //! method no stream serves is answered with the protocol's method error.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 
 use goodfetch_protocol::connection::{CALL_CANCELLED, CallCancelledDetails, CancelledBy};
 use goodfetch_protocol::jsonrpc::{
@@ -98,9 +98,8 @@ impl Streams {
         self.served().take();
     }
 
-    /// The streams, which a panic elsewhere leaves as they were.
     fn served(&self) -> MutexGuard<'_, Served> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.lock()
     }
 }
 

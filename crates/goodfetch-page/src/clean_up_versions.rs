@@ -29,15 +29,13 @@
     clippy::disallowed_methods,
     reason = "a version's files are read on the tasks module's blocking policy, never on an async worker"
 )]
-#![expect(
-    clippy::disallowed_types,
-    reason = "each lock guards a table for one operation, never across another lock or an `.await` (ADR 0060)"
-)]
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, SystemTime};
+
+use crate::sync::{Mutex, MutexGuard};
 
 use futures_util::StreamExt as _;
 use goodfetch_clean_up_rules::list::List;
@@ -136,9 +134,7 @@ struct Held {
 
 /// Locks `mutex`, whose holders never panic while they hold it.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex.lock()
 }
 
 /// The Filter lists of the version a Run holds to, loaded, and its digest,

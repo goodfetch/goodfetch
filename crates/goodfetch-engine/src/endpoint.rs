@@ -18,15 +18,12 @@
 //! HTTP, the Live view, raw CDP, the peer link) are wrapped with this
 //! module by their own tickets.
 
-#![expect(
-    clippy::disallowed_types,
-    reason = "each listener's minute of refusals is read or changed in one step, never across an `.await` or under another lock, so there is no lock order to test under loom (ADR 0060)"
-)]
-
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
+
+use crate::sync::Mutex;
 
 use goodfetch_protocol::audit::{
     AUDIT_REFUSALS_PER_MINUTE, Actor, ENDPOINT_AUTHENTICATION_FAILED, ENDPOINT_REFUSALS_FOLDED,
@@ -395,8 +392,8 @@ impl Refusals {
             clock,
             limited_under: None,
             folding: Arc::new(Folding {
+                minutes: Mutex::owned(Vec::new(), owner.state_owner()),
                 owner,
-                minutes: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -458,11 +455,7 @@ impl Refusals {
     /// recorded.
     fn keep(&self, listener: Listener, per_minute: u64) -> Kept {
         let now = self.clock.now();
-        let mut minutes = self
-            .folding
-            .minutes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut minutes = self.folding.minutes.lock();
         let at = minutes
             .iter()
             .position(|minute| minute.listener == listener)
@@ -506,11 +499,7 @@ impl Refusals {
     /// How many refusals of `listener` its minute folded, from now counted
     /// as recorded.
     fn take_folded(&self, listener: Listener) -> u64 {
-        let mut minutes = self
-            .folding
-            .minutes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut minutes = self.folding.minutes.lock();
         minutes
             .iter_mut()
             .find(|minute| minute.listener == listener)

@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rusqlite::Connection;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Semaphore;
+
+use crate::sync::AsyncMutex as Mutex;
 
 use super::{STATEMENTS, SWITCH_TIMEOUT, run_cached};
 use crate::sqlite_store::{Access, File};
@@ -155,8 +157,8 @@ impl RunStateReaders {
         // across a read, so it frees at once.
         let mut idle = loop {
             match self.idle.try_lock() {
-                Ok(idle) => break idle,
-                Err(_) => std::thread::yield_now(),
+                Some(idle) => break idle,
+                None => std::thread::yield_now(),
             }
         };
         idle.closed = true;

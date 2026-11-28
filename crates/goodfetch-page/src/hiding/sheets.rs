@@ -6,12 +6,10 @@
 //! [`Documents`] decides what each change sends, and the page's sender, a
 //! task of its Run's, sends the changes one at a time in the order they were
 //! made, so no lock is held while their commands go out.
-#![expect(
-    clippy::disallowed_types,
-    reason = "the documents' lock guards one step of bookkeeping, never across an `.await` or another lock, so the page's event loops never wait on a command; there is no lock order to test under loom (ADR 0060)"
-)]
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
+
+use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_engine::run_identity::RunIdentity;
 use tokio::sync::{mpsc, oneshot};
@@ -241,7 +239,7 @@ impl Sheets {
 
 /// `documents`, for one step of bookkeeping.
 fn locked(documents: &Mutex<Documents>) -> MutexGuard<'_, Documents> {
-    documents.lock().unwrap_or_else(PoisonError::into_inner)
+    documents.lock()
 }
 
 impl Sender {

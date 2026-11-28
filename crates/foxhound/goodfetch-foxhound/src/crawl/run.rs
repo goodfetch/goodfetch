@@ -4,7 +4,7 @@
 
 use std::future::{Future, IntoFuture};
 use std::pin::Pin;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
 use futures_util::Stream;
@@ -570,7 +570,7 @@ impl Stream for Reading {
         let Some(ended) = reading.ended.as_mut() else {
             return Poll::Ready(None);
         };
-        let report = ended.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let report = ended.get_mut();
         if report.as_mut().poll(context).is_ready() {
             reading.next = None;
             reading.ended = None;

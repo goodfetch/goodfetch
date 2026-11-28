@@ -20,6 +20,7 @@ mod framing;
     reason = "generated from the protocol file, whose names and shapes are Chromium's"
 )]
 pub mod generated;
+mod sync;
 
 /// The fuzz target of the pipe's framing and message decoding (ADR 0067),
 /// whose seeds and past crashers `fuzz_replay!` replays on every OS.

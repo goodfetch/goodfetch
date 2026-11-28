@@ -63,7 +63,9 @@ use goodfetch_protocol::settings::{
     CAPABILITY_UNAVAILABLE, CONSENT_DOMAINS, CONSENT_ON_WALL, CapabilityUnavailableDetails,
 };
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::OnceCell;
+
+use crate::sync::AsyncMutex as Mutex;
 
 use self::frames::{Frame, Frames};
 use self::messages::{ANSWER, Action, BINDING, DETECTING, Message, Outcome, RESTART, START};

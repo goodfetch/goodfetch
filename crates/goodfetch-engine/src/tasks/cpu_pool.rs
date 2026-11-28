@@ -153,9 +153,7 @@ impl Drop for CpuPool {
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .expect("invariant: no job runs under the CPU pool's lock, so none poisons it")
+        self.state.lock()
     }
 
     /// A thread's loop: it runs what is queued, then waits for a job up to
@@ -174,10 +172,7 @@ impl Shared {
                 break;
             }
             state.idle += 1;
-            let (woken, waited) = self
-                .wake
-                .wait_timeout(state, self.keep_alive)
-                .expect("invariant: no job runs under the CPU pool's lock, so none poisons it");
+            let (woken, waited) = self.wake.wait_timeout(state, self.keep_alive);
             state = woken;
             if state.notified > 0 {
                 // A submitter counted this thread out of the idle ones.

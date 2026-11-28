@@ -391,6 +391,7 @@ fn separate_enqueues_of_one_attempt_run_one_admission_each() {
     let connection = leased();
     let staging = Staging::default();
     staging.open(request("1"), 1);
+    #[expect(clippy::disallowed_types, reason = "unit test counting closure calls")]
     let admissions = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = |url: &'static str| {
         let admissions = std::sync::Arc::clone(&admissions);

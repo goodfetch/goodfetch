@@ -33,17 +33,15 @@
 //! Size: one concern, a Run's browsers and the seats its Sessions hold in
 //! them, kept whole so seating, recycling, moving and closing run through
 //! one seat actor in arrival order.
-#![expect(
-    clippy::disallowed_types,
-    reason = "the pool's lock guards its browsers for one change at a time, never across another lock or an `.await`, so there is no lock order to test under loom (ADR 0060)"
-)]
 
 mod rules;
 
 use std::collections::BTreeMap;
 use std::pin::pin;
-use std::sync::{Arc, Mutex as SyncMutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
+
+use crate::sync::{Mutex as SyncMutex, MutexGuard};
 
 use goodfetch_counted_work::Row;
 use goodfetch_engine::CALLER;
@@ -249,9 +247,9 @@ fn application_settings_of(pins: &Pins) -> ApplicationSettings {
     }
 }
 
-/// Locks `browsers`, whose state no panic leaves half-written.
+/// Locks `browsers`, ending its Run if an earlier panic interrupted it (ADR 0148).
 fn lock(browsers: &SyncMutex<Browsers>) -> MutexGuard<'_, Browsers> {
-    browsers.lock().unwrap_or_else(PoisonError::into_inner)
+    browsers.lock()
 }
 
 impl Pool {
@@ -273,6 +271,7 @@ impl Pool {
             .settings()
             .and_then(|settings| Rotation::of(settings.resolved()))
             .map(Arc::new);
+        let browsers = SyncMutex::owned(Browsers::default(), run.identity.owner().state_owner());
         let pool = Self {
             shared: Arc::new(Shared {
                 run,
@@ -285,7 +284,7 @@ impl Pool {
                 trust: OnceCell::new(),
                 rotation,
                 dns: OnceCell::new(),
-                browsers: SyncMutex::default(),
+                browsers,
                 losses,
             }),
         };

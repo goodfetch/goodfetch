@@ -6,13 +6,11 @@
 //! that origin, answered by the engine itself through `Fetch`, so no request
 //! reaches the site; the script runs in the guard's isolated world, never
 //! through `Runtime.enable` (ADR 0019), and the page closes once done.
-#![expect(
-    clippy::disallowed_types,
-    reason = "a Session's origins are added and listed one at a time, never across another lock or an `.await`, so there is no lock order to test under loom (ADR 0060)"
-)]
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
+
+use crate::sync::{Mutex, MutexGuard};
 
 use data_encoding::BASE64;
 use goodfetch_cdp::generated::{browser, fetch, network, page, storage, target};
@@ -81,7 +79,7 @@ const WATCHER_ASKS: usize = 1;
 
 impl Origins {
     fn watched(&self) -> MutexGuard<'_, Watched> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.lock()
     }
 
     fn list(&self) -> Vec<String> {

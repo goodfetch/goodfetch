@@ -25,6 +25,7 @@ pub mod plugin_channel;
 pub mod rate_limit;
 pub mod sns;
 pub mod subscriptions;
+mod sync;
 pub mod webhook;
 
 pub use subscriptions::contribution;

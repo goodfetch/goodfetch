@@ -97,7 +97,9 @@ use goodfetch_protocol::settings::{
 };
 use goodfetch_protocol::usage::PROXY_BYTES;
 use serde_json::{Map, Value, json};
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::OnceCell;
+
+use crate::sync::AsyncMutex as Mutex;
 
 use self::index::{HeldPages, Index};
 use self::life::{Ending, PageLife, SessionLife, session_closed};

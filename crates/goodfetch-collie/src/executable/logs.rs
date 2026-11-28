@@ -275,7 +275,12 @@ impl<W: Write> MaskedLine<W> {
             return Ok(());
         }
         masked.clear();
-        self.masks.apply_bytes_into(held, Scope::KeptOutput, masked);
+        if !self
+            .masks
+            .try_apply_bytes_into(held, Scope::KeptOutput, masked)
+        {
+            masked.extend_from_slice(b"(withheld: the engine's masks were interrupted)\n");
+        }
         held.as_mut_slice().zeroize();
         held.clear();
         self.inner.write_all(masked)

@@ -11,14 +11,12 @@
 //! and answers the same held request on the same page; the steps' pure
 //! judgement, the routes, the answers and the pending navigations are in
 //! their own modules.
-#![expect(
-    clippy::disallowed_types,
-    reason = "routes are armed and answers delivered as their call arrives, before any `.await`: each lock guards one table or map for one operation, never across another lock or an `.await`, so there is no lock order to test under loom (ADR 0060)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
+
+use crate::sync::Mutex;
 
 use data_encoding::BASE64;
 use futures_util::StreamExt as _;

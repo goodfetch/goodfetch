@@ -8,7 +8,7 @@
 //! writes the last batch and waits for a last delivery. [`contribution`]
 //! answers `sink.probe`, a probe of one Sink outside any Run.
 
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_engine::mask::Masks;
@@ -31,14 +31,14 @@ use goodfetch_protocol::settings::{
     SettingsLayer, TIMEOUT_SINK_WRITE,
 };
 use rusqlite::Connection;
-use tokio::sync::{Mutex as AsyncMutex, OnceCell, watch};
+use tokio::sync::{OnceCell, watch};
 
 use crate::contract::{Failure, GuaranteeClass, RunCopy};
 use crate::dead_letters;
 use crate::driver::{Driver, RetryOutcome, Status};
 use crate::guarantee;
 use crate::report::{self, SinkReportPart, SinkStateRow};
-use crate::sync::Mutex;
+use crate::sync::{AsyncMutex, Mutex};
 use crate::throughput::DEFAULT_WRITE_TIMEOUT;
 
 mod built_in;
@@ -347,10 +347,7 @@ impl Sink {
     async fn pending_retry(&self) -> Option<Duration> {
         let _turn = self.delivering.lock().await;
         let driver = self.driver.get()?.as_ref().ok()?;
-        driver
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pending_retry()
+        driver.lock().pending_retry()
     }
 
     /// Probes its destination, opening it first: the class it proves, or
@@ -359,12 +356,7 @@ impl Sink {
         let driver = self.driver().await?;
         self.identity
             .owner()
-            .blocking(move || {
-                driver
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .probe()
-            })
+            .blocking(move || driver.lock().probe())
             .await
             .map_err(|failure| probe_failed(&failure))
     }
@@ -566,12 +558,7 @@ impl Sink {
         let finished = self
             .identity
             .owner()
-            .blocking(move || {
-                driver
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .finish()
-            })
+            .blocking(move || driver.lock().finish())
             .await;
         match finished {
             Status::Complete | Status::CompleteWithRejections => {}
@@ -631,7 +618,6 @@ fn retry_in(
     }
     driver
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
         .retry_dead_letters(run_file, &entries)
         .map(Some)
 }
@@ -671,11 +657,9 @@ async fn keep_delivering(sink: Arc<Sink>) {
     while !*stopped.borrow_and_update() {
         let next = sink.deliver().await;
         let flush_after = sink.driver.get().and_then(|res| {
-            res.as_ref().ok().and_then(|drv| {
-                drv.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .next_flush_after()
-            })
+            res.as_ref()
+                .ok()
+                .and_then(|drv| drv.lock().next_flush_after())
         });
         let goes_on = async {
             match next {

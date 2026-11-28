@@ -1613,6 +1613,35 @@ fn a_handing_dropped_without_end_ends_its_subscriptions() {
     });
 }
 
+/// If a joining list's lock was interrupted by a panic, later readers panic
+/// rather than reading past it, and dropping `Handing` during an unwind never
+/// double-panics or aborts (ADR 0148, #2430).
+#[test]
+fn a_poisoned_joining_list_refuses_readers_and_handing_drop_on_unwind_does_not_abort() {
+    runtime().block_on(async {
+        let (connection, _driver, _browser) = connected();
+        let (handout, handing) = connection.handout();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = super::readers::lock(&handout.joining);
+            panic!("interrupted joining list");
+        }));
+        assert!(poisoned.is_err());
+
+        // Later readers refuse to read past the interrupted lock.
+        let later = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = handout.subscribe(None);
+        }));
+        assert!(later.is_err());
+
+        // Dropping `Handing` while unwinding does not double-panic / abort.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _handing = handing;
+            panic!("reader unwinds after joining poisoned");
+        }));
+        assert!(unwound.is_err());
+    });
+}
+
 mod cdp_pipe {
     goodfetch_test_support::fuzz_replay!(crate::connection::fuzz_pipe, "fuzz/cdp_pipe");
 }

@@ -37,6 +37,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
+use crate::sync::AsyncMutex as Mutex;
 use goodfetch_clean_up_rules::cosmetic::{CssRule, PageRules};
 use goodfetch_clean_up_rules::hiding;
 use goodfetch_engine::CallError;
@@ -45,7 +46,6 @@ use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_protocol::page::{PageId, SessionId};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
 
 use crate::cdp::driver::PageDriver;
 use crate::cdp::{CdpPage, HidingEvent, HidingEvents, NotTaken};

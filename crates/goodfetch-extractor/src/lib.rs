@@ -25,6 +25,7 @@ mod signature;
 mod social;
 mod stream;
 mod structured_data;
+mod sync;
 mod tables;
 mod whitespace;
 

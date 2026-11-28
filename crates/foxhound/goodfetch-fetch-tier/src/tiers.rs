@@ -24,15 +24,13 @@
 //! Size: the crate's one composition value and the pages it serves, each
 //! method a step of one served page's life, from its fetch on the tier
 //! its Session takes to its close.
-#![expect(
-    clippy::disallowed_types,
-    reason = "the served pages' table is read and written in one step, before any `.await` and never under another lock, so there is no lock order to test under loom (ADR 0060)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+use crate::sync::{Mutex, MutexGuard};
 
 use bytes::Bytes;
 use bytestring::ByteString;
@@ -949,9 +947,7 @@ fn light_unavailable(settings: &Resolved, layer: SettingsLayer, label: Option<&s
 
 /// Locks `mutex`, whose holders never panic while they hold it.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex.lock()
 }
 
 impl FetchTiers {
@@ -2762,10 +2758,7 @@ impl SessionTransports {
         session: &SessionId,
         local: &LocalSource,
     ) -> Result<(Arc<Reqwest>, AddressCheck), String> {
-        let mut built = self
-            .built
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut built = self.built.lock();
         if built.sessions.get(session) == Some(local)
             && let Some(kept) = built.transports.get(local)
         {
@@ -2816,10 +2809,7 @@ impl SessionTransports {
     /// Detaches `session` from its local source, dropping that source's
     /// transport once no open Session holds it.
     fn forget(&self, session: &SessionId) {
-        let mut built = self
-            .built
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut built = self.built.lock();
         let Some(local) = built.sessions.remove(session) else {
             return;
         };

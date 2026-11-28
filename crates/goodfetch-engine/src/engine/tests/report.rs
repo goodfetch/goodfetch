@@ -79,7 +79,7 @@ const STRAY: Operation = Operation {
 };
 
 /// The stray handle `test.stray` holds.
-type Held = Arc<tokio::sync::Mutex<Option<RunParts>>>;
+type Held = Arc<crate::sync::AsyncMutex<Option<RunParts>>>;
 
 /// `test.stray`: `hold` takes a handle on the live Run `run_id`, `write`
 /// writes its progress message through that handle's run state, answering

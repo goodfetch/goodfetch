@@ -31,6 +31,7 @@ mod rejections;
 mod resume;
 mod retention;
 mod run_tables;
+mod sync;
 
 use goodfetch_engine::Contribution;
 use goodfetch_engine::run_state::RunStateTables;

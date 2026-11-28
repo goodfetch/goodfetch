@@ -43,15 +43,13 @@
 //! holds the rest: its gate, its rate cap and the Permits of the
 //! Politeness it shares, read together because each admission takes all
 //! three in one step and each Permit's take and give-back pass one state.
-#![expect(
-    clippy::disallowed_types,
-    reason = "the rate cap is read and changed in one step, never across an `.await` or under another lock, so there is no lock order to test under loom (ADR 0060)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+
+use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_counted_work::Row;
 use goodfetch_protocol::settings::ADMISSION_MAX_REQUESTS_PER_MINUTE;
@@ -322,9 +320,9 @@ pub struct Admission {
 /// A Run's rate cap, which its admission and its second copies share.
 type SharedRate = Arc<Mutex<Option<RateCap>>>;
 
-/// Locks `rate`, whose holders never panic while they hold it.
+/// Locks `rate`, ending its owner if an earlier panic interrupted it.
 fn lock(rate: &SharedRate) -> MutexGuard<'_, Option<RateCap>> {
-    rate.lock().unwrap_or_else(PoisonError::into_inner)
+    rate.lock()
 }
 
 /// The Politeness a Run shares, and the Permits its requests in flight

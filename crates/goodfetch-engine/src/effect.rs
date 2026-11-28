@@ -31,7 +31,7 @@ pub use journal::{Report, TABLES};
 
 use std::collections::HashMap;
 use std::pin::Pin;
-use std::sync::{Arc, PoisonError, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
 use goodfetch_protocol::audit::Actor;
@@ -45,7 +45,7 @@ use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::{CrawlRequestRef, RUN_NOT_FOUND, RunDetails, RunId, UncertainEffect};
 use goodfetch_protocol::settings::TIMEOUT_CLOSE;
 use serde_json::{Value, json};
-use tokio::sync::{Mutex, MutexGuard, Notify};
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use self::journal::{
@@ -65,7 +65,9 @@ use crate::run_state::{RunState, RunStateError, Syncing};
 use crate::runs::{ActiveEffects, RunError, RunParts, SendWindow};
 use crate::settings::{RunSettings, get_or_default};
 use crate::staging::{AttemptWrites, Unstaged};
-use crate::sync::AtomicU64;
+use crate::sync::{
+    AsyncMutex as Mutex, AsyncMutexGuard as MutexGuard, AtomicU64, Mutex as SyncMutex,
+};
 
 /// How often a declaration that waits for another attempt's body checks
 /// whether that attempt still holds.
@@ -77,11 +79,7 @@ const HOLD_CHECK: Duration = Duration::from_secs(1);
 #[derive(Clone, Default)]
 pub struct Effects {
     shelves: Arc<Mutex<HashMap<RunId, Arc<Shelf>>>>,
-    #[expect(
-        clippy::disallowed_types,
-        reason = "locks only to look up or insert a Weak<AtomicU64> per RunId, never across an `.await` or under another lock, so there is no lock order to test under loom (ADR 0060)"
-    )]
-    active: Arc<std::sync::Mutex<HashMap<RunId, Weak<AtomicU64>>>>,
+    active: Arc<SyncMutex<HashMap<RunId, Weak<AtomicU64>>>>,
 }
 
 /// One Run's bodies and answers, and the signal that a body was judged.
@@ -372,7 +370,7 @@ impl Effects {
     /// The in-memory active-body counter for `run_id`, created on first ask
     /// and shared between the Run's [`RunSendWindow`] and its [`Shelf`].
     fn active_counter(&self, run_id: &RunId) -> ActiveEffects {
-        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut active = self.active.lock();
         active.retain(|kept, weak| kept == run_id || weak.strong_count() > 0);
         if let Some(counter) = active.get(run_id).and_then(ActiveEffects::upgrade) {
             return counter;
@@ -387,7 +385,7 @@ impl Effects {
     async fn shelf(&self, run_id: &RunId) -> Arc<Shelf> {
         let mut shelves = self.shelves.lock().await;
         shelves.retain(|kept, shelf| {
-            kept == run_id || !shelf.book.try_lock().is_ok_and(|book| book.idle())
+            kept == run_id || !shelf.book.try_lock().is_some_and(|book| book.idle())
         });
         Arc::clone(
             shelves

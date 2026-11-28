@@ -35,6 +35,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use crate::sync::AsyncMutex as Mutex;
 pub use goodfetch_protocol::dns::IpFamily;
 use goodfetch_protocol::dns::{
     NAME_LOOKUP_FAILED, NAME_NOT_RESOLVED, NameLookupFailedDetails, NameNotResolvedDetails,
@@ -50,7 +51,6 @@ use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::{DnsError, NetError, NoRecords};
 use hickory_resolver::proto::op::ResponseCode;
 use hickory_resolver::proto::rr::{RData, RecordType};
-use tokio::sync::Mutex;
 
 use self::cache::{AnswerCache, Kept, Outcome};
 use crate::call_error::CallError;

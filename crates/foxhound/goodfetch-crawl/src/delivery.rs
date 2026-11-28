@@ -285,7 +285,7 @@ pub(crate) async fn drive(
             .unwrap_or_default(),
         races,
         light: FetchTiers::light_allowed(settings.resolved()),
-        in_flight: std::sync::Arc::new(tokio::sync::Mutex::new(InFlight::default())),
+        in_flight: std::sync::Arc::new(crate::sync::AsyncMutex::new(InFlight::default())),
         untouched,
         code_free: code_free.map(std::sync::Arc::new),
         hooks,

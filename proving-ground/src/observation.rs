@@ -571,7 +571,7 @@ impl Observations {
         &self.record
     }
 
-    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+    fn state(&self) -> crate::sync::MutexGuard<'_, State> {
         self.state.lock()
     }
 
@@ -786,7 +786,7 @@ enum Host {
 }
 
 impl Connection {
-    fn state(&self) -> std::sync::MutexGuard<'_, ConnectionState> {
+    fn state(&self) -> crate::sync::MutexGuard<'_, ConnectionState> {
         self.state.lock()
     }
 

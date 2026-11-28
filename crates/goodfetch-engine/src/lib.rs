@@ -106,7 +106,7 @@ mod sqlite_store;
 mod sqlite_wal;
 pub mod staging;
 mod stored_time;
-mod sync;
+pub mod sync;
 pub mod tasks;
 pub mod tls;
 pub mod trace;

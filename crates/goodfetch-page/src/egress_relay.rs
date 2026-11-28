@@ -62,8 +62,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+
+use crate::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use data_encoding::BASE64;
@@ -655,10 +657,8 @@ pub(crate) fn authority_of(url: &str) -> Option<String> {
     Some(head::authority(&host, url.port_or_known_default()?))
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock()
 }
 
 /// What a relay records of its connections.

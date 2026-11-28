@@ -241,6 +241,11 @@ pub(crate) async fn check_run_limits(
 ///
 /// `invalid_params` or `not_in_product` when the scope or any Usage kind is
 /// refused by this Product, or a ledger/group authority error.
+///
+/// # Cancel safety
+///
+/// Dropping the future stops waiting for confirmation; any Limits already
+/// submitted to the Usage ledger may remain set.
 pub async fn give_scoped_limits(
     scope: LimitScope,
     given: Vec<RunLimit>,

@@ -229,12 +229,40 @@ fn setup_two_member_group(
     );
     assert!(written.get("error").is_none(), "{written}");
     wait_for_replicated_user_setting(worker_a, "network.resolve");
-    std::thread::sleep(Duration::from_millis(250));
+    wait_for_group_members(lead, 2);
     TwoMemberGroup {
         peer_address,
         authority_key,
         lead_client,
     }
+}
+
+fn wait_for_group_members(lead: &TestEnv, expected: u64) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        let status = cli_json(lead, &["group", "lead"], "GroupLeadStatus");
+        let total = status["total_members"].as_u64().unwrap_or(0);
+        let confirmed = status["confirmed_by"].as_u64().unwrap_or(0);
+        if total >= expected && confirmed >= expected {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("Lead Daemon did not confirm {expected} group members in time");
+}
+
+fn wait_for_observations(proving_ground: &ProvingGround, min_count: usize) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if let Ok(obs) = proving_ground.observations() {
+            let count = ReceivedRequests::of(&obs).of_the_case().count();
+            if count >= min_count {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("Proving ground did not observe at least {min_count} requests in time");
 }
 
 fn start_two_partition_crawl(
@@ -310,9 +338,9 @@ fn membership_changes_hand_off_domains_fenced_with_no_concurrent_fetches() {
         "{started}"
     );
 
-    // Wait briefly so both initial Partitions are actively fetching, then add
-    // Worker B mid-crawl (triggers map_epoch 2 + fenced handoff of won domains).
-    std::thread::sleep(Duration::from_millis(250));
+    // Wait until initial Partitions are actively fetching, then add Worker B
+    // mid-crawl (triggers map_epoch 2 + fenced handoff of won domains).
+    wait_for_observations(&proving_ground, 1);
     join_member(
         &lead,
         &worker_b,
@@ -321,10 +349,14 @@ fn membership_changes_hand_off_domains_fenced_with_no_concurrent_fetches() {
         WORKER_B_NAME,
     );
     wait_for_replicated_user_setting(&worker_b, "network.resolve");
+    wait_for_group_members(&lead, 3);
 
-    // Wait briefly, then remove Worker A via `group leave` (triggers map_epoch
-    // 3 + fenced handoff of Worker A's domains to Lead / Worker B).
-    std::thread::sleep(Duration::from_millis(300));
+    // Wait for crawl progress after join, then remove Worker A via `group leave`
+    // (triggers map_epoch 3 + fenced handoff of Worker A's domains to Lead / Worker B).
+    let before_leave = proving_ground
+        .observations()
+        .map_or(0, |obs| ReceivedRequests::of(&obs).of_the_case().count());
+    wait_for_observations(&proving_ground, before_leave.saturating_add(1));
     let left = cli_json(&worker_a, &["group", "leave"], "GroupLeft");
     assert_eq!(left["name"], WORKER_A_NAME, "{left}");
 

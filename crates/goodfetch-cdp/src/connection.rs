@@ -556,6 +556,11 @@ where
     /// Runs the connection as [`Self::run`] does, stopping cleanly once `stop`
     /// resolves so its requests channel is always closed and drained before
     /// the driver drops (issue 2594).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future closes the client's end without running the
+    /// close-and-drain cleanup; resolve `stop` instead of dropping this future.
     pub async fn run_until<F: Future>(mut self, stop: F) -> Ended {
         tokio::pin!(stop);
         let mut framer = Framer::with_limit(self.frame_limit);

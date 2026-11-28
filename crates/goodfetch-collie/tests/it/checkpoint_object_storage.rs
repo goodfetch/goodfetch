@@ -306,15 +306,19 @@ fn create_azure_container(port: u16, container: &str) {
     }
 }
 
-/// Writes a `user-configuration.toml` with the given `[settings]` TOML body
-/// so Operator-configured loopback emulator endpoints use `OperatorConfigured`
-/// egress (ADR 0017, issue 3472).
+/// Appends `[settings.checkpoint.object_storage.*]` to the home's
+/// `configuration.toml` so Operator-configured loopback emulator endpoints use
+/// `OperatorConfigured` egress (ADR 0017, issue 3472).
 fn write_user_config(env: &TestEnv, settings_toml: &str) {
     let layout = HomeLayout::of(env.home());
-    let dir = layout.per_major();
-    std::fs::create_dir_all(dir).unwrap();
-    let content = format!("version = \"0.1\"\n\n{settings_toml}\n");
-    std::fs::write(dir.join("user-configuration.toml"), content).unwrap();
+    let path = layout.user_configuration();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let existing =
+        std::fs::read_to_string(&path).unwrap_or_else(|_| "version = \"0.1\"\n".to_owned());
+    let content = format!("{existing}\n{settings_toml}\n");
+    std::fs::write(path, content).unwrap();
 }
 
 /// Recursively checks that no file under `dir` contains any secret canary.
@@ -733,5 +737,101 @@ fn failed_upload_returns_file_write_failed_and_leaves_no_object() {
     );
     assert_eq!(status, 404, "no object may exist after a failed upload");
     let _ = engine.ask(3, "run.finish", &json!({ "run_id": run_id }));
+    let _ = engine.finish();
+}
+
+/// `run.migrate` writes a Checkpoint directly to object storage and stops the
+/// Run, and `run.checkpoint` to object storage also works on an already-stopped
+/// Run (falling back to machine settings and engine Secrets, issue 3472).
+///
+/// Covers: story:3-31, operation:run.migrate, operation:run.checkpoint
+#[test]
+fn migrate_and_stopped_run_checkpoint_round_trip_through_fake_gcs() {
+    let gcs = Container::start("fake_gcs", 4443, &[], &["-scheme", "http", "-port", "4443"]);
+    create_gcs_bucket(gcs.port, "checkpoints");
+
+    let env = TestEnv::new();
+    let canary_token = "canary-migrate-gcs-token-5b8d1f2e";
+    write_user_config(
+        &env,
+        &format!(
+            "[settings.checkpoint.object_storage.gs]\nendpoint = \"http://127.0.0.1:{}\"\naccess_token = \"env:TEST_CP_MIGRATE_GCS_TOKEN\"\n",
+            gcs.port
+        ),
+    );
+
+    let mut engine = Attached::start_with(&env, COLLIE, MESSAGE_DEADLINE, |command| {
+        command.env("TEST_CP_MIGRATE_GCS_TOKEN", canary_token);
+    });
+    engine.send(&hello(Product::Collie));
+    let _ = engine.next();
+
+    // 1. `run.migrate` writes Checkpoint directly to object storage and stops the Run.
+    let started = engine.ask(1, "run.start", &json!({}));
+    let run_id = started["result"]["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("run.start failed: {started}"))
+        .to_owned();
+    let migrate_loc = "gs://checkpoints/runs/migrated/checkpoint.sqlite";
+    let migrated = engine.ask(
+        2,
+        "run.migrate",
+        &json!({ "run_id": run_id, "location": migrate_loc }),
+    );
+    assert!(
+        migrated.get("result").is_some(),
+        "run.migrate to {migrate_loc} failed: {migrated}"
+    );
+    assert_eq!(migrated["result"]["lifecycle"], "stopped", "{migrated}");
+    assert_eq!(
+        migrated["result"]["stop_reason"]["kind"], "migrate",
+        "{migrated}"
+    );
+    assert_eq!(
+        migrated["result"]["checkpoint"]["location"], migrate_loc,
+        "{migrated}"
+    );
+    let (status, _) = raw_http(
+        gcs.port,
+        &format!(
+            "GET /storage/v1/b/checkpoints/o/runs%2Fmigrated%2Fcheckpoint.sqlite HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            gcs.port
+        ),
+    );
+    assert_eq!(
+        status, 200,
+        "run.migrate must upload Checkpoint object to GCS"
+    );
+
+    // 2. `run.checkpoint` on the already-stopped Run also writes to object storage.
+    let stopped_loc = "gs://checkpoints/runs/stopped/checkpoint.sqlite";
+    let stopped_cp = engine.ask(
+        3,
+        "run.checkpoint",
+        &json!({ "run_id": run_id, "location": stopped_loc }),
+    );
+    assert!(
+        stopped_cp.get("result").is_some(),
+        "run.checkpoint on stopped Run failed: {stopped_cp}"
+    );
+    assert_eq!(
+        stopped_cp["result"]["location"], stopped_loc,
+        "{stopped_cp}"
+    );
+
+    // Remove the local run folder and verify `run.resume` restores from the
+    // stopped-Run object-storage Checkpoint.
+    let run_folder = HomeLayout::of(env.home()).run_folder(&run_id);
+    if run_folder.exists() {
+        std::fs::remove_dir_all(&run_folder).unwrap();
+    }
+    let resumed = engine.ask(
+        4,
+        "run.resume",
+        &json!({ "run_id": run_id, "checkpoint": stopped_loc }),
+    );
+    assert_eq!(resumed["result"]["started_as"], "resumed", "{resumed}");
+    let finished = engine.ask(5, "run.finish", &json!({ "run_id": run_id }));
+    assert!(finished.get("result").is_some(), "{finished}");
     let _ = engine.finish();
 }

@@ -312,6 +312,10 @@ impl Settings {
     ///
     /// Any I/O error other than `NotFound`, or `InvalidInput` for another
     /// layer.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: performs a read-only file read on the blocking pool.
     pub async fn read_file_text(&self, layer: SettingsLayer) -> io::Result<Option<String>> {
         let path = match layer {
             SettingsLayer::OperatorPolicy => self.0.files.operator_policy().to_owned(),
@@ -348,6 +352,11 @@ impl Settings {
     ///
     /// Any filesystem error while writing or removing the file, or
     /// `InvalidInput` for another layer.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for completion; the blocking atomic
+    /// file write and snapshot refresh may still finish in the background.
     pub async fn write_cached_file(
         &self,
         layer: SettingsLayer,

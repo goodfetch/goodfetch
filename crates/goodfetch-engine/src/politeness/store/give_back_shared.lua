@@ -39,12 +39,11 @@ if alone == 1 then
     local eng = entries[i]
     local raw = entries[i + 1]
     if eng ~= ARGV[7] then
-      local _, stale_at, free_at = string.match(raw, '^(%d+),(%d+),(%d+),')
-      stale_at = tonumber(stale_at)
+      local _, _, free_at = string.match(raw, '^(%d+),(%d+),(%d+),')
       free_at = tonumber(free_at)
       if not free_at or now >= free_at then
         redis.call('HDEL', KEYS[3], eng)
-      elseif not stale_at or now >= stale_at then
+      else
         alone = 0
         break
       end

@@ -127,6 +127,11 @@ impl CrawlRuntime {
     /// # Errors
     ///
     /// Any start refusal from `crawl.start`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future before it resolves may leave the Partition Run
+    /// partially initialized or already started on the engine.
     pub async fn start_partition(
         &self,
         params: CrawlStartParams,
@@ -156,6 +161,11 @@ impl CrawlRuntime {
     ///
     /// `run_not_found` when `run_id` is not live on this engine, or any
     /// admission error.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future may still leave queued seeds admitted by the live
+    /// Run-state actor.
     pub async fn admit_forwarded(
         &self,
         run_id: &RunId,
@@ -189,6 +199,11 @@ impl CrawlRuntime {
     /// # Errors
     ///
     /// `run_not_found` when not live, or a run-state flush error.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for the seal confirmation; the seal
+    /// request already sent to the Run-state actor may still complete.
     pub async fn flush_run_state(&self, run_id: &RunId) -> Result<(), CallError> {
         let Some(live) = self.crawls.live(run_id).await else {
             return Err(CallError::new(
@@ -214,6 +229,10 @@ impl CrawlRuntime {
     }
 
     /// Returns the current run epoch of live Partition `run_id`, if live.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: performs only a read lookup.
     pub async fn live_run_epoch(&self, run_id: &RunId) -> Option<u64> {
         self.crawls
             .live(run_id)
@@ -222,6 +241,10 @@ impl CrawlRuntime {
     }
 
     /// Returns the run folder of live Partition `run_id`, if live.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: performs only a read lookup.
     pub async fn live_folder(&self, run_id: &RunId) -> Option<std::path::PathBuf> {
         self.crawls
             .live(run_id)
@@ -230,6 +253,10 @@ impl CrawlRuntime {
     }
 
     /// Returns whether Partition `run_id` is currently live on this engine.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: performs only a read lookup.
     pub async fn is_live(&self, run_id: &RunId) -> bool {
         self.crawls.live(run_id).await.is_some()
     }
@@ -242,6 +269,12 @@ impl CrawlRuntime {
     /// # Errors
     ///
     /// `run_not_found` when `run_id` is not live, or any Run-state error.
+    ///
+    /// # Cancel safety
+    ///
+    /// Not cancel-safe: dropping the future after the command is sent may
+    /// leave the domains fenced or already drained without returning their
+    /// handoff snapshots to the caller.
     pub async fn fence_and_drain_domains(
         &self,
         run_id: &RunId,
@@ -274,6 +307,11 @@ impl CrawlRuntime {
     /// # Errors
     ///
     /// `run_not_found` when `run_id` is not live, or any Run-state error.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for acknowledgement; the hold command
+    /// already queued on the Partition actor may still take effect.
     pub async fn hold_incoming_domains(
         &self,
         run_id: &RunId,
@@ -307,6 +345,11 @@ impl CrawlRuntime {
     /// # Errors
     ///
     /// `run_not_found` when `run_id` is not live, or any Run-state error.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for the count; the queued install
+    /// command may still commit the domain snapshot on the Partition actor.
     pub async fn install_domain_handoff(
         &self,
         run_id: &RunId,
@@ -339,6 +382,11 @@ impl CrawlRuntime {
     /// # Errors
     ///
     /// `run_not_found` when `run_id` is not live, or any Run-state error.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for acknowledgement; the queued
+    /// unfence command may still lift the fence on the Partition actor.
     pub async fn unfence_domains(
         &self,
         run_id: &RunId,

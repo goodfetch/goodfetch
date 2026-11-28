@@ -13,16 +13,20 @@
 -- ARGV[5]: largest cap any run on this engine reports for the key (0 = uncapped);
 -- ARGV[6]: share this engine last received and now acknowledges (0 = none yet);
 -- ARGV[7]: Permit lease in ms (for reconnecting in-flight tokens);
--- ARGV[8]: count N of in-flight Permit tokens to register first (0 = normal hb);
--- ARGV[9 .. 8+N]: in-flight Permit tokens (`<engine>:<id>`).
+-- ARGV[8]: wakes channel (for recalling another engine's live Delegation);
+-- ARGV[9]: count N of in-flight Permit tokens to register first (0 = normal hb);
+-- ARGV[10 .. 9+N]: in-flight Permit tokens (`<engine>:<id>`).
 -- Returns {granted_share, max_cap, max_timeout_ms, live_engines}, or
--- {0, 0, 0, 0} if another engine holds a live Delegation (recall first).
+-- {0, 0, 0, 0} if another engine holds a live Delegation (after publishing recall).
 local time = redis.call('TIME')
 local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
 
 local engine = ARGV[1]
 local holder = redis.call('GET', KEYS[3])
 if holder and holder ~= engine then
+  if ARGV[8] and ARGV[8] ~= '' then
+    redis.call('PUBLISH', ARGV[8], 'recall:' .. holder)
+  end
   return {0, 0, 0, 0}
 end
 local hb_ttl = tonumber(ARGV[2])
@@ -31,13 +35,13 @@ local timeout_ms = tonumber(ARGV[4])
 local cap = tonumber(ARGV[5])
 local acked_in = tonumber(ARGV[6])
 local lease_ms = tonumber(ARGV[7])
-local token_count = tonumber(ARGV[8])
+local token_count = tonumber(ARGV[9])
 
 redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now)
 
 if token_count > 0 then
   for i = 1, token_count do
-    redis.call('ZADD', KEYS[2], now + lease_ms, ARGV[8 + i])
+    redis.call('ZADD', KEYS[2], now + lease_ms, ARGV[9 + i])
   end
   if redis.call('PTTL', KEYS[2]) < lease_ms then
     redis.call('PEXPIRE', KEYS[2], lease_ms)

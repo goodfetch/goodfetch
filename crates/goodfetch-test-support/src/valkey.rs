@@ -516,6 +516,155 @@ impl Drop for ValkeyCluster {
     }
 }
 
+/// A 1-primary + 1-sentinel Valkey Sentinel deployment in a container on
+/// loopback ports (Linux, ADRs 0053 and 0059): removed when dropped.
+#[cfg(target_os = "linux")]
+pub struct ValkeySentinel {
+    engine: &'static str,
+    container: String,
+    primary_port: u16,
+    sentinel_port: u16,
+    service: String,
+}
+
+#[cfg(target_os = "linux")]
+impl ValkeySentinel {
+    /// Starts a Valkey primary monitored by one Valkey Sentinel for `service`
+    /// on free loopback ports.
+    ///
+    /// # Panics
+    ///
+    /// If no container engine answers, the image is missing, or Sentinel does
+    /// not answer `SENTINEL get-master-addr-by-name <service>` within its
+    /// deadline.
+    #[must_use]
+    pub fn start(_env: &TestEnv, service: &str) -> Self {
+        let engine = engine();
+        let image = image();
+        let primary_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("a free loopback TCP port for Valkey primary");
+        let sentinel_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("a free loopback TCP port for Valkey sentinel");
+        let primary_port = primary_listener
+            .local_addr()
+            .expect("bound primary listener has addr")
+            .port();
+        let sentinel_port = sentinel_listener
+            .local_addr()
+            .expect("bound sentinel listener has addr")
+            .port();
+        drop(primary_listener);
+        drop(sentinel_listener);
+
+        let script = format!(
+            concat!(
+                "set -e; ",
+                "valkey-server --bind 127.0.0.1 --port {primary_port} ",
+                "  --save '' --appendonly no --daemonize yes; ",
+                "cat > /tmp/sentinel.conf <<'EOF'\n",
+                "bind 127.0.0.1\n",
+                "port {sentinel_port}\n",
+                "sentinel monitor {service} 127.0.0.1 {primary_port} 1\n",
+                "sentinel down-after-milliseconds {service} 5000\n",
+                "sentinel failover-timeout {service} 10000\n",
+                "EOF\n",
+                "exec valkey-sentinel /tmp/sentinel.conf"
+            ),
+            primary_port = primary_port,
+            sentinel_port = sentinel_port,
+            service = service,
+        );
+        let output = run(Command::new(engine)
+            .args([
+                "run",
+                "--detach",
+                "--rm",
+                "--network",
+                "host",
+                "--entrypoint",
+                "sh",
+            ])
+            .arg(&image)
+            .args(["-c", &script]));
+        assert!(
+            output.status.success(),
+            "{engine} cannot start Sentinel {image}: {}; `ci/valkey/fetch.sh` pulls it",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let sentinel = Self {
+            engine,
+            container: String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+            primary_port,
+            sentinel_port,
+            service: service.to_owned(),
+        };
+        sentinel.wait_ready();
+        sentinel
+    }
+
+    /// The `redis://127.0.0.1:<port>` URL of the Sentinel node.
+    #[must_use]
+    pub fn sentinel_url(&self) -> String {
+        format!("redis://127.0.0.1:{}", self.sentinel_port)
+    }
+
+    /// The Sentinel port on `127.0.0.1`.
+    #[must_use]
+    pub const fn sentinel_port(&self) -> u16 {
+        self.sentinel_port
+    }
+
+    /// The primary port on `127.0.0.1`.
+    #[must_use]
+    pub const fn primary_port(&self) -> u16 {
+        self.primary_port
+    }
+
+    fn wait_ready(&self) {
+        let started = Instant::now();
+        let port = self.sentinel_port.to_string();
+        let expected_primary = self.primary_port.to_string();
+        while started.elapsed() < START_DEADLINE {
+            let output = run(Command::new(self.engine).args([
+                "exec",
+                &self.container,
+                "valkey-cli",
+                "-h",
+                "127.0.0.1",
+                "-p",
+                &port,
+                "SENTINEL",
+                "get-master-addr-by-name",
+                &self.service,
+            ]));
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if output.status.success()
+                && stdout.contains("127.0.0.1")
+                && stdout.contains(&expected_primary)
+            {
+                return;
+            }
+            std::thread::sleep(POLL);
+        }
+        let logs = run(Command::new(self.engine).args(["logs", &self.container]));
+        panic!(
+            "Valkey Sentinel did not answer for `{}` within {START_DEADLINE:?}: {}{}",
+            self.service,
+            String::from_utf8_lossy(&logs.stdout),
+            String::from_utf8_lossy(&logs.stderr)
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ValkeySentinel {
+    fn drop(&mut self) {
+        let _removed = Command::new(self.engine)
+            .args(["rm", "--force", &self.container])
+            .output();
+    }
+}
+
 /// Picks three distinct loopback ports whose cluster bus ports (`port + 10000`)
 /// are also unbound.
 #[cfg(target_os = "linux")]

@@ -122,10 +122,17 @@ impl SharedPoliteness {
         configuration: &PolitenessStoreConfiguration,
         settings: &Resolved,
     ) -> Result<Politeness, PolitenessError> {
+        let longest_timeout = settings
+            .get::<Duration>(&TIMEOUT_NAVIGATION)
+            .max(settings.get::<Duration>(&TIMEOUT_FIRST_BYTE))
+            .max(settings.get::<Duration>(&TIMEOUT_ACTION));
         let mut cached = self.store.lock().await;
         if let Some((existing, politeness)) = cached.as_ref()
             && existing == configuration
         {
+            if longest_timeout > Duration::ZERO {
+                politeness.report_store_timeout(longest_timeout).await;
+            }
             return Ok(politeness.clone());
         }
         let password = match &configuration.password {
@@ -152,10 +159,6 @@ impl SharedPoliteness {
         let resolve = HostMapping::of(settings);
         let mut options = self.options.clone();
         options.store_degraded_max = settings.get::<Duration>(&POLITENESS_DEGRADED_MAX);
-        let longest_timeout = settings
-            .get::<Duration>(&TIMEOUT_NAVIGATION)
-            .max(settings.get::<Duration>(&TIMEOUT_FIRST_BYTE))
-            .max(settings.get::<Duration>(&TIMEOUT_ACTION));
         if longest_timeout > Duration::ZERO
             && options.store_request_timeout == super::store_backend::DEFAULT_REQUEST_TIMEOUT
         {

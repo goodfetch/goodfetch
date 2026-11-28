@@ -216,6 +216,17 @@ impl PermitRule for ProxyRule {
         self.interval.map(|interval| (interval, 0))
     }
 
+    fn store_admit(&self, limits: &Limits, in_flight: u64, _now: SystemTime) -> Verdict {
+        if self
+            .effective_cap(limits)
+            .is_some_and(|cap| in_flight >= cap)
+        {
+            Verdict::Busy
+        } else {
+            Verdict::Go
+        }
+    }
+
     fn reads(&self, _: Step) {}
 
     fn admit(&self, limits: &Limits, in_flight: u64, now: SystemTime) -> Verdict {

@@ -192,6 +192,11 @@ impl Engine {
     /// # Errors
     ///
     /// Any group or storage error from [`crate::group::adopt_runs_with_hooks`].
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops adoption between Runs; Runs already adopted
+    /// stay registered in the local Run index.
     pub async fn adopt_runs(
         &self,
         home: &Home,

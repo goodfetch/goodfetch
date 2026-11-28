@@ -1347,6 +1347,11 @@ impl EngineContext {
     ///
     /// Returns `lead_unreachable` when the Lead Daemon cannot be reached and
     /// no fresh cached verification exists, or a store failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: dropping the future cancels the lookup with no local state
+    /// mutation beyond any already-cached verification result.
     pub async fn check_group_named_token(
         &self,
         token_sha256: &str,

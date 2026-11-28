@@ -33,6 +33,7 @@ use std::fmt;
 use std::time::Duration;
 
 use futures_util::StreamExt as _;
+use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::politeness::store::{
     POLITENESS_STORE_LAYOUT_VERSION, PolitenessStoreConfiguration, PolitenessStoreLayout,
     StoreAddressing, StoreKeyPart, StoreNamespace, StoreScriptLayout, StoreUrl, is_loopback,
@@ -396,6 +397,15 @@ pub struct PolitenessStore {
     scripts: Scripts,
     target: ConnectTarget,
     command_timeout: Duration,
+    work: CountedWork,
+}
+
+enum ScriptArg<'a> {
+    Str(&'a str),
+    Bytes(&'a [u8]),
+    U64(u64),
+    U32(u32),
+    Usize(usize),
 }
 
 impl fmt::Debug for PolitenessStore {
@@ -443,7 +453,14 @@ impl PolitenessStore {
         password: Option<&SecretString>,
         resolve: &HostMapping,
     ) -> Result<Self, StoreError> {
-        Self::connect_inner(configuration, password, resolve, DEFAULT_COMMAND_TIMEOUT).await
+        Self::connect_inner(
+            configuration,
+            password,
+            resolve,
+            DEFAULT_COMMAND_TIMEOUT,
+            CountedWork::default(),
+        )
+        .await
     }
 
     async fn connect_inner(
@@ -451,6 +468,7 @@ impl PolitenessStore {
         password: Option<&SecretString>,
         resolve: &HostMapping,
         command_timeout: Duration,
+        work: CountedWork,
     ) -> Result<Self, StoreError> {
         let authentication = Authentication {
             username: configuration.username.as_deref(),
@@ -478,6 +496,7 @@ impl PolitenessStore {
                 resolve: resolve.clone(),
             },
             command_timeout,
+            work,
         })
     }
 
@@ -485,6 +504,13 @@ impl PolitenessStore {
     #[must_use]
     pub fn with_command_timeout(mut self, timeout: Duration) -> Self {
         self.command_timeout = timeout.max(Duration::from_millis(50));
+        self
+    }
+
+    /// Records script reload sends (`E6.script_sends`) on `work`.
+    #[must_use]
+    pub fn with_work(mut self, work: CountedWork) -> Self {
+        self.work = work;
         self
     }
 
@@ -505,6 +531,7 @@ impl PolitenessStore {
             self.target.password.as_ref(),
             &self.target.resolve,
             self.command_timeout,
+            self.work.clone(),
         )
         .await
     }
@@ -517,6 +544,55 @@ impl PolitenessStore {
             .await
             .map_err(|_| timeout_error())?
             .map_err(StoreError::from)
+    }
+
+    /// Runs `script` by `EVALSHA`, reloading it once and counting
+    /// [`Row::PolitenessScriptSends`] if the server answers `NOSCRIPT`
+    /// (ADR 0140 `E6.script_sends`).
+    async fn invoke_evalsha<T: redis::FromRedisValue>(
+        &self,
+        script: &Script,
+        keys: &[String],
+        args: &[ScriptArg<'_>],
+    ) -> Result<T, StoreError> {
+        let mut cmd = redis::cmd("EVALSHA");
+        cmd.arg(script.get_hash()).arg(keys.len());
+        for key in keys {
+            cmd.arg(key);
+        }
+        for arg in args {
+            match arg {
+                ScriptArg::Str(s) => {
+                    cmd.arg(*s);
+                }
+                ScriptArg::Bytes(b) => {
+                    cmd.arg(*b);
+                }
+                ScriptArg::U64(n) => {
+                    cmd.arg(*n);
+                }
+                ScriptArg::U32(n) => {
+                    cmd.arg(*n);
+                }
+                ScriptArg::Usize(n) => {
+                    cmd.arg(*n);
+                }
+            }
+        }
+        let mut connection = self.connection.clone();
+        match tokio::time::timeout(self.command_timeout, cmd.query_async::<T>(&mut connection))
+            .await
+        {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(error)) if error.code() == Some("NOSCRIPT") => {
+                self.work.count(Row::PolitenessScriptSends);
+                self.timed(script.prepare_invoke().load_async(&mut connection))
+                    .await?;
+                self.timed(cmd.query_async::<T>(&mut connection)).await
+            }
+            Ok(Err(error)) => Err(StoreError::from(error)),
+            Err(_) => Err(timeout_error()),
+        }
     }
 
     /// Renews `holder`'s lease of a Permit of `key` for `lease` from now,
@@ -536,14 +612,10 @@ impl PolitenessStore {
         holder: &str,
         lease: Duration,
     ) -> Result<bool, StoreError> {
-        let mut connection = self.connection.clone();
-        self.timed(
-            self.scripts
-                .renew
-                .key(self.layout.name(key, "permits"))
-                .arg(holder)
-                .arg(milliseconds(lease))
-                .invoke_async(&mut connection),
+        self.invoke_evalsha(
+            &self.scripts.renew,
+            &[self.layout.name(key, "permits")],
+            &[ScriptArg::Str(holder), ScriptArg::U64(milliseconds(lease))],
         )
         .await
     }
@@ -566,12 +638,14 @@ impl PolitenessStore {
         burst: u32,
     ) -> Result<Pace, StoreError> {
         let (admitted, wait): (bool, u64) = self
-            .scripts
-            .pace
-            .key(self.layout.name(key, "pace"))
-            .arg(milliseconds(interval))
-            .arg(burst)
-            .invoke_async(&mut self.connection.clone())
+            .invoke_evalsha(
+                &self.scripts.pace,
+                &[self.layout.name(key, "pace")],
+                &[
+                    ScriptArg::U64(milliseconds(interval)),
+                    ScriptArg::U32(burst),
+                ],
+            )
             .await?;
         Ok(if admitted {
             Pace::Now
@@ -618,13 +692,15 @@ impl PolitenessStore {
         lease: Duration,
     ) -> Result<Lease, StoreError> {
         let (granted, in_flight): (bool, u64) = self
-            .scripts
-            .take
-            .key(self.layout.name(key, "permits"))
-            .arg(holder)
-            .arg(cap)
-            .arg(milliseconds(lease))
-            .invoke_async(&mut self.connection.clone())
+            .invoke_evalsha(
+                &self.scripts.take,
+                &[self.layout.name(key, "permits")],
+                &[
+                    ScriptArg::Str(holder),
+                    ScriptArg::U64(cap),
+                    ScriptArg::U64(milliseconds(lease)),
+                ],
+            )
             .await?;
         Ok(if granted {
             Lease::Granted { in_flight }
@@ -644,13 +720,13 @@ impl PolitenessStore {
     ///
     /// Dropping it may leave the Permit held, which its lease frees.
     pub async fn give_back(&self, key: &str, holder: &str) -> Result<(), StoreError> {
+        let wakes = self.layout.name(key, "wakes");
         let _given: bool = self
-            .scripts
-            .give_back
-            .key(self.layout.name(key, "permits"))
-            .arg(holder)
-            .arg(self.layout.name(key, "wakes"))
-            .invoke_async(&mut self.connection.clone())
+            .invoke_evalsha(
+                &self.scripts.give_back,
+                &[self.layout.name(key, "permits")],
+                &[ScriptArg::Str(holder), ScriptArg::Str(&wakes)],
+            )
             .await?;
         Ok(())
     }
@@ -737,7 +813,11 @@ impl PolitenessStore {
                     true,
                 ),
                 script("save_state", &["state"], false),
-                script("heartbeat", &["engines", "permits", "delegation"], true),
+                script(
+                    "heartbeat",
+                    &["engines", "permits", "delegation", "wakes"],
+                    true,
+                ),
                 script("leave_engine", &["engines"], false),
             ],
         }
@@ -749,6 +829,10 @@ impl PolitenessStore {
     /// # Errors
     ///
     /// The store's failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping it may leave the Delegation acquired or not.
     pub async fn delegate(
         &self,
         key: &str,
@@ -787,25 +871,22 @@ impl PolitenessStore {
         ttl: Duration,
         heartbeat: Option<DelegationHeartbeat>,
     ) -> Result<DelegationAcquire, StoreError> {
-        let mut invocation = self.scripts.delegate.prepare_invoke();
-        invocation
-            .key(self.layout.name(key, "delegation"))
-            .key(self.layout.name(key, "permits"))
-            .key(self.layout.name(key, "state"))
-            .key(self.layout.name(key, "engines"))
-            .arg(engine_id)
-            .arg(milliseconds(ttl));
+        let keys = [
+            self.layout.name(key, "delegation"),
+            self.layout.name(key, "permits"),
+            self.layout.name(key, "state"),
+            self.layout.name(key, "engines"),
+        ];
+        let mut args = vec![ScriptArg::Str(engine_id), ScriptArg::U64(milliseconds(ttl))];
         if let Some(hb) = heartbeat {
-            invocation
-                .arg(milliseconds(hb.heartbeat_ttl))
-                .arg(milliseconds(hb.degraded_max))
-                .arg(milliseconds(hb.timeout))
-                .arg(hb.cap.unwrap_or(0))
-                .arg(self.layout.name(key, "wakes"));
+            args.push(ScriptArg::U64(milliseconds(hb.heartbeat_ttl)));
+            args.push(ScriptArg::U64(milliseconds(hb.degraded_max)));
+            args.push(ScriptArg::U64(milliseconds(hb.timeout)));
+            args.push(ScriptArg::U64(hb.cap.unwrap_or(0)));
         }
-        let mut connection = self.connection.clone();
-        let (granted, values): (bool, Vec<Vec<u8>>) =
-            self.timed(invocation.invoke_async(&mut connection)).await?;
+        let (granted, values): (bool, Vec<Vec<u8>>) = self
+            .invoke_evalsha(&self.scripts.delegate, &keys, &args)
+            .await?;
         if granted {
             Ok(DelegationAcquire::Granted {
                 state: decode_hash_pairs(values),
@@ -829,20 +910,20 @@ impl PolitenessStore {
     /// # Errors
     ///
     /// The store's failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping it may leave the Delegation renewed or not.
     pub async fn renew_delegation(
         &self,
         key: &str,
         engine_id: &str,
         ttl: Duration,
     ) -> Result<bool, StoreError> {
-        let mut connection = self.connection.clone();
-        self.timed(
-            self.scripts
-                .renew_delegation
-                .key(self.layout.name(key, "delegation"))
-                .arg(engine_id)
-                .arg(milliseconds(ttl))
-                .invoke_async(&mut connection),
+        self.invoke_evalsha(
+            &self.scripts.renew_delegation,
+            &[self.layout.name(key, "delegation")],
+            &[ScriptArg::Str(engine_id), ScriptArg::U64(milliseconds(ttl))],
         )
         .await
     }
@@ -854,6 +935,11 @@ impl PolitenessStore {
     /// # Errors
     ///
     /// The store's failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping it may leave the Delegation released or still held until its
+    /// TTL expires.
     pub async fn release_delegation(
         &self,
         key: &str,
@@ -863,24 +949,27 @@ impl PolitenessStore {
         permits: &[String],
         state: &[(&str, &[u8])],
     ) -> Result<bool, StoreError> {
-        let mut invocation = self.scripts.release_delegation.prepare_invoke();
-        invocation
-            .key(self.layout.name(key, "delegation"))
-            .key(self.layout.name(key, "permits"))
-            .key(self.layout.name(key, "state"))
-            .arg(engine_id)
-            .arg(milliseconds(lease))
-            .arg(self.layout.name(key, "wakes"))
-            .arg(milliseconds(state_ttl))
-            .arg(permits.len());
+        let keys = [
+            self.layout.name(key, "delegation"),
+            self.layout.name(key, "permits"),
+            self.layout.name(key, "state"),
+        ];
+        let wakes = self.layout.name(key, "wakes");
+        let mut args = Vec::with_capacity(5 + permits.len() + state.len() * 2);
+        args.push(ScriptArg::Str(engine_id));
+        args.push(ScriptArg::U64(milliseconds(lease)));
+        args.push(ScriptArg::Str(&wakes));
+        args.push(ScriptArg::U64(milliseconds(state_ttl)));
+        args.push(ScriptArg::Usize(permits.len()));
         for token in permits {
-            invocation.arg(token);
+            args.push(ScriptArg::Str(token));
         }
         for (part, value) in state {
-            invocation.arg(*part).arg(*value);
+            args.push(ScriptArg::Str(part));
+            args.push(ScriptArg::Bytes(value));
         }
-        let mut connection = self.connection.clone();
-        self.timed(invocation.invoke_async(&mut connection)).await
+        self.invoke_evalsha(&self.scripts.release_delegation, &keys, &args)
+            .await
     }
 
     /// Peeks at `key`'s active Permit count (including stale engines' reserved
@@ -890,19 +979,24 @@ impl PolitenessStore {
     /// # Errors
     ///
     /// The store's failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping it may still have published a recall if another engine held a
+    /// Delegation; no Permit is taken.
     pub async fn peek_shared(&self, key: &str, engine_id: &str) -> Result<PeekShared, StoreError> {
-        let mut connection = self.connection.clone();
+        let keys = [
+            self.layout.name(key, "delegation"),
+            self.layout.name(key, "permits"),
+            self.layout.name(key, "state"),
+            self.layout.name(key, "engines"),
+        ];
+        let wakes = self.layout.name(key, "wakes");
         let (status, in_flight, values): (u64, u64, Vec<Vec<u8>>) = self
-            .timed(
-                self.scripts
-                    .peek_shared
-                    .key(self.layout.name(key, "delegation"))
-                    .key(self.layout.name(key, "permits"))
-                    .key(self.layout.name(key, "state"))
-                    .key(self.layout.name(key, "engines"))
-                    .arg(engine_id)
-                    .arg(self.layout.name(key, "wakes"))
-                    .invoke_async(&mut connection),
+            .invoke_evalsha(
+                &self.scripts.peek_shared,
+                &keys,
+                &[ScriptArg::Str(engine_id), ScriptArg::Str(&wakes)],
             )
             .await?;
         if status == 2 {
@@ -917,12 +1011,18 @@ impl PolitenessStore {
 
     /// Takes a shared Permit of `key` for `engine_id` under `token`, checking
     /// `cap` (`None` = uncapped) against active Permits plus stale engines'
-    /// reservations, optional GCRA `pace`, and optionally saving one `state`
-    /// part; recalls another engine's live Delegation via pub/sub.
+    /// reservations, optional GCRA `pace` and minimum start `delay`, and
+    /// optionally saving one `state` part; recalls another engine's live
+    /// Delegation via pub/sub.
     ///
     /// # Errors
     ///
     /// The store's failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping it may leave the Permit taken in the store, which its lease
+    /// frees automatically.
     #[expect(
         clippy::too_many_arguments,
         reason = "maps 1:1 to take_shared.lua's atomic parameters on one Cluster slot"
@@ -935,6 +1035,7 @@ impl PolitenessStore {
         cap: Option<u64>,
         lease: Duration,
         pace: Option<(Duration, u32)>,
+        delay: Option<Duration>,
         state_ttl: Duration,
         state: Option<(&str, &[u8])>,
     ) -> Result<TakeShared, StoreError> {
@@ -942,28 +1043,33 @@ impl PolitenessStore {
             Some((interval, burst)) => (milliseconds(interval), burst),
             None => (0, 0),
         };
+        let delay_ms = delay.map_or(0, milliseconds);
         let (state_part, state_value): (&str, &[u8]) = state.unwrap_or(("", b""));
-        let mut connection = self.connection.clone();
+        let keys = [
+            self.layout.name(key, "delegation"),
+            self.layout.name(key, "permits"),
+            self.layout.name(key, "pace"),
+            self.layout.name(key, "state"),
+            self.layout.name(key, "engines"),
+        ];
+        let wakes = self.layout.name(key, "wakes");
         let (status, value): (u64, u64) = self
-            .timed(
-                self.scripts
-                    .take_shared
-                    .key(self.layout.name(key, "delegation"))
-                    .key(self.layout.name(key, "permits"))
-                    .key(self.layout.name(key, "pace"))
-                    .key(self.layout.name(key, "state"))
-                    .key(self.layout.name(key, "engines"))
-                    .arg(engine_id)
-                    .arg(token)
-                    .arg(cap.unwrap_or(0))
-                    .arg(milliseconds(lease))
-                    .arg(self.layout.name(key, "wakes"))
-                    .arg(pace_interval)
-                    .arg(pace_burst)
-                    .arg(milliseconds(state_ttl))
-                    .arg(state_part)
-                    .arg(state_value)
-                    .invoke_async(&mut connection),
+            .invoke_evalsha(
+                &self.scripts.take_shared,
+                &keys,
+                &[
+                    ScriptArg::Str(engine_id),
+                    ScriptArg::Str(token),
+                    ScriptArg::U64(cap.unwrap_or(0)),
+                    ScriptArg::U64(milliseconds(lease)),
+                    ScriptArg::Str(&wakes),
+                    ScriptArg::U64(pace_interval),
+                    ScriptArg::U32(pace_burst),
+                    ScriptArg::U64(milliseconds(state_ttl)),
+                    ScriptArg::Str(state_part),
+                    ScriptArg::Bytes(state_value),
+                    ScriptArg::U64(delay_ms),
+                ],
             )
             .await?;
         Ok(match status {
@@ -981,6 +1087,10 @@ impl PolitenessStore {
     /// # Errors
     ///
     /// The store's failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping it may leave the Permit held until its lease expires.
     pub async fn give_back_shared(
         &self,
         key: &str,
@@ -991,22 +1101,25 @@ impl PolitenessStore {
     ) -> Result<GiveBackShared, StoreError> {
         let (state_part, state_value): (&str, &[u8]) = state.unwrap_or(("", b""));
         let prefix = format!("{engine_id}:");
-        let mut connection = self.connection.clone();
+        let keys = [
+            self.layout.name(key, "permits"),
+            self.layout.name(key, "state"),
+            self.layout.name(key, "engines"),
+        ];
+        let wakes = self.layout.name(key, "wakes");
         let (given, alone): (bool, bool) = self
-            .timed(
-                self.scripts
-                    .give_back_shared
-                    .key(self.layout.name(key, "permits"))
-                    .key(self.layout.name(key, "state"))
-                    .key(self.layout.name(key, "engines"))
-                    .arg(prefix)
-                    .arg(token)
-                    .arg(self.layout.name(key, "wakes"))
-                    .arg(milliseconds(state_ttl))
-                    .arg(state_part)
-                    .arg(state_value)
-                    .arg(engine_id)
-                    .invoke_async(&mut connection),
+            .invoke_evalsha(
+                &self.scripts.give_back_shared,
+                &keys,
+                &[
+                    ScriptArg::Str(&prefix),
+                    ScriptArg::Str(token),
+                    ScriptArg::Str(&wakes),
+                    ScriptArg::U64(milliseconds(state_ttl)),
+                    ScriptArg::Str(state_part),
+                    ScriptArg::Bytes(state_value),
+                    ScriptArg::Str(engine_id),
+                ],
             )
             .await?;
         Ok(GiveBackShared { given, alone })
@@ -1027,25 +1140,28 @@ impl PolitenessStore {
         &self,
         params: &HeartbeatParams<'_>,
     ) -> Result<HeartbeatAck, StoreError> {
-        let mut invocation = self.scripts.heartbeat.prepare_invoke();
-        invocation
-            .key(self.layout.name(params.key, "engines"))
-            .key(self.layout.name(params.key, "permits"))
-            .key(self.layout.name(params.key, "delegation"))
-            .arg(params.engine_id)
-            .arg(milliseconds(params.heartbeat_ttl))
-            .arg(milliseconds(params.degraded_max))
-            .arg(milliseconds(params.timeout))
-            .arg(params.cap.unwrap_or(0))
-            .arg(params.acked_share)
-            .arg(milliseconds(params.permit_lease))
-            .arg(params.in_flight_tokens.len());
+        let keys = [
+            self.layout.name(params.key, "engines"),
+            self.layout.name(params.key, "permits"),
+            self.layout.name(params.key, "delegation"),
+        ];
+        let wakes = self.layout.name(params.key, "wakes");
+        let mut args = Vec::with_capacity(9 + params.in_flight_tokens.len());
+        args.push(ScriptArg::Str(params.engine_id));
+        args.push(ScriptArg::U64(milliseconds(params.heartbeat_ttl)));
+        args.push(ScriptArg::U64(milliseconds(params.degraded_max)));
+        args.push(ScriptArg::U64(milliseconds(params.timeout)));
+        args.push(ScriptArg::U64(params.cap.unwrap_or(0)));
+        args.push(ScriptArg::U64(params.acked_share));
+        args.push(ScriptArg::U64(milliseconds(params.permit_lease)));
+        args.push(ScriptArg::Str(&wakes));
+        args.push(ScriptArg::Usize(params.in_flight_tokens.len()));
         for token in params.in_flight_tokens {
-            invocation.arg(token);
+            args.push(ScriptArg::Str(token));
         }
-        let mut connection = self.connection.clone();
-        let (granted_share, max_cap, max_timeout_ms, live_engines): (u64, u64, u64, u64) =
-            self.timed(invocation.invoke_async(&mut connection)).await?;
+        let (granted_share, max_cap, max_timeout_ms, live_engines): (u64, u64, u64, u64) = self
+            .invoke_evalsha(&self.scripts.heartbeat, &keys, &args)
+            .await?;
         Ok(HeartbeatAck {
             granted_share,
             max_cap,
@@ -1064,13 +1180,10 @@ impl PolitenessStore {
     ///
     /// Dropping it may leave the record removed or still present until expiry.
     pub async fn leave_engine(&self, key: &str, engine_id: &str) -> Result<bool, StoreError> {
-        let mut connection = self.connection.clone();
-        self.timed(
-            self.scripts
-                .leave_engine
-                .key(self.layout.name(key, "engines"))
-                .arg(engine_id)
-                .invoke_async(&mut connection),
+        self.invoke_evalsha(
+            &self.scripts.leave_engine,
+            &[self.layout.name(key, "engines")],
+            &[ScriptArg::Str(engine_id)],
         )
         .await
     }
@@ -1080,6 +1193,10 @@ impl PolitenessStore {
     /// # Errors
     ///
     /// The store's failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping it may leave the state part written or unwritten.
     pub async fn save_state(
         &self,
         key: &str,
@@ -1087,16 +1204,15 @@ impl PolitenessStore {
         part: &str,
         value: &[u8],
     ) -> Result<(), StoreError> {
-        let mut connection = self.connection.clone();
         let _saved: u64 = self
-            .timed(
-                self.scripts
-                    .save_state
-                    .key(self.layout.name(key, "state"))
-                    .arg(milliseconds(state_ttl))
-                    .arg(part)
-                    .arg(value)
-                    .invoke_async(&mut connection),
+            .invoke_evalsha(
+                &self.scripts.save_state,
+                &[self.layout.name(key, "state")],
+                &[
+                    ScriptArg::U64(milliseconds(state_ttl)),
+                    ScriptArg::Str(part),
+                    ScriptArg::Bytes(value),
+                ],
             )
             .await?;
         Ok(())
@@ -1107,6 +1223,10 @@ impl PolitenessStore {
     /// # Errors
     ///
     /// The store's failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: performs a read-only `HGET`.
     pub async fn load_state(&self, key: &str, part: &str) -> Result<Option<Vec<u8>>, StoreError> {
         let mut connection = self.connection.clone();
         self.timed(
@@ -1124,6 +1244,11 @@ impl PolitenessStore {
     /// # Errors
     ///
     /// The store's failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping it cancels opening the pub/sub connection and leaves no
+    /// subscription behind.
     pub async fn open_wake_bus(&self) -> Result<(WakeSubscriptions, WakeEvents), StoreError> {
         let pubsub = self.timed(self.subscriber.get_async_pubsub()).await?;
         let (sink, stream) = pubsub.split();
@@ -1151,6 +1276,11 @@ impl WakeSubscriptions {
     /// # Errors
     ///
     /// The store's failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping it may leave the subscription active or not on the pub/sub
+    /// connection.
     pub async fn subscribe(&mut self, key: &str) -> Result<String, StoreError> {
         let channel = self.layout.name(key, "wakes");
         tokio::time::timeout(self.command_timeout, self.sink.subscribe(&channel))
@@ -1167,6 +1297,10 @@ pub struct WakeEvents {
 
 impl WakeEvents {
     /// Next `(channel_name, WakeEvent)` from the store, or `None` when closed.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: unread pub/sub messages remain buffered on the stream.
     pub async fn next(&mut self) -> Option<(String, WakeEvent)> {
         let message = self.stream.next().await?;
         let channel = message.get_channel_name().to_owned();
@@ -1279,12 +1413,10 @@ impl Authentication<'_> {
         settings
     }
 
-    /// `url`'s connection, with this user, password, and `network.resolve`
-    /// host override applied (ADR 0059).
-    fn at(&self, url: &StoreUrl) -> Result<ConnectionInfo, StoreError> {
-        let info = url.as_str().into_connection_info()?;
-        let settings = self.on(info.redis_settings().clone());
-        let addr = match info.addr().clone() {
+    /// Rewrites `addr` through `network.resolve`, refusing plaintext off
+    /// loopback (ADR 0059).
+    fn resolve_addr(&self, addr: ConnectionAddr) -> Result<ConnectionAddr, StoreError> {
+        match addr {
             ConnectionAddr::Tcp(host, port) => {
                 if let Some(addresses) = self.resolve.fixed(&host)
                     && let Some(first) = addresses.first()
@@ -1292,9 +1424,9 @@ impl Authentication<'_> {
                     if !first.is_loopback() {
                         return Err(StoreError::Plaintext);
                     }
-                    ConnectionAddr::Tcp(first.to_string(), port)
+                    Ok(ConnectionAddr::Tcp(first.to_string(), port))
                 } else {
-                    ConnectionAddr::Tcp(host, port)
+                    Ok(ConnectionAddr::Tcp(host, port))
                 }
             }
             ConnectionAddr::TcpTls {
@@ -1306,23 +1438,31 @@ impl Authentication<'_> {
                 if let Some(addresses) = self.resolve.fixed(&host)
                     && let Some(first) = addresses.first()
                 {
-                    ConnectionAddr::TcpTls {
+                    Ok(ConnectionAddr::TcpTls {
                         host: first.to_string(),
                         port,
                         insecure,
                         tls_params,
-                    }
+                    })
                 } else {
-                    ConnectionAddr::TcpTls {
+                    Ok(ConnectionAddr::TcpTls {
                         host,
                         port,
                         insecure,
                         tls_params,
-                    }
+                    })
                 }
             }
-            other => other,
-        };
+            other => Ok(other),
+        }
+    }
+
+    /// `url`'s connection, with this user, password, and `network.resolve`
+    /// host override applied (ADR 0059).
+    fn at(&self, url: &StoreUrl) -> Result<ConnectionInfo, StoreError> {
+        let info = url.as_str().into_connection_info()?;
+        let settings = self.on(info.redis_settings().clone());
+        let addr = self.resolve_addr(info.addr().clone())?;
         Ok(info.set_addr(addr).set_redis_settings(settings))
     }
 }
@@ -1343,6 +1483,7 @@ async fn reach(
     addressing: &StoreAddressing,
     authentication: &Authentication<'_>,
 ) -> Result<(redis::Client, StoreConnection), StoreError> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     match addressing {
         StoreAddressing::Server { url } => {
             let client = redis::Client::open(authentication.at(url)?)?;
@@ -1350,17 +1491,24 @@ async fn reach(
             Ok((client, StoreConnection::One(connection)))
         }
         StoreAddressing::Sentinel { service, sentinels } => {
-            let mut sentinel = Sentinel::build(sentinels.iter().map(StoreUrl::as_str).collect())?;
+            let sentinel_infos = sentinels
+                .iter()
+                .map(|url| authentication.at(url))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut sentinel = Sentinel::build(sentinel_infos)?;
             let mut primary = SentinelNodeConnectionInfo::default().set_redis_connection_info(
                 authentication.on(redis::RedisConnectionInfo::default()),
             );
             if authentication.password.is_some() || sentinels.iter().any(StoreUrl::tls) {
                 primary = primary.set_tls_mode(TlsMode::Secure);
             }
-            let client = sentinel.async_master_for(service, Some(&primary)).await?;
-            if plaintext_off_loopback(client.get_connection_info().addr()) {
+            let elected = sentinel.async_master_for(service, Some(&primary)).await?;
+            let elected_info = elected.get_connection_info().clone();
+            let resolved_addr = authentication.resolve_addr(elected_info.addr().clone())?;
+            if plaintext_off_loopback(&resolved_addr) {
                 return Err(StoreError::Plaintext);
             }
+            let client = redis::Client::open(elected_info.set_addr(resolved_addr))?;
             let connection = client.get_multiplexed_async_connection().await?;
             Ok((client, StoreConnection::One(connection)))
         }

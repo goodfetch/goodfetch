@@ -167,6 +167,15 @@ impl ResponseCache {
 
     /// Deletes every cached entry belonging to the deleted Saved identity
     /// partition `name` (ADRs 0046 and 0055).
+    ///
+    /// # Errors
+    ///
+    /// As [`ResponseCache::clear`]'s.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for completion; deletions already
+    /// submitted to the cache store may still complete.
     pub async fn forget_saved_identity(&self, name: &str) -> Result<(), ResponseCacheError> {
         let clearing = Clearing {
             partition: Some(name.to_owned()),

@@ -42,9 +42,9 @@ use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::politeness::store::PolitenessStoreConfiguration;
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::SettingsLayer;
-#[cfg(target_os = "linux")]
-use goodfetch_test_support::ValkeyCluster;
 use goodfetch_test_support::{CapturedLog, TestEnv, Toxiproxy, Valkey, model_trace};
+#[cfg(target_os = "linux")]
+use goodfetch_test_support::{ValkeyCluster, ValkeySentinel};
 use opentelemetry::metrics::MeterProvider as _;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
 use prometheus::Encoder as _;
@@ -646,6 +646,7 @@ fn second_engine_recalls_delegation_through_pubsub_and_shares_permits() {
         a.give_back(permit_a, rule.clone(), Ending::Done, now)
             .await
             .unwrap();
+        a.stop_waiting(&holder_a, now).await.unwrap();
         let woken_after_return = tokio::time::timeout(Duration::from_secs(5), wakes_b.recv())
             .await
             .expect("return wake arrives")
@@ -1454,6 +1455,7 @@ async fn verify_stale_reservation_expiry(store: &PolitenessStore) {
             Some(4),
             Duration::from_secs(5),
             None,
+            None,
             Duration::from_secs(60),
             None,
         )
@@ -1860,6 +1862,43 @@ fn toxiproxy_cut_off_one_engine_respects_shares_delegation_expiry_and_reconnect(
 
         tokio::time::sleep(Duration::from_millis(700)).await;
 
+        let mut delegated_permits_a = Vec::new();
+        if delegation {
+            // Delegation on `delegated.example` has now expired and A's
+            // degraded_admit_at window has elapsed: A admits within its
+            // granted share (2) and connected B respects stale A's reservation.
+            assert_eq!(
+                b.take("delegated.example", &holder_b, rule2.clone(), now)
+                    .await
+                    .unwrap(),
+                Taken::Wait(None),
+                "connected B must respect stale A's reserved share on expired delegated.example"
+            );
+            let Taken::Granted(da1) = a
+                .take("delegated.example", &holder_a, rule2.clone(), now)
+                .await
+                .unwrap()
+            else {
+                panic!("cut-off A takes 1st degraded permit on delegated.example after expiry");
+            };
+            let Taken::Granted(da2) = a
+                .take("delegated.example", &holder_a, rule2.clone(), now)
+                .await
+                .unwrap()
+            else {
+                panic!("cut-off A takes 2nd degraded permit on delegated.example after expiry");
+            };
+            assert_eq!(
+                a.take("delegated.example", &holder_a, rule2.clone(), now)
+                    .await
+                    .unwrap(),
+                Taken::Wait(None),
+                "cut-off A must not exceed its granted share of 2 on delegated.example"
+            );
+            delegated_permits_a.push(da1);
+            delegated_permits_a.push(da2);
+        }
+
         let Taken::Granted(b1) = b
             .take("shared.example", &holder_b, rule4.clone(), now)
             .await
@@ -1930,6 +1969,11 @@ fn toxiproxy_cut_off_one_engine_respects_shares_delegation_expiry_and_reconnect(
         a.give_back(a2, rule4.clone(), Ending::Done, now)
             .await
             .unwrap();
+        for p in delegated_permits_a {
+            a.give_back(p, rule2.clone(), Ending::Done, now)
+                .await
+                .unwrap();
+        }
         b.give_back(b1, rule4.clone(), Ending::Done, now)
             .await
             .unwrap();
@@ -2526,5 +2570,400 @@ fn degraded_period_emits_run_event_metric_and_result_warning() {
 
         let (served, ()) = tokio::join!(engine.run_attached(Network::InMemory(network), deps), talked);
         served.unwrap();
+    });
+}
+
+/// Sentinel addressing routes seed URLs and the elected primary through
+/// `network.resolve`, supports `take`/`give_back`, and refuses plaintext
+/// addresses resolved off loopback (ADRs 0053 and 0059, issue 240).
+///
+/// Covers: setting:politeness.store, story:3-83
+#[cfg(target_os = "linux")]
+#[test]
+fn sentinel_addressing_uses_network_resolve_and_refuses_off_loopback_plaintext() {
+    let env = TestEnv::new();
+    let sentinel = ValkeySentinel::start(&env, "mymaster");
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let cfg = PolitenessStoreConfiguration::read(&json!({
+            "namespace": "sent",
+            "addressing": {
+                "kind": "sentinel",
+                "service": "mymaster",
+                "sentinels": [format!("redis://localhost:{}", sentinel.sentinel_port())]
+            }
+        }))
+        .unwrap();
+
+        // Off-loopback resolution of plaintext Sentinel URL must be refused.
+        let off_loopback_layers = Layers {
+            user_configuration: layer_values(
+                SettingsLayer::UserConfiguration,
+                json!({ "network": { "resolve": { "localhost": ["198.51.100.1"] } } }),
+            ),
+            ..Layers::default()
+        };
+        let off_loopback_resolve = HostMapping::of(
+            &resolve(&off_loopback_layers, Product::Collie, Product::Collie).unwrap(),
+        );
+        let refused =
+            PolitenessStore::connect_with_resolve(&cfg, None, &off_loopback_resolve).await;
+        assert!(
+            matches!(refused, Err(StoreError::Plaintext)),
+            "expected StoreError::Plaintext for off-loopback Sentinel, got {refused:?}"
+        );
+
+        // Loopback resolution via `network.resolve` connects and serves `take`/`give_back`.
+        let loopback_layers = Layers {
+            user_configuration: layer_values(
+                SettingsLayer::UserConfiguration,
+                json!({ "network": { "resolve": { "localhost": ["127.0.0.1"] } } }),
+            ),
+            ..Layers::default()
+        };
+        let loopback_resolve =
+            HostMapping::of(&resolve(&loopback_layers, Product::Collie, Product::Collie).unwrap());
+        let store = PolitenessStore::connect_with_resolve(&cfg, None, &loopback_resolve)
+            .await
+            .expect("Sentinel connects through network.resolve");
+        let taken = store
+            .take("sentinel.example", "e1:1", 2, LONG_LEASE)
+            .await
+            .unwrap();
+        assert_eq!(taken, Lease::Granted { in_flight: 1 });
+        store.give_back("sentinel.example", "e1:1").await.unwrap();
+    });
+}
+
+/// A rule with minimum start delay enforced on the store server's `TIME` clock
+/// (ignoring engine wall-clock skew, ADR 0059).
+struct DelayedRule {
+    cap: u64,
+    delay: Duration,
+}
+
+impl PermitRule for DelayedRule {
+    type State = SharedCeiling;
+
+    fn concurrency(&self) -> Option<u64> {
+        Some(self.cap)
+    }
+
+    fn effective_cap(&self, state: &SharedCeiling) -> Option<u64> {
+        Some(state.ceiling.map_or(self.cap, |c| self.cap.min(c)))
+    }
+
+    fn store_delay(&self, _: &SharedCeiling) -> Option<Duration> {
+        Some(self.delay)
+    }
+
+    fn store_admit(&self, state: &SharedCeiling, in_flight: u64, _: SystemTime) -> Verdict {
+        let cap = state.ceiling.map_or(self.cap, |c| self.cap.min(c));
+        if in_flight < cap {
+            Verdict::Go
+        } else {
+            Verdict::Busy
+        }
+    }
+
+    fn reads(&self, _: Step) {}
+
+    fn admit(&self, state: &SharedCeiling, in_flight: u64, _: SystemTime) -> Verdict {
+        let cap = state.ceiling.map_or(self.cap, |c| self.cap.min(c));
+        if in_flight < cap {
+            Verdict::Go
+        } else {
+            Verdict::Busy
+        }
+    }
+
+    fn started(&self, _: &mut SharedCeiling, _: SystemTime) {}
+
+    fn ended(
+        &self,
+        _: &mut SharedCeiling,
+        _: u64,
+        _: Ending,
+        _: SystemTime,
+    ) -> (Option<SystemTime>, ()) {
+        (None, ())
+    }
+}
+
+/// Shared delay pacing runs inside `take_shared.lua` on Valkey server `TIME`
+/// (even when two engines' local wall clocks differ by 60 seconds), and a
+/// `SCRIPT FLUSH` reloads scripts via `EVALSHA` and increments
+/// `Row::PolitenessScriptSends` (ADRs 0053, 0059 and 0140, issue 240).
+///
+/// Covers: story:3-83, setting:politeness.store
+#[test]
+fn shared_delay_uses_server_time_and_script_flush_counts_script_sends() {
+    let env = TestEnv::new();
+    let valkey = Valkey::start(&env);
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let work_a = CountedWork::default();
+        let work_b = CountedWork::default();
+        let (a, b) = open_store_pair(&valkey, "delay-evalsha", &work_a, &work_b, &owner).await;
+        let holder_a = test_holder(&env, "run-a", false);
+        let holder_b = test_holder(&env, "run-b", false);
+        let rule = SharedRule::new(DelayedRule {
+            cap: 4,
+            delay: Duration::from_millis(400),
+        });
+        let clock_a = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        // Engine B's wall clock is 60 seconds behind engine A's, yet server TIME enforces delay.
+        let clock_b = SystemTime::UNIX_EPOCH + Duration::from_secs(1_699_999_940);
+
+        let Taken::Granted(p_a) = a
+            .take("delay.example", &holder_a, rule.clone(), clock_a)
+            .await
+            .unwrap()
+        else {
+            panic!("engine A first take must grant");
+        };
+        let second = b
+            .take("delay.example", &holder_b, rule.clone(), clock_b)
+            .await
+            .unwrap();
+        assert!(
+            matches!(second, Taken::Wait(Some((until, _))) if until > clock_b),
+            "engine B must receive server-clock delay wait despite skewed wall clock, got {second:?}"
+        );
+        a.give_back(p_a, rule.clone(), Ending::Done, clock_a)
+            .await
+            .unwrap();
+
+        // Flush Valkey's script cache: the next store call hits NOSCRIPT,
+        // reloads the script, and counts `Row::PolitenessScriptSends`.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test runs SCRIPT FLUSH against its Valkey container"
+        )]
+        {
+            let client = redis::Client::open(valkey.url()).unwrap();
+            let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+            redis::cmd("SCRIPT")
+                .arg("FLUSH")
+                .exec_async(&mut conn)
+                .await
+                .unwrap();
+        }
+        assert_eq!(work_a.read(Row::PolitenessScriptSends), 0);
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        let Taken::Granted(p_a2) = a
+            .take("delay.example", &holder_a, rule.clone(), clock_a)
+            .await
+            .unwrap()
+        else {
+            panic!("take after SCRIPT FLUSH must reload and grant");
+        };
+        assert!(
+            work_a.read(Row::PolitenessScriptSends) >= 1,
+            "NOSCRIPT reload must increment Row::PolitenessScriptSends"
+        );
+        a.give_back(p_a2, rule, Ending::Done, clock_a)
+            .await
+            .unwrap();
+
+        owner.cancel();
+        owner.wait().await;
+    });
+}
+
+/// `delegate.lua` refuses Delegation while another live-but-idle engine still
+/// has an unexpired record in `:engines` (aligning with `DegradedShares.tla`),
+/// `heartbeat.lua` publishes `recall:<holder>` when another engine holds a
+/// Delegation, and `SharedPoliteness::store` updates the cached store actor's
+/// reported timeout when a later Run has a longer timeout (issue 241).
+///
+/// Covers: story:3-84, setting:politeness.store
+#[test]
+fn delegate_respects_registered_engines_and_heartbeat_recalls_delegation() {
+    let env = TestEnv::new();
+    let valkey = Valkey::start(&env);
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let store = PolitenessStore::connect(&server(&valkey, "p23"), None)
+            .await
+            .unwrap();
+        let key = "exclusive.example";
+
+        // Register engine-b as live-but-idle in `:engines`.
+        let hb_b = store
+            .heartbeat(&HeartbeatParams {
+                key,
+                engine_id: "engine-b",
+                heartbeat_ttl: Duration::from_secs(5),
+                degraded_max: Duration::from_secs(10),
+                timeout: Duration::from_secs(2),
+                cap: Some(4),
+                acked_share: 0,
+                permit_lease: Duration::from_secs(5),
+                in_flight_tokens: &[],
+            })
+            .await
+            .unwrap();
+        assert_eq!(hb_b.live_engines, 1);
+
+        // engine-a must NOT evict live-but-idle engine-b to take a Delegation.
+        let refused = store
+            .delegate(key, "engine-a", Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(
+            refused,
+            goodfetch_engine::politeness::store::DelegationAcquire::Shared,
+            "delegate.lua must refuse Delegation while another unexpired engine is registered"
+        );
+
+        // Once engine-b leaves cleanly, engine-a can acquire the Delegation.
+        assert!(store.leave_engine(key, "engine-b").await.unwrap());
+        let granted = store
+            .delegate(key, "engine-a", Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                granted,
+                goodfetch_engine::politeness::store::DelegationAcquire::Granted { .. }
+            ),
+            "expected Delegation granted after leave_engine, got {granted:?}"
+        );
+
+        // While engine-a holds Delegation, engine-b's heartbeat returns
+        // live_engines == 0 AND publishes `recall:engine-a` on `:wakes`.
+        let (mut subs, mut events) = store.open_wake_bus().await.unwrap();
+        let _ch = subs.subscribe(key).await.unwrap();
+        let blocked_hb = store
+            .heartbeat(&HeartbeatParams {
+                key,
+                engine_id: "engine-b",
+                heartbeat_ttl: Duration::from_secs(5),
+                degraded_max: Duration::from_secs(10),
+                timeout: Duration::from_secs(2),
+                cap: Some(4),
+                acked_share: 0,
+                permit_lease: Duration::from_secs(5),
+                in_flight_tokens: &["engine-b:1".to_owned()],
+            })
+            .await
+            .unwrap();
+        assert_eq!(blocked_hb.live_engines, 0);
+        let (_, wake) = tokio::time::timeout(Duration::from_secs(2), events.next())
+            .await
+            .expect("heartbeat must publish recall when another engine holds Delegation")
+            .unwrap();
+        assert_eq!(
+            wake,
+            goodfetch_engine::politeness::store::WakeEvent::Recall {
+                holder: "engine-a".to_owned()
+            }
+        );
+    });
+}
+
+/// `SharedPoliteness::store` updates the cached store actor's reported timeout
+/// when a later Run sets a longer navigation/first_byte/action timeout (issue 241).
+///
+/// Covers: story:3-84, setting:politeness.store
+#[test]
+fn shared_politeness_cache_hit_raises_reported_timeout() {
+    let env = TestEnv::new();
+    let valkey = Valkey::start(&env);
+    goodfetch_test_support::real_time_runtime().block_on(async {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let secrets = secrets_with_env(&env, &owner, "UNUSED_TIMEOUT_PW", "unused");
+        let shared = Arc::new(SharedPoliteness::new(SharedPolitenessParts {
+            path: env.folder().join("politeness.sqlite"),
+            options: PolitenessOptions {
+                store_heartbeat_ttl: Duration::from_millis(200),
+                store_delegation_ttl: Duration::from_millis(400),
+                store_permit_lease: Duration::from_millis(400),
+                ..PolitenessOptions::default()
+            },
+            tables: Vec::new(),
+            holder_gone: |_, _| false,
+            engine: "shared-timeout-engine".to_owned(),
+            clock: Clock::system(),
+            secrets,
+            owner: owner.child(),
+        }));
+        let short_layers = Layers {
+            user_configuration: layer_values(
+                SettingsLayer::UserConfiguration,
+                json!({
+                    "politeness": {
+                        "sharing": "shared",
+                        "store": {
+                            "namespace": "p23-timeout",
+                            "addressing": { "kind": "server", "url": valkey.url() }
+                        }
+                    },
+                    "timeout": { "navigation": 5000 }
+                }),
+            ),
+            ..Layers::default()
+        };
+        let short_resolved = resolve(&short_layers, Product::Collie, Product::Collie).unwrap();
+        let long_layers = Layers {
+            user_configuration: layer_values(
+                SettingsLayer::UserConfiguration,
+                json!({
+                    "politeness": {
+                        "sharing": "shared",
+                        "store": {
+                            "namespace": "p23-timeout",
+                            "addressing": { "kind": "server", "url": valkey.url() }
+                        }
+                    },
+                    "timeout": { "navigation": 90000 }
+                }),
+            ),
+            ..Layers::default()
+        };
+        let long_resolved = resolve(&long_layers, Product::Collie, Product::Collie).unwrap();
+
+        let run1 = run_politeness_for(&env, Arc::clone(&shared), "r-short");
+        let (p1, mut holder1) = run1.open(&short_resolved).await.unwrap();
+        holder1.delegates = false;
+        let Taken::Granted(perm1) = p1
+            .take("timeout.example", &holder1, ceiling_rule(4), now)
+            .await
+            .unwrap()
+        else {
+            panic!("run1 take grants");
+        };
+        p1.give_back(perm1, ceiling_rule(4), Ending::Done, now)
+            .await
+            .unwrap();
+
+        let run2 = run_politeness_for(&env, Arc::clone(&shared), "r-long");
+        let (_p2, _holder2) = run2.open(&long_resolved).await.unwrap();
+        // Wait for one periodic heartbeat to report the raised 90s timeout.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let check_store = PolitenessStore::connect(&server(&valkey, "p23-timeout"), None)
+            .await
+            .unwrap();
+        let observer_hb = check_store
+            .heartbeat(&HeartbeatParams {
+                key: "timeout.example",
+                engine_id: "observer",
+                heartbeat_ttl: Duration::from_secs(5),
+                degraded_max: Duration::from_secs(10),
+                timeout: Duration::from_secs(1),
+                cap: Some(4),
+                acked_share: 0,
+                permit_lease: Duration::from_secs(5),
+                in_flight_tokens: &[],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            observer_hb.max_timeout_ms, 90_000,
+            "cache-hit Run with 90s timeout must raise StoreActor's reported timeout"
+        );
+
+        owner.cancel();
+        owner.wait().await;
     });
 }

@@ -95,6 +95,7 @@ impl StoreBackend {
         degraded: watch::Sender<StoreDegradedStatus>,
         owner: &TaskOwner,
     ) -> Result<Self, PolitenessError> {
+        let store = store.with_work(options.work.clone());
         let (subs, events) = store
             .open_wake_bus()
             .await
@@ -136,13 +137,24 @@ impl StoreBackend {
         Ok(Self { mailbox })
     }
 
+    async fn await_answer<T>(
+        &self,
+        answered: oneshot::Receiver<Result<T, PolitenessError>>,
+    ) -> Result<T, PolitenessError> {
+        tokio::select! {
+            biased;
+            res = answered => res.map_err(|_| PolitenessError::Closed)?,
+            () = self.mailbox.closed() => Err(PolitenessError::Closed),
+        }
+    }
+
     pub(super) async fn take(&self, take: Take<'static>) -> Result<Taken, PolitenessError> {
         let (answer, answered) = oneshot::channel();
         self.mailbox
             .send(StoreCommand::Take { take, answer })
             .await
             .map_err(|_| PolitenessError::Closed)?;
-        answered.await.map_err(|_| PolitenessError::Closed)?
+        self.await_answer(answered).await
     }
 
     pub(super) async fn give_back(
@@ -163,7 +175,7 @@ impl StoreBackend {
             })
             .await
             .map_err(|_| PolitenessError::Closed)?;
-        answered.await.map_err(|_| PolitenessError::Closed)?
+        self.await_answer(answered).await
     }
 
     pub(super) async fn stop_waiting(
@@ -180,7 +192,14 @@ impl StoreBackend {
             })
             .await
             .map_err(|_| PolitenessError::Closed)?;
-        answered.await.map_err(|_| PolitenessError::Closed)?
+        self.await_answer(answered).await
+    }
+
+    pub(super) async fn report_timeout(&self, timeout: Duration) {
+        let _ = self
+            .mailbox
+            .send(StoreCommand::ReportTimeout(timeout))
+            .await;
     }
 
     pub(super) async fn change<S, K, T, F>(
@@ -206,7 +225,7 @@ impl StoreBackend {
             .send(StoreCommand::Change(job))
             .await
             .map_err(|_| PolitenessError::Closed)?;
-        answered.await.map_err(|_| PolitenessError::Closed)?
+        self.await_answer(answered).await
     }
 }
 
@@ -227,6 +246,7 @@ enum StoreCommand {
         now: SystemTime,
         answer: oneshot::Sender<Result<(), PolitenessError>>,
     },
+    ReportTimeout(Duration),
     Change(Box<dyn ErasedStoreChange>),
 }
 
@@ -349,6 +369,7 @@ struct KeyHeartbeat {
     degraded_admit_at: Option<Instant>,
     degraded_entered: bool,
     degraded_stopped: bool,
+    run_ids: HashSet<String>,
 }
 
 struct AskedStoreTake {
@@ -425,6 +446,7 @@ impl StoreActor {
         loop {
             tokio::select! {
                 () = cancelled.cancelled() => {
+                    commands.close();
                     self.clean_shutdown().await;
                     break;
                 }
@@ -556,7 +578,7 @@ impl StoreActor {
         mem.saturating_add(u64::try_from(active.saturating_add(degraded)).unwrap_or(u64::MAX))
     }
 
-    fn ensure_heartbeat_entry(&mut self, key: &str, cap: Option<u64>) {
+    fn ensure_heartbeat_entry(&mut self, key: &str, cap: Option<u64>, run_id: &str) {
         let entry = self
             .heartbeats
             .entry(key.to_owned())
@@ -571,15 +593,21 @@ impl StoreActor {
                 degraded_admit_at: None,
                 degraded_entered: false,
                 degraded_stopped: false,
+                run_ids: HashSet::new(),
             });
+        entry.run_ids.insert(run_id.to_owned());
         if let Some(new_cap) = cap {
             entry.reported_cap = Some(entry.reported_cap.map_or(new_cap, |old| old.max(new_cap)));
         }
     }
 
-    async fn send_key_heartbeat(&mut self, key: &str, tokens: &[String]) -> Result<(), StoreError> {
+    async fn send_key_heartbeat(
+        &mut self,
+        key: &str,
+        tokens: &[String],
+    ) -> Result<bool, StoreError> {
         let Some(hb) = self.heartbeats.get(key) else {
-            return Ok(());
+            return Ok(true);
         };
         let params = HeartbeatParams {
             key,
@@ -595,9 +623,8 @@ impl StoreActor {
         let before = self.clock.now();
         let ack = self.store.heartbeat(&params).await?;
         if ack.live_engines == 0 {
-            // Another engine holds a live Delegation; wait for recall before
-            // registering this engine's heartbeat and share.
-            return Ok(());
+            // Another engine holds a live Delegation; recall was published.
+            return Ok(false);
         }
         if let Some(hb) = self.heartbeats.get_mut(key) {
             hb.last_hb_sent_at = Some(before);
@@ -615,7 +642,7 @@ impl StoreActor {
                 share = ack.granted_share,
             );
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn handle_batch(&mut self, batch: Vec<StoreCommand>) {
@@ -653,6 +680,19 @@ impl StoreActor {
                     let result = self.handle_stop_waiting(&run_id, now).await;
                     let _ = answer.send(result);
                 }
+                StoreCommand::ReportTimeout(timeout) => {
+                    if timeout > self.request_timeout {
+                        self.request_timeout = timeout;
+                    }
+                    for hb in self.heartbeats.values_mut() {
+                        if timeout > hb.reported_timeout {
+                            hb.reported_timeout = timeout;
+                        }
+                        if timeout > hb.max_timeout {
+                            hb.max_timeout = timeout;
+                        }
+                    }
+                }
                 StoreCommand::Change(change) => {
                     if !asked.is_empty() {
                         self.take_asked_delegations(std::mem::take(&mut asked))
@@ -673,7 +713,7 @@ impl StoreActor {
         answer: oneshot::Sender<Result<Taken, PolitenessError>>,
         asked: &mut Vec<AskedStoreTake>,
     ) {
-        self.ensure_heartbeat_entry(&take.key, take.rule.0.concurrency());
+        self.ensure_heartbeat_entry(&take.key, take.rule.0.concurrency(), &take.holder.run_id);
         let delegates = take.rule.0.delegates();
         if delegates && self.has_live_delegation(&take.key) {
             let taken = self.taken_delegated(&take);
@@ -1022,11 +1062,11 @@ impl StoreActor {
     async fn prepare_shared_take(
         &mut self,
         take: &Take<'_>,
-    ) -> Result<Result<(Option<u64>, Option<(&'static str, Vec<u8>)>), Taken>, PolitenessError>
+    ) -> Result<Result<(Option<u64>, Option<Duration>, Option<Vec<u8>>), Taken>, PolitenessError>
     {
         let key = &*take.key;
         let Some(part) = take.rule.0.store_part() else {
-            return Ok(Ok((take.rule.0.concurrency(), None)));
+            return Ok(Ok((take.rule.0.concurrency(), None, None)));
         };
         self.work.count(Row::PolitenessTransactions);
         let peek = match self.store.peek_shared(key, &self.engine).await {
@@ -1037,7 +1077,7 @@ impl StoreActor {
             }
             Err(error) => return Err(store_error(&error)),
         };
-        let (in_flight, state_map) = match peek {
+        let (in_flight, mut state_map) = match peek {
             PeekShared::Recalled => {
                 if take.in_turn.waits() {
                     self.record_waiter(key, &take.holder.run_id);
@@ -1047,16 +1087,16 @@ impl StoreActor {
             }
             PeekShared::Ready { in_flight, state } => (in_flight, state),
         };
-        let stored = state_map.get(part).map(Vec::as_slice);
-        let (verdict, effective_cap, updated) = take.rule.0.admit_and_start_store(
-            &mut self.memory.tables,
+        let stored = state_map.remove(part);
+        let (verdict, effective_cap, delay) = take.rule.0.prepare_store_take(
+            &self.memory.tables,
             key,
-            stored,
+            stored.as_deref(),
             in_flight,
             take.now,
         );
         match verdict {
-            Verdict::Go => Ok(Ok((effective_cap, updated.map(|bytes| (part, bytes))))),
+            Verdict::Go => Ok(Ok((effective_cap, delay, stored))),
             Verdict::Until(until, hold) => Ok(Err(Taken::Wait(Some((until, hold))))),
             Verdict::Refused(until) => Ok(Err(Taken::Refused(until))),
             Verdict::Busy => {
@@ -1065,6 +1105,35 @@ impl StoreActor {
                 }
                 Ok(Err(Taken::Wait(None)))
             }
+        }
+    }
+
+    async fn ensure_initial_heartbeat(
+        &mut self,
+        take: &Take<'_>,
+    ) -> Result<Option<Taken>, PolitenessError> {
+        let key = &*take.key;
+        let needs_initial_hb = self
+            .heartbeats
+            .get(key)
+            .is_none_or(|hb| hb.last_hb_sent_at.is_none());
+        if !needs_initial_hb {
+            return Ok(None);
+        }
+        match self.send_key_heartbeat(key, &[]).await {
+            Ok(true) => Ok(None),
+            Ok(false) => {
+                if take.in_turn.waits() {
+                    self.record_waiter(key, &take.holder.run_id);
+                    self.schedule_recall_retry(key);
+                }
+                Ok(Some(Taken::Wait(None)))
+            }
+            Err(error) if matches!(error, StoreError::Unreachable(_)) => {
+                self.enter_degraded(error.to_string());
+                Ok(Some(self.taken_degraded(take)))
+            }
+            Err(error) => Err(store_error(&error)),
         }
     }
 
@@ -1078,19 +1147,11 @@ impl StoreActor {
             return Err(store_error(&error));
         }
 
-        let needs_initial_hb = self
-            .heartbeats
-            .get(key)
-            .is_none_or(|hb| hb.last_hb_sent_at.is_none());
-        if needs_initial_hb && let Err(error) = self.send_key_heartbeat(key, &[]).await {
-            if matches!(error, StoreError::Unreachable(_)) {
-                self.enter_degraded(error.to_string());
-                return Ok(self.taken_degraded(take));
-            }
-            return Err(store_error(&error));
+        if let Some(early) = self.ensure_initial_heartbeat(take).await? {
+            return Ok(early);
         }
 
-        let (cap, state_update) = match self.prepare_shared_take(take).await? {
+        let (cap, delay, stored_bytes) = match self.prepare_shared_take(take).await? {
             Ok(prepared) => prepared,
             Err(early) => return Ok(early),
         };
@@ -1099,9 +1160,6 @@ impl StoreActor {
         self.next_shared_id -= 1;
         let token = self.permit_token(id);
         let pace = take.rule.0.store_pace();
-        let state_arg = state_update
-            .as_ref()
-            .map(|(part, bytes)| (*part, bytes.as_slice()));
 
         self.work.count(Row::PolitenessTransactions);
         let result = match self
@@ -1113,8 +1171,9 @@ impl StoreActor {
                 cap,
                 self.permit_lease,
                 pace,
+                delay,
                 STATE_TTL,
-                state_arg,
+                None,
             )
             .await
         {
@@ -1128,6 +1187,12 @@ impl StoreActor {
 
         match result {
             TakeShared::Granted { in_flight } => {
+                take.rule.0.record_store_granted(
+                    &mut self.memory.tables,
+                    key,
+                    stored_bytes.as_deref(),
+                    take.now,
+                );
                 self.remove_waiter(key, &take.holder.run_id);
                 self.active_leases.insert(
                     id,
@@ -1318,16 +1383,36 @@ impl StoreActor {
             waiters.retain(|waiting| waiting != run_id);
         }
         self.memory.stop_waiting(run_id);
-        let mut idle_keys = Vec::new();
+        let mut idle_delegated = Vec::new();
         for (key, delegation) in &mut self.delegations {
             delegation.runs.retain(|run| run.run_id != run_id);
             if delegation.runs.is_empty() && self.memory.in_flight(key) == 0 {
-                idle_keys.push(key.clone());
+                idle_delegated.push(key.clone());
+            }
+        }
+        let mut idle_hb_keys = Vec::new();
+        for (key, hb) in &mut self.heartbeats {
+            if hb.run_ids.remove(run_id) && hb.run_ids.is_empty() {
+                idle_hb_keys.push(key.clone());
             }
         }
         if !self.is_degraded() {
-            for key in idle_keys {
+            for key in idle_delegated {
                 let _ = self.release_delegation_key(&key, false).await;
+            }
+            for key in idle_hb_keys {
+                let has_waiters = self
+                    .waiters
+                    .get(&key)
+                    .is_some_and(|waiters| !waiters.is_empty());
+                if self.local_in_flight_count(&key) == 0
+                    && !has_waiters
+                    && !self.delegations.contains_key(&key)
+                {
+                    let _ = self.store.leave_engine(&key, &self.engine).await;
+                    self.heartbeats.remove(&key);
+                    self.shared.remove(&key);
+                }
             }
         }
         Ok(())
@@ -1399,11 +1484,6 @@ impl StoreActor {
                 if let Err(error) = self.release_delegation_key(&key, true).await {
                     tracing::warn!(%error, key, "could not release recalled store Delegation");
                 }
-            }
-            WakeEvent::Delegated { holder } if holder != self.engine => {
-                // Another engine took the Delegation while we were idle; drop
-                // our old heartbeat record so we don't keep a stale share.
-                self.heartbeats.remove(&key);
             }
             WakeEvent::Recall { .. } | WakeEvent::Delegated { .. } => {}
             WakeEvent::Recalled | WakeEvent::Wake => {
@@ -1693,7 +1773,7 @@ impl StoreActor {
             return None;
         }
         match self.try_reconnect().await {
-            Ok(new_events) => {
+            Ok((new_events, true)) => {
                 self.connection = ConnectionState::Connected;
                 self.publish_degraded_status(false, false, None);
                 let all_keys: Vec<String> = self.waiters.keys().cloned().collect();
@@ -1701,6 +1781,19 @@ impl StoreActor {
                     self.wake_local_waiters(&key);
                 }
                 tracing::info!(engine = %self.engine, "reconnected to the Politeness store");
+                Some(new_events)
+            }
+            Ok((new_events, false)) => {
+                // Another engine held a live Delegation on at least one key;
+                // recall was published and unregistered degraded permits must
+                // wait until registered before leaving degraded mode (ADR 0053).
+                let next_now = self.clock.now();
+                if let ConnectionState::Degraded {
+                    next_reconnect_at, ..
+                } = &mut self.connection
+                {
+                    *next_reconnect_at = next_now + self.reconnect_initial;
+                }
                 Some(new_events)
             }
             Err(error) => {
@@ -1720,34 +1813,7 @@ impl StoreActor {
         }
     }
 
-    async fn try_reconnect(&mut self) -> Result<WakeEvents, StoreError> {
-        let new_store = self.store.reconnect().await?;
-        let (mut new_subs, new_events) = new_store.open_wake_bus().await?;
-
-        let keys_to_subscribe: Vec<String> = self
-            .subscribed
-            .keys()
-            .chain(self.heartbeats.keys())
-            .cloned()
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        let mut subscribed = HashMap::with_capacity(keys_to_subscribe.len());
-        let mut channel_to_key = HashMap::with_capacity(keys_to_subscribe.len());
-        for key in keys_to_subscribe {
-            let channel = new_subs.subscribe(&key).await?;
-            subscribed.insert(key.clone(), channel.clone());
-            channel_to_key.insert(channel, key);
-        }
-
-        self.store = new_store;
-        self.subs = new_subs;
-        self.subscribed = subscribed;
-        self.channel_to_key = channel_to_key;
-
-        // Reconcile any Delegations held during the outage: if a Delegation
-        // survived on the server, renew it; otherwise expire it locally so
-        // its in-flight Permits are registered atomically below.
+    async fn reconcile_delegations_on_reconnect(&mut self) -> Result<(), StoreError> {
         let delegation_keys: Vec<String> = self.delegations.keys().cloned().collect();
         for key in delegation_keys {
             if self.has_live_delegation(&key) {
@@ -1775,11 +1841,44 @@ impl StoreActor {
                 self.expire_delegation_if_needed(&key);
             }
         }
+        Ok(())
+    }
+
+    async fn try_reconnect(&mut self) -> Result<(WakeEvents, bool), StoreError> {
+        let new_store = self.store.reconnect().await?;
+        let (mut new_subs, new_events) = new_store.open_wake_bus().await?;
+
+        let keys_to_subscribe: Vec<String> = self
+            .subscribed
+            .keys()
+            .chain(self.heartbeats.keys())
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let mut subscribed = HashMap::with_capacity(keys_to_subscribe.len());
+        let mut channel_to_key = HashMap::with_capacity(keys_to_subscribe.len());
+        for key in keys_to_subscribe {
+            let channel = new_subs.subscribe(&key).await?;
+            subscribed.insert(key.clone(), channel.clone());
+            channel_to_key.insert(channel, key);
+        }
+
+        self.store = new_store;
+        self.subs = new_subs;
+        self.subscribed = subscribed;
+        self.channel_to_key = channel_to_key;
+
+        // Reconcile any Delegations held during the outage: if a Delegation
+        // survived on the server, renew it; otherwise expire it locally so
+        // its in-flight Permits are registered atomically below.
+        self.reconcile_delegations_on_reconnect().await?;
 
         // ADR 0053: on reconnecting, register all requests in flight as
         // Permits BEFORE the store frees our stale reservation.
         let keys_to_sync: Vec<String> = self.heartbeats.keys().cloned().collect();
         let now = self.clock.now();
+        let mut all_registered = true;
         for key in keys_to_sync {
             let mut tokens: Vec<String> = self
                 .active_leases
@@ -1797,7 +1896,11 @@ impl StoreActor {
                 tokens.push(token.clone());
             }
 
-            self.send_key_heartbeat(&key, &tokens).await?;
+            if !self.send_key_heartbeat(&key, &tokens).await? {
+                all_registered = false;
+                self.schedule_recall_retry(&key);
+                continue;
+            }
 
             for lease in self.active_leases.values_mut() {
                 if lease.key == key {
@@ -1830,7 +1933,7 @@ impl StoreActor {
             );
         }
 
-        Ok(new_events)
+        Ok((new_events, all_registered))
     }
 
     async fn ensure_subscribed(&mut self, key: &str) -> Result<(), StoreError> {

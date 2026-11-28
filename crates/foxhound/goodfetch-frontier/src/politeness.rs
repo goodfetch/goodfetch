@@ -1246,6 +1246,31 @@ impl PermitRule for DomainRule {
         })
     }
 
+    fn store_delay(&self, state: &DomainState) -> Option<Duration> {
+        self.pace
+            .between_starts(state.asked(), state.pacing.latency)
+    }
+
+    fn store_admit(&self, state: &DomainState, in_flight: u64, now: SystemTime) -> Verdict {
+        let now = milliseconds(now);
+        if let Some(longest) = self.waits.longest()
+            && let Some(ready_at) = state.limits.ready_at.filter(|ready_at| *ready_at > now)
+        {
+            return if ready_at.saturating_sub(now) > duration_milliseconds(longest) {
+                Verdict::Refused(moment(ready_at))
+            } else {
+                Verdict::Until(moment(ready_at), Hold::BackOff)
+            };
+        }
+        if self
+            .effective_cap(state)
+            .is_some_and(|cap| in_flight >= cap)
+        {
+            return Verdict::Busy;
+        }
+        Verdict::Go
+    }
+
     fn reads(&self, step: Step) -> Parts {
         match step {
             Step::Take => Parts::ALL,

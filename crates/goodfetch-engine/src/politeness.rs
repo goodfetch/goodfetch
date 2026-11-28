@@ -609,6 +609,19 @@ pub trait PermitRule: Send + Sync + 'static {
     fn store_pace(&self) -> Option<(std::time::Duration, u32)> {
         None
     }
+
+    /// Optional minimum spacing (`delay`, `Crawl-delay`, or adaptive delay)
+    /// enforced in the Politeness store on the server's clock for `state`.
+    fn store_delay(&self, _state: &Self::State) -> Option<std::time::Duration> {
+        None
+    }
+
+    /// Admission check for a shared Politeness store take, where rate and
+    /// delay pacing are enforced on the store server's `TIME` clock rather
+    /// than this engine's wall clock (ADRs 0053 and 0059).
+    fn store_admit(&self, state: &Self::State, in_flight: u64, now: SystemTime) -> Verdict {
+        self.admit(state, in_flight, now)
+    }
 }
 
 /// A [`PermitRule`] any task may clone and hand to a take or a give back,
@@ -716,14 +729,22 @@ trait Erased: Send + Sync {
 
     fn store_pace(&self) -> Option<(std::time::Duration, u32)>;
 
-    fn admit_and_start_store(
+    fn prepare_store_take(
         &self,
-        tables: &mut MemoryTables,
+        tables: &MemoryTables,
         key: &str,
         stored: Option<&[u8]>,
         in_flight: u64,
         now: SystemTime,
-    ) -> (Verdict, Option<u64>, Option<Vec<u8>>);
+    ) -> (Verdict, Option<u64>, Option<std::time::Duration>);
+
+    fn record_store_granted(
+        &self,
+        tables: &mut MemoryTables,
+        key: &str,
+        stored: Option<&[u8]>,
+        now: SystemTime,
+    );
 
     fn admit_degraded_store(
         &self,
@@ -840,27 +861,35 @@ impl<R: PermitRule> Erased for R {
         PermitRule::store_pace(self)
     }
 
-    fn admit_and_start_store(
+    fn prepare_store_take(
         &self,
-        tables: &mut MemoryTables,
+        tables: &MemoryTables,
         key: &str,
         stored: Option<&[u8]>,
         in_flight: u64,
         now: SystemTime,
-    ) -> (Verdict, Option<u64>, Option<Vec<u8>>) {
+    ) -> (Verdict, Option<u64>, Option<std::time::Duration>) {
+        let reads = self.reads(Step::Take);
+        let state = R::State::load_store(stored, reads)
+            .unwrap_or_else(|| R::State::load_from(tables, key, reads));
+        let cap = self.effective_cap(&state);
+        let delay = self.store_delay(&state);
+        let verdict = self.store_admit(&state, in_flight, now);
+        (verdict, cap, delay)
+    }
+
+    fn record_store_granted(
+        &self,
+        tables: &mut MemoryTables,
+        key: &str,
+        stored: Option<&[u8]>,
+        now: SystemTime,
+    ) {
         let reads = self.reads(Step::Take);
         let mut state = R::State::load_store(stored, reads)
             .unwrap_or_else(|| R::State::load_from(tables, key, reads));
-        let cap = self.effective_cap(&state);
-        let verdict = self.admit(&state, in_flight, now);
-        let updated = if verdict == Verdict::Go {
-            let writes = self.started(&mut state, now);
-            state.save_to(tables, key, &writes);
-            R::State::encode_store_from(tables, key).or_else(|| state.encode_store())
-        } else {
-            None
-        };
-        (verdict, cap, updated)
+        let writes = self.started(&mut state, now);
+        state.save_to(tables, key, &writes);
     }
 
     fn admit_degraded_store(
@@ -1372,6 +1401,11 @@ impl Politeness {
     /// # Errors
     ///
     /// `Store` when the pub/sub wakes connection cannot be opened.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future before it resolves cancels opening the pub/sub wake
+    /// bus and spawns no actor task.
     pub async fn open_store(
         store: store::PolitenessStore,
         options: &PolitenessOptions,
@@ -1842,13 +1876,28 @@ impl Politeness {
         self.checked(answered).await
     }
 
+    /// Reports a Run's longest request timeout to a store-backed Politeness so
+    /// subsequent heartbeats advertise the longest active timeout (ADR 0053).
+    pub(super) async fn report_store_timeout(&self, timeout: std::time::Duration) {
+        if let PolitenessKind::Store(store) = &self.0.kind {
+            store.report_timeout(timeout).await;
+        }
+    }
+
     /// The answer `answered` receives; a full disk or an I/O error it
     /// carries is the Politeness's storage failure (ADR 0122).
     async fn checked<T>(
         &self,
         answered: oneshot::Receiver<Result<T, PolitenessError>>,
     ) -> Result<T, PolitenessError> {
-        let answer = answered.await.map_err(|_| PolitenessError::Closed)?;
+        let answer = match &self.0.kind {
+            PolitenessKind::Local { mailbox, .. } => tokio::select! {
+                biased;
+                res = answered => res.map_err(|_| PolitenessError::Closed)?,
+                () = mailbox.closed() => return Err(PolitenessError::Closed),
+            },
+            PolitenessKind::Store(_) => answered.await.map_err(|_| PolitenessError::Closed)?,
+        };
         if let Err(PolitenessError::Storage { message, .. }) = &answer {
             tracing::warn!(%message, "a transaction of the Politeness file met a full disk or an I/O error and was rolled back");
             self.0.failures.send_if_modified(|failure| {

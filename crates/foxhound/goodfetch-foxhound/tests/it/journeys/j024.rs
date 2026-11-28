@@ -353,9 +353,21 @@ fn cli() {
                 assert!(joined["certificate_expires_at"].is_string(), "{joined}");
                 wait_for_replicated_policy(worker_env);
             }
-            // Give each worker's initial headroom push a moment to register in
-            // the Lead Daemon's member directory.
-            std::thread::sleep(Duration::from_millis(300));
+            // Wait until the Lead Daemon confirms all three Group members are registered.
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let status = cli_json(&lead, &["group", "lead"], "GroupLeadStatus");
+                let total = status["total_members"].as_u64().unwrap_or(0);
+                let confirmed = status["confirmed_by"].as_u64().unwrap_or(0);
+                if total >= 3 && confirmed >= 3 {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "Lead Daemon did not confirm all 3 members in time: {status}"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
         },
     );
 

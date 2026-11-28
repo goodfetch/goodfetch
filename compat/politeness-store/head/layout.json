@@ -136,7 +136,8 @@
       "key_parts": [
         "engines",
         "permits",
-        "delegation"
+        "delegation",
+        "wakes"
       ],
       "uses_server_time": true
     },

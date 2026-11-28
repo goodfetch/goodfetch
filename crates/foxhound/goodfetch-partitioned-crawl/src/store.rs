@@ -163,6 +163,11 @@ pub fn read_partition_limit_scopes(connection: &Connection) -> rusqlite::Result<
 /// # Errors
 ///
 /// Store read/write errors.
+///
+/// # Cancel safety
+///
+/// Dropping the future stops waiting for confirmation; a write already queued
+/// on the store actor may still commit.
 pub async fn save_record(
     store: &UserStore,
     record: PartitionedCrawlRecord,
@@ -190,6 +195,10 @@ pub async fn save_record(
 /// # Errors
 ///
 /// Store read errors.
+///
+/// # Cancel safety
+///
+/// Cancel-safe: performs a read-only store query.
 pub async fn load_record(
     store: &UserStore,
     crawl_id: &RunId,

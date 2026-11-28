@@ -245,3 +245,237 @@ fn azure_shared_key_marks_authorization_sensitive() {
             .starts_with("SharedKey devstoreaccount1:")
     );
 }
+
+struct CutoffServer {
+    port: u16,
+    recorded: std::sync::Arc<crate::sync::Mutex<Vec<(String, String)>>>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "unit test runs a loopback HTTP stub outside the Simulation"
+)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "unit test runs a loopback HTTP stub on a background thread"
+)]
+fn spawn_cutoff_http_server(responses: Vec<(u16, &'static str, &'static str)>) -> CutoffServer {
+    use std::io::{Read as _, Write as _};
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::Arc;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let recorded = Arc::new(crate::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let recorded_bg = Arc::clone(&recorded);
+    let handle = std::thread::spawn(move || {
+        for (status, headers, body) in responses {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            // Read request headers, then drain Content-Length bytes.
+            let mut raw = Vec::new();
+            let mut buf = [0_u8; 8192];
+            let header_end = loop {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break None,
+                    Ok(n) => {
+                        raw.extend_from_slice(&buf[..n]);
+                        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break Some(pos + 4);
+                        }
+                    }
+                }
+            };
+            let Some(header_end) = header_end else {
+                continue;
+            };
+            let header_text = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+            let first_line = header_text.lines().next().unwrap_or_default().to_owned();
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or_default().to_owned();
+            let target = parts.next().unwrap_or_default().to_owned();
+            let content_len: usize = header_text
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            let mut remaining = content_len.saturating_sub(raw.len() - header_end);
+            while remaining > 0 {
+                let to_read = remaining.min(buf.len());
+                match stream.read(&mut buf[..to_read]) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => remaining -= n,
+                }
+            }
+            recorded_bg.lock().unwrap().push((method, target));
+            let resp = format!(
+                "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+    CutoffServer {
+        port,
+        recorded,
+        handle,
+    }
+}
+
+#[test]
+fn s3_multipart_cutoff_aborts_upload_and_never_completes() {
+    use super::{Driver, S3_MULTIPART_THRESHOLD, StoreConfig};
+    use crate::clock::Clock;
+    use crate::http_client::EndpointSettings;
+    use crate::settings::{Layers, resolve};
+    use crate::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::catalog::Product;
+
+    let server = spawn_cutoff_http_server(vec![
+        // 1. InitiateMultipartUpload -> UploadId
+        (
+            200,
+            "Content-Type: application/xml\r\n",
+            "<InitiateMultipartUploadResult><UploadId>up-123</UploadId></InitiateMultipartUploadResult>",
+        ),
+        // 2. UploadPart 1 -> ETag
+        (200, "ETag: \"etag-1\"\r\n", ""),
+        // 3. UploadPart 2 -> non-retryable 403 AccessDenied cutoff
+        (
+            403,
+            "Content-Type: application/xml\r\n",
+            "<Error><Code>AccessDenied</Code></Error>",
+        ),
+        // 4. AbortMultipartUpload -> 204
+        (204, "", ""),
+    ]);
+
+    let resolved = resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap();
+    let driver = Driver {
+        endpoint: EndpointSettings::of(
+            &resolved,
+            Clock::system(),
+            TaskOwner::root(BlockingPolicy::Inline).blocking_threads(),
+        ),
+        clock: Clock::system(),
+        blocking: TaskOwner::root(BlockingPolicy::Inline).blocking_threads(),
+        config: StoreConfig::S3(s3::S3Config {
+            endpoint: Some(format!("http://127.0.0.1:{}", server.port)),
+            region: "us-east-1".to_owned(),
+            credentials: None,
+        }),
+        s3_part_size: S3_MULTIPART_THRESHOLD,
+        azure_block_size: super::AZURE_BLOCK_THRESHOLD,
+    };
+    let object = ObjectLocation {
+        scheme: Scheme::S3,
+        bucket: "checkpoints".to_owned(),
+        key: "runs/r1/multipart.sqlite".to_owned(),
+        raw: "s3://checkpoints/runs/r1/multipart.sqlite".to_owned(),
+    };
+    let payload = Bytes::from(vec![b'x'; S3_MULTIPART_THRESHOLD + 64]);
+
+    let result =
+        goodfetch_test_support::real_time_runtime().block_on(driver.upload_bytes(payload, &object));
+    server.handle.join().unwrap();
+
+    assert!(
+        matches!(
+            result,
+            Err(StoreError::AccessDenied {
+                store: StoreKind::S3
+            })
+        ),
+        "expected S3 AccessDenied on part 2 cutoff, got {result:?}"
+    );
+    let calls = server.recorded.lock().unwrap().clone();
+    assert_eq!(calls.len(), 4, "calls: {calls:?}");
+    assert_eq!(calls[0].0, "POST");
+    assert!(calls[0].1.contains("uploads="), "{calls:?}");
+    assert_eq!(calls[1].0, "PUT");
+    assert!(calls[1].1.contains("partNumber=1"), "{calls:?}");
+    assert_eq!(calls[2].0, "PUT");
+    assert!(calls[2].1.contains("partNumber=2"), "{calls:?}");
+    assert_eq!(calls[3].0, "DELETE");
+    assert!(calls[3].1.contains("uploadId=up-123"), "{calls:?}");
+    assert!(
+        !calls
+            .iter()
+            .any(|(m, t)| m == "POST" && t.contains("uploadId=up-123")),
+        "CompleteMultipartUpload must never be sent after a part cutoff: {calls:?}"
+    );
+}
+
+#[test]
+fn azure_block_cutoff_never_commits_block_list() {
+    use super::{AZURE_BLOCK_THRESHOLD, Driver, StoreConfig};
+    use crate::clock::Clock;
+    use crate::http_client::EndpointSettings;
+    use crate::settings::{Layers, resolve};
+    use crate::tasks::{BlockingPolicy, TaskOwner};
+    use goodfetch_protocol::catalog::Product;
+
+    let server = spawn_cutoff_http_server(vec![
+        // 1. PutBlock 1 -> 201 Created
+        (201, "", ""),
+        // 2. PutBlock 2 -> non-retryable 403 AuthorizationFailure cutoff
+        (
+            403,
+            "Content-Type: application/xml\r\n",
+            "<Error><Code>AuthorizationFailure</Code></Error>",
+        ),
+    ]);
+
+    let resolved = resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap();
+    let driver = Driver {
+        endpoint: EndpointSettings::of(
+            &resolved,
+            Clock::system(),
+            TaskOwner::root(BlockingPolicy::Inline).blocking_threads(),
+        ),
+        clock: Clock::system(),
+        blocking: TaskOwner::root(BlockingPolicy::Inline).blocking_threads(),
+        config: StoreConfig::Azure(AzureConfig {
+            endpoint: Some(format!("http://127.0.0.1:{}/devstoreaccount1", server.port)),
+            account: Some("devstoreaccount1".to_owned()),
+            auth: None,
+        }),
+        s3_part_size: super::S3_MULTIPART_THRESHOLD,
+        azure_block_size: AZURE_BLOCK_THRESHOLD,
+    };
+    let object = ObjectLocation {
+        scheme: Scheme::Az,
+        bucket: "checkpoints".to_owned(),
+        key: "runs/r1/blocks.sqlite".to_owned(),
+        raw: "az://checkpoints/runs/r1/blocks.sqlite".to_owned(),
+    };
+    let payload = Bytes::from(vec![b'y'; AZURE_BLOCK_THRESHOLD + 64]);
+
+    let result =
+        goodfetch_test_support::real_time_runtime().block_on(driver.upload_bytes(payload, &object));
+    server.handle.join().unwrap();
+
+    assert!(
+        matches!(
+            result,
+            Err(StoreError::AccessDenied {
+                store: StoreKind::Azure
+            })
+        ),
+        "expected Azure AccessDenied on block 2 cutoff, got {result:?}"
+    );
+    let calls = server.recorded.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2, "calls: {calls:?}");
+    assert!(calls[0].1.contains("comp=block&"), "{calls:?}");
+    assert!(calls[1].1.contains("comp=block&"), "{calls:?}");
+    assert!(
+        !calls.iter().any(|(_, t)| t.contains("comp=blocklist")),
+        "PutBlockList must never be sent after a PutBlock cutoff: {calls:?}"
+    );
+}

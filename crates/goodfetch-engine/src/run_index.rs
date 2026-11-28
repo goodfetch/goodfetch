@@ -479,6 +479,10 @@ impl RunIndex {
     /// # Errors
     ///
     /// As [`Self::read`].
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe: performs a read-only query.
     pub async fn refetch_stops_for_run_domain(
         &self,
         run_id: &RunId,
@@ -501,6 +505,11 @@ impl RunIndex {
     /// # Errors
     ///
     /// When the Run index cannot be written.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for confirmation; a queued write may
+    /// still commit the row.
     pub async fn record_transferred_refetch_stop(
         &self,
         stop: RefetchStopped,
@@ -533,6 +542,11 @@ impl RunIndex {
     /// # Errors
     ///
     /// When the Run index cannot be written.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for confirmation; a queued delete may
+    /// still remove the row.
     pub async fn remove_refetch_stop(
         &self,
         run_id: &RunId,

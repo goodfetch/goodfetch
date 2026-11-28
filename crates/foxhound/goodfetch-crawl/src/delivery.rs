@@ -995,14 +995,14 @@ pub(crate) async fn resume(
     let invariants = invariants.with_partition_router(crawls.router(run.identity.id()));
     let opened = crawls.open(&run, egress, invariants, datasets).await;
     let code_free = CodeFree::of(code_free, &crawls, &tiers, &run.identity);
-    drive(
+    Box::pin(drive(
         run,
         context,
         opened,
         crawls,
         settings,
         (tiers, labels, choices, (code_free, hooks)),
-    )
+    ))
     .await;
 }
 

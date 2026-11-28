@@ -181,6 +181,11 @@ impl Peering {
 /// # Errors
 ///
 /// When the group store, local Run index, or Lead Daemon peer link fails.
+///
+/// # Cancel safety
+///
+/// Dropping the future stops reporting remaining Run index rows; rows already
+/// reported stay recorded on the Lead Daemon.
 pub async fn reindex_to_lead(
     home: &Home,
     identity: &Identity,

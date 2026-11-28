@@ -478,6 +478,20 @@ exports[`@goodfetch/collie-langchain > snapshots the converted LangChain tools p
       "readOnly": false,
     },
     {
+      "description": "Lists every Plugin installed in the shared Plugin store with its kinds, digest, signer, network level, approvals, conformance results and \`settings_schema\`, marking Plugins of a kind the running Product lacks (\`available_in_product: false\`, \`unsupported_kinds\`) without deleting them. Available on every surface.",
+      "hasObjectSchema": true,
+      "name": "plugin_list",
+      "operationClass": "read",
+      "readOnly": true,
+    },
+    {
+      "description": "Searches the local signed Plugin index, returning each matching Plugin's name, OCI reference, pinned digest, kinds, signer identity, origin and conformance results so users choose a Plugin by what it has proved. Available on every surface.",
+      "hasObjectSchema": true,
+      "name": "plugin_search",
+      "operationClass": "read",
+      "readOnly": true,
+    },
+    {
       "description": "Starts a Recipe's run, a Run with no handler in the program, and answers once it is started. Its Run ID works as \`run.start\`'s. With \`detached\`, the Run outlives the program that started it: closing its value frees only the value, \`run.finish\` waits for its end and \`run.stop\` stops it.",
       "hasObjectSchema": true,
       "name": "recipe_start",

@@ -9,6 +9,7 @@ use crate::foxhound::settings::POLITENESS_DOMAIN_CONCURRENCY;
 use crate::page::access_mode::{BROWSER_ACCESS_MODE, IDENTIFIED_SIGNING_KEY, STEALTH_ITEMS};
 use crate::page::proxy::{PROXY_PROVIDERS, PROXY_SERVER};
 use crate::page::{BROWSER_HEADLESS, CONTENT_EXTRACTOR};
+use crate::secrets::placeholders::SECRETS_PLACEHOLDERS;
 use crate::settings::{
     CONSENT_GPC, FILTER_LISTS_ADS, SESSION_PAGE_CHECK, SESSION_SOURCE, TIMEOUT_NAVIGATION,
     TIMEOUT_RUN,
@@ -30,6 +31,7 @@ fn every_setting() -> impl Iterator<Item = &'static Setting> {
 #[case::a_signing_key_is_chosen_as_a_session_opens(&IDENTIFIED_SIGNING_KEY, &[Connection, Run, Session])]
 #[case::a_session_proxy_is_chosen_as_it_opens(&PROXY_SERVER, &[Connection, Run, Session])]
 #[case::a_session_source_is_its_own_argument(&SESSION_SOURCE, &[Connection, Run, Label])]
+#[case::secret_placeholders_apply_to_a_label_and_a_session(&SECRETS_PLACEHOLDERS, &[Connection, Run, Label, Session])]
 #[case::a_label_forces_its_own_tier(&FETCH_TIER, &[Connection, Run, Label])]
 #[case::the_tier_race_is_the_runs_alone(&FETCH_TIER_RACE, &[Connection, Run])]
 #[case::politeness_is_the_runs_alone(&POLITENESS_DOMAIN_CONCURRENCY, &[Connection, Run])]

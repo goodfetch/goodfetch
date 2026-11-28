@@ -63,6 +63,7 @@ use goodfetch_engine::{
 };
 use goodfetch_extractor::BuiltIn;
 use goodfetch_extractor::fields::Found;
+use goodfetch_page::HeaderPlaceholders;
 use goodfetch_page::blocks::Block;
 use goodfetch_page::document_request::{DocumentRequest, Unread};
 use goodfetch_page::page_value::{
@@ -118,7 +119,9 @@ use crate::content_types::{Accepts, ContentTypes, is_document, typed};
 use crate::cookies::{Jars, WithJar};
 use crate::discovered_api::Plan;
 use crate::document::{self, Matched, SelectorInvalid, matched};
-use crate::driver::{FetchBounds, Hop, OwnDocument, Transport, fetch_accepting, fetch_start};
+use crate::driver::{
+    FetchBounds, FetchFailure, Fetched, Hop, OwnDocument, Transport, fetch_accepting, fetch_start,
+};
 use crate::expected_page::{self, Verdict};
 use crate::gate::{Admitted, ChainGate, Gate, HandOver, Lease, RobotsTxtFetch};
 use crate::light_browser::LightBrowser;
@@ -1307,11 +1310,24 @@ impl FetchTiers {
             readers: Some(&hand_over.untouched),
         };
         let (serve_transport, deferred_cache) = tier.deferred_transport();
-        let fetched = follow_reading(hop, &tier.following, &gate, on, |hop| {
+        let secret_hop = bind_secret_hop(run, hand_over, tier, &serve_transport)?;
+        let fetched = follow_reading(hop, &tier.following, &gate, on, |mut hop| {
             let lead = std::mem::replace(&mut first, false);
             let clock = &clock;
             let serve_transport = Arc::clone(&serve_transport);
+            let secret_hop = secret_hop.clone();
             async move {
+                if let Some(secret) = &secret_hop {
+                    return fetch_secret_hop(
+                        &secret.placeholders,
+                        secret.transport.as_ref(),
+                        &tier.bounds,
+                        &mut hop,
+                        clock,
+                        own,
+                    )
+                    .await;
+                }
                 if lead {
                     tier.redundant
                         .fetch(
@@ -1550,8 +1566,12 @@ impl FetchTiers {
         (home, pinned_by): (&Home, &PinnedBy),
     ) -> Result<PageId, Stop> {
         // Lightpanda sends a bodiless `GET` alone; under `auto` the attempt
-        // sends any other request to the browser before it comes here.
-        if let Some(call) = crate::light_browser::unsent(request) {
+        // sends any other request (including before-request Hook secret
+        // headers) to the browser before it comes here.
+        let unsent = crate::light_browser::unsent(request).or_else(|| {
+            (!hand_over.secret_headers.is_empty()).then_some(crate::light_browser::HEADERS_CALL)
+        });
+        if let Some(call) = unsent {
             let error = match &choice.forced {
                 Some(forced) => unsendable(choice.tier, forced, call),
                 None => match unserved(choice, call, false) {
@@ -2200,21 +2220,30 @@ impl FetchTiers {
         }
     }
 
-    /// Opens the browser context of `pooled` in `run_id` before opening a
-    /// page, so a crawl can report waiting reason `session` while a new or
-    /// replacement Session opens (spec #600; ADR 0102).
+    /// Opens the browser context of `pooled` for `hand_over`'s Run before
+    /// opening a page, scoped under [`OPENING`] so the Session takes its own
+    /// Label's settings, reporting waiting reason `session` while a new or
+    /// replacement Session opens (spec #600; ADRs 0093 and 0102).
     ///
     /// # Errors
     ///
     /// Those of `run.new_session`.
     pub async fn open_browser_session(
         &self,
-        run_id: &RunId,
+        hand_over: &Arc<HandOver>,
         pooled: &PooledSession,
         context: &CallContext,
     ) -> Result<(), CallError> {
+        let run_id = hand_over.run().identity.id();
         match self.served.browser.get() {
-            Some(pages) => pages.open_session(run_id, pooled, context).await,
+            Some(pages) => {
+                OPENING
+                    .scope(
+                        Arc::clone(hand_over),
+                        pages.open_session(run_id, pooled, context),
+                    )
+                    .await
+            }
             None => Ok(()),
         }
     }
@@ -2610,6 +2639,32 @@ impl HandlerPages for FetchTiers {
             hand_over,
             handled,
         }))
+    }
+
+    fn session_settings(
+        &self,
+        run: &RunId,
+        _session: &SessionId,
+    ) -> goodfetch_engine::settings::Values {
+        OPENING
+            .try_with(Arc::clone)
+            .ok()
+            .filter(|opening| opening.run().identity.id() == run)
+            .map(|hand_over| hand_over.label_settings.clone())
+            .unwrap_or_default()
+    }
+
+    fn own_secret_headers(
+        &self,
+        run: &RunId,
+        _session: &SessionId,
+    ) -> BTreeMap<String, goodfetch_protocol::page::request::SecretHeader> {
+        OPENING
+            .try_with(Arc::clone)
+            .ok()
+            .filter(|opening| opening.run().identity.id() == run)
+            .map(|hand_over| hand_over.secret_headers.clone())
+            .unwrap_or_default()
     }
 
     fn document(&self, page_id: &PageId) -> Option<Arc<ServedDocument>> {
@@ -3363,6 +3418,75 @@ fn forced(settings: &Resolved) -> Option<(FetchTier, SettingsLayer)> {
     let effective = settings.effective(&FETCH_TIER)?;
     let tier = FetchTier::named(effective.value.as_str()?)?;
     Some((tier, effective.layer))
+}
+
+#[derive(Clone)]
+struct SecretHop {
+    placeholders: Arc<HeaderPlaceholders>,
+    transport: Arc<dyn Transport>,
+}
+
+/// Binds `hand_over`'s before-request Hook Secret placeholder headers and
+/// selects the transport for secret-bearing hops (replaying through
+/// `serve_transport` when replaying, else preserving Session cookies via
+/// `WithJar` while bypassing coalescing and the Response cache).
+fn bind_secret_hop(
+    run: &BrowserRun,
+    hand_over: &HandOver,
+    tier: &HttpTier,
+    serve_transport: &Arc<dyn Transport>,
+) -> Result<Option<SecretHop>, Unfollowed> {
+    if hand_over.secret_headers.is_empty() {
+        return Ok(None);
+    }
+    let effective = run.identity.settings().map(|settings| {
+        settings
+            .resolved()
+            .beneath(&hand_over.label_settings)
+            .expect("invariant: Label settings were validated at crawl start")
+    });
+    let Some(placeholders) = HeaderPlaceholders::bind(
+        (&run.identity, &run.keys),
+        effective.as_ref(),
+        &hand_over.secret_headers,
+    )
+    .map_err(|error| Unfollowed::from(Stop::failed(error)))?
+    else {
+        return Ok(None);
+    };
+    let transport: Arc<dyn Transport> = if tier.replaying() {
+        Arc::clone(serve_transport)
+    } else if let Some(jar) = &tier.jar {
+        Arc::new(WithJar {
+            transport: Arc::clone(&tier.uncached),
+            jar: Arc::clone(jar),
+        })
+    } else {
+        Arc::clone(&tier.uncached)
+    };
+    Ok(Some(SecretHop {
+        placeholders: Arc::new(placeholders),
+        transport,
+    }))
+}
+
+/// Checks `placeholders` against `hop`'s URL, resolves and injects the Secret
+/// headers, and fetches the hop through `transport` (which preserves Session
+/// cookies and replay recordings while bypassing coalescing and the Response
+/// cache on live Runs).
+async fn fetch_secret_hop(
+    placeholders: &HeaderPlaceholders,
+    transport: &dyn Transport,
+    bounds: &FetchBounds,
+    hop: &mut Hop,
+    clock: &goodfetch_engine::clock::Clock,
+    own: OwnDocument<'_>,
+) -> Result<Fetched, FetchFailure> {
+    placeholders.admit(hop.url.as_str())?;
+    placeholders
+        .apply_to_headers(hop.url.as_str(), &mut hop.headers)
+        .await?;
+    fetch_accepting(transport, hop, bounds, clock, Some(own)).await
 }
 
 /// The first hop of `request`'s fetch.

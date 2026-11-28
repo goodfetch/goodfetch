@@ -39,10 +39,11 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -50,6 +51,7 @@ use serde_json::{Map, Value, json};
 
 use crate::browsers::{BrowserCacheError, browser_builds, empty_browser_cache};
 use crate::env::{TestEnv, command};
+use crate::process::Process;
 use crate::proving_ground::{ProvingGround, ProvingGroundError};
 use crate::proving_ground_format::ROUTES;
 use crate::variables::{ENGINE_VARIABLE, RESULT_DOCUMENTS_VARIABLE, Variables};
@@ -423,6 +425,60 @@ impl<C> JourneyRun<C> {
     /// step pinned `on = "cli"` runs in any variant.
     pub fn command(&self) -> assert_cmd::Command {
         command(&self.env, &self.engine)
+    }
+
+    /// Writes `0.0/configuration.toml` inside the run's home with
+    /// `egress.private_ranges` and `network.resolve` for the Proving ground.
+    pub(crate) fn write_proving_ground_configuration(&self) -> io::Result<()> {
+        let Some(pg) = &self.proving_ground else {
+            return Ok(());
+        };
+        let config_dir = self.env.home().join("0.0");
+        std::fs::create_dir_all(&config_dir)?;
+        let resolve = &pg.description().resolve;
+        let ranges: Vec<String> = resolve
+            .keys()
+            .map(|h| serde_json::to_string(h).expect("invariant: string serializes"))
+            .collect();
+        let mut text = String::from("version = \"0.1\"\n\n");
+        let _ = writeln!(
+            text,
+            "[settings.egress]\nprivate_ranges = [{}]\n",
+            ranges.join(", ")
+        );
+        text.push_str("[settings.network.resolve]\n");
+        for (host, addr) in resolve {
+            let _ = writeln!(
+                text,
+                "{} = [{}]",
+                serde_json::to_string(host).expect("invariant: string serializes"),
+                serde_json::to_string(addr).expect("invariant: string serializes"),
+            );
+        }
+        std::fs::write(config_dir.join("configuration.toml"), text)
+    }
+
+    /// Spawns `program` (or the Journey's own engine when `None`) in a clean
+    /// environment carrying `GOODFETCH_HOME` and no other `GOODFETCH_*` overrides.
+    pub(crate) fn spawn_clean(
+        &self,
+        program: Option<&Path>,
+        args: &[String],
+        stdin: Stdio,
+        stdout: Stdio,
+        stderr: Stdio,
+    ) -> io::Result<Process> {
+        let mut cmd = std::process::Command::new(program.unwrap_or(&self.engine));
+        cmd.env_clear();
+        for (key, value) in self.env.env() {
+            if !key.starts_with("GOODFETCH_") || key == "GOODFETCH_HOME" {
+                cmd.env(key, value);
+            }
+        }
+        cmd.env("GOODFETCH_HOME", self.env.home());
+        cmd.current_dir(self.env.folder());
+        cmd.args(args).stdin(stdin).stdout(stdout).stderr(stderr);
+        self.env.spawn(&mut cmd)
     }
 
     /// The Proving ground started on the Journey's seed, for a Journey with

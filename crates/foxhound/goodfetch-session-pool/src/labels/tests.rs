@@ -30,6 +30,8 @@ fn declared(settings: &Value) -> BTreeMap<String, LabelDeclaration> {
 #[case::session_source(json!({ "session": { "source": null } }), true)]
 #[case::http_credentials(json!({ "session": { "http_credentials": { "user": "a" } } }), true)]
 #[case::a_secret(json!({ "secrets": { "api": { "ref": "env:API" } } }), true)]
+#[case::secret_placeholders_nested(json!({ "secrets": { "placeholders": { "api": { "reference": "env:API", "domains": ["example.com"] } } } }), true)]
+#[case::secret_placeholders_dotted(json!({ "secrets.placeholders": { "api": { "reference": "env:API", "domains": ["example.com"] } } }), true)]
 #[case::a_login_step(json!({ "login": { "url": "https://shop.test/login" } }), true)]
 #[case::a_page_check(json!({ "session": { "page_check": { "expected_page": "main" } } }), false)]
 #[case::a_test_id_attribute(json!({ "locator": { "test_id_attribute": "data-qa" } }), false)]

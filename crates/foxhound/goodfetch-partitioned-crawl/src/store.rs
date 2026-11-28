@@ -8,12 +8,17 @@
 //!   automatically through `Contribution::with_limit_scope_reader` (ADR 0041,
 //!   0054 and 0087).
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use goodfetch_engine::run_state::RunStateTables;
 use goodfetch_engine::user_store::{UserStore, UserStoreError, UserStoreKind};
 use goodfetch_protocol::catalog::{ProtocolVersion, schema_of};
 use goodfetch_protocol::formats::{Format, Rule, Storage};
+use goodfetch_protocol::foxhound::crawl::CrawlStartParams;
+use goodfetch_protocol::foxhound::dataset::DatasetRecord;
+use goodfetch_protocol::foxhound::dataset_view::DatasetSummary;
 use goodfetch_protocol::foxhound::usage::PARTITIONED_CRAWL;
-use goodfetch_protocol::run::{LimitScope, RunId};
+use goodfetch_protocol::run::{LimitScope, RunId, RunReport, RunUsage};
 use rusqlite::{Connection, OptionalExtension as _};
 use serde::{Deserialize, Serialize};
 
@@ -34,7 +39,7 @@ const STORE_TABLES: &[&str] = &["partitioned_crawls"];
 /// SQLite DDL statements creating the Partitioned crawl user store tables.
 pub const STORE_STATEMENTS: &[&str] = &["CREATE TABLE IF NOT EXISTS partitioned_crawls (
         crawl_id TEXT NOT NULL PRIMARY KEY,
-        map_json TEXT NOT NULL,
+        record_json TEXT NOT NULL,
         created_at INTEGER NOT NULL
     ) STRICT"];
 
@@ -70,6 +75,31 @@ pub const RUN_STATE_TABLES: RunStateTables = RunStateTables {
     ],
 };
 
+/// Final committed state archived from a Partition before its Group member
+/// leaves the Partitioned crawl so `run.report`, `run.usage`, `run.records`,
+/// `dataset.page`, and `dataset.list` preserve all committed work (ADR 0054).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArchivedPartition {
+    /// Departed Partition index.
+    pub partition: u32,
+    /// Departed Group member name.
+    pub member: String,
+    /// Departed Partition's Run ID.
+    pub run_id: RunId,
+    /// Final `RunReport` of the departed Partition, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<RunReport>,
+    /// Final `RunUsage` of the departed Partition.
+    #[serde(default)]
+    pub usage: RunUsage,
+    /// Final Dataset summaries declared/committed on the departed Partition.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub datasets: Vec<DatasetSummary>,
+    /// Committed Dataset records keyed by dataset name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub records: BTreeMap<String, Vec<DatasetRecord>>,
+}
+
 /// Durable record of one Partitioned crawl on the Lead Daemon.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartitionedCrawlRecord {
@@ -80,6 +110,22 @@ pub struct PartitionedCrawlRecord {
     pub map: PartitionMap,
     /// Unix epoch milliseconds when created.
     pub created_at: i64,
+    /// Resolved `crawl.domain_keys` host-to-key overrides preserved across
+    /// Daemon restarts and `run.resume` (ADR 0004 and ADR 0054).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub domain_keys: BTreeMap<String, String>,
+    /// Original `crawl.start` parameters replicated to Lead so member-join
+    /// rebalancing works regardless of which member received `crawl.start` or
+    /// across Lead restarts (ADR 0054).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_params: Option<CrawlStartParams>,
+    /// Domain keys seeded or discovered for this Partitioned crawl.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub known_domains: BTreeSet<String>,
+    /// Archived final outputs of Partitions that departed via member removal
+    /// so aggregation retains all committed work (ADR 0054).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub departed: Vec<ArchivedPartition>,
 }
 
 /// Records `membership` inside a Partition's own run-state SQLite file.
@@ -173,18 +219,18 @@ pub async fn save_record(
     record: PartitionedCrawlRecord,
 ) -> Result<(), UserStoreError> {
     let crawl_id = record.crawl_id.as_str().to_owned();
-    let map_json =
-        serde_json::to_string(&record.map).expect("invariant: PartitionMap encodes as JSON");
+    let record_json =
+        serde_json::to_string(&record).expect("invariant: PartitionedCrawlRecord encodes as JSON");
     let created_at = record.created_at;
     store
         .write(move |connection| {
             connection
                 .prepare_cached(
-                    "INSERT INTO partitioned_crawls (crawl_id, map_json, created_at)
+                    "INSERT INTO partitioned_crawls (crawl_id, record_json, created_at)
                      VALUES (?1, ?2, ?3)
-                     ON CONFLICT (crawl_id) DO UPDATE SET map_json = excluded.map_json",
+                     ON CONFLICT (crawl_id) DO UPDATE SET record_json = excluded.record_json",
                 )?
-                .execute((crawl_id, map_json, created_at))?;
+                .execute((crawl_id, record_json, created_at))?;
             Ok(())
         })
         .await
@@ -204,30 +250,24 @@ pub async fn load_record(
     crawl_id: &RunId,
 ) -> Result<Option<PartitionedCrawlRecord>, UserStoreError> {
     let key = crawl_id.as_str().to_owned();
-    let expected = crawl_id.clone();
     store
         .read(None, move |connection| {
-            let row: Option<(String, i64)> = connection
-                .prepare_cached(
-                    "SELECT map_json, created_at FROM partitioned_crawls WHERE crawl_id = ?1",
-                )?
-                .query_row([key], |row| Ok((row.get(0)?, row.get(1)?)))
+            let row: Option<String> = connection
+                .prepare_cached("SELECT record_json FROM partitioned_crawls WHERE crawl_id = ?1")?
+                .query_row([key], |row| row.get(0))
                 .optional()?;
-            let Some((map_json, created_at)) = row else {
+            let Some(record_json) = row else {
                 return Ok(None);
             };
-            let map: PartitionMap = serde_json::from_str(&map_json).map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    0,
-                    rusqlite::types::Type::Text,
-                    Box::new(error),
-                )
-            })?;
-            Ok(Some(PartitionedCrawlRecord {
-                crawl_id: expected,
-                map,
-                created_at,
-            }))
+            let record: PartitionedCrawlRecord =
+                serde_json::from_str(&record_json).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?;
+            Ok(Some(record))
         })
         .await
 }

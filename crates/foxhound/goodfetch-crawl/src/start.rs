@@ -107,6 +107,12 @@ pub struct CrawlRuntime {
     pages: code_free::Pages,
 }
 
+impl Default for CrawlRuntime {
+    fn default() -> Self {
+        Self::new(FetchTiers::new(), Sinks::new())
+    }
+}
+
 impl CrawlRuntime {
     /// Creates a new crawl runtime bound to `tiers` and `sinks`.
     #[must_use]
@@ -261,6 +267,40 @@ impl CrawlRuntime {
         self.crawls.live(run_id).await.is_some()
     }
 
+    /// Synchronously fences `domains` on live Partition `run_id` so no new
+    /// request for them is admitted before draining begins (ADR 0054).
+    ///
+    /// # Errors
+    ///
+    /// `run_not_found` when `run_id` is not live, or any Run-state error.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for acknowledgement; the fence command
+    /// already queued on the Partition actor may still take effect.
+    pub async fn fence_domains(
+        &self,
+        run_id: &RunId,
+        domains: Vec<String>,
+    ) -> Result<(), CallError> {
+        let Some(live) = self.crawls.live(run_id).await else {
+            return Err(CallError::new(
+                &RUN_NOT_FOUND,
+                format!("Partition Run `{run_id}` is not live on this Group member."),
+                &RunDetails {
+                    run_id: run_id.clone(),
+                    path: None,
+                },
+            ));
+        };
+        live.asking.fence_domains(domains).await.map_err(|error| {
+            CallError::protocol(
+                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                format!("failed to fence domains on `{run_id}`: {error}"),
+            )
+        })
+    }
+
     /// Fences `domains` on live Partition `run_id`, waits for their in-flight
     /// requests to end, seals the current Run-state batch, extracts their
     /// pending URLs, seen fingerprints and per-domain state, and removes them
@@ -299,6 +339,37 @@ impl CrawlRuntime {
                     format!("failed to drain domains on `{run_id}`: {error}"),
                 )
             })
+    }
+
+    /// Seals the open Run-state batch on live Partition `run_id` and returns
+    /// every distinct domain key currently held in memory or persisted in its
+    /// run file (ADRs 0054 and 0142).
+    ///
+    /// # Errors
+    ///
+    /// `run_not_found` when `run_id` is not live, or any Run-state error.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting for the domain list; the seal already
+    /// queued on the Partition actor may still complete.
+    pub async fn seal_and_list_domains(&self, run_id: &RunId) -> Result<Vec<String>, CallError> {
+        let Some(live) = self.crawls.live(run_id).await else {
+            return Err(CallError::new(
+                &RUN_NOT_FOUND,
+                format!("Partition Run `{run_id}` is not live on this Group member."),
+                &RunDetails {
+                    run_id: run_id.clone(),
+                    path: None,
+                },
+            ));
+        };
+        live.asking.seal_and_list_domains().await.map_err(|error| {
+            CallError::protocol(
+                goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+                format!("failed to list domains on `{run_id}`: {error}"),
+            )
+        })
     }
 
     /// Fences incoming `domains` on live Partition `run_id` until their
@@ -862,6 +933,7 @@ async fn finish_started(
             Ok(CrawlStarted {
                 started: ended,
                 seeds: existing_seeds.unwrap_or_default(),
+                partitions: Vec::new(),
             })
         }
     }
@@ -981,7 +1053,6 @@ async fn start_new(
         started_as: StartedAs::New,
         lifecycle: Lifecycle::Running,
         needs: Product::Foxhound,
-        partitions: Vec::new(),
     };
     // Its Limits hold it before its driver sends a request; a
     // crawl they cannot hold ends `failed` rather than run unheld.
@@ -1002,7 +1073,11 @@ async fn start_new(
         settings,
         (tiers, labels, TierChoices::default(), (code_free, hooks)),
     ));
-    Ok(CrawlStarted { started, seeds })
+    Ok(CrawlStarted {
+        started,
+        seeds,
+        partitions: Vec::new(),
+    })
 }
 
 /// Marks a newly started keep-alive crawl `idle: true` before its delivery task
@@ -1041,6 +1116,7 @@ async fn resume_started(
     Ok(CrawlStarted {
         started: resumed,
         seeds,
+        partitions: Vec::new(),
     })
 }
 

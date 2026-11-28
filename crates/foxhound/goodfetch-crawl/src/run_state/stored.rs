@@ -1065,14 +1065,30 @@ impl Stored {
         &self,
         domains: Vec<String>,
     ) -> Result<(Vec<crate::partition::DomainHandoffSnapshot>, Tally), StateError> {
+        let invariants = self.invariants.clone();
         Ok(self
             .writer
             .write(move |connection| {
-                let snapshots = work_items::export_and_remove_domains(connection, &domains)?;
+                let snapshots =
+                    work_items::export_and_remove_domains(connection, &invariants, &domains)?;
                 let tally = Tally::read(connection)?;
                 Ok((snapshots, tally))
             })
             .await?)
+    }
+
+    /// Lists every distinct domain key persisted in the sealed run file
+    /// (ADR 0054 and ADR 0142).
+    pub(crate) async fn distinct_domains(&self) -> Result<Vec<String>, StateError> {
+        Ok(self.writer.write(work_items::distinct_domains).await?)
+    }
+
+    /// The [`PartitionRouter`] attached to this crawl's invariants, if this Run
+    /// is a Partition of a Partitioned crawl (ADR 0054).
+    pub(crate) fn partition_router(
+        &self,
+    ) -> Option<&std::sync::Arc<dyn crate::partition::PartitionRouter>> {
+        self.invariants.partition_router()
     }
 
     /// Installs a handed-off domain's seen fingerprints, pending URLs, and

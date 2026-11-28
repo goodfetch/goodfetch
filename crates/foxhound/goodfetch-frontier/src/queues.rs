@@ -476,6 +476,16 @@ impl Gate for DomainQueues {
         self.domains.get(key).map_or(0, |domain| domain.in_flight)
     }
 
+    fn known_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self.domains.keys().cloned().collect();
+        for key in &self.fenced {
+            if !self.domains.contains_key(key) {
+                keys.push(key.clone());
+            }
+        }
+        keys
+    }
+
     fn ready_at(&self, now: Instant) -> Option<Instant> {
         self.turns.ready_at(now)
     }

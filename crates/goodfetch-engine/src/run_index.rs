@@ -173,7 +173,7 @@ impl RunIndex {
     /// it through the SQLite VFS named `vfs` (none in production, ADR
     /// 0060), its writer an actor of `owner` and its reads on `owner`'s
     /// blocking threads.
-    pub(crate) fn of(
+    pub fn of(
         path: PathBuf,
         engine: &ProductVersion,
         vfs: Option<String>,

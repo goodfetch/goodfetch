@@ -371,6 +371,23 @@ fn learn_identity(
 /// How a declared key's identity begins.
 const DECLARED: &str = "key:";
 
+/// The canonical visited-set identity for `url` and `declared` (ADR 0005 and
+/// ADR 0120): uses `Key::of` + `Fixed::of` so Partition handoff and `runs
+/// adopt` match the Frontier's own deduplication key (fragments, POST body
+/// SHA-256, and declared `key:` included).
+#[must_use]
+pub fn canonical_identity(url: &Url, declared: Declared<'_>) -> String {
+    let key = Key::of(url, declared.keeps_fragment);
+    Fixed::of(&key, declared).plain
+}
+
+/// Extracts the user-declared Frontier `key` from a stored `visited.identity`,
+/// if that identity came from a declared key rather than URL canonicalization.
+#[must_use]
+pub fn declared_key_of(identity: &str) -> Option<&str> {
+    identity.strip_prefix(DECLARED)
+}
+
 /// `url`'s key, as a URL, without its fragment.
 pub(crate) fn keyed(url: &Url) -> Url {
     Key::of(url, false).url

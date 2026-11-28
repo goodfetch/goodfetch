@@ -300,6 +300,12 @@ pub trait Gate: Send {
         0
     }
 
+    /// Every domain key currently known to this gate (waiting, in-flight, or
+    /// fenced). Empty by default.
+    fn known_keys(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// What changed since its last journal, to write into the run file, its
     /// moments as wall time read at `wall` when the monotonic clock read
     /// `now`.
@@ -660,6 +666,13 @@ impl Admission {
     #[must_use]
     pub fn in_flight(&self, key: &str) -> usize {
         self.gate.in_flight(key)
+    }
+
+    /// Every domain key currently known to the gate (waiting, in-flight, or
+    /// fenced).
+    #[must_use]
+    pub fn known_keys(&self) -> Vec<String> {
+        self.gate.known_keys()
     }
 
     /// Whether its rate cap holds at `now` the requests its gate would

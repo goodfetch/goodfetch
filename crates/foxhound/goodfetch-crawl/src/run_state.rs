@@ -665,6 +665,14 @@ impl RunState {
             .any(|planned| planned.leased.waiting.key == domain_key)
     }
 
+    /// Domain keys of all undrawn leased work items currently buffered in memory.
+    pub(crate) fn undrawn_domains(&self) -> Vec<String> {
+        self.undrawn
+            .iter()
+            .map(|planned| planned.leased.waiting.key.clone())
+            .collect()
+    }
+
     /// Removes all pending entries for `domain_key` from in-memory `kept`
     /// after `domain_key` has been handed off to another Partition (ADR 0054).
     pub(crate) fn remove_domain_pending(&mut self, domain_key: &str) {

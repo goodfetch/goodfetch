@@ -31,6 +31,10 @@ pub const INITIAL_CREDITS: u32 = 64;
 /// Maximum links per single peer-link forward batch.
 pub const MAX_BATCH_LINKS: usize = 64;
 
+/// Maximum pending links buffered per target Partition before applying
+/// backpressure (`STYLE.md` bounded queues).
+pub const MAX_PENDING_LINKS: usize = 4096;
+
 /// One discovered link forwarded from its discovering Partition to its owning
 /// Partition (ADR 0054).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,12 +120,14 @@ pub struct ForwardLinksResponse {
     pub current_map_epoch: u64,
 }
 
-/// Per-target credit window and outbound buffer for at-least-once forwarding
-/// (ADR 0024 and 0054).
+/// Per-target bounded credit window and outbound buffer for at-least-once
+/// forwarding (ADR 0024 and 0054, `STYLE.md`).
 #[derive(Clone, Debug)]
 pub struct CreditWindow {
     /// Available send credits granted by the receiving Partition.
     credits: u32,
+    /// Hard upper bound on buffered pending links for backpressure.
+    max_pending: usize,
     /// Pending outbound links awaiting credits or acknowledgement.
     pending: VecDeque<ForwardedLink>,
     /// Links currently in flight (awaiting ack; requeued on failure for
@@ -138,20 +144,57 @@ impl Default for CreditWindow {
 }
 
 impl CreditWindow {
-    /// Creates a new credit window with `initial_credits`.
+    /// Creates a new credit window with `initial_credits` and the default
+    /// [`MAX_PENDING_LINKS`] pending buffer cap.
     #[must_use]
     pub const fn new(initial_credits: u32) -> Self {
+        Self::with_capacity(initial_credits, MAX_PENDING_LINKS)
+    }
+
+    /// Creates a new credit window with `initial_credits` and an explicit
+    /// `max_pending` cap (at least 1).
+    #[must_use]
+    pub const fn with_capacity(initial_credits: u32, max_pending: usize) -> Self {
         Self {
             credits: initial_credits,
+            max_pending: if max_pending == 0 { 1 } else { max_pending },
             pending: VecDeque::new(),
             in_flight: Vec::new(),
             acked: 0,
         }
     }
 
-    /// Enqueues a link to send to this target Partition.
-    pub fn push(&mut self, link: ForwardedLink) {
+    /// Enqueues a link to send to this target Partition, returning `Err(link)`
+    /// if the bounded pending queue has reached its capacity so the caller can
+    /// apply backpressure.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(link)` when `self.pending.len() >= self.max_pending`.
+    pub fn push(&mut self, link: ForwardedLink) -> Result<(), ForwardedLink> {
+        if self.pending.len() >= self.max_pending {
+            return Err(link);
+        }
         self.pending.push_back(link);
+        Ok(())
+    }
+
+    /// Whether the pending buffer has reached its bounded capacity.
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        self.pending.len() >= self.max_pending
+    }
+
+    /// Current number of pending links buffered for this target.
+    #[must_use]
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Remaining capacity before the pending queue applies backpressure.
+    #[must_use]
+    pub fn available_capacity(&self) -> usize {
+        self.max_pending.saturating_sub(self.pending.len())
     }
 
     /// Returns whether there are links waiting to be sent or awaiting ack.
@@ -262,10 +305,13 @@ mod tests {
     /// Covers: story:3-117
     #[test]
     fn credit_window_enforces_backpressure_and_at_least_once_retry() {
-        let mut window = CreditWindow::new(2);
-        window.push(link("https://a.test/1", "a.test"));
-        window.push(link("https://a.test/2", "a.test"));
-        window.push(link("https://a.test/3", "a.test"));
+        let mut window = CreditWindow::with_capacity(2, 3);
+        window.push(link("https://a.test/1", "a.test")).unwrap();
+        window.push(link("https://a.test/2", "a.test")).unwrap();
+        window.push(link("https://a.test/3", "a.test")).unwrap();
+        // Pending queue cap applies backpressure once full.
+        assert!(window.is_full());
+        assert!(window.push(link("https://a.test/4", "a.test")).is_err());
 
         // Takes at most 2 (limited by credits).
         let first = window.take_batch().expect("first batch");

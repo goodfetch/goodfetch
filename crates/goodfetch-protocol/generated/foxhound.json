@@ -18620,18 +18620,6 @@
           },
           "type": "array"
         },
-        "partitions": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/Partitions"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "arrived_in": "0.1",
-          "description": "Partition count for a Partitioned crawl (ADR 0054, Foxhound only): a\npositive integer or `\"auto\"`. A Collie engine refuses it with\n`not_in_product` (ADRs 0087 and 0095)."
-        },
         "plan": {
           "arrived_in": "0.1",
           "description": "The Run's Plan file (ADR 0091), on the program's machine, relative\nto its working directory: an input of the Run, which a start that\nnames the Run again gives unchanged, else it fails with\n`run_conflict`.",
@@ -18718,14 +18706,6 @@
           "$ref": "#/$defs/Product",
           "arrived_in": "0.1",
           "description": "The Product it needs (ADR 0098): Collie until it uses an entry the\ncatalog marks Foxhound's, Foxhound from then on."
-        },
-        "partitions": {
-          "arrived_in": "0.1",
-          "description": "For a Partitioned crawl (ADR 0054), each Partition's Run ID and Group\nmember placement beside the Partitioned crawl ID; empty otherwise.",
-          "items": {
-            "$ref": "#/$defs/StartedPartition"
-          },
-          "type": "array"
         },
         "run_id": {
           "$ref": "#/$defs/RunId",

@@ -820,6 +820,13 @@ async fn handle_partition_command(
     command: PartitionCommand,
 ) -> bool {
     match command {
+        PartitionCommand::FenceDomains { domains, answer } => {
+            for d in &domains {
+                admission.fence_key(d);
+            }
+            let _ = answer.send(Ok(()));
+            false
+        }
         PartitionCommand::FenceAndDrain { domains, answer } => {
             for d in &domains {
                 admission.fence_key(d);
@@ -868,6 +875,19 @@ async fn handle_partition_command(
             }
             let _ = answer.send(Ok(()));
             true
+        }
+        PartitionCommand::SealAndListDomains { answer } => {
+            let result = match state.seal().await {
+                Ok(()) => state.stored().distinct_domains().await.map(|persisted| {
+                    let mut all: BTreeSet<String> = persisted.into_iter().collect();
+                    all.extend(admission.known_keys());
+                    all.extend(state.undrawn_domains());
+                    all.into_iter().collect()
+                }),
+                Err(error) => Err(error),
+            };
+            let _ = answer.send(result);
+            false
         }
     }
 }
@@ -1409,6 +1429,9 @@ async fn lease_to_servers(
                     started_at: run.identity.point_in_time(),
                 },
             );
+            if let Some(router) = pooled.state.stored().partition_router() {
+                router.on_start_fetch(&leased.waiting.key);
+            }
             pages.start(Box::new(Start {
                 server: (place, server.context.clone()),
                 leased: (leased, (session, in_browser), leased_count(&run.identity)),
@@ -1706,6 +1729,11 @@ async fn completed(
         keyed.extend(state.added(outcome.keyed, outcome.commits));
         again.push(outcome.again);
         state.changed(outcome.changed);
+    }
+    if let Some(router) = state.stored().partition_router() {
+        for settling in &settlings {
+            router.on_finish_fetch(&settling.waiting.key);
+        }
     }
     let ended = settlings
         .iter()

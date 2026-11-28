@@ -53,6 +53,15 @@ pub const PEER_ACTIVATE_DOMAIN: &str = "partition.activate_domain";
 /// under a higher `partition_map_epoch` and return the current map.
 pub const PEER_REMOVE_MEMBER_MAP: &str = "partition.remove_member_map";
 
+/// Peer extension method querying a Partition for all distinct domain keys it
+/// has discovered (after sealing its open Run-state batch, ADRs 0054 and 0142).
+pub const PEER_LIST_DOMAINS: &str = "partition.list_domains";
+
+/// Peer extension method archiving a departing Partition's final `RunReport`,
+/// `RunUsage`, and committed `DatasetRecord`s on the Lead Daemon before
+/// removal (ADR 0054).
+pub const PEER_ARCHIVE_PARTITION: &str = "partition.archive_partition";
+
 /// Serializable representation of a Wall allowance [`RefetchStopped`] entry
 /// moved with its domain key during Partition handoff or `runs adopt`
 /// (ADRs 0052 and 0054).
@@ -229,6 +238,14 @@ pub struct RemoveMemberMapRequest {
     pub crawl_id: RunId,
     /// Removed Group member name.
     pub member: String,
+    /// Pre-computed `member -> incoming domains` map to fence on new owners
+    /// when Lead broadcasts `partition.publish_map` (ADR 0054).
+    #[serde(default)]
+    pub hold_by_member: BTreeMap<String, Vec<String>>,
+    /// All moving domain keys known to the departing Partition so Lead can
+    /// also compute fences from its authoritative map.
+    #[serde(default)]
+    pub moving_domains: Vec<String>,
 }
 
 /// Response for `partition.remove_member_map`.
@@ -236,6 +253,32 @@ pub struct RemoveMemberMapRequest {
 pub struct RemoveMemberMapResponse {
     /// Current [`PartitionMap`] without the removed member.
     pub map: PartitionMap,
+}
+
+/// Payload for `partition.list_domains`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ListDomainsRequest {
+    /// Partitioned crawl ID.
+    pub crawl_id: RunId,
+    /// Target Partition Run ID to seal and enumerate.
+    pub run_id: RunId,
+}
+
+/// Response for `partition.list_domains`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ListDomainsResponse {
+    /// Distinct domain keys currently held in memory or persisted on the
+    /// Partition after sealing its open Run-state batch.
+    pub domains: Vec<String>,
+}
+
+/// Payload for `partition.archive_partition`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ArchivePartitionRequest {
+    /// Partitioned crawl ID.
+    pub crawl_id: RunId,
+    /// Archived final outputs of the departing Partition.
+    pub archived: crate::store::ArchivedPartition,
 }
 
 /// Emits an `assign_initial` transition for `PartitionHandoff.tla`.
@@ -648,10 +691,11 @@ pub fn read_kept_partition_for_adopt(
 fn read_kept_domain_snapshot(conn: &Connection, domain_key: String) -> DomainHandoffSnapshot {
     let mut pending = Vec::new();
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT id, url, method, body, label, depth, priority, forefront
-         FROM work_items
-         WHERE domain_key = ?1 AND status IN ('pending', 'leased')
-         ORDER BY position",
+        "SELECT w.id, w.url, w.method, w.body, w.label, w.depth, w.priority, w.forefront,
+                (SELECT v.identity FROM visited AS v WHERE v.crawl_request = w.id LIMIT 1)
+         FROM work_items AS w
+         WHERE w.domain_key = ?1 AND w.status IN ('pending', 'leased')
+         ORDER BY w.position",
     ) && let Ok(rows) = stmt.query_map([domain_key.as_str()], |row| {
         Ok((
             row.get::<_, String>(0)?,
@@ -662,21 +706,37 @@ fn read_kept_domain_snapshot(conn: &Connection, domain_key: String) -> DomainHan
             row.get::<_, i64>(5)?,
             row.get::<_, i64>(6)?,
             row.get::<_, Option<i64>>(7)?,
+            row.get::<_, Option<String>>(8)?,
         ))
     }) {
-        for (id, url, method_str, body_bytes, label, depth, priority, forefront) in rows.flatten() {
+        for (
+            id,
+            url,
+            method_str,
+            body_bytes,
+            label,
+            depth,
+            priority,
+            forefront,
+            visited_identity,
+        ) in rows.flatten()
+        {
             let payload = goodfetch_frontier::payload::of_request(conn, &id)
                 .ok()
                 .flatten();
             let method = HttpMethod::parse(&method_str).unwrap_or_else(|_| HttpMethod::get());
             let body = body_bytes.map(HttpBody::new);
+            let key = visited_identity
+                .as_deref()
+                .and_then(goodfetch_frontier::declared_key_of)
+                .map(str::to_owned);
             pending.push(DomainHandoffItem {
                 url,
                 label,
                 payload,
                 method,
                 body,
-                key: None,
+                key,
                 priority,
                 forefront: forefront.is_some(),
                 depth: u32::try_from(depth).unwrap_or(0),
@@ -763,12 +823,19 @@ impl RunAdoptHook for PartitionAdoptHook {
                 });
             }
             let departed = from_member.unwrap_or_else(|| export.departed_member.clone());
+            let moving_domains: Vec<String> = export
+                .snapshots
+                .iter()
+                .map(|s| s.domain_key.clone())
+                .collect();
             let map_resp_raw = peer
                 .call_lead_extension(
                     PEER_REMOVE_MEMBER_MAP.to_owned(),
                     serde_json::to_value(RemoveMemberMapRequest {
                         crawl_id: export.crawl_id.clone(),
                         member: departed.clone(),
+                        hold_by_member: BTreeMap::new(),
+                        moving_domains,
                     })
                     .expect("invariant: RemoveMemberMapRequest encodes"),
                 )
@@ -787,6 +854,14 @@ impl RunAdoptHook for PartitionAdoptHook {
                 let domain_key = snapshot.domain_key.clone();
                 let owner = map_resp.map.owner_of(&domain_key).clone();
                 let stops = export.refetch_stops.remove(&domain_key).unwrap_or_default();
+                // Align with `PartitionHandoff.tla` (`AdoptHandoff` requires
+                // `handoffState[d] \in {"fenced", "drained"}`).
+                trace_fence_domain(
+                    &domain_key,
+                    &departed,
+                    &owner.member,
+                    map_resp.map.map_epoch,
+                );
                 let req = HandoffDomainRequest {
                     crawl_id: export.crawl_id.clone(),
                     from_partition: export.partition_index,

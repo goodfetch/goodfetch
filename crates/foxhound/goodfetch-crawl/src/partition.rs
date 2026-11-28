@@ -108,6 +108,18 @@ pub trait PartitionRouter: Send + Sync + fmt::Debug {
     /// Hands a batch of remote items discovered in one admission step to the
     /// Partition's credit-based peer-link forwarder.
     fn forward(&self, items: Vec<ForwardedItem>);
+
+    /// Notifies the coordinator that this Partition started a live fetch on
+    /// `domain_key` (used to emit `goodfetch::partition` `start_fetch` traces).
+    fn on_start_fetch(&self, domain_key: &str) {
+        let _ = domain_key;
+    }
+
+    /// Notifies the coordinator that this Partition finished a live fetch on
+    /// `domain_key` (used to emit `goodfetch::partition` `finish_fetch` traces).
+    fn on_finish_fetch(&self, domain_key: &str) {
+        let _ = domain_key;
+    }
 }
 
 /// Optional hook run inside a Partition Run's initial SQLite transaction to

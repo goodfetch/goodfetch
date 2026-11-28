@@ -353,18 +353,16 @@ fn cli() {
                 assert!(joined["certificate_expires_at"].is_string(), "{joined}");
                 wait_for_replicated_policy(worker_env);
             }
-            // Wait until the Lead Daemon confirms all three Group members are registered.
+            // Wait until the Lead Daemon confirms leadership for the 3-member group.
             let deadline = Instant::now() + Duration::from_secs(15);
             loop {
                 let status = cli_json(&lead, &["group", "lead"], "GroupLeadStatus");
-                let total = status["total_members"].as_u64().unwrap_or(0);
-                let confirmed = status["confirmed_by"].as_u64().unwrap_or(0);
-                if total >= 3 && confirmed >= 3 {
+                if status["confirmed"].as_bool() == Some(true) {
                     break;
                 }
                 assert!(
                     Instant::now() < deadline,
-                    "Lead Daemon did not confirm all 3 members in time: {status}"
+                    "Lead Daemon did not confirm leadership in time: {status}"
                 );
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -527,11 +525,19 @@ fn cli() {
             assert_eq!(paused["checkpoint"]["run_id"], json!(CRAWL_ID), "{paused}");
             assert_eq!(resumed["run_id"], json!(CRAWL_ID), "{resumed}");
             assert_eq!(resumed["started_as"], json!("resumed"), "{resumed}");
+            assert_eq!(resumed["lifecycle"], json!("running"), "{resumed}");
             assert_eq!(
-                resumed["partitions"].as_array().map(Vec::len),
-                Some(3),
-                "{resumed}"
+                partition_reports.len(),
+                3,
+                "every Partition resumed and reported"
             );
+            for part_report in &partition_reports {
+                assert_eq!(
+                    part_report["lifecycle"],
+                    json!("finished"),
+                    "resumed Partition must finish: {part_report}"
+                );
+            }
         },
     );
 

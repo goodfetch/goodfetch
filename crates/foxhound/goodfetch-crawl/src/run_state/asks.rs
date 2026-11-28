@@ -106,6 +106,12 @@ pub(crate) enum Message {
 /// Partition handoff commands executed directly by the delivery loop that owns
 /// the crawl's Run state and Admission gate (ADR 0054 and ADR 0142).
 pub(crate) enum PartitionCommand {
+    /// Synchronously fences `domains` in the Admission gate so no new fetch
+    /// can start for them (ADR 0054).
+    FenceDomains {
+        domains: Vec<String>,
+        answer: oneshot::Sender<Result<(), StateError>>,
+    },
     /// Stops admitting `domains`, waits for their in-flight requests to end,
     /// seals the open Run-state batch, extracts pending URLs, seen
     /// fingerprints, and per-domain state, and removes them from this
@@ -132,6 +138,13 @@ pub(crate) enum PartitionCommand {
     Unfence {
         domains: Vec<String>,
         answer: oneshot::Sender<Result<(), StateError>>,
+    },
+    /// Seals the open Run-state batch and lists every distinct domain key known
+    /// in memory (`Admission`, undrawn items) or in `run.sqlite` (`work_items`,
+    /// `partition_domain_state`) so membership changes never miss dynamically
+    /// discovered or unsealed domains (ADRs 0054 and 0142).
+    SealAndListDomains {
+        answer: oneshot::Sender<Result<Vec<String>, StateError>>,
     },
 }
 
@@ -428,6 +441,20 @@ impl Asking {
             .map_err(StateError::run_file)
     }
 
+    /// Synchronously fences `domains` in the Admission gate so no new fetch can
+    /// start for them while in-flight fetches drain (ADR 0054).
+    pub(crate) async fn fence_domains(&self, domains: Vec<String>) -> Result<(), StateError> {
+        let (answer, answered) = oneshot::channel();
+        self.mailbox
+            .send(Message::Partition(PartitionCommand::FenceDomains {
+                domains,
+                answer,
+            }))
+            .await
+            .map_err(|_| StateError::Closed)?;
+        answered.await.map_err(|_| StateError::Closed)?
+    }
+
     /// Fences `domains`, waits for in-flight requests to end, seals the open
     /// Run-state batch, extracts pending URLs, seen fingerprints and
     /// per-domain state, and removes them from this Partition (ADR 0054).
@@ -487,6 +514,19 @@ impl Asking {
         self.mailbox
             .send(Message::Partition(PartitionCommand::Unfence {
                 domains,
+                answer,
+            }))
+            .await
+            .map_err(|_| StateError::Closed)?;
+        answered.await.map_err(|_| StateError::Closed)?
+    }
+
+    /// Seals the open Run-state batch and enumerates all distinct domains
+    /// currently held in memory or persisted in `run.sqlite` (ADRs 0054 and 0142).
+    pub(crate) async fn seal_and_list_domains(&self) -> Result<Vec<String>, StateError> {
+        let (answer, answered) = oneshot::channel();
+        self.mailbox
+            .send(Message::Partition(PartitionCommand::SealAndListDomains {
                 answer,
             }))
             .await

@@ -1269,7 +1269,8 @@ impl Composition {
     }
 
     /// All peer-link extension handlers registered across contributions.
-    pub(crate) fn peer_extensions(&self) -> BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>> {
+    #[must_use]
+    pub fn peer_extensions(&self) -> BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>> {
         self.contributions
             .iter()
             .flat_map(|contribution| &contribution.peer_extensions)
@@ -1278,7 +1279,8 @@ impl Composition {
     }
 
     /// All Daemon group membership hooks registered across contributions.
-    pub(crate) fn group_membership_hooks(&self) -> Arc<[Arc<dyn GroupMembershipHook>]> {
+    #[must_use]
+    pub fn group_membership_hooks(&self) -> Arc<[Arc<dyn GroupMembershipHook>]> {
         self.contributions
             .iter()
             .flat_map(|contribution| contribution.group_membership_hooks.iter().cloned())
@@ -1286,7 +1288,8 @@ impl Composition {
     }
 
     /// All `runs adopt` hooks registered across contributions.
-    pub(crate) fn run_adopt_hooks(&self) -> Arc<[Arc<dyn RunAdoptHook>]> {
+    #[must_use]
+    pub fn run_adopt_hooks(&self) -> Arc<[Arc<dyn RunAdoptHook>]> {
         self.contributions
             .iter()
             .flat_map(|contribution| contribution.run_adopt_hooks.iter().cloned())

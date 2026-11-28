@@ -23,7 +23,11 @@ tracing.workspace = true
 goodfetch-workspace-hack.workspace = true
 
 [dev-dependencies]
+goodfetch-fetch-tier.workspace = true
+goodfetch-memory-site.workspace = true
+goodfetch-session-pool.workspace = true
 goodfetch-simulation.workspace = true
+goodfetch-sink.workspace = true
 goodfetch-test-support.workspace = true
 proptest.workspace = true
 proptest-state-machine.workspace = true

@@ -195,6 +195,7 @@ mod operator_policy;
 mod outcomes;
 mod pacing;
 mod partition_handoff;
+mod partitioned_crawl;
 mod path_budgets;
 mod payload;
 mod personal_data;

@@ -119,7 +119,9 @@ impl Peering {
         }
         let remaining_now = self.clock.now();
         let effects_by = remaining_now + (deadline.saturating_duration_since(remaining_now) / 2);
-        let draining = runs.drain(effects_by).await;
+        let draining = runs
+            .drain_excluding(effects_by, skip_checkpoint_handoff.clone())
+            .await;
         tokio::select! {
             () = draining.ended() => {}
             () = self.clock.sleep_until(deadline) => {

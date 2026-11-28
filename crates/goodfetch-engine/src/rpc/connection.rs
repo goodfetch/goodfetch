@@ -1587,8 +1587,29 @@ impl Session<'_> {
         handler: &Handler,
         params: Option<&str>,
     ) -> Result<(), (RequestId, CallError)> {
-        let token = self.owner.token().child_token();
         let operation = handler.operation();
+        // Raw-wire Collie refusal for Foxhound-only `partitions` on `run.start`
+        // (ADRs 0054, 0087 and 0095): `RunStartParams` carries no `partitions`
+        // field so Collie's catalog, CLI, MCP, and SDKs stay clean.
+        if operation.name == "run.start"
+            && !self.dispatch.identity.product.contains(Product::Foxhound)
+            && has_partitions_param(params)
+        {
+            return Err((
+                id,
+                not_in_product(
+                    &self.dispatch.identity,
+                    Requested::Name("partitions"),
+                    Product::Foxhound,
+                    self.connection
+                        .behind_gateway
+                        .get()
+                        .copied()
+                        .unwrap_or(false),
+                ),
+            ));
+        }
+        let token = self.owner.token().child_token();
         let credits = handler.streams().then(Credits::new);
         // Only a call that streams or takes input notifies its Client: any
         // other, most calls, makes no notifier and carries no channels (E1,

@@ -294,6 +294,15 @@ impl Invariants {
         Ok(())
     }
 
+    /// Evicts deleted pending `identities` from the Frontier's in-memory
+    /// [`UnwrittenVisits`] after a Partition handoff removes their domain's
+    /// pending rows from SQLite (ADR 0054).
+    pub fn forget_visited(&self, identities: &[String]) {
+        if let Some(unwritten) = self.unwritten() {
+            unwritten.forget_visited(identities);
+        }
+    }
+
     /// The first path budget whose pattern the path and query of `url`
     /// match: the one that counts it.
     pub(crate) fn budget_of(&self, url: &Url) -> Option<&PathBudget> {

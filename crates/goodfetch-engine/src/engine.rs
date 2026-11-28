@@ -105,6 +105,7 @@ pub struct Engine {
     driver_slot: DriverSlot,
     drain_grace: Duration,
     daemon_reach: Option<Arc<dyn DaemonReach>>,
+    initial_group_peer: Option<Arc<dyn crate::engine_context::GroupPeer>>,
 }
 
 /// What an engine runs on, which `main` builds once (the system versions)
@@ -175,7 +176,16 @@ impl Engine {
             driver_slot: DriverSlot::default(),
             drain_grace: get_or_default(None, &DRAIN_GRACE),
             daemon_reach: None,
+            initial_group_peer: None,
         })
+    }
+
+    /// Attaches a pre-configured [`GroupPeer`] to the engine context on start
+    /// (for simulated or embedded Daemon group transports, ADRs 0054 and 0060).
+    #[must_use]
+    pub fn with_group_peer(mut self, peer: Arc<dyn crate::engine_context::GroupPeer>) -> Self {
+        self.initial_group_peer = Some(peer);
+        self
     }
 
     /// The same, recording the runtime's metrics on `metrics` (ADR 0050).
@@ -734,6 +744,9 @@ impl Engine {
                 secrets.with_configured(*provider, Arc::clone(factory))
             });
         self.driver_slot.fill(&secrets);
+        if let Some(peer) = &self.initial_group_peer {
+            context.set_group_peer(Some(Arc::clone(peer)));
+        }
         (context, secrets)
     }
 

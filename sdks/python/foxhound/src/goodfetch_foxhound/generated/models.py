@@ -24,7 +24,6 @@ from goodfetch_collie_client.generated.models import (
     PageField,
     PageId,
     PageResponse,
-    Partitions,
     PlanReport,
     PluginRun,
     Product,
@@ -46,7 +45,6 @@ from goodfetch_collie_client.generated.models import (
     SettingLimit,
     SettingsLayer,
     StartedAs,
-    StartedPartition,
     StopReason,
     Tags,
     UncertainEffect,
@@ -116,6 +114,16 @@ class AttemptError(BaseModel):
     """
     message: str
     """What it said."""
+
+
+class AutoPartitions(StrEnum):
+    """
+    The `"auto"` value of `partitions` (ADR 0054): one Partition per eligible
+    Group member.
+    """
+
+    auto = "auto"
+    """One Partition per eligible Group member."""
 
 
 class CertificateExceptionKind(StrEnum):
@@ -1366,6 +1374,19 @@ class OutcomesAfter(RootModel[OutcomesAfter1 | Now]):
     """Where `run.outcomes` starts: after a position, or from the next commit."""
 
 
+class Partitions1(RootModel[int]):
+    root: Annotated[int, Field(ge=1)]
+    """A fixed count of Partitions (at least 1)."""
+
+
+class Partitions(RootModel[Partitions1 | AutoPartitions]):
+    root: Partitions1 | AutoPartitions
+    """
+    How many Partitions a Partitioned crawl runs as (ADR 0054): a positive
+    integer count or `"auto"` for one per eligible Group member.
+    """
+
+
 class PayloadIssue(BaseModel):
     """One way a Payload does not fit its Label's JSON Schema."""
 
@@ -2416,6 +2437,24 @@ class StagingFullDetails(BaseModel):
     """The setting's name, `crawl.max_staged_enqueues`."""
     max: Annotated[int, Field(ge=0)]
     """How many admissions it lets one attempt stage."""
+
+
+class StartedPartition(BaseModel):
+    """
+    One Partition of a started Partitioned crawl (ADR 0054): its index, its
+    own Run ID, and the Group member it was placed on.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    member: str
+    """The Group member this Partition was placed on."""
+    partition: Annotated[int, Field(ge=0)]
+    """Zero-based Partition index."""
+    run_id: RunId
+    """The Partition's Run ID."""
 
 
 class TierChosen(StrEnum):

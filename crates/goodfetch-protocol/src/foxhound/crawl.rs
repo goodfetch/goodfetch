@@ -30,10 +30,56 @@ use crate::foxhound::report::CrawlRunReport;
 use crate::foxhound::session_pool::ServingSession;
 use crate::page::read::PageField;
 use crate::page::{FormatsRequest, PageId, PageResponse};
-use crate::run::{Partitions, RUN_ID_PATTERN, RunId, RunLimit, RunParams, RunStarted, Tags};
+use crate::run::{RUN_ID_PATTERN, RunId, RunLimit, RunParams, RunStarted, Tags};
 use crate::settings::ProjectSettings;
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
+
+/// The `"auto"` value of `partitions` (ADR 0054): one Partition per eligible
+/// Group member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoPartitions {
+    /// One Partition per eligible Group member.
+    Auto,
+}
+
+/// How many Partitions a Partitioned crawl runs as (ADR 0054): a positive
+/// integer count or `"auto"` for one per eligible Group member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum Partitions {
+    /// A fixed count of Partitions (at least 1).
+    Count(std::num::NonZeroU32),
+    /// One Partition per eligible Group member.
+    Auto(AutoPartitions),
+}
+
+impl Partitions {
+    /// Whether this asks for more than one Partition (`Count(> 1)` or `Auto`).
+    #[must_use]
+    pub const fn is_multi(self) -> bool {
+        match self {
+            Self::Count(n) => n.get() > 1,
+            Self::Auto(_) => true,
+        }
+    }
+}
+
+/// One Partition of a started Partitioned crawl (ADR 0054): its index, its
+/// own Run ID, and the Group member it was placed on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StartedPartition {
+    /// Zero-based Partition index.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub partition: u32,
+    /// The Partition's Run ID.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub run_id: RunId,
+    /// The Group member this Partition was placed on.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub member: String,
+}
 
 /// What a crawl starts from (ADR 0093): a request, or a sitemap seed, which
 /// seeds the entries of a site's sitemaps.
@@ -591,6 +637,11 @@ pub struct CrawlStarted {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub seeds: Vec<Enqueued>,
+    /// For a Partitioned crawl (ADR 0054), each Partition's Run ID and Group
+    /// member placement beside the Partitioned crawl ID; empty otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub partitions: Vec<StartedPartition>,
 }
 
 /// `crawl.start`.

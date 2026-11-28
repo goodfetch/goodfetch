@@ -1147,34 +1147,6 @@ fn key_mismatch(run_id: RunId, reference: &SecretReference, wrapped_by: String) 
     )
 }
 
-fn check_run_start_partitions(
-    partitions: Option<goodfetch_protocol::run::Partitions>,
-    context: &CallContext,
-) -> Result<(), CallError> {
-    let Some(partitions) = partitions else {
-        return Ok(());
-    };
-    if !context.identity().product.contains(Product::Foxhound) {
-        let (message, details) = context.identity().not_in_product(
-            crate::product::Requested::Name("partitions"),
-            Product::Foxhound,
-            context.behind_gateway(),
-        );
-        return Err(CallError::new(
-            &goodfetch_protocol::connection::NOT_IN_PRODUCT,
-            message,
-            &details,
-        ));
-    }
-    if partitions.is_multi() {
-        return Err(CallError::protocol(
-            ProtocolFailure::InvalidParams,
-            "Multi-partition runs require `crawl.start` rather than `run.start`.",
-        ));
-    }
-    Ok(())
-}
-
 /// Where run-layer values from `surface` come from (ADR 0083; issue 1403):
 /// an Integration reaching the HTTP listener supplies values from its form;
 /// every other surface supplies values from its `settings` option.
@@ -1194,7 +1166,6 @@ pub(crate) fn run_origin(surface: goodfetch_protocol::connection::Surface) -> Ru
 }
 
 async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarted, CallError> {
-    check_run_start_partitions(params.partitions, &context)?;
     let run_id = run_id(params.run_id.as_deref())?;
     client_tags(&params.tags)?;
     // A `timeout` of 0 is refused before any Run starts; one given is the
@@ -1263,7 +1234,6 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
                 started_as: StartedAs::New,
                 lifecycle: goodfetch_protocol::run::Lifecycle::Running,
                 needs: Product::Collie,
-                partitions: Vec::new(),
             }
         }
         // The resumed Run counts its timeout on a fresh clock (ADR 0102).
@@ -1658,7 +1628,6 @@ pub async fn resume_run(
                 started_as: StartedAs::Resumed,
                 lifecycle: Lifecycle::Running,
                 needs,
-                partitions: Vec::new(),
             };
             if let Some(driver) = context.driver(kind) {
                 identity.spawn(driver(*run.clone(), context.clone(), settings));
@@ -1676,7 +1645,6 @@ pub async fn resume_run(
             started_as: StartedAs::Ended,
             lifecycle,
             needs,
-            partitions: Vec::new(),
         }),
     }
 }

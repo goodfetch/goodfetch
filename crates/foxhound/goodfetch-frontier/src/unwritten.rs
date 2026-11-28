@@ -732,6 +732,22 @@ impl UnwrittenVisits {
         }
         holding.held.report();
     }
+
+    /// Evicts `identities` (pending visits removed when their domain was handed
+    /// off to another Partition, ADR 0054) from memory so returning domains are
+    /// not falsely deduplicated against deleted pending rows.
+    pub fn forget_visited(&self, identities: &[String]) {
+        if identities.is_empty() {
+            return;
+        }
+        let mut holding = self.lock();
+        for identity in identities {
+            if let Some(id) = holding.held.entries.find(Space::Visited, identity.as_str()) {
+                holding.held.entries.remove(id);
+            }
+        }
+        holding.held.report();
+    }
 }
 
 impl WriteWatch for UnwrittenVisits {

@@ -2386,18 +2386,41 @@ fn has_partition_domain_state_table(connection: &Connection) -> rusqlite::Result
 /// Must run after the crawl's open Run-state batch has been sealed (ADR 0142).
 pub(crate) fn export_and_remove_domains(
     connection: &Connection,
+    invariants: &Invariants,
     domains: &[String],
 ) -> rusqlite::Result<Vec<crate::partition::DomainHandoffSnapshot>> {
     let has_state_table = has_partition_domain_state_table(connection)?;
     let mut snapshots = Vec::with_capacity(domains.len());
     for domain_key in domains {
-        snapshots.push(export_and_remove_one_domain(
-            connection,
-            domain_key,
-            has_state_table,
-        )?);
+        let (snapshot, deleted_pending_visits) =
+            export_and_remove_one_domain(connection, domain_key, has_state_table)?;
+        invariants
+            .frontier()
+            .forget_visited(&deleted_pending_visits);
+        snapshots.push(snapshot);
     }
     Ok(snapshots)
+}
+
+/// Lists every distinct domain key currently stored in `work_items` or
+/// `partition_domain_state` (after the open Run-state batch has been sealed,
+/// ADR 0054 and ADR 0142).
+pub(crate) fn distinct_domains(connection: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut domains: BTreeSet<String> = connection
+        .prepare_cached(
+            "SELECT DISTINCT domain_key FROM work_items
+             WHERE domain_key IS NOT NULL AND domain_key <> ''",
+        )?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+    if has_partition_domain_state_table(connection)? {
+        let state_domains = connection
+            .prepare_cached("SELECT DISTINCT domain_key FROM partition_domain_state")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        domains.extend(state_domains);
+    }
+    Ok(domains.into_iter().collect())
 }
 
 struct PendingHandoffRow {
@@ -2409,19 +2432,21 @@ struct PendingHandoffRow {
     depth: i64,
     priority: i64,
     forefront: Option<i64>,
+    visited_identity: Option<String>,
 }
 
 fn export_and_remove_one_domain(
     connection: &Connection,
     domain_key: &str,
     has_state_table: bool,
-) -> rusqlite::Result<crate::partition::DomainHandoffSnapshot> {
+) -> rusqlite::Result<(crate::partition::DomainHandoffSnapshot, Vec<String>)> {
     let pending_rows: Vec<PendingHandoffRow> = connection
         .prepare_cached(
-            "SELECT id, url, method, body, label, depth, priority, forefront
-             FROM work_items
-             WHERE domain_key = ?1 AND status = 'pending'
-             ORDER BY position",
+            "SELECT w.id, w.url, w.method, w.body, w.label, w.depth, w.priority, w.forefront,
+                    (SELECT v.identity FROM visited AS v WHERE v.crawl_request = w.id LIMIT 1)
+             FROM work_items AS w
+             WHERE w.domain_key = ?1 AND w.status = 'pending'
+             ORDER BY w.position",
         )?
         .query_map([domain_key], |row| {
             Ok(PendingHandoffRow {
@@ -2433,6 +2458,7 @@ fn export_and_remove_one_domain(
                 depth: row.get(5)?,
                 priority: row.get(6)?,
                 forefront: row.get(7)?,
+                visited_identity: row.get(8)?,
             })
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2442,13 +2468,18 @@ fn export_and_remove_one_domain(
         let payload_val = payload::of_request(connection, &row.id)?;
         let method = HttpMethod::parse(&row.method).unwrap_or_else(|_| HttpMethod::get());
         let body = row.body.map(HttpBody::new);
+        let key = row
+            .visited_identity
+            .as_deref()
+            .and_then(goodfetch_frontier::declared_key_of)
+            .map(str::to_owned);
         pending.push(crate::partition::DomainHandoffItem {
             url: row.url,
             label: row.label,
             payload: payload_val,
             method,
             body,
-            key: None,
+            key,
             priority: row.priority,
             forefront: row.forefront.is_some(),
             depth: u32::try_from(row.depth).unwrap_or(0),
@@ -2458,14 +2489,17 @@ fn export_and_remove_one_domain(
 
     let seen = collect_domain_seen_fingerprints(connection, domain_key)?;
     let domain_state = take_domain_attached_state(connection, domain_key, has_state_table)?;
-    remove_domain_pending_and_counts(connection, domain_key)?;
+    let deleted_pending_visits = remove_domain_pending_and_counts(connection, domain_key)?;
 
-    Ok(crate::partition::DomainHandoffSnapshot {
-        domain_key: domain_key.to_owned(),
-        pending,
-        seen_fingerprints: seen.into_iter().collect(),
-        domain_state,
-    })
+    Ok((
+        crate::partition::DomainHandoffSnapshot {
+            domain_key: domain_key.to_owned(),
+            pending,
+            seen_fingerprints: seen.into_iter().collect(),
+            domain_state,
+        },
+        deleted_pending_visits,
+    ))
 }
 
 fn collect_domain_seen_fingerprints(
@@ -2522,7 +2556,15 @@ fn take_domain_attached_state(
 fn remove_domain_pending_and_counts(
     connection: &Connection,
     domain_key: &str,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<Vec<String>> {
+    let deleted_pending_visits: Vec<String> = connection
+        .prepare_cached(
+            "SELECT identity FROM visited WHERE crawl_request IN (
+                SELECT id FROM work_items WHERE domain_key = ?1 AND status = 'pending'
+             )",
+        )?
+        .query_map([domain_key], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     connection
         .prepare_cached(
             "DELETE FROM visited WHERE crawl_request IN (
@@ -2541,37 +2583,41 @@ fn remove_domain_pending_and_counts(
         .prepare_cached("DELETE FROM work_items WHERE domain_key = ?1 AND status = 'pending'")?
         .execute([domain_key])?;
 
-    let decrement_rows: Vec<(String, String, i64)> = connection
+    let outcome_rows: Vec<String> = connection
         .prepare_cached(
-            "SELECT o.kind,
-                    COALESCE(w.error_code, ''),
-                    COUNT(*)
+            "SELECT o.outcome
              FROM work_items AS w
              INNER JOIN outcomes AS o ON o.work_item = w.id
              WHERE w.domain_key = ?1
                AND w.status IN ('failed', 'skipped', 'blocked')
                AND o.position = (
                    SELECT MAX(o2.position) FROM outcomes AS o2 WHERE o2.work_item = w.id
-               )
-             GROUP BY o.kind, COALESCE(w.error_code, '')",
+               )",
         )?
-        .query_map([domain_key], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })?
+        .query_map([domain_key], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for (kind, name, count) in decrement_rows {
+    let mut decrements: BTreeMap<(String, String), i64> = BTreeMap::new();
+    for raw in outcome_rows {
+        if let Ok(outcome) = serde_json::from_str::<CrawlRequestOutcome>(&raw) {
+            let (kind, name) = counted_as(&outcome.ending);
+            *decrements
+                .entry((kind.as_str().to_owned(), name))
+                .or_insert(0) += 1;
+        }
+    }
+    for ((kind, name), count) in decrements {
         connection
             .prepare_cached(
                 "UPDATE request_counts
                  SET count = MAX(0, count - ?1)
-                 WHERE kind = ?2 AND (name = ?3 OR ?3 = '')",
+                 WHERE kind = ?2 AND name = ?3",
             )?
             .execute((count, kind.as_str(), name.as_str()))?;
     }
     connection
         .prepare_cached("DELETE FROM request_counts WHERE count <= 0")?
         .execute([])?;
-    Ok(())
+    Ok(deleted_pending_visits)
 }
 
 /// Installs one handed-off domain's seen fingerprints, pending work items, and
@@ -2604,26 +2650,21 @@ pub(crate) fn install_domain_handoff(
         let Ok(parsed_url) = Url::parse(&item.url) else {
             continue;
         };
-        let identity_key = format!("{} {}", item.method.as_str(), parsed_url.as_str());
+        let identity_key = goodfetch_frontier::canonical_identity(
+            &parsed_url,
+            goodfetch_frontier::Declared {
+                method: &item.method,
+                body: item.body.as_ref().map(HttpBody::bytes),
+                key: item.key.as_deref(),
+                keeps_fragment: invariants.keeps_fragment(&item.label),
+            },
+        );
         let already_visited: bool = connection
             .prepare_cached("SELECT 1 FROM visited WHERE identity = ?1 LIMIT 1")?
             .query_row([identity_key.as_str()], |_| Ok(()))
             .optional()?
             .is_some();
         if already_visited {
-            continue;
-        }
-        let already_pending: bool = connection
-            .prepare_cached(
-                "SELECT 1 FROM work_items WHERE url = ?1 AND method = ?2 AND label = ?3 LIMIT 1",
-            )?
-            .query_row(
-                (item.url.as_str(), item.method.as_str(), item.label.as_str()),
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
-        if already_pending {
             continue;
         }
         let payload_checked = item

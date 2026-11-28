@@ -64,7 +64,7 @@
 //! the registry, through [`Runs`], for anything else.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -1287,11 +1287,17 @@ enum Cause {
 }
 
 /// Why the engine drains.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum DrainCause {
     /// A drain was asked for: each Run waits for its declared Effects'
-    /// bodies whose owners still hold, never past `effects_by`.
-    Asked { effects_by: Instant },
+    /// bodies whose owners still hold, never past `effects_by`. Runs in
+    /// `exclude` (e.g. emptied Partition Runs finishing naturally after a
+    /// fenced domain handoff, ADR 0054) are waited for without sending
+    /// `StopReason::Drain`.
+    Asked {
+        effects_by: Instant,
+        exclude: BTreeSet<RunId>,
+    },
     /// A part every Run shares panicked (ADR 0148): each Run stops at
     /// once, its report carrying the warning `engine_panicked`.
     Panic,
@@ -3195,7 +3201,28 @@ impl Runs {
     /// Dropping the future after it was sent still drains: the Runs stop,
     /// and only the answer is lost.
     pub(crate) async fn drain(&self, effects_by: Instant) -> Draining {
-        self.drain_for(DrainCause::Asked { effects_by }).await
+        self.drain_excluding(effects_by, BTreeSet::new()).await
+    }
+
+    /// Drains the engine as [`Runs::drain`] does, except that Runs in
+    /// `exclude` are awaited until they end naturally without receiving
+    /// `StopReason::Drain` (used on removal drain after a Partitioned crawl
+    /// hands off all its domains so the emptied Partition reaches
+    /// `Lifecycle::Finished`, ADR 0054).
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`Runs::drain`]'s.
+    pub(crate) async fn drain_excluding(
+        &self,
+        effects_by: Instant,
+        exclude: BTreeSet<RunId>,
+    ) -> Draining {
+        self.drain_for(DrainCause::Asked {
+            effects_by,
+            exclude,
+        })
+        .await
     }
 
     /// Drains the engine as [`Runs::drain`] does, because a part every Run
@@ -4150,8 +4177,19 @@ impl Registry {
         let ids: Vec<RunId> = self.live.keys().cloned().collect();
         let mut reports = Vec::new();
         for run_id in ids {
-            let effects_by = match cause {
-                DrainCause::Asked { effects_by } => Some(effects_by),
+            let effects_by = match &cause {
+                DrainCause::Asked {
+                    effects_by,
+                    exclude,
+                } => {
+                    if exclude.contains(&run_id) {
+                        if let Some(live) = self.live.get(&run_id) {
+                            reports.push(live.report.subscribe());
+                        }
+                        continue;
+                    }
+                    Some(*effects_by)
+                }
                 DrainCause::Panic => {
                     self.warn_engine_panicked(&run_id).await;
                     None

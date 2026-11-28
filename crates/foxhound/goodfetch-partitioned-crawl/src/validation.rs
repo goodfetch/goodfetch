@@ -5,9 +5,9 @@
 //! - `partitions_need_group` when `partitions > 1` or `"auto"` outside a Daemon
 //!   group (standalone Daemon or Attached engine);
 //! - `session_bound_to_machine` for `profile_directory`, `installed_browser`,
-//!   `running_browser`, loopback `cdp_url`, `client_browser`, a machine-bound
-//!   import, or a run-only import (`state_file` / `cookie_header`) on direct
-//!   egress (no proxy configured);
+//!   `running_browser`, loopback `cdp_url`, `state_file` (local server path),
+//!   `client_browser`, a machine-bound import, or a run-only `cookie_header`
+//!   import on direct egress (no proxy configured);
 //! - `browser_borrowed` for any other Borrowed browser (non-loopback `cdp_url`);
 //! - `partitions_exceed_group_members` when the requested count exceeds the
 //!   eligible Group members that can run the crawl.
@@ -16,11 +16,12 @@ use goodfetch_engine::CallError;
 use goodfetch_engine::group::placement::is_loopback_cdp_url;
 use goodfetch_protocol::checkpoint::{SESSION_BOUND_TO_MACHINE, SessionBoundToMachineDetails};
 use goodfetch_protocol::foxhound::crawl::{
-    PARTITIONS_EXCEED_GROUP_MEMBERS, PARTITIONS_NEED_GROUP, PartitionsExceedGroupMembersDetails,
+    PARTITIONS_EXCEED_GROUP_MEMBERS, PARTITIONS_NEED_GROUP, Partitions,
+    PartitionsExceedGroupMembersDetails,
 };
 use goodfetch_protocol::group::MemberRoute;
 use goodfetch_protocol::page::session::BROWSER_BORROWED;
-use goodfetch_protocol::run::{Partitions, RunId};
+use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::session_source::SessionSource;
 
 /// Inputs checked before placing a multi-Partition crawl (ADRs 0054 and 0056).
@@ -158,7 +159,8 @@ pub fn check_session_source_for_partitions(
     match source {
         SessionSource::ProfileDirectory { .. }
         | SessionSource::InstalledBrowser { .. }
-        | SessionSource::RunningBrowser { .. } => Err(CallError::new(
+        | SessionSource::RunningBrowser { .. }
+        | SessionSource::StateFile { .. } => Err(CallError::new(
             &SESSION_BOUND_TO_MACHINE,
             format!(
                 "Session source `{}` is bound to one machine and cannot be used with more than 1 Partition.",
@@ -180,23 +182,17 @@ pub fn check_session_source_for_partitions(
             "A Borrowed browser (`cdp_url`) serves one Run at a time and cannot be shared across multiple Partitions.",
             &(),
         )),
-        SessionSource::StateFile { .. } | SessionSource::CookieHeader { .. }
-            if !check.has_proxy =>
-        {
-            Err(CallError::new(
-                &SESSION_BOUND_TO_MACHINE,
-                format!(
-                    "A run-only `{}` import on direct egress is bound to one machine and cannot be used across multiple Partitions; configure a proxy or use `partitions = 1`.",
-                    source.kind()
-                ),
-                &SessionBoundToMachineDetails {
-                    run_id: fallback_id(),
-                },
-            ))
-        }
-        SessionSource::StateFile { .. }
-        | SessionSource::CookieHeader { .. }
-        | SessionSource::SavedIdentity { .. } => Ok(()),
+        SessionSource::CookieHeader { .. } if !check.has_proxy => Err(CallError::new(
+            &SESSION_BOUND_TO_MACHINE,
+            format!(
+                "A run-only `{}` import on direct egress is bound to one machine and cannot be used across multiple Partitions; configure a proxy or use `partitions = 1`.",
+                source.kind()
+            ),
+            &SessionBoundToMachineDetails {
+                run_id: fallback_id(),
+            },
+        )),
+        SessionSource::CookieHeader { .. } | SessionSource::SavedIdentity { .. } => Ok(()),
     }
 }
 
@@ -208,8 +204,8 @@ pub fn check_session_source_for_partitions(
 mod tests {
     use std::num::NonZeroU32;
 
+    use goodfetch_protocol::foxhound::crawl::{AutoPartitions, Partitions};
     use goodfetch_protocol::group::MemberRoute;
-    use goodfetch_protocol::run::{AutoPartitions, Partitions};
     use goodfetch_protocol::settings::session_source::{BrowserName, SessionSource};
 
     use super::{PartitionedStartCheck, ValidatedPartitions, validate_and_select};
@@ -384,6 +380,26 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code(), "browser_borrowed");
+
+        // Local-path `state_file` is always machine-bound, even with a proxy (ADRs 0054 and 0056).
+        let err = validate_and_select(
+            &PartitionedStartCheck {
+                partitions: multi,
+                session_source: Some(SessionSource::StateFile {
+                    path: "state.json".to_owned(),
+                    format: None,
+                    key: None,
+                    domains: None,
+                }),
+                has_proxy: true,
+                ..Default::default()
+            },
+            true,
+            members(3),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "session_bound_to_machine");
 
         // Run-only import WITH proxy -> allowed
         let ok = validate_and_select(

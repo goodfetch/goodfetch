@@ -756,7 +756,6 @@ impl Registry {
             started_as: StartedAs::Ended,
             lifecycle: found.lifecycle,
             needs: found.needs,
-            partitions: Vec::new(),
         }))
     }
 

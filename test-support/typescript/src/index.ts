@@ -31,6 +31,21 @@ export {
   type TaskSubmission,
 } from "./journey.ts";
 export {
+  attachStdioClient,
+  configureJourneyProvingGroundAccess,
+  readInstalledSkillsOverMcp,
+  runAdapterJourney,
+  runIntegrationJourney,
+  startMcpHttpJourneyClient,
+  startMcpStdioJourneyClient,
+  type AdapterJourneyContext,
+  type IntegrationJourneyContext,
+  type McpJourneyClient,
+  type McpJourneyOptions,
+  type McpJourneySkill,
+  type McpJourneyTool,
+} from "./journey-surfaces.ts";
+export {
   journeyDocument,
   writeJourneyDocument,
   type JourneyFacts,

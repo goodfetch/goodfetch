@@ -1,0 +1,20 @@
+id = "J-964"
+title = "Inspect surface capabilities without a Proving ground"
+goal = "A person connects a surface runner to the Product's artifact without starting a Proving ground. The runner MUST observe the Product's capabilities."
+area = 3
+product = "collie"
+status = "active"
+covers = []
+
+[surfaces]
+mcp-stdio = "M2"
+mcp-http = "M2"
+skills = "M2"
+adapter-ai-sdk = "M4"
+integration-n8n = "M4"
+
+[[steps]]
+text = "Connect the surface runner to the Product's artifact"
+
+[[expect]]
+text = "The runner reports the Product's capabilities"

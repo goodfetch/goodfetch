@@ -9,6 +9,10 @@ export type TestSupportErrorCode =
   | "tools_invalid"
   /** The test tool manifest lists no such executable. */
   | "tool_missing"
+  /** An MCP stdio child emitted a non-JSON-RPC line on stdout (ADR 0070). */
+  | "mcp_strict_stdout"
+  /** Failed to start an MCP stdio Journey client process. */
+  | "mcp_stdio_start"
   /** `goodfetch-test-env` exited before it printed a description. */
   | "start_failed"
   /** A shared fixture of `test-support/fixtures/` fails its committed schema. */

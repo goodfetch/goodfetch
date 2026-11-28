@@ -371,9 +371,9 @@ impl EngineContext {
     }
 
     /// The user's Response cache of the engine's major (ADR 0046), under
-    /// the catalog's bounds: what the `cache.*` operations and a Run's
-    /// discard count, clear and verify.
-    pub(crate) fn response_cache(&self) -> &ResponseCache {
+    /// the catalog's bounds: what the `cache.*` operations, a Run's
+    /// discard and `run.erase` count, clear, purge and verify.
+    pub fn response_cache(&self) -> &ResponseCache {
         &self.stores.response_cache
     }
 
@@ -492,6 +492,12 @@ impl EngineContext {
     /// as `sink.probe` opening a Sink's destination, blocks there too.
     pub fn owner(&self) -> &Arc<TaskOwner> {
         &self.stores.owner
+    }
+
+    /// Blocking-thread handle for domain crates constructing HTTP endpoints
+    /// such as Notification channels (ADR 0027).
+    pub fn blocking_threads(&self) -> crate::tasks::BlockingThreads {
+        self.stores.owner.blocking_threads()
     }
 
     /// The engine's "Needs you" (spec #592).

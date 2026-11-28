@@ -531,18 +531,23 @@ pub(crate) fn tiers() -> goodfetch_fetch_tier::FetchTiers {
 /// per-domain queues, the Session pool's and the Datasets' tables and the
 /// crawl's, fetching [`page`]'s site from memory.
 pub(crate) fn engine() -> Engine {
-    let identity = Identity {
-        product: Product::Foxhound,
-        product_version: ProductVersion::parse("1.4.0").unwrap(),
-        channel: Channel::CratesIo,
-    };
-    let composition = Composition::default()
-        .with(goodfetch_engine::contribution())
-        .with(goodfetch_frontier::contribution())
-        .with(goodfetch_session_pool::contribution())
-        .with(goodfetch_dataset::contribution(crate::url_of))
-        .with(super::contribution(tiers(), goodfetch_sink::Sinks::new()));
-    Engine::new(identity, &composition).unwrap()
+    static ENGINE: std::sync::OnceLock<Engine> = std::sync::OnceLock::new();
+    ENGINE
+        .get_or_init(|| {
+            let identity = Identity {
+                product: Product::Foxhound,
+                product_version: ProductVersion::parse("1.4.0").unwrap(),
+                channel: Channel::CratesIo,
+            };
+            let composition = Composition::default()
+                .with(goodfetch_engine::contribution())
+                .with(goodfetch_frontier::contribution())
+                .with(goodfetch_session_pool::contribution())
+                .with(goodfetch_dataset::contribution(crate::url_of))
+                .with(super::contribution(tiers(), goodfetch_sink::Sinks::new()));
+            Engine::new(identity, &composition).unwrap()
+        })
+        .clone()
 }
 
 /// Runs the engine on the `Dependencies` that `dependencies` makes on the

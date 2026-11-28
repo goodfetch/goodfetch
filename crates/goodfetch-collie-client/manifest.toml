@@ -3205,3 +3205,7 @@ reason = "Area 11 adds the `CdpEndpoint` handle wrapper (`close()`) to the Rust 
 [[unreached]]
 entries = ["run.borrow"]
 reason = "Area 11 adds the `run.borrow()` SDK relay helper (ADR 0056, ADR 0089)."
+
+[[unreached]]
+entries = ["session.on_login"]
+reason = "Area 11 wires `run.new_session().login(...)` onto `session.on_login` and `session.login` in the Rust SDK (ADR 0092)."

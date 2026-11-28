@@ -26,6 +26,7 @@ mod deployment;
 pub mod edit;
 pub mod http_credentials;
 pub mod page_check;
+pub mod recovery;
 pub mod session_source;
 
 pub use deployment::{
@@ -1063,6 +1064,36 @@ pub const SESSION_RECOVERY_HUMAN_PAUSE: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// `session.recovery.refresh` (ADRs 0006 and 0092; ticket #747).
+pub const SESSION_RECOVERY_REFRESH: Setting = Setting {
+    name: "session.recovery.refresh",
+    description: "An optional `{ url, method }` (`GET` or `POST`) request the engine sends through `page.request` on the Session as the first step of the lost-login recovery ladder before reloading and re-judging the page. `null` by default.",
+    kind: ValueKind::Shape(&recovery::SESSION_RECOVERY_REFRESH_SHAPE),
+    default: null,
+    clearable: true,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `session.recovery.agent` (ADRs 0006, 0092 and 0100; ticket #747).
+pub const SESSION_RECOVERY_AGENT: Setting = Setting {
+    name: "session.recovery.agent",
+    description: "Whether the lost-login recovery ladder may run the built-in Agent login step (`true` by default). Set `false` to skip the Agent step so `logged_out` names why immediately.",
+    kind: ValueKind::Boolean,
+    default: yes,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// `secrets.by_reference` (ADR 0028).
 pub const SECRETS_BY_REFERENCE: Setting = Setting {
     name: "secrets.by_reference",
@@ -1379,6 +1410,8 @@ pub const ENTRIES: Entries = Entries {
         SESSION_PAGE_CHECK,
         SESSION_HTTP_CREDENTIALS,
         SESSION_RECOVERY_HUMAN_PAUSE,
+        SESSION_RECOVERY_REFRESH,
+        SESSION_RECOVERY_AGENT,
         SECRETS_BY_REFERENCE,
         WEBHOOK_SIGNING,
         TIMEOUT_RUN,

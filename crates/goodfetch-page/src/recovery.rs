@@ -400,22 +400,46 @@ async fn read(judging: &Judging<'_>, matches: &[&PageMatch]) -> Result<Read, Cal
 
 /// `logged_out` for the login page `response` answered, judged by `by`.
 fn logged_out(response: &PageResponse, by: JudgedBy) -> CallError {
+    logged_out_with_ladder(&response.url, response.status, by, Vec::new(), None, 0)
+}
+
+/// `logged_out` after the recovery ladder finished without restoring the
+/// login (ADRs 0006 and 0092; ticket #747).
+pub(crate) fn logged_out_with_ladder(
+    url: &str,
+    status: u16,
+    by: JudgedBy,
+    steps: Vec<goodfetch_protocol::page::recovery::RecoveryStepRecord>,
+    login_error: Option<String>,
+    recoveries: u32,
+) -> CallError {
     let judged = match by {
         JudgedBy::PageCheck => format!("its Session's Page check, `{}`", SESSION_PAGE_CHECK.name),
         JudgedBy::BuiltIn => {
             "the built-in detector, since the Session declares no Page check".to_owned()
         }
     };
+    let summary = if steps.is_empty() {
+        String::new()
+    } else {
+        let listed: Vec<String> = steps
+            .iter()
+            .map(|step| format!("{}: {}", step.step.as_str(), step.reason))
+            .collect();
+        format!(" Recovery steps: {}.", listed.join("; "))
+    };
     CallError::new(
         &LOGGED_OUT,
         format!(
-            "The page `{}`, answered with {}, is a login page, judged by {judged}: the Session's login is lost. Log in again on this page, or open the Session from a source that holds the login.",
-            response.url, response.status
+            "The page `{url}`, answered with {status}, is a login page, judged by {judged}: the Session's login is lost.{summary} Log in again on this page, or open the Session from a source that holds the login."
         ),
         &LoggedOutDetails {
-            url: response.url.clone(),
-            status: response.status,
+            url: url.to_owned(),
+            status,
             judged_by: by,
+            steps,
+            login_error,
+            recoveries,
         },
     )
 }

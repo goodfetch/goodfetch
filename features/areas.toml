@@ -1206,7 +1206,7 @@ prefix = "code_sources"
 [[area]]
 number = 5
 kind = "setting"
-prefix = "session.recovery.human_pause"
+prefix = "session.recovery."
 
 # Profile directory used in place and session.save_identity (#737, ADRs 0056, 0092).
 [[area]]

@@ -6916,6 +6916,22 @@
           "arrived_in": "0.1",
           "description": "What judged it a login page."
         },
+        "login_error": {
+          "arrived_in": "0.1",
+          "description": "The exception raised by the program's `login` function, when it ran\nand failed and no later step recovered (ADR 0092).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recoveries": {
+          "arrived_in": "0.1",
+          "default": 0,
+          "description": "How many recovery attempts were made on this page (capped at 2).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "status": {
           "arrived_in": "0.1",
           "description": "Its HTTP status.",
@@ -6923,6 +6939,15 @@
           "maximum": 65535,
           "minimum": 0,
           "type": "integer"
+        },
+        "steps": {
+          "arrived_in": "0.1",
+          "default": [],
+          "description": "Each step of the recovery ladder and why it was skipped or did not\nrecover (ADRs 0006 and 0092; ticket #747).",
+          "items": {
+            "$ref": "#/$defs/RecoveryStepRecord"
+          },
+          "type": "array"
         },
         "url": {
           "arrived_in": "0.1",
@@ -11677,6 +11702,82 @@
       ],
       "type": "object"
     },
+    "RecoveryStep": {
+      "description": "One step of the lost-login recovery ladder (ADRs 0006 and 0092).",
+      "oneOf": [
+        {
+          "const": "refresh",
+          "description": "Declared `session.recovery.refresh` request through `page.request`.",
+          "type": "string"
+        },
+        {
+          "const": "reimport",
+          "description": "Re-import from the Session's source.",
+          "type": "string"
+        },
+        {
+          "const": "login",
+          "description": "The program's scripted `login` function.",
+          "type": "string"
+        },
+        {
+          "const": "agent",
+          "description": "The built-in Agent's login step.",
+          "type": "string"
+        },
+        {
+          "const": "human_pause",
+          "description": "A Human pause waiting for a person to log in.",
+          "type": "string"
+        }
+      ]
+    },
+    "RecoveryStepOutcome": {
+      "description": "How one step of the lost-login recovery ladder ended.",
+      "oneOf": [
+        {
+          "const": "skipped",
+          "description": "The step did not run (unconfigured, disabled by setting, or cap reached).",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "The step ran and did not restore the login.",
+          "type": "string"
+        },
+        {
+          "const": "recovered",
+          "description": "The step restored the login and passed the Page check.",
+          "type": "string"
+        }
+      ]
+    },
+    "RecoveryStepRecord": {
+      "description": "One step recorded in `logged_out`'s details (ADRs 0006 and 0092).",
+      "properties": {
+        "outcome": {
+          "$ref": "#/$defs/RecoveryStepOutcome",
+          "arrived_in": "0.1",
+          "description": "How it ended."
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why it was skipped or did not recover.",
+          "type": "string"
+        },
+        "step": {
+          "$ref": "#/$defs/RecoveryStep",
+          "arrived_in": "0.1",
+          "description": "Which step of the ladder."
+        }
+      },
+      "required": [
+        "step",
+        "outcome",
+        "reason"
+      ],
+      "type": "object"
+    },
     "RedirectLimit": {
       "description": "The count of redirects a fetch follows at most, and what set it (ADR\n0118).",
       "oneOf": [
@@ -15709,8 +15810,80 @@
       "description": "A Session of a Run, named by the engine when it opens it.",
       "type": "string"
     },
+    "SessionLoginEnded": {
+      "description": "What `session.on_login` answers when its Session closes.",
+      "type": "object"
+    },
+    "SessionLoginHandleParams": {
+      "description": "What `session.login` sends to the Client's registered `login` handler when\na page of its Session meets a login page (ADR 0092).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "id": {
+          "$ref": "#/$defs/RequestId",
+          "arrived_in": "0.1",
+          "description": "The id of the `session.on_login` call whose handler is invoked."
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page whose call met the login page; its turn is yielded while the\nhandler runs so its Gestures run freely."
+        },
+        "session_id": {
+          "$ref": "#/$defs/SessionId",
+          "arrived_in": "0.1",
+          "description": "The Session whose login expired."
+        },
+        "status": {
+          "arrived_in": "0.1",
+          "description": "The HTTP status of the login page response.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The URL of the login page that triggered recovery.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "session_id",
+        "page_id",
+        "url",
+        "status"
+      ],
+      "type": "object"
+    },
+    "SessionLoginHandled": {
+      "description": "What the Client replies to `session.login` once its `login` function ends;\nan error reply chains the exception onto `logged_out` if later steps do\nnot recover, or records it in the Run trace and Provenance if they do.",
+      "type": "object"
+    },
     "SessionOnEnded": {
       "description": "What `session.on` answers when its Session goes, closed or with its\nRun.",
+      "type": "object"
+    },
+    "SessionOnLoginParams": {
+      "additionalProperties": false,
+      "description": "What `session.on_login` takes: the Session whose lost logins the program's\n`login` function recovers.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "session_id": {
+          "$ref": "#/$defs/SessionId",
+          "arrived_in": "0.1",
+          "description": "The Session."
+        }
+      },
+      "required": [
+        "session_id"
+      ],
       "type": "object"
     },
     "SessionOnParams": {
@@ -21145,6 +21318,20 @@
         "$ref": "#/$defs/RouteHandled"
       },
       "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "deprecated": null,
+      "description": "Asks the Client's scripted `login` function registered via `session.on_login` to log back in on the page whose navigation met a login page (ADRs 0006 and 0092).",
+      "name": "session.login",
+      "params": {
+        "$ref": "#/$defs/SessionLoginHandleParams"
+      },
+      "product": "collie",
+      "result": {
+        "$ref": "#/$defs/SessionLoginHandled"
+      },
+      "stability": "experimental"
     }
   ],
   "hook_stages": [
@@ -24161,6 +24348,25 @@
       "reach": "all_surfaces",
       "result": {
         "$ref": "#/$defs/SessionOnEnded"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Registers the program's scripted `login` function on a Session for the lost-login recovery ladder (ADRs 0006, 0081 and 0092). Stays open until cancelled or the Session closes; when a page meets a login page, the engine sends `session.login` to this Client while yielding the page's turn.",
+      "events": [],
+      "kind": "sequence",
+      "name": "session.on_login",
+      "params": {
+        "$ref": "#/$defs/SessionOnLoginParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/SessionLoginEnded"
       },
       "stability": "experimental"
     },
@@ -30299,6 +30505,32 @@
       "clearable": false,
       "default": true,
       "deprecated": null,
+      "description": "Whether the lost-login recovery ladder may run the built-in Agent login step (`true` by default). Set `false` to skip the Agent step so `logged_out` names why immediately.",
+      "fixed_for_run": false,
+      "name": "session.recovery.agent",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "label",
+        "session"
+      ],
+      "value": {
+        "type": "boolean"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": true,
+      "deprecated": null,
       "description": "Whether Session recovery, a Challenge ladder or a two-factor `code_source` with no arriving code may raise a Human pause to wait for a person (`true` by default). Set `false` for unattended programs so missing codes fail with `secret_unavailable` and unresolved logins or Challenges fail fast without waiting up to `timeout.human_pause`.",
       "fixed_for_run": false,
       "name": "session.recovery.human_pause",
@@ -30315,6 +30547,61 @@
       ],
       "value": {
         "type": "boolean"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "An optional `{ url, method }` (`GET` or `POST`) request the engine sends through `page.request` on the Session as the first step of the lost-login recovery ladder before reloading and re-judging the page. `null` by default.",
+      "fixed_for_run": false,
+      "name": "session.recovery.refresh",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "label",
+        "session"
+      ],
+      "value": {
+        "additionalProperties": false,
+        "description": "The `session.recovery.refresh` setting value: `{ url, method }`.",
+        "properties": {
+          "method": {
+            "arrived_in": "0.1",
+            "description": "The HTTP method to send (`GET` or `POST`).",
+            "oneOf": [
+              {
+                "const": "GET",
+                "description": "HTTP `GET`.",
+                "type": "string"
+              },
+              {
+                "const": "POST",
+                "description": "HTTP `POST`.",
+                "type": "string"
+              }
+            ]
+          },
+          "url": {
+            "arrived_in": "0.1",
+            "description": "The HTTP(S) URL to request on the Session to refresh its login.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "method"
+        ],
+        "type": "object"
       },
       "weakening": null,
       "weakens": false

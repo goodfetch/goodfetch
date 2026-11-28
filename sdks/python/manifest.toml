@@ -3550,6 +3550,10 @@ reason = "Area 11 adds the `CdpEndpoint` handle wrapper (`close()`) to the Pytho
 entries = ["run.borrow"]
 reason = "Area 11 adds the `run.borrow()` SDK relay helper to the Python SDK (ADR 0056, ADR 0089)."
 
+[[unreached]]
+entries = ["session.on_login"]
+reason = "Area 11 wires `run.new_session(login=...)` onto `session.on_login` and `session.login` in the Python SDK (ADR 0092)."
+
 [[logger]]
 package = "goodfetch-collie-client"
 name = "goodfetch"

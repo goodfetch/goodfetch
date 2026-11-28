@@ -5758,6 +5758,17 @@
       ]
     },
     {
+      "id": "operation:session.on_login",
+      "kind": "operation",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "operation:session.pages",
       "kind": "operation",
       "area": 5,
@@ -12434,7 +12445,29 @@
       ]
     },
     {
+      "id": "setting:session.recovery.agent",
+      "kind": "setting",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "setting:session.recovery.human_pause",
+      "kind": "setting",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:session.recovery.refresh",
       "kind": "setting",
       "area": 5,
       "milestone": null,

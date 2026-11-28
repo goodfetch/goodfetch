@@ -68,6 +68,7 @@ pub mod lend;
 pub mod pause;
 pub mod proxy;
 pub mod read;
+pub mod recovery;
 pub mod request;
 pub mod route;
 pub mod session;
@@ -416,6 +417,20 @@ pub struct LoggedOutDetails {
     /// What judged it a login page.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub judged_by: JudgedBy,
+    /// Each step of the recovery ladder and why it was skipped or did not
+    /// recover (ADRs 0006 and 0092; ticket #747).
+    #[serde(default)]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub steps: Vec<recovery::RecoveryStepRecord>,
+    /// The exception raised by the program's `login` function, when it ran
+    /// and failed and no later step recovered (ADR 0092).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub login_error: Option<String>,
+    /// How many recovery attempts were made on this page (capped at 2).
+    #[serde(default)]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub recoveries: u32,
 }
 
 /// What `blocked` details (ADRs 0092 and 0118), their cause Collie's
@@ -2052,6 +2067,7 @@ pub const ENTRIES: Entries = Entries {
         storage::SESSION_CLEAR_COOKIES,
         storage::PAGE_LOCAL_STORAGE,
         storage::PAGE_SESSION_STORAGE,
+        recovery::SESSION_ON_LOGIN,
         cdp_session::PAGE_NEW_CDP_SESSION,
         cdp_session::CDP_SESSION_SEND,
         cdp_session::CDP_SESSION_CLOSE,
@@ -2080,7 +2096,7 @@ pub const ENTRIES: Entries = Entries {
         SESSION_PAGE,
         cdp_session::CDP_SESSION_EVENT,
     ],
-    handler_requests: &[ROUTE_HANDLE, DIALOG_HANDLE],
+    handler_requests: &[ROUTE_HANDLE, DIALOG_HANDLE, recovery::SESSION_LOGIN_HANDLE],
     error_codes: &[
         BODY_NOT_FOUND,
         BODY_UNAVAILABLE,

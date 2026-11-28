@@ -2773,6 +2773,20 @@
         "$ref": "#/$defs/RouteHandled"
       },
       "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "deprecated": null,
+      "description": "Asks the Client's scripted `login` function registered via `session.on_login` to log back in on the page whose navigation met a login page (ADRs 0006 and 0092).",
+      "name": "session.login",
+      "params": {
+        "$ref": "#/$defs/SessionLoginHandleParams"
+      },
+      "product": "collie",
+      "result": {
+        "$ref": "#/$defs/SessionLoginHandled"
+      },
+      "stability": "experimental"
     }
   ],
   "hook_stages": [
@@ -6304,6 +6318,25 @@
       "reach": "all_surfaces",
       "result": {
         "$ref": "#/$defs/SessionOnEnded"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Registers the program's scripted `login` function on a Session for the lost-login recovery ladder (ADRs 0006, 0081 and 0092). Stays open until cancelled or the Session closes; when a page meets a login page, the engine sends `session.login` to this Client while yielding the page's turn.",
+      "events": [],
+      "kind": "sequence",
+      "name": "session.on_login",
+      "params": {
+        "$ref": "#/$defs/SessionOnLoginParams"
+      },
+      "product": "collie",
+      "reach": "sdk_only",
+      "result": {
+        "$ref": "#/$defs/SessionLoginEnded"
       },
       "stability": "experimental"
     },
@@ -14400,6 +14433,32 @@
       "clearable": false,
       "default": true,
       "deprecated": null,
+      "description": "Whether the lost-login recovery ladder may run the built-in Agent login step (`true` by default). Set `false` to skip the Agent step so `logged_out` names why immediately.",
+      "fixed_for_run": false,
+      "name": "session.recovery.agent",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "label",
+        "session"
+      ],
+      "value": {
+        "type": "boolean"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": true,
+      "deprecated": null,
       "description": "Whether Session recovery, a Challenge ladder or a two-factor `code_source` with no arriving code may raise a Human pause to wait for a person (`true` by default). Set `false` for unattended programs so missing codes fail with `secret_unavailable` and unresolved logins or Challenges fail fast without waiting up to `timeout.human_pause`.",
       "fixed_for_run": false,
       "name": "session.recovery.human_pause",
@@ -14416,6 +14475,61 @@
       ],
       "value": {
         "type": "boolean"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "An optional `{ url, method }` (`GET` or `POST`) request the engine sends through `page.request` on the Session as the first step of the lost-login recovery ladder before reloading and re-judging the page. `null` by default.",
+      "fixed_for_run": false,
+      "name": "session.recovery.refresh",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "label",
+        "session"
+      ],
+      "value": {
+        "additionalProperties": false,
+        "description": "The `session.recovery.refresh` setting value: `{ url, method }`.",
+        "properties": {
+          "method": {
+            "arrived_in": "0.1",
+            "description": "The HTTP method to send (`GET` or `POST`).",
+            "oneOf": [
+              {
+                "const": "GET",
+                "description": "HTTP `GET`.",
+                "type": "string"
+              },
+              {
+                "const": "POST",
+                "description": "HTTP `POST`.",
+                "type": "string"
+              }
+            ]
+          },
+          "url": {
+            "arrived_in": "0.1",
+            "description": "The HTTP(S) URL to request on the Session to refresh its login.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "method"
+        ],
+        "type": "object"
       },
       "weakening": null,
       "weakens": false

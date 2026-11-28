@@ -242,6 +242,8 @@ export type CollieWireType =
   | "SchemaValidatorFailedDetails"
   | "SessionCookiesParams"
   | "SessionCookiesResult"
+  | "SessionLoginHandleParams"
+  | "SessionOnLoginParams"
   | "SessionOnParams"
   | "SessionOpened"
   | "SessionParams"
@@ -388,7 +390,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "LocatorScrollCollectParams": { fields: { "idle_steps": "idleSteps", "locator": ["locator", { type: "Locator" }], "max_rows": "maxRows", "step_wait": "stepWait" } },
     "LocatorWaitForFunctionParams": { fields: { "locator": ["locator", { type: "Locator" }], "polling_interval": "pollingInterval" } },
     "LocatorWaitForParams": { fields: { "locator": ["locator", { type: "Locator" }] } },
-    "LoggedOutDetails": { fields: { "judged_by": "judgedBy" } },
+    "LoggedOutDetails": { fields: { "judged_by": "judgedBy", "login_error": "loginError" } },
     "MemoryReading": { fields: { "allowance_source": "allowanceSource" } },
     "Metadata": { fields: { "json_ld": "jsonLd", "open_graph": "openGraph" } },
     "MissingBrowser": { fields: { "looked_in": "lookedIn", "pinned_by": "pinnedBy" } },
@@ -518,6 +520,8 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "SchemaValidatorFailedDetails": { fields: { "exception_message": "exceptionMessage", "exception_type": "exceptionType" } },
     "SessionCookiesParams": { fields: { "session_id": "sessionId" } },
     "SessionCookiesResult": { fields: { "cookies": ["cookies", { items: { type: "Cookie" } }] } },
+    "SessionLoginHandleParams": { fields: { "page_id": "pageId", "session_id": "sessionId" } },
+    "SessionOnLoginParams": { fields: { "session_id": "sessionId" } },
     "SessionOnParams": { fields: { "session_id": "sessionId" } },
     "SessionOpened": { fields: { "session_id": "sessionId" } },
     "SessionParams": { fields: { "session_id": "sessionId" } },
@@ -658,6 +662,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "session.cookies": { type: "SessionCookiesParams" },
     "session.new_page": { type: "NewSessionPageParams" },
     "session.on": { type: "SessionOnParams" },
+    "session.on_login": { type: "SessionOnLoginParams" },
     "session.pages": { type: "SessionParams" },
     "session.route": { type: "SessionRouteParams" },
     "session.save_identity": { type: "SaveIdentityParams" },

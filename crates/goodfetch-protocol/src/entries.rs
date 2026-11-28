@@ -383,7 +383,7 @@ mod tests {
     }
 
     /// Collie's operations, in the catalog's order.
-    const COLLIE: [&str; 137] = [
+    const COLLIE: [&str; 138] = [
         "connection.set_log_level",
         "daemon.status",
         "daemon.stop",
@@ -465,6 +465,7 @@ mod tests {
         "session.clear_cookies",
         "page.local_storage",
         "page.session_storage",
+        "session.on_login",
         "page.new_cdp_session",
         "cdp_session.send",
         "cdp_session.close",

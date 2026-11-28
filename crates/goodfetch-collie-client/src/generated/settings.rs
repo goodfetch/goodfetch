@@ -1858,11 +1858,39 @@ pub mod session {
     /// The `session.recovery.*` settings.
     pub mod recovery {
 
+        /// Whether the lost-login recovery ladder may run the built-in Agent login step (`true` by default). Set `false` to skip the Agent step so `logged_out` names why immediately.
+        ///
+        /// `session.recovery.agent`.
+        pub const AGENT: crate::settings::Setting<bool> = crate::settings::Setting::new(
+            "session.recovery.agent",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+                ::goodfetch_protocol::catalog::SettingScope::Label,
+                ::goodfetch_protocol::catalog::SettingScope::Session,
+            ],
+        );
+
         /// Whether Session recovery, a Challenge ladder or a two-factor `code_source` with no arriving code may raise a Human pause to wait for a person (`true` by default). Set `false` for unattended programs so missing codes fail with `secret_unavailable` and unresolved logins or Challenges fail fast without waiting up to `timeout.human_pause`.
         ///
         /// `session.recovery.human_pause`.
         pub const HUMAN_PAUSE: crate::settings::Setting<bool> = crate::settings::Setting::new(
             "session.recovery.human_pause",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+                ::goodfetch_protocol::catalog::SettingScope::Label,
+                ::goodfetch_protocol::catalog::SettingScope::Session,
+            ],
+        );
+
+        /// An optional `{ url, method }` (`GET` or `POST`) request the engine sends through `page.request` on the Session as the first step of the lost-login recovery ladder before reloading and re-judging the page. `null` by default.
+        ///
+        /// `session.recovery.refresh`. `None` clears it.
+        pub const REFRESH: crate::settings::Setting<
+            Option<::goodfetch_protocol::settings::recovery::SessionRecoveryRefresh>,
+        > = crate::settings::Setting::new(
+            "session.recovery.refresh",
             &[
                 ::goodfetch_protocol::catalog::SettingScope::Connection,
                 ::goodfetch_protocol::catalog::SettingScope::Run,

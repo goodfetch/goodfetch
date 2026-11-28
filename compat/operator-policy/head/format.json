@@ -4975,9 +4975,53 @@
               "recovery": {
                 "additionalProperties": false,
                 "properties": {
+                  "agent": {
+                    "description": "Whether the lost-login recovery ladder may run the built-in Agent login step (`true` by default). Set `false` to skip the Agent step so `logged_out` names why immediately.",
+                    "type": "boolean"
+                  },
                   "human_pause": {
                     "description": "Whether Session recovery, a Challenge ladder or a two-factor `code_source` with no arriving code may raise a Human pause to wait for a person (`true` by default). Set `false` for unattended programs so missing codes fail with `secret_unavailable` and unresolved logins or Challenges fail fast without waiting up to `timeout.human_pause`.",
                     "type": "boolean"
+                  },
+                  "refresh": {
+                    "anyOf": [
+                      {
+                        "additionalProperties": false,
+                        "description": "The `session.recovery.refresh` setting value: `{ url, method }`.",
+                        "properties": {
+                          "method": {
+                            "arrived_in": "0.1",
+                            "description": "The HTTP method to send (`GET` or `POST`).",
+                            "oneOf": [
+                              {
+                                "const": "GET",
+                                "description": "HTTP `GET`.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "POST",
+                                "description": "HTTP `POST`.",
+                                "type": "string"
+                              }
+                            ]
+                          },
+                          "url": {
+                            "arrived_in": "0.1",
+                            "description": "The HTTP(S) URL to request on the Session to refresh its login.",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "url",
+                          "method"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "An optional `{ url, method }` (`GET` or `POST`) request the engine sends through `page.request` on the Session as the first step of the lost-login recovery ladder before reloading and re-judging the page. `null` by default."
                   }
                 },
                 "type": "object"
@@ -10383,9 +10427,53 @@
               "recovery": {
                 "additionalProperties": false,
                 "properties": {
+                  "agent": {
+                    "description": "Whether the lost-login recovery ladder may run the built-in Agent login step (`true` by default). Set `false` to skip the Agent step so `logged_out` names why immediately.",
+                    "type": "boolean"
+                  },
                   "human_pause": {
                     "description": "Whether Session recovery, a Challenge ladder or a two-factor `code_source` with no arriving code may raise a Human pause to wait for a person (`true` by default). Set `false` for unattended programs so missing codes fail with `secret_unavailable` and unresolved logins or Challenges fail fast without waiting up to `timeout.human_pause`.",
                     "type": "boolean"
+                  },
+                  "refresh": {
+                    "anyOf": [
+                      {
+                        "additionalProperties": false,
+                        "description": "The `session.recovery.refresh` setting value: `{ url, method }`.",
+                        "properties": {
+                          "method": {
+                            "arrived_in": "0.1",
+                            "description": "The HTTP method to send (`GET` or `POST`).",
+                            "oneOf": [
+                              {
+                                "const": "GET",
+                                "description": "HTTP `GET`.",
+                                "type": "string"
+                              },
+                              {
+                                "const": "POST",
+                                "description": "HTTP `POST`.",
+                                "type": "string"
+                              }
+                            ]
+                          },
+                          "url": {
+                            "arrived_in": "0.1",
+                            "description": "The HTTP(S) URL to request on the Session to refresh its login.",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "url",
+                          "method"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "An optional `{ url, method }` (`GET` or `POST`) request the engine sends through `page.request` on the Session as the first step of the lost-login recovery ladder before reloading and re-judging the page. `null` by default."
                   }
                 },
                 "type": "object"

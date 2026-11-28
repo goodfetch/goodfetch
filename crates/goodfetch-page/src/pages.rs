@@ -145,6 +145,7 @@ mod input;
 mod lend;
 mod pause;
 mod plugin_extractor;
+mod recovery_ladder;
 mod scroll_collect;
 pub(crate) mod served_formats;
 mod storage;
@@ -236,6 +237,7 @@ pub fn contribution_with(
         interception,
         dialogs,
         pauses: pause::ActivePauses::default(),
+        recovery: recovery_ladder::RecoveryLadder::default(),
         approvals: approvals.clone(),
         cdp_sessions: cdp_session::CdpSessions::default(),
         lends: lend::ActiveLends::default(),
@@ -261,6 +263,7 @@ pub fn contribution_with(
     let contribution = with_session_handlers(contribution, &pages.sessions, &remote);
     let contribution = with_save_identity_handler(contribution, &pages.sessions);
     let contribution = storage::with_storage_handlers(contribution, &pages);
+    let contribution = recovery_ladder::with_recovery_handlers(contribution, &pages);
     let contribution = with_locator_handlers(contribution, &pages);
     let contribution = input::with_input_handlers(contribution, &pages);
     let contribution = with_event_handlers(contribution, &pages);
@@ -1422,6 +1425,8 @@ struct Pages {
     dialogs: Dialogs,
     /// The waiting Human pauses' slots, which `page.pause_answer` reaches.
     pauses: pause::ActivePauses,
+    /// Lost-login recovery ladder state and scripted `login` handlers (#747).
+    recovery: recovery_ladder::RecoveryLadder,
     /// Pending Human pause approvals for model / Recipe runs (ADR 0056; #745).
     approvals: Approvals,
     /// The open raw CDP sessions (`page.new_cdp_session`).
@@ -1463,7 +1468,8 @@ impl Pages {
     #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %page_id.0, operation = destination.operation(), run_id = tracing::field::Empty, url.origin = tracing::field::Empty))]
     #[expect(
         clippy::option_option,
-        reason = "the param's three states as the protocol carries them (ADR 0080): absent, `null` or a duration"
+        clippy::too_many_lines,
+        reason = "the param's three states as the protocol carries them (ADR 0080), and navigation coordinates egress, scriptlets, CDP navigation, block/Page-check judgement, lost-login recovery, consent verdict, Provenance, and state persistence in one flow"
     )]
     async fn navigate(
         &self,
@@ -1561,9 +1567,25 @@ impl Pages {
             block,
             touched,
         };
-        let navigated = self
+        let navigated = match self
             .unless_blocking_broke_it(page_id, &page, first, events)
-            .await?;
+            .await
+        {
+            Ok(navigated) => navigated,
+            Err(error) => {
+                Box::pin(self.recover_logged_out(
+                    page_id,
+                    &page,
+                    destination,
+                    wait_until,
+                    page.driver.navigation_deadline(timeout)?,
+                    error,
+                    events,
+                    context,
+                ))
+                .await?
+            }
+        };
         // A consent wall the runner found on the navigation's document is
         // the navigation's, once the runner judged it (ADR 0048).
         self.consent_verdict(page_id, &page, true).await?;

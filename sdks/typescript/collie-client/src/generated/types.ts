@@ -1397,6 +1397,20 @@ export type LocalAddressFailure =
   | "not_launched_here"
   | "proxy_not_relayed";
 /**
+ * How one step of the lost-login recovery ladder ended.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RecoveryStepOutcome".
+ */
+export type RecoveryStepOutcome = "skipped" | "failed" | "recovered";
+/**
+ * One step of the lost-login recovery ladder (ADRs 0006 and 0092).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RecoveryStep".
+ */
+export type RecoveryStep = "refresh" | "reimport" | "login" | "agent" | "human_pause";
+/**
  * Whether the extractor found the document's main content.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -6890,9 +6904,43 @@ export interface LoggedOutDetails {
    */
   judgedBy: JudgedBy;
   /**
+   * The exception raised by the program's `login` function, when it ran
+   * and failed and no later step recovered (ADR 0092).
+   */
+  loginError?: string | null;
+  /**
+   * How many recovery attempts were made on this page (capped at 2).
+   */
+  recoveries?: number;
+  /**
    * Its HTTP status.
    */
   status: number;
+  /**
+   * Each step of the recovery ladder and why it was skipped or did not
+   * recover (ADRs 0006 and 0092; ticket #747).
+   */
+  steps?: RecoveryStepRecord[];
+}
+/**
+ * One step recorded in `logged_out`'s details (ADRs 0006 and 0092).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RecoveryStepRecord".
+ */
+export interface RecoveryStepRecord {
+  /**
+   * How it ended.
+   */
+  outcome: RecoveryStepOutcome;
+  /**
+   * Why it was skipped or did not recover.
+   */
+  reason: string;
+  /**
+   * Which step of the ladder.
+   */
+  step: RecoveryStep;
 }
 /**
  * A media source of the page: a `<video src>`, an `<audio src>` or a
@@ -11493,6 +11541,52 @@ export interface SessionExportOpenFailedDetails {
   reference: string;
 }
 /**
+ * What `session.on_login` answers when its Session closes.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionLoginEnded".
+ */
+export interface SessionLoginEnded {}
+/**
+ * What `session.login` sends to the Client's registered `login` handler when
+ * a page of its Session meets a login page (ADR 0092).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionLoginHandleParams".
+ */
+export interface SessionLoginHandleParams {
+  /**
+   * The id of the `session.on_login` call whose handler is invoked.
+   */
+  id: RequestId;
+  /**
+   * The page whose call met the login page; its turn is yielded while the
+   * handler runs so its Gestures run freely.
+   */
+  pageId: PageId;
+  /**
+   * The Session whose login expired.
+   */
+  sessionId: SessionId;
+  /**
+   * The HTTP status of the login page response.
+   */
+  status: number;
+  /**
+   * The URL of the login page that triggered recovery.
+   */
+  url: string;
+}
+/**
+ * What the Client replies to `session.login` once its `login` function ends;
+ * an error reply chains the exception onto `logged_out` if later steps do
+ * not recover, or records it in the Run trace and Provenance if they do.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionLoginHandled".
+ */
+export interface SessionLoginHandled {}
+/**
  * What `session.on` answers when its Session goes, closed or with its
  * Run.
  *
@@ -11500,6 +11594,19 @@ export interface SessionExportOpenFailedDetails {
  * via the `definition` "SessionOnEnded".
  */
 export interface SessionOnEnded {}
+/**
+ * What `session.on_login` takes: the Session whose lost logins the program's
+ * `login` function recovers.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionOnLoginParams".
+ */
+export interface SessionOnLoginParams {
+  /**
+   * The Session.
+   */
+  sessionId: SessionId;
+}
 /**
  * What `session.on` takes: the Session and the event listened to.
  *

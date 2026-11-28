@@ -40,6 +40,7 @@ use goodfetch_protocol::secrets::code_sources::CODE_SOURCE_SHAPE;
 use goodfetch_protocol::secrets::placeholders::BOUND_PLACEHOLDER_SHAPE;
 use goodfetch_protocol::settings::http_credentials::HTTP_CREDENTIALS_SHAPE;
 use goodfetch_protocol::settings::page_check::PAGE_CHECK_SHAPE;
+use goodfetch_protocol::settings::recovery::SESSION_RECOVERY_REFRESH_SHAPE;
 use goodfetch_protocol::settings::session_source::SESSION_SOURCE_SHAPE;
 use goodfetch_protocol::tls::CLIENT_CERTIFICATE_SHAPE;
 use serde_json::Value;
@@ -55,7 +56,7 @@ use super::{HEADER, Setter, comment};
 /// `ValueKind::Shape`), by the shape: rustc checks the path when the crate
 /// builds, and the shape's own `check` reads that type. A new shape a key
 /// takes fails the generation until it is listed here.
-const SHAPES: [(&ValueShape, &str); 19] = [
+const SHAPES: [(&ValueShape, &str); 20] = [
     (
         &BROWSER_HOST_SHAPE,
         "::goodfetch_protocol::page::browser_host::BrowserHostSetting",
@@ -99,6 +100,10 @@ const SHAPES: [(&ValueShape, &str); 19] = [
     (
         &PAGE_CHECK_SHAPE,
         "::goodfetch_protocol::settings::page_check::PageCheck",
+    ),
+    (
+        &SESSION_RECOVERY_REFRESH_SHAPE,
+        "::goodfetch_protocol::settings::recovery::SessionRecoveryRefresh",
     ),
     (
         &SESSION_SOURCE_SHAPE,

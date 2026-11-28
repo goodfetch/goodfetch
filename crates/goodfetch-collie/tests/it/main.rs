@@ -129,6 +129,8 @@ mod proxy;
 #[cfg(unix)]
 mod proxy_limits;
 mod recipe;
+#[cfg(unix)]
+mod recovery_ladder;
 mod relay_fingerprint;
 #[cfg(any(target_os = "macos", windows))]
 mod renderer_sandbox;

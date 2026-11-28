@@ -329,6 +329,8 @@ http_credentials = [{ domains = ["example.com"], password = "env:SITE_PASSWORD",
 
 [settings.session.recovery]
 human_pause = true
+refresh = { method = "POST", url = "https://app.example/auth/refresh" }
+agent = true
 
 [settings.session.pool]
 max_size = 4
@@ -821,6 +823,8 @@ http_credentials = [{ domains = ["example.com"], password = "env:SITE_PASSWORD",
 
 [lock.session.recovery]
 human_pause = true
+refresh = { method = "POST", url = "https://app.example/auth/refresh" }
+agent = true
 
 [lock.session.pool]
 max_size = 4

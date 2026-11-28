@@ -1083,13 +1083,35 @@ class SessionPageCheck(TypedDict):
     """
 
 
+class SessionRecoveryRefresh(TypedDict):
+    """The `session.recovery.refresh` setting value: `{ url, method }`."""
+
+    method: Literal["GET", "POST"]
+    """The HTTP method to send (`GET` or `POST`)."""
+
+    url: str
+    """The HTTP(S) URL to request on the Session to refresh its login."""
+
+
 class ConnectionSessionRecoverySettings(TypedDict):
     """The `session.recovery` settings of `Settings`."""
+
+    agent: NotRequired[bool]
+    """Whether the lost-login recovery ladder may run the built-in Agent login step (`true` by default). Set `false` to skip the Agent step so `logged_out` names why immediately.
+
+    `session.recovery.agent`.
+    """
 
     human_pause: NotRequired[bool]
     """Whether Session recovery, a Challenge ladder or a two-factor `code_source` with no arriving code may raise a Human pause to wait for a person (`true` by default). Set `false` for unattended programs so missing codes fail with `secret_unavailable` and unresolved logins or Challenges fail fast without waiting up to `timeout.human_pause`.
 
     `session.recovery.human_pause`.
+    """
+
+    refresh: NotRequired[SessionRecoveryRefresh | None]
+    """An optional `{ url, method }` (`GET` or `POST`) request the engine sends through `page.request` on the Session as the first step of the lost-login recovery ladder before reloading and re-judging the page. `null` by default.
+
+    `session.recovery.refresh`.
     """
 
 
@@ -2291,10 +2313,22 @@ class RunSecuritySettings(TypedDict):
 class RunSessionRecoverySettings(TypedDict):
     """The `session.recovery` settings of `RunSettings`."""
 
+    agent: NotRequired[bool]
+    """Whether the lost-login recovery ladder may run the built-in Agent login step (`true` by default). Set `false` to skip the Agent step so `logged_out` names why immediately.
+
+    `session.recovery.agent`.
+    """
+
     human_pause: NotRequired[bool]
     """Whether Session recovery, a Challenge ladder or a two-factor `code_source` with no arriving code may raise a Human pause to wait for a person (`true` by default). Set `false` for unattended programs so missing codes fail with `secret_unavailable` and unresolved logins or Challenges fail fast without waiting up to `timeout.human_pause`.
 
     `session.recovery.human_pause`.
+    """
+
+    refresh: NotRequired[SessionRecoveryRefresh | None]
+    """An optional `{ url, method }` (`GET` or `POST`) request the engine sends through `page.request` on the Session as the first step of the lost-login recovery ladder before reloading and re-judging the page. `null` by default.
+
+    `session.recovery.refresh`.
     """
 
 
@@ -2833,10 +2867,22 @@ class SessionSecretsSettings(TypedDict):
 class SessionSessionRecoverySettings(TypedDict):
     """The `session.recovery` settings of `SessionSettings`."""
 
+    agent: NotRequired[bool]
+    """Whether the lost-login recovery ladder may run the built-in Agent login step (`true` by default). Set `false` to skip the Agent step so `logged_out` names why immediately.
+
+    `session.recovery.agent`.
+    """
+
     human_pause: NotRequired[bool]
     """Whether Session recovery, a Challenge ladder or a two-factor `code_source` with no arriving code may raise a Human pause to wait for a person (`true` by default). Set `false` for unattended programs so missing codes fail with `secret_unavailable` and unresolved logins or Challenges fail fast without waiting up to `timeout.human_pause`.
 
     `session.recovery.human_pause`.
+    """
+
+    refresh: NotRequired[SessionRecoveryRefresh | None]
+    """An optional `{ url, method }` (`GET` or `POST`) request the engine sends through `page.request` on the Session as the first step of the lost-login recovery ladder before reloading and re-judging the page. `null` by default.
+
+    `session.recovery.refresh`.
     """
 
 

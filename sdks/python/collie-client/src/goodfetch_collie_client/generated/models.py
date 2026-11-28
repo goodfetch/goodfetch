@@ -2302,18 +2302,6 @@ class LogLevelSet(BaseModel):
     )
 
 
-class LoggedOutDetails(BaseModel):
-    """What `logged_out` details."""
-
-    model_config = ConfigDict(
-        extra="allow",
-    )
-    judged_by: JudgedBy
-    """What judged it a login page."""
-    status: Annotated[int, Field(ge=0, le=65535)]
-    """Its HTTP status."""
-
-
 class MainContent(StrEnum):
     """Whether the extractor found the document's main content."""
 
@@ -3788,6 +3776,46 @@ class RecordingReport(BaseModel):
     """The engine that wrote them."""
 
 
+class RecoveryStep(StrEnum):
+    """One step of the lost-login recovery ladder (ADRs 0006 and 0092)."""
+
+    refresh = "refresh"
+    """Declared `session.recovery.refresh` request through `page.request`."""
+    reimport = "reimport"
+    """Re-import from the Session's source."""
+    login = "login"
+    """The program's scripted `login` function."""
+    agent = "agent"
+    """The built-in Agent's login step."""
+    human_pause = "human_pause"
+    """A Human pause waiting for a person to log in."""
+
+
+class RecoveryStepOutcome(StrEnum):
+    """How one step of the lost-login recovery ladder ended."""
+
+    skipped = "skipped"
+    """The step did not run (unconfigured, disabled by setting, or cap reached)."""
+    failed = "failed"
+    """The step ran and did not restore the login."""
+    recovered = "recovered"
+    """The step restored the login and passed the Page check."""
+
+
+class RecoveryStepRecord(BaseModel):
+    """One step recorded in `logged_out`'s details (ADRs 0006 and 0092)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    outcome: RecoveryStepOutcome
+    """How it ended."""
+    reason: str
+    """Why it was skipped or did not recover."""
+    step: RecoveryStep
+    """Which step of the ladder."""
+
+
 class RedirectLimit1(BaseModel):
     """
     The browser's own count, 20 requests in a navigation's chain, its
@@ -5154,6 +5182,50 @@ class SessionId(RootModel[str]):
     """A Session of a Run, named by the engine when it opens it."""
 
 
+class SessionLoginEnded(BaseModel):
+    """What `session.on_login` answers when its Session closes."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+
+
+class SessionLoginHandleParams(BaseModel):
+    """
+    What `session.login` sends to the Client's registered `login` handler when
+    a page of its Session meets a login page (ADR 0092).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    id: RequestId
+    """The id of the `session.on_login` call whose handler is invoked."""
+    page_id: PageId
+    """
+    The page whose call met the login page; its turn is yielded while the
+    handler runs so its Gestures run freely.
+    """
+    session_id: SessionId
+    """The Session whose login expired."""
+    status: Annotated[int, Field(ge=0, le=65535)]
+    """The HTTP status of the login page response."""
+    url: str
+    """The URL of the login page that triggered recovery."""
+
+
+class SessionLoginHandled(BaseModel):
+    """
+    What the Client replies to `session.login` once its `login` function ends;
+    an error reply chains the exception onto `logged_out` if later steps do
+    not recover, or records it in the Run trace and Provenance if they do.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+
+
 class SessionOnEnded(BaseModel):
     """
     What `session.on` answers when its Session goes, closed or with its
@@ -5163,6 +5235,19 @@ class SessionOnEnded(BaseModel):
     model_config = ConfigDict(
         extra="allow",
     )
+
+
+class SessionOnLoginParams(BaseModel):
+    """
+    What `session.on_login` takes: the Session whose lost logins the program's
+    `login` function recovers.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    session_id: SessionId
+    """The Session."""
 
 
 class SessionOnParams(BaseModel):
@@ -8332,6 +8417,30 @@ class LogEvent(BaseModel):
     """
     Where in the engine it comes from, such as `goodfetch::rpc::dispatch`:
     Experimental (ADR 0132).
+    """
+
+
+class LoggedOutDetails(BaseModel):
+    """What `logged_out` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    judged_by: JudgedBy
+    """What judged it a login page."""
+    login_error: str | None = None
+    """
+    The exception raised by the program's `login` function, when it ran
+    and failed and no later step recovered (ADR 0092).
+    """
+    recoveries: Annotated[int | None, Field(ge=0)] = 0
+    """How many recovery attempts were made on this page (capped at 2)."""
+    status: Annotated[int, Field(ge=0, le=65535)]
+    """Its HTTP status."""
+    steps: Annotated[list[RecoveryStepRecord] | None, Field(validate_default=True)] = []
+    """
+    Each step of the recovery ladder and why it was skipped or did not
+    recover (ADRs 0006 and 0092; ticket #747).
     """
 
 

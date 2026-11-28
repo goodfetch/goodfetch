@@ -831,6 +831,9 @@ impl Sessions {
                 was_lent: std::sync::OnceLock::new(),
                 saved_state,
             });
+            if carried.is_some() || open.is_profile_directory || open.borrowed_source.is_some() {
+                open.pages.login().mark_held();
+            }
             self.index.opened(&session, Arc::clone(&open));
             self.watch_session(session.clone(), &open);
             (session, life, open)
@@ -1287,6 +1290,7 @@ impl Sessions {
                 saved_state: Arc::default(),
             });
             runs.borrowed_contexts.insert(browser_context_id, position);
+            open.pages.login().mark_held();
             self.index.opened(&session, Arc::clone(&open));
             self.watch_session(session.clone(), &open);
             (position, session, life, open)
@@ -2157,6 +2161,9 @@ impl Sessions {
         for open in reopened {
             let session = session_id(run.identity.id(), open.position);
             let open = Arc::new(open);
+            if open.is_profile_directory || open.borrowed_source.is_some() {
+                open.pages.login().mark_held();
+            }
             self.index.opened(&session, Arc::clone(&open));
             self.watch_session(session, &open);
         }

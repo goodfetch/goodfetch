@@ -280,7 +280,7 @@ impl Drop for CancelTrace {
 impl Pages {
     /// Waits for a person on `params.page_id` (ADRs 0092 and 0113).
     #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %params.page_id.0, operation = PAGE_PAUSE.name, run_id = tracing::field::Empty))]
-    async fn pause(
+    pub(super) async fn pause(
         &self,
         params: PagePauseParams,
         context: CallContext,

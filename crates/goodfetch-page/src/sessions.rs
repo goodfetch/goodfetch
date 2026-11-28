@@ -64,12 +64,13 @@ use goodfetch_engine::lease::LeaseCheck;
 use goodfetch_engine::local_addresses::Unavailable;
 use goodfetch_engine::request_signing::{KeyError, RequestSigner};
 use goodfetch_engine::response_cache::Caching;
-use goodfetch_engine::run::{secret_error, settings_error};
+use goodfetch_engine::run::settings_error;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_key::Sealed;
 use goodfetch_engine::run_state::{RunStateError, RunStateTables, SecretColumn, run_row};
 use goodfetch_engine::runs::{self, RunError, RunKeyError};
 use goodfetch_engine::secrets::Purpose;
+use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::settings::{
     RunSettings, SettingsError, Values, check_session_source, setting, value_as,
 };
@@ -1703,7 +1704,7 @@ async fn extractor_installed(
                 key: CONTENT_EXTRACTOR.name.to_owned(),
                 layer: Some(SettingsLayer::Run),
                 reason: format!(
-                    "{error}: name a built-in, {}, or an installed Extractor Plugin",
+                    "{error}: name a built-in ({}), install an Extractor Plugin, or register an SDK handler",
                     CONTENT_EXTRACTORS.join(", ")
                 ),
             },
@@ -1799,7 +1800,7 @@ async fn open_proxy(
 /// Run's state as unavailable.
 fn no_source(run: &Arc<BrowserRun>, error: RunKeyError, context: &CallContext) -> CallError {
     match error {
-        RunKeyError::Secret(error) => goodfetch_engine::run::secret_error(&error),
+        RunKeyError::Secret(error) => secret_error(&error),
         error => unavailable(run, &error, context),
     }
 }

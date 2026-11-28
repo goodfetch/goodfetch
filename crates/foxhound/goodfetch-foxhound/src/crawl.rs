@@ -34,8 +34,8 @@ use goodfetch_protocol::foxhound::dataset::{
 use goodfetch_protocol::foxhound::error_code;
 use goodfetch_protocol::foxhound::report::CrawlRunReport;
 use goodfetch_protocol::run::{RunId, RunParams, Tags};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize as _, Serialize};
 use serde_json::{Value, json};
 
 use crate::Foxhound;
@@ -644,7 +644,7 @@ fn delivered(
     crawl: CrawlId,
     declared: &Arc<[String]>,
 ) -> Result<Delivered, serde_json::Error> {
-    let mut params = CrawlRequestHandleParams::deserialize(call.params())?;
+    let mut params: CrawlRequestHandleParams = call.deserialize_params()?;
     let payload = params.crawl_request.payload.take().unwrap_or(Value::Null);
     let attempt = Arc::new(Attempt::new(
         connection.clone(),

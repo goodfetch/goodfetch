@@ -7,11 +7,13 @@
 //! <home>/plugins/<name>/<version>/goodfetch-plugin.json
 //! ```
 //!
-//! This is the store's reader: it resolves a Plugin's name to its bundle
-//! and its manifest, read as any decoded input (ADR 0127). Adding, updating
-//! and removing a Plugin (issues 889 and 928), the lockfile's digest and
-//! the approvals in Operator policy (issue 900) are theirs; until then a
-//! Plugin in the store is one the user put there.
+//! It resolves a Plugin's name to its bundle and its manifest, read as any
+//! decoded input (ADR 0127), lists the settings schemas the installed
+//! Plugins declare, which `config.explain` answers, and adds a Plugin
+//! `plugin add` unpacked into a staging folder beside it, moved into place
+//! whole (issue 889). Updating and removing a Plugin (issue 928), the
+//! lockfile's digest and the approvals in Operator policy (issue 900) are
+//! theirs.
 //!
 //! It reads the file system, so it blocks: call it from the tasks module's
 //! blocking policy, never on an async worker.
@@ -24,11 +26,14 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+use goodfetch_protocol::browser_cache::{ArtifactId, ArtifactKind, Pinner};
 use goodfetch_protocol::catalog::ProtocolVersion;
 use goodfetch_protocol::formats::{Compatibility, Rule};
+use goodfetch_protocol::plugin::index::SignerIdentity;
 use goodfetch_protocol::plugin::{
-    FILE_NAME, MANIFEST_VERSION, ManifestError, PluginKindName, PluginManifest,
+    FILE_NAME, MANIFEST_VERSION, ManifestError, PluginKindName, PluginManifest, Runtime,
 };
+use goodfetch_protocol::settings::PluginSettingsSchema;
 
 /// The Plugin store at one folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +48,69 @@ pub struct Installed {
     pub bundle: PathBuf,
     /// Its manifest, read and held to what its kinds allow.
     pub manifest: PluginManifest,
+    /// The digest of the image index `plugin add` added it from,
+    /// `sha256:<hex>`, recorded beside the bundle as
+    /// `<name>/<version>.digest`; none for a Plugin placed in the store
+    /// otherwise, which an Operator policy's pin refuses.
+    pub digest: Option<String>,
+    /// The verified signer identity recorded beside the bundle as
+    /// `<name>/<version>.signer` when `plugin add` / `plugin update` verified
+    /// provenance attestation.
+    pub signer: Option<SignerIdentity>,
+}
+
+/// The file beside the bundle `bundle` that records its digest.
+fn digest_file(bundle: &Path) -> PathBuf {
+    let mut file = bundle.as_os_str().to_owned();
+    file.push(".digest");
+    PathBuf::from(file)
+}
+
+/// The file beside the bundle `bundle` that records its verified signer.
+fn signer_file(bundle: &Path) -> PathBuf {
+    let mut file = bundle.as_os_str().to_owned();
+    file.push(".signer");
+    PathBuf::from(file)
+}
+
+/// Whether `entry`, of a Plugin's folder, records bundle metadata (`.digest`
+/// or `.signer`) rather than holding a version folder.
+fn is_metadata_file(entry: &fs::DirEntry) -> bool {
+    entry.file_type().is_ok_and(|kind| kind.is_file())
+        && entry
+            .path()
+            .extension()
+            .is_some_and(|it| it == "digest" || it == "signer")
+}
+
+/// The digest recorded beside `bundle`, none when nothing records it.
+fn recorded_digest(name: &str, bundle: &Path) -> Result<Option<String>, StoreError> {
+    match fs::read_to_string(digest_file(bundle)) {
+        Ok(digest) => Ok(Some(digest.trim().to_owned())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(StoreError::Unreadable {
+            name: name.to_owned(),
+            source,
+        }),
+    }
+}
+
+/// The verified signer recorded beside `bundle`, none when nothing records it.
+fn recorded_signer(name: &str, bundle: &Path) -> Result<Option<SignerIdentity>, StoreError> {
+    match fs::read_to_string(signer_file(bundle)) {
+        Ok(raw) => match serde_json::from_str::<SignerIdentity>(&raw) {
+            Ok(signer) => Ok(Some(signer)),
+            Err(error) => {
+                tracing::warn!(plugin = name, %error, "ignoring unreadable Plugin signer record");
+                Ok(None)
+            }
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(StoreError::Unreadable {
+            name: name.to_owned(),
+            source,
+        }),
+    }
 }
 
 /// Why a name resolves to no Plugin of the store. Its text names the
@@ -107,6 +175,38 @@ pub enum StoreError {
         /// The kind asked for.
         kind: PluginKindName,
     },
+    /// Its manifest's version would name another folder than one of the
+    /// Plugin's.
+    #[error("the Plugin `{name}`'s version `{version}` holds a path")]
+    Version {
+        /// The Plugin's name.
+        name: String,
+        /// The version its manifest gives.
+        version: String,
+    },
+    /// A version of the Plugin is installed already, which `plugin update`
+    /// replaces (issue 928).
+    #[error("the Plugin `{name}` is installed already, at version {version}")]
+    Installed {
+        /// The Plugin's name.
+        name: String,
+        /// The version installed.
+        version: String,
+    },
+    /// No installed Secret provider Plugin declares the requested scheme.
+    #[error("no installed Secret provider Plugin declares the scheme `{0}`")]
+    NoScheme(String),
+    /// Another installed Secret provider Plugin already claims the scheme
+    /// (ADRs 0015 and 0033).
+    #[error(
+        "the Secret provider scheme `{scheme}` is already claimed by the installed Plugin `{existing}`"
+    )]
+    SchemeConflict {
+        /// The conflicting scheme.
+        scheme: String,
+        /// The installed Plugin(s) already claiming it.
+        existing: String,
+    },
 }
 
 impl PluginStore {
@@ -114,6 +214,12 @@ impl PluginStore {
     #[must_use]
     pub fn new(folder: PathBuf) -> Self {
         Self { folder }
+    }
+
+    /// Its folder.
+    #[must_use]
+    pub fn folder(&self) -> &Path {
+        &self.folder
     }
 
     /// The installed Plugin `name` of the kind `kind`.
@@ -125,6 +231,348 @@ impl PluginStore {
     /// cannot be read, is of a version this engine does not read or names
     /// another Plugin, or the Plugin is not of the kind `kind`.
     pub fn resolve(&self, name: &str, kind: &PluginKindName) -> Result<Installed, StoreError> {
+        let installed = self.installed(name)?;
+        if !installed.manifest.kinds.contains(kind) {
+            return Err(StoreError::Kind {
+                name: name.to_owned(),
+                kind: *kind,
+            });
+        }
+        Ok(installed)
+    }
+
+    /// The installed Secret provider Plugin claiming `scheme` (ADRs 0015 and
+    /// 0033).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NoScheme`] when no installed Secret provider declares
+    /// `scheme`, [`StoreError::SchemeConflict`] when more than one does, or
+    /// [`StoreError::Unreadable`] when the store folder cannot be listed.
+    pub fn resolve_secret_scheme(&self, scheme: &str) -> Result<Installed, StoreError> {
+        let mut matches: Vec<Installed> = self
+            .installed_all()
+            .map_err(|source| StoreError::Unreadable {
+                name: format!("secret:{scheme}"),
+                source,
+            })?
+            .into_iter()
+            .filter(|installed| {
+                installed.manifest.kinds.contains(&PluginKindName::SECRET)
+                    && installed.manifest.scheme.as_deref() == Some(scheme)
+            })
+            .collect();
+        match matches.len() {
+            0 => Err(StoreError::NoScheme(scheme.to_owned())),
+            1 => Ok(matches.remove(0)),
+            _ => {
+                let existing = matches
+                    .iter()
+                    .map(|installed| installed.manifest.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(StoreError::SchemeConflict {
+                    scheme: scheme.to_owned(),
+                    existing,
+                })
+            }
+        }
+    }
+
+    /// Checks that installing or updating `plugin_name` with `manifest` does
+    /// not claim a Secret provider scheme already owned by another installed
+    /// Secret provider Plugin (ADRs 0015 and 0033).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::SchemeConflict`] when another installed Secret provider
+    /// already claims `manifest.scheme`, or [`StoreError::Unreadable`] when
+    /// the store folder cannot be listed.
+    pub fn check_scheme_conflict(
+        &self,
+        plugin_name: &str,
+        manifest: &PluginManifest,
+    ) -> Result<(), StoreError> {
+        if !manifest.kinds.contains(&PluginKindName::SECRET) {
+            return Ok(());
+        }
+        let Some(scheme) = manifest.scheme.as_deref() else {
+            return Ok(());
+        };
+        let installed = self
+            .installed_all()
+            .map_err(|source| StoreError::Unreadable {
+                name: plugin_name.to_owned(),
+                source,
+            })?;
+        if let Some(other) = installed.into_iter().find(|entry| {
+            entry.manifest.name != plugin_name
+                && entry.manifest.kinds.contains(&PluginKindName::SECRET)
+                && entry.manifest.scheme.as_deref() == Some(scheme)
+        }) {
+            return Err(StoreError::SchemeConflict {
+                scheme: scheme.to_owned(),
+                existing: other.manifest.name,
+            });
+        }
+        Ok(())
+    }
+
+    /// Every installed Plugin in the store that resolves cleanly, sorted by
+    /// name. A Plugin that does not resolve is skipped with a `warn`; no
+    /// store yields an empty list.
+    ///
+    /// # Errors
+    ///
+    /// The OS's error when the store's folder cannot be listed.
+    pub fn installed_all(&self) -> io::Result<Vec<Installed>> {
+        let entries = match fs::read_dir(&self.folder) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        let mut names = entries
+            .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .collect::<io::Result<Vec<_>>>()?;
+        names.sort();
+        Ok(names
+            .into_iter()
+            .filter_map(|name| match self.installed(&name) {
+                Ok(installed) => Some(installed),
+                Err(error) => {
+                    tracing::warn!(%error, "an installed Plugin cannot be read");
+                    None
+                }
+            })
+            .collect())
+    }
+
+    /// Each installed Plugin whose manifest declares a `settings_schema`,
+    /// by name, with its version and that schema. A Plugin that does not
+    /// resolve is left out, why logged at `warn`; no store, none.
+    ///
+    /// # Errors
+    ///
+    /// The OS's error when the store's folder cannot be listed.
+    pub fn settings_schemas(&self) -> io::Result<Vec<PluginSettingsSchema>> {
+        Ok(self
+            .installed_all()?
+            .into_iter()
+            .filter_map(|Installed { manifest, .. }| {
+                manifest.settings_schema.map(|schema| PluginSettingsSchema {
+                    name: manifest.name,
+                    version: manifest.version,
+                    schema,
+                })
+            })
+            .collect())
+    }
+
+    /// Every Plugin runtime artifact declared by any installed Plugin in
+    /// the store for `platform`, for cache clean-up pinning (ADRs 0033 and
+    /// 0098).
+    ///
+    /// # Errors
+    ///
+    /// The OS's error when the store's folder cannot be listed.
+    pub fn declared_runtimes(&self, platform: &str) -> io::Result<Vec<ArtifactId>> {
+        let mut ids: Vec<ArtifactId> = self
+            .installed_all()?
+            .into_iter()
+            .filter_map(|installed| runtime_artifact_id(&installed.manifest.runtime, platform))
+            .collect();
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
+    }
+
+    /// Every installed Plugin whose manifest declares `runtime`, as
+    /// [`Pinner::Plugin`]s sorted by name and version.
+    pub fn pinners_for_runtime(&self, runtime: &Runtime) -> Vec<Pinner> {
+        if *runtime == Runtime::None {
+            return Vec::new();
+        }
+        self.installed_all()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|installed| installed.manifest.runtime == *runtime)
+            .map(|installed| Pinner::Plugin {
+                name: installed.manifest.name,
+                version: installed.manifest.version,
+            })
+            .collect()
+    }
+
+    /// A new, empty folder beside the store's, on its file system, for a
+    /// bundle to be unpacked into and then [`add`](Self::add)ed; it is
+    /// removed with all it still holds when dropped. Being outside the
+    /// store's folder, it is never read as a Plugin.
+    ///
+    /// # Errors
+    ///
+    /// The OS's error when the folder cannot be made.
+    pub fn staging(&self) -> io::Result<tempfile::TempDir> {
+        let beside = self.folder.parent().unwrap_or(&self.folder);
+        fs::create_dir_all(beside)?;
+        tempfile::Builder::new()
+            .prefix(".plugin-staging-")
+            .tempdir_in(beside)
+    }
+
+    /// Adds the Plugin `name` whose bundle is unpacked at `staged`, a
+    /// folder of [`staging`](Self::staging), from the image index of
+    /// `digest`: its manifest is read, must name `name` and a version that
+    /// names one folder, the digest is recorded beside where the bundle
+    /// goes, and the folder is moved whole to `<name>/<version>`, so the
+    /// store never holds part of a bundle.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] when `name` or the version holds a path, the manifest
+    /// cannot be read, is of a version this engine does not read or names
+    /// another Plugin, a version of the Plugin is installed already, or the
+    /// folder cannot be moved.
+    pub fn add(&self, name: &str, staged: &Path, digest: &str) -> Result<Installed, StoreError> {
+        let manifest = validate_staged(name, staged)?;
+        self.check_scheme_conflict(name, &manifest)?;
+        match self.installed(name) {
+            Ok(installed) => {
+                return Err(StoreError::Installed {
+                    name: name.to_owned(),
+                    version: installed.manifest.version,
+                });
+            }
+            Err(StoreError::NotInstalled(_) | StoreError::Versions { versions: 0, .. }) => {}
+            Err(error) => return Err(error),
+        }
+        let unreadable = |source| StoreError::Unreadable {
+            name: name.to_owned(),
+            source,
+        };
+        let folder = self.folder.join(name);
+        fs::create_dir_all(&folder).map_err(unreadable)?;
+        let bundle = folder.join(&manifest.version);
+        let recorded = digest_file(&bundle);
+        fs::write(&recorded, digest).map_err(unreadable)?;
+        if let Err(error) = fs::rename(staged, &bundle) {
+            if let Err(left) = fs::remove_file(&recorded) {
+                tracing::warn!(error = %left, "a Plugin's digest record outlived its failed add");
+            }
+            return Err(unreadable(error));
+        }
+        Ok(Installed {
+            bundle,
+            manifest,
+            digest: Some(digest.to_owned()),
+            signer: None,
+        })
+    }
+
+    /// Persists the verified [`SignerIdentity`] beside an installed `bundle`
+    /// so runtime revocation enforcement knows the signer even when the Plugin
+    /// is later delisted from the index (ADR 0033, issue 911).
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS I/O error if writing `<bundle>.signer` fails.
+    pub fn record_signer(&self, bundle: &Path, signer: &SignerIdentity) -> io::Result<()> {
+        let _ = self;
+        let json = serde_json::to_vec(signer).map_err(io::Error::other)?;
+        fs::write(signer_file(bundle), json)
+    }
+
+    /// Replaces the currently installed version of `name` with the bundle
+    /// unpacked at `staged` (from `digest`), leaving the previous version
+    /// intact if validation or moving fails (ADR 0033, issue 924).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] when `name` or the version holds a path, the manifest
+    /// cannot be read, is of a version this engine does not read or names
+    /// another Plugin, or the folder cannot be moved.
+    pub fn replace(
+        &self,
+        name: &str,
+        staged: &Path,
+        digest: &str,
+    ) -> Result<Installed, StoreError> {
+        let manifest = validate_staged(name, staged)?;
+        self.check_scheme_conflict(name, &manifest)?;
+        let previous = match self.installed(name) {
+            Ok(old) => Some(old),
+            Err(StoreError::NotInstalled(_)) => None,
+            Err(error) => return Err(error),
+        };
+        let unreadable = |source| StoreError::Unreadable {
+            name: name.to_owned(),
+            source,
+        };
+        let folder = self.folder.join(name);
+        fs::create_dir_all(&folder).map_err(unreadable)?;
+        let bundle = folder.join(&manifest.version);
+        let recorded = digest_file(&bundle);
+
+        let same_version = previous.as_ref().is_some_and(|old| old.bundle == bundle);
+        if same_version {
+            let backup_dir = self.staging().map_err(unreadable)?;
+            let backup = backup_dir.path().join("old");
+            fs::rename(&bundle, &backup).map_err(unreadable)?;
+            if let Err(error) = fs::rename(staged, &bundle) {
+                let _ = fs::rename(&backup, &bundle);
+                return Err(unreadable(error));
+            }
+            if let Err(error) = fs::write(&recorded, digest) {
+                let _ = fs::remove_dir_all(&bundle);
+                let _ = fs::rename(&backup, &bundle);
+                return Err(unreadable(error));
+            }
+            let _ = fs::remove_file(signer_file(&bundle));
+            drop(backup_dir);
+        } else {
+            fs::write(&recorded, digest).map_err(unreadable)?;
+            if let Err(error) = fs::rename(staged, &bundle) {
+                let _ = fs::remove_file(&recorded);
+                return Err(unreadable(error));
+            }
+            if let Some(old) = previous {
+                let _ = fs::remove_dir_all(&old.bundle);
+                let _ = fs::remove_file(digest_file(&old.bundle));
+                let _ = fs::remove_file(signer_file(&old.bundle));
+            }
+        }
+        Ok(Installed {
+            bundle,
+            manifest,
+            digest: Some(digest.to_owned()),
+            signer: None,
+        })
+    }
+
+    /// Removes the installed Plugin `name` from the store, returning `true`
+    /// if a folder was deleted and `false` if it was not installed
+    /// (ADR 0033, issue 928).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Name`] when `name` holds a path, or
+    /// [`StoreError::Unreadable`] if the folder cannot be removed.
+    pub fn remove(&self, name: &str) -> Result<bool, StoreError> {
+        if !is_one_folder(name) {
+            return Err(StoreError::Name(name.to_owned()));
+        }
+        let folder = self.folder.join(name);
+        match fs::remove_dir_all(&folder) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(source) => Err(StoreError::Unreadable {
+                name: name.to_owned(),
+                source,
+            }),
+        }
+    }
+
+    /// The installed Plugin `name`, of any kind.
+    pub(crate) fn installed(&self, name: &str) -> Result<Installed, StoreError> {
         let unreadable = |source| StoreError::Unreadable {
             name: name.to_owned(),
             source,
@@ -135,7 +583,10 @@ impl PluginStore {
         let folder = self.folder.join(name);
         let versions = match fs::read_dir(&folder) {
             Ok(entries) => entries
-                .map(|entry| entry.map(|entry| entry.path()))
+                .filter_map(|entry| match entry {
+                    Ok(entry) if is_metadata_file(&entry) => None,
+                    entry => Some(entry.map(|entry| entry.path())),
+                })
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(unreadable)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -155,18 +606,56 @@ impl PluginStore {
                 named: manifest.name,
             });
         }
-        if !manifest.kinds.contains(kind) {
-            return Err(StoreError::Kind {
-                name: name.to_owned(),
-                kind: *kind,
-            });
-        }
-        Ok(Installed { bundle, manifest })
+        let digest = recorded_digest(name, &bundle)?;
+        let signer = recorded_signer(name, &bundle)?;
+        Ok(Installed {
+            bundle,
+            manifest,
+            digest,
+            signer,
+        })
     }
 }
 
+/// The [`ArtifactId`] for `runtime` on `platform`, or `None` for
+/// [`Runtime::None`].
+pub fn runtime_artifact_id(runtime: &Runtime, platform: &str) -> Option<ArtifactId> {
+    let (name, version) = match runtime {
+        Runtime::None => return None,
+        Runtime::Node { version } => ("node", version),
+        Runtime::Python { version } => ("python", version),
+    };
+    Some(ArtifactId {
+        kind: ArtifactKind::PluginRuntime,
+        name: name.to_owned(),
+        build: format!("{version}-{platform}"),
+    })
+}
+
+/// Checks that `name`, the staged manifest's declared name and its version each
+/// name a single folder and match before installing or replacing a bundle.
+fn validate_staged(name: &str, staged: &Path) -> Result<PluginManifest, StoreError> {
+    if !is_one_folder(name) {
+        return Err(StoreError::Name(name.to_owned()));
+    }
+    let manifest = read_manifest(name, staged)?;
+    if manifest.name != name {
+        return Err(StoreError::Misnamed {
+            name: name.to_owned(),
+            named: manifest.name,
+        });
+    }
+    if !is_one_folder(&manifest.version) {
+        return Err(StoreError::Version {
+            name: name.to_owned(),
+            version: manifest.version,
+        });
+    }
+    Ok(manifest)
+}
+
 /// The manifest at the root of the Plugin `name`'s bundle `bundle`.
-fn read_manifest(name: &str, bundle: &Path) -> Result<PluginManifest, StoreError> {
+pub(crate) fn read_manifest(name: &str, bundle: &Path) -> Result<PluginManifest, StoreError> {
     let json = fs::read(bundle.join(FILE_NAME)).map_err(|source| StoreError::Unreadable {
         name: name.to_owned(),
         source,

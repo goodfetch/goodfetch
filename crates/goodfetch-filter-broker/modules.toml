@@ -1,0 +1,6 @@
+# Which of goodfetch-filter-broker's top-level modules may import which (ADR 0126).
+[modules]
+broker = ["events"]
+events = []
+sync = []
+win32 = ["broker", "events", "sync"]

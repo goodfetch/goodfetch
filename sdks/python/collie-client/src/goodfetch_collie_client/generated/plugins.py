@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
-from .models import ExtractContentParams, ExtractContentResult, SampleStorePutParams, SampleStorePutResult
+from .models import ExtractContentParams, ExtractContentResult, NotificationSendParams, NotificationSendResult, SampleStorePutParams, SampleStorePutResult, SecretResolveParams, SecretResolveResult
 
 
 class ExtractHandler(ABC):
@@ -21,6 +21,17 @@ class ExtractHandler(ABC):
         """Reads the main content of a page's document."""
 
 
+class NotificationHandler(ABC):
+    """Delivers a Notification to a channel Goodfetch does not ship, through ADR 0027's delivery ledger.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    @abstractmethod
+    async def send(self, params: NotificationSendParams) -> NotificationSendResult:
+        """Delivers one Notification event and answers whether it was delivered."""
+
+
 class SampleStoreHandler(ABC):
     """Keeps values by key for the sample operations.
 
@@ -30,3 +41,14 @@ class SampleStoreHandler(ABC):
     @abstractmethod
     async def put(self, params: SampleStorePutParams) -> SampleStorePutResult:
         """Keeps a value under a key."""
+
+
+class SecretHandler(ABC):
+    """Resolves Secret references under its manifest's declared scheme from a vault Goodfetch does not ship.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    @abstractmethod
+    async def resolve(self, params: SecretResolveParams) -> SecretResolveResult:
+        """Resolves one Secret reference and returns its value."""

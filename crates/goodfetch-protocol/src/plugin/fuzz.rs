@@ -7,6 +7,14 @@
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::net::{
+    NET_CONNECT, NET_FETCH, NET_STREAM_CLOSE, NET_STREAM_CREDITS, NET_STREAM_DATA,
+    NetConnectParams, NetFetchParams, NetStreamCloseParams, NetStreamCreditsParams,
+    NetStreamDataParams,
+};
+use super::notification::{NOTIFICATION_SEND, NotificationSendParams};
+use super::secret::{SECRET_RESOLVE, SecretResolveParams};
+use super::spend::{USAGE_REPORT, UsageReportParams};
 use super::{
     CANCEL, HELLO, PING, PLUGIN_PROTOCOL, PluginCancelParams, PluginHelloParams, PluginHelloResult,
     PluginManifest, PluginPingParams, check_hello,
@@ -49,8 +57,8 @@ pub fn fuzz_plugin_manifest(data: &[u8]) {
 
 /// Reads each line of `data` as a plugin protocol message, as a Plugin's
 /// stdout carries them: one that reads writes a line that reads back as
-/// the same kind of message; the params of `hello`, `$/ping` and
-/// `$/cancel`, their `_meta` included, decode or are refused; and a result
+/// the same kind of message; the params of `hello`, `$/ping`, `net.fetch`
+/// and `$/cancel`, their `_meta` included, decode or are refused; and a result
 /// that decodes as a `hello` result is held to an approved manifest, which
 /// accepts it only in a version both sides speak.
 pub fn fuzz_plugin_messages(data: &[u8]) {
@@ -78,10 +86,35 @@ pub fn fuzz_plugin_messages(data: &[u8]) {
                     let _ = PluginHelloParams::deserialize(&params);
                 } else if method == PING {
                     let _ = PluginPingParams::deserialize(&params);
+                } else if method == NET_FETCH {
+                    let _ = NetFetchParams::deserialize(&params);
+                } else if method == NET_CONNECT {
+                    let _ = NetConnectParams::deserialize(&params);
+                } else if method == USAGE_REPORT {
+                    let _ = UsageReportParams::deserialize(&params);
+                } else if method == SECRET_RESOLVE {
+                    let _ = SecretResolveParams::deserialize(&params);
+                } else if method == NOTIFICATION_SEND {
+                    let _ = NotificationSendParams::deserialize(&params);
                 }
             }
             Message::Notification(Notification { method, params, .. }) if method == CANCEL => {
                 let _ = PluginCancelParams::deserialize(&params.unwrap_or_default());
+            }
+            Message::Notification(Notification { method, params, .. })
+                if method == NET_STREAM_DATA =>
+            {
+                let _ = NetStreamDataParams::deserialize(&params.unwrap_or_default());
+            }
+            Message::Notification(Notification { method, params, .. })
+                if method == NET_STREAM_CREDITS =>
+            {
+                let _ = NetStreamCreditsParams::deserialize(&params.unwrap_or_default());
+            }
+            Message::Notification(Notification { method, params, .. })
+                if method == NET_STREAM_CLOSE =>
+            {
+                let _ = NetStreamCloseParams::deserialize(&params.unwrap_or_default());
             }
             Message::Response(Response { result, .. }) => hold_hello(&approved, &result),
             Message::Notification(_) | Message::Error(_) => {}

@@ -11,7 +11,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 
-use goodfetch_confinement::launch::{LAUNCH_VARIABLE, Launch, SHIM_COMMAND, UNAVAILABLE_STATUSES};
+use goodfetch_confinement::launch::{
+    BLOCKED_BY_SMART_APP_CONTROL_STATUS, LAUNCH_VARIABLE, Launch, SHIM_COMMAND,
+    UNAVAILABLE_STATUSES, limit_exceeded_of_status,
+};
+use goodfetch_protocol::plugin::PluginResourceLimit;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use crate::children::Children;
@@ -23,6 +27,7 @@ pub struct PluginProcess {
     child: Child,
     group: Children,
     folder: PathBuf,
+    program: PathBuf,
 }
 
 /// The plugin protocol's pipes to a started instance: what the engine
@@ -49,15 +54,23 @@ impl PluginProcess {
     ///
     /// [`stop`]: Self::stop
     pub fn start(launcher: &Path, launch: &Launch) -> io::Result<(Self, Pipes)> {
-        let request = serde_json::to_string(launch).map_err(io::Error::other)?;
-        let mut command = Command::new(launcher);
-        command
-            .arg(SHIM_COMMAND)
-            .env_clear()
-            .env(LAUNCH_VARIABLE, request)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+        Self::start_with_env(launcher, launch, &[])
+    }
+
+    /// Starts the Plugin `launch` describes through `launcher`, passing
+    /// `launcher_env` alongside [`LAUNCH_VARIABLE`] (for example
+    /// `GOODFETCH_HOME` for `goodfetch-sandbox`'s allowed-root check; the
+    /// launcher clears its environment before `exec`ing the Plugin).
+    ///
+    /// # Errors
+    ///
+    /// When the OS refuses to start the launcher.
+    pub fn start_with_env(
+        launcher: &Path,
+        launch: &Launch,
+        launcher_env: &[(String, String)],
+    ) -> io::Result<(Self, Pipes)> {
+        let command = shim_command(launcher, launch, launcher_env)?;
         let mut group = Children::new()?;
         let mut child = group.spawn(command)?;
         let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
@@ -67,8 +80,70 @@ impl PluginProcess {
             child,
             group,
             folder: launch.folder.clone(),
+            program: launch.program.clone(),
         };
         Ok((process, Pipes { stdin, stdout }))
+    }
+
+    /// Starts the Plugin on Linux as [`Self::start`] does, passing
+    /// `control_fd` inherited at `target_fd` for `plugin-shim`'s `proxy_tcp`
+    /// loopback relay (ADR 0033, issue 833).
+    ///
+    /// # Errors
+    ///
+    /// When the OS refuses to start the launcher.
+    #[cfg(target_os = "linux")]
+    pub fn start_with_fd(
+        launcher: &Path,
+        launch: &Launch,
+        control_fd: std::os::unix::io::OwnedFd,
+        target_fd: libc::c_int,
+    ) -> io::Result<(Self, Pipes)> {
+        Self::start_with_fd_and_env(launcher, launch, &[], control_fd, target_fd)
+    }
+
+    /// Starts the Plugin on Linux as [`Self::start_with_env`] does, passing
+    /// `control_fd` inherited at `target_fd` for the `proxy_tcp` loopback
+    /// relay.
+    ///
+    /// # Errors
+    ///
+    /// When the OS refuses to start the launcher.
+    #[cfg(target_os = "linux")]
+    pub fn start_with_fd_and_env(
+        launcher: &Path,
+        launch: &Launch,
+        launcher_env: &[(String, String)],
+        control_fd: std::os::unix::io::OwnedFd,
+        target_fd: libc::c_int,
+    ) -> io::Result<(Self, Pipes)> {
+        let command = shim_command(launcher, launch, launcher_env)?;
+        let mut group = Children::new()?;
+        let mut child = group.spawn_with_fd(command, control_fd, target_fd)?;
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            return Err(io::Error::other("the instance's pipes were not opened"));
+        };
+        let process = Self {
+            child,
+            group,
+            folder: launch.folder.clone(),
+            program: launch.program.clone(),
+        };
+        Ok((process, Pipes { stdin, stdout }))
+    }
+
+    /// The OS process ID of the started child while it is still alive.
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    /// The Plugin executable or cached interpreter path started by this
+    /// instance's launcher (used to name the blocked file when Smart App
+    /// Control refuses it, ADR 0039).
+    #[must_use]
+    pub fn program(&self) -> &Path {
+        &self.program
     }
 
     /// Waits for the instance to end by itself.
@@ -82,6 +157,13 @@ impl PluginProcess {
     /// Cancel-safe: dropping the future leaves the instance running.
     pub async fn ended(&mut self) -> io::Result<Ended> {
         self.child.wait().await.map(Ended::of)
+    }
+
+    /// Kills the instance with every process of its group and waits for it,
+    /// leaving its private temporary folder intact for a restart.
+    pub async fn kill_group(mut self) {
+        self.group.kill_all();
+        let _ = self.child.wait().await;
     }
 
     /// Kills the instance with every process of its group, waits for it,
@@ -117,21 +199,69 @@ pub enum Ended {
     /// Its launcher found that this host cannot confine it, so it never
     /// started: `confinement_unavailable`.
     ConfinementUnavailable,
+    /// Windows' Smart App Control or another App Control policy blocked its
+    /// executable or cached interpreter from starting:
+    /// `executable_blocked_by_smart_app_control` (ADR 0039, issue 873).
+    BlockedBySmartAppControl,
+    /// The OS killed it for exceeding a declared resource limit (such as
+    /// `SIGXCPU` for `RLIMIT_CPU`, `SIGABRT` on `RLIMIT_DATA` exhaustion, or a
+    /// Windows Job Object limit).
+    LimitExceeded(PluginResourceLimit),
     /// It exited with this status, its launcher's when it never started.
     Exited(Option<i32>),
 }
 
 impl Ended {
     fn of(status: ExitStatus) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt as _;
+            match status.signal() {
+                Some(libc::SIGXCPU) => return Self::LimitExceeded(PluginResourceLimit::CpuTime),
+                Some(libc::SIGABRT) => return Self::LimitExceeded(PluginResourceLimit::Memory),
+                _ => {}
+            }
+        }
         match status.code() {
             Some(code)
                 if u8::try_from(code).is_ok_and(|code| UNAVAILABLE_STATUSES.contains(&code)) =>
             {
                 Self::ConfinementUnavailable
             }
-            code => Self::Exited(code),
+            Some(code)
+                if u8::try_from(code)
+                    .is_ok_and(|code| code == BLOCKED_BY_SMART_APP_CONTROL_STATUS) =>
+            {
+                Self::BlockedBySmartAppControl
+            }
+            Some(code) => {
+                if let Some(limit) = u8::try_from(code).ok().and_then(limit_exceeded_of_status) {
+                    Self::LimitExceeded(limit)
+                } else {
+                    Self::Exited(Some(code))
+                }
+            }
+            None => Self::Exited(None),
         }
     }
+}
+
+fn shim_command(
+    launcher: &Path,
+    launch: &Launch,
+    launcher_env: &[(String, String)],
+) -> io::Result<Command> {
+    let request = serde_json::to_string(launch).map_err(io::Error::other)?;
+    let mut command = Command::new(launcher);
+    command
+        .arg(SHIM_COMMAND)
+        .env_clear()
+        .env(LAUNCH_VARIABLE, request)
+        .envs(launcher_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    Ok(command)
 }
 
 #[cfg(all(test, unix))]

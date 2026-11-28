@@ -56,6 +56,44 @@
         "commands": [
           {
             "commands": [],
+            "name": "search"
+          },
+          {
+            "commands": [],
+            "name": "list"
+          },
+          {
+            "commands": [],
+            "name": "add"
+          },
+          {
+            "commands": [
+              {
+                "commands": [],
+                "name": "import"
+              }
+            ],
+            "name": "index"
+          },
+          {
+            "commands": [],
+            "name": "remove"
+          },
+          {
+            "commands": [],
+            "name": "update"
+          },
+          {
+            "commands": [],
+            "name": "setup"
+          }
+        ],
+        "name": "plugin"
+      },
+      {
+        "commands": [
+          {
+            "commands": [],
             "name": "explain"
           }
         ],
@@ -524,6 +562,44 @@
           }
         ],
         "name": "certs"
+      },
+      {
+        "commands": [
+          {
+            "commands": [],
+            "name": "search"
+          },
+          {
+            "commands": [],
+            "name": "list"
+          },
+          {
+            "commands": [],
+            "name": "add"
+          },
+          {
+            "commands": [
+              {
+                "commands": [],
+                "name": "import"
+              }
+            ],
+            "name": "index"
+          },
+          {
+            "commands": [],
+            "name": "remove"
+          },
+          {
+            "commands": [],
+            "name": "update"
+          },
+          {
+            "commands": [],
+            "name": "setup"
+          }
+        ],
+        "name": "plugin"
       },
       {
         "commands": [

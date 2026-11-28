@@ -29,6 +29,8 @@ jiff.workspace = true
 jsonschema.workspace = true
 proptest.workspace = true
 proptest-state-machine.workspace = true
+# Local HTTPS stand-ins (such as `OciRegistryStandIn`) sign their own certificate.
+rcgen = { workspace = true, features = ["pem", "ring"] }
 regex.workspace = true
 rusqlite.workspace = true
 # The endpoint table's runner reaches a listener that terminates TLS over
@@ -86,8 +88,6 @@ runs = ["goodfetch-collie", "goodfetch-foxhound", "goodfetch-proving-ground"]
 ignored = ["bindgen"]
 
 [dev-dependencies]
-# The fixture listeners that terminate TLS sign their own certificate.
-rcgen = { workspace = true, features = ["ring"] }
 rstest.workspace = true
 goodfetch-dev-workspace-hack.workspace = true
 

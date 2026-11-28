@@ -277,6 +277,16 @@ fn seed_inputs(
     inputs
 }
 
+fn check_client_start(params: &CrawlStartParams, context: &CallContext) -> Result<(), CallError> {
+    client_start(
+        &params.tags,
+        params.detached,
+        in_program(params),
+        &params.settings,
+        context,
+    )
+}
+
 async fn start(
     mut params: CrawlStartParams,
     context: CallContext,
@@ -286,7 +296,7 @@ async fn start(
     pages: code_free::Pages,
 ) -> Result<CrawlStarted, CallError> {
     let run_id = run_id(params.run_id.as_deref())?;
-    client_start(&params.tags, params.detached, in_program(&params), &context)?;
+    check_client_start(&params, &context)?;
     let given = std::mem::take(&mut params.limits);
     let limits = StartLimits::checked(given, run_id.as_ref(), &context).await?;
     let work = context.runs().metrics().counted_work().clone();
@@ -776,25 +786,34 @@ async fn resume_started(
         .keep_for_resume(&run_id, kept, hooks, crawls)
         .await;
     let timeout = settings.resolved().get(&TIMEOUT_RUN);
-    let resumed =
-        match resume_run(context, run_id, None, settings, timeout, pending.is_some()).await {
-            Ok(resumed) => {
-                if let Some(pending) = pending {
-                    match resumed.started_as {
-                        StartedAs::Resumed => pending.commit(),
-                        StartedAs::Ended => pending.move_to_kept(),
-                        StartedAs::New => pending.cancel(),
-                    }
+    let resumed = match resume_run(
+        context,
+        run_id,
+        None,
+        settings,
+        timeout,
+        pending.is_some(),
+        Vec::new(),
+    )
+    .await
+    {
+        Ok(resumed) => {
+            if let Some(pending) = pending {
+                match resumed.started_as {
+                    StartedAs::Resumed => pending.commit(),
+                    StartedAs::Ended => pending.move_to_kept(),
+                    StartedAs::New => pending.cancel(),
                 }
-                resumed
             }
-            Err(error) => {
-                if let Some(pending) = pending {
-                    pending.cancel();
-                }
-                return Err(error);
+            resumed
+        }
+        Err(error) => {
+            if let Some(pending) = pending {
+                pending.cancel();
             }
-        };
+            return Err(error);
+        }
+    };
     limits.give(&resumed, context).await?;
     Ok(CrawlStarted {
         started: resumed,

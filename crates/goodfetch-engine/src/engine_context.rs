@@ -36,11 +36,14 @@ use crate::known_certificates::KnownCertificates;
 use crate::ledger::Ledger;
 use crate::mask::Masks;
 use crate::needs_you::NeedsYou;
+use crate::plugin_provenance::AttestationTrustRoot;
+use crate::plugin_shim::PluginShim;
 use crate::response_cache::{Bounds, ResponseCache, ResponseSource};
 use crate::response_recording::{Recordings, Replayed};
 use crate::run_index::RunIndex;
 use crate::sandbox_probe::SandboxProbe;
 use crate::settings::{Resolved, Settings};
+use crate::signed_set::TrustRoot;
 use crate::sync::Mutex;
 use crate::tasks::TaskOwner;
 use crate::user_store::{UserStore, UserStoreKind};
@@ -159,6 +162,16 @@ pub(crate) struct Host {
     pub(crate) daemon: Option<Arc<dyn ToTheDaemon>>,
     /// The engine's `WebSub` callback registry shared with the HTTP listener.
     pub(crate) websub: Arc<WebSubRegistry>,
+    /// The trust root verifying signed Plugin index updates and offline
+    /// imports (bundled in production, injected as a value in tests, ADR 0059).
+    pub(crate) plugin_index_trust_root: TrustRoot,
+    /// The trust root verifying Plugin artifact provenance attestations
+    /// (bundled in production, injected as a value in tests, ADR 0059).
+    pub(crate) plugin_attestation_trust_root: AttestationTrustRoot,
+    /// How this engine locates its `plugin-shim` launcher (current executable
+    /// for Attached/Daemon engines; env var or pinned download for linked
+    /// Rust engines, ADR 0051, issue 1077).
+    pub(crate) plugin_shim: PluginShim,
     /// The engine's Secret masks, shared across its Runs and log writers.
     pub(crate) masks: Masks,
 }
@@ -270,6 +283,9 @@ struct Held {
     places: Option<Arc<Places>>,
     daemon: Option<Arc<dyn ToTheDaemon>>,
     websub: Arc<WebSubRegistry>,
+    plugin_index_trust_root: TrustRoot,
+    plugin_attestation_trust_root: AttestationTrustRoot,
+    plugin_shim: PluginShim,
     masks: Masks,
 }
 
@@ -310,6 +326,9 @@ impl EngineContext {
             places,
             daemon,
             websub,
+            plugin_index_trust_root,
+            plugin_attestation_trust_root,
+            plugin_shim,
             masks,
         } = host;
         Self {
@@ -329,6 +348,9 @@ impl EngineContext {
                 places: places.map(Arc::new),
                 daemon,
                 websub,
+                plugin_index_trust_root,
+                plugin_attestation_trust_root,
+                plugin_shim,
                 masks,
             }),
         }
@@ -338,6 +360,27 @@ impl EngineContext {
     /// (`/v1/websub/<id>`, ADR 0139, issue 1880).
     pub fn websub(&self) -> &Arc<WebSubRegistry> {
         &self.held.websub
+    }
+
+    /// How this engine locates its `plugin-shim` launcher executable (ADR
+    /// 0051, issue 1077).
+    #[must_use]
+    pub(crate) fn plugin_shim(&self) -> &PluginShim {
+        &self.held.plugin_shim
+    }
+
+    /// The trust root used to verify signed Plugin indexes (bundled with the
+    /// release or injected in tests, ADR 0059).
+    #[must_use]
+    pub fn plugin_index_trust_root(&self) -> &TrustRoot {
+        &self.held.plugin_index_trust_root
+    }
+
+    /// The trust root used to verify Plugin artifact provenance attestations
+    /// (bundled with the release or injected in tests, ADR 0059).
+    #[must_use]
+    pub fn plugin_attestation_trust_root(&self) -> &AttestationTrustRoot {
+        &self.held.plugin_attestation_trust_root
     }
 
     /// The Goodfetch home the engine runs in.

@@ -27,20 +27,102 @@
 //! [`extractor`] holds the Extractor's primitives and driver, and
 //! [`run_plugins`] the process Plugins one Run starts.
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;
-use goodfetch_protocol::catalog::{OperationClass, PluginKind};
+use goodfetch_protocol::catalog::{OperationClass, PluginKind, Setting};
 use goodfetch_protocol::entries;
 use goodfetch_protocol::plugin::extractor::{EXTRACT_CONTENT, EXTRACTOR};
-use goodfetch_protocol::plugin::{PLUGIN_CRASHED, PLUGIN_QUARANTINED};
+use goodfetch_protocol::plugin::hook::{HOOK, HOOK_CALL};
+use goodfetch_protocol::plugin::notification::{NOTIFICATION_CHANNEL, NOTIFICATION_SEND};
+use goodfetch_protocol::plugin::secret::{SECRET_PROVIDER, SECRET_RESOLVE};
+use goodfetch_protocol::plugin::{PLUGIN_CRASHED, PLUGIN_QUARANTINED, PluginKindName};
+use goodfetch_protocol::settings::{TIMEOUT_HOOK, TIMEOUT_MODEL, TIMEOUT_PLUGIN};
 use serde::Serialize;
 
 use crate::call_error::CallError;
+use crate::client::Client;
+use crate::deadline::Deadline;
 use crate::plugin_host::instance::CallFailure;
+use crate::settings::Resolved;
+
+/// The SDK handlers declared by one Connection's `hello` together with the
+/// [`Client`] handle used to route calls back to that Connection (ADR 0104).
+/// Bound to Runs started by that Connection only so another Client's Runs
+/// never route to them.
+#[derive(Clone, Debug)]
+pub struct SdkHandlers {
+    client: Client,
+    declared: Arc<BTreeMap<String, BTreeSet<String>>>,
+}
+
+impl SdkHandlers {
+    /// Binds `client` to its `hello`-declared `declared` handler map.
+    #[must_use]
+    pub fn new(client: Client, declared: BTreeMap<String, BTreeSet<String>>) -> Self {
+        Self {
+            client,
+            declared: Arc::new(declared),
+        }
+    }
+
+    /// Whether this Connection registered a handler named `name` for `kind`.
+    #[must_use]
+    pub fn has(&self, kind: &str, name: &str) -> bool {
+        self.declared
+            .get(kind)
+            .is_some_and(|names| names.contains(name))
+    }
+
+    /// The owning Connection's [`Client`].
+    #[must_use]
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    /// The declared handler names by kind.
+    #[must_use]
+    pub fn declared(&self) -> &BTreeMap<String, BTreeSet<String>> {
+        &self.declared
+    }
+}
+
+pub use crate::plugin_gate::{
+    EffectsGate, PluginEffectEntry, PluginEffectJournal, StreamAccountant, StreamRecord,
+    StreamTransport,
+};
+pub use crate::plugin_host::spend::{
+    DeclaredUnit, ReportedSpend, SpendAccountant, SpendTicket, plugin_price_unknown,
+};
 
 pub mod extractor;
+pub mod hook;
+pub mod notification;
 pub mod run_plugins;
+pub mod secret;
+
+/// The timeout setting governing a call to a Plugin of `kind` (ADRs 0033
+/// and 0080): `timeout.hook` for a Hook, `timeout.model` for a Model
+/// provider, and `timeout.plugin` for every other kind.
+#[must_use]
+pub fn timeout_setting(kind: &PluginKindName) -> &'static Setting {
+    if *kind == PluginKindName::HOOK {
+        &TIMEOUT_HOOK
+    } else if *kind == PluginKindName::MODEL {
+        &TIMEOUT_MODEL
+    } else {
+        &TIMEOUT_PLUGIN
+    }
+}
+
+/// The deadline for a call to a Plugin of `kind` under `settings` (or the
+/// setting's declared default when `settings` is `None`).
+#[must_use]
+pub fn deadline_for(kind: &PluginKindName, settings: Option<&Resolved>) -> Deadline {
+    Deadline::of_resolved(settings, timeout_setting(kind))
+}
 
 /// The wire name of a crawl handler's failure, `handler_failed` (ADR 0093),
 /// which the decoder gives a failure that names no code. The protocol's
@@ -140,16 +222,30 @@ fn class_name<S: serde::Serializer>(
 pub enum Primitive {
     /// The Extractor's `extract.content`.
     ExtractContent,
+    /// The Hook's `hook.call`.
+    HookCall,
+    /// The Notification channel's `notification.send`.
+    NotificationSend,
+    /// The Secret provider's `secret.resolve`.
+    SecretResolve,
 }
 
 impl Primitive {
     /// Every primitive of Collie's kinds.
-    pub const ALL: [Self; 1] = [Self::ExtractContent];
+    pub const ALL: [Self; 4] = [
+        Self::ExtractContent,
+        Self::HookCall,
+        Self::NotificationSend,
+        Self::SecretResolve,
+    ];
 
     /// Its kind.
     pub fn kind(self) -> &'static PluginKind {
         match self {
             Self::ExtractContent => &EXTRACTOR,
+            Self::HookCall => &HOOK,
+            Self::NotificationSend => &NOTIFICATION_CHANNEL,
+            Self::SecretResolve => &SECRET_PROVIDER,
         }
     }
 
@@ -157,14 +253,21 @@ impl Primitive {
     pub fn method(self) -> &'static str {
         match self {
             Self::ExtractContent => EXTRACT_CONTENT,
+            Self::HookCall => HOOK_CALL,
+            Self::NotificationSend => NOTIFICATION_SEND,
+            Self::SecretResolve => SECRET_RESOLVE,
         }
     }
 
     /// The class the engine gives each of its calls: reading a page's main
-    /// content changes nothing.
+    /// content, running a Hook (whose own Effects are gated and journaled
+    /// individually) or resolving a secret changes nothing by itself; sending
+    /// a Notification to an external channel is an Effect, so an abandoned
+    /// call is reported uncertain and never repeated blindly.
     pub fn class(self) -> OperationClass {
         match self {
-            Self::ExtractContent => OperationClass::Read,
+            Self::ExtractContent | Self::HookCall | Self::SecretResolve => OperationClass::Read,
+            Self::NotificationSend => OperationClass::Effect,
         }
     }
 }
@@ -227,6 +330,8 @@ impl Failure {
                 tracing::warn!(%malformed, "a Plugin's answer cannot be read");
                 Self::Malformed(handler_failed())
             }
+            CallFailure::DeadlineExceeded(error) => Self::DeadlineExceeded(error),
+            CallFailure::Refused(error) => Self::Refused(error),
             CallFailure::Unavailable(error) => {
                 if error.code() == PLUGIN_CRASHED.name {
                     Self::Crashed(error)

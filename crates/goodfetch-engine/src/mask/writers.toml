@@ -169,8 +169,8 @@ how = "holds no value: `skill install` writes the skill files the executable emb
 
 [[writer]]
 path = "crates/goodfetch-confinement/src/bin/goodfetch-confinement-probe.rs"
-count = 1
-how = "holds no value: the probe maps its own user ID to itself in `/proc/self/uid_map`, numbers only"
+count = 4
+how = "holds no value: the confinement probe maps its own user ID in `/proc/self/uid_map` (numbers only) and opens probe target paths to test whether the OS confinement refuses writes"
 
 [[writer]]
 path = "crates/goodfetch-confinement/src/linux/mounts.rs"
@@ -181,6 +181,16 @@ how = "holds no value: an empty file the Plugin's mount namespace binds a grante
 path = "crates/goodfetch-confinement/src/linux/namespaces.rs"
 count = 1
 how = "holds no value: the user namespace's `uid_map`, `gid_map` and `setgroups` lines, numbers and `deny` the launcher computes"
+
+[[writer]]
+path = "crates/goodfetch-engine/src/plugin_bundle.rs"
+count = 1
+how = "holds no value: unpacks a Plugin's OCI tar bundle files into a staging folder during `plugin add` or `plugin update`, never a Run's value"
+
+[[writer]]
+path = "crates/goodfetch-engine/src/plugin_store.rs"
+count = 4
+how = "holds no value: writes a Plugin's pinned OCI image index digest marker and verified signer identity marker beside its unpacked bundle in the Plugin store, never a Run's value"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/accounts/store.rs"
@@ -294,8 +304,13 @@ how = "holds no value: the Run's data key, wrapped"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/run_state.rs"
-count = 8
-how = "masked: warnings, the progress message and the Run report, its error included, are masked as `Scope::Kept` in `runs` before they are written; settings are kept by reference; the \"unclean\" mark at `off` is a constant row with no value of the Run's; `clean_up_switches` holds only SHA-256 digests and RFC 3339 timestamps"
+count = 10
+how = "masked: warnings, the progress message and the Run report, its error included, are masked as `Scope::Kept` in `runs` before they are written; settings are kept by reference; `clean_up_switches` holds only SHA-256 digests and RFC 3339 timestamps; `run_plugins` holds Plugin names, forms, kinds, origins, digests, network levels, confinement states and missing confinement part names; `plugin_change_acceptances` holds Plugin names, epochs, digests and timestamps; the \"unclean\" mark at `off` is a constant row with no value of the Run's"
+
+[[writer]]
+path = "crates/goodfetch-engine/src/runs/report.rs"
+count = 1
+how = "holds no value: each started Plugin's name, form, origin, digest, network level, confinement state and missing confinement parts, plus accepted third-party Plugin digest changes on resume"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/run_state/install.rs"

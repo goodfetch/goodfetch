@@ -161,6 +161,14 @@ CREATE TABLE payloads (
             request TEXT NOT NULL PRIMARY KEY,
             payload TEXT NOT NULL
         ) STRICT, WITHOUT ROWID;
+CREATE TABLE plugin_change_acceptances (
+        run_epoch INTEGER NOT NULL,
+        plugin TEXT NOT NULL,
+        previous_digest TEXT NOT NULL,
+        new_digest TEXT,
+        accepted_at TEXT NOT NULL,
+        PRIMARY KEY (run_epoch, plugin)
+    ) STRICT;
 CREATE TABLE pool_blocked_address_blocks (
             domain_key TEXT NOT NULL,
             block TEXT NOT NULL,
@@ -376,6 +384,16 @@ CREATE TABLE run_key (
     wrapped BLOB NOT NULL,
     key_reference TEXT NOT NULL
 ) STRICT;
+CREATE TABLE run_plugins (
+        name TEXT NOT NULL PRIMARY KEY,
+        form TEXT NOT NULL DEFAULT 'process',
+        kind TEXT,
+        origin TEXT,
+        digest TEXT,
+        network_level TEXT NOT NULL,
+        confinement TEXT NOT NULL DEFAULT 'full',
+        confinement_missing TEXT NOT NULL DEFAULT '[]'
+    ) STRICT;
 CREATE TABLE scope (
             id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
             strategy TEXT NOT NULL,

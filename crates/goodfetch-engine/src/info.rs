@@ -23,7 +23,8 @@ use crate::effect::Effects;
 use crate::engine_context::CALLER;
 use crate::{
     audit_operations, cache_operations, certs_operations, config, daemon, effect, key_value_store,
-    needs_you, needs_you_operations, robots_txt, rpc, run, run_files, run_files_operations,
+    needs_you, needs_you_operations, plugin_add, plugin_index_operations, plugin_manage,
+    plugin_setup, plugin_update, robots_txt, rpc, run, run_files, run_files_operations,
     signing_key_operations, usage,
 };
 
@@ -49,6 +50,11 @@ pub(crate) fn contribution_sharing(effects: &Effects) -> Contribution {
         .chain(certs_operations::handlers())
         .chain(needs_you_operations::handlers())
         .chain(signing_key_operations::handlers())
+        .chain(plugin_add::handlers())
+        .chain(plugin_index_operations::handlers())
+        .chain(plugin_manage::handlers())
+        .chain(plugin_setup::handlers())
+        .chain(plugin_update::handlers())
         .fold(
             Contribution::new("goodfetch-engine")
                 .with_handler(Handler::new(&ENGINE_INFO, engine_info))

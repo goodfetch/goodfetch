@@ -18,6 +18,7 @@ from goodfetch_collie_client.generated.open_values import (
     ModelUnavailableReason,
     NotAddedReason,
     NotificationEvent,
+    PluginKindName,
     ReportedHookStage,
     ScheduleCapKind,
     ScheduleState,
@@ -128,6 +129,32 @@ class AllowanceSource(StrEnum):
     """Half of physical memory, when nothing tighter applies."""
 
 
+class Approvals(BaseModel):
+    """
+    The permissions the Operator policy approved for one Plugin,
+    `plugins.<name>.approved`: each domain, Secret reference and digest on
+    its own.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    browsers: list[str] | None = None
+    """The digests of the browser downloads it may add."""
+    direct: bool | None = None
+    """Whether it may reach the network directly."""
+    effects: list[str] | None = None
+    """The domains it may cause Effects on."""
+    page_script: list[str] | None = None
+    """The domains whose pages it may run script in."""
+    secret_values: list[str] | None = None
+    """The Secret references whose value it may receive."""
+    secrets: list[str] | None = None
+    """The Secret references it may use."""
+    session_credentials: list[str] | None = None
+    """The domains whose logged-in Session's credentials it may use."""
+
+
 class ArtifactKind(StrEnum):
     """
     What a Pinned artifact is (ADR 0098: the clean-up's rule covers every
@@ -147,11 +174,46 @@ class ArtifactKind(StrEnum):
     """A full Clean-up rules set (ADR 0047)."""
     mouse_movements = "mouse_movements"
     """Recorded mouse movements (ADR 0035)."""
+    plugin = "plugin"
+    """
+    A Plugin's artifact (ADR 0033), which the Plugin store keeps rather
+    than the Browser cache.
+    """
+    plugin_runtime = "plugin_runtime"
+    """
+    A Plugin's language runtime (Node.js or Python, ADR 0033), kept in
+    the shared per-user cache and pinned by the installed Plugins that
+    declare it.
+    """
 
 
 class Asked(RootModel[Literal[True]]):
     root: Literal[True]
     """The format, with its default options."""
+
+
+class AttestationFailureReason(StrEnum):
+    """
+    Why a Plugin artifact's provenance attestation was refused (ADR 0033,
+    issue 916).
+    """
+
+    missing = "missing"
+    """No provenance attestation was attached to the artifact."""
+    bad_signature = "bad_signature"
+    """The attestation's signature did not verify under the trust root."""
+    signer_mismatch = "signer_mismatch"
+    """
+    The attestation's signer identity did not match the signer recorded in
+    the Plugin index (or the Plugin has no index-recorded signer).
+    """
+    digest_mismatch = "digest_mismatch"
+    """
+    The attestation's subject digest did not match the artifact's image
+    index digest.
+    """
+    malformed = "malformed"
+    """The attestation document could not be parsed."""
 
 
 class AuditExportParams(BaseModel):
@@ -674,6 +736,20 @@ class Completeness(StrEnum):
     """It finished, but the engine cannot vouch that nothing was missed."""
 
 
+class ConformanceResult(BaseModel):
+    """One conformance suite outcome recorded for a Plugin in the index."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    engine_version: str
+    """The engine version the suite ran against."""
+    passed: bool
+    """Whether the Plugin passed the suite."""
+    suite: str
+    """The conformance suite name, such as `extract`."""
+
+
 class ConsoleLocation(BaseModel):
     """
     Where a console message was written: its script's URL and position, as
@@ -895,6 +971,18 @@ class DialogsEnded(BaseModel):
     model_config = ConfigDict(
         extra="allow",
     )
+
+
+class Download(BaseModel):
+    """A download the engine checks against its digest."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    digest: str
+    """Its digest, `sha256:<hex>`."""
+    url: str
+    """Its HTTPS URL."""
 
 
 class DownloadId(RootModel[str]):
@@ -1327,6 +1415,12 @@ class ExtractContentParams(BaseModel):
     model_config = ConfigDict(
         extra="allow",
     )
+    handler: str | None = None
+    """
+    The registered SDK handler's name when the engine routes
+    `extract.content` to a Client's SDK handler; absent for a process
+    Plugin.
+    """
     html: str
     """The page's document, serialized as HTML."""
     url: str
@@ -1361,8 +1455,25 @@ class ExtractHandlerFailedDetails(BaseModel):
     model_config = ConfigDict(
         extra="allow",
     )
+    exception_message: str | None = None
+    """The exception's message when an SDK handler raised."""
+    exception_stack: str | None = None
+    """
+    The frames of the program's code when an SDK handler raised; empty
+    from Rust.
+    """
+    exception_type: str | None = None
+    """
+    The exception's type name when an SDK handler raised; `BoxError` or
+    `panic` from Rust (ADR 0109).
+    """
     extractor: str
     """The Extractor, as `content.extractor` names it."""
+    handler: str | None = None
+    """
+    The SDK handler's name when an SDK handler failed; absent for a
+    process Plugin.
+    """
 
 
 class ExtractorUnavailableDetails(BaseModel):
@@ -1606,6 +1717,18 @@ class HeaderValueInvalidDetails(BaseModel):
     """The header's name."""
 
 
+class HookDuplicateDetails(BaseModel):
+    """What `hook_duplicate` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    hook: str
+    """The name both Hooks carry."""
+    stage: str
+    """The stage of the second Hook, the one refused."""
+
+
 class HookFailedDetails(BaseModel):
     """
     What `hook_failed` details: the Hook, and the exception as
@@ -1696,12 +1819,39 @@ class Image(BaseModel):
     """
 
 
+class IndexRefusalReason(StrEnum):
+    """Why a Plugin index was refused or blocked third-party loading."""
+
+    bad_signature = "bad_signature"
+    """Its signature did not verify under the trust root."""
+    untrusted_signer = "untrusted_signer"
+    """Its signer identity did not match the trust root's workflow and issuer."""
+    stale = "stale"
+    """Its `version` is older than the last version seen."""
+    expired = "expired"
+    """Its `expires_at` timestamp has passed."""
+
+
 class InitScriptEnded(BaseModel):
     """What an init script's subscription answers when its page closes."""
 
     model_config = ConfigDict(
         extra="allow",
     )
+
+
+class InstalledPluginApprovals(BaseModel):
+    """The Operator policy approval state recorded for an installed Plugin."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    allow: bool | None = None
+    """Whether Operator policy allows (`true`) or denies (`false`) loading it."""
+    approved: Approvals | None = None
+    """The permissions approved in Operator policy."""
+    digest: str | None = None
+    """The digest pinned in Operator policy, when set."""
 
 
 class InternalDetails(BaseModel):
@@ -2119,6 +2269,21 @@ class MainContent(StrEnum):
     """
 
 
+class ManifestBrowser(BaseModel):
+    """
+    A browser a Plugin adds (ADR 0033), which the engine downloads, checks
+    and launches itself.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    name: str
+    """Its name."""
+    platforms: dict[str, Download]
+    """Its download for each platform, such as `linux-x64`."""
+
+
 class MarkdownContent(StrEnum):
     """How much of the page a Markdown format holds."""
 
@@ -2359,12 +2524,40 @@ class NeedsYouRemoveRefetchDomainParams(BaseModel):
     """
 
 
+class NetworkLevel(StrEnum):
+    """
+    What a process Plugin may reach on the network (ADR 0033), derived from
+    its kinds rather than chosen: see [`NetworkLevel::allowed_for`].
+    """
+
+    none = "none"
+    """
+    Nothing: it creates no socket, and reaches the outside only through
+    the engine's calls back.
+    """
+    proxy_tcp = "proxy_tcp"
+    """TCP streams through the engine's proxy, to the hosts it may reach."""
+    direct = "direct"
+    """The network directly."""
+
+
 class NotADaemonDetails(BaseModel):
     """What `not_a_daemon` details."""
 
     model_config = ConfigDict(
         extra="allow",
     )
+
+
+class NotAllowedReason(StrEnum):
+    """Why `plugin_not_allowed` refused a Plugin."""
+
+    not_allowed = "not_allowed"
+    """The Operator policy does not allow it."""
+    denied = "denied"
+    """The Operator policy denies it."""
+    digest = "digest"
+    """The Operator policy pins it to another digest."""
 
 
 class NothingDone1(BaseModel):
@@ -2386,6 +2579,64 @@ class NothingDone3(BaseModel):
         extra="allow",
     )
     reason: Literal["nothing_pending"]
+
+
+class NotificationChannelUnavailableDetails(BaseModel):
+    """What `notification_channel_unavailable` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    channel: str
+    """The channel's name in `notifications.channels.<name>`."""
+
+
+class NotificationHandlerFailedDetails(BaseModel):
+    """What `notification_handler_failed` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    channel: str
+    """The channel's name in `notifications.channels.<name>`."""
+    event_id: str
+    """The event ID of the Notification that was being sent."""
+
+
+class NotificationSendParams(BaseModel):
+    """
+    What `notification.send` hands a Notification channel Plugin or SDK
+    handler: the event's idempotency key, event name, English text and
+    optional link. Fields a newer engine adds are ignored by the receiver
+    (ADRs 0077 and 0082).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    event: NotificationEvent
+    """The Notification event's `snake_case` name, such as `run_failed`."""
+    event_id: str
+    """The event ID, the channel's idempotency key."""
+    link: str | None = None
+    """Where the Run or Schedule is shown, if anywhere."""
+    text: str
+    """The Notification's text, in English."""
+
+
+class NotificationSendResult(BaseModel):
+    """
+    What a Notification channel Plugin or SDK handler answers to
+    `notification.send`: whether the Notification was delivered, and no other
+    field.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    delivered: bool
+    """Whether the channel delivered the Notification."""
 
 
 class NotificationSubscribeParams(BaseModel):
@@ -2441,6 +2692,23 @@ class NotificationUnsubscribeResult(BaseModel):
     """The channel name."""
     removed: bool
     """Whether a subscription was removed (`false` when already absent)."""
+
+
+class Origin(StrEnum):
+    """
+    Where a Plugin comes from, which sets whether it loads by default (ADRs
+    0033 and 0035).
+    """
+
+    first_party = "first_party"
+    """Shipped in the engine's own release: allowed by default."""
+    third_party = "third_party"
+    """Anyone else's: loads only when the Operator policy allows it."""
+    private = "private"
+    """
+    A Private component, which is never first-party: loads only when the
+    Operator policy allows it.
+    """
 
 
 class OverloadedBound(StrEnum):
@@ -2971,6 +3239,111 @@ class PeriodLength(StrEnum):
     """From the first day's midnight to the next month's."""
 
 
+class Permission1(BaseModel):
+    """Causing Effects on one domain."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    domain: str
+    """The domain."""
+    permission: Literal["effects"]
+
+
+class Permission2(BaseModel):
+    """Running script in the pages of one domain."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    domain: str
+    """The domain."""
+    permission: Literal["page_script"]
+
+
+class Permission3(BaseModel):
+    """The logged-in Session's credentials for one domain."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    domain: str
+    """The domain."""
+    permission: Literal["session_credentials"]
+
+
+class Permission4(BaseModel):
+    """One Secret reference, whose value the engine inserts on the way out."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    permission: Literal["secret"]
+    reference: str
+    """The Secret reference, such as `env:TOKEN`."""
+
+
+class Permission5(BaseModel):
+    """One Secret reference's value itself, released to the Plugin."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    permission: Literal["secret_value"]
+    reference: str
+    """The Secret reference."""
+
+
+class Permission6(BaseModel):
+    """A browser the Plugin adds, for one platform, by its digest."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    digest: str
+    """The download's digest, `sha256:<hex>`."""
+    name: str
+    """The browser's name."""
+    permission: Literal["browser"]
+    platform: str
+    """The platform, such as `linux-x64`."""
+
+
+class Permission7(BaseModel):
+    """The network directly, at the `direct` level."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    permission: Literal["direct"]
+
+
+class Permission(
+    RootModel[
+        Permission1
+        | Permission2
+        | Permission3
+        | Permission4
+        | Permission5
+        | Permission6
+        | Permission7
+    ]
+):
+    root: (
+        Permission1
+        | Permission2
+        | Permission3
+        | Permission4
+        | Permission5
+        | Permission6
+        | Permission7
+    )
+    """
+    One permission a Plugin's manifest asks for, which the Operator policy
+    approves on its own.
+    """
+
+
 class PersonRequiredDetails(BaseModel):
     """What `person_required` details."""
 
@@ -3027,21 +3400,426 @@ class PlanStatus(StrEnum):
     """The Plan file is frozen."""
 
 
-class PluginRun(BaseModel):
-    """A Plugin that ran in a Run (ADRs 0016 and 0033)."""
+class PluginApproval1(BaseModel):
+    """Written into the Operator policy, and recorded in the Audit log."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    outcome: Literal["written"]
+    policy: str
+    """The Operator policy file."""
+
+
+class PluginApproval2(BaseModel):
+    """
+    Not written: the Operator policy is managed elsewhere, by a device
+    manager or a configuration tool, so the person adds this entry
+    there.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    entry: str
+    """The policy's `plugins.<name>` entry, as TOML."""
+    outcome: Literal["managed"]
+
+
+class PluginApproval(RootModel[PluginApproval1 | PluginApproval2]):
+    root: PluginApproval1 | PluginApproval2
+    """Where a person's approval of a Plugin went."""
+
+
+class PluginApprovalsRemoval1(BaseModel):
+    """Removed from the Operator policy and recorded in the Audit log."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    outcome: Literal["removed"]
+    policy: str
+    """The Operator policy file."""
+
+
+class PluginApprovalsRemoval2(BaseModel):
+    """No Operator policy approvals were present for the Plugin."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    outcome: Literal["absent"]
+
+
+class PluginApprovalsRemoval3(BaseModel):
+    """The Operator policy is managed elsewhere, so its entry was left alone."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    key: str
+    """The Operator policy key to remove there (`plugins.<name>`)."""
+    outcome: Literal["managed"]
+
+
+class PluginApprovalsRemoval(
+    RootModel[
+        PluginApprovalsRemoval1 | PluginApprovalsRemoval2 | PluginApprovalsRemoval3
+    ]
+):
+    root: PluginApprovalsRemoval1 | PluginApprovalsRemoval2 | PluginApprovalsRemoval3
+    """What happened to the Plugin's approvals in the Operator policy on removal."""
+
+
+class PluginChangedDetails(BaseModel):
+    """What `plugin_changed` details (ADR 0033)."""
 
     model_config = ConfigDict(
         extra="allow",
     )
+    current_digest: str | None = None
+    """
+    The digest currently installed in the Plugin store, or absent when
+    the Plugin is no longer installed or carries no recorded digest.
+    """
+    plugin: str
+    """The third-party Plugin's name."""
+    recorded_digest: str
+    """The multi-platform image index digest recorded when the Run used it."""
+
+
+class PluginConfinement(StrEnum):
+    """How a Plugin that ran in a Run was confined (ADRs 0016 and 0033)."""
+
+    full = "full"
+    """Full OS confinement for the Plugin's declared network level."""
+    reduced = "reduced"
+    """
+    Reduced OS confinement for a first-party Plugin, allowed by Operator
+    policy (`plugins.<name>.reduced_confinement`): `confinement_missing`
+    names the parts the host could not give.
+    """
+    unconfined = "unconfined"
+    """
+    Not confined by the engine: the user's own code (an SDK handler or Rust
+    trait implementation).
+    """
+    script_sandbox = "script_sandbox"
+    """Confined by the engine's Script sandbox (a Script Hook)."""
+
+
+class PluginDigestMismatchDetails(BaseModel):
+    """What `plugin_digest_mismatch` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    found: str
+    """The digest the reference gives."""
+    locked: str
+    """The digest the lockfile pins."""
+    lockfile: str
+    """The lockfile."""
+    name: str
+    """The Plugin's name."""
+
+
+class PluginForm(StrEnum):
+    """The form an implementation of a Plugin kind ran in (ADRs 0033 and 0104)."""
+
+    process = "process"
+    """A confined process Plugin speaking the plugin protocol over stdio."""
+    sdk_handler = "sdk_handler"
+    """An SDK handler running in the Client's process over JSON-RPC."""
+    rust_trait = "rust_trait"
+    """An in-process Rust trait implementation in an embedded engine."""
+    script_hook = "script_hook"
+    """A Script Hook running in the engine's Script sandbox."""
+
+
+class PluginIndexImported(BaseModel):
+    """
+    What `plugin.index_import` answers once the signed Plugin index is
+    verified offline, persisted and recorded in the Audit log (ADR 0033,
+    issue 919).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    expires_at: str
+    """When the index expires, in RFC 3339."""
+    plugins: Annotated[int, Field(ge=0)]
+    """Number of Plugins listed in the imported index."""
+    revocations: Annotated[int, Field(ge=0)]
+    """Number of revocation entries in the imported index."""
+    signed_at: str
+    """When CI signed the index, in RFC 3339."""
+    version: Annotated[int, Field(ge=0)]
+    """The accepted index's monotonic freshness version."""
+
+
+class PluginIndexStaleDetails(BaseModel):
+    """What `plugin_index_stale` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    expires_at: str | None = None
+    """The index's `expires_at` timestamp in RFC 3339, when known."""
+    last_seen: Annotated[int | None, Field(ge=0)] = None
+    """The last freshness `version` previously seen, when known."""
+    reason: IndexRefusalReason
+    """Why the index was refused."""
+    version: Annotated[int | None, Field(ge=0)] = None
+    """The index's `version`, when known."""
+
+
+class PluginNameAmbiguousDetails(BaseModel):
+    """What `plugin_name_ambiguous` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    name: str
+    """The Plugin name that was requested."""
+    similar: list[str]
+    """The index entry name(s) that match or closely resemble `name`."""
+
+
+class PluginNotAllowedDetails(BaseModel):
+    """What `plugin_not_allowed` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    found: str | None = None
+    """The digest installed, for a pin, when the store records one."""
+    pinned: str | None = None
+    """The digest the Operator policy pins it to, for a pin."""
+    plugin: str
+    """The Plugin's name."""
+    reason: NotAllowedReason
+    """Why it is refused."""
+
+
+class PluginPermissionDeniedDetails(BaseModel):
+    """What `plugin_permission_denied` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    permission: Permission
+    """The permission it needs."""
+    plugin: str
+    """The Plugin's name."""
+
+
+class PluginPriceUnknownDetails(BaseModel):
+    """Details carried by `plugin_price_unknown`."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    plugin: str
+    """The Plugin's name."""
+    unit: str
+    """The declared spend unit that has no price."""
+
+
+class PluginRemoved(BaseModel):
+    """
+    What `plugin.remove` answers once the Plugin is removed (ADR 0033,
+    issue 928).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    approvals: PluginApprovalsRemoval
+    """What happened to its Operator policy approvals."""
+    name: str
+    """The removed Plugin's name."""
+    removed_from_lockfile: bool
+    """Whether an entry was removed from the Plugin lockfile."""
+    removed_from_store: bool
+    """Whether an unpacked bundle was deleted from the Plugin store."""
+
+
+class PluginResourceLimit(StrEnum):
+    """Which resource limit a process Plugin exceeded (ADR 0033)."""
+
+    memory = "memory"
+    """Its memory limit, in bytes."""
+    cpu_time = "cpu_time"
+    """Its CPU time limit, in seconds."""
+    processes = "processes"
+    """Its process count limit."""
+    open_files = "open_files"
+    """Its open-file limit."""
+
+
+class PluginRevokedDetails(BaseModel):
+    """What `plugin_revoked` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    digest: str | None = None
+    """The revoked digest, when known."""
+    plugin: str
+    """The Plugin's name."""
+    reason: str
+    """Why the index revoked it."""
+
+
+class PluginRun(BaseModel):
+    """A Plugin or SDK handler that ran in a Run (ADRs 0016, 0033 and 0104)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    confinement: PluginConfinement | None = PluginConfinement.full
+    """
+    How it was confined (`full`, `reduced`, `script_sandbox` or
+    `unconfined`).
+    """
     confinement_missing: list[str] | None = None
     """
     The parts of its confinement the host could not give, under a
     reduced confinement the Operator policy allowed.
     """
+    digest: str | None = None
+    """
+    The Plugin's digest (`sha256:<hex>`), when it ran from an installed
+    bundle; absent for SDK handlers and Rust traits.
+    """
+    form: PluginForm | None = PluginForm.process
+    """
+    The form it ran in (`process`, `sdk_handler`, `rust_trait` or
+    `script_hook`).
+    """
+    kind: str | None = None
+    """
+    The Plugin kind for an SDK handler (`extract`, `notification`, `secret`,
+    etc.), so resuming a Run checks registration under the recorded kind;
+    absent for process Plugins.
+    """
     name: str
     """Its name."""
     network_level: str
-    """The network level it ran at."""
+    """
+    The network level it ran at (`none`, `proxy_tcp`, `direct`, or
+    `unconfined` for an SDK handler or Rust trait).
+    """
+    origin: Origin | None = None
+    """
+    Where a process Plugin came from (`first_party`, `third_party` or
+    `private`); absent for the user's own code (`sdk_handler`,
+    `rust_trait`).
+    """
+
+
+class PluginSearchParams(BaseModel):
+    """What `plugin.search` takes (ADR 0033, issue 919)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    kind: PluginKindName | None = None
+    """Optional filter restricting results to Plugins implementing this kind."""
+    query: str | None = None
+    """
+    Optional case-insensitive text query matching a Plugin's name, kinds
+    or signer identity; omitted lists every Plugin in the index.
+    """
+
+
+class PluginSettingsSchema(BaseModel):
+    """
+    An installed Plugin's settings schema, as `config.explain` answers it:
+    what its entry's `settings` in `plugins` takes (ADR 0033).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    name: str
+    """The Plugin's name, its key in `plugins`."""
+    schema_: Annotated[Any, Field(alias="schema")]
+    """
+    Its manifest's `settings_schema`, a JSON Schema, in which a field
+    marked `"secret": true` takes only a Secret reference.
+    """
+    version: str
+    """The version installed."""
+
+
+class PluginSetupComponent(StrEnum):
+    """
+    Which platform confinement helper `plugin.setup` verifies and installs
+    (ADRs 0033 and 0039; issues 884 and 879).
+    """
+
+    sandbox_helper = "sandbox_helper"
+    """
+    Root-owned, non-setuid Linux `goodfetch-sandbox` helper and its
+    AppArmor profile granting `userns` on Ubuntu 23.10 and later.
+    """
+    filter_broker = "filter_broker"
+    """
+    Elevated Windows `goodfetch-filter-broker` service managing persistent
+    Windows Filtering Platform filters for `proxy_tcp` and `direct`.
+    """
+
+
+class PluginSetupParams(BaseModel):
+    """What `plugin.setup` takes (ADRs 0033 and 0039; issues 884 and 879)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    attestation: str
+    """Path to the Sigstore provenance attestation JSON for `helper`."""
+    component: PluginSetupComponent | None = None
+    """
+    Which confinement helper to verify and install; defaults to
+    `filter_broker` on Windows and `sandbox_helper` on Linux.
+    """
+    helper: str
+    """
+    Path to the `goodfetch-sandbox` helper or `goodfetch-filter-broker.exe`
+    executable to verify and install.
+    """
+    profile: str | None = None
+    """
+    Optional path to a Linux AppArmor profile file to verify and install.
+    When omitted on Linux, `plugin.setup` writes the standard AppArmor
+    profile granting `userns` exclusively to the installed helper path.
+    """
+    profile_attestation: str | None = None
+    """
+    Path to the Sigstore provenance attestation JSON for `profile`;
+    required whenever `profile` is provided.
+    """
+
+
+class PluginStreamUsage(BaseModel):
+    """
+    Opaque stream traffic a Run's Plugins exchanged with one destination
+    (`host:port`) over `net.connect` or `proxy_tcp` (ADR 0033, issue 833).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    bytes: Annotated[int, Field(ge=0)]
+    """The bytes sent and received over streams to this destination."""
+    destination: str
+    """The destination, formatted as `host:port`."""
+    time: Annotated[int, Field(ge=0)]
+    """The total time streams to this destination stayed open, in milliseconds."""
 
 
 class PluginUsage(BaseModel):
@@ -4308,11 +5086,14 @@ class SampleStorePutResult(BaseModel):
 
 class SandboxEnvironment(StrEnum):
     """
-    What refuses the user namespace Chromium's sandbox starts in, on a host
-    where a fix exists or the probe does not recognise the refusal (ADR
-    0049).
+    What refuses the user namespace Chromium's sandbox starts in, and a
+    process Plugin's confinement, on a host where a fix exists or the probe
+    does not recognise the refusal (ADRs 0033 and 0049): the engine's one
+    startup probe names it for both.
     """
 
+    wsl1 = "wsl1"
+    """WSL1, which offers neither seccomp nor user namespaces."""
     docker_default_seccomp = "docker_default_seccomp"
     """
     Docker's or containerd's default seccomp profile, which refuses
@@ -4326,7 +5107,7 @@ class SandboxEnvironment(StrEnum):
     apparmor_userns = "apparmor_userns"
     """
     Ubuntu's AppArmor restriction on unprivileged user namespaces, with
-    no profile that gives the browser one.
+    no profile that gives the browser, or Goodfetch's executable, one.
     """
     unknown = "unknown"
     """
@@ -4609,6 +5390,36 @@ class SecretInputRefusedReason(StrEnum):
     """
     The receiving host was reached through an invalid-certificate
     exception (ADR 0042), so whoever holds its key may not be the site.
+    """
+
+
+class SecretResolveParams(BaseModel):
+    """
+    What `secret.resolve` asks a Secret provider Plugin for: the Secret
+    reference to resolve, under the scheme its manifest declares.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    reference: str
+    """The Secret reference to resolve (`plugin:<scheme>:<rest>`)."""
+
+
+class SecretResolveResult(BaseModel):
+    """
+    What a Secret provider Plugin answers to `secret.resolve`: the secret's
+    value, and no other field. Its `Debug` hides the value so a decoded answer
+    never reaches a log or panic message.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    value: str
+    """
+    The resolved secret value, immediately wrapped in a zeroizing
+    `SecretString` by the engine's driver.
     """
 
 
@@ -4959,6 +5770,51 @@ class SettingsLayer(StrEnum):
     """
 
 
+class SignatureBundle(BaseModel):
+    """
+    The signature bundle carried alongside a signed set (Plugin index or
+    Clean-up rules set, ADRs 0033 and 0047).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    issuer: str
+    """OIDC issuer bound into the signature."""
+    key_id: str
+    """Identifier of the verifying key in the trust root."""
+    signature: str
+    """
+    Base64-encoded Ed25519 signature over the domain-separated canonical
+    JSON payload and signer claims.
+    """
+    workflow: str
+    """Repository workflow reference bound into the signature."""
+
+
+class SignerIdentity(BaseModel):
+    """
+    The repository and workflow identity that signed a Plugin artifact or
+    index (ADR 0033).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    issuer: str
+    """
+    The OIDC issuer that minted the signing identity, such as
+    `https://token.actions.githubusercontent.com`.
+    """
+    repository: str
+    """
+    The source repository that owns the workflow, such as
+    `github.com/goodfetch/goodfetch`.
+    """
+    workflow: str
+    """The CI workflow reference that signed the artifact or index."""
+
+
 class SigningKeyCreateParams(BaseModel):
     """What `signing_key.create` takes: where the key is kept."""
 
@@ -5181,6 +6037,24 @@ class SortOrder(StrEnum):
     """Largest first: the newest first, when sorting by time."""
 
 
+class Spend(BaseModel):
+    """A unit of a Plugin's spend outside the engine (ADR 0033)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    max_per_call: Annotated[int, Field(ge=0)]
+    """
+    The most of the unit one call spends, which the engine reserves
+    before the call.
+    """
+    price: str | None = None
+    """
+    Its price, such as `0.002 USD`; without one, a currency Limit treats
+    the unit as unbounded and refuses the call.
+    """
+
+
 class StartInput(StrEnum):
     """An input of a start that differs from the Run's."""
 
@@ -5230,6 +6104,23 @@ class StateFileFormat(StrEnum):
     """A CDP `Network.Cookie` array."""
     session_export = "session_export"
     """A session export bundle, opened with `key` (ADR 0015)."""
+
+
+class StatedPermission(BaseModel):
+    """
+    A permission with what it lets the Plugin do and what the engine cannot
+    check, in plain words, as an approval states them.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    cannot_check: str
+    """What the engine cannot check once it is approved."""
+    lets: str
+    """What it lets the Plugin do."""
+    permission: Permission
+    """The permission."""
 
 
 class StopReason2(BaseModel):
@@ -6233,6 +7124,31 @@ class WebhookInvalidReason(StrEnum):
     """
 
 
+class WidenedPermission(BaseModel):
+    """
+    A permission or capability that widened between the installed manifest and
+    the target release (ADR 0033, issue 924).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    from_: Annotated[str, Field(alias="from")]
+    """The previous narrower value."""
+    kind: str
+    """
+    What widened (`network_level`, `effects`, `page_script`,
+    `session_credentials`, `secret_value`, or `browser`).
+    """
+    statement: StatedPermission | None = None
+    """
+    Plain-word statement of the widened permission when it maps to a
+    [`Permission`].
+    """
+    to: str
+    """The new wider value."""
+
+
 class World(StrEnum):
     """Where a page function runs (ADR 0085)."""
 
@@ -6733,6 +7649,22 @@ class ConfigExplainParams(BaseModel):
     """
     Run-layer values to explain with, as a Run's `settings` would give
     them.
+    """
+
+
+class ConfinementUnavailableDetails(BaseModel):
+    """
+    What `confinement_unavailable` details, where the engine's startup
+    probe found the host cannot confine a Plugin (ADRs 0033 and 0049).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    environment: SandboxEnvironment
+    """
+    What keeps the host from confining it: the same environment that
+    explains the browser's sandbox.
     """
 
 
@@ -7433,6 +8365,91 @@ class HumanPause(BaseModel):
     """Since when it waits."""
     until: str | None = None
     """The condition that ends it by itself, as text."""
+
+
+class IndexEntry(BaseModel):
+    """One Plugin listed in the Plugin index (ADR 0033)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    conformance: Annotated[
+        list[ConformanceResult] | None, Field(validate_default=True)
+    ] = []
+    """The conformance suite results CI recorded for this release."""
+    digest: str
+    """
+    The digest of its latest multi-platform OCI image index,
+    `sha256:<hex>`.
+    """
+    kinds: list[PluginKindName]
+    """The Plugin kinds it implements."""
+    name: str
+    """The Plugin's name."""
+    origin: Origin | None = Origin.third_party
+    """Whether it is first-party, third-party or a Private component."""
+    reference: str
+    """
+    Its OCI reference without digest, such as
+    `ghcr.io/goodfetch/plugins/kettle`.
+    """
+    signer: SignerIdentity
+    """
+    The repository and CI workflow identity expected to sign its
+    provenance attestation.
+    """
+
+
+class InstalledPluginInfo(BaseModel):
+    """
+    One installed Plugin in the shared Plugin store (ADRs 0033 and 0098;
+    issue 928).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    approvals: InstalledPluginApprovals | None = None
+    """
+    The Operator policy approval state for this Plugin, when any policy
+    fields are set.
+    """
+    available_in_product: bool
+    """
+    Whether at least one of the Plugin's kinds is carried by the running
+    Product (`false` marks e.g. a Sink or Fetch backend Plugin on Collie).
+    """
+    conformance: Annotated[
+        list[ConformanceResult] | None, Field(validate_default=True)
+    ] = []
+    """
+    Conformance suite results recorded in the cached Plugin index for this
+    Plugin, when listed.
+    """
+    digest: str | None = None
+    """The image index digest recorded beside its bundle, when known."""
+    kinds: list[PluginKindName]
+    """The Plugin kinds its manifest declares."""
+    name: str
+    """The Plugin's name."""
+    network_level: NetworkLevel
+    """What its manifest lets it reach on the network."""
+    settings_schema: Any | None = None
+    """
+    The JSON Schema of the Plugin's settings from its manifest, so a
+    surface can render its fields (ADR 0033).
+    """
+    signer: str | None = None
+    """
+    The signer identity recorded in the lockfile or Plugin index, when
+    known.
+    """
+    unsupported_kinds: list[PluginKindName] | None = None
+    """Kinds declared by the Plugin that the running Product does not carry."""
+    version: str
+    """Its installed version, from its manifest."""
 
 
 class KeyValueStoreBytes(BaseModel):
@@ -8333,6 +9350,39 @@ class Period(BaseModel):
     """The IANA time zone its midnights are in, such as `Europe/Paris`."""
 
 
+class PermissionDiff(BaseModel):
+    """
+    The diff of permissions between an installed Plugin manifest and a target
+    release manifest (ADR 0033, issue 924).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    added: list[StatedPermission] | None = None
+    """
+    Permissions declared by the new release that were not in the installed
+    manifest.
+    """
+    removed: list[StatedPermission] | None = None
+    """
+    Permissions declared by the installed manifest that are no longer
+    requested by the new release.
+    """
+    requires_approval: bool
+    """
+    Whether this diff adds or widens any permission and therefore requires
+    explicit person approval before applying.
+    """
+    widened: list[WidenedPermission] | None = None
+    """
+    Permissions or capabilities that became wider in the new release (for
+    example a higher `network_level`, a broader wildcard domain, a Secret
+    escalated from injected reference to raw `secret_value`, or a changed
+    browser download digest).
+    """
+
+
 class Pinner1(BaseModel):
     """A Product version."""
 
@@ -8369,6 +9419,352 @@ class PlanReport(BaseModel):
     """The steps that changed, each Agent task one entry (ADR 0100)."""
     version: Annotated[int | None, Field(ge=0)] = None
     """The version it used."""
+
+
+class PluginAddParams(BaseModel):
+    """What `plugin.add` takes."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    approve: bool | None = None
+    """
+    Whether the person approved the Plugin and each permission its
+    manifest declares, as they were shown before the call (ADR 0033):
+    the engine then allows it, pins it to its digest and approves those
+    permissions in the Operator policy, or answers the entry to put in
+    a policy managed elsewhere.
+    """
+    project: ProjectSettings | None = None
+    """
+    The project configuration the Client found, layer 3 (ADR 0083): the
+    lockfile goes beside it, else in the Goodfetch home's configuration
+    folder.
+    """
+    reference: str
+    """
+    The Plugin's OCI reference,
+    `<registry>/<repository>@sha256:<hex>` (where the repository's last
+    segment is `goodfetch-plugin-<name>` and the digest is its image
+    index's), or a Plugin name listed in the Plugin index (which resolves
+    to its pinned digest; a look-alike or ambiguous name without an exact
+    digest is refused with `plugin_name_ambiguous`). No tag names one,
+    since a tag moves.
+    """
+
+
+class PluginAdded(BaseModel):
+    """What `plugin.add` answers once the Plugin is installed and pinned."""
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    approval: PluginApproval | None = None
+    """Where the person's approval went, when they gave one."""
+    browsers: list[ManifestBrowser] | None = None
+    """
+    The browsers its manifest adds, each with its downloads per
+    platform.
+    """
+    digest: str
+    """
+    The digest of its multi-platform image index, `sha256:<hex>`, which
+    the lockfile pins.
+    """
+    env: dict[str, str] | None = None
+    """
+    The environment variables its manifest names, each by the setting
+    that values it.
+    """
+    files: list[str] | None = None
+    """The paths outside its bundle its manifest declares it may read."""
+    kinds: list[PluginKindName] | None = None
+    """The Plugin kinds its manifest declares."""
+    lockfile: str
+    """The lockfile that pins it."""
+    name: str
+    """The Plugin's name."""
+    network_level: NetworkLevel | None = NetworkLevel.none
+    """What its manifest lets it reach on the network."""
+    permissions: list[StatedPermission] | None = None
+    """
+    Each permission its manifest declares, with what it lets the Plugin
+    do and what the engine cannot check.
+    """
+    processes: list[str] | None = None
+    """The executables its manifest declares it may start."""
+    signer: SignerIdentity | None = None
+    """
+    The verified signer identity recorded from the artifact's provenance
+    attestation, when verified.
+    """
+    spend: dict[str, Spend] | None = None
+    """
+    The spend units its manifest declares outside the engine, each with
+    its maximum per call and optional price (ADR 0033).
+    """
+    version: str
+    """Its version, as its manifest names it."""
+
+
+class PluginAttestationInvalidDetails(BaseModel):
+    """What `plugin_attestation_invalid` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    digest: str
+    """The artifact's image index digest, `sha256:<hex>`."""
+    expected_signer: SignerIdentity | None = None
+    """The signer identity recorded in the Plugin index, when listed."""
+    found_signer: SignerIdentity | None = None
+    """The signer identity carried by the attestation, when readable."""
+    name: str
+    """The Plugin's name."""
+    reason: AttestationFailureReason
+    """Why verification failed."""
+
+
+class PluginLimitExceededDetails(BaseModel):
+    """What `plugin_limit_exceeded` details (ADR 0033)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    limit: Annotated[int, Field(ge=0)]
+    """
+    The enforced limit value (bytes for `memory`, seconds for `cpu_time`,
+    count for `processes` and `open_files`).
+    """
+    plugin: str
+    """The Plugin's name."""
+    resource: PluginResourceLimit
+    """Which resource limit was exceeded."""
+
+
+class PluginListParams(BaseModel):
+    """What `plugin.list` takes (ADR 0098, issue 928)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    project: ProjectSettings | None = None
+    """
+    The project configuration the Client found, layer 3 (ADR 0083): used
+    to read the project's lockfile and settings when present.
+    """
+
+
+class PluginListResult(BaseModel):
+    """What `plugin.list` answers (ADR 0098, issue 928)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    plugins: Annotated[
+        list[InstalledPluginInfo] | None, Field(validate_default=True)
+    ] = []
+    """Every installed Plugin in the shared Plugin store, sorted by name."""
+    product: Product
+    """The Product that answered the list (`collie` or `foxhound`)."""
+
+
+class PluginRemoveParams(BaseModel):
+    """What `plugin.remove` takes (ADR 0033, issue 928)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    name: str
+    """The name of the Plugin to remove."""
+    project: ProjectSettings | None = None
+    """
+    The project configuration the Client found, layer 3 (ADR 0083): the
+    lockfile beside it is updated, else the one in the Goodfetch home's
+    configuration folder.
+    """
+
+
+class PluginSearchResult(BaseModel):
+    """What `plugin.search` answers (ADR 0033, issue 919)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    expired: bool | None = None
+    """
+    Whether the cached Plugin index is past its expiry at the query
+    instant.
+    """
+    expires_at: str | None = None
+    """RFC 3339 expiry timestamp of the cached Plugin index, when present."""
+    index_version: Annotated[int | None, Field(ge=0)] = None
+    """
+    Freshness version of the cached Plugin index, when one has been
+    loaded or imported.
+    """
+    plugins: Annotated[list[IndexEntry] | None, Field(validate_default=True)] = []
+    """
+    Matching Plugins from the index, each carrying its kinds, signer
+    identity and conformance results.
+    """
+
+
+class PluginSetupResult(BaseModel):
+    """
+    What `plugin.setup` answers once the helper or Windows filter broker is
+    verified and installed (ADRs 0033 and 0039; issues 884 and 879).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    component: PluginSetupComponent
+    """Which component was verified and installed."""
+    helper_digest: str
+    """The SHA-256 digest (`sha256:<hex>`) of the verified binary bytes."""
+    helper_path: str
+    """
+    Where the verified `goodfetch-sandbox` helper or
+    `goodfetch-filter-broker.exe` binary was installed.
+    """
+    profile_loaded: bool
+    """
+    Whether `apparmor_parser --replace` loaded the Linux profile into the
+    kernel.
+    """
+    profile_path: str
+    """
+    Where the Linux AppArmor profile was installed (empty for Windows
+    `filter_broker`).
+    """
+    service_installed: bool | None = False
+    """Whether the Windows filter broker service was registered and started."""
+    service_name: str | None = None
+    """
+    Windows Service Control Manager name registered for `filter_broker`, if
+    applicable.
+    """
+    signer: SignerIdentity
+    """The verified signer identity carried by the attestation."""
+
+
+class PluginSignerChangedDetails(BaseModel):
+    """What `plugin_signer_changed` details (ADR 0033, issue 924)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    digest: str
+    """The target release's image index digest, `sha256:<hex>`."""
+    found_signer: SignerIdentity
+    """The verified signer identity of the target release."""
+    name: str
+    """The Plugin's name."""
+    previous_signer: str
+    """The signer identity previously recorded for the installed Plugin."""
+
+
+class PluginUnitUsage(BaseModel):
+    """
+    What a Run used of one spend unit a Plugin reported, and its price when
+    priced (ADR 0033).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    from_plugin: bool | None = True
+    """
+    Marks that this figure came from a Plugin rather than engine
+    measurement (ADRs 0016 and 0033).
+    """
+    plugin: str
+    """The Plugin's name."""
+    price: UsageAmount | None = None
+    """The price of those units, when priced, in millionths of its currency."""
+    quantity: Annotated[int, Field(ge=0)]
+    """The raw quantity reported, recorded in full."""
+    unit: str
+    """The spend unit's name, as declared in the manifest's `spend` table."""
+
+
+class PluginUpdateParams(BaseModel):
+    """What `plugin.update` takes (ADR 0033, issue 924)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    approve: bool | None = None
+    """
+    Whether the person approved any added or widened permissions shown in
+    the diff (writes the updated Operator policy entry).
+    """
+    approve_signer_change: bool | None = None
+    """
+    Whether the person explicitly approved a changed signer identity when
+    the new release's verified signer differs from the previously recorded
+    signer.
+    """
+    preview: bool | None = None
+    """
+    When `true`, inspect the target release and return its new digest,
+    signer identity and permission diff without modifying the Plugin store,
+    lockfile or Operator policy.
+    """
+    project: ProjectSettings | None = None
+    """
+    The project configuration the Client found, layer 3 (ADR 0083): the
+    lockfile beside it is updated, else the Goodfetch home's lockfile.
+    """
+    reference: str
+    """
+    The target release: either a digest-pinned OCI reference
+    `<registry>/<repository>@sha256:<hex>`, or a Plugin name listed in the
+    cached Plugin index (which resolves to its pinned digest).
+    """
+
+
+class PluginUpdated(BaseModel):
+    """What `plugin.update` answers (ADR 0033, issue 924)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    applied: bool
+    """
+    Whether the update was applied to the Plugin store and lockfile
+    (`false` on a `preview` call).
+    """
+    approval: PluginApproval | None = None
+    """Where the person's updated approval went, when written or managed."""
+    diff: PermissionDiff
+    """
+    The added, widened and removed permissions between the installed
+    release and the target release.
+    """
+    digest: str
+    """The target release's image index digest, `sha256:<hex>`."""
+    lockfile: str
+    """The lockfile that pins this Plugin."""
+    name: str
+    """The Plugin's name."""
+    previous_digest: str | None = None
+    """The previously installed image index digest, when recorded."""
+    previous_signer: str | None = None
+    """The signer identity previously recorded in the lockfile, when any."""
+    previous_version: str
+    """The previously installed version."""
+    signer: SignerIdentity | None = None
+    """The verified signer identity of the target release, when attested."""
+    signer_changed: bool
+    """
+    Whether the target release's signer differs from the previously
+    recorded signer.
+    """
+    version: str
+    """The target release's version."""
 
 
 class PolicyChange(BaseModel):
@@ -8551,6 +9947,25 @@ class ResponseOrigin1(BaseModel):
 class ResponseOrigin(RootModel[ResponseOrigin1 | ResponseOrigin2]):
     root: ResponseOrigin1 | ResponseOrigin2
     """What answered a Record's request in place of the network."""
+
+
+class Revocation(BaseModel):
+    """
+    One entry of the Plugin index's revocation list (ADR 0033): revokes a
+    specific artifact digest, a signer identity, or both.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    digest: str | None = None
+    """The revoked multi-platform OCI image index digest, `sha256:<hex>`."""
+    reason: str
+    """Why the digest or signer was revoked."""
+    revoked_at: str
+    """When the revocation was issued, in RFC 3339."""
+    signer: SignerIdentity | None = None
+    """A revoked signer identity: revokes every Plugin attested by it."""
 
 
 class RouteAbortParams(BaseModel):
@@ -10264,6 +11679,35 @@ class PageReadParams(BaseModel):
     """The page."""
 
 
+class PluginIndex(BaseModel):
+    """
+    The Plugin index document (`plugin-index/index.json`, ADRs 0033, 0052
+    and 0066): no `major.minor` format version, carrying only its monotonic
+    freshness `version`, signing and expiry timestamps, listed Plugins and
+    revocation list.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    expires_at: str
+    """When this index expires (14 days after signing), in RFC 3339."""
+    plugins: Annotated[list[IndexEntry] | None, Field(validate_default=True)] = []
+    """
+    The Plugins currently listed in the index. Delisting removes an entry
+    here without adding it to `revocations`.
+    """
+    revocations: Annotated[list[Revocation] | None, Field(validate_default=True)] = []
+    """Revoked digests and signer identities."""
+    signed_at: str
+    """When CI signed this index, in RFC 3339."""
+    version: Annotated[int, Field(ge=0)]
+    """
+    Monotonic freshness version: an index with an older version than the
+    last seen is refused as stale.
+    """
+
+
 class RecipeStartParams(BaseModel):
     """What `recipe.start` takes."""
 
@@ -10552,6 +11996,16 @@ class RunUsage(BaseModel):
     """Its Paid fetches, by currency (ADR 0045)."""
     paid_solves: list[UsageAmount] | None = None
     """Its paid solves, by currency (ADR 0035)."""
+    plugin_streams: list[PluginStreamUsage] | None = None
+    """
+    Its Plugins' opaque `net.connect` and `proxy_tcp` streams, by
+    destination (`host:port`), in destination order (ADR 0033).
+    """
+    plugin_units: list[PluginUnitUsage] | None = None
+    """
+    Its Plugins' reported raw spend units, by Plugin and unit, with each
+    unit's price when priced (ADR 0033), in Plugin then unit order.
+    """
     plugins: list[PluginUsage] | None = None
     """
     Its calls into Plugin kinds' implementations, of every form, and the
@@ -10605,6 +12059,12 @@ class SettingsExplanation(BaseModel):
     )
     files: list[SettingsFile]
     """The files of the configuration layers, lowest first."""
+    plugins: list[PluginSettingsSchema] | None = None
+    """
+    Each installed Plugin whose manifest declares a `settings_schema`,
+    by name, with that schema: what `plugins.<name>.settings` takes
+    (ADR 0033). Explaining keys that leave `plugins` out lists none.
+    """
     policy_version: str | None = None
     """
     The Operator policy's version, `sha256:` and the first 16 hex digits
@@ -10613,6 +12073,21 @@ class SettingsExplanation(BaseModel):
     """
     settings: list[ExplainedSetting]
     """Each setting, by key."""
+
+
+class SignedBundle(BaseModel):
+    """
+    A signed, versioned, expiring set together with its [`SignatureBundle`]
+    (ADRs 0033 and 0047).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    bundle: SignatureBundle
+    """The signature bundle verifying `payload`."""
+    payload: PluginIndex
+    """The signed document."""
 
 
 class UsageListResult(BaseModel):
@@ -10666,6 +12141,19 @@ class FormatsParams(BaseModel):
     """The formats."""
     page_id: PageId
     """The page."""
+
+
+class PluginIndexImportParams(BaseModel):
+    """What `plugin.index_import` takes (ADR 0033, issue 919)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    bundle: SignedBundle
+    """
+    The signed Plugin index bundle to verify offline against the release's
+    trust root and persist in the Goodfetch home.
+    """
 
 
 class RecordRead(BaseModel):

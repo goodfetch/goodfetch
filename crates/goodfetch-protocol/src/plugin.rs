@@ -24,15 +24,31 @@ use std::time::Duration;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::{Entries, ErrorCodeDefinition, ErrorGroup, Product, ProtocolVersion};
+use crate::catalog::{
+    Entries, ErrorCodeDefinition, ErrorGroup, Product, ProtocolVersion, SharedType, SharedTypeValue,
+};
 use crate::error_code::ErrorCode;
 use crate::jsonrpc::RequestId;
 use crate::run::RunId;
+use crate::security::SandboxEnvironment;
 
+pub mod add;
+pub mod approvals;
 pub mod extractor;
 mod fuzz;
+pub mod hook;
+pub mod index;
+pub mod lockfile;
+pub mod manage;
 mod manifest;
 mod names;
+pub mod net;
+pub mod notification;
+pub mod secret;
+pub mod settings;
+pub mod setup;
+pub mod spend;
+pub mod update;
 
 pub use fuzz::{fuzz_plugin_manifest, fuzz_plugin_messages};
 pub use manifest::{
@@ -257,23 +273,17 @@ impl HelloRefusal {
 ///
 /// # Errors
 ///
-/// [`HelloRefusal::ProtocolUnsupported`] when the version is none of
-/// `engine`'s, and otherwise [`HelloRefusal::ManifestMismatch`] naming the
-/// first part that differs, in the manifest's order.
-pub fn check_hello(
-    engine: PluginProtocolRange,
-    approved: &PluginManifest,
-    result: &PluginHelloResult,
-) -> Result<(), HelloRefusal> {
-    if !engine.contains(result.protocol_version) {
-        return Err(HelloRefusal::ProtocolUnsupported {
-            found: result.protocol_version,
-            engine,
-        });
-    }
+fn declared_kinds(result: &PluginHelloResult) -> Option<BTreeSet<PluginKindName>> {
     let kinds: BTreeSet<PluginKindName> =
         result.kinds.iter().map(|declared| declared.kind).collect();
-    let mismatch = if kinds != approved.kinds || kinds.len() != result.kinds.len() {
+    (kinds.len() == result.kinds.len()).then_some(kinds)
+}
+
+fn manifest_mismatch(
+    approved: &PluginManifest,
+    result: &PluginHelloResult,
+) -> Option<ManifestField> {
+    if declared_kinds(result).as_ref() != Some(&approved.kinds) {
         Some(ManifestField::Kinds)
     } else if result.hook_stages != approved.hook_stages {
         Some(ManifestField::HookStages)
@@ -283,10 +293,37 @@ pub fn check_hello(
         Some(ManifestField::NetworkLevel)
     } else {
         None
-    };
-    match mismatch {
+    }
+}
+
+/// Checks `result`, a Plugin's answer to `hello`, against `engine`'s plugin
+/// protocol range and the Plugin's `approved` manifest (ADR 0066).
+///
+/// # Errors
+///
+/// [`HelloRefusal::ProtocolUnsupported`] when the version is none of
+/// `engine`'s, and otherwise [`HelloRefusal::ManifestMismatch`] naming the
+/// first part that differs, in the manifest's order.
+pub fn check_hello(
+    engine: PluginProtocolRange,
+    approved: &PluginManifest,
+    result: &PluginHelloResult,
+) -> Result<(), HelloRefusal> {
+    check_protocol_version(engine, result.protocol_version)?;
+    match manifest_mismatch(approved, result) {
         Some(field) => Err(HelloRefusal::ManifestMismatch { field }),
         None => Ok(()),
+    }
+}
+
+fn check_protocol_version(
+    engine: PluginProtocolRange,
+    found: ProtocolVersion,
+) -> Result<(), HelloRefusal> {
+    if engine.contains(found) {
+        Ok(())
+    } else {
+        Err(HelloRefusal::ProtocolUnsupported { found, engine })
     }
 }
 
@@ -332,6 +369,99 @@ pub const PLUGIN_QUARANTINED: ErrorCodeDefinition = ErrorCodeDefinition {
     arrived_in: ARRIVED_IN,
 };
 
+/// A process Plugin killed for exceeding a declared resource limit (ADR 0033).
+pub const PLUGIN_LIMIT_EXCEEDED: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "plugin_limit_exceeded",
+    description: "The process Plugin exceeded its memory, CPU time, process count or open-file limit and was killed under the crash rules. Not retryable; raise the Plugin's limit in its manifest and Operator policy, or fix the Plugin.",
+    group: ErrorGroup::Unavailable,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// A third-party Plugin whose digest changed before a Run resumed (ADR 0033).
+pub const PLUGIN_CHANGED: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "plugin_changed",
+    description: "A third-party Plugin recorded in the Run's state now has a different digest in the Plugin store than when the Run used it, so the resume was refused rather than switching third-party code silently. Pass `--accept-plugin-change <name>` (`accept_plugin_change`) to accept the change and record it in run state and the Audit log, or restore the previous Plugin digest.",
+    group: ErrorGroup::Refused,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// What `plugin_changed` details (ADR 0033).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PluginChangedDetails {
+    /// The Run's ID.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub run_id: crate::run::RunId,
+    /// The third-party Plugin's name.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub plugin: String,
+    /// The multi-platform image index digest recorded when the Run used it.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub recorded_digest: String,
+    /// The digest currently installed in the Plugin store, or absent when
+    /// the Plugin is no longer installed or carries no recorded digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub current_digest: Option<String>,
+    /// How to accept the change on resume.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub fix: String,
+}
+
+/// Which resource limit a process Plugin exceeded (ADR 0033).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginResourceLimit {
+    /// Its memory limit, in bytes.
+    Memory,
+    /// Its CPU time limit, in seconds.
+    CpuTime,
+    /// Its process count limit.
+    Processes,
+    /// Its open-file limit.
+    OpenFiles,
+}
+
+impl PluginResourceLimit {
+    /// Its `snake_case` name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Memory => "memory",
+            Self::CpuTime => "cpu_time",
+            Self::Processes => "processes",
+            Self::OpenFiles => "open_files",
+        }
+    }
+}
+
+/// What `plugin_limit_exceeded` details (ADR 0033).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PluginLimitExceededDetails {
+    /// The Plugin's name.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub plugin: String,
+    /// Which resource limit was exceeded.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub resource: PluginResourceLimit,
+    /// The enforced limit value (bytes for `memory`, seconds for `cpu_time`,
+    /// count for `processes` and `open_files`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub limit: u64,
+}
+
+/// A process Plugin quarantined for the rest of its run in the Audit log
+/// (ADR 0033).
+pub const PLUGIN_QUARANTINED_AUDIT: SharedTypeValue = SharedTypeValue {
+    shared_type: SharedType::AuditKind,
+    name: "plugin_quarantined",
+    description: "A process Plugin crashed three times within 10 minutes of a Run and was quarantined for the rest of the Run: the Plugin, the Run and the crash count.",
+    arrived_in: ARRIVED_IN,
+};
+
 /// A Plugin whose confinement the host cannot provide (ADR 0033).
 pub const CONFINEMENT_UNAVAILABLE: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "confinement_unavailable",
@@ -341,6 +471,19 @@ pub const CONFINEMENT_UNAVAILABLE: ErrorCodeDefinition = ErrorCodeDefinition {
     exit_code: None,
     arrived_in: ARRIVED_IN,
 };
+
+/// What `confinement_unavailable` details, where the engine's startup
+/// probe found the host cannot confine a Plugin (ADRs 0033 and 0049).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ConfinementUnavailableDetails {
+    /// What keeps the host from confining it: the same environment that
+    /// explains the browser's sandbox.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub environment: SandboxEnvironment,
+    /// The fix for that environment.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub fix: String,
+}
 
 /// The Error codes of running a process Plugin.
 pub const ENTRIES: Entries = Entries {
@@ -352,14 +495,16 @@ pub const ENTRIES: Entries = Entries {
         PLUGIN_MANIFEST_MISMATCH,
         PLUGIN_PROTOCOL_UNSUPPORTED,
         PLUGIN_CRASHED,
+        PLUGIN_LIMIT_EXCEEDED,
+        PLUGIN_CHANGED,
         PLUGIN_QUARANTINED,
         CONFINEMENT_UNAVAILABLE,
     ],
     plugin_kinds: &[],
     metrics: &[],
-    settings: &[],
+    settings: &[settings::PLUGINS],
     hook_stages: &[],
-    shared_type_values: &[],
+    shared_type_values: &[PLUGIN_QUARANTINED_AUDIT],
 };
 
 #[cfg(test)]

@@ -1,0 +1,42 @@
+#:schema ./journey.schema.json
+id = "J-050"
+title = "Crawl a site with honeypot links and a labyrinth; no trap is fetched and the decoy is reported"
+goal = """
+A person crawls a site with honeypot links in the browser with robots.txt off \
+so only trap-link avoidance protects the traps, crawls a labyrinth page marked \
+noindex against a Page check expecting real item content, and then re-crawls \
+the hidden-links page with `crawl.trap_links.avoid` switched off. With \
+avoidance on, no honeypot link MUST be fetched by the Proving ground and every \
+visible item link MUST be fetched; the labyrinth page MUST be reported as \
+blocked with Block cause `decoy`; and with avoidance off, honeypot links MUST \
+be fetched while the Run report records `crawl.trap_links.avoid` in `weakened` \
+and `trap_links_off` in `warnings`."""
+area = 8
+product = "foxhound"
+status = "active"
+covers = ["story:8-226", "story:8-227", "story:8-230", "row:CO-11", "block-cause:decoy"]
+
+[proving_ground]
+seed = 8
+tasks = []
+
+[surfaces]
+cli = "M1"
+
+[[steps]]
+text = "Crawl the site's hidden-links page in the browser with robots.txt off so only trap-link avoidance protects the honeypots"
+
+[[steps]]
+text = "Crawl the labyrinth page with a Page check expecting real item content"
+
+[[steps]]
+text = "Crawl the site's hidden-links page again with crawl.trap_links.avoid switched off and robots.txt off"
+
+[[expect]]
+text = "No honeypot link is fetched by the Proving ground, and every visible item link is fetched"
+
+[[expect]]
+text = "The labyrinth page is reported as blocked with Block cause decoy in its outcomes and Run report"
+
+[[expect]]
+text = "With trap-link avoidance switched off, honeypot links are fetched and the Run report lists crawl.trap_links.avoid in weakened and trap_links_off in warnings"

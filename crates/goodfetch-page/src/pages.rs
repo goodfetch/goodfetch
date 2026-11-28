@@ -1067,6 +1067,32 @@ impl BrowserPages for Opener {
         })
     }
 
+    fn is_session_open<'a>(
+        &'a self,
+        run_id: &'a RunId,
+        pooled: &'a PooledSession,
+    ) -> Opening<'a, bool> {
+        Box::pin(async move {
+            self.pages
+                .sessions
+                .is_pool_session_open(run_id, pooled)
+                .await
+        })
+    }
+
+    fn open_session<'a>(
+        &'a self,
+        run_id: &'a RunId,
+        pooled: &'a PooledSession,
+        context: &'a CallContext,
+    ) -> Opening<'a, Result<(), CallError>> {
+        Box::pin(async move {
+            Box::pin(self.pages.sessions.pool_session(run_id, pooled, context))
+                .await
+                .map(|_| ())
+        })
+    }
+
     fn close<'a>(&'a self, page_id: &'a PageId) -> Opening<'a, ()> {
         Box::pin(async move {
             if let Err(error) = self.pages.sessions.close_page(page_id, false).await {
@@ -1099,6 +1125,17 @@ impl BrowserPages for Opener {
         Box::pin(async move {
             let page = self.pages.sessions.page(page_id).await.ok()?;
             page.driver.relay()?.exception(host)
+        })
+    }
+
+    fn forwarded<'a>(&'a self, page_id: &'a PageId, url: &'a str) -> Opening<'a, bool> {
+        Box::pin(async move {
+            let Ok(page) = self.pages.sessions.page(page_id).await else {
+                return false;
+            };
+            page.driver
+                .proxy()
+                .is_some_and(|proxy| proxy.forwarded(url))
         })
     }
 
@@ -1147,6 +1184,13 @@ impl BrowserPages for Opener {
                 .engine_page(&session, &value, EngineWork::Request)
                 .await?;
             let fetched = browser_fetch::send(engine_page.driver(), &steps, &sent).await;
+            let forwarded = fetched.as_ref().is_ok_and(|fetched| {
+                !fetched.response.from_service_worker
+                    && engine_page
+                        .driver()
+                        .proxy()
+                        .is_some_and(|proxy| proxy.forwarded(&fetched.response.url))
+            });
             engine_page.close().await;
             let fetched = fetched?;
             let headers = fetched
@@ -1169,6 +1213,7 @@ impl BrowserPages for Opener {
                         FetchedBody::Cut { received, expected }
                     }
                 },
+                forwarded,
             })
         })
     }

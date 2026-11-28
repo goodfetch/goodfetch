@@ -790,6 +790,18 @@ number = 4
 kind = "setting"
 prefix = "audit."
 
+# Area 4's personal data retention and erasure (#694): `datasets.<name>.retention`
+# and `run.erase`.
+[[area]]
+number = 4
+kind = "setting"
+prefix = "datasets"
+
+[[area]]
+number = 4
+kind = "operation"
+prefix = "run.erase"
+
 # Area 4's switchable security controls (#614): the `security.*` settings.
 [[area]]
 number = 4
@@ -855,6 +867,12 @@ prefix = "session.source"
 number = 6
 kind = "setting"
 prefix = "session.pool."
+
+# Area 8's proxy-tier escalation (#600, ADR 0021): its `escalation.*` keys.
+[[area]]
+number = 8
+kind = "setting"
+prefix = "escalation."
 
 # The Response cache (spec #580, #793, #798, ADR 0046): its settings, the
 # refusal of a `replay` the Operator policy does not allow, its format, and
@@ -971,6 +989,13 @@ prefix = "extraction."
 number = 6
 kind = "setting"
 prefix = "crawl.keep_url_fragment"
+
+# Area 8, Stealth and Challenge solving, Foxhound: trap-link avoidance
+# (ADRs 0023 and 0035, #1157).
+[[area]]
+number = 8
+kind = "setting"
+prefix = "crawl.trap_links."
 
 # The Frontier's learning from the crawl's pages, switchable (ADR 0138).
 [[area]]

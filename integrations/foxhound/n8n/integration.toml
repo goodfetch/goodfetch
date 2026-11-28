@@ -1,0 +1,11 @@
+# Foxhound Integration for n8n (ADRs 0027, 0070, 0072, 0090, 0095; spec #611, issue 1524).
+actions = [
+  "start-recipe",
+  "start-catalog-run",
+  "get-run-report",
+  "get-run-progress",
+  "start-crawl",
+  "get-records",
+  "export-dataset",
+]
+triggers = ["notification"]

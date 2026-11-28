@@ -2822,3 +2822,21 @@ journey = false
 not_journey = "reach"
 product = "foxhound"
 status = "active"
+
+[[story]]
+id = 1139
+title = "As a workflow-tool user, I want Foxhound's Integrations (n8n `@goodfetch/n8n-nodes-foxhound`; Zapier, Make and Power Automate apps \"Goodfetch Foxhound\"; Pipedream components and Activepieces pieces `goodfetch-foxhound`) to add start a crawl Recipe, get Records (a range) and export a Dataset to Collie's actions, so that a crawl runs inside the tool I already use **(shape)** (ADRs 0027, 0095)."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1145
+title = "As a workflow-tool user, I want each Integration to announce the Product it is built for in `hello`, so that a Foxhound Integration on a Collie engine is refused with `not_in_product` (ADRs 0087, 0095)."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"

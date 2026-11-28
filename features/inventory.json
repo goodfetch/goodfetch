@@ -3884,6 +3884,26 @@
       ]
     },
     {
+      "id": "integration:activepieces/export-dataset",
+      "kind": "integration",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "integration:activepieces/get-records",
+      "kind": "integration",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "integration:activepieces/get-run-progress",
       "kind": "integration",
       "area": 11,
@@ -3928,6 +3948,16 @@
       ]
     },
     {
+      "id": "integration:activepieces/start-crawl",
+      "kind": "integration",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "integration:activepieces/start-recipe",
       "kind": "integration",
       "area": 11,
@@ -3935,6 +3965,26 @@
       "status": "active",
       "products": [
         "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "integration:n8n/export-dataset",
+      "kind": "integration",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "integration:n8n/get-records",
+      "kind": "integration",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
         "foxhound"
       ]
     },
@@ -3979,6 +4029,16 @@
       "status": "active",
       "products": [
         "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "integration:n8n/start-crawl",
+      "kind": "integration",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
         "foxhound"
       ]
     },
@@ -10239,7 +10299,7 @@
     {
       "id": "setting:datasets",
       "kind": "setting",
-      "area": null,
+      "area": 4,
       "milestone": null,
       "status": "active",
       "products": [
@@ -15880,6 +15940,16 @@
       ]
     },
     {
+      "id": "story:11-1139",
+      "kind": "story",
+      "area": 11,
+      "milestone": "M4 Everything else",
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "story:11-114",
       "kind": "story",
       "area": 11,
@@ -15905,6 +15975,16 @@
       "kind": "story",
       "area": 11,
       "milestone": "M2 Client surfaces",
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "story:11-1145",
+      "kind": "story",
+      "area": 11,
+      "milestone": "M4 Everything else",
       "status": "active",
       "products": [
         "foxhound"

@@ -1,0 +1,252 @@
+// Unit tests for `@goodfetch/foxhound-integrations-core` (ADRs 0027, 0056, 0070,
+// 0072, 0095; spec #611, issue 1524): generated-surface kept-off check, zero
+// Foxhound dependencies, complete catalog Error code mapping table, and
+// Standard Webhooks delivery verification.
+import { createHmac } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, test } from "vitest";
+import {
+  INTEGRATION_ACTIONS,
+  INTEGRATION_FORM,
+  INTEGRATION_PRODUCT,
+  INTEGRATION_TRIGGERS,
+  IntegrationHttpClient,
+  IntegrationToolError,
+  rangePageParams,
+  recordsAnswer,
+  KEPT_OFF_INTEGRATION_OPERATIONS,
+  mapCatalogError,
+  verifyNotificationDelivery,
+} from "./index.ts";
+
+const REPO_ROOT = resolve(fileURLToPath(new URL("../../../..", import.meta.url)));
+
+function readJson(path: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new TypeError(`expected JSON object at ${path}`);
+  }
+  const result: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(parsed)) {
+    result[key] = value;
+  }
+  return result;
+}
+
+function signStandardWebhookV1(
+  secret: string,
+  id: string,
+  timestamp: number,
+  body: string,
+): string {
+  const key = Buffer.from(secret.slice("whsec_".length), "base64");
+  const digest = createHmac("sha256", key).update(`${id}.${timestamp}.${body}`).digest("base64");
+  return `v1,${digest}`;
+}
+
+describe("@goodfetch/foxhound-integrations-core", () => {
+  test(
+    "announces form catalog and Product foxhound, exposes no kept-off entry, and depends on no Foxhound package",
+    { tags: ["story:11-1139", "story:11-1145"] },
+    () => {
+      expect(INTEGRATION_PRODUCT).toBe("foxhound");
+      expect(INTEGRATION_FORM).toBe("catalog");
+      expect(INTEGRATION_ACTIONS.map((action) => action.id)).toEqual([
+        "start-recipe",
+        "start-catalog-run",
+        "get-run-report",
+        "get-run-progress",
+        "start-crawl",
+        "get-records",
+        "export-dataset",
+      ]);
+      expect(INTEGRATION_TRIGGERS.map((trigger) => trigger.id)).toEqual(["notification"]);
+
+      const keptOff = new Set(KEPT_OFF_INTEGRATION_OPERATIONS);
+      for (const action of INTEGRATION_ACTIONS) {
+        expect(keptOff.has(action.operation), `${action.operation} must not be kept-off`).toBe(
+          false,
+        );
+      }
+      expect(keptOff.has("notification.subscribe")).toBe(true);
+      expect(keptOff.has("notification.unsubscribe")).toBe(true);
+
+      const pkg = readJson(join(REPO_ROOT, "integrations", "foxhound", "core", "package.json"));
+      const deps = pkg["dependencies"];
+      const depNames =
+        typeof deps === "object" && deps !== null && !Array.isArray(deps) ? Object.keys(deps) : [];
+      for (const dep of depNames) {
+        expect(dep.toLowerCase(), `Foxhound Integration must not depend on ${dep}`).not.toContain(
+          "foxhound",
+        );
+      }
+    },
+  );
+
+  test(
+    "maps every Error code in Foxhound's catalog to code, group, and fix",
+    { tags: ["story:11-1139"] },
+    () => {
+      const catalog = readJson(
+        join(REPO_ROOT, "crates", "goodfetch-protocol", "generated", "foxhound.json"),
+      );
+      const rawErrors = catalog["error_codes"];
+      expect(Array.isArray(rawErrors)).toBe(true);
+      if (!Array.isArray(rawErrors)) {
+        throw new Error("expected error_codes array in foxhound.json");
+      }
+      expect(rawErrors.length).toBeGreaterThan(50);
+
+      for (const raw of rawErrors) {
+        if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+          throw new TypeError("expected error code object");
+        }
+        const name = Reflect.get(raw, "name");
+        const group = Reflect.get(raw, "group");
+        const description = Reflect.get(raw, "description");
+        if (typeof name !== "string" || typeof group !== "string") {
+          throw new TypeError("missing name or group in error_codes entry");
+        }
+        const mapped = mapCatalogError({
+          code: name,
+          group,
+          description: typeof description === "string" ? description : undefined,
+        });
+        expect(mapped.code).toBe(name);
+        expect(mapped.group).toBe(group);
+        expect(mapped.fix.length).toBeGreaterThan(0);
+      }
+    },
+  );
+
+  test(
+    "verifies thin Standard Webhooks deliveries with the SDK helper and rejects bad signatures",
+    { tags: ["story:11-1145"] },
+    async () => {
+      const fakeSecret = `whsec_${Buffer.alloc(32, 0x41).toString("base64")}`;
+      const eventId = "evt_01JTESTINTEGRATION00000001";
+      const signedAt = 1_760_000_000;
+      const body = JSON.stringify({
+        type: "notification.run_finished",
+        timestamp: new Date(signedAt * 1000).toISOString(),
+        format: "0.1",
+        data: {
+          event_id: eventId,
+          event: "run_finished",
+          run_id: "r_01JTESTRUN0000000000000001",
+          schedule_id: null,
+          product: "foxhound",
+          link: null,
+        },
+      });
+      const sig = signStandardWebhookV1(fakeSecret, eventId, signedAt, body);
+      const headers = {
+        "webhook-id": eventId,
+        "webhook-timestamp": String(signedAt),
+        "webhook-signature": sig,
+      };
+
+      const verified = await verifyNotificationDelivery(body, headers, fakeSecret, {
+        at: new Date(signedAt * 1000),
+      });
+      expect(verified.type).toBe("notification.run_finished");
+
+      await expect(
+        verifyNotificationDelivery(
+          body,
+          { ...headers, "webhook-signature": "v1,AAAA" },
+          fakeSecret,
+          {
+            at: new Date(signedAt * 1000),
+          },
+        ),
+      ).rejects.toThrow("signature");
+    },
+  );
+
+  test(
+    "sends form catalog and Product foxhound headers and surfaces refused token and protocol errors with fix",
+    { tags: ["story:11-1139"] },
+    async () => {
+      let seenHeaders: Headers | undefined;
+      const fakeFetch: typeof fetch = async (_url, init) => {
+        seenHeaders = new Headers(init?.headers);
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            error: {
+              code: -32001,
+              message: "protocol version 99.0 is not supported",
+              data: {
+                code: "protocol_version_unsupported",
+                group: "program",
+              },
+            },
+          }),
+          { status: 400, headers: { "Content-Type": "application/json" } },
+        );
+      };
+
+      const client = new IntegrationHttpClient({
+        baseUrl: "http://127.0.0.1:7801",
+        token: "test-token-0000",
+        protocolVersion: "99.0",
+        fetchImpl: fakeFetch,
+      });
+
+      let caught: unknown;
+      try {
+        await client.getRunProgress("r_test");
+      } catch (error) {
+        caught = error;
+      }
+
+      expect(seenHeaders?.get("Goodfetch-Product")).toBe("foxhound");
+      expect(seenHeaders?.get("Goodfetch-Form")).toBe("catalog");
+      expect(seenHeaders?.get("Goodfetch-Protocol")).toBe("99.0");
+      expect(seenHeaders?.get("Authorization")).toBe("Bearer test-token-0000");
+
+      if (!(caught instanceof IntegrationToolError)) {
+        throw new Error(`expected IntegrationToolError, got ${String(caught)}`);
+      }
+      expect(caught.code).toBe("protocol_version_unsupported");
+      expect(caught.group).toBe("program");
+      expect(caught.fix.length).toBeGreaterThan(0);
+    },
+  );
+
+  test(
+    "a range reads as dataset.page params capped at 1,000 Records, and its answer names the next number",
+    { tags: ["story:11-1139"] },
+    () => {
+      expect(rangePageParams("r_1", "products", { from: 1, to: 10 })).toEqual({
+        run_id: "r_1",
+        dataset: "products",
+        through: 10,
+        limit: 10,
+      });
+      expect(rangePageParams("r_1", "products", { from: 501, to: 5000 })).toEqual({
+        run_id: "r_1",
+        dataset: "products",
+        after: 500,
+        through: 5000,
+        limit: 1000,
+      });
+      for (const range of [
+        { from: 0, to: 1 },
+        { from: 3, to: 2 },
+        { from: 1.5, to: 2 },
+      ]) {
+        expect(() => rangePageParams("r_1", "products", range)).toThrow(IntegrationToolError);
+      }
+      const range = { from: 501, to: 5000 };
+      expect(recordsAnswer("products", range, { records: [{}], next: 1500 }).next).toBe(1501);
+      expect(recordsAnswer("products", range, { records: [{}], next: 5000 }).next).toBeNull();
+      expect(recordsAnswer("products", range, { records: [{}] }).next).toBeNull();
+      expect(recordsAnswer("products", range, { records: [], next: 900 }).next).toBeNull();
+    },
+  );
+});

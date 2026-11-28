@@ -31,6 +31,7 @@
     "**/*.md",
     "**/*.toml",
     "pnpm-lock.yaml",
-    "integrations/collie/n8n/eslint.config.mjs"
+    "integrations/collie/n8n/eslint.config.mjs",
+    "integrations/foxhound/n8n/eslint.config.mjs"
   ]
 }

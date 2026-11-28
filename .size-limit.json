@@ -13,5 +13,14 @@
     "name": "collie-mastra",
     "path": "adapters/collie/mastra/src/index.ts",
     "limit": "25 kB"
+  },
+  {
+    "name": "n8n-nodes-foxhound",
+    "path": [
+      "integrations/foxhound/n8n/index.ts",
+      "integrations/foxhound/n8n/credentials/*.ts",
+      "integrations/foxhound/n8n/nodes/**/*.ts"
+    ],
+    "limit": "25 kB"
   }
 ]

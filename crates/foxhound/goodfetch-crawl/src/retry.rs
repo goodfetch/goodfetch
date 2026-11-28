@@ -158,6 +158,8 @@ async fn reopened(
             settings: Some(settings.clone()),
             retry_failed: true,
             redeclared: claim.is_some(),
+            accept_plugin_change: Vec::new(),
+            accepted_by: None,
         })
         .await
     {

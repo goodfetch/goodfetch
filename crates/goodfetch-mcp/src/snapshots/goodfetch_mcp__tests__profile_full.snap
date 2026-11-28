@@ -494,6 +494,31 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
     },
     {
       "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Lists every Plugin installed in the shared Plugin store with its kinds, digest, signer, network level, approvals, conformance results and `settings_schema`, marking Plugins of a kind the running Product lacks (`available_in_product: false`, `unsupported_kinds`) without deleting them. Available on every surface.",
+      "input_schema_keys": [
+        "project"
+      ],
+      "name": "plugin_list",
+      "operation": "plugin.list"
+    },
+    {
+      "annotations": {
+        "openWorldHint": false,
+        "readOnlyHint": true
+      },
+      "description": "Searches the local signed Plugin index, returning each matching Plugin's name, OCI reference, pinned digest, kinds, signer identity, origin and conformance results so users choose a Plugin by what it has proved. Available on every surface.",
+      "input_schema_keys": [
+        "kind",
+        "query"
+      ],
+      "name": "plugin_search",
+      "operation": "plugin.search"
+    },
+    {
+      "annotations": {
         "destructiveHint": false,
         "idempotentHint": true,
         "openWorldHint": true,
@@ -950,5 +975,5 @@ expression: "serde_json::to_string_pretty(&snapshot_value).unwrap()"
       "operation": "usage.set"
     }
   ],
-  "tools_list_bytes": 162005
+  "tools_list_bytes": 166283
 }

@@ -135,6 +135,14 @@ CREATE TABLE payloads (
             request TEXT NOT NULL PRIMARY KEY,
             payload TEXT NOT NULL
         ) STRICT, WITHOUT ROWID;
+CREATE TABLE plugin_change_acceptances (
+        run_epoch INTEGER NOT NULL,
+        plugin TEXT NOT NULL,
+        previous_digest TEXT NOT NULL,
+        new_digest TEXT,
+        accepted_at TEXT NOT NULL,
+        PRIMARY KEY (run_epoch, plugin)
+    ) STRICT;
 CREATE TABLE pool_blocked_address_blocks (
             domain_key TEXT NOT NULL,
             block TEXT NOT NULL,
@@ -319,7 +327,7 @@ CREATE TABLE run (
         report TEXT,
         charges TEXT NOT NULL DEFAULT 'synced' CHECK (charges IN ('synced', 'deferred', 'unsynced'))
     ) STRICT;
-INSERT INTO "run" VALUES('unclean','collie','collie','os_user',1,'{}','stopped','{"kind":"abort","by":"client"}','verified','incomplete','2026-01-05T09:00:51.361Z','2026-01-05T09:00:51.361Z','sha256:0227dc879fda140d','[{"key":"run_state.batch.sync","value":"off","layer":"run","origin":"settings","preset":{"key":"run_state.durability","value":"off"}},{"key":"run_state.durability","value":"off","layer":"run","origin":"settings"}]',2,NULL,'sha256:3c421046adfa879cb53dcf6f36eefe65204f24f04758122788a21c10537dc6b9','{}','{"run_state.batch.sync":"9f3becba6e4b1583b3e19441dde4d59622537d9bd54a94d22262785e485384d0","run_state.durability":"9f3becba6e4b1583b3e19441dde4d59622537d9bd54a94d22262785e485384d0"}',0,NULL,NULL,NULL,'{"run_id":"unclean","lifecycle":"stopped","stop_reason":{"kind":"abort","by":"client"},"verdict":"verified","completeness":"incomplete","completeness_reasons":[{"code":"stopped","message":"It stopped early: aborted by its Client."}],"started_at":"2026-01-05T09:00:51.361Z","ended_at":"2026-01-05T09:00:51.361Z","usage":{"model":{"calls":0,"tokens":0,"input_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":0,"reasoning_tokens":0,"price":null},"browser_time":0,"proxy_bytes":0,"requests":0,"limits":[{"scope":{"kind":"install","id":""},"usage_kind":"requests","amount":1000,"left":983,"set_by":"client"}]},"weakened":[{"key":"run_state.batch.sync","value":"off","layer":"run","origin":"settings","preset":{"key":"run_state.durability","value":"off"}},{"key":"run_state.durability","value":"off","layer":"run","origin":"settings"}],"policy_version":"sha256:0227dc879fda140d"}','unsynced');
+INSERT INTO "run" VALUES('unclean','collie','collie','os_user',1,'{}','stopped','{"kind":"abort","by":"client"}','verified','incomplete','2026-01-05T09:00:51.361Z','2026-01-05T09:00:51.361Z','sha256:0227dc879fda140d','[{"key":"run_state.batch.sync","value":"off","layer":"run","origin":"settings","preset":{"key":"run_state.durability","value":"off"}},{"key":"run_state.durability","value":"off","layer":"run","origin":"settings"}]',2,NULL,'sha256:3c421046adfa879cb53dcf6f36eefe65204f24f04758122788a21c10537dc6b9','{"plugins":{}}','{"run_state.batch.sync":"9f3becba6e4b1583b3e19441dde4d59622537d9bd54a94d22262785e485384d0","run_state.durability":"9f3becba6e4b1583b3e19441dde4d59622537d9bd54a94d22262785e485384d0"}',0,NULL,NULL,NULL,'{"run_id":"unclean","lifecycle":"stopped","stop_reason":{"kind":"abort","by":"client"},"verdict":"verified","completeness":"incomplete","completeness_reasons":[{"code":"stopped","message":"It stopped early: aborted by its Client."}],"started_at":"2026-01-05T09:00:51.361Z","ended_at":"2026-01-05T09:00:51.361Z","usage":{"model":{"calls":0,"tokens":0,"input_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":0,"reasoning_tokens":0,"price":null},"browser_time":0,"proxy_bytes":0,"requests":0,"limits":[{"scope":{"kind":"install","id":""},"usage_kind":"requests","amount":1000,"left":983,"set_by":"client"}]},"weakened":[{"key":"run_state.batch.sync","value":"off","layer":"run","origin":"settings","preset":{"key":"run_state.durability","value":"off"}},{"key":"run_state.durability","value":"off","layer":"run","origin":"settings"}],"policy_version":"sha256:0227dc879fda140d"}','unsynced');
 CREATE TABLE run_file_chunks (sha256 TEXT NOT NULL, offset INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (sha256, offset)) STRICT;
 CREATE TABLE run_files (position INTEGER NOT NULL PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL) STRICT;
 CREATE TABLE run_key (
@@ -327,6 +335,16 @@ CREATE TABLE run_key (
     wrapped BLOB NOT NULL,
     key_reference TEXT NOT NULL
 ) STRICT;
+CREATE TABLE run_plugins (
+        name TEXT NOT NULL PRIMARY KEY,
+        form TEXT NOT NULL DEFAULT 'process',
+        kind TEXT,
+        origin TEXT,
+        digest TEXT,
+        network_level TEXT NOT NULL,
+        confinement TEXT NOT NULL DEFAULT 'full',
+        confinement_missing TEXT NOT NULL DEFAULT '[]'
+    ) STRICT;
 CREATE TABLE scope (
             id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
             strategy TEXT NOT NULL,

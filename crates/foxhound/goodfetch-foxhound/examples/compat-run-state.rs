@@ -399,6 +399,30 @@ async fn effects(params: Value, context: CallContext) -> Result<Value, CallError
                  VALUES ('evt_compat_1', 'ops-webhook', 'waiting', 1, 1, 1767603605000, 'timeout')",
                 [],
             )?;
+            connection.execute(
+                "INSERT OR REPLACE INTO run_plugins \
+                 (name, form, kind, origin, digest, network_level, confinement, confinement_missing) \
+                 VALUES ('pager', 'process', NULL, 'third_party', \
+                 'sha256:0000000000000000000000000000000000000000000000000000000000000001', \
+                 'direct', 'full', '[]')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT OR REPLACE INTO run_plugins \
+                 (name, form, kind, origin, digest, network_level, confinement, confinement_missing) \
+                 VALUES ('inline-extract', 'sdk_handler', 'extract', NULL, NULL, \
+                 'unconfined', 'unconfined', '[]')",
+                [],
+            )?;
+            connection.execute(
+                "INSERT OR REPLACE INTO plugin_change_acceptances \
+                 (run_epoch, plugin, previous_digest, new_digest, accepted_at) \
+                 VALUES (2, 'pager', \
+                 'sha256:0000000000000000000000000000000000000000000000000000000000000000', \
+                 'sha256:0000000000000000000000000000000000000000000000000000000000000001', \
+                 '2026-01-05T09:00:04Z')",
+                [],
+            )?;
             Ok(())
         })
         .await

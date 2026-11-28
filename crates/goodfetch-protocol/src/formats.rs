@@ -21,6 +21,7 @@ use crate::executables::InstalledExecutables;
 use crate::group::PEER_PROTOCOL_VERSION;
 use crate::jsonrpc::Message;
 use crate::notifications::{NOTIFICATION_PAYLOAD_VERSION, NotificationPayload};
+use crate::plugin::lockfile::{LOCKFILE_VERSION, PluginLockfile};
 use crate::plugin::{MANIFEST_VERSION, PLUGIN_PROTOCOL_VERSION, PluginManifest};
 use crate::politeness::PermitRow;
 use crate::politeness::store::{POLITENESS_STORE_LAYOUT_VERSION, PolitenessStoreLayout};
@@ -519,6 +520,18 @@ pub const PEER_PROTOCOL: Format = Format {
     schema: schema_of::<Message>,
 };
 
+/// The Plugin lockfile (ADR 0033), `goodfetch-plugins.lock`: its reader
+/// takes the version first, reads its own major up to its own minor, and
+/// refuses any other before the rest.
+pub const PLUGIN_LOCKFILE: Format = Format {
+    name: "plugin-lockfile",
+    version: LOCKFILE_VERSION,
+    storage: Storage::Toml,
+    rule: Rule::Default,
+    hello_from: &[],
+    schema: schema_of::<PluginLockfile>,
+};
+
 /// The body of a `webhook` channel's delivery (ADRs 0027 and 0030), which
 /// a receiver's verification helper reads: programs of every SDK version
 /// receive it, so it is of the Usage ledger's family, its major never
@@ -582,6 +595,7 @@ pub const FORMATS: &[&Format] = &[
     &PLUGIN_PROTOCOL,
     &PLUGIN_MANIFEST,
     &PEER_PROTOCOL,
+    &PLUGIN_LOCKFILE,
     &NOTIFICATION_PAYLOAD,
     &WARC,
     &PUBLISHED_CATALOG,

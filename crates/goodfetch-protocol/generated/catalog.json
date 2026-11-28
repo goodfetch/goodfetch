@@ -182,7 +182,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "Chromium's sandbox cannot start on this host, so the engine launches no browser. `environment` names what refuses it (Docker's or containerd's default seccomp profile, Kubernetes' `RuntimeDefault`, Ubuntu's AppArmor restriction on unprivileged user namespaces, or `unknown` for a refusal the probe does not recognise, which the message names), and `fix` the fix; an Operator policy may instead switch `security.browser_sandbox` off, which the run reports.",
+      "description": "Chromium's sandbox cannot start on this host, so the engine launches no browser. `environment` names what refuses it (WSL1, Docker's or containerd's default seccomp profile, Kubernetes' `RuntimeDefault`, Ubuntu's AppArmor restriction on unprivileged user namespaces, or `unknown` for a refusal the probe does not recognise, which the message names), and `fix` the fix; an Operator policy may instead switch `security.browser_sandbox` off, which the run reports.",
       "details": {
         "$ref": "#/$defs/BrowserSandboxUnavailableDetails"
       },
@@ -343,6 +343,9 @@
     {
       "arrived_in": "0.1",
       "description": "The host cannot confine the Plugin as it must run: it has no seccomp at all (WSL1), or neither user namespaces nor Landlock ABI 6 (a container under Docker's default seccomp profile on a kernel before 6.12), or it cannot provide the network level the Plugin's manifest declares, which is never silently weakened. A third-party Plugin is always refused; a first-party one, shipped in the engine's own release, too, unless the Operator policy's `plugins.<name>.reduced_confinement` lets it run with the confinement the host offers. A Bridge Sink is refused with it under a container runtime that runs as root.",
+      "details": {
+        "$ref": "#/$defs/ConfinementUnavailableDetails"
+      },
       "exit_code": null,
       "group": "refused",
       "json_rpc_class": -32002,
@@ -650,7 +653,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "The Extractor `content.extractor` names answered `extract.content` with what the engine cannot take: an answer it cannot read, a result whose shape is not `{ title, text, markdown, metadata }`, or an Error code the catalog does not know. Its text is logged, never returned. The details name the Extractor and the page's URL. Fix the Extractor, or set `content.extractor` to a built-in one.",
+      "description": "The Extractor `content.extractor` names raised an exception or answered `extract.content` with what the engine cannot take: an answer it cannot read, a result whose shape is not `{ title, text, markdown, metadata }`, or an Error code the catalog does not know. For a process Plugin, its text is logged, never returned. The details name the Extractor and the page's URL, and for an SDK handler its `handler` and the exception's type, message and stack. Fix the Extractor, or set `content.extractor` to a built-in one.",
       "details": {
         "$ref": "#/$defs/ExtractHandlerFailedDetails"
       },
@@ -801,7 +804,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "The crawl declares a second Hook of a name one of its Hooks already carries, so the declaration failed at once, with no I/O: a name identifies one Hook, in `hook_failed`, in the Run trace and for a test's `runHook`. The details name the Hook and its stage. Give each Hook its own `name`.",
+      "description": "A scope's `hooks` setting or a crawl declares a second Hook of a name one of its Hooks already carries, so opening the scope or declaring the Hook failed at once, with no I/O: a name identifies one Hook, in `hook_failed`, in the Run trace and for a test's `runHook`. The details name the Hook and its stage. Give each Hook its own `name`.",
       "details": {
         "$ref": "#/$defs/HookDuplicateDetails"
       },
@@ -809,7 +812,7 @@
       "group": "program",
       "json_rpc_class": -32001,
       "name": "hook_duplicate",
-      "product": "foxhound",
+      "product": "collie",
       "retryable": false
     },
     {
@@ -1200,6 +1203,32 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "No one answers for the Notification channel `notifications.channels.<name>` names: no built-in has its type and no installed Plugin of the Notification channel kind does, its Plugin cannot start, or it is a handler the program registered that left its call unanswered. The details name the channel. Install the Plugin or name another channel, or retry once the program reads its Notification channel's calls again.",
+      "details": {
+        "$ref": "#/$defs/NotificationChannelUnavailableDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "notification_channel_unavailable",
+      "product": "collie",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Notification channel `notifications.channels.<name>` names answered `notification.send` with what the engine cannot take: an answer it cannot read, a result whose shape is not `{ delivered }`, `delivered: false`, or an Error code the catalog does not know. Its text is logged, never returned. The details name the channel and the event ID. Fix the channel Plugin or SDK handler, or choose another channel.",
+      "details": {
+        "$ref": "#/$defs/NotificationHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "notification_handler_failed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The document the navigation reached is neither the expected page nor the login page of its Session's Page check, `session.page_check`, whatever its HTTP status: a page the program did not mean to reach, such as an error page or a layout the site changed. The page stays on that document. The details name its URL and status.",
       "details": {
         "$ref": "#/$defs/PageCheckFailedDetails"
@@ -1399,6 +1428,52 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The Plugin's registry served an artifact the engine refuses to install: an image index or manifest it does not read, no artifact for the host's platform, or a bundle with an entry whose path leaves it, a link whose target leaves it, a device file, or more entries or bytes than a bundle may hold. The message names the reason; nothing is left in the Plugin store.",
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "plugin_artifact_refused",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A third-party Plugin's OCI artifact carried no valid provenance attestation matching the signer identity recorded in the Plugin index, so nothing was installed. Allow its exact digest in Operator policy (`plugins.<name>.allow = true` and `plugins.<name>.digest`) only if you trust that exact artifact without an index-matched attestation.",
+      "details": {
+        "$ref": "#/$defs/PluginAttestationInvalidDetails"
+      },
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "plugin_attestation_invalid",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The engine refused a Plugin's call back: it came while the Plugin served no call the engine made to it, it named another call's `call_id`, or it asked for what the Plugin may not do, such as a `net.fetch` other than `GET` or `HEAD` toward a destination checked as a page's, which is an Effect, or a request that sets a header the engine sets itself. Call back only while serving a call, with that call's `call_id`.",
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "plugin_call_back_refused",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A third-party Plugin recorded in the Run's state now has a different digest in the Plugin store than when the Run used it, so the resume was refused rather than switching third-party code silently. Pass `--accept-plugin-change <name>` (`accept_plugin_change`) to accept the change and record it in run state and the Audit log, or restore the previous Plugin digest.",
+      "details": {
+        "$ref": "#/$defs/PluginChangedDetails"
+      },
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "plugin_changed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The process Plugin crashed while it held the call, and restarts with backoff. A read or an idempotent write fails with it and is retried under its lease; an Effect with no check is never retried blindly, but reported uncertain for Reconciliation instead. Repeated crashes quarantine the Plugin.",
       "exit_code": null,
       "group": "unavailable",
@@ -1409,11 +1484,132 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The Plugin lockfile pins the Plugin's name to another image index digest than the one its reference gives, so nothing is installed and the lockfile is left as it was. Give the reference with the pinned digest, or remove the Plugin's entry from the lockfile to accept the new one.",
+      "details": {
+        "$ref": "#/$defs/PluginDigestMismatchDetails"
+      },
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "plugin_digest_mismatch",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The engine sent a Plugin's `net.fetch` and got no response: its host had no address, no connection to it could be opened, or the connection broke before the whole response arrived. Nothing about the destination's egress check failed; ask again later, or check that the host is up and reachable from the engine's machine.",
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "plugin_fetch_failed",
+      "product": "collie",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Plugin index failed signature verification, carried an older freshness `version` than the last one seen, or passed its 14-day expiry. An expired index blocks loading third-party Plugins because revocation can no longer be checked; first-party Plugins still load. Refresh the index or import a fresh signed one with `goodfetch plugin index import <file>`.",
+      "details": {
+        "$ref": "#/$defs/PluginIndexStaleDetails"
+      },
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "plugin_index_stale",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Plugin store holds a version of the Plugin already, and the Plugin lockfile does not pin its name to the reference's digest, so nothing is pulled and the lockfile is left as it was. `plugin update` replaces an installed Plugin.",
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "plugin_installed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The process Plugin exceeded its memory, CPU time, process count or open-file limit and was killed under the crash rules. Not retryable; raise the Plugin's limit in its manifest and Operator policy, or fix the Plugin.",
+      "details": {
+        "$ref": "#/$defs/PluginLimitExceededDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "plugin_limit_exceeded",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Plugin lockfile, `goodfetch-plugins.lock`, is not TOML, holds a field a lockfile has not, or pins one Plugin name twice, so the engine leaves it as it is and installs nothing. The message names the fault; correct the file, or restore it from version control. A lockfile of a version this engine does not read fails with `format_version_unsupported` instead.",
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "plugin_lockfile_invalid",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The Plugin's answer to `hello` differs from its approved manifest in its kinds, its Hook stages, its plugin protocol range or its network level, so the engine stops the instance before any call. Approve the Plugin's current manifest again, or install the version that was approved.",
       "exit_code": null,
       "group": "unavailable",
       "json_rpc_class": -32006,
       "name": "plugin_manifest_mismatch",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Plugin name is ambiguous or closely resembles an entry in the Plugin index (typosquatting protection) and was given without an exact `@sha256:<hex>` digest, so nothing was installed. Use the exact index entry name or pass the full OCI reference pinned by its `@sha256:<hex>` digest.",
+      "details": {
+        "$ref": "#/$defs/PluginNameAmbiguousDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "plugin_name_ambiguous",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Operator policy does not let the Plugin load: it is not first-party and `plugins.<name>.allow` is not `true`, `plugins.<name>.allow` is `false`, or `plugins.<name>.digest` pins it to another digest than the one installed. A Private component is never first-party. The details name the Plugin, the reason and, for a pin, both digests; the `fix` names the Operator policy entry to set, or `goodfetch plugin add <reference>`, which writes it after a person approves it.",
+      "details": {
+        "$ref": "#/$defs/PluginNotAllowedDetails"
+      },
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "plugin_not_allowed",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Plugin needs a permission the Operator policy has not approved for it: `effects`, `page_script` or `session_credentials` for a domain, a Secret reference, a Secret reference's value, a browser's digest, or `direct`. Each is approved on its own, under `plugins.<name>.approved`. The details name the Plugin and the permission; the `fix` names the Operator policy entry to set, or `goodfetch plugin add <reference>`, which writes it after a person approves it.",
+      "details": {
+        "$ref": "#/$defs/PluginPermissionDeniedDetails"
+      },
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "plugin_permission_denied",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A Plugin call cannot run under a currency Limit because the Plugin declares a spend unit with no price, which a currency Limit treats as unbounded. Set a price for the unit in Operator policy (`plugins.<name>.spend.<unit>.price`), or remove the currency Limit.",
+      "details": {
+        "$ref": "#/$defs/PluginPriceUnknownDetails"
+      },
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "plugin_price_unknown",
       "product": "collie",
       "retryable": false
     },
@@ -1434,6 +1630,32 @@
       "group": "unavailable",
       "json_rpc_class": -32006,
       "name": "plugin_quarantined",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Plugin's digest or signer is on the Plugin index's revocation list: running instances are stopped at once, new starts are refused, and the revocation is recorded in the Audit log.",
+      "details": {
+        "$ref": "#/$defs/PluginRevokedDetails"
+      },
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "plugin_revoked",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The target Plugin release was signed by a different signer identity than the previously installed release, so nothing was updated. Review the previous and new signer identities and re-run `plugin update` interactively to approve the signer change.",
+      "details": {
+        "$ref": "#/$defs/PluginSignerChangedDetails"
+      },
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "plugin_signer_changed",
       "product": "collie",
       "retryable": false
     },
@@ -2872,6 +3094,54 @@
     }
   ],
   "hook_stages": [
+    {
+      "arrived_in": "0.1",
+      "description": "Once a navigation's response arrived, before the engine's own page work.",
+      "name": "after_navigation",
+      "product": "collie"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Before a main-frame navigation is sent.",
+      "name": "before_navigation",
+      "product": "collie"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Once a Checkpoint was taken; observe-only.",
+      "name": "checkpoint_taken",
+      "product": "collie"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Once a Limit was reached; observe-only.",
+      "name": "limit_reached",
+      "product": "collie"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "At a navigation's `load`.",
+      "name": "page_ready",
+      "product": "collie"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Once a Run ended; observe-only.",
+      "name": "run_ended",
+      "product": "collie"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Once a Run moved to another Group member; observe-only.",
+      "name": "run_migrated",
+      "product": "collie"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Once a Run started; observe-only.",
+      "name": "run_started",
+      "product": "collie"
+    },
     {
       "arrived_in": "0.1",
       "description": "Before the sample operation repeats a text.",
@@ -5150,6 +5420,139 @@
       "cancellable": false,
       "class": "idempotent_write",
       "deprecated": null,
+      "description": "Installs a Plugin from its OCI registry, a person's answer: it pulls the multi-platform image index, then the artifact for the host's platform, verifies each digest, unpacks the bundle into the Plugin store and pins the index's digest in the Plugin lockfile, `goodfetch-plugins.lock`, beside the project's configuration or in the Goodfetch home's configuration folder. It executes nothing it pulled. Adding a Plugin the lockfile pins to the same digest and the store holds answers it again without a pull. The answer states the manifest's kinds, network level, environment variables, files, processes, browsers and each permission it declares, with what it lets the Plugin do and what the engine cannot check. With `approve`, given once the person saw those, the engine allows the Plugin, pins it to the index's digest and approves each of those permissions in the Operator policy's `plugins.<name>` entry, recorded in the Audit log as `plugin_approved`; an Operator policy managed elsewhere is left as it is and the answer carries the entry to add there. A bundle with a path that leaves it, a link whose target leaves it or a device file is refused whole with `plugin_artifact_refused`; a name the lockfile pins to another digest with `plugin_digest_mismatch`; a Plugin the store holds that the lockfile does not pin with `plugin_installed`; a registry that does not serve it with `artifact_download_failed`, and a pull `egress.offline` forbids with `artifact_unavailable_offline`. It is offered to a person only, never to an agent or a program (ADR 0099): any other surface is refused with `person_required`.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "plugin.add",
+      "params": {
+        "$ref": "#/$defs/PluginAddParams"
+      },
+      "product": "collie",
+      "reach": "person_only",
+      "result": {
+        "$ref": "#/$defs/PluginAdded"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "idempotent_write",
+      "deprecated": null,
+      "description": "Imports a fresh signed Plugin index verified offline against the trust root the release bundles, for air-gapped hosts so revocation works without network access. Refuses a badly signed, untrusted, stale or expired index with `plugin_index_stale` leaving the cached index untouched, and records accepted imports in the Audit log as `plugin_index_imported`. Person-only (ADR 0099): any non-person surface is refused with `person_required`.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "plugin.index_import",
+      "params": {
+        "$ref": "#/$defs/PluginIndexImportParams"
+      },
+      "product": "collie",
+      "reach": "person_only",
+      "result": {
+        "$ref": "#/$defs/PluginIndexImported"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "read",
+      "deprecated": null,
+      "description": "Lists every Plugin installed in the shared Plugin store with its kinds, digest, signer, network level, approvals, conformance results and `settings_schema`, marking Plugins of a kind the running Product lacks (`available_in_product: false`, `unsupported_kinds`) without deleting them. Available on every surface.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "plugin.list",
+      "params": {
+        "$ref": "#/$defs/PluginListParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/PluginListResult"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "idempotent_write",
+      "deprecated": null,
+      "description": "Deletes a Plugin from the shared Plugin store, removes its entry from the Plugin lockfile and clears its approvals from the Operator policy (audited as `plugin_removed`). Refused with `run_live` while any live Run is using the Plugin. Person-only (ADR 0099): any non-person surface is refused with `person_required`.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "plugin.remove",
+      "params": {
+        "$ref": "#/$defs/PluginRemoveParams"
+      },
+      "product": "collie",
+      "reach": "person_only",
+      "result": {
+        "$ref": "#/$defs/PluginRemoved"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "read",
+      "deprecated": null,
+      "description": "Searches the local signed Plugin index, returning each matching Plugin's name, OCI reference, pinned digest, kinds, signer identity, origin and conformance results so users choose a Plugin by what it has proved. Available on every surface.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "plugin.search",
+      "params": {
+        "$ref": "#/$defs/PluginSearchParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/PluginSearchResult"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "idempotent_write",
+      "deprecated": null,
+      "description": "Verifies the Sigstore provenance attestation of the platform confinement helper (`goodfetch-sandbox` and optional AppArmor profile on Linux, or `goodfetch-filter-broker` Windows service on Windows) against the bundled trust root, then installs it. Refuses with `plugin_attestation_invalid` and writes nothing when verification fails. Offered to a person only, never to an agent or a program (ADR 0099): any other surface is refused with `person_required`.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "plugin.setup",
+      "params": {
+        "$ref": "#/$defs/PluginSetupParams"
+      },
+      "product": "collie",
+      "reach": "person_only",
+      "result": {
+        "$ref": "#/$defs/PluginSetupResult"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "idempotent_write",
+      "deprecated": null,
+      "description": "Updates an installed Plugin to a new digest-pinned release (a person's answer, ADR 0099). With `preview: true`, pulls and inspects the target release without changing the Plugin store, lockfile or Operator policy, returning the new digest, verified signer identity, whether the signer changed, and the permission diff (added, widened and removed permissions). Applying an update whose diff adds or widens any permission requires `approve: true` (else refused with `plugin_permission_denied`); applying a release whose verified signer differs from the previously recorded signer requires `approve_signer_change: true` (else refused with `plugin_signer_changed`). Plugins are never updated automatically on engine start, Run start or index refresh. Refused with `person_required` on any non-person surface.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "plugin.update",
+      "params": {
+        "$ref": "#/$defs/PluginUpdateParams"
+      },
+      "product": "collie",
+      "reach": "person_only",
+      "result": {
+        "$ref": "#/$defs/PluginUpdated"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "idempotent_write",
+      "deprecated": null,
       "description": "Starts a Recipe's run, a Run with no handler in the program, and answers once it is started. Its Run ID works as `run.start`'s. With `detached`, the Run outlives the program that started it: closing its value frees only the value, `run.finish` waits for its end and `run.stop` stops it.",
       "events": [],
       "kind": "opener",
@@ -6330,6 +6733,25 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "Delivers a Notification to a channel Goodfetch does not ship, through ADR 0027's delivery ledger.",
+      "methods": [
+        {
+          "description": "Delivers one Notification event and answers whether it was delivered.",
+          "name": "send",
+          "params": {
+            "$ref": "#/$defs/NotificationSendParams"
+          },
+          "result": {
+            "$ref": "#/$defs/NotificationSendResult"
+          }
+        }
+      ],
+      "name": "notification",
+      "product": "collie",
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "Chooses the pages the sample crawl visits.",
       "methods": [
         {
@@ -6363,6 +6785,25 @@
         }
       ],
       "name": "sample_store",
+      "product": "collie",
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Resolves Secret references under its manifest's declared scheme from a vault Goodfetch does not ship.",
+      "methods": [
+        {
+          "description": "Resolves one Secret reference and returns its value.",
+          "name": "resolve",
+          "params": {
+            "$ref": "#/$defs/SecretResolveParams"
+          },
+          "result": {
+            "$ref": "#/$defs/SecretResolveResult"
+          }
+        }
+      ],
+      "name": "secret",
       "product": "collie",
       "stability": "experimental"
     }
@@ -10574,6 +11015,142 @@
     },
     {
       "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": [],
+      "deprecated": null,
+      "description": "Hooks named in settings: each entry names `{ name, stage, plugin | script, permissions? }`. Layers append in order from Operator policy to the run layer, never removing an earlier layer's Hooks; a lock on `hooks` in Operator policy forbids adding more, and a repeated `name` fails with `hook_duplicate`.",
+      "fixed_for_run": false,
+      "name": "hooks",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "datasets": {
+              "description": "Foxhound only: crawl Datasets this Hook is scoped to.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "labels": {
+              "description": "Foxhound only: crawl Labels this Hook is scoped to.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "name": {
+              "description": "The Hook's unique name across every layer of the scope.",
+              "minLength": 1,
+              "type": "string"
+            },
+            "permissions": {
+              "additionalProperties": false,
+              "description": "Permissions declared for a Script Hook.",
+              "properties": {
+                "domains": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "grants": {
+                  "items": {
+                    "enum": [
+                      "secret_value",
+                      "effects",
+                      "page_script",
+                      "session_credentials"
+                    ],
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "secrets": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "type": "object"
+            },
+            "plugin": {
+              "description": "The installed Hook Plugin name (mutually exclusive with `script`).",
+              "minLength": 1,
+              "type": "string"
+            },
+            "script": {
+              "description": "An inline Script Hook (mutually exclusive with `plugin`).",
+              "minLength": 1,
+              "type": "string"
+            },
+            "stage": {
+              "anyOf": [
+                {
+                  "const": "before_navigation",
+                  "description": "Before a main-frame navigation is sent."
+                },
+                {
+                  "const": "after_navigation",
+                  "description": "Once a navigation's response arrived, before the engine's own page work."
+                },
+                {
+                  "const": "page_ready",
+                  "description": "At a navigation's `load`."
+                },
+                {
+                  "const": "run_started",
+                  "description": "Once a Run started; observe-only."
+                },
+                {
+                  "const": "checkpoint_taken",
+                  "description": "Once a Checkpoint was taken; observe-only."
+                },
+                {
+                  "const": "run_migrated",
+                  "description": "Once a Run moved to another Group member; observe-only."
+                },
+                {
+                  "const": "limit_reached",
+                  "description": "Once a Limit was reached; observe-only."
+                },
+                {
+                  "const": "run_ended",
+                  "description": "Once a Run ended; observe-only."
+                },
+                {
+                  "description": "Another Product's or a newer engine's Hook stage name.",
+                  "pattern": "^[a-z][a-z0-9_]*$",
+                  "type": "string"
+                }
+              ],
+              "description": "The Hook stage, by its single catalog `snake_case` name."
+            }
+          },
+          "required": [
+            "name",
+            "stage"
+          ],
+          "type": "object"
+        },
+        "type": "array"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
       "authority": "machine",
       "clearable": false,
       "default": "127.0.0.1",
@@ -11742,6 +12319,142 @@
       "value": {
         "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)? [A-Z]{3}$",
         "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": false,
+      "default": "https://plugins.goodfetch.dev/plugin-index/index.json",
+      "deprecated": null,
+      "description": "The HTTPS URL serving the signed Plugin index (`plugin-index/index.json`), carrying its freshness `version`, 14-day expiry and revocation list. An Operator-configured endpoint (`egress.no_private_endpoints` refuses private addresses). Only Operator policy and user configuration set it; anywhere else it is `setting_not_applicable`.",
+      "fixed_for_run": false,
+      "name": "plugin.index.url",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "description": "The HTTPS URL serving the signed Plugin index (`plugin-index/index.json`) and its signature bundle, with no query, fragment or credentials.",
+        "pattern": "^https://[^/?#@\\s]+(/[^?#\\s]*)?$",
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": {},
+      "deprecated": null,
+      "description": "Each Plugin's settings, by its name, as `plugins.<name>.settings`: the fields its manifest's `settings_schema` declares, which the engine checks as it starts the Plugin, a value the schema refuses being `setting_invalid` naming its key, as `plugins.<name>.settings.<field>`, and a field left out taking the schema's `default`. A field the schema marks `\"secret\": true` takes only a Secret reference, such as `env:NAME`, a value given in its place being refused with `setting_invalid`; the engine resolves it, and passes it into the Plugin's environment only for a Plugin whose manifest's `permissions.grants` holds `secret_value`. The nearest layer's entry for a Plugin wins, and a Plugin it leaves out keeps the entry beneath. The engine reads a Plugin's settings from the Run's settings as the first call naming the Plugin starts it, and they hold for the rest of the Run: the setting is fixed for the Run's life, a start under the Run's ID that changes it being refused, and a page's value changes nothing. None by default. `config explain` returns each installed Plugin's schema. An Operator policy's entry also says whether the Plugin loads, as `plugins.<name>.allow` and `plugins.<name>.digest`, and approves each permission its manifest asks for on its own, as `plugins.<name>.approved`: a Plugin that is not first-party loads only when `allow` is `true`, `false` refuses any Plugin, and a pin refuses another digest, each with `plugin_not_allowed`; a call that needs a permission not approved fails with `plugin_permission_denied`. Those three fields are set in an Operator policy only, a lower layer that sets them being refused with `setting_not_applicable`, and a lower layer's entry for the Plugin keeps them. `goodfetch plugin add` writes them after a person approves the Plugin.",
+      "fixed_for_run": true,
+      "name": "plugins",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "additionalProperties": {
+          "additionalProperties": false,
+          "properties": {
+            "allow": {
+              "description": "Whether the Operator policy allows the Plugin to load (`true`) or denies it (`false`); left out, only a first-party Plugin loads. Only an Operator policy sets it.",
+              "type": "boolean"
+            },
+            "approved": {
+              "additionalProperties": false,
+              "description": "The permissions the Operator policy approved for the Plugin, each on its own. Only an Operator policy sets it.",
+              "properties": {
+                "browsers": {
+                  "description": "The digests of the browser downloads it may add.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "direct": {
+                  "description": "Whether it may reach the network directly.",
+                  "type": "boolean"
+                },
+                "effects": {
+                  "description": "The domains it may cause Effects on.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "page_script": {
+                  "description": "The domains whose pages it may run script in.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "secret_values": {
+                  "description": "The Secret references whose value it may receive.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "secrets": {
+                  "description": "The Secret references it may use.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "session_credentials": {
+                  "description": "The domains whose logged-in Session's credentials it may use.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "type": "object"
+            },
+            "digest": {
+              "description": "The digest the Operator policy pins the Plugin to, `sha256:<hex>`: a Plugin of another digest is refused. Only an Operator policy sets it.",
+              "type": "string"
+            },
+            "reduced_confinement": {
+              "description": "Whether a first-party Plugin may run with the confinement the host offers when full confinement is unavailable (ADR 0033). Ignored for third-party and Private Plugins. Only an Operator policy sets it.",
+              "type": "boolean"
+            },
+            "settings": {
+              "description": "The Plugin's settings, which its manifest's `settings_schema` validates.",
+              "type": "object"
+            },
+            "spend": {
+              "additionalProperties": {
+                "additionalProperties": false,
+                "properties": {
+                  "price": {
+                    "description": "Price per unit, such as `0.005 USD`, replacing the manifest's declared price.",
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              "description": "Operator price overrides for the Plugin's declared spend units, by unit name (`plugins.<name>.spend.<unit>.price`). Only an Operator policy sets it.",
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "type": "object"
       },
       "weakening": null,
       "weakens": false
@@ -13673,7 +14386,7 @@
       "clearable": false,
       "default": {},
       "deprecated": null,
-      "description": "Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret(\"name\")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.",
+      "description": "Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `form_field`, the one form field a Plugin's `net.fetch` may insert the value in, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret(\"name\")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.",
       "fixed_for_run": false,
       "name": "secrets.placeholders",
       "product": "collie",
@@ -13700,6 +14413,11 @@
                   },
                   "minItems": 1,
                   "type": "array"
+                },
+                "form_field": {
+                  "description": "The form field a Plugin's `net.fetch` may insert the value in; never beside `totp`.",
+                  "minLength": 1,
+                  "type": "string"
                 },
                 "reference": {
                   "description": "The Secret reference its value comes from, such as `env:GITHUB_PASSWORD`.",
@@ -17456,10 +18174,31 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "A person approved a Plugin through `plugin.add`, which wrote `plugins.<name>` into the Operator policy: its name, its digest and each permission approved, with what it lets the Plugin do and what the engine cannot check.",
+      "name": "plugin_approved",
+      "product": "collie",
+      "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "Calls a run made into Plugins, of every form, per implementation (ADR 0033).",
       "name": "plugin_calls",
       "product": "collie",
       "type": "usage_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A caller accepted a changed third-party Plugin digest on resume via `--accept-plugin-change`: the Run, the Plugin, the previous digest and the new digest.",
+      "name": "plugin_change_accepted",
+      "product": "collie",
+      "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A Plugin started at network level `direct`: its name, origin (`first_party`, `third_party` or `private`), digest when known, and Run.",
+      "name": "plugin_direct_started",
+      "product": "collie",
+      "type": "audit_kind"
     },
     {
       "arrived_in": "0.1",
@@ -17470,6 +18209,20 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "A person imported a fresh signed Plugin index verified offline against the bundled trust root: its freshness version and expiry.",
+      "name": "plugin_index_imported",
+      "product": "collie",
+      "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A Plugin performed an action under an Operator-approved permission (`effects`, `page_script` or `session_credentials`) on a domain: the Plugin, the permission, the domain, the method and the Run.",
+      "name": "plugin_permission_used",
+      "product": "collie",
+      "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A Plugin reported a quantity above its declared maximum, recorded in full.",
       "name": "plugin_quantity_above_maximum",
       "product": "collie",
@@ -17477,8 +18230,64 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "A process Plugin crashed three times within 10 minutes of a Run and was quarantined for the rest of the Run: the Plugin, the Run and the crash count.",
+      "name": "plugin_quarantined",
+      "product": "collie",
+      "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A first-party Plugin started under `plugins.<name>.reduced_confinement` on a host that could not provide full confinement: its name, digest when known, network level, the confinement parts that were not confined, and the Run.",
+      "name": "plugin_reduced_confinement",
+      "product": "collie",
+      "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A person removed an installed Plugin from the Plugin store, its lockfile entry and its Operator policy approvals.",
+      "name": "plugin_removed",
+      "product": "collie",
+      "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Plugin index revoked a Plugin's digest or signer: running instances were stopped at once and new starts are refused, recording the Plugin, its digest, the revocation reason and the Run when stopped in flight.",
+      "name": "plugin_revoked",
+      "product": "collie",
+      "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The engine released a Secret reference's value to a Plugin, as the Operator policy's `plugins.<name>.approved.secret_values` allows: the Plugin, the reference and the Run, never the value.",
+      "name": "plugin_secret_value_released",
+      "product": "collie",
+      "type": "audit_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Opaque bytes a Plugin sent and received over `net.connect` or `proxy_tcp` streams, per destination (ADR 0033).",
+      "name": "plugin_stream_bytes",
+      "product": "collie",
+      "type": "usage_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Time a Plugin's `net.connect` or `proxy_tcp` streams stayed open, in milliseconds, per destination (ADR 0033).",
+      "name": "plugin_stream_time",
+      "product": "collie",
+      "type": "usage_kind"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The time a run's calls into Plugins took, in milliseconds, per implementation (ADR 0033).",
       "name": "plugin_time",
+      "product": "collie",
+      "type": "usage_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Raw spend units a Plugin reported outside the engine, and their price by currency (ADR 0033).",
+      "name": "plugin_units",
       "product": "collie",
       "type": "usage_kind"
     },

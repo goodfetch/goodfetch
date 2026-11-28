@@ -15,18 +15,24 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use super::limits::Resource;
 use super::{ConfineError, Mechanism, MechanismKind, SIGNAL_SCOPE_ABI};
 use crate::policy::Policy;
 use crate::probes::{Access, Arg, Errno, Outcome};
 use crate::seccomp::Call;
 
 /// The probe to make, confined to `policy` first when there is one, with
-/// `mechanism`, or the kernel's without one.
+/// `mechanism`, or the kernel's without one. When `sandbox_baseline` is true
+/// (with `policy: None`), applies only `goodfetch-sandbox`'s unconditional
+/// capability drop, `no_new_privs`, and baseline seccomp filter before running
+/// the probe.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     pub probe: Probe,
     pub policy: Option<Policy>,
     pub mechanism: Option<MechanismKind>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sandbox_baseline: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +51,15 @@ pub enum Probe {
     /// and never confined: the runner's oracle for the PID-namespace
     /// mechanism. It reports the outcome.
     UserNamespace,
+    /// Set `resource`'s soft and hard limit to `to` with `prlimit64`, which
+    /// an unprivileged process may only where `to` is not past its hard
+    /// limit: the oracle for the limits its launcher set.
+    Raise { resource: Resource, to: u64 },
+    /// Verify every capability (effective, permitted, inheritable) is zero and
+    /// `PR_GET_NO_NEW_PRIVS` is 1: returns `Outcome::Ok` when dropped and set,
+    /// `Outcome::Exit(1)` when any capability bit remains set, or
+    /// `Outcome::Exit(2)` when `no_new_privs` is not set (issue 884).
+    Capabilities,
 }
 
 /// What a probe reports through its exit status.
@@ -81,7 +96,10 @@ pub enum Fault {
 const ERRNO_BASE: u8 = 100;
 const MECHANISM_BASE: u8 = 200;
 const KERNEL_ABI_BASE: u8 = 216;
-const FAULT_BASE: u8 = 240;
+/// Upper exclusive bound of `KernelAbi` statuses (ABIs 0..16), leaving
+/// 232..240 disjoint for launcher limit-exceeded and Smart App Control exit
+/// codes (`launch::LaunchError::status`).
+const KERNEL_ABI_END: u8 = 232;
 const FAULTS: &[(Fault, u8)] = &[
     (Fault::Request, 240),
     (Fault::LevelNotBuilt, 241),
@@ -148,7 +166,7 @@ impl Report {
                 abi @ 1..SIGNAL_SCOPE_ABI => Mechanism::PidNamespace { abi },
                 abi => Mechanism::Landlock { abi },
             }),
-            KERNEL_ABI_BASE..FAULT_BASE => Self::KernelAbi(status - KERNEL_ABI_BASE),
+            KERNEL_ABI_BASE..KERNEL_ABI_END => Self::KernelAbi(status - KERNEL_ABI_BASE),
             _ => return None,
         })
     }

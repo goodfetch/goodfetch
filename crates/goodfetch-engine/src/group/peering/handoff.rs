@@ -349,6 +349,8 @@ impl Peering {
                 settings: resume_settings,
                 retry_failed: false,
                 redeclared: false,
+                accept_plugin_change: Vec::new(),
+                accepted_by: None,
             })
             .await;
         remove_temp_file(self.services.owner.as_ref(), temp_path).await;
@@ -588,6 +590,8 @@ impl Peering {
                     settings: resume_settings.clone(),
                     retry_failed: false,
                     redeclared: false,
+                    accept_plugin_change: Vec::new(),
+                    accepted_by: None,
                 })
                 .await
             {

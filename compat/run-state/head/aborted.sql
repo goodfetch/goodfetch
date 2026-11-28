@@ -143,6 +143,15 @@ CREATE TABLE payloads (
             request TEXT NOT NULL PRIMARY KEY,
             payload TEXT NOT NULL
         ) STRICT, WITHOUT ROWID;
+CREATE TABLE plugin_change_acceptances (
+        run_epoch INTEGER NOT NULL,
+        plugin TEXT NOT NULL,
+        previous_digest TEXT NOT NULL,
+        new_digest TEXT,
+        accepted_at TEXT NOT NULL,
+        PRIMARY KEY (run_epoch, plugin)
+    ) STRICT;
+INSERT INTO "plugin_change_acceptances" VALUES(2,'pager','sha256:0000000000000000000000000000000000000000000000000000000000000000','sha256:0000000000000000000000000000000000000000000000000000000000000001','2026-01-05T09:00:04Z');
 CREATE TABLE pool_blocked_address_blocks (
             domain_key TEXT NOT NULL,
             block TEXT NOT NULL,
@@ -327,7 +336,7 @@ CREATE TABLE run (
         report TEXT,
         charges TEXT NOT NULL DEFAULT 'synced' CHECK (charges IN ('synced', 'deferred', 'unsynced'))
     ) STRICT;
-INSERT INTO "run" VALUES('aborted','collie','collie','os_user',1,'{}','stopped','{"kind":"abort","by":"client"}','needs_review','incomplete','2026-01-05T09:00:51.361Z','2026-01-05T09:00:51.361Z','sha256:0227dc879fda140d','[{"key":"tls.accept_invalid_certs","value":{"intranet.test":null},"layer":"run","origin":"settings"}]',8,NULL,'sha256:3c421046adfa879cb53dcf6f36eefe65204f24f04758122788a21c10537dc6b9','{}','{"tls.accept_invalid_certs":"fb151afa1058e5b7c55e8f8b06f37bad0d945e4dd6d52f380a963aa9c40ba451"}',0,NULL,NULL,NULL,'{"run_id":"aborted","lifecycle":"stopped","stop_reason":{"kind":"abort","by":"client"},"verdict":"needs_review","verdict_reasons":[{"code":"uncertain_effects","message":"1 Effect(s) left uncertain: a person says whether each happened.","count":1}],"completeness":"incomplete","completeness_reasons":[{"code":"stopped","message":"It stopped early: aborted by its Client."}],"started_at":"2026-01-05T09:00:51.361Z","ended_at":"2026-01-05T09:00:51.361Z","usage":{"model":{"calls":0,"tokens":0,"input_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":0,"reasoning_tokens":0,"price":null},"browser_time":0,"proxy_bytes":0,"requests":0,"limits":[{"scope":{"kind":"install","id":""},"usage_kind":"requests","amount":1000,"left":983,"set_by":"client"}]},"weakened":[{"key":"tls.accept_invalid_certs","value":{"intranet.test":null},"layer":"run","origin":"settings"}],"policy_version":"sha256:0227dc879fda140d","uncertain_effects":[{"entry":"1","key":"refund","request":null,"reason":"interrupted","first_command":"Input.dispatchMouseEvent","since":"2026-01-05T09:00:01Z"}]}','synced');
+INSERT INTO "run" VALUES('aborted','collie','collie','os_user',1,'{}','stopped','{"kind":"abort","by":"client"}','needs_review','incomplete','2026-01-05T09:00:51.361Z','2026-01-05T09:00:51.361Z','sha256:0227dc879fda140d','[{"key":"tls.accept_invalid_certs","value":{"intranet.test":null},"layer":"run","origin":"settings"}]',8,NULL,'sha256:3c421046adfa879cb53dcf6f36eefe65204f24f04758122788a21c10537dc6b9','{"plugins":{}}','{"tls.accept_invalid_certs":"fb151afa1058e5b7c55e8f8b06f37bad0d945e4dd6d52f380a963aa9c40ba451"}',0,NULL,NULL,NULL,'{"run_id":"aborted","lifecycle":"stopped","stop_reason":{"kind":"abort","by":"client"},"verdict":"needs_review","verdict_reasons":[{"code":"uncertain_effects","message":"1 Effect(s) left uncertain: a person says whether each happened.","count":1}],"completeness":"incomplete","completeness_reasons":[{"code":"stopped","message":"It stopped early: aborted by its Client."}],"started_at":"2026-01-05T09:00:51.361Z","ended_at":"2026-01-05T09:00:51.361Z","usage":{"model":{"calls":0,"tokens":0,"input_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":0,"reasoning_tokens":0,"price":null},"browser_time":0,"proxy_bytes":0,"requests":0,"limits":[{"scope":{"kind":"install","id":""},"usage_kind":"requests","amount":1000,"left":983,"set_by":"client"}]},"weakened":[{"key":"tls.accept_invalid_certs","value":{"intranet.test":null},"layer":"run","origin":"settings"}],"policy_version":"sha256:0227dc879fda140d","plugins":[{"name":"inline-extract","form":"sdk_handler","kind":"extract","network_level":"unconfined","confinement":"unconfined"},{"name":"pager","form":"process","origin":"third_party","digest":"sha256:0000000000000000000000000000000000000000000000000000000000000001","network_level":"direct","confinement":"full"}],"uncertain_effects":[{"entry":"1","key":"refund","request":null,"reason":"interrupted","first_command":"Input.dispatchMouseEvent","since":"2026-01-05T09:00:01Z"}]}','synced');
 CREATE TABLE run_file_chunks (sha256 TEXT NOT NULL, offset INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (sha256, offset)) STRICT;
 CREATE TABLE run_files (position INTEGER NOT NULL PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL) STRICT;
 INSERT INTO "run_files" VALUES(1,'key_value','archive','0c280d2dabe72e62b308ead79e22caa4c65190dee1ae11c102fd1aa0a86989d2',1048578);
@@ -337,6 +346,18 @@ CREATE TABLE run_key (
     key_reference TEXT NOT NULL
 ) STRICT;
 INSERT INTO "run_key" VALUES(1,X'0100254A6F94B9DE03284D7297BCE1062B50759ABFE4092E53789DC2E70C31567BA0C5EA0F34597EA3C8ED12375C81A6CBF0153A5F84A9CEF3183D6287ACD1F61B40658AAFD4F91E43','secretfile:run-state-key');
+CREATE TABLE run_plugins (
+        name TEXT NOT NULL PRIMARY KEY,
+        form TEXT NOT NULL DEFAULT 'process',
+        kind TEXT,
+        origin TEXT,
+        digest TEXT,
+        network_level TEXT NOT NULL,
+        confinement TEXT NOT NULL DEFAULT 'full',
+        confinement_missing TEXT NOT NULL DEFAULT '[]'
+    ) STRICT;
+INSERT INTO "run_plugins" VALUES('pager','process',NULL,'third_party','sha256:0000000000000000000000000000000000000000000000000000000000000001','direct','full','[]');
+INSERT INTO "run_plugins" VALUES('inline-extract','sdk_handler','extract',NULL,NULL,'unconfined','unconfined','[]');
 CREATE TABLE scope (
             id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
             strategy TEXT NOT NULL,

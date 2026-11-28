@@ -52,8 +52,9 @@ pub use self::authority::{
 };
 use self::changes::Changes;
 pub use self::charging::{
-    Allowance, Change, ChargeError, Charged, Charging, Counted, Reservation, RunCharging,
-    UnjournaledCharges, Unmade,
+    Allowance, Change, ChargeError, Charged, Charging, Counted, PluginUnitOutcome,
+    PluginUnitReservation, PluginUnitReserve, Reservation, RunCharging, UnjournaledCharges, Unmade,
+    plugin_unit_price_part, plugin_unit_qty_part,
 };
 pub(crate) use self::charging::{ChargingParts, CrossingsNotifier, StorageFailed};
 pub use self::period::{PeriodBounds, bounds};

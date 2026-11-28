@@ -2960,6 +2960,8 @@ dependencies = [
 name = "goodfetch-confinement"
 version = "0.0.0"
 dependencies = [
+ "data-encoding",
+ "ed25519-dalek 2.2.0",
  "goodfetch-dev-workspace-hack",
  "goodfetch-protocol",
  "goodfetch-workspace-hack",
@@ -2969,9 +2971,12 @@ dependencies = [
  "seccompiler",
  "serde",
  "serde_json",
+ "serde_json_canonicalizer",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "toml 1.1.8+spec-1.1.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3310,6 +3315,7 @@ dependencies = [
  "indexmap",
  "insta",
  "jiff 0.2.38",
+ "jsonschema",
  "keyring-core",
  "libc",
  "loom",
@@ -3337,6 +3343,7 @@ dependencies = [
  "socket2",
  "sqlite-plugin",
  "subtle",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
  "time",
@@ -3453,6 +3460,19 @@ dependencies = [
  "wreq-proto",
  "wreq-util",
  "zstd",
+]
+
+[[package]]
+name = "goodfetch-filter-broker"
+version = "0.0.0"
+dependencies = [
+ "goodfetch-confinement",
+ "goodfetch-dev-workspace-hack",
+ "goodfetch-protocol",
+ "goodfetch-workspace-hack",
+ "serde_json",
+ "thiserror 2.0.21",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3875,6 +3895,19 @@ dependencies = [
  "goodfetch-dev-workspace-hack",
  "goodfetch-workspace-hack",
  "tokio",
+]
+
+[[package]]
+name = "goodfetch-sandbox"
+version = "0.0.0"
+dependencies = [
+ "goodfetch-confinement",
+ "goodfetch-dev-workspace-hack",
+ "goodfetch-protocol",
+ "goodfetch-workspace-hack",
+ "libc",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

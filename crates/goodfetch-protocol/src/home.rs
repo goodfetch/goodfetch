@@ -109,6 +109,11 @@ pub const PLUGINS: &str = "plugins";
 /// writes and which is deleted when it stops (ADR 0033).
 pub const PLUGIN_INSTANCES: &str = "instances";
 
+/// The Plugin index folder, outside the per-major folders, shared by both
+/// Products (ADR 0033, issue 911): holds the verified signed index and its
+/// last-seen freshness version.
+pub const PLUGIN_INDEX: &str = "plugin-index";
+
 /// A run folder's run file.
 pub const RUN_FILE: &str = "run.sqlite";
 
@@ -134,6 +139,10 @@ pub const RUN_TRACE_PLUGIN_CALLS: &str = "trace/plugin-calls.jsonl";
 /// The stop mark written when a Run's trace stops at the `critical` storage
 /// level or on a failed write (ADRs 0031 and 0122), in the run folder.
 pub const RUN_TRACE_STOPPED: &str = "trace/stopped.json";
+
+/// The run trace's opaque `net.connect` and `proxy_tcp` Plugin streams (ADR
+/// 0033, issue 833), in the run folder.
+pub const RUN_TRACE_PLUGIN_STREAMS: &str = "trace/plugin-streams.jsonl";
 
 /// The per-major folder of the Product version `version` in the home at
 /// `home`.

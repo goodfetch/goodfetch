@@ -124,6 +124,7 @@ pub mod operation;
 mod other_product;
 mod otlp;
 pub mod output;
+mod plugin;
 pub mod prompts;
 mod recipe;
 mod runs;
@@ -194,6 +195,14 @@ enum Command {
     Certs {
         #[command(subcommand)]
         command: certs::CertsCommand,
+        #[command(flatten)]
+        _colour: ColourFlag,
+    },
+    /// Installs Plugins into the Plugin store and pins them in the Plugin
+    /// lockfile.
+    Plugin {
+        #[command(subcommand)]
+        command: plugin::PluginCommand,
         #[command(flatten)]
         _colour: ColourFlag,
     },
@@ -829,41 +838,17 @@ fn run(
             command_line::print(engine.identity().product, start.commands)
         }
         Command::AttachedEngine { .. } => run_attached(engine, dependencies, &machine),
-        Command::Browser {
-            command: BrowserCommand::Install { names, json },
-            ..
-        } => browsers::install(&machine, (&names, json), human),
-        Command::Browser {
-            command: BrowserCommand::Clean { dry_run, json },
-            ..
-        } => browsers::clean(&machine, (dry_run, json), human),
-        Command::Config {
-            command:
-                ConfigCommand::Explain {
-                    keys,
-                    settings,
-                    project,
-                    json,
-                    daemon,
-                    attached: _,
-                },
-            ..
-        } => config::explain(
-            (engine, dependencies),
-            &machine,
-            if daemon {
-                Choice::Daemon
-            } else {
-                Choice::Attached
-            },
-            &config::Explain {
-                keys,
-                settings: settings.run_layer(),
-                project,
-                json,
-            },
-            human,
-        ),
+        Command::Browser { command, .. } => match command {
+            BrowserCommand::Install { names, json } => {
+                browsers::install(&machine, (&names, json), human)
+            }
+            BrowserCommand::Clean { dry_run, json } => {
+                browsers::clean(&machine, (dry_run, json), human)
+            }
+        },
+        Command::Config { command, .. } => {
+            config_command(command, (engine, dependencies), &machine, human)
+        }
         Command::Doctor {
             json, include_urls, ..
         } => doctor::doctor(&machine, json, include_urls),
@@ -891,6 +876,9 @@ fn run(
         Command::Certs { command, .. } => {
             certs::run(command, engine, dependencies, &machine, human)
         }
+        Command::Plugin { command, .. } => {
+            plugin::run(command, engine, dependencies, &machine, human)
+        }
         Command::NeedsYou { command, .. } => needs_you::run(
             command,
             (engine, dependencies),
@@ -906,6 +894,39 @@ fn run(
             upgrade::upgrade(engine.identity(), &home, from.as_deref(), json, human)
         }
     }
+}
+
+fn config_command(
+    command: ConfigCommand,
+    engine_deps: (&Engine, Dependencies),
+    machine: &daemon::Machine<'_>,
+    human: &Human,
+) -> ExitCode {
+    let ConfigCommand::Explain {
+        keys,
+        settings,
+        project,
+        json,
+        daemon,
+        attached: _,
+    } = command;
+    let choice = if daemon {
+        Choice::Daemon
+    } else {
+        Choice::Attached
+    };
+    config::explain(
+        engine_deps,
+        machine,
+        choice,
+        &config::Explain {
+            keys,
+            settings: settings.run_layer(),
+            project,
+            json,
+        },
+        human,
+    )
 }
 
 /// Runs the `usage` command `command`.

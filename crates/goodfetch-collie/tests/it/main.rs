@@ -73,6 +73,8 @@ mod governor;
 mod group;
 mod group_limits;
 mod help;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod hooks;
 mod http_listener;
 #[cfg(all(
     target_os = "linux",
@@ -107,6 +109,7 @@ mod needs_you;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod no_console;
+mod notification_suite;
 mod operations_guide;
 mod ops;
 mod other_product;
@@ -116,12 +119,15 @@ mod page_ends;
 mod page_events;
 mod parent_death;
 mod plugin;
+mod plugin_approval;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod plugin_extractor;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod plugin_host;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod plugin_kinds;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod plugin_shim;
 mod private_endpoint;
 mod private_ranges;
 mod proxy;
@@ -138,6 +144,8 @@ mod run;
 mod rust_client;
 mod schedules;
 mod sdk;
+mod sdk_handlers;
+mod secret_suite;
 mod secrets;
 mod security_controls;
 mod service_manager;

@@ -332,6 +332,72 @@
       ],
       "type": "object"
     },
+    "Approvals": {
+      "additionalProperties": false,
+      "description": "The permissions the Operator policy approved for one Plugin,\n`plugins.<name>.approved`: each domain, Secret reference and digest on\nits own.",
+      "properties": {
+        "browsers": {
+          "arrived_in": "0.1",
+          "description": "The digests of the browser downloads it may add.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "direct": {
+          "arrived_in": "0.1",
+          "description": "Whether it may reach the network directly.",
+          "type": "boolean"
+        },
+        "effects": {
+          "arrived_in": "0.1",
+          "description": "The domains it may cause Effects on.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "page_script": {
+          "arrived_in": "0.1",
+          "description": "The domains whose pages it may run script in.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "secret_values": {
+          "arrived_in": "0.1",
+          "description": "The Secret references whose value it may receive.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "secrets": {
+          "arrived_in": "0.1",
+          "description": "The Secret references it may use.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "session_credentials": {
+          "arrived_in": "0.1",
+          "description": "The domains whose logged-in Session's credentials it may use.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        }
+      },
+      "type": "object"
+    },
     "ArtifactDownloadFailedDetails": {
       "description": "What `artifact_download_failed` details.",
       "oneOf": [
@@ -475,6 +541,16 @@
           "const": "mouse_movements",
           "description": "Recorded mouse movements (ADR 0035).",
           "type": "string"
+        },
+        {
+          "const": "plugin",
+          "description": "A Plugin's artifact (ADR 0033), which the Plugin store keeps rather\nthan the Browser cache.",
+          "type": "string"
+        },
+        {
+          "const": "plugin_runtime",
+          "description": "A Plugin's language runtime (Node.js or Python, ADR 0033), kept in\nthe shared per-user cache and pinned by the installed Plugins that\ndeclare it.",
+          "type": "string"
         }
       ]
     },
@@ -556,6 +632,36 @@
         "message"
       ],
       "type": "object"
+    },
+    "AttestationFailureReason": {
+      "description": "Why a Plugin artifact's provenance attestation was refused (ADR 0033,\nissue 916).",
+      "oneOf": [
+        {
+          "const": "missing",
+          "description": "No provenance attestation was attached to the artifact.",
+          "type": "string"
+        },
+        {
+          "const": "bad_signature",
+          "description": "The attestation's signature did not verify under the trust root.",
+          "type": "string"
+        },
+        {
+          "const": "signer_mismatch",
+          "description": "The attestation's signer identity did not match the signer recorded in\nthe Plugin index (or the Plugin has no index-recorded signer).",
+          "type": "string"
+        },
+        {
+          "const": "digest_mismatch",
+          "description": "The attestation's subject digest did not match the artifact's image\nindex digest.",
+          "type": "string"
+        },
+        {
+          "const": "malformed",
+          "description": "The attestation document could not be parsed.",
+          "type": "string"
+        }
+      ]
     },
     "AuditExportParams": {
       "additionalProperties": false,
@@ -2531,6 +2637,53 @@
           "type": "object"
         }
       },
+      "type": "object"
+    },
+    "ConfinementUnavailableDetails": {
+      "description": "What `confinement_unavailable` details, where the engine's startup\nprobe found the host cannot confine a Plugin (ADRs 0033 and 0049).",
+      "properties": {
+        "environment": {
+          "$ref": "#/$defs/SandboxEnvironment",
+          "arrived_in": "0.1",
+          "description": "What keeps the host from confining it: the same environment that\nexplains the browser's sandbox."
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "The fix for that environment.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "environment",
+        "fix"
+      ],
+      "type": "object"
+    },
+    "ConformanceResult": {
+      "additionalProperties": false,
+      "description": "One conformance suite outcome recorded for a Plugin in the index.",
+      "properties": {
+        "engine_version": {
+          "arrived_in": "0.1",
+          "description": "The engine version the suite ran against.",
+          "type": "string"
+        },
+        "passed": {
+          "arrived_in": "0.1",
+          "description": "Whether the Plugin passed the suite.",
+          "type": "boolean"
+        },
+        "suite": {
+          "arrived_in": "0.1",
+          "description": "The conformance suite name, such as `extract`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "suite",
+        "passed",
+        "engine_version"
+      ],
       "type": "object"
     },
     "ConnectionOverloadedDetails": {
@@ -5766,6 +5919,27 @@
       ],
       "type": "object"
     },
+    "Download": {
+      "additionalProperties": false,
+      "description": "A download the engine checks against its digest.",
+      "properties": {
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "Its digest, `sha256:<hex>`.",
+          "type": "string"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "Its HTTPS URL.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url",
+        "digest"
+      ],
+      "type": "object"
+    },
     "DownloadId": {
       "description": "A Download of a Run, named by the engine when it keeps its file:\n`<run_id>.download-<position>`.",
       "type": "string"
@@ -7461,6 +7635,14 @@
           "$ref": "#/$defs/RequestMeta",
           "arrived_in": "0.1"
         },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name when the engine routes\n`extract.content` to a Client's SDK handler; absent for a process\nPlugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "html": {
           "description": "The page's document, serialized as HTML.",
           "type": "string"
@@ -7513,10 +7695,42 @@
     "ExtractHandlerFailedDetails": {
       "description": "What `extract_handler_failed` details.",
       "properties": {
+        "exception_message": {
+          "arrived_in": "0.1",
+          "description": "The exception's message when an SDK handler raised.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exception_stack": {
+          "arrived_in": "0.1",
+          "description": "The frames of the program's code when an SDK handler raised; empty\nfrom Rust.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exception_type": {
+          "arrived_in": "0.1",
+          "description": "The exception's type name when an SDK handler raised; `BoxError` or\n`panic` from Rust (ADR 0109).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "extractor": {
           "arrived_in": "0.1",
           "description": "The Extractor, as `content.extractor` names it.",
           "type": "string"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The SDK handler's name when an SDK handler failed; absent for a\nprocess Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "url": {
           "arrived_in": "0.1",
@@ -9230,8 +9444,208 @@
       ],
       "type": "object"
     },
+    "IndexEntry": {
+      "additionalProperties": false,
+      "description": "One Plugin listed in the Plugin index (ADR 0033).",
+      "properties": {
+        "conformance": {
+          "arrived_in": "0.1",
+          "default": [],
+          "description": "The conformance suite results CI recorded for this release.",
+          "items": {
+            "$ref": "#/$defs/ConformanceResult"
+          },
+          "type": "array"
+        },
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "The digest of its latest multi-platform OCI image index,\n`sha256:<hex>`.",
+          "type": "string"
+        },
+        "kinds": {
+          "arrived_in": "0.1",
+          "description": "The Plugin kinds it implements.",
+          "items": {
+            "$ref": "#/$defs/PluginKindName"
+          },
+          "type": "array"
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The Plugin's name.",
+          "type": "string"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin",
+          "arrived_in": "0.1",
+          "default": "third_party",
+          "description": "Whether it is first-party, third-party or a Private component."
+        },
+        "reference": {
+          "arrived_in": "0.1",
+          "description": "Its OCI reference without digest, such as\n`ghcr.io/goodfetch/plugins/kettle`.",
+          "type": "string"
+        },
+        "signer": {
+          "$ref": "#/$defs/SignerIdentity",
+          "arrived_in": "0.1",
+          "description": "The repository and CI workflow identity expected to sign its\nprovenance attestation."
+        }
+      },
+      "required": [
+        "name",
+        "reference",
+        "digest",
+        "kinds",
+        "signer"
+      ],
+      "type": "object"
+    },
+    "IndexRefusalReason": {
+      "description": "Why a Plugin index was refused or blocked third-party loading.",
+      "oneOf": [
+        {
+          "const": "bad_signature",
+          "description": "Its signature did not verify under the trust root.",
+          "type": "string"
+        },
+        {
+          "const": "untrusted_signer",
+          "description": "Its signer identity did not match the trust root's workflow and issuer.",
+          "type": "string"
+        },
+        {
+          "const": "stale",
+          "description": "Its `version` is older than the last version seen.",
+          "type": "string"
+        },
+        {
+          "const": "expired",
+          "description": "Its `expires_at` timestamp has passed.",
+          "type": "string"
+        }
+      ]
+    },
     "InitScriptEnded": {
       "description": "What an init script's subscription answers when its page closes.",
+      "type": "object"
+    },
+    "InstalledPluginApprovals": {
+      "description": "The Operator policy approval state recorded for an installed Plugin.",
+      "properties": {
+        "allow": {
+          "arrived_in": "0.1",
+          "description": "Whether Operator policy allows (`true`) or denies (`false`) loading it.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "approved": {
+          "$ref": "#/$defs/Approvals",
+          "arrived_in": "0.1",
+          "description": "The permissions approved in Operator policy."
+        },
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "The digest pinned in Operator policy, when set.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "InstalledPluginInfo": {
+      "description": "One installed Plugin in the shared Plugin store (ADRs 0033 and 0098;\nissue 928).",
+      "properties": {
+        "approvals": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InstalledPluginApprovals"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The Operator policy approval state for this Plugin, when any policy\nfields are set."
+        },
+        "available_in_product": {
+          "arrived_in": "0.1",
+          "description": "Whether at least one of the Plugin's kinds is carried by the running\nProduct (`false` marks e.g. a Sink or Fetch backend Plugin on Collie).",
+          "type": "boolean"
+        },
+        "conformance": {
+          "arrived_in": "0.1",
+          "default": [],
+          "description": "Conformance suite results recorded in the cached Plugin index for this\nPlugin, when listed.",
+          "items": {
+            "$ref": "#/$defs/ConformanceResult"
+          },
+          "type": "array"
+        },
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "The image index digest recorded beside its bundle, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kinds": {
+          "arrived_in": "0.1",
+          "description": "The Plugin kinds its manifest declares.",
+          "items": {
+            "$ref": "#/$defs/PluginKindName"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The Plugin's name.",
+          "type": "string"
+        },
+        "network_level": {
+          "$ref": "#/$defs/NetworkLevel",
+          "arrived_in": "0.1",
+          "description": "What its manifest lets it reach on the network."
+        },
+        "settings_schema": {
+          "arrived_in": "0.1",
+          "description": "The JSON Schema of the Plugin's settings from its manifest, so a\nsurface can render its fields (ADR 0033)."
+        },
+        "signer": {
+          "arrived_in": "0.1",
+          "description": "The signer identity recorded in the lockfile or Plugin index, when\nknown.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "unsupported_kinds": {
+          "arrived_in": "0.1",
+          "description": "Kinds declared by the Plugin that the running Product does not carry.",
+          "items": {
+            "$ref": "#/$defs/PluginKindName"
+          },
+          "type": "array"
+        },
+        "version": {
+          "arrived_in": "0.1",
+          "description": "Its installed version, from its manifest.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version",
+        "kinds",
+        "network_level",
+        "available_in_product"
+      ],
       "type": "object"
     },
     "InternalDetails": {
@@ -10790,6 +11204,30 @@
         }
       ]
     },
+    "ManifestBrowser": {
+      "additionalProperties": false,
+      "description": "A browser a Plugin adds (ADR 0033), which the engine downloads, checks\nand launches itself.",
+      "properties": {
+        "name": {
+          "arrived_in": "0.1",
+          "description": "Its name.",
+          "type": "string"
+        },
+        "platforms": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Download"
+          },
+          "arrived_in": "0.1",
+          "description": "Its download for each platform, such as `linux-x64`.",
+          "type": "object"
+        }
+      },
+      "required": [
+        "name",
+        "platforms"
+      ],
+      "type": "object"
+    },
     "MarkdownContent": {
       "description": "How much of the page a Markdown format holds.",
       "oneOf": [
@@ -11891,6 +12329,26 @@
       ],
       "type": "object"
     },
+    "NetworkLevel": {
+      "description": "What a process Plugin may reach on the network (ADR 0033), derived from\nits kinds rather than chosen: see [`NetworkLevel::allowed_for`].",
+      "oneOf": [
+        {
+          "const": "none",
+          "description": "Nothing: it creates no socket, and reaches the outside only through\nthe engine's calls back.",
+          "type": "string"
+        },
+        {
+          "const": "proxy_tcp",
+          "description": "TCP streams through the engine's proxy, to the hosts it may reach.",
+          "type": "string"
+        },
+        {
+          "const": "direct",
+          "description": "The network directly.",
+          "type": "string"
+        }
+      ]
+    },
     "NewPageParams": {
       "additionalProperties": false,
       "description": "What `run.new_page` takes: the Run whose default Session opens the page,\nand the page's own settings.",
@@ -12112,6 +12570,26 @@
       ],
       "open": true
     },
+    "NotAllowedReason": {
+      "description": "Why `plugin_not_allowed` refused a Plugin.",
+      "oneOf": [
+        {
+          "const": "not_allowed",
+          "description": "The Operator policy does not allow it.",
+          "type": "string"
+        },
+        {
+          "const": "denied",
+          "description": "The Operator policy denies it.",
+          "type": "string"
+        },
+        {
+          "const": "digest",
+          "description": "The Operator policy pins it to another digest.",
+          "type": "string"
+        }
+      ]
+    },
     "NotInProductDetails": {
       "description": "What `not_in_product` details.",
       "properties": {
@@ -12318,6 +12796,20 @@
         }
       ]
     },
+    "NotificationChannelUnavailableDetails": {
+      "description": "What `notification_channel_unavailable` details.",
+      "properties": {
+        "channel": {
+          "arrived_in": "0.1",
+          "description": "The channel's name in `notifications.channels.<name>`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "channel"
+      ],
+      "type": "object"
+    },
     "NotificationEvent": {
       "description": "A Notification event's `snake_case` name: one of Collie's, or another Product's or a newer engine's, which a reader keeps as received.",
       "oneOf": [
@@ -12413,6 +12905,79 @@
         }
       ],
       "open": true
+    },
+    "NotificationHandlerFailedDetails": {
+      "description": "What `notification_handler_failed` details.",
+      "properties": {
+        "channel": {
+          "arrived_in": "0.1",
+          "description": "The channel's name in `notifications.channels.<name>`.",
+          "type": "string"
+        },
+        "event_id": {
+          "arrived_in": "0.1",
+          "description": "The event ID of the Notification that was being sent.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "channel",
+        "event_id"
+      ],
+      "type": "object"
+    },
+    "NotificationSendParams": {
+      "description": "What `notification.send` hands a Notification channel Plugin or SDK\nhandler: the event's idempotency key, event name, English text and\noptional link. Fields a newer engine adds are ignored by the receiver\n(ADRs 0077 and 0082).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "event": {
+          "$ref": "#/$defs/NotificationEvent",
+          "arrived_in": "0.1",
+          "description": "The Notification event's `snake_case` name, such as `run_failed`."
+        },
+        "event_id": {
+          "arrived_in": "0.1",
+          "description": "The event ID, the channel's idempotency key.",
+          "type": "string"
+        },
+        "link": {
+          "arrived_in": "0.1",
+          "description": "Where the Run or Schedule is shown, if anywhere.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "arrived_in": "0.1",
+          "description": "The Notification's text, in English.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "event_id",
+        "event",
+        "text"
+      ],
+      "type": "object"
+    },
+    "NotificationSendResult": {
+      "additionalProperties": false,
+      "description": "What a Notification channel Plugin or SDK handler answers to\n`notification.send`: whether the Notification was delivered, and no other\nfield.",
+      "properties": {
+        "delivered": {
+          "arrived_in": "0.1",
+          "description": "Whether the channel delivered the Notification.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "delivered"
+      ],
+      "type": "object"
     },
     "NotificationSubscribeParams": {
       "additionalProperties": false,
@@ -12556,6 +13121,26 @@
         "entries"
       ],
       "type": "object"
+    },
+    "Origin": {
+      "description": "Where a Plugin comes from, which sets whether it loads by default (ADRs\n0033 and 0035).",
+      "oneOf": [
+        {
+          "const": "first_party",
+          "description": "Shipped in the engine's own release: allowed by default.",
+          "type": "string"
+        },
+        {
+          "const": "third_party",
+          "description": "Anyone else's: loads only when the Operator policy allows it.",
+          "type": "string"
+        },
+        {
+          "const": "private",
+          "description": "A Private component, which is never first-party: loads only when the\nOperator policy allows it.",
+          "type": "string"
+        }
+      ]
     },
     "OutcomeKind": {
       "description": "How a crawl request ended (ADR 0079).",
@@ -14168,6 +14753,195 @@
         }
       ]
     },
+    "Permission": {
+      "description": "One permission a Plugin's manifest asks for, which the Operator policy\napproves on its own.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Causing Effects on one domain.",
+          "properties": {
+            "domain": {
+              "arrived_in": "0.1",
+              "description": "The domain.",
+              "type": "string"
+            },
+            "permission": {
+              "const": "effects",
+              "type": "string"
+            }
+          },
+          "required": [
+            "permission",
+            "domain"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Running script in the pages of one domain.",
+          "properties": {
+            "domain": {
+              "arrived_in": "0.1",
+              "description": "The domain.",
+              "type": "string"
+            },
+            "permission": {
+              "const": "page_script",
+              "type": "string"
+            }
+          },
+          "required": [
+            "permission",
+            "domain"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The logged-in Session's credentials for one domain.",
+          "properties": {
+            "domain": {
+              "arrived_in": "0.1",
+              "description": "The domain.",
+              "type": "string"
+            },
+            "permission": {
+              "const": "session_credentials",
+              "type": "string"
+            }
+          },
+          "required": [
+            "permission",
+            "domain"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "One Secret reference, whose value the engine inserts on the way out.",
+          "properties": {
+            "permission": {
+              "const": "secret",
+              "type": "string"
+            },
+            "reference": {
+              "arrived_in": "0.1",
+              "description": "The Secret reference, such as `env:TOKEN`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "permission",
+            "reference"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "One Secret reference's value itself, released to the Plugin.",
+          "properties": {
+            "permission": {
+              "const": "secret_value",
+              "type": "string"
+            },
+            "reference": {
+              "arrived_in": "0.1",
+              "description": "The Secret reference.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "permission",
+            "reference"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A browser the Plugin adds, for one platform, by its digest.",
+          "properties": {
+            "digest": {
+              "arrived_in": "0.1",
+              "description": "The download's digest, `sha256:<hex>`.",
+              "type": "string"
+            },
+            "name": {
+              "arrived_in": "0.1",
+              "description": "The browser's name.",
+              "type": "string"
+            },
+            "permission": {
+              "const": "browser",
+              "type": "string"
+            },
+            "platform": {
+              "arrived_in": "0.1",
+              "description": "The platform, such as `linux-x64`.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "permission",
+            "name",
+            "platform",
+            "digest"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The network directly, at the `direct` level.",
+          "properties": {
+            "permission": {
+              "const": "direct",
+              "type": "string"
+            }
+          },
+          "required": [
+            "permission"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PermissionDiff": {
+      "description": "The diff of permissions between an installed Plugin manifest and a target\nrelease manifest (ADR 0033, issue 924).",
+      "properties": {
+        "added": {
+          "arrived_in": "0.1",
+          "description": "Permissions declared by the new release that were not in the installed\nmanifest.",
+          "items": {
+            "$ref": "#/$defs/StatedPermission"
+          },
+          "type": "array"
+        },
+        "removed": {
+          "arrived_in": "0.1",
+          "description": "Permissions declared by the installed manifest that are no longer\nrequested by the new release.",
+          "items": {
+            "$ref": "#/$defs/StatedPermission"
+          },
+          "type": "array"
+        },
+        "requires_approval": {
+          "arrived_in": "0.1",
+          "description": "Whether this diff adds or widens any permission and therefore requires\nexplicit person approval before applying.",
+          "type": "boolean"
+        },
+        "widened": {
+          "arrived_in": "0.1",
+          "description": "Permissions or capabilities that became wider in the new release (for\nexample a higher `network_level`, a broader wildcard domain, a Secret\nescalated from injected reference to raw `secret_value`, or a changed\nbrowser download digest).",
+          "items": {
+            "$ref": "#/$defs/WidenedPermission"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "requires_approval"
+      ],
+      "type": "object"
+    },
     "PersonRequiredDetails": {
       "description": "What `person_required` details.",
       "properties": {
@@ -14331,9 +15105,990 @@
         }
       ]
     },
-    "PluginRun": {
-      "description": "A Plugin that ran in a Run (ADRs 0016 and 0033).",
+    "PluginAddParams": {
+      "additionalProperties": false,
+      "description": "What `plugin.add` takes.",
       "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "approve": {
+          "arrived_in": "0.1",
+          "description": "Whether the person approved the Plugin and each permission its\nmanifest declares, as they were shown before the call (ADR 0033):\nthe engine then allows it, pins it to its digest and approves those\npermissions in the Operator policy, or answers the entry to put in\na policy managed elsewhere.",
+          "type": "boolean"
+        },
+        "project": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The project configuration the Client found, layer 3 (ADR 0083): the\nlockfile goes beside it, else in the Goodfetch home's configuration\nfolder."
+        },
+        "reference": {
+          "arrived_in": "0.1",
+          "description": "The Plugin's OCI reference,\n`<registry>/<repository>@sha256:<hex>` (where the repository's last\nsegment is `goodfetch-plugin-<name>` and the digest is its image\nindex's), or a Plugin name listed in the Plugin index (which resolves\nto its pinned digest; a look-alike or ambiguous name without an exact\ndigest is refused with `plugin_name_ambiguous`). No tag names one,\nsince a tag moves.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reference"
+      ],
+      "type": "object"
+    },
+    "PluginAdded": {
+      "description": "What `plugin.add` answers once the Plugin is installed and pinned.",
+      "properties": {
+        "approval": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PluginApproval"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Where the person's approval went, when they gave one."
+        },
+        "browsers": {
+          "arrived_in": "0.1",
+          "description": "The browsers its manifest adds, each with its downloads per\nplatform.",
+          "items": {
+            "$ref": "#/$defs/ManifestBrowser"
+          },
+          "type": "array"
+        },
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "The digest of its multi-platform image index, `sha256:<hex>`, which\nthe lockfile pins.",
+          "type": "string"
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "arrived_in": "0.1",
+          "description": "The environment variables its manifest names, each by the setting\nthat values it.",
+          "type": "object"
+        },
+        "files": {
+          "arrived_in": "0.1",
+          "description": "The paths outside its bundle its manifest declares it may read.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "kinds": {
+          "arrived_in": "0.1",
+          "description": "The Plugin kinds its manifest declares.",
+          "items": {
+            "$ref": "#/$defs/PluginKindName"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
+        "lockfile": {
+          "arrived_in": "0.1",
+          "description": "The lockfile that pins it.",
+          "type": "string"
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The Plugin's name.",
+          "type": "string"
+        },
+        "network_level": {
+          "$ref": "#/$defs/NetworkLevel",
+          "arrived_in": "0.1",
+          "default": "none",
+          "description": "What its manifest lets it reach on the network."
+        },
+        "permissions": {
+          "arrived_in": "0.1",
+          "description": "Each permission its manifest declares, with what it lets the Plugin\ndo and what the engine cannot check.",
+          "items": {
+            "$ref": "#/$defs/StatedPermission"
+          },
+          "type": "array"
+        },
+        "processes": {
+          "arrived_in": "0.1",
+          "description": "The executables its manifest declares it may start.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "signer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SignerIdentity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The verified signer identity recorded from the artifact's provenance\nattestation, when verified."
+        },
+        "spend": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Spend"
+          },
+          "arrived_in": "0.1",
+          "description": "The spend units its manifest declares outside the engine, each with\nits maximum per call and optional price (ADR 0033).",
+          "type": "object"
+        },
+        "version": {
+          "arrived_in": "0.1",
+          "description": "Its version, as its manifest names it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version",
+        "digest",
+        "lockfile"
+      ],
+      "type": "object"
+    },
+    "PluginApproval": {
+      "description": "Where a person's approval of a Plugin went.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Written into the Operator policy, and recorded in the Audit log.",
+          "properties": {
+            "outcome": {
+              "const": "written",
+              "type": "string"
+            },
+            "policy": {
+              "arrived_in": "0.1",
+              "description": "The Operator policy file.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "outcome",
+            "policy"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Not written: the Operator policy is managed elsewhere, by a device\nmanager or a configuration tool, so the person adds this entry\nthere.",
+          "properties": {
+            "entry": {
+              "arrived_in": "0.1",
+              "description": "The policy's `plugins.<name>` entry, as TOML.",
+              "type": "string"
+            },
+            "outcome": {
+              "const": "managed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "outcome",
+            "entry"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PluginApprovalsRemoval": {
+      "description": "What happened to the Plugin's approvals in the Operator policy on removal.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Removed from the Operator policy and recorded in the Audit log.",
+          "properties": {
+            "outcome": {
+              "const": "removed",
+              "type": "string"
+            },
+            "policy": {
+              "arrived_in": "0.1",
+              "description": "The Operator policy file.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "outcome",
+            "policy"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "No Operator policy approvals were present for the Plugin.",
+          "properties": {
+            "outcome": {
+              "const": "absent",
+              "type": "string"
+            }
+          },
+          "required": [
+            "outcome"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The Operator policy is managed elsewhere, so its entry was left alone.",
+          "properties": {
+            "key": {
+              "arrived_in": "0.1",
+              "description": "The Operator policy key to remove there (`plugins.<name>`).",
+              "type": "string"
+            },
+            "outcome": {
+              "const": "managed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "outcome",
+            "key"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PluginAttestationInvalidDetails": {
+      "description": "What `plugin_attestation_invalid` details.",
+      "properties": {
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "The artifact's image index digest, `sha256:<hex>`.",
+          "type": "string"
+        },
+        "expected_signer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SignerIdentity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The signer identity recorded in the Plugin index, when listed."
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What resolves the refusal.",
+          "type": "string"
+        },
+        "found_signer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SignerIdentity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The signer identity carried by the attestation, when readable."
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The Plugin's name.",
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/AttestationFailureReason",
+          "arrived_in": "0.1",
+          "description": "Why verification failed."
+        }
+      },
+      "required": [
+        "name",
+        "digest",
+        "reason",
+        "fix"
+      ],
+      "type": "object"
+    },
+    "PluginChangedDetails": {
+      "description": "What `plugin_changed` details (ADR 0033).",
+      "properties": {
+        "current_digest": {
+          "arrived_in": "0.1",
+          "description": "The digest currently installed in the Plugin store, or absent when\nthe Plugin is no longer installed or carries no recorded digest.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "How to accept the change on resume.",
+          "type": "string"
+        },
+        "plugin": {
+          "arrived_in": "0.1",
+          "description": "The third-party Plugin's name.",
+          "type": "string"
+        },
+        "recorded_digest": {
+          "arrived_in": "0.1",
+          "description": "The multi-platform image index digest recorded when the Run used it.",
+          "type": "string"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run's ID."
+        }
+      },
+      "required": [
+        "run_id",
+        "plugin",
+        "recorded_digest",
+        "fix"
+      ],
+      "type": "object"
+    },
+    "PluginConfinement": {
+      "description": "How a Plugin that ran in a Run was confined (ADRs 0016 and 0033).",
+      "oneOf": [
+        {
+          "const": "full",
+          "description": "Full OS confinement for the Plugin's declared network level.",
+          "type": "string"
+        },
+        {
+          "const": "reduced",
+          "description": "Reduced OS confinement for a first-party Plugin, allowed by Operator\npolicy (`plugins.<name>.reduced_confinement`): `confinement_missing`\nnames the parts the host could not give.",
+          "type": "string"
+        },
+        {
+          "const": "unconfined",
+          "description": "Not confined by the engine: the user's own code (an SDK handler or Rust\ntrait implementation).",
+          "type": "string"
+        },
+        {
+          "const": "script_sandbox",
+          "description": "Confined by the engine's Script sandbox (a Script Hook).",
+          "type": "string"
+        }
+      ]
+    },
+    "PluginDigestMismatchDetails": {
+      "description": "What `plugin_digest_mismatch` details.",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What to do about it.",
+          "type": "string"
+        },
+        "found": {
+          "arrived_in": "0.1",
+          "description": "The digest the reference gives.",
+          "type": "string"
+        },
+        "locked": {
+          "arrived_in": "0.1",
+          "description": "The digest the lockfile pins.",
+          "type": "string"
+        },
+        "lockfile": {
+          "arrived_in": "0.1",
+          "description": "The lockfile.",
+          "type": "string"
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The Plugin's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "locked",
+        "found",
+        "lockfile",
+        "fix"
+      ],
+      "type": "object"
+    },
+    "PluginForm": {
+      "description": "The form an implementation of a Plugin kind ran in (ADRs 0033 and 0104).",
+      "oneOf": [
+        {
+          "const": "process",
+          "description": "A confined process Plugin speaking the plugin protocol over stdio.",
+          "type": "string"
+        },
+        {
+          "const": "sdk_handler",
+          "description": "An SDK handler running in the Client's process over JSON-RPC.",
+          "type": "string"
+        },
+        {
+          "const": "rust_trait",
+          "description": "An in-process Rust trait implementation in an embedded engine.",
+          "type": "string"
+        },
+        {
+          "const": "script_hook",
+          "description": "A Script Hook running in the engine's Script sandbox.",
+          "type": "string"
+        }
+      ]
+    },
+    "PluginIndex": {
+      "additionalProperties": false,
+      "description": "The Plugin index document (`plugin-index/index.json`, ADRs 0033, 0052\nand 0066): no `major.minor` format version, carrying only its monotonic\nfreshness `version`, signing and expiry timestamps, listed Plugins and\nrevocation list.",
+      "properties": {
+        "expires_at": {
+          "arrived_in": "0.1",
+          "description": "When this index expires (14 days after signing), in RFC 3339.",
+          "type": "string"
+        },
+        "plugins": {
+          "arrived_in": "0.1",
+          "default": [],
+          "description": "The Plugins currently listed in the index. Delisting removes an entry\nhere without adding it to `revocations`.",
+          "items": {
+            "$ref": "#/$defs/IndexEntry"
+          },
+          "type": "array"
+        },
+        "revocations": {
+          "arrived_in": "0.1",
+          "default": [],
+          "description": "Revoked digests and signer identities.",
+          "items": {
+            "$ref": "#/$defs/Revocation"
+          },
+          "type": "array"
+        },
+        "signed_at": {
+          "arrived_in": "0.1",
+          "description": "When CI signed this index, in RFC 3339.",
+          "type": "string"
+        },
+        "version": {
+          "arrived_in": "0.1",
+          "description": "Monotonic freshness version: an index with an older version than the\nlast seen is refused as stale.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version",
+        "signed_at",
+        "expires_at"
+      ],
+      "type": "object"
+    },
+    "PluginIndexImportParams": {
+      "additionalProperties": false,
+      "description": "What `plugin.index_import` takes (ADR 0033, issue 919).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "bundle": {
+          "$ref": "#/$defs/SignedBundle",
+          "arrived_in": "0.1",
+          "description": "The signed Plugin index bundle to verify offline against the release's\ntrust root and persist in the Goodfetch home."
+        }
+      },
+      "required": [
+        "bundle"
+      ],
+      "type": "object"
+    },
+    "PluginIndexImported": {
+      "description": "What `plugin.index_import` answers once the signed Plugin index is\nverified offline, persisted and recorded in the Audit log (ADR 0033,\nissue 919).",
+      "properties": {
+        "expires_at": {
+          "arrived_in": "0.1",
+          "description": "When the index expires, in RFC 3339.",
+          "type": "string"
+        },
+        "plugins": {
+          "arrived_in": "0.1",
+          "description": "Number of Plugins listed in the imported index.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "revocations": {
+          "arrived_in": "0.1",
+          "description": "Number of revocation entries in the imported index.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "signed_at": {
+          "arrived_in": "0.1",
+          "description": "When CI signed the index, in RFC 3339.",
+          "type": "string"
+        },
+        "version": {
+          "arrived_in": "0.1",
+          "description": "The accepted index's monotonic freshness version.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version",
+        "signed_at",
+        "expires_at",
+        "plugins",
+        "revocations"
+      ],
+      "type": "object"
+    },
+    "PluginIndexStaleDetails": {
+      "description": "What `plugin_index_stale` details.",
+      "properties": {
+        "expires_at": {
+          "arrived_in": "0.1",
+          "description": "The index's `expires_at` timestamp in RFC 3339, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What resolves the refusal.",
+          "type": "string"
+        },
+        "last_seen": {
+          "arrived_in": "0.1",
+          "description": "The last freshness `version` previously seen, when known.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "reason": {
+          "$ref": "#/$defs/IndexRefusalReason",
+          "arrived_in": "0.1",
+          "description": "Why the index was refused."
+        },
+        "version": {
+          "arrived_in": "0.1",
+          "description": "The index's `version`, when known.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "reason",
+        "fix"
+      ],
+      "type": "object"
+    },
+    "PluginKindName": {
+      "description": "A Plugin kind's `snake_case` name: one of Collie's, or another Product's or a newer engine's, which a reader keeps as received.",
+      "oneOf": [
+        {
+          "const": "hook",
+          "description": "A Hook, run at a fixed stage of a navigation, a page or a Run.",
+          "type": "string"
+        },
+        {
+          "const": "browser",
+          "description": "A Browser backend, which supplies a Session's browser.",
+          "type": "string"
+        },
+        {
+          "const": "extract",
+          "description": "An Extractor, which turns a page into its main content.",
+          "type": "string"
+        },
+        {
+          "const": "model",
+          "description": "A Model provider, which answers model calls.",
+          "type": "string"
+        },
+        {
+          "const": "decision",
+          "description": "A Decision provider, which picks one of several options.",
+          "type": "string"
+        },
+        {
+          "const": "secret",
+          "description": "A Secret provider, which resolves the references of its scheme.",
+          "type": "string"
+        },
+        {
+          "const": "challenge",
+          "description": "A Challenge solver.",
+          "type": "string"
+        },
+        {
+          "const": "proxy",
+          "description": "A Proxy provider.",
+          "type": "string"
+        },
+        {
+          "const": "search",
+          "description": "A Search provider.",
+          "type": "string"
+        },
+        {
+          "const": "code",
+          "description": "A Code source, which reads a one-time code for a login.",
+          "type": "string"
+        },
+        {
+          "const": "notification",
+          "description": "A Notification channel.",
+          "type": "string"
+        }
+      ],
+      "open": true
+    },
+    "PluginLimitExceededDetails": {
+      "description": "What `plugin_limit_exceeded` details (ADR 0033).",
+      "properties": {
+        "limit": {
+          "arrived_in": "0.1",
+          "description": "The enforced limit value (bytes for `memory`, seconds for `cpu_time`,\ncount for `processes` and `open_files`).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "plugin": {
+          "arrived_in": "0.1",
+          "description": "The Plugin's name.",
+          "type": "string"
+        },
+        "resource": {
+          "$ref": "#/$defs/PluginResourceLimit",
+          "arrived_in": "0.1",
+          "description": "Which resource limit was exceeded."
+        }
+      },
+      "required": [
+        "plugin",
+        "resource",
+        "limit"
+      ],
+      "type": "object"
+    },
+    "PluginListParams": {
+      "additionalProperties": false,
+      "description": "What `plugin.list` takes (ADR 0098, issue 928).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "project": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The project configuration the Client found, layer 3 (ADR 0083): used\nto read the project's lockfile and settings when present."
+        }
+      },
+      "type": "object"
+    },
+    "PluginListResult": {
+      "description": "What `plugin.list` answers (ADR 0098, issue 928).",
+      "properties": {
+        "plugins": {
+          "arrived_in": "0.1",
+          "default": [],
+          "description": "Every installed Plugin in the shared Plugin store, sorted by name.",
+          "items": {
+            "$ref": "#/$defs/InstalledPluginInfo"
+          },
+          "type": "array"
+        },
+        "product": {
+          "$ref": "#/$defs/Product",
+          "arrived_in": "0.1",
+          "description": "The Product that answered the list (`collie` or `foxhound`)."
+        }
+      },
+      "required": [
+        "product"
+      ],
+      "type": "object"
+    },
+    "PluginNameAmbiguousDetails": {
+      "description": "What `plugin_name_ambiguous` details.",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What resolves the refusal.",
+          "type": "string"
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The Plugin name that was requested.",
+          "type": "string"
+        },
+        "similar": {
+          "arrived_in": "0.1",
+          "description": "The index entry name(s) that match or closely resemble `name`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "similar",
+        "fix"
+      ],
+      "type": "object"
+    },
+    "PluginNotAllowedDetails": {
+      "description": "What `plugin_not_allowed` details.",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What lifts the refusal.",
+          "type": "string"
+        },
+        "found": {
+          "arrived_in": "0.1",
+          "description": "The digest installed, for a pin, when the store records one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pinned": {
+          "arrived_in": "0.1",
+          "description": "The digest the Operator policy pins it to, for a pin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "plugin": {
+          "arrived_in": "0.1",
+          "description": "The Plugin's name.",
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/NotAllowedReason",
+          "arrived_in": "0.1",
+          "description": "Why it is refused."
+        }
+      },
+      "required": [
+        "plugin",
+        "reason",
+        "fix"
+      ],
+      "type": "object"
+    },
+    "PluginPermissionDeniedDetails": {
+      "description": "What `plugin_permission_denied` details.",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What lifts the refusal.",
+          "type": "string"
+        },
+        "permission": {
+          "$ref": "#/$defs/Permission",
+          "arrived_in": "0.1",
+          "description": "The permission it needs."
+        },
+        "plugin": {
+          "arrived_in": "0.1",
+          "description": "The Plugin's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "plugin",
+        "permission",
+        "fix"
+      ],
+      "type": "object"
+    },
+    "PluginPriceUnknownDetails": {
+      "description": "Details carried by `plugin_price_unknown`.",
+      "properties": {
+        "plugin": {
+          "arrived_in": "0.1",
+          "description": "The Plugin's name.",
+          "type": "string"
+        },
+        "unit": {
+          "arrived_in": "0.1",
+          "description": "The declared spend unit that has no price.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "plugin",
+        "unit"
+      ],
+      "type": "object"
+    },
+    "PluginRemoveParams": {
+      "additionalProperties": false,
+      "description": "What `plugin.remove` takes (ADR 0033, issue 928).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The name of the Plugin to remove.",
+          "type": "string"
+        },
+        "project": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The project configuration the Client found, layer 3 (ADR 0083): the\nlockfile beside it is updated, else the one in the Goodfetch home's\nconfiguration folder."
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "PluginRemoved": {
+      "description": "What `plugin.remove` answers once the Plugin is removed (ADR 0033,\nissue 928).",
+      "properties": {
+        "approvals": {
+          "$ref": "#/$defs/PluginApprovalsRemoval",
+          "arrived_in": "0.1",
+          "description": "What happened to its Operator policy approvals."
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The removed Plugin's name.",
+          "type": "string"
+        },
+        "removed_from_lockfile": {
+          "arrived_in": "0.1",
+          "description": "Whether an entry was removed from the Plugin lockfile.",
+          "type": "boolean"
+        },
+        "removed_from_store": {
+          "arrived_in": "0.1",
+          "description": "Whether an unpacked bundle was deleted from the Plugin store.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "removed_from_store",
+        "removed_from_lockfile",
+        "approvals"
+      ],
+      "type": "object"
+    },
+    "PluginResourceLimit": {
+      "description": "Which resource limit a process Plugin exceeded (ADR 0033).",
+      "oneOf": [
+        {
+          "const": "memory",
+          "description": "Its memory limit, in bytes.",
+          "type": "string"
+        },
+        {
+          "const": "cpu_time",
+          "description": "Its CPU time limit, in seconds.",
+          "type": "string"
+        },
+        {
+          "const": "processes",
+          "description": "Its process count limit.",
+          "type": "string"
+        },
+        {
+          "const": "open_files",
+          "description": "Its open-file limit.",
+          "type": "string"
+        }
+      ]
+    },
+    "PluginRevokedDetails": {
+      "description": "What `plugin_revoked` details.",
+      "properties": {
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "The revoked digest, when known.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What resolves the refusal.",
+          "type": "string"
+        },
+        "plugin": {
+          "arrived_in": "0.1",
+          "description": "The Plugin's name.",
+          "type": "string"
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why the index revoked it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "plugin",
+        "reason",
+        "fix"
+      ],
+      "type": "object"
+    },
+    "PluginRun": {
+      "description": "A Plugin or SDK handler that ran in a Run (ADRs 0016, 0033 and 0104).",
+      "properties": {
+        "confinement": {
+          "$ref": "#/$defs/PluginConfinement",
+          "arrived_in": "0.1",
+          "default": "full",
+          "description": "How it was confined (`full`, `reduced`, `script_sandbox` or\n`unconfined`)."
+        },
         "confinement_missing": {
           "arrived_in": "0.1",
           "description": "The parts of its confinement the host could not give, under a\nreduced confinement the Operator policy allowed.",
@@ -14342,6 +16097,28 @@
           },
           "type": "array"
         },
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "The Plugin's digest (`sha256:<hex>`), when it ran from an installed\nbundle; absent for SDK handlers and Rust traits.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "form": {
+          "$ref": "#/$defs/PluginForm",
+          "arrived_in": "0.1",
+          "default": "process",
+          "description": "The form it ran in (`process`, `sdk_handler`, `rust_trait` or\n`script_hook`)."
+        },
+        "kind": {
+          "arrived_in": "0.1",
+          "description": "The Plugin kind for an SDK handler (`extract`, `notification`, `secret`,\netc.), so resuming a Run checks registration under the recorded kind;\nabsent for process Plugins.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "name": {
           "arrived_in": "0.1",
           "description": "Its name.",
@@ -14349,13 +16126,502 @@
         },
         "network_level": {
           "arrived_in": "0.1",
-          "description": "The network level it ran at.",
+          "description": "The network level it ran at (`none`, `proxy_tcp`, `direct`, or\n`unconfined` for an SDK handler or Rust trait).",
           "type": "string"
+        },
+        "origin": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Origin"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Where a process Plugin came from (`first_party`, `third_party` or\n`private`); absent for the user's own code (`sdk_handler`,\n`rust_trait`)."
         }
       },
       "required": [
         "name",
         "network_level"
+      ],
+      "type": "object"
+    },
+    "PluginSearchParams": {
+      "additionalProperties": false,
+      "description": "What `plugin.search` takes (ADR 0033, issue 919).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PluginKindName"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Optional filter restricting results to Plugins implementing this kind."
+        },
+        "query": {
+          "arrived_in": "0.1",
+          "description": "Optional case-insensitive text query matching a Plugin's name, kinds\nor signer identity; omitted lists every Plugin in the index.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "PluginSearchResult": {
+      "description": "What `plugin.search` answers (ADR 0033, issue 919).",
+      "properties": {
+        "expired": {
+          "arrived_in": "0.1",
+          "description": "Whether the cached Plugin index is past its expiry at the query\ninstant.",
+          "type": "boolean"
+        },
+        "expires_at": {
+          "arrived_in": "0.1",
+          "description": "RFC 3339 expiry timestamp of the cached Plugin index, when present.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "index_version": {
+          "arrived_in": "0.1",
+          "description": "Freshness version of the cached Plugin index, when one has been\nloaded or imported.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "plugins": {
+          "arrived_in": "0.1",
+          "default": [],
+          "description": "Matching Plugins from the index, each carrying its kinds, signer\nidentity and conformance results.",
+          "items": {
+            "$ref": "#/$defs/IndexEntry"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "PluginSettingsSchema": {
+      "additionalProperties": false,
+      "description": "An installed Plugin's settings schema, as `config.explain` answers it:\nwhat its entry's `settings` in `plugins` takes (ADR 0033).",
+      "properties": {
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The Plugin's name, its key in `plugins`.",
+          "type": "string"
+        },
+        "schema": {
+          "arrived_in": "0.1",
+          "description": "Its manifest's `settings_schema`, a JSON Schema, in which a field\nmarked `\"secret\": true` takes only a Secret reference."
+        },
+        "version": {
+          "arrived_in": "0.1",
+          "description": "The version installed.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version",
+        "schema"
+      ],
+      "type": "object"
+    },
+    "PluginSetupComponent": {
+      "description": "Which platform confinement helper `plugin.setup` verifies and installs\n(ADRs 0033 and 0039; issues 884 and 879).",
+      "oneOf": [
+        {
+          "const": "sandbox_helper",
+          "description": "Root-owned, non-setuid Linux `goodfetch-sandbox` helper and its\nAppArmor profile granting `userns` on Ubuntu 23.10 and later.",
+          "type": "string"
+        },
+        {
+          "const": "filter_broker",
+          "description": "Elevated Windows `goodfetch-filter-broker` service managing persistent\nWindows Filtering Platform filters for `proxy_tcp` and `direct`.",
+          "type": "string"
+        }
+      ]
+    },
+    "PluginSetupParams": {
+      "additionalProperties": false,
+      "description": "What `plugin.setup` takes (ADRs 0033 and 0039; issues 884 and 879).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "attestation": {
+          "arrived_in": "0.1",
+          "description": "Path to the Sigstore provenance attestation JSON for `helper`.",
+          "type": "string"
+        },
+        "component": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PluginSetupComponent"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Which confinement helper to verify and install; defaults to\n`filter_broker` on Windows and `sandbox_helper` on Linux."
+        },
+        "helper": {
+          "arrived_in": "0.1",
+          "description": "Path to the `goodfetch-sandbox` helper or `goodfetch-filter-broker.exe`\nexecutable to verify and install.",
+          "type": "string"
+        },
+        "profile": {
+          "arrived_in": "0.1",
+          "description": "Optional path to a Linux AppArmor profile file to verify and install.\nWhen omitted on Linux, `plugin.setup` writes the standard AppArmor\nprofile granting `userns` exclusively to the installed helper path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "profile_attestation": {
+          "arrived_in": "0.1",
+          "description": "Path to the Sigstore provenance attestation JSON for `profile`;\nrequired whenever `profile` is provided.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "helper",
+        "attestation"
+      ],
+      "type": "object"
+    },
+    "PluginSetupResult": {
+      "description": "What `plugin.setup` answers once the helper or Windows filter broker is\nverified and installed (ADRs 0033 and 0039; issues 884 and 879).",
+      "properties": {
+        "component": {
+          "$ref": "#/$defs/PluginSetupComponent",
+          "arrived_in": "0.1",
+          "description": "Which component was verified and installed."
+        },
+        "helper_digest": {
+          "arrived_in": "0.1",
+          "description": "The SHA-256 digest (`sha256:<hex>`) of the verified binary bytes.",
+          "type": "string"
+        },
+        "helper_path": {
+          "arrived_in": "0.1",
+          "description": "Where the verified `goodfetch-sandbox` helper or\n`goodfetch-filter-broker.exe` binary was installed.",
+          "type": "string"
+        },
+        "profile_loaded": {
+          "arrived_in": "0.1",
+          "description": "Whether `apparmor_parser --replace` loaded the Linux profile into the\nkernel.",
+          "type": "boolean"
+        },
+        "profile_path": {
+          "arrived_in": "0.1",
+          "description": "Where the Linux AppArmor profile was installed (empty for Windows\n`filter_broker`).",
+          "type": "string"
+        },
+        "service_installed": {
+          "arrived_in": "0.1",
+          "default": false,
+          "description": "Whether the Windows filter broker service was registered and started.",
+          "type": "boolean"
+        },
+        "service_name": {
+          "arrived_in": "0.1",
+          "description": "Windows Service Control Manager name registered for `filter_broker`, if\napplicable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "signer": {
+          "$ref": "#/$defs/SignerIdentity",
+          "arrived_in": "0.1",
+          "description": "The verified signer identity carried by the attestation."
+        }
+      },
+      "required": [
+        "component",
+        "helper_path",
+        "helper_digest",
+        "profile_path",
+        "profile_loaded",
+        "signer"
+      ],
+      "type": "object"
+    },
+    "PluginSignerChangedDetails": {
+      "description": "What `plugin_signer_changed` details (ADR 0033, issue 924).",
+      "properties": {
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "The target release's image index digest, `sha256:<hex>`.",
+          "type": "string"
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What to do about it.",
+          "type": "string"
+        },
+        "found_signer": {
+          "$ref": "#/$defs/SignerIdentity",
+          "arrived_in": "0.1",
+          "description": "The verified signer identity of the target release."
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The Plugin's name.",
+          "type": "string"
+        },
+        "previous_signer": {
+          "arrived_in": "0.1",
+          "description": "The signer identity previously recorded for the installed Plugin.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "previous_signer",
+        "found_signer",
+        "digest",
+        "fix"
+      ],
+      "type": "object"
+    },
+    "PluginStreamUsage": {
+      "description": "Opaque stream traffic a Run's Plugins exchanged with one destination\n(`host:port`) over `net.connect` or `proxy_tcp` (ADR 0033, issue 833).",
+      "properties": {
+        "bytes": {
+          "arrived_in": "0.1",
+          "description": "The bytes sent and received over streams to this destination.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "destination": {
+          "arrived_in": "0.1",
+          "description": "The destination, formatted as `host:port`.",
+          "type": "string"
+        },
+        "time": {
+          "arrived_in": "0.1",
+          "description": "The total time streams to this destination stayed open, in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "destination",
+        "bytes",
+        "time"
+      ],
+      "type": "object"
+    },
+    "PluginUnitUsage": {
+      "description": "What a Run used of one spend unit a Plugin reported, and its price when\npriced (ADR 0033).",
+      "properties": {
+        "from_plugin": {
+          "arrived_in": "0.1",
+          "default": true,
+          "description": "Marks that this figure came from a Plugin rather than engine\nmeasurement (ADRs 0016 and 0033).",
+          "type": "boolean"
+        },
+        "plugin": {
+          "arrived_in": "0.1",
+          "description": "The Plugin's name.",
+          "type": "string"
+        },
+        "price": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UsageAmount"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The price of those units, when priced, in millionths of its currency."
+        },
+        "quantity": {
+          "arrived_in": "0.1",
+          "description": "The raw quantity reported, recorded in full.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unit": {
+          "arrived_in": "0.1",
+          "description": "The spend unit's name, as declared in the manifest's `spend` table.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "plugin",
+        "unit",
+        "quantity"
+      ],
+      "type": "object"
+    },
+    "PluginUpdateParams": {
+      "additionalProperties": false,
+      "description": "What `plugin.update` takes (ADR 0033, issue 924).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "approve": {
+          "arrived_in": "0.1",
+          "description": "Whether the person approved any added or widened permissions shown in\nthe diff (writes the updated Operator policy entry).",
+          "type": "boolean"
+        },
+        "approve_signer_change": {
+          "arrived_in": "0.1",
+          "description": "Whether the person explicitly approved a changed signer identity when\nthe new release's verified signer differs from the previously recorded\nsigner.",
+          "type": "boolean"
+        },
+        "preview": {
+          "arrived_in": "0.1",
+          "description": "When `true`, inspect the target release and return its new digest,\nsigner identity and permission diff without modifying the Plugin store,\nlockfile or Operator policy.",
+          "type": "boolean"
+        },
+        "project": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectSettings"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The project configuration the Client found, layer 3 (ADR 0083): the\nlockfile beside it is updated, else the Goodfetch home's lockfile."
+        },
+        "reference": {
+          "arrived_in": "0.1",
+          "description": "The target release: either a digest-pinned OCI reference\n`<registry>/<repository>@sha256:<hex>`, or a Plugin name listed in the\ncached Plugin index (which resolves to its pinned digest).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reference"
+      ],
+      "type": "object"
+    },
+    "PluginUpdated": {
+      "description": "What `plugin.update` answers (ADR 0033, issue 924).",
+      "properties": {
+        "applied": {
+          "arrived_in": "0.1",
+          "description": "Whether the update was applied to the Plugin store and lockfile\n(`false` on a `preview` call).",
+          "type": "boolean"
+        },
+        "approval": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PluginApproval"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Where the person's updated approval went, when written or managed."
+        },
+        "diff": {
+          "$ref": "#/$defs/PermissionDiff",
+          "arrived_in": "0.1",
+          "description": "The added, widened and removed permissions between the installed\nrelease and the target release."
+        },
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "The target release's image index digest, `sha256:<hex>`.",
+          "type": "string"
+        },
+        "lockfile": {
+          "arrived_in": "0.1",
+          "description": "The lockfile that pins this Plugin.",
+          "type": "string"
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The Plugin's name.",
+          "type": "string"
+        },
+        "previous_digest": {
+          "arrived_in": "0.1",
+          "description": "The previously installed image index digest, when recorded.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "previous_signer": {
+          "arrived_in": "0.1",
+          "description": "The signer identity previously recorded in the lockfile, when any.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "previous_version": {
+          "arrived_in": "0.1",
+          "description": "The previously installed version.",
+          "type": "string"
+        },
+        "signer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SignerIdentity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The verified signer identity of the target release, when attested."
+        },
+        "signer_changed": {
+          "arrived_in": "0.1",
+          "description": "Whether the target release's signer differs from the previously\nrecorded signer.",
+          "type": "boolean"
+        },
+        "version": {
+          "arrived_in": "0.1",
+          "description": "The target release's version.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "previous_version",
+        "version",
+        "digest",
+        "lockfile",
+        "signer_changed",
+        "diff",
+        "applied"
       ],
       "type": "object"
     },
@@ -16866,6 +19132,47 @@
       },
       "required": [
         "readmitted"
+      ],
+      "type": "object"
+    },
+    "Revocation": {
+      "additionalProperties": false,
+      "description": "One entry of the Plugin index's revocation list (ADR 0033): revokes a\nspecific artifact digest, a signer identity, or both.",
+      "properties": {
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "The revoked multi-platform OCI image index digest, `sha256:<hex>`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why the digest or signer was revoked.",
+          "type": "string"
+        },
+        "revoked_at": {
+          "arrived_in": "0.1",
+          "description": "When the revocation was issued, in RFC 3339.",
+          "type": "string"
+        },
+        "signer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SignerIdentity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "A revoked signer identity: revokes every Plugin attested by it."
+        }
+      },
+      "required": [
+        "reason",
+        "revoked_at"
       ],
       "type": "object"
     },
@@ -19499,6 +21806,22 @@
           },
           "type": "array"
         },
+        "plugin_streams": {
+          "arrived_in": "0.1",
+          "description": "Its Plugins' opaque `net.connect` and `proxy_tcp` streams, by\ndestination (`host:port`), in destination order (ADR 0033).",
+          "items": {
+            "$ref": "#/$defs/PluginStreamUsage"
+          },
+          "type": "array"
+        },
+        "plugin_units": {
+          "arrived_in": "0.1",
+          "description": "Its Plugins' reported raw spend units, by Plugin and unit, with each\nunit's price when priced (ADR 0033), in Plugin then unit order.",
+          "items": {
+            "$ref": "#/$defs/PluginUnitUsage"
+          },
+          "type": "array"
+        },
         "plugins": {
           "arrived_in": "0.1",
           "description": "Its calls into Plugin kinds' implementations, of every form, and the\ntime they took, by implementation (ADR 0033), in name order.",
@@ -19769,8 +22092,13 @@
       "type": "object"
     },
     "SandboxEnvironment": {
-      "description": "What refuses the user namespace Chromium's sandbox starts in, on a host\nwhere a fix exists or the probe does not recognise the refusal (ADR\n0049).",
+      "description": "What refuses the user namespace Chromium's sandbox starts in, and a\nprocess Plugin's confinement, on a host where a fix exists or the probe\ndoes not recognise the refusal (ADRs 0033 and 0049): the engine's one\nstartup probe names it for both.",
       "oneOf": [
+        {
+          "const": "wsl1",
+          "description": "WSL1, which offers neither seccomp nor user namespaces.",
+          "type": "string"
+        },
         {
           "const": "docker_default_seccomp",
           "description": "Docker's or containerd's default seccomp profile, which refuses\n`CLONE_NEWUSER`.",
@@ -19783,7 +22111,7 @@
         },
         {
           "const": "apparmor_userns",
-          "description": "Ubuntu's AppArmor restriction on unprivileged user namespaces, with\nno profile that gives the browser one.",
+          "description": "Ubuntu's AppArmor restriction on unprivileged user namespaces, with\nno profile that gives the browser, or Goodfetch's executable, one.",
           "type": "string"
         },
         {
@@ -20635,6 +22963,39 @@
           "type": "string"
         }
       ]
+    },
+    "SecretResolveParams": {
+      "description": "What `secret.resolve` asks a Secret provider Plugin for: the Secret\nreference to resolve, under the scheme its manifest declares.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "reference": {
+          "arrived_in": "0.1",
+          "description": "The Secret reference to resolve (`plugin:<scheme>:<rest>`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reference"
+      ],
+      "type": "object"
+    },
+    "SecretResolveResult": {
+      "additionalProperties": false,
+      "description": "What a Secret provider Plugin answers to `secret.resolve`: the secret's\nvalue, and no other field. Its `Debug` hides the value so a decoded answer\nnever reaches a log or panic message.",
+      "properties": {
+        "value": {
+          "arrived_in": "0.1",
+          "description": "The resolved secret value, immediately wrapped in a zeroizing\n`SecretString` by the engine's driver.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "value"
+      ],
+      "type": "object"
     },
     "SecretResolved": {
       "description": "What `resolveSecret` answers: the value. Its `Debug` leaves it out.",
@@ -21583,6 +23944,14 @@
           },
           "type": "array"
         },
+        "plugins": {
+          "arrived_in": "0.1",
+          "description": "Each installed Plugin whose manifest declares a `settings_schema`,\nby name, with that schema: what `plugins.<name>.settings` takes\n(ADR 0033). Explaining keys that leave `plugins` out lists none.",
+          "items": {
+            "$ref": "#/$defs/PluginSettingsSchema"
+          },
+          "type": "array"
+        },
         "policy_version": {
           "arrived_in": "0.1",
           "description": "The Operator policy's version, `sha256:` and the first 16 hex digits\nof its file's digest, which the run report names; `None` without a\npolicy.",
@@ -21731,6 +24100,87 @@
         "figure",
         "maximum",
         "fix"
+      ],
+      "type": "object"
+    },
+    "SignatureBundle": {
+      "additionalProperties": false,
+      "description": "The signature bundle carried alongside a signed set (Plugin index or\nClean-up rules set, ADRs 0033 and 0047).",
+      "properties": {
+        "issuer": {
+          "arrived_in": "0.1",
+          "description": "OIDC issuer bound into the signature.",
+          "type": "string"
+        },
+        "key_id": {
+          "arrived_in": "0.1",
+          "description": "Identifier of the verifying key in the trust root.",
+          "type": "string"
+        },
+        "signature": {
+          "arrived_in": "0.1",
+          "description": "Base64-encoded Ed25519 signature over the domain-separated canonical\nJSON payload and signer claims.",
+          "type": "string"
+        },
+        "workflow": {
+          "arrived_in": "0.1",
+          "description": "Repository workflow reference bound into the signature.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "key_id",
+        "issuer",
+        "workflow",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "SignedBundle": {
+      "additionalProperties": false,
+      "description": "A signed, versioned, expiring set together with its [`SignatureBundle`]\n(ADRs 0033 and 0047).",
+      "properties": {
+        "bundle": {
+          "$ref": "#/$defs/SignatureBundle",
+          "arrived_in": "0.1",
+          "description": "The signature bundle verifying `payload`."
+        },
+        "payload": {
+          "$ref": "#/$defs/PluginIndex",
+          "arrived_in": "0.1",
+          "description": "The signed document."
+        }
+      },
+      "required": [
+        "payload",
+        "bundle"
+      ],
+      "type": "object"
+    },
+    "SignerIdentity": {
+      "additionalProperties": false,
+      "description": "The repository and workflow identity that signed a Plugin artifact or\nindex (ADR 0033).",
+      "properties": {
+        "issuer": {
+          "arrived_in": "0.1",
+          "description": "The OIDC issuer that minted the signing identity, such as\n`https://token.actions.githubusercontent.com`.",
+          "type": "string"
+        },
+        "repository": {
+          "arrived_in": "0.1",
+          "description": "The source repository that owns the workflow, such as\n`github.com/goodfetch/goodfetch`.",
+          "type": "string"
+        },
+        "workflow": {
+          "arrived_in": "0.1",
+          "description": "The CI workflow reference that signed the artifact or index.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "issuer",
+        "workflow",
+        "repository"
       ],
       "type": "object"
     },
@@ -22724,6 +25174,31 @@
         }
       ]
     },
+    "Spend": {
+      "additionalProperties": false,
+      "description": "A unit of a Plugin's spend outside the engine (ADR 0033).",
+      "properties": {
+        "max_per_call": {
+          "arrived_in": "0.1",
+          "description": "The most of the unit one call spends, which the engine reserves\nbefore the call.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "price": {
+          "arrived_in": "0.1",
+          "description": "Its price, such as `0.002 USD`; without one, a currency Limit treats\nthe unit as unbounded and refuses the call.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "max_per_call"
+      ],
+      "type": "object"
+    },
     "StagingFullDetails": {
       "description": "What `staging_full` names: the setting that bounds an attempt's staged\nadmissions, and its value.",
       "properties": {
@@ -22853,6 +25328,32 @@
           "type": "string"
         }
       ]
+    },
+    "StatedPermission": {
+      "description": "A permission with what it lets the Plugin do and what the engine cannot\ncheck, in plain words, as an approval states them.",
+      "properties": {
+        "cannot_check": {
+          "arrived_in": "0.1",
+          "description": "What the engine cannot check once it is approved.",
+          "type": "string"
+        },
+        "lets": {
+          "arrived_in": "0.1",
+          "description": "What it lets the Plugin do.",
+          "type": "string"
+        },
+        "permission": {
+          "$ref": "#/$defs/Permission",
+          "arrived_in": "0.1",
+          "description": "The permission."
+        }
+      },
+      "required": [
+        "permission",
+        "lets",
+        "cannot_check"
+      ],
+      "type": "object"
     },
     "StopReason": {
       "description": "Why a Run stopped (ADRs 0029, 0080 and 0102).",
@@ -25050,6 +27551,44 @@
         }
       ]
     },
+    "WidenedPermission": {
+      "description": "A permission or capability that widened between the installed manifest and\nthe target release (ADR 0033, issue 924).",
+      "properties": {
+        "from": {
+          "arrived_in": "0.1",
+          "description": "The previous narrower value.",
+          "type": "string"
+        },
+        "kind": {
+          "arrived_in": "0.1",
+          "description": "What widened (`network_level`, `effects`, `page_script`,\n`session_credentials`, `secret_value`, or `browser`).",
+          "type": "string"
+        },
+        "statement": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StatedPermission"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Plain-word statement of the widened permission when it maps to a\n[`Permission`]."
+        },
+        "to": {
+          "arrived_in": "0.1",
+          "description": "The new wider value.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "from",
+        "to"
+      ],
+      "type": "object"
+    },
     "World": {
       "description": "Where a page function runs (ADR 0085).",
       "oneOf": [
@@ -25266,7 +27805,7 @@
       },
       {
         "arrived_in": "0.1",
-        "description": "Chromium's sandbox cannot start on this host, so the engine launches no browser. `environment` names what refuses it (Docker's or containerd's default seccomp profile, Kubernetes' `RuntimeDefault`, Ubuntu's AppArmor restriction on unprivileged user namespaces, or `unknown` for a refusal the probe does not recognise, which the message names), and `fix` the fix; an Operator policy may instead switch `security.browser_sandbox` off, which the run reports.",
+        "description": "Chromium's sandbox cannot start on this host, so the engine launches no browser. `environment` names what refuses it (WSL1, Docker's or containerd's default seccomp profile, Kubernetes' `RuntimeDefault`, Ubuntu's AppArmor restriction on unprivileged user namespaces, or `unknown` for a refusal the probe does not recognise, which the message names), and `fix` the fix; an Operator policy may instead switch `security.browser_sandbox` off, which the run reports.",
         "details": {
           "$ref": "#/$defs/BrowserSandboxUnavailableDetails"
         },
@@ -25427,6 +27966,9 @@
       {
         "arrived_in": "0.1",
         "description": "The host cannot confine the Plugin as it must run: it has no seccomp at all (WSL1), or neither user namespaces nor Landlock ABI 6 (a container under Docker's default seccomp profile on a kernel before 6.12), or it cannot provide the network level the Plugin's manifest declares, which is never silently weakened. A third-party Plugin is always refused; a first-party one, shipped in the engine's own release, too, unless the Operator policy's `plugins.<name>.reduced_confinement` lets it run with the confinement the host offers. A Bridge Sink is refused with it under a container runtime that runs as root.",
+        "details": {
+          "$ref": "#/$defs/ConfinementUnavailableDetails"
+        },
         "exit_code": null,
         "group": "refused",
         "json_rpc_class": -32002,
@@ -25734,7 +28276,7 @@
       },
       {
         "arrived_in": "0.1",
-        "description": "The Extractor `content.extractor` names answered `extract.content` with what the engine cannot take: an answer it cannot read, a result whose shape is not `{ title, text, markdown, metadata }`, or an Error code the catalog does not know. Its text is logged, never returned. The details name the Extractor and the page's URL. Fix the Extractor, or set `content.extractor` to a built-in one.",
+        "description": "The Extractor `content.extractor` names raised an exception or answered `extract.content` with what the engine cannot take: an answer it cannot read, a result whose shape is not `{ title, text, markdown, metadata }`, or an Error code the catalog does not know. For a process Plugin, its text is logged, never returned. The details name the Extractor and the page's URL, and for an SDK handler its `handler` and the exception's type, message and stack. Fix the Extractor, or set `content.extractor` to a built-in one.",
         "details": {
           "$ref": "#/$defs/ExtractHandlerFailedDetails"
         },
@@ -25885,7 +28427,7 @@
       },
       {
         "arrived_in": "0.1",
-        "description": "The crawl declares a second Hook of a name one of its Hooks already carries, so the declaration failed at once, with no I/O: a name identifies one Hook, in `hook_failed`, in the Run trace and for a test's `runHook`. The details name the Hook and its stage. Give each Hook its own `name`.",
+        "description": "A scope's `hooks` setting or a crawl declares a second Hook of a name one of its Hooks already carries, so opening the scope or declaring the Hook failed at once, with no I/O: a name identifies one Hook, in `hook_failed`, in the Run trace and for a test's `runHook`. The details name the Hook and its stage. Give each Hook its own `name`.",
         "details": {
           "$ref": "#/$defs/HookDuplicateDetails"
         },
@@ -25893,7 +28435,7 @@
         "group": "program",
         "json_rpc_class": -32001,
         "name": "hook_duplicate",
-        "product": "foxhound",
+        "product": "collie",
         "retryable": false
       },
       {
@@ -26284,6 +28826,32 @@
       },
       {
         "arrived_in": "0.1",
+        "description": "No one answers for the Notification channel `notifications.channels.<name>` names: no built-in has its type and no installed Plugin of the Notification channel kind does, its Plugin cannot start, or it is a handler the program registered that left its call unanswered. The details name the channel. Install the Plugin or name another channel, or retry once the program reads its Notification channel's calls again.",
+        "details": {
+          "$ref": "#/$defs/NotificationChannelUnavailableDetails"
+        },
+        "exit_code": null,
+        "group": "unavailable",
+        "json_rpc_class": -32006,
+        "name": "notification_channel_unavailable",
+        "product": "collie",
+        "retryable": true
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "The Notification channel `notifications.channels.<name>` names answered `notification.send` with what the engine cannot take: an answer it cannot read, a result whose shape is not `{ delivered }`, `delivered: false`, or an Error code the catalog does not know. Its text is logged, never returned. The details name the channel and the event ID. Fix the channel Plugin or SDK handler, or choose another channel.",
+        "details": {
+          "$ref": "#/$defs/NotificationHandlerFailedDetails"
+        },
+        "exit_code": null,
+        "group": "program",
+        "json_rpc_class": -32001,
+        "name": "notification_handler_failed",
+        "product": "collie",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
         "description": "The document the navigation reached is neither the expected page nor the login page of its Session's Page check, `session.page_check`, whatever its HTTP status: a page the program did not mean to reach, such as an error page or a layout the site changed. The page stays on that document. The details name its URL and status.",
         "details": {
           "$ref": "#/$defs/PageCheckFailedDetails"
@@ -26483,6 +29051,52 @@
       },
       {
         "arrived_in": "0.1",
+        "description": "The Plugin's registry served an artifact the engine refuses to install: an image index or manifest it does not read, no artifact for the host's platform, or a bundle with an entry whose path leaves it, a link whose target leaves it, a device file, or more entries or bytes than a bundle may hold. The message names the reason; nothing is left in the Plugin store.",
+        "exit_code": null,
+        "group": "refused",
+        "json_rpc_class": -32002,
+        "name": "plugin_artifact_refused",
+        "product": "collie",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "A third-party Plugin's OCI artifact carried no valid provenance attestation matching the signer identity recorded in the Plugin index, so nothing was installed. Allow its exact digest in Operator policy (`plugins.<name>.allow = true` and `plugins.<name>.digest`) only if you trust that exact artifact without an index-matched attestation.",
+        "details": {
+          "$ref": "#/$defs/PluginAttestationInvalidDetails"
+        },
+        "exit_code": null,
+        "group": "refused",
+        "json_rpc_class": -32002,
+        "name": "plugin_attestation_invalid",
+        "product": "collie",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "The engine refused a Plugin's call back: it came while the Plugin served no call the engine made to it, it named another call's `call_id`, or it asked for what the Plugin may not do, such as a `net.fetch` other than `GET` or `HEAD` toward a destination checked as a page's, which is an Effect, or a request that sets a header the engine sets itself. Call back only while serving a call, with that call's `call_id`.",
+        "exit_code": null,
+        "group": "refused",
+        "json_rpc_class": -32002,
+        "name": "plugin_call_back_refused",
+        "product": "collie",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "A third-party Plugin recorded in the Run's state now has a different digest in the Plugin store than when the Run used it, so the resume was refused rather than switching third-party code silently. Pass `--accept-plugin-change <name>` (`accept_plugin_change`) to accept the change and record it in run state and the Audit log, or restore the previous Plugin digest.",
+        "details": {
+          "$ref": "#/$defs/PluginChangedDetails"
+        },
+        "exit_code": null,
+        "group": "refused",
+        "json_rpc_class": -32002,
+        "name": "plugin_changed",
+        "product": "collie",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
         "description": "The process Plugin crashed while it held the call, and restarts with backoff. A read or an idempotent write fails with it and is retried under its lease; an Effect with no check is never retried blindly, but reported uncertain for Reconciliation instead. Repeated crashes quarantine the Plugin.",
         "exit_code": null,
         "group": "unavailable",
@@ -26493,11 +29107,132 @@
       },
       {
         "arrived_in": "0.1",
+        "description": "The Plugin lockfile pins the Plugin's name to another image index digest than the one its reference gives, so nothing is installed and the lockfile is left as it was. Give the reference with the pinned digest, or remove the Plugin's entry from the lockfile to accept the new one.",
+        "details": {
+          "$ref": "#/$defs/PluginDigestMismatchDetails"
+        },
+        "exit_code": null,
+        "group": "refused",
+        "json_rpc_class": -32002,
+        "name": "plugin_digest_mismatch",
+        "product": "collie",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "The engine sent a Plugin's `net.fetch` and got no response: its host had no address, no connection to it could be opened, or the connection broke before the whole response arrived. Nothing about the destination's egress check failed; ask again later, or check that the host is up and reachable from the engine's machine.",
+        "exit_code": null,
+        "group": "unavailable",
+        "json_rpc_class": -32006,
+        "name": "plugin_fetch_failed",
+        "product": "collie",
+        "retryable": true
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "The Plugin index failed signature verification, carried an older freshness `version` than the last one seen, or passed its 14-day expiry. An expired index blocks loading third-party Plugins because revocation can no longer be checked; first-party Plugins still load. Refresh the index or import a fresh signed one with `goodfetch plugin index import <file>`.",
+        "details": {
+          "$ref": "#/$defs/PluginIndexStaleDetails"
+        },
+        "exit_code": null,
+        "group": "refused",
+        "json_rpc_class": -32002,
+        "name": "plugin_index_stale",
+        "product": "collie",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "The Plugin store holds a version of the Plugin already, and the Plugin lockfile does not pin its name to the reference's digest, so nothing is pulled and the lockfile is left as it was. `plugin update` replaces an installed Plugin.",
+        "exit_code": null,
+        "group": "refused",
+        "json_rpc_class": -32002,
+        "name": "plugin_installed",
+        "product": "collie",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "The process Plugin exceeded its memory, CPU time, process count or open-file limit and was killed under the crash rules. Not retryable; raise the Plugin's limit in its manifest and Operator policy, or fix the Plugin.",
+        "details": {
+          "$ref": "#/$defs/PluginLimitExceededDetails"
+        },
+        "exit_code": null,
+        "group": "unavailable",
+        "json_rpc_class": -32006,
+        "name": "plugin_limit_exceeded",
+        "product": "collie",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "The Plugin lockfile, `goodfetch-plugins.lock`, is not TOML, holds a field a lockfile has not, or pins one Plugin name twice, so the engine leaves it as it is and installs nothing. The message names the fault; correct the file, or restore it from version control. A lockfile of a version this engine does not read fails with `format_version_unsupported` instead.",
+        "exit_code": null,
+        "group": "refused",
+        "json_rpc_class": -32002,
+        "name": "plugin_lockfile_invalid",
+        "product": "collie",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
         "description": "The Plugin's answer to `hello` differs from its approved manifest in its kinds, its Hook stages, its plugin protocol range or its network level, so the engine stops the instance before any call. Approve the Plugin's current manifest again, or install the version that was approved.",
         "exit_code": null,
         "group": "unavailable",
         "json_rpc_class": -32006,
         "name": "plugin_manifest_mismatch",
+        "product": "collie",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "The Plugin name is ambiguous or closely resembles an entry in the Plugin index (typosquatting protection) and was given without an exact `@sha256:<hex>` digest, so nothing was installed. Use the exact index entry name or pass the full OCI reference pinned by its `@sha256:<hex>` digest.",
+        "details": {
+          "$ref": "#/$defs/PluginNameAmbiguousDetails"
+        },
+        "exit_code": null,
+        "group": "program",
+        "json_rpc_class": -32001,
+        "name": "plugin_name_ambiguous",
+        "product": "collie",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "The Operator policy does not let the Plugin load: it is not first-party and `plugins.<name>.allow` is not `true`, `plugins.<name>.allow` is `false`, or `plugins.<name>.digest` pins it to another digest than the one installed. A Private component is never first-party. The details name the Plugin, the reason and, for a pin, both digests; the `fix` names the Operator policy entry to set, or `goodfetch plugin add <reference>`, which writes it after a person approves it.",
+        "details": {
+          "$ref": "#/$defs/PluginNotAllowedDetails"
+        },
+        "exit_code": null,
+        "group": "refused",
+        "json_rpc_class": -32002,
+        "name": "plugin_not_allowed",
+        "product": "collie",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "The Plugin needs a permission the Operator policy has not approved for it: `effects`, `page_script` or `session_credentials` for a domain, a Secret reference, a Secret reference's value, a browser's digest, or `direct`. Each is approved on its own, under `plugins.<name>.approved`. The details name the Plugin and the permission; the `fix` names the Operator policy entry to set, or `goodfetch plugin add <reference>`, which writes it after a person approves it.",
+        "details": {
+          "$ref": "#/$defs/PluginPermissionDeniedDetails"
+        },
+        "exit_code": null,
+        "group": "refused",
+        "json_rpc_class": -32002,
+        "name": "plugin_permission_denied",
+        "product": "collie",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "A Plugin call cannot run under a currency Limit because the Plugin declares a spend unit with no price, which a currency Limit treats as unbounded. Set a price for the unit in Operator policy (`plugins.<name>.spend.<unit>.price`), or remove the currency Limit.",
+        "details": {
+          "$ref": "#/$defs/PluginPriceUnknownDetails"
+        },
+        "exit_code": null,
+        "group": "refused",
+        "json_rpc_class": -32002,
+        "name": "plugin_price_unknown",
         "product": "collie",
         "retryable": false
       },
@@ -26518,6 +29253,32 @@
         "group": "unavailable",
         "json_rpc_class": -32006,
         "name": "plugin_quarantined",
+        "product": "collie",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "The Plugin's digest or signer is on the Plugin index's revocation list: running instances are stopped at once, new starts are refused, and the revocation is recorded in the Audit log.",
+        "details": {
+          "$ref": "#/$defs/PluginRevokedDetails"
+        },
+        "exit_code": null,
+        "group": "refused",
+        "json_rpc_class": -32002,
+        "name": "plugin_revoked",
+        "product": "collie",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "The target Plugin release was signed by a different signer identity than the previously installed release, so nothing was updated. Review the previous and new signer identities and re-run `plugin update` interactively to approve the signer change.",
+        "details": {
+          "$ref": "#/$defs/PluginSignerChangedDetails"
+        },
+        "exit_code": null,
+        "group": "refused",
+        "json_rpc_class": -32002,
+        "name": "plugin_signer_changed",
         "product": "collie",
         "retryable": false
       },
@@ -27956,6 +30717,54 @@
       }
     ],
     "hook_stages": [
+      {
+        "arrived_in": "0.1",
+        "description": "Once a navigation's response arrived, before the engine's own page work.",
+        "name": "after_navigation",
+        "product": "collie"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "Before a main-frame navigation is sent.",
+        "name": "before_navigation",
+        "product": "collie"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "Once a Checkpoint was taken; observe-only.",
+        "name": "checkpoint_taken",
+        "product": "collie"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "Once a Limit was reached; observe-only.",
+        "name": "limit_reached",
+        "product": "collie"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "At a navigation's `load`.",
+        "name": "page_ready",
+        "product": "collie"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "Once a Run ended; observe-only.",
+        "name": "run_ended",
+        "product": "collie"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "Once a Run moved to another Group member; observe-only.",
+        "name": "run_migrated",
+        "product": "collie"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "Once a Run started; observe-only.",
+        "name": "run_started",
+        "product": "collie"
+      },
       {
         "arrived_in": "0.1",
         "description": "Before the sample operation repeats a text.",
@@ -30234,6 +33043,139 @@
         "cancellable": false,
         "class": "idempotent_write",
         "deprecated": null,
+        "description": "Installs a Plugin from its OCI registry, a person's answer: it pulls the multi-platform image index, then the artifact for the host's platform, verifies each digest, unpacks the bundle into the Plugin store and pins the index's digest in the Plugin lockfile, `goodfetch-plugins.lock`, beside the project's configuration or in the Goodfetch home's configuration folder. It executes nothing it pulled. Adding a Plugin the lockfile pins to the same digest and the store holds answers it again without a pull. The answer states the manifest's kinds, network level, environment variables, files, processes, browsers and each permission it declares, with what it lets the Plugin do and what the engine cannot check. With `approve`, given once the person saw those, the engine allows the Plugin, pins it to the index's digest and approves each of those permissions in the Operator policy's `plugins.<name>` entry, recorded in the Audit log as `plugin_approved`; an Operator policy managed elsewhere is left as it is and the answer carries the entry to add there. A bundle with a path that leaves it, a link whose target leaves it or a device file is refused whole with `plugin_artifact_refused`; a name the lockfile pins to another digest with `plugin_digest_mismatch`; a Plugin the store holds that the lockfile does not pin with `plugin_installed`; a registry that does not serve it with `artifact_download_failed`, and a pull `egress.offline` forbids with `artifact_unavailable_offline`. It is offered to a person only, never to an agent or a program (ADR 0099): any other surface is refused with `person_required`.",
+        "events": [],
+        "kind": "round_trip",
+        "name": "plugin.add",
+        "params": {
+          "$ref": "#/$defs/PluginAddParams"
+        },
+        "product": "collie",
+        "reach": "person_only",
+        "result": {
+          "$ref": "#/$defs/PluginAdded"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": false,
+        "class": "idempotent_write",
+        "deprecated": null,
+        "description": "Imports a fresh signed Plugin index verified offline against the trust root the release bundles, for air-gapped hosts so revocation works without network access. Refuses a badly signed, untrusted, stale or expired index with `plugin_index_stale` leaving the cached index untouched, and records accepted imports in the Audit log as `plugin_index_imported`. Person-only (ADR 0099): any non-person surface is refused with `person_required`.",
+        "events": [],
+        "kind": "round_trip",
+        "name": "plugin.index_import",
+        "params": {
+          "$ref": "#/$defs/PluginIndexImportParams"
+        },
+        "product": "collie",
+        "reach": "person_only",
+        "result": {
+          "$ref": "#/$defs/PluginIndexImported"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": false,
+        "class": "read",
+        "deprecated": null,
+        "description": "Lists every Plugin installed in the shared Plugin store with its kinds, digest, signer, network level, approvals, conformance results and `settings_schema`, marking Plugins of a kind the running Product lacks (`available_in_product: false`, `unsupported_kinds`) without deleting them. Available on every surface.",
+        "events": [],
+        "kind": "round_trip",
+        "name": "plugin.list",
+        "params": {
+          "$ref": "#/$defs/PluginListParams"
+        },
+        "product": "collie",
+        "reach": "all_surfaces",
+        "result": {
+          "$ref": "#/$defs/PluginListResult"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": false,
+        "class": "idempotent_write",
+        "deprecated": null,
+        "description": "Deletes a Plugin from the shared Plugin store, removes its entry from the Plugin lockfile and clears its approvals from the Operator policy (audited as `plugin_removed`). Refused with `run_live` while any live Run is using the Plugin. Person-only (ADR 0099): any non-person surface is refused with `person_required`.",
+        "events": [],
+        "kind": "round_trip",
+        "name": "plugin.remove",
+        "params": {
+          "$ref": "#/$defs/PluginRemoveParams"
+        },
+        "product": "collie",
+        "reach": "person_only",
+        "result": {
+          "$ref": "#/$defs/PluginRemoved"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": false,
+        "class": "read",
+        "deprecated": null,
+        "description": "Searches the local signed Plugin index, returning each matching Plugin's name, OCI reference, pinned digest, kinds, signer identity, origin and conformance results so users choose a Plugin by what it has proved. Available on every surface.",
+        "events": [],
+        "kind": "round_trip",
+        "name": "plugin.search",
+        "params": {
+          "$ref": "#/$defs/PluginSearchParams"
+        },
+        "product": "collie",
+        "reach": "all_surfaces",
+        "result": {
+          "$ref": "#/$defs/PluginSearchResult"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": false,
+        "class": "idempotent_write",
+        "deprecated": null,
+        "description": "Verifies the Sigstore provenance attestation of the platform confinement helper (`goodfetch-sandbox` and optional AppArmor profile on Linux, or `goodfetch-filter-broker` Windows service on Windows) against the bundled trust root, then installs it. Refuses with `plugin_attestation_invalid` and writes nothing when verification fails. Offered to a person only, never to an agent or a program (ADR 0099): any other surface is refused with `person_required`.",
+        "events": [],
+        "kind": "round_trip",
+        "name": "plugin.setup",
+        "params": {
+          "$ref": "#/$defs/PluginSetupParams"
+        },
+        "product": "collie",
+        "reach": "person_only",
+        "result": {
+          "$ref": "#/$defs/PluginSetupResult"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": false,
+        "class": "idempotent_write",
+        "deprecated": null,
+        "description": "Updates an installed Plugin to a new digest-pinned release (a person's answer, ADR 0099). With `preview: true`, pulls and inspects the target release without changing the Plugin store, lockfile or Operator policy, returning the new digest, verified signer identity, whether the signer changed, and the permission diff (added, widened and removed permissions). Applying an update whose diff adds or widens any permission requires `approve: true` (else refused with `plugin_permission_denied`); applying a release whose verified signer differs from the previously recorded signer requires `approve_signer_change: true` (else refused with `plugin_signer_changed`). Plugins are never updated automatically on engine start, Run start or index refresh. Refused with `person_required` on any non-person surface.",
+        "events": [],
+        "kind": "round_trip",
+        "name": "plugin.update",
+        "params": {
+          "$ref": "#/$defs/PluginUpdateParams"
+        },
+        "product": "collie",
+        "reach": "person_only",
+        "result": {
+          "$ref": "#/$defs/PluginUpdated"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": false,
+        "class": "idempotent_write",
+        "deprecated": null,
         "description": "Starts a Recipe's run, a Run with no handler in the program, and answers once it is started. Its Run ID works as `run.start`'s. With `detached`, the Run outlives the program that started it: closing its value frees only the value, `run.finish` waits for its end and `run.stop` stops it.",
         "events": [],
         "kind": "opener",
@@ -31414,6 +34356,25 @@
       },
       {
         "arrived_in": "0.1",
+        "description": "Delivers a Notification to a channel Goodfetch does not ship, through ADR 0027's delivery ledger.",
+        "methods": [
+          {
+            "description": "Delivers one Notification event and answers whether it was delivered.",
+            "name": "send",
+            "params": {
+              "$ref": "#/$defs/NotificationSendParams"
+            },
+            "result": {
+              "$ref": "#/$defs/NotificationSendResult"
+            }
+          }
+        ],
+        "name": "notification",
+        "product": "collie",
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
         "description": "Chooses the pages the sample crawl visits.",
         "methods": [
           {
@@ -31447,6 +34408,25 @@
           }
         ],
         "name": "sample_store",
+        "product": "collie",
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "Resolves Secret references under its manifest's declared scheme from a vault Goodfetch does not ship.",
+        "methods": [
+          {
+            "description": "Resolves one Secret reference and returns its value.",
+            "name": "resolve",
+            "params": {
+              "$ref": "#/$defs/SecretResolveParams"
+            },
+            "result": {
+              "$ref": "#/$defs/SecretResolveResult"
+            }
+          }
+        ],
+        "name": "secret",
         "product": "collie",
         "stability": "experimental"
       }
@@ -35658,6 +38638,142 @@
       },
       {
         "arrived_in": "0.1",
+        "authority": "every",
+        "clearable": false,
+        "default": [],
+        "deprecated": null,
+        "description": "Hooks named in settings: each entry names `{ name, stage, plugin | script, permissions? }`. Layers append in order from Operator policy to the run layer, never removing an earlier layer's Hooks; a lock on `hooks` in Operator policy forbids adding more, and a repeated `name` fails with `hook_duplicate`.",
+        "fixed_for_run": false,
+        "name": "hooks",
+        "product": "collie",
+        "products": [
+          "collie",
+          "foxhound"
+        ],
+        "scopes": [
+          "connection",
+          "run"
+        ],
+        "value": {
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "datasets": {
+                "description": "Foxhound only: crawl Datasets this Hook is scoped to.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "labels": {
+                "description": "Foxhound only: crawl Labels this Hook is scoped to.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "name": {
+                "description": "The Hook's unique name across every layer of the scope.",
+                "minLength": 1,
+                "type": "string"
+              },
+              "permissions": {
+                "additionalProperties": false,
+                "description": "Permissions declared for a Script Hook.",
+                "properties": {
+                  "domains": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "grants": {
+                    "items": {
+                      "enum": [
+                        "secret_value",
+                        "effects",
+                        "page_script",
+                        "session_credentials"
+                      ],
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "secrets": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "type": "object"
+              },
+              "plugin": {
+                "description": "The installed Hook Plugin name (mutually exclusive with `script`).",
+                "minLength": 1,
+                "type": "string"
+              },
+              "script": {
+                "description": "An inline Script Hook (mutually exclusive with `plugin`).",
+                "minLength": 1,
+                "type": "string"
+              },
+              "stage": {
+                "anyOf": [
+                  {
+                    "const": "before_navigation",
+                    "description": "Before a main-frame navigation is sent."
+                  },
+                  {
+                    "const": "after_navigation",
+                    "description": "Once a navigation's response arrived, before the engine's own page work."
+                  },
+                  {
+                    "const": "page_ready",
+                    "description": "At a navigation's `load`."
+                  },
+                  {
+                    "const": "run_started",
+                    "description": "Once a Run started; observe-only."
+                  },
+                  {
+                    "const": "checkpoint_taken",
+                    "description": "Once a Checkpoint was taken; observe-only."
+                  },
+                  {
+                    "const": "run_migrated",
+                    "description": "Once a Run moved to another Group member; observe-only."
+                  },
+                  {
+                    "const": "limit_reached",
+                    "description": "Once a Limit was reached; observe-only."
+                  },
+                  {
+                    "const": "run_ended",
+                    "description": "Once a Run ended; observe-only."
+                  },
+                  {
+                    "description": "Another Product's or a newer engine's Hook stage name.",
+                    "pattern": "^[a-z][a-z0-9_]*$",
+                    "type": "string"
+                  }
+                ],
+                "description": "The Hook stage, by its single catalog `snake_case` name."
+              }
+            },
+            "required": [
+              "name",
+              "stage"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
         "authority": "machine",
         "clearable": false,
         "default": "127.0.0.1",
@@ -36826,6 +39942,142 @@
         "value": {
           "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)? [A-Z]{3}$",
           "type": "string"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "machine",
+        "clearable": false,
+        "default": "https://plugins.goodfetch.dev/plugin-index/index.json",
+        "deprecated": null,
+        "description": "The HTTPS URL serving the signed Plugin index (`plugin-index/index.json`), carrying its freshness `version`, 14-day expiry and revocation list. An Operator-configured endpoint (`egress.no_private_endpoints` refuses private addresses). Only Operator policy and user configuration set it; anywhere else it is `setting_not_applicable`.",
+        "fixed_for_run": false,
+        "name": "plugin.index.url",
+        "product": "collie",
+        "products": [
+          "collie",
+          "foxhound"
+        ],
+        "scopes": [],
+        "value": {
+          "description": "The HTTPS URL serving the signed Plugin index (`plugin-index/index.json`) and its signature bundle, with no query, fragment or credentials.",
+          "pattern": "^https://[^/?#@\\s]+(/[^?#\\s]*)?$",
+          "type": "string"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "every",
+        "clearable": false,
+        "default": {},
+        "deprecated": null,
+        "description": "Each Plugin's settings, by its name, as `plugins.<name>.settings`: the fields its manifest's `settings_schema` declares, which the engine checks as it starts the Plugin, a value the schema refuses being `setting_invalid` naming its key, as `plugins.<name>.settings.<field>`, and a field left out taking the schema's `default`. A field the schema marks `\"secret\": true` takes only a Secret reference, such as `env:NAME`, a value given in its place being refused with `setting_invalid`; the engine resolves it, and passes it into the Plugin's environment only for a Plugin whose manifest's `permissions.grants` holds `secret_value`. The nearest layer's entry for a Plugin wins, and a Plugin it leaves out keeps the entry beneath. The engine reads a Plugin's settings from the Run's settings as the first call naming the Plugin starts it, and they hold for the rest of the Run: the setting is fixed for the Run's life, a start under the Run's ID that changes it being refused, and a page's value changes nothing. None by default. `config explain` returns each installed Plugin's schema. An Operator policy's entry also says whether the Plugin loads, as `plugins.<name>.allow` and `plugins.<name>.digest`, and approves each permission its manifest asks for on its own, as `plugins.<name>.approved`: a Plugin that is not first-party loads only when `allow` is `true`, `false` refuses any Plugin, and a pin refuses another digest, each with `plugin_not_allowed`; a call that needs a permission not approved fails with `plugin_permission_denied`. Those three fields are set in an Operator policy only, a lower layer that sets them being refused with `setting_not_applicable`, and a lower layer's entry for the Plugin keeps them. `goodfetch plugin add` writes them after a person approves the Plugin.",
+        "fixed_for_run": true,
+        "name": "plugins",
+        "product": "collie",
+        "products": [
+          "collie",
+          "foxhound"
+        ],
+        "scopes": [
+          "connection",
+          "run"
+        ],
+        "value": {
+          "additionalProperties": {
+            "additionalProperties": false,
+            "properties": {
+              "allow": {
+                "description": "Whether the Operator policy allows the Plugin to load (`true`) or denies it (`false`); left out, only a first-party Plugin loads. Only an Operator policy sets it.",
+                "type": "boolean"
+              },
+              "approved": {
+                "additionalProperties": false,
+                "description": "The permissions the Operator policy approved for the Plugin, each on its own. Only an Operator policy sets it.",
+                "properties": {
+                  "browsers": {
+                    "description": "The digests of the browser downloads it may add.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "direct": {
+                    "description": "Whether it may reach the network directly.",
+                    "type": "boolean"
+                  },
+                  "effects": {
+                    "description": "The domains it may cause Effects on.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "page_script": {
+                    "description": "The domains whose pages it may run script in.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "secret_values": {
+                    "description": "The Secret references whose value it may receive.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "secrets": {
+                    "description": "The Secret references it may use.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "session_credentials": {
+                    "description": "The domains whose logged-in Session's credentials it may use.",
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "type": "object"
+              },
+              "digest": {
+                "description": "The digest the Operator policy pins the Plugin to, `sha256:<hex>`: a Plugin of another digest is refused. Only an Operator policy sets it.",
+                "type": "string"
+              },
+              "reduced_confinement": {
+                "description": "Whether a first-party Plugin may run with the confinement the host offers when full confinement is unavailable (ADR 0033). Ignored for third-party and Private Plugins. Only an Operator policy sets it.",
+                "type": "boolean"
+              },
+              "settings": {
+                "description": "The Plugin's settings, which its manifest's `settings_schema` validates.",
+                "type": "object"
+              },
+              "spend": {
+                "additionalProperties": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "price": {
+                      "description": "Price per unit, such as `0.005 USD`, replacing the manifest's declared price.",
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                },
+                "description": "Operator price overrides for the Plugin's declared spend units, by unit name (`plugins.<name>.spend.<unit>.price`). Only an Operator policy sets it.",
+                "type": "object"
+              }
+            },
+            "type": "object"
+          },
+          "type": "object"
         },
         "weakening": null,
         "weakens": false
@@ -38757,7 +42009,7 @@
         "clearable": false,
         "default": {},
         "deprecated": null,
-        "description": "Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret(\"name\")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.",
+        "description": "Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `form_field`, the one form field a Plugin's `net.fetch` may insert the value in, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret(\"name\")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.",
         "fixed_for_run": false,
         "name": "secrets.placeholders",
         "product": "collie",
@@ -38784,6 +42036,11 @@
                     },
                     "minItems": 1,
                     "type": "array"
+                  },
+                  "form_field": {
+                    "description": "The form field a Plugin's `net.fetch` may insert the value in; never beside `totp`.",
+                    "minLength": 1,
+                    "type": "string"
                   },
                   "reference": {
                     "description": "The Secret reference its value comes from, such as `env:GITHUB_PASSWORD`.",
@@ -42540,10 +45797,31 @@
       },
       {
         "arrived_in": "0.1",
+        "description": "A person approved a Plugin through `plugin.add`, which wrote `plugins.<name>` into the Operator policy: its name, its digest and each permission approved, with what it lets the Plugin do and what the engine cannot check.",
+        "name": "plugin_approved",
+        "product": "collie",
+        "type": "audit_kind"
+      },
+      {
+        "arrived_in": "0.1",
         "description": "Calls a run made into Plugins, of every form, per implementation (ADR 0033).",
         "name": "plugin_calls",
         "product": "collie",
         "type": "usage_kind"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "A caller accepted a changed third-party Plugin digest on resume via `--accept-plugin-change`: the Run, the Plugin, the previous digest and the new digest.",
+        "name": "plugin_change_accepted",
+        "product": "collie",
+        "type": "audit_kind"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "A Plugin started at network level `direct`: its name, origin (`first_party`, `third_party` or `private`), digest when known, and Run.",
+        "name": "plugin_direct_started",
+        "product": "collie",
+        "type": "audit_kind"
       },
       {
         "arrived_in": "0.1",
@@ -42554,6 +45832,20 @@
       },
       {
         "arrived_in": "0.1",
+        "description": "A person imported a fresh signed Plugin index verified offline against the bundled trust root: its freshness version and expiry.",
+        "name": "plugin_index_imported",
+        "product": "collie",
+        "type": "audit_kind"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "A Plugin performed an action under an Operator-approved permission (`effects`, `page_script` or `session_credentials`) on a domain: the Plugin, the permission, the domain, the method and the Run.",
+        "name": "plugin_permission_used",
+        "product": "collie",
+        "type": "audit_kind"
+      },
+      {
+        "arrived_in": "0.1",
         "description": "A Plugin reported a quantity above its declared maximum, recorded in full.",
         "name": "plugin_quantity_above_maximum",
         "product": "collie",
@@ -42561,8 +45853,64 @@
       },
       {
         "arrived_in": "0.1",
+        "description": "A process Plugin crashed three times within 10 minutes of a Run and was quarantined for the rest of the Run: the Plugin, the Run and the crash count.",
+        "name": "plugin_quarantined",
+        "product": "collie",
+        "type": "audit_kind"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "A first-party Plugin started under `plugins.<name>.reduced_confinement` on a host that could not provide full confinement: its name, digest when known, network level, the confinement parts that were not confined, and the Run.",
+        "name": "plugin_reduced_confinement",
+        "product": "collie",
+        "type": "audit_kind"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "A person removed an installed Plugin from the Plugin store, its lockfile entry and its Operator policy approvals.",
+        "name": "plugin_removed",
+        "product": "collie",
+        "type": "audit_kind"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "The Plugin index revoked a Plugin's digest or signer: running instances were stopped at once and new starts are refused, recording the Plugin, its digest, the revocation reason and the Run when stopped in flight.",
+        "name": "plugin_revoked",
+        "product": "collie",
+        "type": "audit_kind"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "The engine released a Secret reference's value to a Plugin, as the Operator policy's `plugins.<name>.approved.secret_values` allows: the Plugin, the reference and the Run, never the value.",
+        "name": "plugin_secret_value_released",
+        "product": "collie",
+        "type": "audit_kind"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "Opaque bytes a Plugin sent and received over `net.connect` or `proxy_tcp` streams, per destination (ADR 0033).",
+        "name": "plugin_stream_bytes",
+        "product": "collie",
+        "type": "usage_kind"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "Time a Plugin's `net.connect` or `proxy_tcp` streams stayed open, in milliseconds, per destination (ADR 0033).",
+        "name": "plugin_stream_time",
+        "product": "collie",
+        "type": "usage_kind"
+      },
+      {
+        "arrived_in": "0.1",
         "description": "The time a run's calls into Plugins took, in milliseconds, per implementation (ADR 0033).",
         "name": "plugin_time",
+        "product": "collie",
+        "type": "usage_kind"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "Raw spend units a Plugin reported outside the engine, and their price by currency (ADR 0033).",
+        "name": "plugin_units",
         "product": "collie",
         "type": "usage_kind"
       },

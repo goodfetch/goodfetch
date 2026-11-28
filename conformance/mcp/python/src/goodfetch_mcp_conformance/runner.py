@@ -258,17 +258,16 @@ async def _strict_stdio_streams(
     async def pump_stdout() -> None:
         assert proc.stdout is not None
         try:
-            async for line in _iter_lines(proc.stdout):
-                try:
-                    parsed = validate_jsonrpc_line(line)
-                    msg = _JSONRPC_ADAPTER.validate_python(parsed)
-                    await read_send.send(SessionMessage(msg))
-                except StrictStdoutError as err:
-                    strict_errors.append(err)
-                    await read_send.send(err)
-                    break
-        except anyio.EndOfStream:
-            pass
+            with contextlib.suppress(anyio.EndOfStream):
+                async for line in _iter_lines(proc.stdout):
+                    try:
+                        parsed = validate_jsonrpc_line(line)
+                        msg = _JSONRPC_ADAPTER.validate_python(parsed)
+                        await read_send.send(SessionMessage(msg))
+                    except StrictStdoutError as err:
+                        strict_errors.append(err)
+                        await read_send.send(err)
+                        break
         finally:
             await read_send.aclose()
 

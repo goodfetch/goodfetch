@@ -1,5 +1,6 @@
 ---
 source: crates/goodfetch-mcp/src/tests.rs
+assertion_line: 1020
 expression: "serde_json::to_string_pretty(&Value::Object(profile_sizes)).unwrap()"
 ---
 {

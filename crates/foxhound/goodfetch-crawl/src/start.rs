@@ -33,6 +33,9 @@
 //! by its handler or a Hook, or on an engine that is no Daemon, with
 //! `detach_unsupported`, before the Run begins; a code-free crawl started
 //! detached on a Daemon outlives its Connection.
+//!
+//! Size: one concern — `crawl.start`'s admission, settings/schema validation,
+//! Checkpoint resume, and handoff into the crawl delivery loop.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

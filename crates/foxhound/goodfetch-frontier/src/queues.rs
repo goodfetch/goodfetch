@@ -38,6 +38,10 @@ use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::politeness::{Ending, SharedRule, milliseconds};
 use goodfetch_engine::run_state::{BatchRows, BatchWriter, RunStateTables, SealedBatch};
 use goodfetch_engine::settings::Resolved;
+use goodfetch_protocol::foxhound::continuous::{
+    CRAWL_CONTINUOUS, CRAWL_REVISIT_DOMAIN_SHARE, CRAWL_REVISIT_ORDER, RevisitDomainShare,
+    RevisitOrder, RevisitOrderKind,
+};
 use rusqlite::Connection;
 use tokio::time::Instant;
 
@@ -47,6 +51,31 @@ use crate::politeness::{self, DomainRule, Limits, SharedEntropy};
 mod order;
 
 use order::{DomainOrder, Standing, Turn, Turns};
+
+/// Lane index for first visits in [`Waiting::lane`].
+pub const LANE_FIRST_VISIT: u8 = 0;
+
+/// Lane index for sources (sitemaps, syndication feeds) in [`Waiting::lane`].
+pub const LANE_SOURCE: u8 = 1;
+
+/// Lane index for revisits in [`Waiting::lane`].
+pub const LANE_REVISIT: u8 = 2;
+
+const fn lane_of(kind: RevisitOrderKind) -> usize {
+    match kind {
+        RevisitOrderKind::FirstVisits => LANE_FIRST_VISIT as usize,
+        RevisitOrderKind::Sources => LANE_SOURCE as usize,
+        RevisitOrderKind::Revisits => LANE_REVISIT as usize,
+    }
+}
+
+fn rank_of(order: RevisitOrder, lane: usize) -> usize {
+    order
+        .kinds()
+        .iter()
+        .position(|kind| lane_of(*kind) == lane)
+        .unwrap_or(2)
+}
 
 /// How many requests one domain's queue holds at most; the rest wait in
 /// the run file until it drains.
@@ -88,13 +117,19 @@ impl Place {
 /// One domain's queue and state.
 #[derive(Debug, Default)]
 struct Domain {
-    waiting: BTreeSet<(Place, String)>,
+    /// Waiting requests partitioned by lane: `[first_visits, sources, revisits]`.
+    waiting: [BTreeSet<(Place, String)>; 3],
     /// Whether requests of it may wait outside the queue, in the run file,
     /// since it filled: then a request that does not go ahead of its last
     /// one waits outside too, until the queue drains and fills again in
     /// order.
     outside: bool,
     in_flight: usize,
+    /// Starts on this domain while first visits were waiting, for enforcing
+    /// `crawl.revisit.domain_share` (ADR 0004, ADR 0139).
+    contested_starts: u64,
+    /// Revisit starts on this domain while first visits were waiting.
+    contested_revisit_starts: u64,
     ready_at: Option<Instant>,
     backoffs: u32,
     /// Until when the shared Politeness holds it, unless a wake comes
@@ -145,55 +180,130 @@ struct Waits {
     domains: BTreeSet<String>,
 }
 
-impl Domain {
-    fn is_ready(&self, now: Instant) -> bool {
-        self.held_until.is_none_or(|held_until| held_until <= now)
-            && self.ready_at.is_none_or(|ready_at| ready_at <= now)
-            && !self.is_full()
-    }
+fn domain_is_ready(domain: &Domain, now: Instant) -> bool {
+    domain.held_until.is_none_or(|held_until| held_until <= now)
+        && domain.ready_at.is_none_or(|ready_at| ready_at <= now)
+        && !domain_is_full(domain)
+}
 
-    /// Whether as many of its requests are in flight as the ceiling a 429
-    /// left it admits.
-    fn is_full(&self) -> bool {
-        self.limits
-            .ceiling
-            .is_some_and(|ceiling| u64::try_from(self.in_flight).unwrap_or(u64::MAX) >= ceiling)
-    }
+/// Whether as many of its requests are in flight as the ceiling a 429
+/// left it admits.
+fn domain_is_full(domain: &Domain) -> bool {
+    domain
+        .limits
+        .ceiling
+        .is_some_and(|ceiling| u64::try_from(domain.in_flight).unwrap_or(u64::MAX) >= ceiling)
+}
 
-    /// When it is ready, whatever the moment: once its hold and its wait
-    /// are over, and only once one of its requests ends while it is full.
-    fn standing(&self) -> Standing {
-        if self.is_full() {
-            return Standing::Full;
+/// When it is ready, whatever the moment: once its hold and its wait
+/// are over, and only once one of its requests ends while it is full.
+fn domain_standing(domain: &Domain) -> Standing {
+    if domain_is_full(domain) {
+        return Standing::Full;
+    }
+    match [domain.ready_at, domain.held_until]
+        .into_iter()
+        .flatten()
+        .max()
+    {
+        Some(from) => Standing::From(from),
+        None => Standing::Ready,
+    }
+}
+
+/// Total requests waiting across all lanes of this domain.
+fn domain_waiting_len(domain: &Domain) -> usize {
+    domain.waiting.iter().map(BTreeSet::len).sum()
+}
+
+/// Whether no request waits in any lane of this domain.
+fn domain_waiting_empty(domain: &Domain) -> bool {
+    domain.waiting.iter().all(BTreeSet::is_empty)
+}
+
+/// The lowest-priority `(rank, &(Place, String))` currently held across
+/// all lanes under `order`.
+fn domain_worst(domain: &Domain, order: RevisitOrder) -> Option<(usize, &(Place, String))> {
+    for (rank, kind) in order.kinds().into_iter().enumerate().rev() {
+        if let Some(last) = domain.waiting[lane_of(kind)].last() {
+            return Some((rank, last));
         }
-        match [self.ready_at, self.held_until].into_iter().flatten().max() {
-            Some(from) => Standing::From(from),
-            None => Standing::Ready,
+    }
+    None
+}
+
+/// Evicts and returns the ID of the lowest-priority waiting request under
+/// `order`.
+fn domain_pop_worst(domain: &mut Domain, order: RevisitOrder) -> Option<String> {
+    for kind in order.kinds().into_iter().rev() {
+        if let Some((_, id)) = domain.waiting[lane_of(kind)].pop_last() {
+            return Some(id);
         }
     }
+    None
+}
 
-    /// Whether it holds nothing more at `now`: no request waiting or in
-    /// flight, no wait, and no backoff or ceiling it keeps itself.
-    fn is_drained(&self, now: Instant) -> bool {
-        self.waiting.is_empty()
-            && self.in_flight == 0
-            && self.is_ready(now)
-            && self.limits.is_clear()
+/// Pops the next request to admit under `order` and `domain_share`
+/// (ADR 0004, ADR 0139).
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "contested start counts are bounded well below 2^53"
+)]
+fn domain_pop_next(domain: &mut Domain, order: RevisitOrder, domain_share: f64) -> Option<String> {
+    let first_visits_waiting = !domain.waiting[LANE_FIRST_VISIT as usize].is_empty();
+    if !first_visits_waiting {
+        domain.contested_starts = 0;
+        domain.contested_revisit_starts = 0;
     }
+    let revisit_allowed = !first_visits_waiting
+        || (domain_share > 0.0
+            && ((domain.contested_revisit_starts + 1) as f64
+                <= domain_share * (domain.contested_starts + 1) as f64 + 1e-12));
 
-    /// Why its requests wait at `now`, and until when, if that wait ends by
-    /// itself: its hold while it lasts, for want of room when no reason
-    /// was given; its backoff while it lasts; for want of room while it is
-    /// full; else nothing.
-    fn waits_at(&self, now: Instant) -> (Option<Held>, Option<Instant>) {
-        match (self.held_until, self.ready_at) {
-            (Some(until), _) if until > now => {
-                (Some(self.held.unwrap_or(Held::Concurrency)), Some(until))
-            }
-            (_, Some(ready_at)) if ready_at > now => (Some(Held::BackOff), Some(ready_at)),
-            _ if self.is_full() => (Some(Held::Concurrency), None),
-            _ => (None, None),
+    let mut chosen = None;
+    for kind in order.kinds() {
+        let lane = lane_of(kind);
+        if domain.waiting[lane].is_empty() {
+            continue;
         }
+        if kind == RevisitOrderKind::Revisits && !revisit_allowed {
+            continue;
+        }
+        chosen = Some((kind, lane));
+        break;
+    }
+    let (kind, lane) = chosen?;
+    let (_, id) = domain.waiting[lane].pop_first()?;
+    if first_visits_waiting {
+        domain.contested_starts = domain.contested_starts.saturating_add(1);
+        if kind == RevisitOrderKind::Revisits {
+            domain.contested_revisit_starts = domain.contested_revisit_starts.saturating_add(1);
+        }
+    }
+    Some(id)
+}
+
+/// Whether it holds nothing more at `now`: no request waiting or in
+/// flight, no wait, and no backoff or ceiling it keeps itself.
+fn domain_is_drained(domain: &Domain, now: Instant) -> bool {
+    domain_waiting_empty(domain)
+        && domain.in_flight == 0
+        && domain_is_ready(domain, now)
+        && domain.limits.is_clear()
+}
+
+/// Why its requests wait at `now`, and until when, if that wait ends by
+/// itself: its hold while it lasts, for want of room when no reason
+/// was given; its backoff while it lasts; for want of room while it is
+/// full; else nothing.
+fn domain_waits_at(domain: &Domain, now: Instant) -> (Option<Held>, Option<Instant>) {
+    match (domain.held_until, domain.ready_at) {
+        (Some(until), _) if until > now => {
+            (Some(domain.held.unwrap_or(Held::Concurrency)), Some(until))
+        }
+        (_, Some(ready_at)) if ready_at > now => (Some(Held::BackOff), Some(ready_at)),
+        _ if domain_is_full(domain) => (Some(Held::Concurrency), None),
+        _ => (None, None),
     }
 }
 
@@ -234,6 +344,13 @@ pub struct DomainQueues {
     /// `turns` so no waiting request under a fenced key is admitted until
     /// unfenced.
     fenced: BTreeSet<String>,
+    /// Whether `crawl.continuous` is active (enables per-kind turn order and
+    /// `domain_share` capping; off on batch crawls).
+    continuous: bool,
+    /// Per-domain turn order (`crawl.revisit.order`, ADR 0004, ADR 0139).
+    revisit_order: RevisitOrder,
+    /// Maximum revisit share while first visits wait (`crawl.revisit.domain_share`).
+    revisit_domain_share: f64,
 }
 
 impl DomainQueues {
@@ -257,6 +374,29 @@ impl DomainQueues {
             recount: BTreeSet::new(),
             expiring: BTreeSet::new(),
             fenced: BTreeSet::new(),
+            continuous: false,
+            revisit_order: RevisitOrder::DEFAULT,
+            revisit_domain_share: RevisitDomainShare::DEFAULT.get(),
+        }
+    }
+
+    /// Configures Continuous crawl turn ordering and revisit share cap on these queues.
+    #[must_use]
+    pub const fn with_revisit_turn(mut self, order: RevisitOrder, domain_share: f64) -> Self {
+        self.continuous = true;
+        self.revisit_order = order;
+        self.revisit_domain_share = domain_share;
+        self
+    }
+
+    const fn normalized_lane(&self, raw: u8) -> usize {
+        if !self.continuous {
+            return LANE_FIRST_VISIT as usize;
+        }
+        if raw > LANE_REVISIT {
+            LANE_FIRST_VISIT as usize
+        } else {
+            raw as usize
         }
     }
 
@@ -277,7 +417,7 @@ impl DomainQueues {
             return;
         }
         if let Some(domain) = self.domains.get_mut(key) {
-            let standing = domain.standing();
+            let standing = domain_standing(domain);
             self.turns
                 .stand(&mut domain.turn, key, domain.in_flight, standing);
         }
@@ -319,7 +459,7 @@ impl DomainQueues {
         let Some(domain) = self.domains.get_mut(key) else {
             return;
         };
-        let requests = domain.waiting.len();
+        let requests = domain_waiting_len(domain);
         if let Some((place, ends)) = domain.counted.take() {
             let waits = &mut self.waits[place];
             waits.requests -= requests;
@@ -331,7 +471,7 @@ impl DomainQueues {
         if requests == 0 {
             return;
         }
-        let (held, ends) = domain.waits_at(now);
+        let (held, ends) = domain_waits_at(domain, now);
         let place = place_of(held);
         domain.counted = Some((place, ends));
         let waits = &mut self.waits[place];
@@ -351,7 +491,7 @@ impl DomainQueues {
             .filter(|key| {
                 self.domains
                     .get(*key)
-                    .is_none_or(|domain| domain.is_drained(now))
+                    .is_none_or(|domain| domain_is_drained(domain, now))
             })
             .cloned()
             .collect();
@@ -386,31 +526,37 @@ impl Gate for DomainQueues {
         if self.ids.contains(&request.id) {
             return false;
         }
+        let lane = self.normalized_lane(request.lane);
         let place = (Place::of(&request), request.id);
         let domain = self.domains.entry(request.key.clone()).or_default();
-        if domain.outside && domain.waiting.last().is_none_or(|last| place > *last) {
-            return false;
+        if domain.outside {
+            let new_rank = rank_of(self.revisit_order, lane);
+            let worse_than_last = domain_worst(domain, self.revisit_order)
+                .is_none_or(|(last_rank, last)| (new_rank, &place) > (last_rank, last));
+            if worse_than_last {
+                return false;
+            }
         }
-        let before = domain.waiting.len();
+        let before = domain_waiting_len(domain);
         if before == 0 {
             self.idle.remove(&request.key);
             if !self.fenced.contains(&request.key) {
-                let standing = domain.standing();
+                let standing = domain_standing(domain);
                 self.turns
                     .join(&mut domain.turn, &request.key, domain.in_flight, standing);
             }
         }
         self.ids.insert(place.1.clone());
-        domain.waiting.insert(place);
-        if domain.waiting.len() >= self.bound {
+        domain.waiting[lane].insert(place);
+        if domain_waiting_len(domain) >= self.bound {
             domain.outside = true;
         }
-        if domain.waiting.len() > self.bound
-            && let Some((_, put_out)) = domain.waiting.pop_last()
+        if domain_waiting_len(domain) > self.bound
+            && let Some(put_out) = domain_pop_worst(domain, self.revisit_order)
         {
             self.ids.remove(&put_out);
         }
-        let after = domain.waiting.len();
+        let after = domain_waiting_len(domain);
         self.queue_changed(&request.key, before, after);
         true
     }
@@ -422,9 +568,11 @@ impl Gate for DomainQueues {
         let Some(domain) = self.domains.get_mut(key) else {
             return;
         };
-        let before = domain.waiting.len();
-        domain.waiting.retain(|(_, waiting)| waiting != id);
-        let after = domain.waiting.len();
+        let before = domain_waiting_len(domain);
+        for bucket in &mut domain.waiting {
+            bucket.retain(|(_, waiting)| waiting != id);
+        }
+        let after = domain_waiting_len(domain);
         if after == 0 {
             domain.outside = false;
             self.turns.leave(&mut domain.turn);
@@ -447,9 +595,9 @@ impl Gate for DomainQueues {
             return;
         }
         if let Some(domain) = self.domains.get_mut(key)
-            && !domain.waiting.is_empty()
+            && !domain_waiting_empty(domain)
         {
-            let standing = domain.standing();
+            let standing = domain_standing(domain);
             self.turns
                 .join(&mut domain.turn, key, domain.in_flight, standing);
         }
@@ -460,9 +608,11 @@ impl Gate for DomainQueues {
         let Some(domain) = self.domains.get_mut(key) else {
             return;
         };
-        let before = domain.waiting.len();
-        for (_, id) in std::mem::take(&mut domain.waiting) {
-            self.ids.remove(&id);
+        let before = domain_waiting_len(domain);
+        for bucket in &mut domain.waiting {
+            for (_, id) in std::mem::take(bucket) {
+                self.ids.remove(&id);
+            }
         }
         domain.outside = false;
         self.turns.leave(&mut domain.turn);
@@ -495,9 +645,7 @@ impl Gate for DomainQueues {
     }
 
     fn waiting_under(&self, key: &str) -> usize {
-        self.domains
-            .get(key)
-            .map_or(0, |domain| domain.waiting.len())
+        self.domains.get(key).map_or(0, domain_waiting_len)
     }
 
     fn hold(&mut self, key: &str, until: Instant, held: Held) {
@@ -572,15 +720,15 @@ impl Gate for DomainQueues {
         let key = self.turns.take(now)?;
         self.release_drained(now);
         let domain = self.domains.get_mut(&key)?;
-        let before = domain.waiting.len();
-        let (_, id) = domain.waiting.pop_first()?;
+        let before = domain_waiting_len(domain);
+        let id = domain_pop_next(domain, self.revisit_order, self.revisit_domain_share)?;
         domain.in_flight += 1;
-        let drained = domain.waiting.is_empty();
+        let drained = domain_waiting_empty(domain);
         if drained {
             domain.outside = false;
             self.turns.leave(&mut domain.turn);
         } else {
-            let standing = domain.standing();
+            let standing = domain_standing(domain);
             self.turns
                 .join(&mut domain.turn, &key, domain.in_flight, standing);
         }
@@ -610,7 +758,7 @@ impl Gate for DomainQueues {
         };
         let domain = self.domains.entry(key.to_owned()).or_default();
         domain.in_flight = domain.in_flight.saturating_sub(1);
-        if domain.waiting.is_empty() && domain.in_flight == 0 {
+        if domain_waiting_empty(domain) && domain.in_flight == 0 {
             self.idle.insert(key.to_owned());
         }
         let backed_off = domain.backoffs > 0;
@@ -660,11 +808,11 @@ impl Gate for DomainQueues {
                     .ready_at
                     .map_or(until, |ready_at| ready_at.max(until)),
             );
-        } else if domain.is_ready(now) {
+        } else if domain_is_ready(domain, now) {
             domain.ready_at = None;
         }
         if !self.fenced.contains(key) {
-            let standing = domain.standing();
+            let standing = domain_standing(domain);
             self.turns
                 .stand(&mut domain.turn, key, domain.in_flight, standing);
         }
@@ -746,6 +894,14 @@ impl Gates for DomainGates {
         let mut queues = DomainQueues::new(DomainKeys::of(settings), BOUND, entropy);
         queues.waiting_for = politeness::Waits::of(settings);
         queues.turns = Turns::new(DomainOrder::of(settings));
+        if settings.get::<bool>(&CRAWL_CONTINUOUS) {
+            let order = RevisitOrder::read(settings.value(&CRAWL_REVISIT_ORDER))
+                .unwrap_or(RevisitOrder::DEFAULT);
+            let share = RevisitDomainShare::read(settings.value(&CRAWL_REVISIT_DOMAIN_SHARE))
+                .unwrap_or(RevisitDomainShare::DEFAULT)
+                .get();
+            queues = queues.with_revisit_turn(order, share);
+        }
         queues.anchor = Some((wall, now));
         let wall = milliseconds(wall);
         let mut rows = journal.prepare_cached("SELECT key, ready_at, backoffs FROM domains")?;

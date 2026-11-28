@@ -1091,6 +1091,17 @@
                 "minimum": 0,
                 "type": "integer"
               },
+              "follow_latest": {
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Whether a Run adopts a newly published Clean-up rules version at its next Safe point instead of keeping the version it started with pinned for its whole life. Unset (`null`, the default) is on in a Continuous crawl (`crawl.continuous.enabled: true`) and off elsewhere; `false` keeps the rules pinned even in a Continuous crawl. A `clean_up.version` digest still pins the exact version."
+              },
               "lists": {
                 "additionalProperties": {
                   "type": "string"
@@ -1190,6 +1201,61 @@
                   "type": "string"
                 },
                 "type": "array"
+              },
+              "continuous": {
+                "additionalProperties": false,
+                "properties": {
+                  "enabled": {
+                    "description": "Whether a crawl's Run is a Continuous crawl (ADR 0139): it stays `running` when its Frontier empties, implies `crawl.keep_alive`, and revisits each URL when due under its Label's `revisit.policy` until `run.finish`, `run.stop`, an abort, a Limit or `timeout.run` ends it. Fixed for the Run's life: a resume that changes it is refused with `setting_not_applicable`. `false` by default.",
+                    "type": "boolean"
+                  },
+                  "forget_after": {
+                    "anyOf": [
+                      {
+                        "description": "A duration in milliseconds.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "How long a visited identity not seen by a Continuous crawl is kept before being forgotten, in whole milliseconds: unset (`null`, never forgotten) by default. Once forgotten, a source that names its URL again adds it as new. Accepted on a batch crawl, where `config explain` marks it inactive."
+                  },
+                  "max_entry_age": {
+                    "anyOf": [
+                      {
+                        "description": "A duration in milliseconds.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Maximum age of a dated sitemap or syndication entry to admit in a Continuous crawl, in whole milliseconds: 30 days (2,592,000,000 ms, CC-NEWS's rule) by default; `null` turns the bound off. Accepted on a batch crawl, where `config explain` marks it inactive."
+                  },
+                  "merged_kept": {
+                    "description": "Maximum number of recent merged URLs kept per Learned rule in a Continuous crawl, beside its total count: 1,000 by default. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "preset": {
+                    "description": "Named overlay of default values for a Continuous crawl on ADR 0028's layers: `custom` (the default, no overlay), `news`, `monitoring`, or `archive`. Every key a preset sets stays overridable, and `config explain` names the preset as the origin. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                    "enum": [
+                      "custom",
+                      "news",
+                      "monitoring",
+                      "archive"
+                    ]
+                  },
+                  "retention": {
+                    "description": "How long a Continuous crawl keeps Records in its run file after every Sink has acknowledged them, in whole milliseconds: 7 days (604,800,000 ms) by default. A Record no Sink acknowledged is never removed. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
               },
               "domain_keys": {
                 "additionalProperties": {
@@ -1385,6 +1451,30 @@
                 },
                 "type": "object"
               },
+              "revisit": {
+                "additionalProperties": false,
+                "properties": {
+                  "domain_share": {
+                    "description": "Maximum share of a domain's starts revisits may take while first visits wait on that domain in a Continuous crawl (0.0 to 1.0, `0.5` by default). Accepted on a batch crawl, where `config explain` marks it inactive.",
+                    "maximum": 1.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "order": {
+                    "description": "Order in which each turn of a domain in a Continuous crawl picks among `sources`, `first_visits` and `revisits`: `[\"sources\", \"first_visits\", \"revisits\"]` by default. Within each kind, ADR 0004's priority and `forefront` order holds. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                    "items": {
+                      "enum": [
+                        "sources",
+                        "first_visits",
+                        "revisits"
+                      ],
+                      "type": "string"
+                    },
+                    "type": "array"
+                  }
+                },
+                "type": "object"
+              },
               "sample_pages": {
                 "description": "How many pages the sample crawl visits.",
                 "minimum": 0,
@@ -1415,6 +1505,578 @@
                       "same_origin",
                       "all"
                     ]
+                  }
+                },
+                "type": "object"
+              },
+              "sitemap": {
+                "additionalProperties": false,
+                "properties": {
+                  "lastmod_trust": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "min_claims": {
+                        "description": "Minimum number of judged `<lastmod>` claims before a host can earn trust in a Continuous crawl: `10` by default. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "min_precision": {
+                        "description": "Minimum share of confirmed `<lastmod>` claims in the rolling window required for a host to earn and keep trust in a Continuous crawl, in `(0, 1]`: `0.9` by default. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                        "exclusiveMinimum": 0.0,
+                        "maximum": 1.0,
+                        "type": "number"
+                      },
+                      "window": {
+                        "description": "Rolling window size of recent judged `<lastmod>` claims over which a host's precision is measured in a Continuous crawl: `20` by default. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "news_revisit": {
+                    "description": "Revisit policy for Google News sitemaps in a Continuous crawl: `adaptive` (initial 1 hour, 15 minutes to 24 hours) by default. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                    "oneOf": [
+                      {
+                        "additionalProperties": false,
+                        "description": "Never revisit the URL after its first visit, such as articles.",
+                        "properties": {
+                          "kind": {
+                            "const": "never",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "description": "Revisit at a fixed interval, in whole milliseconds (at least 1).",
+                        "properties": {
+                          "interval": {
+                            "arrived_in": "0.1",
+                            "description": "Interval between revisits in milliseconds (at least 1).",
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "kind": {
+                            "const": "every",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "interval"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "description": "Multiplicative adaptive schedule (Nutch / `StormCrawler`, ADR 0139):\nshrinks by `rate_changed` after a change and grows by `rate_unchanged`\nafter none, clamped to `[min, max]`. Default for pages.",
+                        "properties": {
+                          "initial": {
+                            "arrived_in": "0.1",
+                            "default": 86400000,
+                            "description": "Initial revisit interval in milliseconds (default: 1 day).",
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "kind": {
+                            "const": "adaptive",
+                            "type": "string"
+                          },
+                          "max": {
+                            "arrived_in": "0.1",
+                            "default": 2592000000,
+                            "description": "Maximum revisit interval in milliseconds (default: 30 days).",
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "min": {
+                            "arrived_in": "0.1",
+                            "default": 3600000,
+                            "description": "Minimum revisit interval in milliseconds (default: 1 hour).",
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "rate_changed": {
+                            "arrived_in": "0.1",
+                            "default": 0.5,
+                            "description": "Fractional shrink applied after a changed visit, in `(0, 1]` (default: 0.5).",
+                            "format": "double",
+                            "type": "number"
+                          },
+                          "rate_unchanged": {
+                            "arrived_in": "0.1",
+                            "default": 0.5,
+                            "description": "Fractional growth applied after an unchanged visit, in `(0, 1]` (default: 0.5).",
+                            "format": "double",
+                            "type": "number"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "description": "Change-rate estimator schedule (Cho and Garcia-Molina, ADR 0139):\nestimates change rate from visits and changes starting from a prior of\ntwo intervals of `initial`, and schedules to reach `target_freshness`,\nclamped to `[min, max]`.",
+                        "properties": {
+                          "initial": {
+                            "arrived_in": "0.1",
+                            "default": 86400000,
+                            "description": "Prior interval in milliseconds (default: 1 day).",
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "kind": {
+                            "const": "estimated",
+                            "type": "string"
+                          },
+                          "max": {
+                            "arrived_in": "0.1",
+                            "default": 2592000000,
+                            "description": "Maximum revisit interval in milliseconds (default: 30 days).",
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "min": {
+                            "arrived_in": "0.1",
+                            "default": 3600000,
+                            "description": "Minimum revisit interval in milliseconds (default: 1 hour).",
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "target_freshness": {
+                            "arrived_in": "0.1",
+                            "default": 0.9,
+                            "description": "Target expected freshness, strictly in `(0, 1)` (default: 0.9).",
+                            "format": "double",
+                            "type": "number"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "description": "Entry-rate schedule for syndication sources (ADR 0139): one week\ndivided by the source's new entries per week, clamped to `[min, max]`\nwith validators and `[max(min, 1 hour), max]` without.",
+                        "properties": {
+                          "kind": {
+                            "const": "entry_rate",
+                            "type": "string"
+                          },
+                          "max": {
+                            "arrived_in": "0.1",
+                            "default": 86400000,
+                            "description": "Maximum revisit interval in milliseconds (default: 24 hours).",
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "min": {
+                            "arrived_in": "0.1",
+                            "default": 900000,
+                            "description": "Minimum revisit interval in milliseconds when the source returns\nvalidators (default: 15 minutes).",
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "type": "object"
+                      }
+                    ]
+                  },
+                  "read_lastmod": {
+                    "description": "Whether sitemap reads read `<lastmod>` and the `news:` extension (`<news:publication_date>`) in any crawl: `true` by default.",
+                    "type": "boolean"
+                  },
+                  "revisit": {
+                    "description": "Revisit policy for standing sitemaps (other than Google News sitemaps) in a Continuous crawl: `adaptive` (initial 24 hours, 1 hour to 30 days) by default. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                    "oneOf": [
+                      {
+                        "additionalProperties": false,
+                        "description": "Never revisit the URL after its first visit, such as articles.",
+                        "properties": {
+                          "kind": {
+                            "const": "never",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "description": "Revisit at a fixed interval, in whole milliseconds (at least 1).",
+                        "properties": {
+                          "interval": {
+                            "arrived_in": "0.1",
+                            "description": "Interval between revisits in milliseconds (at least 1).",
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "kind": {
+                            "const": "every",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "interval"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "description": "Multiplicative adaptive schedule (Nutch / `StormCrawler`, ADR 0139):\nshrinks by `rate_changed` after a change and grows by `rate_unchanged`\nafter none, clamped to `[min, max]`. Default for pages.",
+                        "properties": {
+                          "initial": {
+                            "arrived_in": "0.1",
+                            "default": 86400000,
+                            "description": "Initial revisit interval in milliseconds (default: 1 day).",
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "kind": {
+                            "const": "adaptive",
+                            "type": "string"
+                          },
+                          "max": {
+                            "arrived_in": "0.1",
+                            "default": 2592000000,
+                            "description": "Maximum revisit interval in milliseconds (default: 30 days).",
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "min": {
+                            "arrived_in": "0.1",
+                            "default": 3600000,
+                            "description": "Minimum revisit interval in milliseconds (default: 1 hour).",
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "rate_changed": {
+                            "arrived_in": "0.1",
+                            "default": 0.5,
+                            "description": "Fractional shrink applied after a changed visit, in `(0, 1]` (default: 0.5).",
+                            "format": "double",
+                            "type": "number"
+                          },
+                          "rate_unchanged": {
+                            "arrived_in": "0.1",
+                            "default": 0.5,
+                            "description": "Fractional growth applied after an unchanged visit, in `(0, 1]` (default: 0.5).",
+                            "format": "double",
+                            "type": "number"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "description": "Change-rate estimator schedule (Cho and Garcia-Molina, ADR 0139):\nestimates change rate from visits and changes starting from a prior of\ntwo intervals of `initial`, and schedules to reach `target_freshness`,\nclamped to `[min, max]`.",
+                        "properties": {
+                          "initial": {
+                            "arrived_in": "0.1",
+                            "default": 86400000,
+                            "description": "Prior interval in milliseconds (default: 1 day).",
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "kind": {
+                            "const": "estimated",
+                            "type": "string"
+                          },
+                          "max": {
+                            "arrived_in": "0.1",
+                            "default": 2592000000,
+                            "description": "Maximum revisit interval in milliseconds (default: 30 days).",
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "min": {
+                            "arrived_in": "0.1",
+                            "default": 3600000,
+                            "description": "Minimum revisit interval in milliseconds (default: 1 hour).",
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "target_freshness": {
+                            "arrived_in": "0.1",
+                            "default": 0.9,
+                            "description": "Target expected freshness, strictly in `(0, 1)` (default: 0.9).",
+                            "format": "double",
+                            "type": "number"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "description": "Entry-rate schedule for syndication sources (ADR 0139): one week\ndivided by the source's new entries per week, clamped to `[min, max]`\nwith validators and `[max(min, 1 hour), max]` without.",
+                        "properties": {
+                          "kind": {
+                            "const": "entry_rate",
+                            "type": "string"
+                          },
+                          "max": {
+                            "arrived_in": "0.1",
+                            "default": 86400000,
+                            "description": "Maximum revisit interval in milliseconds (default: 24 hours).",
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "min": {
+                            "arrived_in": "0.1",
+                            "default": 900000,
+                            "description": "Minimum revisit interval in milliseconds when the source returns\nvalidators (default: 15 minutes).",
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "type": "object"
+                      }
+                    ]
+                  }
+                },
+                "type": "object"
+              },
+              "syndication": {
+                "additionalProperties": false,
+                "properties": {
+                  "discover": {
+                    "anyOf": [
+                      {
+                        "type": "boolean"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Whether pages in scope that link an RSS or Atom feed via `<link rel=\"alternate\" type=\"application/rss+xml|application/atom+xml\">` add that feed as a syndication source. Unset (`null`, the default) is on in a Continuous crawl (`crawl.continuous.enabled: true`) and off elsewhere."
+                  },
+                  "revisit": {
+                    "description": "Revisit policy for syndication sources (RSS and Atom feeds) in a Continuous crawl: `entry_rate` (one week divided by new entries per week, clamped to 15 minutes–24 hours with validators and 1 hour–24 hours without) by default. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                    "oneOf": [
+                      {
+                        "additionalProperties": false,
+                        "description": "Never revisit the URL after its first visit, such as articles.",
+                        "properties": {
+                          "kind": {
+                            "const": "never",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "description": "Revisit at a fixed interval, in whole milliseconds (at least 1).",
+                        "properties": {
+                          "interval": {
+                            "arrived_in": "0.1",
+                            "description": "Interval between revisits in milliseconds (at least 1).",
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "kind": {
+                            "const": "every",
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "interval"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "description": "Multiplicative adaptive schedule (Nutch / `StormCrawler`, ADR 0139):\nshrinks by `rate_changed` after a change and grows by `rate_unchanged`\nafter none, clamped to `[min, max]`. Default for pages.",
+                        "properties": {
+                          "initial": {
+                            "arrived_in": "0.1",
+                            "default": 86400000,
+                            "description": "Initial revisit interval in milliseconds (default: 1 day).",
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "kind": {
+                            "const": "adaptive",
+                            "type": "string"
+                          },
+                          "max": {
+                            "arrived_in": "0.1",
+                            "default": 2592000000,
+                            "description": "Maximum revisit interval in milliseconds (default: 30 days).",
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "min": {
+                            "arrived_in": "0.1",
+                            "default": 3600000,
+                            "description": "Minimum revisit interval in milliseconds (default: 1 hour).",
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "rate_changed": {
+                            "arrived_in": "0.1",
+                            "default": 0.5,
+                            "description": "Fractional shrink applied after a changed visit, in `(0, 1]` (default: 0.5).",
+                            "format": "double",
+                            "type": "number"
+                          },
+                          "rate_unchanged": {
+                            "arrived_in": "0.1",
+                            "default": 0.5,
+                            "description": "Fractional growth applied after an unchanged visit, in `(0, 1]` (default: 0.5).",
+                            "format": "double",
+                            "type": "number"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "description": "Change-rate estimator schedule (Cho and Garcia-Molina, ADR 0139):\nestimates change rate from visits and changes starting from a prior of\ntwo intervals of `initial`, and schedules to reach `target_freshness`,\nclamped to `[min, max]`.",
+                        "properties": {
+                          "initial": {
+                            "arrived_in": "0.1",
+                            "default": 86400000,
+                            "description": "Prior interval in milliseconds (default: 1 day).",
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "kind": {
+                            "const": "estimated",
+                            "type": "string"
+                          },
+                          "max": {
+                            "arrived_in": "0.1",
+                            "default": 2592000000,
+                            "description": "Maximum revisit interval in milliseconds (default: 30 days).",
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "min": {
+                            "arrived_in": "0.1",
+                            "default": 3600000,
+                            "description": "Minimum revisit interval in milliseconds (default: 1 hour).",
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "target_freshness": {
+                            "arrived_in": "0.1",
+                            "default": 0.9,
+                            "description": "Target expected freshness, strictly in `(0, 1)` (default: 0.9).",
+                            "format": "double",
+                            "type": "number"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "additionalProperties": false,
+                        "description": "Entry-rate schedule for syndication sources (ADR 0139): one week\ndivided by the source's new entries per week, clamped to `[min, max]`\nwith validators and `[max(min, 1 hour), max]` without.",
+                        "properties": {
+                          "kind": {
+                            "const": "entry_rate",
+                            "type": "string"
+                          },
+                          "max": {
+                            "arrived_in": "0.1",
+                            "default": 86400000,
+                            "description": "Maximum revisit interval in milliseconds (default: 24 hours).",
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          },
+                          "min": {
+                            "arrived_in": "0.1",
+                            "default": 900000,
+                            "description": "Minimum revisit interval in milliseconds when the source returns\nvalidators (default: 15 minutes).",
+                            "format": "uint64",
+                            "minimum": 0,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "kind"
+                        ],
+                        "type": "object"
+                      }
+                    ]
+                  },
+                  "websub": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "mode": {
+                        "description": "Whether a Continuous crawl subscribes to `WebSub` hubs advertised by syndication sources (`Link: rel=\"hub\"` header or `<link rel=\"hub\">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.",
+                        "enum": [
+                          "off",
+                          "auto",
+                          "on"
+                        ]
+                      },
+                      "poll_factor": {
+                        "description": "Factor by which a syndication source's polling interval slows while verified `WebSub` pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                        "minimum": 1,
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
                   }
                 },
                 "type": "object"
@@ -2324,6 +2986,17 @@
                 "maximum": 65535,
                 "minimum": 0,
                 "type": "integer"
+              },
+              "public_url": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Public base URL external hubs use to reach the Daemon's HTTP listener (for example `https://crawler.example.com`), used for WebSub callbacks (`/v1/websub/<id>`, ADR 0139). Unset (`null`) by default. Set in user configuration or an Operator policy only."
               }
             },
             "type": "object"
@@ -3651,6 +4324,248 @@
             },
             "type": "object"
           },
+          "revisit": {
+            "additionalProperties": false,
+            "properties": {
+              "change_check": {
+                "description": "How a Continuous crawl checks whether a revisited URL changed, set for the Run or for one of its Labels: `conditional+signature` (the default) sends `If-None-Match` and `If-Modified-Since`, treating 304 as unchanged and otherwise comparing the Page signature; `conditional` treats every 200 as changed; `signature` sends no validators and compares the Page signature; `none` treats every revisit as changed. A URL last served by a browser tier always uses `signature`. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                "enum": [
+                  "conditional+signature",
+                  "conditional",
+                  "signature",
+                  "none"
+                ]
+              },
+              "gone_after": {
+                "description": "How many consecutive 404 or 410 revisit responses end a URL `gone` so it is not revisited again, set for the Run or for one of its Labels: 1 by default (at least 1). Accepted on a batch crawl, where `config explain` marks it inactive.",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "on_error": {
+                "description": "How long a Continuous crawl waits before revisiting a URL whose revisit fetch failed retryably, in whole milliseconds, set for the Run or for one of its Labels: 2 hours (7,200,000 ms) by default (`StormCrawler`'s `fetchInterval.fetch.error`). Accepted on a batch crawl, where `config explain` marks it inactive.",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "on_unchanged": {
+                "description": "What a Continuous crawl does when a revisit finds the page unchanged, set for the Run or for one of its Labels: `skip` (the default) runs no handler, pushes no Record, and ends the request `unchanged`; `handler` runs the handler anyway. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                "enum": [
+                  "skip",
+                  "handler"
+                ]
+              },
+              "policy": {
+                "description": "How a Continuous crawl schedules revisits of each URL, set for the Run or for one of its Labels: `never` for pages read once, `every` for a fixed interval, `adaptive` (the default for pages: initial 1 day, min 1 hour, max 30 days, both rates 0.5) for multiplicative adjustment, or `estimated` (Cho and Garcia-Molina's estimator targeting `target_freshness`). Accepted on a batch crawl, where `config explain` marks it inactive (`yields_to` `crawl.continuous.enabled`).",
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "description": "Never revisit the URL after its first visit, such as articles.",
+                    "properties": {
+                      "kind": {
+                        "const": "never",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "description": "Revisit at a fixed interval, in whole milliseconds (at least 1).",
+                    "properties": {
+                      "interval": {
+                        "arrived_in": "0.1",
+                        "description": "Interval between revisits in milliseconds (at least 1).",
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "kind": {
+                        "const": "every",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "interval"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "description": "Multiplicative adaptive schedule (Nutch / `StormCrawler`, ADR 0139):\nshrinks by `rate_changed` after a change and grows by `rate_unchanged`\nafter none, clamped to `[min, max]`. Default for pages.",
+                    "properties": {
+                      "initial": {
+                        "arrived_in": "0.1",
+                        "default": 86400000,
+                        "description": "Initial revisit interval in milliseconds (default: 1 day).",
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "kind": {
+                        "const": "adaptive",
+                        "type": "string"
+                      },
+                      "max": {
+                        "arrived_in": "0.1",
+                        "default": 2592000000,
+                        "description": "Maximum revisit interval in milliseconds (default: 30 days).",
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "min": {
+                        "arrived_in": "0.1",
+                        "default": 3600000,
+                        "description": "Minimum revisit interval in milliseconds (default: 1 hour).",
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "rate_changed": {
+                        "arrived_in": "0.1",
+                        "default": 0.5,
+                        "description": "Fractional shrink applied after a changed visit, in `(0, 1]` (default: 0.5).",
+                        "format": "double",
+                        "type": "number"
+                      },
+                      "rate_unchanged": {
+                        "arrived_in": "0.1",
+                        "default": 0.5,
+                        "description": "Fractional growth applied after an unchanged visit, in `(0, 1]` (default: 0.5).",
+                        "format": "double",
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "description": "Change-rate estimator schedule (Cho and Garcia-Molina, ADR 0139):\nestimates change rate from visits and changes starting from a prior of\ntwo intervals of `initial`, and schedules to reach `target_freshness`,\nclamped to `[min, max]`.",
+                    "properties": {
+                      "initial": {
+                        "arrived_in": "0.1",
+                        "default": 86400000,
+                        "description": "Prior interval in milliseconds (default: 1 day).",
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "kind": {
+                        "const": "estimated",
+                        "type": "string"
+                      },
+                      "max": {
+                        "arrived_in": "0.1",
+                        "default": 2592000000,
+                        "description": "Maximum revisit interval in milliseconds (default: 30 days).",
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "min": {
+                        "arrived_in": "0.1",
+                        "default": 3600000,
+                        "description": "Minimum revisit interval in milliseconds (default: 1 hour).",
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "target_freshness": {
+                        "arrived_in": "0.1",
+                        "default": 0.9,
+                        "description": "Target expected freshness, strictly in `(0, 1)` (default: 0.9).",
+                        "format": "double",
+                        "type": "number"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "description": "Entry-rate schedule for syndication sources (ADR 0139): one week\ndivided by the source's new entries per week, clamped to `[min, max]`\nwith validators and `[max(min, 1 hour), max]` without.",
+                    "properties": {
+                      "kind": {
+                        "const": "entry_rate",
+                        "type": "string"
+                      },
+                      "max": {
+                        "arrived_in": "0.1",
+                        "default": 86400000,
+                        "description": "Maximum revisit interval in milliseconds (default: 24 hours).",
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "min": {
+                        "arrived_in": "0.1",
+                        "default": 900000,
+                        "description": "Minimum revisit interval in milliseconds when the source returns\nvalidators (default: 15 minutes).",
+                        "format": "uint64",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "kind"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              },
+              "site_hints": {
+                "additionalProperties": false,
+                "properties": {
+                  "cache_control": {
+                    "description": "Whether `Cache-Control: max-age` on a response acts as a floor for the URL's next revisit in a Continuous crawl, set for the Run or for one of its Labels: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                    "type": "boolean"
+                  },
+                  "changefreq": {
+                    "description": "Whether a sitemap entry's `<changefreq>` sets its initial revisit interval in a Continuous crawl, set for the Run or for one of its Labels: `false` by default (search engines ignore it). Accepted on a batch crawl, where `config explain` marks it inactive.",
+                    "type": "boolean"
+                  },
+                  "expires": {
+                    "description": "Whether `Expires` on a response acts as a floor for the URL's next revisit in a Continuous crawl, set for the Run or for one of its Labels: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                    "type": "boolean"
+                  },
+                  "lastmod": {
+                    "description": "How a Continuous crawl treats sitemap `<lastmod>` claims, set for the Run or for one of its Labels: `learned` (the default) trusts a host once its claims earn trust, `always` brings revisits forward without waiting for trust, and `off` ignores `<lastmod>` claims. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                    "enum": [
+                      "learned",
+                      "always",
+                      "off"
+                    ]
+                  },
+                  "priority": {
+                    "description": "Whether a sitemap entry's `<priority>` steers its queue priority in a Continuous crawl, set for the Run or for one of its Labels: `false` by default (search engines ignore it). Accepted on a batch crawl, where `config explain` marks it inactive.",
+                    "type": "boolean"
+                  },
+                  "retry_after": {
+                    "description": "Whether `Retry-After` on a response acts as a floor for the URL's next revisit in a Continuous crawl, set for the Run or for one of its Labels: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                    "type": "boolean"
+                  },
+                  "sy_update_period": {
+                    "description": "Whether an RSS feed's `sy:updatePeriod` (and `sy:updateFrequency`) acts as a floor for the source's next revisit in a Continuous crawl: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                    "type": "boolean"
+                  },
+                  "ttl": {
+                    "description": "Whether an RSS feed's `<ttl>` element acts as a floor for the source's next revisit in a Continuous crawl: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                    "type": "boolean"
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "type": "object"
+          },
           "run_state": {
             "additionalProperties": false,
             "properties": {
@@ -4950,6 +5865,33 @@
                   }
                 ],
                 "description": "Where a Session's login comes from: exactly one kind of ADR 0056's tagged union, or none for a fresh Session. Set at a Run or a connection, it is the default of the Sessions opened beneath; opening a Session takes its own as the call's `source`, and in that Session's own `settings` it is refused with `setting_not_applicable`. A Recipe never sets or locks it; it may only expose it to its users."
+              }
+            },
+            "type": "object"
+          },
+          "sink": {
+            "additionalProperties": false,
+            "properties": {
+              "files": {
+                "additionalProperties": false,
+                "properties": {
+                  "rotate_after": {
+                    "description": "Maximum age in milliseconds of an open Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 24 hours (86400000) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_age` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "rotate_size": {
+                    "description": "Maximum size in bytes of a Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 1 GiB (1073741824) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_bytes` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
+              "reprobe_interval": {
+                "description": "How often a Continuous crawl probes its Sinks again while the Run goes on, in milliseconds: 24 hours (86400000) by default (ADR 0139). A failing reprobe follows `crawl.on_sink_failure` (`continue` marks the Sink failed and keeps collecting; `stop` stops the Run at the next safe point). Accepted on a batch crawl, where `config explain` marks it inactive.",
+                "minimum": 0,
+                "type": "integer"
               }
             },
             "type": "object"

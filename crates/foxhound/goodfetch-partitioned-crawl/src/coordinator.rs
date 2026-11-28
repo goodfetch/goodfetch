@@ -2737,6 +2737,7 @@ fn collect_initial_seed_domains(
         let url = match seed {
             Seed::Request(req) => &req.url,
             Seed::Sitemap(sm) => &sm.sitemap,
+            Seed::Syndication(syn) => &syn.syndication,
         };
         let host = host_of(url);
         if !host.is_empty() {
@@ -2793,6 +2794,7 @@ fn distribute_initial_seeds(
         let url = match seed {
             Seed::Request(req) => &req.url,
             Seed::Sitemap(sm) => &sm.sitemap,
+            Seed::Syndication(syn) => &syn.syndication,
         };
         let host = host_of(url);
         let target = if host.is_empty() {

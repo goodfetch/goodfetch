@@ -61,6 +61,9 @@ use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
 use goodfetch_fetch_tier::FetchTiers;
 use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::foxhound::continuous::{
+    CRAWL_CONTINUOUS, CRAWL_SYNDICATION_WEBSUB_MODE, WEBSUB_LISTENER_REQUIRED, WebSubMode,
+};
 use goodfetch_protocol::foxhound::crawl::{
     CRAWL_KEEP_ALIVE, CRAWL_SERVE, CRAWL_START, CrawlStartParams, CrawlStarted, LabelDeclaration,
     Seed,
@@ -72,6 +75,7 @@ use goodfetch_protocol::foxhound::hook::CrawlHookDeclaration;
 use goodfetch_protocol::foxhound::settings::{
     FEATURE_SWITCHED_OFF, PROVENANCE_LOG, SWITCHED_OFF_FEATURES,
 };
+use goodfetch_protocol::http_listener::PUBLIC_URL as HTTP_LISTENER_PUBLIC_URL;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::warning::PERSONAL_DATA_NOTICE as PERSONAL_DATA_WARNING;
 use goodfetch_protocol::run::{
@@ -558,6 +562,7 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
         .with_handler(read_failed_requests)
         .with_handler(retry::handler(retrying, redeclared_retry))
         .with_handler(crate::dataset_list::handler())
+        .with_handler(crate::report::handler())
         .with_run_state_tables(work_items::TABLES)
         .with_run_state_tables(labels::TABLES)
         .with_run_state_tables(code_free::TABLES)
@@ -764,6 +769,7 @@ async fn start_with_options(
     let work = context.runs().metrics().counted_work().clone();
     let pages = code_free::declare(&mut params, &pages, &work, &context).await?;
     let settings = opened_settings(&mut params, &context).await?;
+    check_websub_listener(settings.resolved())?;
     let label_settings = goodfetch_fetch_tier::LabelSettings::of(&params.labels)?;
     check_label_session_settings(&settings, &label_settings, &context)?;
     servable::check(settings.resolved(), &label_settings)?;
@@ -836,7 +842,7 @@ async fn start_with_options(
         unpacked.extra_limit_scopes,
     )
     .await?;
-    finish_started(
+    Box::pin(finish_started(
         started,
         (replayed, record_path),
         (unpacked.router, unpacked.initial_held_domains),
@@ -849,7 +855,7 @@ async fn start_with_options(
         egress,
         (opening, declared, serving, crawl, labels, hooks),
         (new_answers, existing_seeds),
-    )
+    ))
     .await
 }
 
@@ -1246,16 +1252,38 @@ async fn start_new(
     })
 }
 
+/// Refuses a Continuous crawl start with `websub_listener_required` when
+/// `crawl.syndication.websub.mode: on` and no public HTTP listener address
+/// (`http_listener.public_url`) is configured (ADR 0139, issue 1880).
+fn check_websub_listener(resolved: &goodfetch_engine::settings::Resolved) -> Result<(), CallError> {
+    if !resolved.get::<bool>(&CRAWL_CONTINUOUS) {
+        return Ok(());
+    }
+    let mode = WebSubMode::from_setting(resolved.get::<&str>(&CRAWL_SYNDICATION_WEBSUB_MODE));
+    let public_url = resolved
+        .get::<Option<&str>>(&HTTP_LISTENER_PUBLIC_URL)
+        .filter(|value| !value.trim().is_empty());
+    if mode == WebSubMode::On && public_url.is_none() {
+        return Err(CallError::new(
+            &WEBSUB_LISTENER_REQUIRED,
+            "`crawl.syndication.websub.mode: on` requires a public HTTP listener address (`http_listener.public_url`)",
+            &serde_json::json!({}),
+        ));
+    }
+    Ok(())
+}
+
 /// Marks a newly started keep-alive crawl `idle: true` before its delivery task
 /// runs when every initial seed was refused, so an immediate `run.progress()`
 /// read sees `idle: true`.
 fn mark_initial_idle(run: &CrawlRun, settings: &RunSettings, seeds: &[Enqueued]) {
-    if settings.resolved().get::<bool>(&CRAWL_KEEP_ALIVE)
+    if (settings.resolved().get::<bool>(&CRAWL_KEEP_ALIVE)
+        || settings.resolved().get::<bool>(&CRAWL_CONTINUOUS))
         && seeds
             .iter()
             .all(|answer| !matches!(answer, Enqueued::Added { .. }))
     {
-        crate::progress::show_idle(run, true);
+        crate::progress::show_idle(run, true, None);
     }
 }
 

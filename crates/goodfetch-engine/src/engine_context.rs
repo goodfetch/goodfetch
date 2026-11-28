@@ -68,6 +68,7 @@ use crate::signed_set::TrustRoot;
 use crate::sync::{AtomicBool, Mutex};
 use crate::tasks::TaskOwner;
 use crate::user_store::{UserStore, UserStoreKind};
+use crate::websub::WebSubRegistry;
 
 /// Who a Connection acts for: the OS user on a single-user install (ADR
 /// 0102), the only caller until accounts arrive (area 12), and the
@@ -594,6 +595,8 @@ pub(crate) struct Host {
     pub(crate) notifier: Option<Arc<dyn NotificationDispatcher>>,
     /// The engine's Secret-provider driver slot, filled once `Secrets` is built.
     pub(crate) secrets: DriverSlot,
+    /// The engine's `WebSub` callback registry shared with the HTTP listener.
+    pub(crate) websub: Arc<WebSubRegistry>,
     /// The trust root verifying signed Plugin index updates and offline
     /// imports (bundled in production, injected as a value in tests, ADR 0059).
     pub(crate) plugin_index_trust_root: TrustRoot,
@@ -737,6 +740,7 @@ struct Held {
     local_dispatcher: Mutex<Option<Arc<dyn LocalDispatcher>>>,
     runs_handle: Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>,
     live_view_handle: Arc<Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>>,
+    websub: Arc<WebSubRegistry>,
     plugin_index_trust_root: TrustRoot,
     plugin_attestation_trust_root: AttestationTrustRoot,
     plugin_shim: PluginShim,
@@ -788,6 +792,7 @@ impl EngineContext {
             group_membership_hooks,
             notifier,
             secrets,
+            websub,
             plugin_index_trust_root,
             plugin_attestation_trust_root,
             plugin_shim,
@@ -826,12 +831,19 @@ impl EngineContext {
                 local_dispatcher: Mutex::new(None),
                 runs_handle: Mutex::new(None),
                 live_view_handle: Arc::new(Mutex::new(None)),
+                websub,
                 plugin_index_trust_root,
                 plugin_attestation_trust_root,
                 plugin_shim,
                 masks,
             }),
         }
+    }
+
+    /// The engine's `WebSub` callback registry shared with the HTTP listener
+    /// (`/v1/websub/<id>`, ADR 0139, issue 1880).
+    pub fn websub(&self) -> &Arc<WebSubRegistry> {
+        &self.held.websub
     }
 
     /// How this engine locates its `plugin-shim` launcher executable (ADR

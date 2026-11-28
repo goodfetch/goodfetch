@@ -136,6 +136,7 @@ mod usage;
 pub mod user_store;
 pub mod warc;
 pub mod webhook_signing;
+pub mod websub;
 mod wire;
 
 pub use call_error::{CallError, named};

@@ -53,6 +53,7 @@ fn leased() -> Connection {
         .chain(goodfetch_frontier::payload::TABLES.statements)
         .chain(crate::invariants::fixture::PAGE_DECLARED.statements)
         .chain(goodfetch_frontier::sitemap::TABLES.statements)
+        .chain(goodfetch_frontier::syndication::TABLES.statements)
         .chain(goodfetch_frontier::trap_links::TABLES.statements)
     {
         connection.execute(statement, []).unwrap();
@@ -113,6 +114,7 @@ fn enqueue(
             priority: 0,
             forefront: false,
             depth: 1,
+            initial_interval_ms: None,
         };
         work_items::admit(
             connection,

@@ -8,6 +8,9 @@
 //! is the one answered. A live Run's owners record its warnings and why it
 //! did nothing through [`ReportWarnings`], the value a function takes in
 //! place of the Run's handle (ADR 0145).
+//!
+//! Size: one concern, Run report assembly, live report snapshots, warnings,
+//! and redone/usage/masking helpers reading the Run's tables on one connection.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -143,6 +146,7 @@ pub(super) fn assemble(
     }
     report.nothing_done = nothing_done(connection)?;
     report.redone = redone(connection)?;
+    report.clean_up_rules = crate::run_state::run_row::clean_up_rules_report(connection)?;
     report.plugins = run_plugins(connection)?;
     if !report.usage.plugin_units.is_empty()
         && !report
@@ -176,6 +180,105 @@ pub(super) fn assemble(
     Ok(report)
 }
 
+/// Reads a snapshot of a Run's report from its committed state without ending
+/// it, or returns its stored report if it already ended (ADR 0139).
+///
+/// # Errors
+///
+/// When the Run's state cannot be read or decoded.
+pub(super) fn snapshot(
+    connection: &Connection,
+    run_id: RunId,
+    now: SystemTime,
+    checkpoint: Option<Checkpoint>,
+    limits: Vec<AppliedLimit>,
+    parts: &[Arc<dyn ReportPart>],
+    masks: &Masks,
+) -> rusqlite::Result<Option<RunReport>> {
+    let row = connection
+        .prepare_cached(
+            "SELECT kind, lifecycle, stop_reason, started_at, policy_version, weakened, report FROM run",
+        )?
+        .query_row([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, crate::StoredTime>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, Option<String>>(6)?,
+            ))
+        })
+        .optional()?;
+    let Some((
+        kind_raw,
+        lifecycle_raw,
+        stop_reason_raw,
+        crate::StoredTime(started_at),
+        policy_version,
+        weakened_raw,
+        stored_report,
+    )) = row
+    else {
+        return Ok(None);
+    };
+    if let Some(stored) = stored_report {
+        let report: RunReport = serde_json::from_str(&stored).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                6,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
+        return Ok(Some(report));
+    }
+    let kind: RunKind = serde_json::from_str(&format!("\"{kind_raw}\"")).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    let lifecycle: Lifecycle =
+        serde_json::from_str(&format!("\"{lifecycle_raw}\"")).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                1,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
+    let stop_reason: Option<StopReason> = stop_reason_raw
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                2,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
+    let weakened: Vec<WeakenedSetting> = serde_json::from_str(&weakened_raw).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    let facts = EndFacts {
+        run_id,
+        kind,
+        lifecycle,
+        stop_reason,
+        started_at,
+        ended_at: now,
+        policy_version,
+        weakened,
+        settings: None,
+        checkpoint,
+        limits,
+        error: None,
+        finished: Vec::new(),
+        no_trace_folder: None,
+        cache_mode: None,
+    };
+    let report = assemble(connection, &facts, parts)?;
+    Ok(Some(masked(report, masks)))
+}
+
 impl EndFacts {
     /// The report its facts alone give, with nothing read from the Run's
     /// state: what is answered when its end could not be written.
@@ -203,6 +306,7 @@ impl EndFacts {
             plugins: None,
             warnings: Vec::new(),
             recording: None,
+            clean_up_rules: None,
             cache_mode: self.cache_mode.clone(),
             checkpoint: self.checkpoint.clone(),
             nothing_done: None,

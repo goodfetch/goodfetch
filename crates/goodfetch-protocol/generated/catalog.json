@@ -2059,6 +2059,19 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The Run is not a Continuous crawl, so `run.report_so_far` does not apply to it; call `run.report` once it ends. The details name the Run.",
+      "details": {
+        "$ref": "#/$defs/RunDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "run_not_continuous",
+      "product": "foxhound",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "No Run has this Run ID: the Run index does not list it.",
       "details": {
         "$ref": "#/$defs/RunDetails"
@@ -2472,6 +2485,16 @@
       "json_rpc_class": -32001,
       "name": "webhook_invalid",
       "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A Continuous crawl was started with `crawl.syndication.websub.mode: on` and no public HTTP listener address (`http_listener.public_url`) configured.",
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "websub_listener_required",
+      "product": "foxhound",
       "retryable": false
     }
   ],
@@ -3258,6 +3281,7 @@
             "frontier_hop",
             "frontier_lease",
             "frontier_payload",
+            "frontier_revisit",
             "frontier_sitemap",
             "governor_sample",
             "hook_stage",
@@ -3309,6 +3333,7 @@
             "document_encodes",
             "document_loads",
             "document_worlds",
+            "due_window_reads",
             "effect_syncs",
             "encodes",
             "end_round_trips",
@@ -6091,6 +6116,25 @@
     },
     {
       "arrived_in": "0.1",
+      "cancellable": true,
+      "class": "read",
+      "deprecated": null,
+      "description": "Reads a Continuous crawl's report while it runs: its Lifecycle, Usage, Learned rules, Sinks, warnings and Freshness, built from the same parts as the Run report, with no Verdict and no Completeness. A Run another engine works is read through that engine, and one no engine works from its committed state, never taking its writer lock. On a Run that is not a Continuous crawl, fails with `run_not_continuous`; on a Run ID the Run index does not list, fails with `run_not_found`.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "run.report_so_far",
+      "params": {
+        "$ref": "#/$defs/RunParams"
+      },
+      "product": "foxhound",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/RunReportSoFar"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
       "cancellable": false,
       "class": "idempotent_write",
       "deprecated": null,
@@ -7984,6 +8028,30 @@
     },
     {
       "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "Whether a Run adopts a newly published Clean-up rules version at its next Safe point instead of keeping the version it started with pinned for its whole life. Unset (`null`, the default) is on in a Continuous crawl (`crawl.continuous.enabled: true`) and off elsewhere; `false` keeps the rules pinned even in a Continuous crawl. A `clean_up.version` digest still pins the exact version.",
+      "fixed_for_run": false,
+      "name": "clean_up.follow_latest",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "boolean"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
       "authority": "configuration",
       "clearable": false,
       "default": {
@@ -8277,6 +8345,156 @@
           "type": "string"
         },
         "type": "array"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": false,
+      "deprecated": null,
+      "description": "Whether a crawl's Run is a Continuous crawl (ADR 0139): it stays `running` when its Frontier empties, implies `crawl.keep_alive`, and revisits each URL when due under its Label's `revisit.policy` until `run.finish`, `run.stop`, an abort, a Limit or `timeout.run` ends it. Fixed for the Run's life: a resume that changes it is refused with `setting_not_applicable`. `false` by default.",
+      "fixed_for_run": true,
+      "name": "crawl.continuous.enabled",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "boolean"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "How long a visited identity not seen by a Continuous crawl is kept before being forgotten, in whole milliseconds: unset (`null`, never forgotten) by default. Once forgotten, a source that names its URL again adds it as new. Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "crawl.continuous.forget_after",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "description": "A duration in milliseconds.",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": true,
+      "default": 2592000000,
+      "deprecated": null,
+      "description": "Maximum age of a dated sitemap or syndication entry to admit in a Continuous crawl, in whole milliseconds: 30 days (2,592,000,000 ms, CC-NEWS's rule) by default; `null` turns the bound off. Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "crawl.continuous.max_entry_age",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "description": "A duration in milliseconds.",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": 1000,
+      "deprecated": null,
+      "description": "Maximum number of recent merged URLs kept per Learned rule in a Continuous crawl, beside its total count: 1,000 by default. Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "crawl.continuous.merged_kept",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": "custom",
+      "deprecated": null,
+      "description": "Named overlay of default values for a Continuous crawl on ADR 0028's layers: `custom` (the default, no overlay), `news`, `monitoring`, or `archive`. Every key a preset sets stays overridable, and `config explain` names the preset as the origin. Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "crawl.continuous.preset",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "enum": [
+          "custom",
+          "news",
+          "monitoring",
+          "archive"
+        ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": 604800000,
+      "deprecated": null,
+      "description": "How long a Continuous crawl keeps Records in its run file after every Sink has acknowledged them, in whole milliseconds: 7 days (604,800,000 ms) by default. A Record no Sink acknowledged is never removed. Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "crawl.continuous.retention",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "description": "A duration in milliseconds.",
+        "minimum": 0,
+        "type": "integer"
       },
       "weakening": null,
       "weakens": false
@@ -8794,6 +9012,66 @@
       "arrived_in": "0.1",
       "authority": "every",
       "clearable": false,
+      "default": 0.5,
+      "deprecated": null,
+      "description": "Maximum share of a domain's starts revisits may take while first visits wait on that domain in a Continuous crawl (0.0 to 1.0, `0.5` by default). Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "crawl.revisit.domain_share",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "maximum": 1.0,
+        "minimum": 0.0,
+        "type": "number"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": [
+        "sources",
+        "first_visits",
+        "revisits"
+      ],
+      "deprecated": null,
+      "description": "Order in which each turn of a domain in a Continuous crawl picks among `sources`, `first_visits` and `revisits`: `[\"sources\", \"first_visits\", \"revisits\"]` by default. Within each kind, ADR 0004's priority and `forefront` order holds. Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "crawl.revisit.order",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "items": {
+          "enum": [
+            "sources",
+            "first_visits",
+            "revisits"
+          ],
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
       "default": 1,
       "deprecated": null,
       "description": "How many pages the sample crawl visits.",
@@ -8890,6 +9168,758 @@
           "same_origin",
           "all"
         ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": 10,
+      "deprecated": null,
+      "description": "Minimum number of judged `<lastmod>` claims before a host can earn trust in a Continuous crawl: `10` by default. Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "crawl.sitemap.lastmod_trust.min_claims",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": 0.9,
+      "deprecated": null,
+      "description": "Minimum share of confirmed `<lastmod>` claims in the rolling window required for a host to earn and keep trust in a Continuous crawl, in `(0, 1]`: `0.9` by default. Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "crawl.sitemap.lastmod_trust.min_precision",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "exclusiveMinimum": 0.0,
+        "maximum": 1.0,
+        "type": "number"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": 20,
+      "deprecated": null,
+      "description": "Rolling window size of recent judged `<lastmod>` claims over which a host's precision is measured in a Continuous crawl: `20` by default. Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "crawl.sitemap.lastmod_trust.window",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "minimum": 1,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": {
+        "initial": 3600000,
+        "kind": "adaptive",
+        "max": 86400000,
+        "min": 900000,
+        "rate_changed": 0.5,
+        "rate_unchanged": 0.5
+      },
+      "deprecated": null,
+      "description": "Revisit policy for Google News sitemaps in a Continuous crawl: `adaptive` (initial 1 hour, 15 minutes to 24 hours) by default. Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "crawl.sitemap.news_revisit",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "description": "How a Continuous crawl schedules revisits of a URL (`revisit.policy`, ADR 0139).",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "Never revisit the URL after its first visit, such as articles.",
+            "properties": {
+              "kind": {
+                "const": "never",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Revisit at a fixed interval, in whole milliseconds (at least 1).",
+            "properties": {
+              "interval": {
+                "arrived_in": "0.1",
+                "description": "Interval between revisits in milliseconds (at least 1).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "every",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "interval"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Multiplicative adaptive schedule (Nutch / `StormCrawler`, ADR 0139):\nshrinks by `rate_changed` after a change and grows by `rate_unchanged`\nafter none, clamped to `[min, max]`. Default for pages.",
+            "properties": {
+              "initial": {
+                "arrived_in": "0.1",
+                "default": 86400000,
+                "description": "Initial revisit interval in milliseconds (default: 1 day).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "adaptive",
+                "type": "string"
+              },
+              "max": {
+                "arrived_in": "0.1",
+                "default": 2592000000,
+                "description": "Maximum revisit interval in milliseconds (default: 30 days).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min": {
+                "arrived_in": "0.1",
+                "default": 3600000,
+                "description": "Minimum revisit interval in milliseconds (default: 1 hour).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "rate_changed": {
+                "arrived_in": "0.1",
+                "default": 0.5,
+                "description": "Fractional shrink applied after a changed visit, in `(0, 1]` (default: 0.5).",
+                "format": "double",
+                "type": "number"
+              },
+              "rate_unchanged": {
+                "arrived_in": "0.1",
+                "default": 0.5,
+                "description": "Fractional growth applied after an unchanged visit, in `(0, 1]` (default: 0.5).",
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Change-rate estimator schedule (Cho and Garcia-Molina, ADR 0139):\nestimates change rate from visits and changes starting from a prior of\ntwo intervals of `initial`, and schedules to reach `target_freshness`,\nclamped to `[min, max]`.",
+            "properties": {
+              "initial": {
+                "arrived_in": "0.1",
+                "default": 86400000,
+                "description": "Prior interval in milliseconds (default: 1 day).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "estimated",
+                "type": "string"
+              },
+              "max": {
+                "arrived_in": "0.1",
+                "default": 2592000000,
+                "description": "Maximum revisit interval in milliseconds (default: 30 days).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min": {
+                "arrived_in": "0.1",
+                "default": 3600000,
+                "description": "Minimum revisit interval in milliseconds (default: 1 hour).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "target_freshness": {
+                "arrived_in": "0.1",
+                "default": 0.9,
+                "description": "Target expected freshness, strictly in `(0, 1)` (default: 0.9).",
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Entry-rate schedule for syndication sources (ADR 0139): one week\ndivided by the source's new entries per week, clamped to `[min, max]`\nwith validators and `[max(min, 1 hour), max]` without.",
+            "properties": {
+              "kind": {
+                "const": "entry_rate",
+                "type": "string"
+              },
+              "max": {
+                "arrived_in": "0.1",
+                "default": 86400000,
+                "description": "Maximum revisit interval in milliseconds (default: 24 hours).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min": {
+                "arrived_in": "0.1",
+                "default": 900000,
+                "description": "Minimum revisit interval in milliseconds when the source returns\nvalidators (default: 15 minutes).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": true,
+      "deprecated": null,
+      "description": "Whether sitemap reads read `<lastmod>` and the `news:` extension (`<news:publication_date>`) in any crawl: `true` by default.",
+      "fixed_for_run": false,
+      "name": "crawl.sitemap.read_lastmod",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "boolean"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": {
+        "initial": 86400000,
+        "kind": "adaptive",
+        "max": 2592000000,
+        "min": 3600000,
+        "rate_changed": 0.5,
+        "rate_unchanged": 0.5
+      },
+      "deprecated": null,
+      "description": "Revisit policy for standing sitemaps (other than Google News sitemaps) in a Continuous crawl: `adaptive` (initial 24 hours, 1 hour to 30 days) by default. Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "crawl.sitemap.revisit",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "description": "How a Continuous crawl schedules revisits of a URL (`revisit.policy`, ADR 0139).",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "Never revisit the URL after its first visit, such as articles.",
+            "properties": {
+              "kind": {
+                "const": "never",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Revisit at a fixed interval, in whole milliseconds (at least 1).",
+            "properties": {
+              "interval": {
+                "arrived_in": "0.1",
+                "description": "Interval between revisits in milliseconds (at least 1).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "every",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "interval"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Multiplicative adaptive schedule (Nutch / `StormCrawler`, ADR 0139):\nshrinks by `rate_changed` after a change and grows by `rate_unchanged`\nafter none, clamped to `[min, max]`. Default for pages.",
+            "properties": {
+              "initial": {
+                "arrived_in": "0.1",
+                "default": 86400000,
+                "description": "Initial revisit interval in milliseconds (default: 1 day).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "adaptive",
+                "type": "string"
+              },
+              "max": {
+                "arrived_in": "0.1",
+                "default": 2592000000,
+                "description": "Maximum revisit interval in milliseconds (default: 30 days).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min": {
+                "arrived_in": "0.1",
+                "default": 3600000,
+                "description": "Minimum revisit interval in milliseconds (default: 1 hour).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "rate_changed": {
+                "arrived_in": "0.1",
+                "default": 0.5,
+                "description": "Fractional shrink applied after a changed visit, in `(0, 1]` (default: 0.5).",
+                "format": "double",
+                "type": "number"
+              },
+              "rate_unchanged": {
+                "arrived_in": "0.1",
+                "default": 0.5,
+                "description": "Fractional growth applied after an unchanged visit, in `(0, 1]` (default: 0.5).",
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Change-rate estimator schedule (Cho and Garcia-Molina, ADR 0139):\nestimates change rate from visits and changes starting from a prior of\ntwo intervals of `initial`, and schedules to reach `target_freshness`,\nclamped to `[min, max]`.",
+            "properties": {
+              "initial": {
+                "arrived_in": "0.1",
+                "default": 86400000,
+                "description": "Prior interval in milliseconds (default: 1 day).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "estimated",
+                "type": "string"
+              },
+              "max": {
+                "arrived_in": "0.1",
+                "default": 2592000000,
+                "description": "Maximum revisit interval in milliseconds (default: 30 days).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min": {
+                "arrived_in": "0.1",
+                "default": 3600000,
+                "description": "Minimum revisit interval in milliseconds (default: 1 hour).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "target_freshness": {
+                "arrived_in": "0.1",
+                "default": 0.9,
+                "description": "Target expected freshness, strictly in `(0, 1)` (default: 0.9).",
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Entry-rate schedule for syndication sources (ADR 0139): one week\ndivided by the source's new entries per week, clamped to `[min, max]`\nwith validators and `[max(min, 1 hour), max]` without.",
+            "properties": {
+              "kind": {
+                "const": "entry_rate",
+                "type": "string"
+              },
+              "max": {
+                "arrived_in": "0.1",
+                "default": 86400000,
+                "description": "Maximum revisit interval in milliseconds (default: 24 hours).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min": {
+                "arrived_in": "0.1",
+                "default": 900000,
+                "description": "Minimum revisit interval in milliseconds when the source returns\nvalidators (default: 15 minutes).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "Whether pages in scope that link an RSS or Atom feed via `<link rel=\"alternate\" type=\"application/rss+xml|application/atom+xml\">` add that feed as a syndication source. Unset (`null`, the default) is on in a Continuous crawl (`crawl.continuous.enabled: true`) and off elsewhere.",
+      "fixed_for_run": false,
+      "name": "crawl.syndication.discover",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "boolean"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": {
+        "kind": "entry_rate",
+        "max": 86400000,
+        "min": 900000
+      },
+      "deprecated": null,
+      "description": "Revisit policy for syndication sources (RSS and Atom feeds) in a Continuous crawl: `entry_rate` (one week divided by new entries per week, clamped to 15 minutes–24 hours with validators and 1 hour–24 hours without) by default. Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "crawl.syndication.revisit",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "description": "How a Continuous crawl schedules revisits of a URL (`revisit.policy`, ADR 0139).",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "Never revisit the URL after its first visit, such as articles.",
+            "properties": {
+              "kind": {
+                "const": "never",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Revisit at a fixed interval, in whole milliseconds (at least 1).",
+            "properties": {
+              "interval": {
+                "arrived_in": "0.1",
+                "description": "Interval between revisits in milliseconds (at least 1).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "every",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "interval"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Multiplicative adaptive schedule (Nutch / `StormCrawler`, ADR 0139):\nshrinks by `rate_changed` after a change and grows by `rate_unchanged`\nafter none, clamped to `[min, max]`. Default for pages.",
+            "properties": {
+              "initial": {
+                "arrived_in": "0.1",
+                "default": 86400000,
+                "description": "Initial revisit interval in milliseconds (default: 1 day).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "adaptive",
+                "type": "string"
+              },
+              "max": {
+                "arrived_in": "0.1",
+                "default": 2592000000,
+                "description": "Maximum revisit interval in milliseconds (default: 30 days).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min": {
+                "arrived_in": "0.1",
+                "default": 3600000,
+                "description": "Minimum revisit interval in milliseconds (default: 1 hour).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "rate_changed": {
+                "arrived_in": "0.1",
+                "default": 0.5,
+                "description": "Fractional shrink applied after a changed visit, in `(0, 1]` (default: 0.5).",
+                "format": "double",
+                "type": "number"
+              },
+              "rate_unchanged": {
+                "arrived_in": "0.1",
+                "default": 0.5,
+                "description": "Fractional growth applied after an unchanged visit, in `(0, 1]` (default: 0.5).",
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Change-rate estimator schedule (Cho and Garcia-Molina, ADR 0139):\nestimates change rate from visits and changes starting from a prior of\ntwo intervals of `initial`, and schedules to reach `target_freshness`,\nclamped to `[min, max]`.",
+            "properties": {
+              "initial": {
+                "arrived_in": "0.1",
+                "default": 86400000,
+                "description": "Prior interval in milliseconds (default: 1 day).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "estimated",
+                "type": "string"
+              },
+              "max": {
+                "arrived_in": "0.1",
+                "default": 2592000000,
+                "description": "Maximum revisit interval in milliseconds (default: 30 days).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min": {
+                "arrived_in": "0.1",
+                "default": 3600000,
+                "description": "Minimum revisit interval in milliseconds (default: 1 hour).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "target_freshness": {
+                "arrived_in": "0.1",
+                "default": 0.9,
+                "description": "Target expected freshness, strictly in `(0, 1)` (default: 0.9).",
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Entry-rate schedule for syndication sources (ADR 0139): one week\ndivided by the source's new entries per week, clamped to `[min, max]`\nwith validators and `[max(min, 1 hour), max]` without.",
+            "properties": {
+              "kind": {
+                "const": "entry_rate",
+                "type": "string"
+              },
+              "max": {
+                "arrived_in": "0.1",
+                "default": 86400000,
+                "description": "Maximum revisit interval in milliseconds (default: 24 hours).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min": {
+                "arrived_in": "0.1",
+                "default": 900000,
+                "description": "Minimum revisit interval in milliseconds when the source returns\nvalidators (default: 15 minutes).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": "off",
+      "deprecated": null,
+      "description": "Whether a Continuous crawl subscribes to `WebSub` hubs advertised by syndication sources (`Link: rel=\"hub\"` header or `<link rel=\"hub\">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "crawl.syndication.websub.mode",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "enum": [
+          "off",
+          "auto",
+          "on"
+        ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": 12,
+      "deprecated": null,
+      "description": "Factor by which a syndication source's polling interval slows while verified `WebSub` pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "crawl.syndication.websub.poll_factor",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "minimum": 1,
+        "type": "integer"
       },
       "weakening": null,
       "weakens": false
@@ -11216,6 +12246,27 @@
     },
     {
       "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "Public base URL external hubs use to reach the Daemon's HTTP listener (for example `https://crawler.example.com`), used for WebSub callbacks (`/v1/websub/<id>`, ADR 0139). Unset (`null`) by default. Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "http_listener.public_url",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
       "authority": "every",
       "clearable": true,
       "default": null,
@@ -13358,6 +14409,503 @@
         "description": "A duration in milliseconds.",
         "minimum": 0,
         "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": "conditional+signature",
+      "deprecated": null,
+      "description": "How a Continuous crawl checks whether a revisited URL changed, set for the Run or for one of its Labels: `conditional+signature` (the default) sends `If-None-Match` and `If-Modified-Since`, treating 304 as unchanged and otherwise comparing the Page signature; `conditional` treats every 200 as changed; `signature` sends no validators and compares the Page signature; `none` treats every revisit as changed. A URL last served by a browser tier always uses `signature`. Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "revisit.change_check",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "label"
+      ],
+      "value": {
+        "enum": [
+          "conditional+signature",
+          "conditional",
+          "signature",
+          "none"
+        ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": 1,
+      "deprecated": null,
+      "description": "How many consecutive 404 or 410 revisit responses end a URL `gone` so it is not revisited again, set for the Run or for one of its Labels: 1 by default (at least 1). Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "revisit.gone_after",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "label"
+      ],
+      "value": {
+        "minimum": 1,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": 7200000,
+      "deprecated": null,
+      "description": "How long a Continuous crawl waits before revisiting a URL whose revisit fetch failed retryably, in whole milliseconds, set for the Run or for one of its Labels: 2 hours (7,200,000 ms) by default (`StormCrawler`'s `fetchInterval.fetch.error`). Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "revisit.on_error",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "label"
+      ],
+      "value": {
+        "description": "A duration in milliseconds.",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": "skip",
+      "deprecated": null,
+      "description": "What a Continuous crawl does when a revisit finds the page unchanged, set for the Run or for one of its Labels: `skip` (the default) runs no handler, pushes no Record, and ends the request `unchanged`; `handler` runs the handler anyway. Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "revisit.on_unchanged",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "label"
+      ],
+      "value": {
+        "enum": [
+          "skip",
+          "handler"
+        ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": {
+        "initial": 86400000,
+        "kind": "adaptive",
+        "max": 2592000000,
+        "min": 3600000,
+        "rate_changed": 0.5,
+        "rate_unchanged": 0.5
+      },
+      "deprecated": null,
+      "description": "How a Continuous crawl schedules revisits of each URL, set for the Run or for one of its Labels: `never` for pages read once, `every` for a fixed interval, `adaptive` (the default for pages: initial 1 day, min 1 hour, max 30 days, both rates 0.5) for multiplicative adjustment, or `estimated` (Cho and Garcia-Molina's estimator targeting `target_freshness`). Accepted on a batch crawl, where `config explain` marks it inactive (`yields_to` `crawl.continuous.enabled`).",
+      "fixed_for_run": false,
+      "name": "revisit.policy",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "label"
+      ],
+      "value": {
+        "description": "How a Continuous crawl schedules revisits of a URL (`revisit.policy`, ADR 0139).",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "description": "Never revisit the URL after its first visit, such as articles.",
+            "properties": {
+              "kind": {
+                "const": "never",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Revisit at a fixed interval, in whole milliseconds (at least 1).",
+            "properties": {
+              "interval": {
+                "arrived_in": "0.1",
+                "description": "Interval between revisits in milliseconds (at least 1).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "every",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "interval"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Multiplicative adaptive schedule (Nutch / `StormCrawler`, ADR 0139):\nshrinks by `rate_changed` after a change and grows by `rate_unchanged`\nafter none, clamped to `[min, max]`. Default for pages.",
+            "properties": {
+              "initial": {
+                "arrived_in": "0.1",
+                "default": 86400000,
+                "description": "Initial revisit interval in milliseconds (default: 1 day).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "adaptive",
+                "type": "string"
+              },
+              "max": {
+                "arrived_in": "0.1",
+                "default": 2592000000,
+                "description": "Maximum revisit interval in milliseconds (default: 30 days).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min": {
+                "arrived_in": "0.1",
+                "default": 3600000,
+                "description": "Minimum revisit interval in milliseconds (default: 1 hour).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "rate_changed": {
+                "arrived_in": "0.1",
+                "default": 0.5,
+                "description": "Fractional shrink applied after a changed visit, in `(0, 1]` (default: 0.5).",
+                "format": "double",
+                "type": "number"
+              },
+              "rate_unchanged": {
+                "arrived_in": "0.1",
+                "default": 0.5,
+                "description": "Fractional growth applied after an unchanged visit, in `(0, 1]` (default: 0.5).",
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Change-rate estimator schedule (Cho and Garcia-Molina, ADR 0139):\nestimates change rate from visits and changes starting from a prior of\ntwo intervals of `initial`, and schedules to reach `target_freshness`,\nclamped to `[min, max]`.",
+            "properties": {
+              "initial": {
+                "arrived_in": "0.1",
+                "default": 86400000,
+                "description": "Prior interval in milliseconds (default: 1 day).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "kind": {
+                "const": "estimated",
+                "type": "string"
+              },
+              "max": {
+                "arrived_in": "0.1",
+                "default": 2592000000,
+                "description": "Maximum revisit interval in milliseconds (default: 30 days).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min": {
+                "arrived_in": "0.1",
+                "default": 3600000,
+                "description": "Minimum revisit interval in milliseconds (default: 1 hour).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "target_freshness": {
+                "arrived_in": "0.1",
+                "default": 0.9,
+                "description": "Target expected freshness, strictly in `(0, 1)` (default: 0.9).",
+                "format": "double",
+                "type": "number"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Entry-rate schedule for syndication sources (ADR 0139): one week\ndivided by the source's new entries per week, clamped to `[min, max]`\nwith validators and `[max(min, 1 hour), max]` without.",
+            "properties": {
+              "kind": {
+                "const": "entry_rate",
+                "type": "string"
+              },
+              "max": {
+                "arrived_in": "0.1",
+                "default": 86400000,
+                "description": "Maximum revisit interval in milliseconds (default: 24 hours).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "min": {
+                "arrived_in": "0.1",
+                "default": 900000,
+                "description": "Minimum revisit interval in milliseconds when the source returns\nvalidators (default: 15 minutes).",
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": true,
+      "deprecated": null,
+      "description": "Whether `Cache-Control: max-age` on a response acts as a floor for the URL's next revisit in a Continuous crawl, set for the Run or for one of its Labels: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "revisit.site_hints.cache_control",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "label"
+      ],
+      "value": {
+        "type": "boolean"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": false,
+      "deprecated": null,
+      "description": "Whether a sitemap entry's `<changefreq>` sets its initial revisit interval in a Continuous crawl, set for the Run or for one of its Labels: `false` by default (search engines ignore it). Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "revisit.site_hints.changefreq",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "label"
+      ],
+      "value": {
+        "type": "boolean"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": true,
+      "deprecated": null,
+      "description": "Whether `Expires` on a response acts as a floor for the URL's next revisit in a Continuous crawl, set for the Run or for one of its Labels: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "revisit.site_hints.expires",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "label"
+      ],
+      "value": {
+        "type": "boolean"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": "learned",
+      "deprecated": null,
+      "description": "How a Continuous crawl treats sitemap `<lastmod>` claims, set for the Run or for one of its Labels: `learned` (the default) trusts a host once its claims earn trust, `always` brings revisits forward without waiting for trust, and `off` ignores `<lastmod>` claims. Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "revisit.site_hints.lastmod",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "label"
+      ],
+      "value": {
+        "enum": [
+          "learned",
+          "always",
+          "off"
+        ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": false,
+      "deprecated": null,
+      "description": "Whether a sitemap entry's `<priority>` steers its queue priority in a Continuous crawl, set for the Run or for one of its Labels: `false` by default (search engines ignore it). Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "revisit.site_hints.priority",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "label"
+      ],
+      "value": {
+        "type": "boolean"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": true,
+      "deprecated": null,
+      "description": "Whether `Retry-After` on a response acts as a floor for the URL's next revisit in a Continuous crawl, set for the Run or for one of its Labels: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "revisit.site_hints.retry_after",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run",
+        "label"
+      ],
+      "value": {
+        "type": "boolean"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": true,
+      "deprecated": null,
+      "description": "Whether an RSS feed's `sy:updatePeriod` (and `sy:updateFrequency`) acts as a floor for the source's next revisit in a Continuous crawl: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "revisit.site_hints.sy_update_period",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "boolean"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": true,
+      "deprecated": null,
+      "description": "Whether an RSS feed's `<ttl>` element acts as a floor for the source's next revisit in a Continuous crawl: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "revisit.site_hints.ttl",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "boolean"
       },
       "weakening": null,
       "weakens": false
@@ -15511,6 +17059,80 @@
             "type": "object"
           }
         ]
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": 86400000,
+      "deprecated": null,
+      "description": "Maximum age in milliseconds of an open Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 24 hours (86400000) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_age` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "sink.files.rotate_after",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "description": "A duration in milliseconds.",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": 1073741824,
+      "deprecated": null,
+      "description": "Maximum size in bytes of a Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 1 GiB (1073741824) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_bytes` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "sink.files.rotate_size",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "minimum": 1,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": 86400000,
+      "deprecated": null,
+      "description": "How often a Continuous crawl probes its Sinks again while the Run goes on, in milliseconds: 24 hours (86400000) by default (ADR 0139). A failing reprobe follows `crawl.on_sink_failure` (`continue` marks the Sink failed and keeps collecting; `stop` stops the Run at the next safe point). Accepted on a batch crawl, where `config explain` marks it inactive.",
+      "fixed_for_run": false,
+      "name": "sink.reprobe_interval",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "description": "A duration in milliseconds.",
+        "minimum": 0,
+        "type": "integer"
       },
       "weakening": null,
       "weakens": false
@@ -17768,6 +19390,13 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "A Continuous crawl has no Sink configured, so committed Records remain in its run file and the file will keep growing.",
+      "name": "continuous_no_sink",
+      "product": "foxhound",
+      "type": "run_warning_code"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The host throttled the engine's CPU.",
       "name": "cpu_throttled",
       "product": "collie",
@@ -18010,6 +19639,13 @@
       "name": "ip_block",
       "product": "collie",
       "type": "block_cause"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A sitemap file of at least 10 entries carried the same `<lastmod>` on at least 90 % of its entries, so its dates were ignored as generated at build time.",
+      "name": "lastmod_generated",
+      "product": "foxhound",
+      "type": "run_warning_code"
     },
     {
       "arrived_in": "0.1",
@@ -18405,6 +20041,20 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "A Continuous crawl revisited a URL last served by a browser tier using `signature` instead of the configured `revisit.change_check`.",
+      "name": "revisit_browser_signature",
+      "product": "foxhound",
+      "type": "run_warning_code"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A domain in a Continuous crawl fell behind its revisit schedule because Politeness limits hold its requests.",
+      "name": "revisit_domain_behind",
+      "product": "foxhound",
+      "type": "run_warning_code"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "Runs, Run reports, `recipe_start`, `catalog_run_start`, `schedule_*`, `usage_*`, and Run index reads, with no page tools.",
       "name": "run",
       "product": "collie",
@@ -18661,6 +20311,34 @@
       "name": "wall_refetch_stopped",
       "product": "collie",
       "type": "needs_you_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A WebSub push delivery arrived with an invalid `X-Hub-Signature` and was ignored.",
+      "name": "websub_bad_signature",
+      "product": "foxhound",
+      "type": "run_warning_code"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A verified WebSub lease expired before renewal was verified, restoring normal syndication polling.",
+      "name": "websub_lease_lapsed",
+      "product": "foxhound",
+      "type": "run_warning_code"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "`crawl.syndication.websub.mode: auto` started without `http_listener.public_url`, so WebSub subscriptions are disabled and syndication feeds poll normally.",
+      "name": "websub_listener_unavailable",
+      "product": "foxhound",
+      "type": "run_warning_code"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A syndication feed advertised a WebSub hub on a private address, which was refused.",
+      "name": "websub_private_hub",
+      "product": "foxhound",
+      "type": "run_warning_code"
     }
   ]
 }

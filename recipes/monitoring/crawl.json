@@ -1,0 +1,20 @@
+{
+  "labels": [
+    {
+      "name": "page",
+      "extract": [
+        {
+          "dataset": "snapshots",
+          "fields": {
+            "title": { "locator": { "kind": "css", "selector": "h1" } }
+          }
+        }
+      ]
+    }
+  ],
+  "datasets": [
+    {
+      "name": "snapshots"
+    }
+  ]
+}

@@ -551,3 +551,27 @@ reason = "`UncertainEffect.crawlRequest` becomes `request: CrawlRequestRef | nul
 [[announced]]
 entry = "typescript @goodfetch/collie-client/generated/types UncertainEffect"
 reason = "`UncertainEffect.crawlRequest` becomes `request: CrawlRequestRef | null`, carrying the crawl request's `id`, `url` and `label` or `null` on a Collie Run (ADR 0106, issue 3168)."
+
+[[announced]]
+entry = "python goodfetch_foxhound.generated.models CrawlRequestOutcome5"
+reason = "`Ending` gains the `unchanged` variant for Continuous crawl revisits (ADR 0139, issue 1841), shifting the generated union's unknown-member fallback model."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound/generated OutcomeKind"
+reason = "`OutcomeKind` gains `unchanged` for Continuous crawl revisits (ADR 0139, issue 1841): the open union's known members gain it; a program reading any kind still reads it."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated Seed"
+reason = "`Seed` gains `SyndicationSeed` for RSS and Atom syndication feed seeding (ADR 0139, issue 1851)."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated/types Seed"
+reason = "`Seed` gains `SyndicationSeed` for RSS and Atom syndication feed seeding (ADR 0139, issue 1851)."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound/generated Seed"
+reason = "`Seed` gains `SyndicationSeed` for RSS and Atom syndication feed seeding (ADR 0139, issue 1851)."
+
+[[announced]]
+entry = "typescript @goodfetch/foxhound/generated RunWarningCode"
+reason = "`RunWarningCode` gains the 8 Continuous crawl and WebSub warning codes (`revisit_browser_signature`, `revisit_domain_behind`, `continuous_no_sink`, `lastmod_generated`, `websub_listener_unavailable`, `websub_private_hub`, `websub_bad_signature`, `websub_lease_lapsed`, ADR 0139, spec 1836): the type stays open, and a switch over every code needs their cases."

@@ -128,7 +128,7 @@ const POLICY: CrawlPolicy = CrawlPolicy {
 const KEYED_AT_ONCE: usize = 2;
 
 /// The tables of a crawl's run file.
-const TABLES: [RunStateTables; 13] = [
+const TABLES: [RunStateTables; 14] = [
     work_items::TABLES,
     crate::labels::TABLES,
     crate::tier_choice::TABLES,
@@ -141,6 +141,7 @@ const TABLES: [RunStateTables; 13] = [
     goodfetch_frontier::payload::TABLES,
     crate::invariants::fixture::PAGE_DECLARED,
     goodfetch_frontier::sitemap::TABLES,
+    goodfetch_frontier::syndication::TABLES,
     goodfetch_frontier::trap_links::TABLES,
 ];
 
@@ -1322,7 +1323,7 @@ impl Subject {
                     stored.seal().await.unwrap();
                 }
             }
-            let (pool, opening) = stored.open(Entropy::seeded(seed)).await.unwrap();
+            let (pool, opening) = stored.open(Entropy::seeded(seed), false).await.unwrap();
             let (asking, asked) = mailbox(CountedWork::default());
             Crawl {
                 owner,
@@ -1613,6 +1614,10 @@ impl Subject {
         let outcome = Outcome {
             scored: goodfetch_session_pool::Changes::default(),
             chosen: None,
+            revisit: None,
+            touch_visited: false,
+            claim_judgement: None,
+            discovered_feeds: None,
             ending,
         };
         let stored = crawl.stored();
@@ -1633,7 +1638,7 @@ impl Subject {
             Ended::Unsuccessful { ended, again, .. } => {
                 (ended, if ended { again } else { Again::Not })
             }
-            Ended::SitemapRead(_) => panic!("the model reads no sitemap"),
+            Ended::SitemapRead { .. } => panic!("the model reads no sitemap"),
         };
         if !settled {
             crawl.state.settled(leased, again, written.commits);
@@ -2003,6 +2008,10 @@ fn a_work_item_readmitted_before_its_failed_attempt_settles_stays_pending() {
     let outcome = Outcome {
         scored: goodfetch_session_pool::Changes::default(),
         chosen: None,
+        revisit: None,
+        touch_visited: false,
+        claim_judgement: None,
+        discovered_feeds: None,
         ending: Ending::End {
             work_item: leased.crawl_request.id.clone(),
             lease_epoch: leased.lease_epoch,

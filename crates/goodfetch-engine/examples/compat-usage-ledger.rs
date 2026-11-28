@@ -209,7 +209,7 @@ fn seed_threshold_crossings(
     }
     let (second, second_crossings) = crossed_run.charge_with_crossings("requests", 1, start);
     second?;
-    let _unsent = (small_id, second_crossings);
+    drop((small_id, second_crossings));
     crossed_run.give_back()?;
     Ok(())
 }

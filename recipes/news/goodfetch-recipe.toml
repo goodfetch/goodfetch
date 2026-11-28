@@ -1,0 +1,10 @@
+version = "0.1"
+name = "news"
+product = "foxhound"
+
+[entry]
+crawl = "crawl.json"
+
+[settings.crawl.continuous]
+enabled = true
+preset = "news"

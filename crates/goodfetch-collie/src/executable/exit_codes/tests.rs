@@ -110,6 +110,7 @@ fn report(lifecycle: Lifecycle, verdict: Verdict) -> RunReport {
         plugins: None,
         warnings: Vec::new(),
         recording: None,
+        clean_up_rules: None,
         cache_mode: None,
         checkpoint: None,
         nothing_done: None,

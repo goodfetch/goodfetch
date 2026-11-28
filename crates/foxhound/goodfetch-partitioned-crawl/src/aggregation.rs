@@ -328,6 +328,7 @@ pub fn aggregate_reports(crawl_id: &RunId, reports: &[RunReport]) -> RunReport {
         nothing_done: None,
         uncertain_effects: None,
         error,
+        clean_up_rules: reports.iter().find_map(|r| r.clean_up_rules.clone()),
         redone: {
             let mut total = goodfetch_protocol::run::RedoneReport::default();
             for r in reports {
@@ -449,6 +450,7 @@ pub fn running_placeholder(run_id: &RunId, started_at: SystemTime, usage: RunUsa
         nothing_done: None,
         uncertain_effects: None,
         error: None,
+        clean_up_rules: None,
         redone: None,
         kind_parts: Map::new(),
     }

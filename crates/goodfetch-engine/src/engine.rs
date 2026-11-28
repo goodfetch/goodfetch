@@ -109,6 +109,7 @@ pub struct Engine {
     drain_grace: Duration,
     daemon_reach: Option<Arc<dyn DaemonReach>>,
     initial_group_peer: Option<Arc<dyn crate::engine_context::GroupPeer>>,
+    websub: Arc<crate::websub::WebSubRegistry>,
     plugin_index_trust_root: TrustRoot,
     plugin_attestation_trust_root: AttestationTrustRoot,
     plugin_shim: PluginShim,
@@ -183,6 +184,7 @@ impl Engine {
             drain_grace: get_or_default(None, &DRAIN_GRACE),
             daemon_reach: None,
             initial_group_peer: None,
+            websub: Arc::new(crate::websub::WebSubRegistry::new()),
             plugin_index_trust_root: TrustRoot::bundled(),
             plugin_attestation_trust_root: AttestationTrustRoot::bundled(),
             plugin_shim: PluginShim::CurrentExecutable,
@@ -195,6 +197,12 @@ impl Engine {
     pub fn with_group_peer(mut self, peer: Arc<dyn crate::engine_context::GroupPeer>) -> Self {
         self.initial_group_peer = Some(peer);
         self
+    }
+
+    /// The engine's `WebSub` callback registry shared with the HTTP listener
+    /// (`/v1/websub/<id>`, ADR 0139, issue 1880).
+    pub fn websub(&self) -> &Arc<crate::websub::WebSubRegistry> {
+        &self.websub
     }
 
     /// The same, resolving `plugin-shim` via `shim` (used by linked Rust
@@ -756,6 +764,7 @@ impl Engine {
                 group_membership_hooks: Arc::clone(&self.group_membership_hooks),
                 notifier: self.notification_dispatcher.clone(),
                 secrets: self.driver_slot.clone(),
+                websub: Arc::clone(&self.websub),
                 plugin_index_trust_root: self.plugin_index_trust_root.clone(),
                 plugin_attestation_trust_root: self.plugin_attestation_trust_root.clone(),
                 plugin_shim: self

@@ -48,6 +48,14 @@ from goodfetch_test_support.journey import (
     judge_task,
     start_journey_run,
 )
+from goodfetch_test_support.journey_surfaces import (
+    AirbyteIntegrationJourneyContext,
+    IntegrationRpcError,
+    PythonAdapterJourneyContext,
+    configure_journey_proving_ground_access,
+    run_airbyte_integration_journey,
+    run_python_adapter_journey,
+)
 from goodfetch_test_support.locales import TimeZoneCase, locales, time_zones
 from goodfetch_test_support.play_script import (
     Closed,
@@ -100,6 +108,7 @@ from goodfetch_test_support.workspace import WORKSPACE
 
 __all__ = [
     "WORKSPACE",
+    "AirbyteIntegrationJourneyContext",
     "BrowserDownload",
     "Canary",
     "CanaryHit",
@@ -120,6 +129,7 @@ __all__ = [
     "Finished",
     "FinishedJourneyRun",
     "InMemoryTransport",
+    "IntegrationRpcError",
     "JourneyInvalid",
     "JourneyOther",
     "JourneyRun",
@@ -139,6 +149,7 @@ __all__ = [
     "ProvingGroundRoutes",
     "ProvingGroundUnseeded",
     "ProxyCredentials",
+    "PythonAdapterJourneyContext",
     "SchemaError",
     "ScriptedDaemon",
     "ScriptedDaemonFailed",
@@ -160,6 +171,7 @@ __all__ = [
     "VerificationCase",
     "Way",
     "WebhookSignatures",
+    "configure_journey_proving_ground_access",
     "journey",
     "judge_task",
     "locales",
@@ -167,6 +179,8 @@ __all__ = [
     "project_script",
     "proving_ground_routes",
     "redact",
+    "run_airbyte_integration_journey",
+    "run_python_adapter_journey",
     "scripted_engine_client_methods",
     "scripted_engine_env",
     "scripted_engine_environment",

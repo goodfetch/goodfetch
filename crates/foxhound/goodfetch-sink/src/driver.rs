@@ -939,6 +939,13 @@ impl<S: Primitives> Driver<S> {
             FailureKind::Gone => {
                 self.paused = Some((PauseReason::Gone, failure.clone()));
                 self.report_status = SinkStatus::Failed;
+                self.notifications.push(SinkNotification {
+                    sink: self.sink_name.clone(),
+                    run_id: self.run.run_id.clone(),
+                    event: SinkNotificationEvent::Paused,
+                    reason: failure.masked_reason(&self.masks),
+                    occurred_at: self.clock.wall(),
+                });
                 Status::Paused {
                     reason: PauseReason::Gone,
                     failure,

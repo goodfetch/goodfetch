@@ -696,6 +696,22 @@ pub mod crawl {
             }
         }
     }
+
+    /// The `crawl.trap_links.*` settings.
+    pub mod trap_links {
+
+        /// Whether the Frontier avoids links a person cannot see (ADR 0035), set for the Run or for one of its Labels, whose own value wins for its requests. On by default: on the browser tier, invisible trap links are not added, with `trap_link`, and on the HTTP tier, markup-hidden links are marked as suspected traps that a browser tier never follows (`decoy`). Off, `trap_links::judge` runs on no link of a links batch and nothing of it is written, so hidden links are added and followed like any other; Site preferences such as robots.txt and use signals are still obeyed (ADR 0086). Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, and carries the warning `trap_links_off` (ADR 0023).
+        ///
+        /// `crawl.trap_links.avoid`.
+        pub const AVOID: crate::settings::Setting<bool> = crate::settings::Setting::new(
+            "crawl.trap_links.avoid",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+                ::goodfetch_protocol::catalog::SettingScope::Label,
+            ],
+        );
+    }
 }
 
 /// The `dataset.*` settings.
@@ -751,6 +767,58 @@ pub mod dataset {
                 ::goodfetch_protocol::catalog::SettingScope::Run,
             ],
         );
+    }
+}
+
+/// The `escalation.*` settings.
+pub mod escalation {
+
+    /// The ordered proxy kinds (`datacenter`, `isp`, `residential`, `mobile`) a crawl's Session pool climbs on a 401, 403 or 429 without a challenge page: unset, the kinds the Run's Proxy provider configures, cheapest first, so a run with no paid pool configured spends nothing; set, it narrows that list. A Recipe may set it, as `proxy.kind` is; a Client acting for a model is refused with `setting_locked`.
+    ///
+    /// `escalation.proxy_kinds`. `None` clears it.
+    pub const PROXY_KINDS: crate::settings::Setting<Option<Vec<ProxyKindsItem>>> =
+        crate::settings::Setting::new(
+            "escalation.proxy_kinds",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+
+    /// How often an escalated domain sends one trial request through a Session at the proxy kind below, stepping back down when it succeeds and keeping the costlier kind when it is blocked: 600 s (10 minutes). Unset (`null`), no periodic trial runs.
+    ///
+    /// `escalation.trial_interval`. `None` clears it.
+    pub const TRIAL_INTERVAL: crate::settings::Setting<Option<::std::time::Duration>> =
+        crate::settings::Setting::new(
+            "escalation.trial_interval",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+
+    /// A word a setting of this module takes, as the catalog spells it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum ProxyKindsItem {
+        /// `datacenter`.
+        Datacenter,
+        /// `isp`.
+        Isp,
+        /// `residential`.
+        Residential,
+        /// `mobile`.
+        Mobile,
+    }
+
+    impl ::goodfetch_protocol::catalog::SettingWord for ProxyKindsItem {
+        fn word(&self) -> &'static str {
+            match self {
+                Self::Datacenter => "datacenter",
+                Self::Isp => "isp",
+                Self::Residential => "residential",
+                Self::Mobile => "mobile",
+            }
+        }
     }
 }
 

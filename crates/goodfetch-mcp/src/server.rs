@@ -46,11 +46,29 @@ pub struct ServerOptions {
     pub resources: ResourceStore,
 }
 
+impl ServerOptions {
+    /// Builds minimal options for a test-only conformance fixture server backed
+    /// by `McpServer` (ADR 0070).
+    #[must_use]
+    pub fn for_fixture(version: String, resources: ResourceStore) -> Self {
+        Self {
+            product: Product::Collie,
+            version,
+            profile: ResolvedProfile::from_operations("fixture".to_owned(), Vec::new()),
+            resources,
+        }
+    }
+}
+
 enum SessionEngine {
     Connected(EngineLink),
     Lazy {
         connector: SharedEngineConnector,
         link: OnceCell<EngineLink>,
+        /// Shared persistent link used by stateless `2026-07-28` HTTP requests
+        /// (which construct and drop a fresh `McpServer` per HTTP POST), so
+        /// Runs stay alive across tool calls until the HTTP server stops.
+        stateless_link: Option<Arc<OnceCell<EngineLink>>>,
     },
 }
 
@@ -99,12 +117,25 @@ impl McpServer {
     /// Streamable HTTP sessions (ADRs 0041, 0070).
     #[must_use]
     pub fn with_connector(options: ServerOptions, connector: SharedEngineConnector) -> Self {
+        Self::with_connector_and_stateless_link(options, connector, None)
+    }
+
+    /// Like [`Self::with_connector`], also supplying a server-scoped shared
+    /// [`EngineLink`] cell for stateless `2026-07-28` HTTP requests so Runs
+    /// outlive a single HTTP POST while stateful sessions remain isolated.
+    #[must_use]
+    pub(crate) fn with_connector_and_stateless_link(
+        options: ServerOptions,
+        connector: SharedEngineConnector,
+        stateless_link: Option<Arc<OnceCell<EngineLink>>>,
+    ) -> Self {
         Self {
             options: Arc::new(options),
             session: Arc::new(SessionState {
                 engine: SessionEngine::Lazy {
                     connector,
                     link: OnceCell::new(),
+                    stateless_link,
                 },
                 tasks: TaskTracker::new(),
             }),
@@ -139,13 +170,24 @@ impl McpServer {
         self.session.tasks.wait().await;
     }
 
-    async fn engine_link(&self) -> Result<&EngineLink, McpError> {
+    async fn engine_link(&self, is_stateless: bool) -> Result<&EngineLink, McpError> {
         match &self.session.engine {
             SessionEngine::Connected(link) => Ok(link),
-            SessionEngine::Lazy { connector, link } => link
-                .get_or_try_init(|| connector.connect())
-                .await
-                .map_err(|err| McpError::internal_error(err.to_string(), None)),
+            SessionEngine::Lazy {
+                connector,
+                link,
+                stateless_link,
+            } => {
+                let target = if is_stateless && let Some(shared) = stateless_link.as_deref() {
+                    shared
+                } else {
+                    link
+                };
+                target
+                    .get_or_try_init(|| connector.connect())
+                    .await
+                    .map_err(|err| McpError::internal_error(err.to_string(), None))
+            }
         }
     }
 }
@@ -190,7 +232,7 @@ impl ServerHandler for McpServer {
             Some(result) => Ok(ReadResourceResponse::from(result)),
             None => Err(McpError::resource_not_found(
                 format!("unknown resource `{}`", request.uri),
-                None,
+                Some(serde_json::json!({ "uri": request.uri })),
             )),
         };
         std::future::ready(outcome)
@@ -279,7 +321,11 @@ impl ServerHandler for McpServer {
             None => (None, None),
         };
 
-        let engine = self.engine_link().await?;
+        let is_stateless = context
+            .meta
+            .protocol_version()
+            .is_some_and(|v| v.as_str() >= ProtocolVersion::V_2026_07_28.as_str());
+        let engine = self.engine_link(is_stateless).await?;
         let arguments = request.arguments.unwrap_or_default();
         let outcome = engine
             .call(

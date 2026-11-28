@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, UNIX_EPOCH};
 
 use goodfetch_engine::clock::Clock;
+use goodfetch_engine::hostile_input::{HeaderValueInvalid, check_header_value};
 use goodfetch_engine::http_client::WholeFailure;
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
 use goodfetch_engine::retry_after;
@@ -53,6 +54,11 @@ pub struct WebhookConfig {
     pub max_batch_bytes: usize,
     /// Base URL for constructing `fetch_url` in `Thin` payloads.
     pub fetch_base_url: String,
+    /// Additional HTTP headers sent on each delivery when driving
+    /// [`WebhookSink`] through the Rust library API (mirroring
+    /// `Signer::headers`), validated against CR, LF, NUL and HTTP header
+    /// syntax before construction (ADR 0067).
+    pub headers: Vec<(String, String)>,
 }
 
 impl Default for WebhookConfig {
@@ -61,6 +67,7 @@ impl Default for WebhookConfig {
             payload: WebhookPayload::Batch,
             max_batch_bytes: DEFAULT_MAX_BATCH_BYTES,
             fetch_base_url: DEFAULT_FETCH_BASE.to_owned(),
+            headers: Vec::new(),
         }
     }
 }
@@ -72,6 +79,12 @@ pub enum WebhookError {
     /// The webhook destination URL is unusable (missing host or unsupported scheme).
     #[error("a webhook Sink destination must be an http or https URL naming a host")]
     UrlUnusable,
+    /// A configured webhook header name or value holds a CR, an LF or a NUL (ADR 0067).
+    #[error("webhook header `{}` holds a CR, an LF or a NUL", .0.name)]
+    HeaderInvalid(HeaderValueInvalid),
+    /// A configured webhook header name or value is not valid HTTP header syntax.
+    #[error("webhook header `{0}` is not valid HTTP header syntax")]
+    HeaderSyntax(String),
     /// A delivery failure already classified for the driver.
     #[error("{0}")]
     Delivery(Failure),
@@ -137,7 +150,8 @@ impl WebhookSink {
     /// # Errors
     ///
     /// [`WebhookError::UrlUnusable`] when `url` is not `http`/`https` or has
-    /// no host.
+    /// no host, or [`WebhookError::HeaderInvalid`] when any configured header
+    /// name or value holds a CR, an LF or a NUL (ADR 0067).
     pub fn new(
         sink_name: impl Into<String>,
         url: Url,
@@ -150,6 +164,14 @@ impl WebhookSink {
             return Err(WebhookError::UrlUnusable);
         }
         let uri = Uri::try_from(url.as_str()).map_err(|_| WebhookError::UrlUnusable)?;
+        for (name, value) in &config.headers {
+            check_header_value(name, name).map_err(WebhookError::HeaderInvalid)?;
+            check_header_value(name, value).map_err(WebhookError::HeaderInvalid)?;
+            hyper::header::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| WebhookError::HeaderSyntax(name.clone()))?;
+            hyper::header::HeaderValue::from_str(value)
+                .map_err(|_| WebhookError::HeaderSyntax(name.clone()))?;
+        }
         config.max_batch_bytes = config.max_batch_bytes.max(1);
         Ok(Self {
             sink_name: sink_name.into(),
@@ -254,6 +276,11 @@ impl WebhookSink {
             .map_or(0, |since| {
                 i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
             });
+        let mut configured = Vec::with_capacity(1 + self.config.headers.len());
+        configured.push(("content-type", "application/json"));
+        for (name, value) in &self.config.headers {
+            configured.push((name.as_str(), value.as_str()));
+        }
         let headers = self
             .signer
             .headers(
@@ -262,10 +289,10 @@ impl WebhookSink {
                     timestamp,
                     body: &body,
                 },
-                &[("content-type", "application/json")],
+                &configured,
             )
             .expect(
-                "invariant: sanitized webhook-id is non-empty ASCII without `.`, CR, LF or NUL",
+                "invariant: configured headers were validated and sanitized webhook-id is non-empty ASCII without `.`, CR, LF or NUL",
             );
         headers
             .iter()
@@ -357,6 +384,15 @@ impl Primitives for WebhookSink {
     type Error = WebhookError;
 
     fn probe(&mut self, _run: &RunCopy) -> Result<Probe, WebhookError> {
+        if let Err(refused) = self.endpoint.judge(&self.url) {
+            return Err(WebhookError::Delivery(
+                Failure::new(
+                    FailureKind::Permanent,
+                    "webhook destination endpoint refused by egress policy",
+                )
+                .with_egress_rule(refused.rule),
+            ));
+        }
         Ok(Probe {
             class: GuaranteeClass::AtLeastOnce,
             delivered: BTreeMap::new(),
@@ -381,7 +417,11 @@ impl Primitives for WebhookSink {
     fn map_failure(&self, error: WebhookError) -> Failure {
         match error {
             WebhookError::Delivery(failure) => failure,
-            WebhookError::UrlUnusable => Failure::new(FailureKind::Permanent, error.to_string()),
+            WebhookError::UrlUnusable
+            | WebhookError::HeaderInvalid(_)
+            | WebhookError::HeaderSyntax(_) => {
+                Failure::new(FailureKind::Permanent, error.to_string())
+            }
             WebhookError::RecordTooLarge(_) => {
                 Failure::new(FailureKind::RejectedRecords, error.to_string())
             }
@@ -432,7 +472,10 @@ fn classify_response(response: &hyper::Response<Bytes>, clock: Clock) -> Result<
 
 fn classify_endpoint_failure(failure: &WholeFailure) -> Failure {
     match failure {
-        WholeFailure::Refused(_) => Failure::new(FailureKind::Permanent, format!("{failure:?}")),
+        WholeFailure::Refused(refused) => {
+            Failure::new(FailureKind::Permanent, format!("{failure:?}"))
+                .with_egress_rule(refused.rule)
+        }
         WholeFailure::CertificateInvalid(_)
         | WholeFailure::ClientCertificate(_)
         | WholeFailure::Network => Failure::new(FailureKind::Transient, format!("{failure:?}")),

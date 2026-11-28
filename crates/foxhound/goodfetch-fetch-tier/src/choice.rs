@@ -14,8 +14,10 @@
 use std::collections::BTreeMap;
 
 use encoding_rs::Encoding;
+use goodfetch_engine::settings::Values;
 use goodfetch_engine::{CallError, named};
 use goodfetch_extractor::BuiltIn;
+use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::foxhound::continuous::{
     LastmodHint, REVISIT_CHANGE_CHECK, REVISIT_CHANGE_CHECK_VALUES, REVISIT_GONE_AFTER,
     REVISIT_ON_ERROR, REVISIT_ON_UNCHANGED, REVISIT_ON_UNCHANGED_VALUES, REVISIT_POLICY,
@@ -31,12 +33,13 @@ use goodfetch_protocol::foxhound::fetch::{
     FETCH_KEPT_RESPONSES_URLS, FETCH_TIER, FETCH_TIER_RACE, FETCH_TIERS, FetchTier,
     HTTP_FROM_VALUES,
 };
-use goodfetch_protocol::foxhound::frontier::CRAWL_KEEP_URL_FRAGMENT;
+use goodfetch_protocol::foxhound::frontier::{CRAWL_KEEP_URL_FRAGMENT, CRAWL_TRAP_LINKS_AVOID};
 use goodfetch_protocol::page::{CONTENT_EXTRACTOR, CONTENT_EXTRACTORS};
+use goodfetch_protocol::secrets::placeholders::{BoundPlaceholder, SECRETS_PLACEHOLDERS};
 use goodfetch_protocol::setting_scopes::LABEL_SETTINGS;
 use goodfetch_protocol::settings::page_check::PageCheck;
 use goodfetch_protocol::settings::{
-    SESSION_PAGE_CHECK, SESSION_SOURCE, SETTING_INVALID, SETTING_NOT_APPLICABLE,
+    RunOrigin, SESSION_PAGE_CHECK, SESSION_SOURCE, SETTING_INVALID, SETTING_NOT_APPLICABLE,
     SettingInvalidDetails, SettingNotApplicableDetails, SettingsLayer, TIMEOUT_HOOK,
 };
 use serde_json::{Map, Value, json};
@@ -68,6 +71,7 @@ pub struct LabelSettings {
     content_types: BTreeMap<String, ContentTypes>,
     page_checks: BTreeMap<String, PageCheck>,
     fragments: BTreeMap<String, bool>,
+    avoid_trap_links: BTreeMap<String, bool>,
     kept_responses: BTreeMap<String, bool>,
     extractors: BTreeMap<String, BuiltIn>,
     hook_timeouts: BTreeMap<String, u64>,
@@ -83,6 +87,7 @@ pub struct LabelSettings {
     revisit_site_hints_changefreq: BTreeMap<String, bool>,
     revisit_site_hints_priority: BTreeMap<String, bool>,
     revisit_site_hints_lastmod: BTreeMap<String, LastmodHint>,
+    secret_placeholders: BTreeMap<String, Value>,
 }
 
 /// How a request's tier is chosen.
@@ -181,6 +186,7 @@ impl LabelSettings {
             content_types: BTreeMap::new(),
             page_checks: BTreeMap::new(),
             fragments: BTreeMap::new(),
+            avoid_trap_links: BTreeMap::new(),
             kept_responses: BTreeMap::new(),
             extractors: BTreeMap::new(),
             hook_timeouts: BTreeMap::new(),
@@ -196,6 +202,7 @@ impl LabelSettings {
             revisit_site_hints_changefreq: BTreeMap::new(),
             revisit_site_hints_priority: BTreeMap::new(),
             revisit_site_hints_lastmod: BTreeMap::new(),
+            secret_placeholders: BTreeMap::new(),
         };
         for (name, declaration) in labels {
             let mut keys = Vec::new();
@@ -234,31 +241,25 @@ impl LabelSettings {
         } else if key == CRAWL_KEEP_URL_FRAGMENT.name {
             self.fragments
                 .insert(name.to_owned(), boolean(name, &key, value)?);
+        } else if key == CRAWL_TRAP_LINKS_AVOID.name {
+            self.avoid_trap_links
+                .insert(name.to_owned(), boolean(name, &key, value)?);
         } else if key == FETCH_KEPT_RESPONSES_URLS.name {
-            let Some(patterns) = value
-                .as_array()
-                .filter(|patterns| patterns.iter().all(Value::is_string))
-            else {
-                return Err(invalid(name, &key, value, "is no list of URL patterns"));
-            };
             self.kept_responses
-                .insert(name.to_owned(), !patterns.is_empty());
+                .insert(name.to_owned(), kept_responses_of(name, &key, value)?);
         } else if key == CONTENT_EXTRACTOR.name {
-            let Some(extractor) = value.as_str().and_then(BuiltIn::named) else {
-                return Err(invalid(
-                    name,
-                    &key,
-                    value,
-                    &format!("is none of {}", CONTENT_EXTRACTORS.join(", ")),
-                ));
-            };
-            self.extractors.insert(name.to_owned(), extractor);
+            self.extractors
+                .insert(name.to_owned(), extractor_of(name, &key, value)?);
         } else if key == TIMEOUT_HOOK.name {
             self.hook_timeouts
                 .insert(name.to_owned(), millis(name, &key, value)?);
         } else if key == CRAWL_RETRY_HANDLER_FAILED.name {
             self.retries_handler_failed
                 .insert(name.to_owned(), boolean(name, &key, value)?);
+        } else if key == SECRETS_PLACEHOLDERS.name {
+            let placeholders = secret_placeholders_of(name, value)?;
+            self.secret_placeholders
+                .insert(name.to_owned(), placeholders);
         } else if self.apply_revisit_key(name, &key, value)? {
             // Handled by `apply_revisit_key`.
         } else if key == SESSION_SOURCE.name || key.starts_with(SESSION_SOURCE_KEYS) {
@@ -493,6 +494,13 @@ impl LabelSettings {
         self.fragments.get(label).copied()
     }
 
+    /// Each declared Label that sets `crawl.trap_links.avoid`, with its value.
+    pub fn avoid_trap_links(&self) -> impl Iterator<Item = (&str, bool)> {
+        self.avoid_trap_links
+            .iter()
+            .map(|(name, avoids)| (name.as_str(), *avoids))
+    }
+
     /// Whether the Label `label` sets `fetch.kept_responses.urls`, and to
     /// a list that keeps any: `None` when it leaves it to the Run.
     pub fn keeps_responses(&self, label: &str) -> Option<bool> {
@@ -548,6 +556,27 @@ impl LabelSettings {
             SetTier::Forced(tier) => Some((name.as_str(), *tier)),
             SetTier::Unset | SetTier::Auto => None,
         })
+    }
+
+    /// The Session-applicable settings (such as `secrets.placeholders`) that
+    /// the Label `label` declares over its Run's settings (ADRs 0092 and 0093).
+    pub fn session_values(&self, label: &str) -> Values {
+        let Some(placeholders) = self.secret_placeholders.get(label) else {
+            return Values::default();
+        };
+        let mut table = Map::new();
+        table.insert(SECRETS_PLACEHOLDERS.name.to_owned(), placeholders.clone());
+        Values::read(SettingsLayer::Run, &table, Product::Foxhound)
+            .expect("invariant: Label `secrets.placeholders` was validated by `LabelSettings::of`")
+            .from_origin(RunOrigin::Settings)
+    }
+
+    /// Every declared Label that sets Session-applicable settings, with those
+    /// settings ready to layer over the Run's resolved settings.
+    pub fn labels_with_session_values(&self) -> impl Iterator<Item = (&str, Values)> + '_ {
+        self.secret_placeholders
+            .keys()
+            .map(|name| (name.as_str(), self.session_values(name)))
     }
 
     /// How the tier of a request of `label` is chosen, the Run's own
@@ -734,15 +763,48 @@ fn flatten(prefix: &str, settings: &Map<String, Value>, keys: &mut Vec<(String, 
             format!("{prefix}.{name}")
         };
         match value {
-            // A Page check and a Revisit policy are each one setting's value, read whole.
+            // A Page check, a Revisit policy and Secret placeholders are each one setting's value, read whole.
             Value::Object(nested)
-                if key != SESSION_PAGE_CHECK.name && key != REVISIT_POLICY.name =>
+                if key != SESSION_PAGE_CHECK.name
+                    && key != REVISIT_POLICY.name
+                    && key != SECRETS_PLACEHOLDERS.name =>
             {
                 flatten(&key, nested, keys);
             }
             leaf => keys.push((key, leaf.clone())),
         }
     }
+}
+
+/// Validates `value` as a Label's `secrets.placeholders` table without ever
+/// quoting a raw value in any error message (ADR 0092).
+fn secret_placeholders_of(name: &str, value: &Value) -> Result<Value, CallError> {
+    let invalid_placeholder = |reason: String| {
+        CallError::new(
+            &SETTING_INVALID,
+            format!(
+                "The Label `{name}` sets `{}` to an invalid binding: {reason}.",
+                named::setting(SECRETS_PLACEHOLDERS.name)
+            ),
+            &SettingInvalidDetails {
+                key: SECRETS_PLACEHOLDERS.name.to_owned(),
+                layer: Some(SettingsLayer::Run),
+                reason,
+                limit: None,
+                fix: None,
+            },
+        )
+    };
+    let Some(table) = value.as_object() else {
+        return Err(invalid_placeholder(
+            "expected a table of placeholder bindings".to_owned(),
+        ));
+    };
+    for (placeholder, binding) in table {
+        BoundPlaceholder::read(binding)
+            .map_err(|reason| invalid_placeholder(format!("`{placeholder}`: {reason}")))?;
+    }
+    Ok(value.clone())
 }
 
 /// The Page check `value` the Label `name` sets, `None` for `null`.
@@ -886,6 +948,27 @@ pub(crate) fn undeclared(tier: FetchTier, forced: &Forced, url: &str) -> CallErr
             fix: "`fetch.encoding` set to the document's encoding, or `fetch.tier: auto` or `fetch.tier: browser`".to_owned(),
         },
     )
+}
+
+fn kept_responses_of(label: &str, key: &str, value: &Value) -> Result<bool, CallError> {
+    let Some(patterns) = value
+        .as_array()
+        .filter(|patterns| patterns.iter().all(Value::is_string))
+    else {
+        return Err(invalid(label, key, value, "is no list of URL patterns"));
+    };
+    Ok(!patterns.is_empty())
+}
+
+fn extractor_of(label: &str, key: &str, value: &Value) -> Result<BuiltIn, CallError> {
+    value.as_str().and_then(BuiltIn::named).ok_or_else(|| {
+        invalid(
+            label,
+            key,
+            value,
+            &format!("is none of {}", CONTENT_EXTRACTORS.join(", ")),
+        )
+    })
 }
 
 #[cfg(test)]

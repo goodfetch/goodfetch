@@ -3187,6 +3187,7 @@ dependencies = [
  "potential_utf",
  "primeorder",
  "proc-macro2",
+ "proptest",
  "psl",
  "quick-xml 0.41.0",
  "quote",
@@ -3502,6 +3503,7 @@ dependencies = [
  "rusqlite",
  "schemars",
  "scraper",
+ "secrecy",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -3612,6 +3614,25 @@ dependencies = [
  "tracing",
  "url",
  "webpki-roots",
+]
+
+[[package]]
+name = "goodfetch-mcp-fixture-server"
+version = "0.0.0"
+dependencies = [
+ "clap",
+ "goodfetch-dev-workspace-hack",
+ "goodfetch-mcp",
+ "goodfetch-runtime",
+ "goodfetch-workspace-hack",
+ "rmcp",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -3912,6 +3933,7 @@ dependencies = [
  "goodfetch-engine",
  "goodfetch-protocol",
  "goodfetch-workspace-hack",
+ "proptest",
  "rstest",
  "rusqlite",
  "serde_json",

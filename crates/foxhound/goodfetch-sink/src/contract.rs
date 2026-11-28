@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use goodfetch_engine::mask::{Masks, Scope};
 use goodfetch_engine::retry_after::{self, RetryAfter};
+use goodfetch_protocol::egress::EgressRule;
 use serde_json::Value;
 
 /// One copy of a Run: the Run, and the run epoch its lease gave this copy
@@ -170,6 +171,7 @@ pub struct Failure {
     retry_after: Option<Duration>,
     rate_limited: bool,
     timed_out: bool,
+    egress_rule: Option<EgressRule>,
     text: PartyText,
 }
 
@@ -202,6 +204,7 @@ impl Failure {
             retry_after: None,
             rate_limited: kind == FailureKind::QuotaExhausted,
             timed_out: false,
+            egress_rule: None,
             text: PartyText(text.into()),
         }
     }
@@ -216,11 +219,20 @@ impl Failure {
             retry_after: None,
             rate_limited: false,
             timed_out: true,
+            egress_rule: None,
             text: PartyText(format!(
                 "Sink write exceeded `timeout.sink_write` ({} ms): deadline_exceeded",
                 timeout.as_millis()
             )),
         }
+    }
+
+    /// Attaches the egress policy rule that refused the Sink's destination
+    /// before any connection (ADR 0017).
+    #[must_use]
+    pub fn with_egress_rule(mut self, rule: EgressRule) -> Self {
+        self.egress_rule = Some(rule);
+        self
     }
 
     /// Attaches a `Retry-After` wait asked by the destination (ADR 0026).
@@ -307,6 +319,13 @@ impl Failure {
     #[must_use]
     pub fn is_timeout(&self) -> bool {
         self.timed_out
+    }
+
+    /// The egress policy rule that refused the Sink's destination before any
+    /// connection, when the failure came from the egress gate (ADR 0017).
+    #[must_use]
+    pub fn egress_rule(&self) -> Option<EgressRule> {
+        self.egress_rule
     }
 
     /// The destination's text, masked at [`Scope::Kept`] for a dead-letter

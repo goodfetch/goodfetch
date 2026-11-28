@@ -218,6 +218,13 @@ pub struct HandOver {
     /// Conditional request validators for a Continuous crawl revisit (ADR 0139);
     /// `None` on batch crawls, first visits, and non-conditional revisits.
     pub conditional_revisit: Option<ConditionalRevisit>,
+    /// The Label-scoped Session settings (such as `secrets.placeholders`,
+    /// ADRs 0092 and 0093) its crawl request's Label declares over the Run's.
+    pub label_settings: goodfetch_engine::settings::Values,
+    /// Secret placeholder headers returned by the attempt's `before_request`
+    /// Hooks (ADRs 0092 and 0104), bound and checked at every hop.
+    pub secret_headers:
+        std::collections::BTreeMap<String, goodfetch_protocol::page::request::SecretHeader>,
 }
 
 /// A redirect hop of a crawl request, as the actor that owns its crawl's
@@ -386,6 +393,22 @@ impl HandOver {
     /// The attempt's Run.
     pub(crate) fn run(&self) -> &Arc<BrowserRun> {
         &self.of_run.run
+    }
+
+    /// A copy of this hand-over carrying `secret_headers` from the attempt's
+    /// `before_request` Hooks (ADRs 0092 and 0104).
+    #[must_use]
+    pub fn with_secret_headers(
+        &self,
+        secret_headers: std::collections::BTreeMap<
+            String,
+            goodfetch_protocol::page::request::SecretHeader,
+        >,
+    ) -> Self {
+        Self {
+            secret_headers,
+            ..self.clone()
+        }
     }
 
     /// Fetches `location`, a robots.txt or an AI-use signal file, with

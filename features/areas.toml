@@ -856,6 +856,12 @@ number = 6
 kind = "setting"
 prefix = "session.pool."
 
+# Area 8's proxy-tier escalation (#600, ADR 0021): its `escalation.*` keys.
+[[area]]
+number = 8
+kind = "setting"
+prefix = "escalation."
+
 # The Response cache (spec #580, #793, #798, ADR 0046): its settings, the
 # refusal of a `replay` the Operator policy does not allow, its format, and
 # its upkeep's `cache.*` operations with their commands.
@@ -971,6 +977,13 @@ prefix = "extraction."
 number = 6
 kind = "setting"
 prefix = "crawl.keep_url_fragment"
+
+# Area 8, Stealth and Challenge solving, Foxhound: trap-link avoidance
+# (ADRs 0023 and 0035, #1157).
+[[area]]
+number = 8
+kind = "setting"
+prefix = "crawl.trap_links."
 
 # The Frontier's learning from the crawl's pages, switchable (ADR 0138).
 [[area]]

@@ -13,11 +13,15 @@
 //! those providers, each with its translation point (ADR 0127) reading the
 //! provider's failures into a [`failure::ProviderFailure`].
 
-pub(crate) mod apify;
-pub(crate) mod bright_data;
-pub(crate) mod failure;
-pub(crate) mod list;
-pub(crate) mod oxylabs;
+mod apify;
+mod bright_data;
+mod failure;
+mod list;
+mod oxylabs;
+
+pub(crate) use failure::ProviderAnswer;
+
+use failure::ProviderFailure;
 
 use std::time::Duration;
 
@@ -44,30 +48,44 @@ const GB: u128 = 1_000_000_000;
 
 /// One proxy a provider offers: the kinds and countries it serves.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Endpoint {
+struct Endpoint {
     /// The proxy.
-    pub(crate) server: ProxyServer,
+    server: ProxyServer,
     /// The proxy kinds it serves, the first its default.
-    pub(crate) kinds: Vec<ProxyKind>,
+    kinds: Vec<ProxyKind>,
     /// The countries its exits are in; none when it serves any.
-    pub(crate) countries: Option<Vec<CountryCode>>,
+    countries: Option<Vec<CountryCode>>,
     /// The longest a Session's exit through it stays the same; none when
     /// it never changes, as a `list` server's.
-    pub(crate) longest_lifetime: Option<Duration>,
+    longest_lifetime: Option<Duration>,
+}
+
+impl Endpoint {
+    /// Whether this endpoint serves `country` (always true when no country
+    /// was requested, or when the endpoint serves any country).
+    fn matches_country(&self, country: Option<&CountryCode>) -> bool {
+        match country {
+            None => true,
+            Some(country) => self
+                .countries
+                .as_ref()
+                .is_none_or(|countries| countries.contains(country)),
+        }
+    }
 }
 
 /// What a provider offers.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Offer {
+struct Offer {
     /// Its proxies, the first's first kind the provider's default.
-    pub(crate) endpoints: Vec<Endpoint>,
+    endpoints: Vec<Endpoint>,
 }
 
 /// The name a provider's sticky session takes for the Session `session`:
 /// the first 16 hex digits of its SHA-256, which every provider's session
 /// syntax takes (letters and digits, no `-`, at most 50 characters) and
 /// which names no Run to the provider.
-pub(crate) fn sticky_session(session: &str) -> String {
+fn sticky_session(session: &str) -> String {
     let digest = Sha256::digest(session.as_bytes());
     HEXLOWER.encode(&digest[..8])
 }
@@ -75,7 +93,7 @@ pub(crate) fn sticky_session(session: &str) -> String {
 /// The endpoints of a hosted provider: its one proxy, `configuration`'s
 /// `endpoint` or else `public`, serving each of `kinds` with its longest
 /// sticky lifetime, in any country.
-pub(crate) fn hosted(
+fn hosted(
     configuration: &ProxyProviderConfiguration,
     public: &str,
     kinds: &[(ProxyKind, Duration)],
@@ -102,7 +120,7 @@ pub(crate) fn hosted(
 /// # Errors
 ///
 /// What is missing, for `setting_invalid`.
-pub(crate) fn account(
+fn account(
     configuration: &ProxyProviderConfiguration,
     name: &str,
     what: &str,
@@ -116,20 +134,20 @@ pub(crate) fn account(
 
 /// What a provider's sticky username names for one Session.
 #[derive(Clone, Debug)]
-pub(crate) struct Sticky<'a> {
+struct Sticky<'a> {
     /// The Session's ID, which names its sticky session.
-    pub(crate) session: &'a str,
+    session: &'a str,
     /// Its proxy kind.
-    pub(crate) kind: ProxyKind,
+    kind: ProxyKind,
     /// Its exit's country, if one was asked for.
-    pub(crate) country: Option<&'a CountryCode>,
+    country: Option<&'a CountryCode>,
     /// Its sticky lifetime in the provider's spelling, if the exit can
     /// change.
-    pub(crate) lifetime: Option<String>,
+    lifetime: Option<String>,
 }
 
 /// A Proxy provider's two primitives (ADR 0129), beside its offer.
-pub(crate) trait ProxyProvider: Send + Sync {
+trait ProxyProvider: Send + Sync {
     /// What it offers.
     fn offer(&self) -> &Offer;
 
@@ -190,21 +208,132 @@ pub(crate) enum Refusal {
     Unpriced { provider: String, currency: String },
 }
 
+/// A hosted provider adapter's translation point (ADR 0127): its reading of
+/// its provider's own failed answer.
+type Translation = fn(&ProviderAnswer) -> ProviderFailure;
+
+/// Why a built-in Proxy provider's driver could not open from its
+/// configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OpenError {
+    /// `proxy.provider` names no built-in provider.
+    UnknownProvider,
+    /// `proxy.providers.<name>.zones` was set on a provider other than
+    /// `bright_data`.
+    ZonesNotSupported,
+    /// A hosted adapter's account configuration is missing or invalid.
+    Account(String),
+}
+
+/// What a hosted provider's translation of a failed answer produces for a
+/// Session: either `proxy_provider_unavailable` or `proxy_auth_failed`.
+pub(crate) enum TranslatedFailure {
+    /// `proxy_provider_unavailable` with provider details.
+    Unavailable(CallError),
+    /// The provider refused the account's credentials (`proxy_auth_failed`).
+    BadCredentials,
+}
+
 /// The driver of one Proxy provider, whichever source fills its
-/// primitives: the trait object stays inside it (STYLE.md; the deep
-/// review's 599-11).
+/// primitives: the trait object and hostedness stay inside it (STYLE.md;
+/// the deep review's 599-11).
 pub(crate) struct ProxyDriver {
     name: String,
     provider: Box<dyn ProxyProvider>,
+    translation: Option<Translation>,
 }
 
 impl ProxyDriver {
-    /// The driver of `provider`, named `name`.
-    pub(crate) fn new(name: &str, provider: impl ProxyProvider + 'static) -> Self {
+    /// The driver of `provider`, named `name`, with its failure translation
+    /// when hosted.
+    fn new(
+        name: &str,
+        provider: impl ProxyProvider + 'static,
+        translation: Option<Translation>,
+    ) -> Self {
         Self {
             name: name.to_owned(),
             provider: Box::new(provider),
+            translation,
         }
+    }
+
+    /// Opens the built-in Proxy provider named `name` with `configuration`.
+    ///
+    /// # Errors
+    ///
+    /// [`OpenError`] when `name` names no built-in provider, `zones` is set
+    /// beside a provider other than `bright_data`, or a hosted adapter's
+    /// account configuration is missing.
+    pub(crate) fn open(
+        name: &str,
+        configuration: &ProxyProviderConfiguration,
+    ) -> Result<Self, OpenError> {
+        if name != bright_data::NAME && !configuration.zones.is_empty() {
+            return Err(OpenError::ZonesNotSupported);
+        }
+        Ok(match name {
+            list::NAME => Self::new(name, list::List::new(configuration), None),
+            bright_data::NAME => Self::new(
+                name,
+                bright_data::BrightData::new(configuration).map_err(OpenError::Account)?,
+                Some(bright_data::failure),
+            ),
+            oxylabs::NAME => Self::new(
+                name,
+                oxylabs::Oxylabs::new(configuration).map_err(OpenError::Account)?,
+                Some(oxylabs::failure),
+            ),
+            apify::NAME => Self::new(name, apify::Apify::new(configuration), Some(apify::failure)),
+            _ => return Err(OpenError::UnknownProvider),
+        })
+    }
+
+    /// Whether this driver backs a hosted provider (as opposed to `list`).
+    pub(crate) fn is_hosted(&self) -> bool {
+        self.translation.is_some()
+    }
+
+    /// Whether this provider takes per-kind `zones` in its configuration.
+    pub(crate) fn supports_zones(&self) -> bool {
+        self.name == bright_data::NAME
+    }
+
+    /// Translates `answer`, a hosted provider's own refusal of a request
+    /// through `proxy` to `url`, into its Session error; `None` for `list`.
+    pub(crate) fn translate_failure(
+        &self,
+        answer: &ProviderAnswer,
+        proxy: &ProxyServer,
+        url: Option<&str>,
+    ) -> Option<TranslatedFailure> {
+        let translation = self.translation?;
+        let failure = translation(answer);
+        Some(match failure.unavailable(&self.name, proxy, url) {
+            Some(error) => TranslatedFailure::Unavailable(error),
+            None => TranslatedFailure::BadCredentials,
+        })
+    }
+
+    /// The distinct proxy kinds this provider offers matching `country` (when
+    /// set), cheapest first, with whether each kind has more than one matching
+    /// exit (and can therefore rotate within the provider when no costlier
+    /// kind is left; ADR 0021).
+    pub(crate) fn offered_kinds(&self, country: Option<&CountryCode>) -> Vec<(ProxyKind, bool)> {
+        let hosted = self.is_hosted();
+        let endpoints = &self.provider.offer().endpoints;
+        ProxyKind::ALL
+            .into_iter()
+            .filter_map(|kind| {
+                let count = endpoints
+                    .iter()
+                    .filter(|endpoint| {
+                        endpoint.kinds.contains(&kind) && endpoint.matches_country(country)
+                    })
+                    .count();
+                (count > 0).then_some((kind, hosted || count > 1))
+            })
+            .collect()
     }
 
     /// The proxy of the Session `session`, the `ordinal`-th of its Run, as
@@ -250,19 +379,11 @@ impl ProxyDriver {
                 offered,
             });
         }
-        let serving: Vec<&Endpoint> = match &wanted.country {
-            None => of_kind.clone(),
-            Some(country) => of_kind
-                .iter()
-                .copied()
-                .filter(|endpoint| {
-                    endpoint
-                        .countries
-                        .as_ref()
-                        .is_none_or(|countries| countries.contains(country))
-                })
-                .collect(),
-        };
+        let serving: Vec<&Endpoint> = of_kind
+            .iter()
+            .copied()
+            .filter(|endpoint| endpoint.matches_country(wanted.country.as_ref()))
+            .collect();
         let Some(count) = u64::try_from(serving.len()).ok().filter(|count| *count > 0) else {
             let mut offered: Vec<CountryCode> = of_kind
                 .iter()

@@ -716,6 +716,7 @@ pub(super) async fn attempt(
         Mutex::new(None),
         Mutex::new(Vec::new()),
     );
+    let before_request = Mutex::new(None);
     let (moved, refused, escalated) = (OnceLock::new(), OnceLock::new(), OnceLock::new());
     let on = On {
         permit: tiering.permit.as_ref(),
@@ -723,6 +724,7 @@ pub(super) async fn attempt(
         revisit_meta: &revisit_meta,
         discovered_feeds: &discovered_feeds,
         document: &document,
+        before_request: &before_request,
         escalated_to: &escalated,
         sent_at: &sent_at,
         moved: &moved,
@@ -926,6 +928,9 @@ struct On<'a> {
     /// that fetched it met it, which its domain's Politeness reads (the
     /// `backoff_classes` rule).
     document: &'a Mutex<Option<Document>>,
+    /// Plain headers and Secret placeholder headers accumulated by the
+    /// attempt's `before_request` Hooks (ADRs 0092 and 0104).
+    before_request: &'a Mutex<Option<hook_call::BeforeRequestChanges>>,
     /// When its handler request last went out ([`Attempt::handed_at`]).
     sent_at: &'a Mutex<Option<SystemTime>>,
     /// Whether a Challenge met on a tier short of the browser moved the
@@ -1029,6 +1034,16 @@ impl On<'_> {
         }
     }
 
+    pub(super) fn hook_target(&self) -> hook_call::HookTarget<'_> {
+        hook_call::HookTarget {
+            run: self.run,
+            context: self.context,
+            leased: self.leased,
+            lease: self.lease,
+            hooks: self.hooks,
+        }
+    }
+
     /// The attempt through the Hooks in code of each of `stages` in turn
     /// ([`hook_call::ended_in_stage`]): `None` once every call returned,
     /// else how the first that did not ended the attempt. Stages before a
@@ -1036,14 +1051,53 @@ impl On<'_> {
     /// ([`On::permitted`]).
     async fn ended_in(&self, stages: &[CrawlHookStage]) -> Option<Answer> {
         for stage in stages {
-            if let Some(ended) = hook_call::ended_in_stage(self, stage).await {
-                return Some(ended);
+            if *stage == CrawlHookStage::BeforeRequest {
+                match hook_call::before_request(self.hook_target()).await {
+                    Ok(Some(changes)) => *self.before_request.lock().await = Some(changes),
+                    Ok(None) => {}
+                    Err(ended) => return Some(ended),
+                }
+            } else {
+                let before = self.before_request.lock().await.clone();
+                if let Some(ended) =
+                    hook_call::ended_in_stage(self.hook_target(), before, stage).await
+                {
+                    return Some(ended);
+                }
             }
         }
         if stages.contains(&CrawlHookStage::BeforeRequest) {
             return self.permitted().await;
         }
         None
+    }
+
+    /// The crawl request and hand-over with any `before_request` Hook plain
+    /// headers and Secret-placeholder `secret_headers` applied (never
+    /// resolved values); borrows the leased request without cloning when no
+    /// `before_request` Hook ran.
+    pub(super) async fn effective_request(
+        &self,
+        hand_over: &Arc<HandOver>,
+    ) -> (
+        std::borrow::Cow<'_, goodfetch_protocol::foxhound::crawl::CrawlRequest>,
+        Arc<HandOver>,
+    ) {
+        let guard = self.before_request.lock().await;
+        let Some(changes) = guard.as_ref() else {
+            return (
+                std::borrow::Cow::Borrowed(&self.leased.crawl_request),
+                Arc::clone(hand_over),
+            );
+        };
+        let mut request = self.leased.crawl_request.clone();
+        request.headers = changes.headers.clone();
+        let hand_over = if changes.secret_headers.is_empty() {
+            Arc::clone(hand_over)
+        } else {
+            Arc::new(hand_over.with_secret_headers(changes.secret_headers.clone()))
+        };
+        (std::borrow::Cow::Owned(request), hand_over)
     }
 
     /// The attempt's handler request `params`, once its page-ready Hooks
@@ -1125,6 +1179,11 @@ impl On<'_> {
         };
         // Its page needs a browser-page place, which it waits for before
         // its Session is drawn, so the draw may open one for it (#2178).
+        self.in_flight.lock().await.session_open_began(
+            self.run,
+            &self.leased.crawl_request.id,
+            &self.leased.waiting.key,
+        );
         let place = self.run.governor.share().admit(WorkKind::BrowserPage).await;
         // The loop answers from memory, at once: the attempt waits for it
         // whatever its lease, so the Session it draws is always settled.
@@ -1140,6 +1199,10 @@ impl On<'_> {
                 place: HeldPlace::holding(place),
             })
             .await;
+        self.in_flight
+            .lock()
+            .await
+            .session_open_ended(self.run, &self.leased.crawl_request.id);
         let Ok(drawn) = drawn else {
             return Answer::failed(AttemptFailure::named(
                 NAVIGATION_FAILED.name,
@@ -1466,6 +1529,30 @@ impl On<'_> {
         if let Some(ended) = self.ended_in(before_fetch(navigates)).await {
             return Err(ended);
         }
+        // Lightpanda cannot send headers or before_request Hook secret headers;
+        // under `auto` escalate to the browser (or skip a light sample) before
+        // fetching.
+        if choice.tier == FetchTier::LightBrowser && choice.forced.is_none() {
+            let (effective, effective_hand_over) = self.effective_request(hand_over).await;
+            let unsent = light_browser_unsent(&effective).or_else(|| {
+                (!effective_hand_over.secret_headers.is_empty()).then_some("crawl_request.headers")
+            });
+            if let Some(call) = unsent {
+                let message = "Lightpanda cannot send headers added by before_request Hooks.";
+                if matches!(how, Chosen::Sample(_)) {
+                    return Err(Answer::failed(AttemptFailure::named(
+                        goodfetch_protocol::foxhound::fetch::BROWSER_REQUIRED.name,
+                        false,
+                        message.to_owned(),
+                    )));
+                }
+                return Ok(escalated_unhandled(
+                    goodfetch_protocol::foxhound::fetch::BROWSER_REQUIRED.name,
+                    message,
+                    call,
+                ));
+            }
+        }
         let (served, facts) = self
             .document(tiering, http, choice, hand_over)
             .await
@@ -1600,6 +1687,7 @@ impl On<'_> {
                     facts.origin.clone(),
                 )
                 .await;
+                record_block(&run.trace, leased, self.session, &cause).await;
                 return Some(match self.on_block(&cause, choice, how) {
                     Action::MoveToBrowser => Ok(escalated_unhandled(
                         BLOCKED,
@@ -1666,6 +1754,14 @@ impl On<'_> {
             let checks_the_browser = block.checks_the_browser();
             let cause = BlockCause::from(block.cause);
             if checks_the_browser
+                || matches!(
+                    cause,
+                    BlockCause::IpBlock
+                        | BlockCause::RateLimit
+                        | BlockCause::PaymentRequired
+                        | BlockCause::ConsentRequired
+                        | BlockCause::Decoy
+                )
                 || escalation::on_block(&cause, self.met(choice, how)) == Action::Sample
             {
                 return Found::Blocked(cause, error);
@@ -1702,11 +1798,29 @@ impl On<'_> {
             paid: false,
         };
         let tiers = &tiering.tiers;
+        if http.needs_session_open() {
+            self.in_flight.lock().await.session_open_began(
+                run,
+                &leased.crawl_request.id,
+                &leased.waiting.key,
+            );
+            let opened: Result<(), Unserved> = tokio::select! {
+                biased;
+                opened = http.open_session() => opened.map_err(|error| failed(&error).into()),
+                _ = lease.ended() => Err(Answer::LeaseEnded.into()),
+            };
+            self.in_flight
+                .lock()
+                .await
+                .session_open_ended(run, &leased.crawl_request.id);
+            opened?;
+        }
+        let (request, hand_over) = self.effective_request(hand_over).await;
         let fetched = tokio::select! {
             biased;
             document = async {
                 address_check(&run.identity, http, leased).await?;
-                if let Ok(url) = goodfetch_frontier::Url::parse(&leased.crawl_request.url) {
+                if let Ok(url) = goodfetch_frontier::Url::parse(&request.url) {
                     self.site_preferences_judged(Request::CrawlRequest, &url)
                         .await?;
                 }
@@ -1720,16 +1834,16 @@ impl On<'_> {
                         .light(
                             http,
                             &run.browser,
-                            &leased.crawl_request,
+                            &request,
                             choice,
-                            hand_over,
+                            &hand_over,
                             (self.context.engine().home(), &pinned_by),
                         )
                         .await
                         .map_err(Unfollowed::from)
                 } else {
                     tiers
-                        .serve(http, &run.browser, &leased.crawl_request, &requester, choice, hand_over)
+                        .serve(http, &run.browser, &request, &requester, choice, &hand_over)
                         .await
                 };
                 served.map_err(|Unfollowed { stop, redirects }| match stop {
@@ -1913,6 +2027,39 @@ impl On<'_> {
         Ok(())
     }
 
+    /// Opens this attempt's browser Session when it has not opened yet,
+    /// reporting `session` as the domain's waiting reason until it opens
+    /// (spec #600; ADR 0102).
+    async fn ensure_browser_session_open(
+        &self,
+        tiers: &FetchTiers,
+        hand_over: &Arc<HandOver>,
+    ) -> Result<(), Answer> {
+        if tiers
+            .browser_session_open(self.run.identity.id(), self.in_browser)
+            .await
+        {
+            return Ok(());
+        }
+        self.in_flight.lock().await.session_open_began(
+            self.run,
+            &self.leased.crawl_request.id,
+            &self.leased.waiting.key,
+        );
+        let opened = tokio::select! {
+            biased;
+            opened = tiers.open_browser_session(hand_over, self.in_browser, self.context) => {
+                opened.map_err(|error| failed(&error))
+            }
+            _ = self.lease.ended() => Err(Answer::LeaseEnded),
+        };
+        self.in_flight
+            .lock()
+            .await
+            .session_open_ended(self.run, &self.leased.crawl_request.id);
+        opened
+    }
+
     /// [`On::browser`], answering also the encoding the browser read the
     /// request's own document in, its `document.characterSet`; its page's
     /// JSON calls are captured into `capture`, when given.
@@ -1947,14 +2094,18 @@ impl On<'_> {
         if let Some(answer) = self.ended_in(&[CrawlHookStage::BeforeNavigation]).await {
             return ended(answer);
         }
+        let (request, base_hand_over) = self.effective_request(self.hand_over).await;
         let hand_over = match capture {
-            Some(capture) => Arc::new(self.hand_over.capturing(capture.clone())),
-            None => Arc::clone(self.hand_over),
+            Some(capture) => Arc::new(base_hand_over.capturing(capture.clone())),
+            None => base_hand_over,
         };
         let handed_over = tiers.hand_over(Arc::clone(&hand_over));
+        if let Err(answer) = self.ensure_browser_session_open(tiers, &hand_over).await {
+            return ended(answer);
+        }
         let opened = tokio::select! {
             biased;
-            opened = tiers.browser(&hand_over, self.in_browser, &leased.crawl_request, self.context) => {
+            opened = tiers.browser(&hand_over, self.in_browser, &request, self.context) => {
                 opened.map_err(|error| failed(&error))
             }
             _ = lease.ended() => Err(Answer::LeaseEnded),
@@ -2368,6 +2519,32 @@ fn reached_through_trap(leased: &Leased) -> Option<Answer> {
     leased
         .trap_link_suspected
         .then(|| decoy::reached_through_trap(&leased.crawl_request.url))
+}
+
+/// Records a Block cause classified on a crawl request in the Run's
+/// Provenance log, including blocks that trigger Session retirement and
+/// proxy-tier escalation before the request succeeds on its replacement
+/// Session (ADRs 0021, 0023 and 0035; spec #600).
+async fn record_block(
+    trace: &RunTrace,
+    leased: &Leased,
+    session: &ServingSession,
+    cause: &BlockCause,
+) {
+    if !trace.logs_provenance() {
+        return;
+    }
+    let entry = serde_json::json!({
+        "action": "block",
+        "crawl_request_id": leased.crawl_request.id,
+        "url": leased.crawl_request.url,
+        "cause": cause.as_str(),
+        "session": session.id.0,
+        "proxy_tier": session.proxy_tier.as_str(),
+    });
+    if let Err(error) = trace.provenance(entry).await {
+        tracing::warn!(%error, "a block entry of the Run trace cannot be written");
+    }
 }
 
 /// Records in the Run's Provenance the `tier` of `leased`'s attempt and

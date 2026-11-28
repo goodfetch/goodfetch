@@ -5,10 +5,11 @@
 use std::time::Duration;
 
 use goodfetch_engine::clock::Clock;
+use goodfetch_engine::mask::Reach;
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
 use goodfetch_engine::secrets::{Purpose, RunSecrets};
 use goodfetch_engine::tasks::TaskStarter;
-use goodfetch_engine::webhook_signing::{Signer, SigningKey};
+use goodfetch_engine::webhook_signing::{EndpointId, Scheme, Signer, SigningKey};
 use goodfetch_protocol::foxhound::sink::{SINKS, SinkSettings, SinkType, WriteMode};
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::secret_reference::SecretReference;
@@ -326,7 +327,7 @@ impl Destination<'_> {
                 | SinkType::AzureBlob
                 | SinkType::Sftp
                 | SinkType::Ftp),
-            ) => self.open_files_sink(sink_type, &resolved_dest, clock),
+            ) => self.open_files_sink(sink_type, &resolved_dest, clock).await,
             Some(
                 sink_type @ (SinkType::Postgres
                 | SinkType::Supabase
@@ -378,7 +379,8 @@ impl Destination<'_> {
     ) -> Result<BuiltInSink, String> {
         match sink_type {
             SinkType::Postgres | SinkType::Supabase => {
-                self.judge_destination_endpoint(resolved_dest.expose_secret())?;
+                self.judge_destination_endpoint(resolved_dest.expose_secret())
+                    .await?;
                 let table = self
                     .settings
                     .target
@@ -401,7 +403,8 @@ impl Destination<'_> {
                 Ok(BuiltInSink::Postgres(pg))
             }
             SinkType::Mysql => {
-                self.judge_destination_endpoint(resolved_dest.expose_secret())?;
+                self.judge_destination_endpoint(resolved_dest.expose_secret())
+                    .await?;
                 let table = self
                     .settings
                     .target
@@ -447,46 +450,68 @@ impl Destination<'_> {
         }
     }
 
-    fn judge_destination_endpoint(&self, destination: &str) -> Result<(), String> {
+    async fn judge_destination_endpoint(&self, destination: &str) -> Result<(), String> {
         let Ok(url) = Url::parse(destination) else {
-            return Ok(());
+            return self.judge_libpq_dsn(destination).await;
         };
         let endpoint_param = url
             .query_pairs()
             .find(|(k, _)| k == "endpoint" || k == "emulator_host")
             .map(|(_, v)| v.into_owned());
         if let Some(ep) = endpoint_param
-            && let Ok(ep_url) = Url::parse(&ep)
+            && let Ok(ep_url) = Url::parse(&ep).or_else(|_| Url::parse(&format!("http://{ep}")))
             && matches!(ep_url.scheme(), "http" | "https")
         {
             self.endpoint
                 .judge(&ep_url)
                 .map_err(|_| "Sink destination endpoint refused by egress policy".to_owned())?;
-            return Ok(());
-        }
-        if matches!(
-            url.scheme(),
-            "postgres" | "postgresql" | "mysql" | "sftp" | "ftp" | "ftps"
-        ) && let Some(host) = url.host_str()
-        {
-            let port = url.port().map_or(String::new(), |p| format!(":{p}"));
-            if let Ok(check_url) = Url::parse(&format!("https://{host}{port}/")) {
+            if let Some(host) = ep_url.host_str() {
+                let port = ep_url
+                    .port_or_known_default()
+                    .unwrap_or(if ep_url.scheme() == "https" { 443 } else { 80 });
                 self.endpoint
-                    .judge(&check_url)
+                    .judge_host(ep_url.as_str(), host, port)
+                    .await
                     .map_err(|_| "Sink destination endpoint refused by egress policy".to_owned())?;
             }
+            return Ok(());
+        }
+        if let Some(default_port) = default_port_for_scheme(url.scheme())
+            && let Some(host) = url.host_str()
+        {
+            let port = url.port().unwrap_or(default_port);
+            let named = format!("{}://{host}:{port}", url.scheme());
+            self.endpoint
+                .judge_host(&named, host, port)
+                .await
+                .map_err(|_| "Sink destination endpoint refused by egress policy".to_owned())?;
         }
         Ok(())
     }
 
-    fn open_files_sink(
+    async fn judge_libpq_dsn(&self, destination: &str) -> Result<(), String> {
+        let (hosts, port) = parse_libpq_hosts_and_port(destination);
+        for host in hosts {
+            if host.is_empty() || host.starts_with('/') {
+                continue;
+            }
+            let named = format!("postgres://{host}:{port}");
+            self.endpoint
+                .judge_host(&named, &host, port)
+                .await
+                .map_err(|_| "Sink destination endpoint refused by egress policy".to_owned())?;
+        }
+        Ok(())
+    }
+
+    async fn open_files_sink(
         &self,
         sink_type: SinkType,
         resolved_dest: &SecretString,
         clock: Clock,
     ) -> Result<BuiltInSink, String> {
         let dest_str = resolved_dest.expose_secret();
-        self.judge_destination_endpoint(dest_str)?;
+        self.judge_destination_endpoint(dest_str).await?;
         let prefix = self.settings.target.as_deref().unwrap_or_default();
         let config = FilesConfig::from_settings_with_rotation(
             self.settings.files.as_ref(),
@@ -561,12 +586,16 @@ impl Destination<'_> {
             layer: Some(self.layer),
             run_id: self.run_id,
         };
-        secrets
+        let resolved = secrets
             .resolve(&reference, &purpose)
             .await
             .map_err(|error| {
                 format!("its `{key_suffix}` (`{raw_reference}`) did not resolve: {error}")
-            })
+            })?;
+        if key_suffix == "destination" {
+            mask_destination_components(&placeholder, resolved.expose_secret(), secrets);
+        }
+        Ok(resolved)
     }
 
     async fn open_sqlite(
@@ -613,6 +642,9 @@ impl Destination<'_> {
     ) -> Result<(WebhookSink, usize), String> {
         let url =
             Url::parse(url_text).map_err(|error| format!("its webhook URL is invalid: {error}"))?;
+        self.endpoint
+            .judge(&url)
+            .map_err(|_| "Sink destination endpoint refused by egress policy".to_owned())?;
         let webhook_settings = self.settings.webhook.as_ref();
         let secret_ref = webhook_settings
             .and_then(|w| w.signing_secret.as_deref())
@@ -623,7 +655,17 @@ impl Destination<'_> {
             .await?;
         let key = SigningKey::from_secret(&signing_secret)
             .map_err(|error| format!("its `webhook.signing_secret` is invalid: {error}"))?;
-        let signer = Signer::new(vec![key], None)
+        let endpoint_id = if key.scheme() == Scheme::V2a {
+            Some(EndpointId::new(self.name).map_err(|error| {
+                format!(
+                    "its Sink name `{}` cannot be used as a Standard Webhooks v2a endpoint ID: {error}",
+                    self.name
+                )
+            })?)
+        } else {
+            EndpointId::new(self.name).ok()
+        };
+        let signer = Signer::new(vec![key], endpoint_id)
             .map_err(|error| format!("its webhook signer did not build: {error}"))?;
         let max_batch_bytes = webhook_settings
             .and_then(|w| w.max_batch_bytes)
@@ -638,5 +680,150 @@ impl Destination<'_> {
         let sink = WebhookSink::new(self.name, url, signer, self.endpoint.clone(), clock, config)
             .map_err(|error| error.to_string())?;
         Ok((sink, max_batch_bytes))
+    }
+}
+
+fn default_port_for_scheme(scheme: &str) -> Option<u16> {
+    match scheme {
+        "postgres" | "postgresql" => Some(5432),
+        "mysql" => Some(3306),
+        "sftp" => Some(22),
+        "ftp" => Some(21),
+        "ftps" => Some(990),
+        _ => None,
+    }
+}
+
+/// Extracts `host` (comma-separated in libpq) and `port` (default 5432) from
+/// a libpq `key=value` PostgreSQL connection string.
+fn parse_libpq_hosts_and_port(dsn: &str) -> (Vec<String>, u16) {
+    let mut hosts = Vec::new();
+    let mut port = 5432_u16;
+    let bytes = dsn.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key_start = i;
+        while i < bytes.len() && bytes[i] != b'=' && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let key = &dsn[key_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut value = String::new();
+        if i < bytes.len() && bytes[i] == b'\'' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 1;
+                    value.push(bytes[i] as char);
+                    i += 1;
+                } else if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                } else {
+                    value.push(bytes[i] as char);
+                    i += 1;
+                }
+            }
+        } else {
+            let val_start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            value.push_str(&dsn[val_start..i]);
+        }
+        match key {
+            "host" | "hostaddr" => {
+                for entry in value.split(',') {
+                    let trimmed = entry.trim();
+                    if !trimmed.is_empty() {
+                        hosts.push(trimmed.to_owned());
+                    }
+                }
+            }
+            "port" => {
+                if let Some(first) = value.split(',').next()
+                    && let Ok(parsed) = first.trim().parse::<u16>()
+                {
+                    port = parsed;
+                }
+            }
+            _ => {}
+        }
+    }
+    (hosts, port)
+}
+
+/// Registers credential parts embedded inside a Sink destination URL (userinfo
+/// password and sensitive credential query values) with the Run's [`Mask`] so
+/// that an upstream error echoing only the password or query token is still
+/// redacted in Notifications, dead letters and logs without over-masking normal
+/// Run outputs or Records (ADRs 0015 and 0067).
+fn mask_destination_components(placeholder: &str, destination: &str, secrets: &RunSecrets) {
+    let Ok(url) = Url::parse(destination) else {
+        return;
+    };
+    let mask = secrets.mask();
+    if let Some(password) = url.password()
+        && !password.is_empty()
+    {
+        mask.join(
+            placeholder,
+            &SecretString::from(password.to_owned()),
+            Reach::Value,
+        );
+        let decoded = crate::contract::percent_decode(password);
+        if decoded != password && !decoded.is_empty() {
+            mask.join(placeholder, &SecretString::from(decoded), Reach::Value);
+        }
+    }
+    for (key, value) in url.query_pairs() {
+        if value.is_empty() {
+            continue;
+        }
+        let lower = key.to_ascii_lowercase();
+        let is_credential_key = matches!(
+            lower.as_str(),
+            "token"
+                | "secret"
+                | "key"
+                | "api_key"
+                | "apikey"
+                | "password"
+                | "passwd"
+                | "pass"
+                | "pwd"
+                | "access_token"
+                | "auth"
+                | "sig"
+                | "signature"
+                | "sas"
+                | "secret_access_key"
+                | "aws_secret_access_key"
+                | "client_secret"
+                | "credentials"
+                | "service_account_key"
+        );
+        if is_credential_key {
+            mask.join(
+                placeholder,
+                &SecretString::from(value.into_owned()),
+                Reach::Value,
+            );
+        }
     }
 }

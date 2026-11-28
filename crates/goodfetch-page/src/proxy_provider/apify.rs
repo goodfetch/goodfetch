@@ -14,7 +14,7 @@ use super::failure::{ProviderAnswer, ProviderFailure, Unrecognized};
 use super::{Offer, ProxyProvider, Sticky, hosted, sticky_session};
 
 /// The adapter's name, as `proxy.provider` takes it.
-pub(crate) const NAME: &str = "apify";
+pub(super) const NAME: &str = "apify";
 
 /// Apify Proxy.
 const PUBLIC: &str = "http://proxy.apify.com:8000";
@@ -26,13 +26,13 @@ const DATACENTER: Duration = Duration::from_hours(26);
 const RESIDENTIAL: Duration = Duration::from_mins(30);
 
 /// The `apify` adapter of one account.
-pub(crate) struct Apify {
+pub(super) struct Apify {
     offer: Offer,
 }
 
 impl Apify {
     /// The adapter of `configuration`'s account.
-    pub(crate) fn new(configuration: &ProxyProviderConfiguration) -> Self {
+    pub(super) fn new(configuration: &ProxyProviderConfiguration) -> Self {
         Self {
             offer: hosted(
                 configuration,
@@ -74,7 +74,7 @@ impl ProxyProvider for Apify {
 }
 
 /// Apify's failure in `answer` (ADR 0127's translation point).
-pub(crate) fn failure(answer: &ProviderAnswer) -> ProviderFailure {
+pub(super) fn failure(answer: &ProviderAnswer) -> ProviderFailure {
     match answer.status {
         407 => ProviderFailure::BadCredentials,
         402 => ProviderFailure::QuotaExhausted,

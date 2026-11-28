@@ -5,6 +5,9 @@
 //! pool, how its tier is chosen, what its Label on its domain learned and
 //! the latencies of the first requests that time a race.
 //!
+//! Size: one concern — the delivery loop's in-memory Run state, leasing,
+//! tier-choice memory and writer claims.
+//!
 //! A lease waits for no write (#2168): each work item's row is the one
 //! the crawl kept of a change the run file's readers may not see yet, a
 //! retry or a work item an attempt added, else one read on a reader, or,
@@ -42,7 +45,7 @@
 //! revisit scheduling) with its sub-structures already split into sibling
 //! modules (`asks`, `kept`, `revisits`, `stored`, `tally`).
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -337,6 +340,12 @@ pub(crate) struct RunState {
     /// for a Session of the browser client to have room, or for a
     /// browser-page place, in the order they were leased (#2178).
     undrawn: VecDeque<Planned>,
+    /// How many proxy-tier escalations/rotations each work item has used
+    /// so far (spec #600), cleared once it succeeds or ends terminally.
+    escalations: BTreeMap<String, usize>,
+    /// Work items that already received one free sample-comparison
+    /// re-admission after a transport refusal (#2419; ADR 0093; #1145).
+    transport_refusals: BTreeSet<String>,
 }
 
 /// A claim queued with the run-state writer: answers the IDs it did not
@@ -364,7 +373,38 @@ impl RunState {
             revisits: RevisitTracker::from_opened(revisits),
             claims: tokio::sync::Mutex::new(FuturesUnordered::new()),
             undrawn: VecDeque::new(),
+            escalations: BTreeMap::new(),
+            transport_refusals: BTreeSet::new(),
         }
+    }
+
+    /// Records a transport-refusal sample-comparison re-admission for
+    /// `work_item`, answering `true` the first time so the sample run does
+    /// not spend `crawl.retry.max` (ADR 0093; #1145) and `false` if already
+    /// used.
+    pub(crate) fn record_transport_refusal(&mut self, work_item: &str) -> bool {
+        self.transport_refusals.insert(work_item.to_owned())
+    }
+
+    /// Drops the transport-refusal mark for `work_item` once it ends.
+    pub(crate) fn clear_transport_refusal(&mut self, work_item: &str) {
+        self.transport_refusals.remove(work_item);
+    }
+
+    /// How many proxy-tier escalations or rotations `work_item` has used
+    /// so far in this Run.
+    pub(crate) fn escalations_used(&self, work_item: &str) -> usize {
+        self.escalations.get(work_item).copied().unwrap_or_default()
+    }
+
+    /// Records one proxy-tier escalation or rotation for `work_item`.
+    pub(crate) fn record_escalation(&mut self, work_item: &str) {
+        *self.escalations.entry(work_item.to_owned()).or_default() += 1;
+    }
+
+    /// Drops the escalation counter for `work_item` once it ends.
+    pub(crate) fn clear_escalations(&mut self, work_item: &str) {
+        self.escalations.remove(work_item);
     }
 
     /// What is still the run file's, as the loop reads and writes it.
@@ -660,6 +700,7 @@ impl RunState {
                         &escalated.domain_key,
                         Effect::Neutral,
                         &escalated.settings,
+                        escalated.now,
                     );
                 }
                 return None;
@@ -777,6 +818,16 @@ impl RunState {
     /// ([`redraw`](Self::redraw)).
     pub(crate) fn undrawn(&self) -> usize {
         self.undrawn.len()
+    }
+
+    /// The domain keys of the leased work items waiting for a Session of
+    /// the pool, for `run.progress()`'s `session` waiting reason (ADR 0102;
+    /// #1145).
+    pub(crate) fn undrawn_domains(&self) -> Vec<String> {
+        self.undrawn
+            .iter()
+            .map(|planned| planned.leased.waiting.key.clone())
+            .collect()
     }
 
     /// Whether the work item `id` was leased and waits for its Session to
@@ -1099,6 +1150,7 @@ impl RunState {
             id: session.id.clone(),
             source: pools.source(key),
             address_ordinal: self.pool.address_ordinal(&session.id),
+            proxy_kind: session.proxy_tier.kind(),
             place,
         };
         let local = self.pool.local_addresses(&session.id);

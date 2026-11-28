@@ -116,6 +116,9 @@ const config: PlaywrightTestConfig<ServedOptions> = defineConfig<ServedOptions>(
   retries: 0,
   failOnFlakyTests: true,
   fullyParallel: true,
+  // Bound concurrent Chromium process trees on shared multi-slot hosts
+  // (defaults to 50% of logical CPUs = 16 browser trees on a 32-thread host).
+  workers: process.env["CI"] ? 8 : 4,
   timeout: 300_000,
   reportSlowTests: { max: 0, threshold: 30_000 },
   reporter: [["list"], ["junit", { outputFile: "target/junit/playwright.xml" }]],

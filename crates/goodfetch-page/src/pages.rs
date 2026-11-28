@@ -1022,6 +1022,13 @@ impl BrowserPages for Opener {
                 Box::pin(self.pages.sessions.new_pool_page(run_id, pooled, context)).await?;
             let page_id = opened.page_id;
             let page = self.pages.sessions.page(&page_id).await?;
+            // Dropped before its navigation answered (or on setup error), the
+            // page closes and releases its governor permit.
+            let closing = ClosingOnDrop {
+                sessions: self.pages.sessions.clone(),
+                run: Arc::clone(&page.run),
+                page_id: Some(page_id.clone()),
+            };
             // The document its navigation reaches is its crawl request's
             // own, which its document reader reads as such (ADR 0119).
             if let Some(reader) = page.driver.reader() {
@@ -1043,12 +1050,6 @@ impl BrowserPages for Opener {
                     effective.as_ref(),
                     &own_secret_headers,
                 )?
-            };
-            // Dropped before its navigation answered, the page closes.
-            let closing = ClosingOnDrop {
-                sessions: self.pages.sessions.clone(),
-                run: page.run,
-                page_id: Some(page_id.clone()),
             };
             // Its document is fetched with the crawl request's method and
             // body for as long as the navigation goes on, its request charged

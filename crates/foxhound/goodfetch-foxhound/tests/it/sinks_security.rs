@@ -25,9 +25,9 @@
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use goodfetch_engine::clock::Clock;
@@ -35,8 +35,8 @@ use goodfetch_engine::notification_endpoint::NotificationEndpoint;
 use goodfetch_engine::settings::{Layers, Policy, Resolved, Values, resolve};
 use goodfetch_engine::tasks::{BlockingPolicy, BlockingThreads, TaskOwner};
 use goodfetch_engine::webhook_signing::{
-    ID_HEADER, Received, SIGNATURE_HEADER, Signer, SigningKey, TIMESTAMP_HEADER, Verifier,
-    VerifyingKey,
+    EndpointId, ID_HEADER, Received, SIGNATURE_HEADER, Signer, SigningKey, TIMESTAMP_HEADER,
+    Verifier, VerifyingKey,
 };
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::egress::EgressRule;
@@ -55,7 +55,16 @@ use crate::attached_with;
 use crate::frontier::crawl_from;
 
 const SEED: u64 = 692;
-const V1_VECTOR_SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
+
+fn vector_secret(name: &str) -> String {
+    webhook_signatures()
+        .signed
+        .iter()
+        .find(|v| v.name == name)
+        .unwrap_or_else(|| panic!("missing Standard Webhooks vector {name}"))
+        .keys[0]
+        .clone()
+}
 
 /// One HTTP POST captured by a local loopback webhook receiver.
 #[derive(Clone, Debug)]
@@ -78,6 +87,7 @@ impl CapturedWebhook {
 struct LocalWebhookReceiver {
     address: SocketAddr,
     captured: Arc<Mutex<Vec<CapturedWebhook>>>,
+    notify: Arc<Condvar>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -88,8 +98,10 @@ impl LocalWebhookReceiver {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let captured = Arc::new(Mutex::new(Vec::new()));
+        let notify = Arc::new(Condvar::new());
         let stop = Arc::new(AtomicBool::new(false));
         let cap = Arc::clone(&captured);
+        let cond = Arc::clone(&notify);
         let stop_flag = Arc::clone(&stop);
         let thread = std::thread::spawn(move || {
             while let Ok((mut stream, _)) = listener.accept() {
@@ -125,6 +137,7 @@ impl LocalWebhookReceiver {
                 let mut body = vec![0u8; content_length];
                 let _ = reader.read_exact(&mut body);
                 cap.lock().unwrap().push(CapturedWebhook { headers, body });
+                cond.notify_all();
                 let response = format!(
                     "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply_body}",
                     reply_body.len()
@@ -136,6 +149,7 @@ impl LocalWebhookReceiver {
         Self {
             address,
             captured,
+            notify,
             stop,
             thread: Some(thread),
         }
@@ -147,6 +161,22 @@ impl LocalWebhookReceiver {
 
     fn deliveries(&self) -> Vec<CapturedWebhook> {
         self.captured.lock().unwrap().clone()
+    }
+
+    fn wait_for_delivery(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.captured.lock().unwrap();
+        while guard.is_empty() {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let (next, result) = self.notify.wait_timeout(guard, remaining).unwrap();
+            guard = next;
+            if result.timed_out() {
+                return !guard.is_empty();
+            }
+        }
+        true
     }
 }
 
@@ -168,15 +198,6 @@ fn target_connections(observations: &Value) -> usize {
         .iter()
         .filter(|connection| connection["listener"] == "target")
         .count()
-}
-
-/// Rewrites `url` with `port` after its host, preserving host spelling.
-fn at_port(url: &str, port: u16) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_owned();
-    };
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    format!("{scheme}://{}:{port}{}", &rest[..end], &rest[end..])
 }
 
 fn table_rule(rule: EgressRule) -> goodfetch_test_support::EgressRule {
@@ -254,11 +275,13 @@ fn ssrf_webhook_case(proving_ground: &ProvingGround, case: &SsrfCase, refusing: 
     let resolved = machine_settings(policy, json!({ "network": { "resolve": resolve } }));
     let clock = Clock::system();
     let endpoint = NotificationEndpoint::of(&resolved, clock, inline_blocking());
-    let url_text = at_port(&case.url, target.port());
-    let Ok(url) = Url::parse(&url_text) else {
+    let Ok(mut url) = Url::parse(&case.url) else {
         return Outcome::default();
     };
-    let key = SigningKey::from_secret(&SecretString::from(V1_VECTOR_SECRET.to_owned())).unwrap();
+    if url.set_port(Some(target.port())).is_err() {
+        return Outcome::default();
+    }
+    let key = SigningKey::from_secret(&SecretString::from(vector_secret("v1_published"))).unwrap();
     let signer = Signer::new(vec![key], None).unwrap();
     let Ok(sink) = WebhookSink::new(
         "hooks",
@@ -340,35 +363,22 @@ fn every_operator_endpoint_case_of_the_ssrf_table_is_refused_for_sink_webhooks()
         },
     );
 
-    if let Err(failed) = result {
-        assert!(!failed.no_control, "{failed}");
-        assert!(
-            failed.held.is_empty(),
-            "positive control was held: {failed}"
-        );
-        // Any case whose non-WHATWG/zone-ID spelling `Url::parse` or
-        // `Uri::try_from` refused before sending must record zero connections
-        // to the target.
-        for miss in &failed.let_through {
-            assert!(
-                !miss.reached_target,
-                "SSRF case {} reached target: {miss}",
-                miss.case
-            );
-            assert!(
-                matches!(
-                    miss.case.as_str(),
-                    "percent_encoded_host"
-                        | "full_width_digits"
-                        | "ideographic_full_stops"
-                        | "tab_inside_the_host"
-                        | "backslashes"
-                        | "zone_id"
-                ),
-                "unexpected miss in sinks_and_webhooks SSRF runner: {miss}"
-            );
-        }
-    }
+    let misses = result.map_err(|failed| {
+        (
+            failed.no_control,
+            failed.held,
+            failed
+                .let_through
+                .into_iter()
+                .map(|miss| (miss.case, miss.refusal, miss.reached_target))
+                .collect::<Vec<_>>(),
+        )
+    });
+    assert_eq!(
+        misses,
+        Err((false, Vec::new(), vec![("zone_id".to_owned(), None, false)])),
+        "every SSRF case but zone_id (which Url::parse rejects before connecting) must be refused with egress_refused and zero connections"
+    );
 }
 
 fn webhook_crawl_settings(proving_ground: &ProvingGround) -> Value {
@@ -426,10 +436,10 @@ fn run_epoch1_until_delivery_then_kill(
         let message = engine1.next().expect("engine1 closed before seed 1");
         if message.get("method").and_then(Value::as_str) == Some("crawl_request.handle") {
             if handled_first {
-                let deadline = Instant::now() + Duration::from_secs(15);
-                while Instant::now() < deadline && receiver.deliveries().is_empty() {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
+                assert!(
+                    receiver.wait_for_delivery(Duration::from_secs(15)),
+                    "timed out waiting for epoch 1 webhook delivery"
+                );
                 break;
             }
             handled_first = true;
@@ -583,13 +593,7 @@ fn sink_webhook_e2e_local_allowed_no_private_endpoints_refused_and_resumed_run_i
     let proving_ground = ProvingGround::start(&env, SEED + 1).unwrap();
     let receiver = LocalWebhookReceiver::start("200 OK", "ok");
     let webhook_url = receiver.url("/sink-hook");
-    let v1_secret = webhook_signatures()
-        .signed
-        .iter()
-        .find(|v| v.name == "v1_published")
-        .unwrap()
-        .keys[0]
-        .clone();
+    let v1_secret = vector_secret("v1_published");
     let verifying_key = VerifyingKey::from_secret(&SecretString::from(v1_secret.clone())).unwrap();
     let verifier = Verifier::new(vec![verifying_key], None).unwrap();
 
@@ -773,25 +777,6 @@ fn raw_sink_credential_refused_with_setting_invalid_without_echoing_value() {
     );
 }
 
-fn collect_files(root: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.is_file() {
-                files.push(path);
-            }
-        }
-    }
-    files
-}
-
 fn read_dataset_and_exports(
     engine: &mut goodfetch_test_client::Attached,
     export_dir: &Path,
@@ -919,7 +904,7 @@ fn url_with_token(base: &str, token: &str) -> String {
     parsed.to_string()
 }
 
-fn answer_canary_callback(params: &Value) -> Value {
+fn answer_canary_request(params: &Value) -> Value {
     if params.get("hook").is_some() {
         return json!({
             "result": {
@@ -949,7 +934,7 @@ fn assert_no_canary_leaks(
     surfaces: &[(&str, &[u8])],
     exports: &[(&str, Vec<u8>)],
 ) {
-    let disk_files = collect_files(env.folder());
+    let disk_files = crate::collect_files(env.folder());
     let mut outputs: Vec<Output<'_>> = surfaces
         .iter()
         .map(|(name, bytes)| Output::Bytes { name, bytes })
@@ -1019,7 +1004,7 @@ fn sink_credential_and_hook_header_canaries_leak_nowhere_across_datasets_exports
         &canary_crawl_params(&proving_ground, &target_url),
         &mut |_, params| {
             replies.push(params.clone());
-            answer_canary_callback(params)
+            answer_canary_request(params)
         },
     );
     replies.push(finished);
@@ -1068,4 +1053,140 @@ fn sink_credential_and_hook_header_canaries_leak_nowhere_across_datasets_exports
         ],
         &export_bytes,
     );
+}
+
+/// A webhook Sink configured with a Standard Webhooks `v2a` (`whsk_`) asymmetric
+/// signing key signs deliveries using the Sink name as the endpoint ID, and
+/// verifies under the matching Ed25519 verifying key (ADRs 0008 and 0017).
+///
+/// Covers: story:4-116
+#[test]
+fn v2a_webhook_signing_key_delivers_and_verifies_with_sink_endpoint_id() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED + 3).unwrap();
+    let receiver = LocalWebhookReceiver::start("200 OK", "ok");
+    let webhook_url = receiver.url("/v2a-hook");
+    let v2a_secret = vector_secret("v2a_published");
+    let signing_key = SigningKey::from_secret(&SecretString::from(v2a_secret.clone())).unwrap();
+    let verifying_key = signing_key.verifying_key();
+    let verifier =
+        Verifier::new(vec![verifying_key], Some(EndpointId::new("hooks").unwrap())).unwrap();
+
+    let page = proving_ground.url("catalog.test", "/catalog/1");
+    let crawl_settings = webhook_crawl_settings(&proving_ground);
+    let mut engine = attached_with(&env, Some(Duration::from_secs(60)), |cmd| {
+        cmd.env("GF_TEST_WH_URL", &webhook_url)
+            .env("GF_TEST_WH_SECRET", &v2a_secret);
+    });
+    let finished = crawl_from(
+        &mut engine,
+        &json!({
+            "run_id": "wh-v2a",
+            "seeds": [{ "url": page, "label": "page" }],
+            "labels": { "page": {} },
+            "datasets": [{ "name": "pages" }],
+            "settings": crawl_settings,
+        }),
+        &mut |_, params| {
+            json!({
+                "result": {
+                    "records": [{ "dataset": "pages", "data": { "url": params["crawl_request"]["url"] } }],
+                }
+            })
+        },
+    );
+    let (_, stderr) = engine.finish_with_stderr();
+    assert!(finished.get("result").is_some(), "{finished}\n{stderr}");
+
+    let deliveries = receiver.deliveries();
+    assert!(!deliveries.is_empty(), "expected v2a webhook delivery");
+    let now_secs = i64::try_from(
+        Clock::system()
+            .wall()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    )
+    .unwrap();
+    for delivery in &deliveries {
+        let checked = verifier
+            .verify(
+                &Received {
+                    id: delivery.header(ID_HEADER),
+                    timestamp: delivery.header(TIMESTAMP_HEADER),
+                    signature: delivery.header(SIGNATURE_HEADER),
+                    body: &delivery.body,
+                },
+                now_secs,
+            )
+            .expect("v2a Standard Webhooks signature must verify with Sink name as endpoint ID");
+        assert_eq!(checked.run_epoch, 1);
+    }
+}
+
+/// Non-webhook built-in Sinks (`postgres` URL, libpq `host=...` DSN, and `s3`
+/// custom endpoint) whose hostname resolves to a private/loopback address are
+/// refused under `egress.no_private_endpoints = true` before connecting
+/// (ADR 0017).
+///
+/// Covers: story:4-113, setting:egress.no_private_endpoints
+#[test]
+fn non_webhook_sink_hostnames_resolving_to_private_addresses_are_refused() {
+    let env = TestEnv::new();
+    let policy_path = HomeLayout::of(env.home()).operator_policy();
+    std::fs::create_dir_all(policy_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &policy_path,
+        "version = \"0.1\"\n\n[settings.egress]\nno_private_endpoints = true\n",
+    )
+    .unwrap();
+
+    let mut engine = attached_with(&env, Some(Duration::from_secs(60)), |cmd| {
+        cmd.env("GF_PG_URL", "postgres://user:pass@private-db.test:5432/wh")
+            .env("GF_PG_DSN", "host=private-db.test port=5432 dbname=wh")
+            .env(
+                "GF_S3_URL",
+                "s3://bucket/prefix?endpoint=http://private-s3.test:9000",
+            );
+    });
+
+    for (id, sink_name, sink_type, env_var) in [
+        ("pg-url", "pg_url", "postgres", "env:GF_PG_URL"),
+        ("pg-dsn", "pg_dsn", "postgres", "env:GF_PG_DSN"),
+        ("s3-ep", "s3_ep", "s3", "env:GF_S3_URL"),
+    ] {
+        let reply = engine.ask(
+            id,
+            "sink.probe",
+            &json!({
+                "sink": sink_name,
+                "settings": {
+                    "network": {
+                        "resolve": {
+                            "private-db.test": ["127.0.0.1"],
+                            "private-s3.test": ["127.0.0.1"],
+                        }
+                    },
+                    "sinks": {
+                        sink_name: {
+                            "type": sink_type,
+                            "datasets": ["pages"],
+                            "destination": env_var,
+                        }
+                    }
+                }
+            }),
+        );
+        assert_eq!(
+            reply["result"]["outcome"]["status"],
+            json!("failed"),
+            "{id}: {reply}"
+        );
+        let cause = reply["result"]["outcome"]["cause"].as_str().unwrap_or("");
+        assert!(
+            cause.contains("egress policy"),
+            "{id} should be refused by egress policy, got {reply}"
+        );
+    }
+    let _ = engine.finish_with_stderr();
 }

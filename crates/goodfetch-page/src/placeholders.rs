@@ -222,8 +222,8 @@ pub(crate) struct Placeholders {
     run: RunIdentity,
     /// Its Secrets.
     keys: RunKeys,
-    /// The headers whose value holds one.
-    headers: Vec<Header>,
+    /// The headers whose value holds one, shared with [`HeaderPlaceholders`].
+    headers: Option<HeaderPlaceholders>,
     /// The JSON body whose strings hold them, when any does.
     json: Option<JsonBody>,
 }
@@ -266,9 +266,9 @@ impl Placeholders {
     /// # Errors
     ///
     /// `secret_unbound` for a placeholder no scope binds;
-    /// `header_value_invalid` for a prefix or a username holding a CR, an
-    /// LF or a NUL; `invalid_params` for a placeholder bound to a TOTP seed
-    /// or a code source, whose values are only typed, a header also named
+    /// `header_value_invalid` for a header name, prefix or username holding a
+    /// CR, an LF or a NUL; `invalid_params` for a placeholder bound to a TOTP
+    /// seed or a code source, whose values are only typed, a header also named
     /// in `headers` or named twice, a username holding a colon, and a JSON
     /// placeholder without a JSON body holding its pointer's parent.
     pub(crate) fn bind(
@@ -281,19 +281,14 @@ impl Placeholders {
         if secret_headers.is_none() && json_secrets.is_none() {
             return Ok(None);
         }
-        let headers = secret_headers
-            .into_iter()
-            .flatten()
-            .map(|(name, header)| {
-                let named_twice = params
+        if let Some(map) = secret_headers {
+            for name in map.keys() {
+                let also_plain = params
                     .headers
                     .iter()
                     .flat_map(BTreeMap::keys)
-                    .chain(secret_headers.into_iter().flat_map(BTreeMap::keys))
-                    .filter(|other| other.eq_ignore_ascii_case(name))
-                    .count()
-                    > 1;
-                if named_twice {
+                    .any(|other| other.eq_ignore_ascii_case(name));
+                if also_plain {
                     return Err(invalid(format!(
                         "the header `{name}` is named twice: once in `{}` and again in `{}` or `{}`",
                         named::parameter("secret_headers"),
@@ -301,9 +296,12 @@ impl Placeholders {
                         named::parameter("secret_headers"),
                     )));
                 }
-                header_of(name, header, |placeholder| bound(settings, placeholder))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            }
+        }
+        let headers = secret_headers
+            .map(|map| HeaderPlaceholders::bind((run, keys), settings, map))
+            .transpose()?
+            .flatten();
         let json = json_secrets
             .map(|strings| json_body(params.post_data.as_deref(), strings, settings))
             .transpose()?;
@@ -326,20 +324,20 @@ impl Placeholders {
     /// out, is outside the bound domains of a placeholder it would carry.
     /// The hop is then not sent.
     pub(crate) fn admit(&self, url: &str, carries_body: bool) -> Result<(), CallError> {
-        let host = host_of(url);
-        let body = self.json.as_ref().filter(|_| carries_body);
-        let used = self.headers.iter().map(|header| &header.bound).chain(
-            body.into_iter()
-                .flat_map(|json| json.strings.iter().map(|(_, bound)| bound)),
-        );
-        for bound in used {
-            if !secrets::allowed(&host, &bound.domains) {
-                return Err(secret_error(&SecretError::DomainNotAllowed {
-                    placeholder: bound.placeholder.clone(),
-                    reference: bound.reference.clone(),
-                    domain: host,
-                    domains: bound.domains.clone(),
-                }));
+        if let Some(headers) = &self.headers {
+            headers.admit(url)?;
+        }
+        if let Some(json) = self.json.as_ref().filter(|_| carries_body) {
+            let host = host_of(url);
+            for (_, bound) in &json.strings {
+                if !secrets::allowed(&host, &bound.domains) {
+                    return Err(secret_error(&SecretError::DomainNotAllowed {
+                        placeholder: bound.placeholder.clone(),
+                        reference: bound.reference.clone(),
+                        domain: host,
+                        domains: bound.domains.clone(),
+                    }));
+                }
             }
         }
         Ok(())
@@ -367,36 +365,11 @@ impl Placeholders {
         sent: RequestHeaders<'_>,
         command: &mut ContinueRequest,
     ) -> Result<(), CallError> {
-        let host = host_of(url);
-        let body = self.json.as_ref().filter(|_| carries_body);
-        if !self.headers.is_empty() {
-            let mut entries = command.headers.take().unwrap_or_else(|| {
-                sent.iter()
-                    .map(|(name, value)| cdp::Header {
-                        name: name.to_owned(),
-                        value: value.to_owned(),
-                    })
-                    .collect()
-            });
-            entries.retain(|entry| {
-                !self
-                    .headers
-                    .iter()
-                    .any(|header| header.name.eq_ignore_ascii_case(&entry.name))
-            });
-            for header in &self.headers {
-                let value = self.resolve(&header.bound, &host).await?;
-                let built = header.form.build(&value);
-                check_header_value(&header.name, built.expose_secret())
-                    .map_err(|refused| refused.error())?;
-                entries.push(cdp::Header {
-                    name: header.name.clone(),
-                    value: built.expose_secret().to_owned(),
-                });
-            }
-            command.headers = Some(entries);
+        if let Some(headers) = &self.headers {
+            headers.fill_command(url, sent, command).await?;
         }
-        if let Some(json) = body {
+        if let Some(json) = self.json.as_ref().filter(|_| carries_body) {
+            let host = host_of(url);
             let mut filled = json.body.clone();
             for (pointer, bound) in &json.strings {
                 let value = self.resolve(bound, &host).await?;

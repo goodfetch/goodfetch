@@ -54,8 +54,10 @@ pub struct WebhookConfig {
     pub max_batch_bytes: usize,
     /// Base URL for constructing `fetch_url` in `Thin` payloads.
     pub fetch_base_url: String,
-    /// Additional HTTP headers sent on each delivery, validated against CR,
-    /// LF and NUL before construction (ADR 0067).
+    /// Additional HTTP headers sent on each delivery when driving
+    /// [`WebhookSink`] through the Rust library API (mirroring
+    /// `Signer::headers`), validated against CR, LF, NUL and HTTP header
+    /// syntax before construction (ADR 0067).
     pub headers: Vec<(String, String)>,
 }
 
@@ -80,6 +82,9 @@ pub enum WebhookError {
     /// A configured webhook header name or value holds a CR, an LF or a NUL (ADR 0067).
     #[error("webhook header `{}` holds a CR, an LF or a NUL", .0.name)]
     HeaderInvalid(HeaderValueInvalid),
+    /// A configured webhook header name or value is not valid HTTP header syntax.
+    #[error("webhook header `{0}` is not valid HTTP header syntax")]
+    HeaderSyntax(String),
     /// A delivery failure already classified for the driver.
     #[error("{0}")]
     Delivery(Failure),
@@ -162,6 +167,10 @@ impl WebhookSink {
         for (name, value) in &config.headers {
             check_header_value(name, name).map_err(WebhookError::HeaderInvalid)?;
             check_header_value(name, value).map_err(WebhookError::HeaderInvalid)?;
+            hyper::header::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| WebhookError::HeaderSyntax(name.clone()))?;
+            hyper::header::HeaderValue::from_str(value)
+                .map_err(|_| WebhookError::HeaderSyntax(name.clone()))?;
         }
         config.max_batch_bytes = config.max_batch_bytes.max(1);
         Ok(Self {
@@ -408,7 +417,9 @@ impl Primitives for WebhookSink {
     fn map_failure(&self, error: WebhookError) -> Failure {
         match error {
             WebhookError::Delivery(failure) => failure,
-            WebhookError::UrlUnusable | WebhookError::HeaderInvalid(_) => {
+            WebhookError::UrlUnusable
+            | WebhookError::HeaderInvalid(_)
+            | WebhookError::HeaderSyntax(_) => {
                 Failure::new(FailureKind::Permanent, error.to_string())
             }
             WebhookError::RecordTooLarge(_) => {

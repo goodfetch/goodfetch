@@ -958,6 +958,7 @@ impl PageContext {
         } else {
             &self.blocking
         };
+        let own_secrets = self.admit_own_secrets(held).await?;
         let replaying = self.replays_url(held.url());
         let stepped = self
             .step_request(held, &paused, blocking, fetch, replaying)
@@ -972,7 +973,6 @@ impl PageContext {
         {
             return Err(withheld);
         }
-        let own_secrets = self.admit_own_secrets(held).await?;
         let (command, gated) = match stepped {
             Ok(steps::Sent::Continue(mut command)) => {
                 // Step 5: the Response cache and a replaying Run's Response

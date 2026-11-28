@@ -14,14 +14,14 @@
 
 use std::collections::BTreeMap;
 
-use goodfetch_engine::CallContext;
 use goodfetch_engine::client::ClientRequestError;
-use goodfetch_engine::hostile_input;
+use goodfetch_engine::{CallContext, CallError, hostile_input};
 use goodfetch_protocol::foxhound::crawl::{CrawlRequest, HANDLER_FAILED, PushedRecord};
 use goodfetch_protocol::foxhound::hook::{
     CRAWL_HOOK_HANDLE, CrawlHookDeclaration, CrawlHookHandled, CrawlHookStage,
 };
 use goodfetch_protocol::hook::{HOOK_FAILED, HookFailedDetails};
+use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::request::SecretHeader;
 use goodfetch_protocol::run::RunId;
 use serde::Serialize;
@@ -74,16 +74,24 @@ struct Calling<'a> {
 
 /// Runs the attempt's `before_request` Hook chain in declaration order,
 /// accumulating plain `headers` and Secret-placeholder `secret_headers`
-/// without resolving any Secret value (ADRs 0092 and 0104).
-pub(super) async fn before_request(target: HookTarget<'_>) -> Result<BeforeRequestChanges, Answer> {
+/// without resolving any Secret value (ADRs 0092 and 0104). Returns `Ok(None)`
+/// without cloning when no `before_request` Hook matches the request's Label.
+pub(super) async fn before_request(
+    target: HookTarget<'_>,
+) -> Result<Option<BeforeRequestChanges>, Answer> {
     let label = target.leased.crawl_request.label.as_str();
-    let mut request = target.leased.crawl_request.clone();
-    let mut secret_headers: BTreeMap<String, SecretHeader> = BTreeMap::new();
-    for hook in target
+    let hooks: Vec<&CrawlHookDeclaration> = target
         .hooks
         .on_request(&CrawlHookStage::BeforeRequest, label)
-    {
+        .collect();
+    if hooks.is_empty() {
+        return Ok(None);
+    }
+    let mut request = target.leased.crawl_request.clone();
+    let mut secret_headers: BTreeMap<String, SecretHeader> = BTreeMap::new();
+    for hook in hooks {
         let handled = call_hook(target, hook, &request, &secret_headers, None).await?;
+        let claimed_before: Vec<String> = secret_headers.keys().cloned().collect();
         if let Some(returned) = handled.headers {
             for (name, value) in returned {
                 hostile_input::check_header_value(&name, &name)
@@ -92,8 +100,8 @@ pub(super) async fn before_request(target: HookTarget<'_>) -> Result<BeforeReque
                     .map_err(|invalid| failed(&invalid.error()))?;
                 // A later Hook cannot overwrite a header an earlier Hook
                 // claimed as a Secret placeholder.
-                if secret_headers
-                    .keys()
+                if claimed_before
+                    .iter()
                     .any(|existing| existing.eq_ignore_ascii_case(&name))
                 {
                     continue;
@@ -105,17 +113,28 @@ pub(super) async fn before_request(target: HookTarget<'_>) -> Result<BeforeReque
             }
         }
         if let Some(returned) = handled.secret_headers {
+            let mut added_by_hook: Vec<String> = Vec::new();
             for (name, secret_header) in returned {
                 hostile_input::check_header_value(&name, &name)
                     .map_err(|invalid| failed(&invalid.error()))?;
+                if added_by_hook
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&name))
+                {
+                    return Err(failed(&CallError::protocol(
+                        ProtocolFailure::InvalidParams,
+                        format!("the header `{name}` is named twice in `secret_headers`"),
+                    )));
+                }
                 // A later Hook cannot overwrite an earlier Hook's secret
                 // header.
-                if secret_headers
-                    .keys()
+                if claimed_before
+                    .iter()
                     .any(|existing| existing.eq_ignore_ascii_case(&name))
                 {
                     continue;
                 }
+                added_by_hook.push(name.clone());
                 request
                     .headers
                     .retain(|existing, _| !existing.eq_ignore_ascii_case(&name));
@@ -123,10 +142,10 @@ pub(super) async fn before_request(target: HookTarget<'_>) -> Result<BeforeReque
             }
         }
     }
-    Ok(BeforeRequestChanges {
+    Ok(Some(BeforeRequestChanges {
         headers: request.headers,
         secret_headers,
-    })
+    }))
 }
 
 /// The attempt through the Hooks of the request or page stage `stage` its

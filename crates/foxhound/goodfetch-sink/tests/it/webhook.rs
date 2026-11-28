@@ -646,6 +646,38 @@ async fn hostile_header_values_in_sink_and_webhook_headers_are_refused() {
     );
 }
 
+/// Invalid HTTP header names/values that pass CR/LF/NUL validation fail at
+/// `WebhookSink::new` with `HeaderSyntax` instead of panicking on delivery.
+#[tokio::test]
+async fn webhook_sink_rejects_invalid_http_header_syntax_at_construction() {
+    let clock = Clock::system();
+    let url = Url::parse("http://127.0.0.1:18080/hook").unwrap();
+    for (bad_name, bad_value) in [
+        ("Bad Name", "ok"),
+        ("", "ok"),
+        ("A:B", "ok"),
+        ("X-Ctrl", "bad\x07value"),
+    ] {
+        let (signer, _) = test_signer_and_verifier();
+        match WebhookSink::new(
+            "hooks",
+            url.clone(),
+            signer,
+            local_endpoint(clock),
+            clock,
+            WebhookConfig {
+                headers: vec![(bad_name.to_owned(), bad_value.to_owned())],
+                ..WebhookConfig::default()
+            },
+        ) {
+            Err(WebhookError::HeaderSyntax(_)) => {}
+            other => {
+                panic!("expected HeaderSyntax for ({bad_name:?}, {bad_value:?}), got {other:?}")
+            }
+        }
+    }
+}
+
 /// Sink webhooks sign under Standard Webhooks using the shared vectors' keys
 /// (`v1` and `v2a`) carrying the delivery ID and `run_epoch` (ADRs 0008 and
 /// 0017).

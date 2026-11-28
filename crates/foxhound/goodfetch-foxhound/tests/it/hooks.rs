@@ -9,7 +9,6 @@
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
 
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use goodfetch_test_support::{
@@ -133,42 +132,18 @@ fn hook_settings(proving_ground: &ProvingGround, tier: &str, run_placeholders: &
     })
 }
 
-fn redirect_url(proving_ground: &ProvingGround, status: u16, target_host: &str) -> String {
+fn redirect_url(
+    proving_ground: &ProvingGround,
+    status: u16,
+    target_host: &str,
+    target_path: &str,
+) -> String {
     let mut url =
         Url::parse(&proving_ground.url(HOOK_ENDPOINT_HOST, &format!("/api/redirect/{status}")))
             .unwrap();
-    let target = proving_ground.url(target_host, HOOK_RECORD_PATH);
+    let target = proving_ground.url(target_host, target_path);
     url.query_pairs_mut().append_pair("to", &target);
     url.into()
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "synchronous integration test walking its own temporary folder after the engine exits"
-)]
-fn collect_files(root: &Path, skip_prefix: Option<&Path>) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        if skip_prefix.is_some_and(|prefix| dir.starts_with(prefix)) {
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if skip_prefix.is_some_and(|prefix| path.starts_with(prefix)) {
-                continue;
-            }
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.is_file() {
-                files.push(path);
-            }
-        }
-    }
-    files
 }
 
 fn bound_secret_crawl_params(proving_ground: &ProvingGround, target_url: &str) -> Value {
@@ -246,7 +221,7 @@ fn answer_bound_secret_hook(hook: &str) -> Value {
 
 fn assert_no_secret_leaks(canaries: &Canaries, env: &TestEnv, replies: &[Value], stderr: &str) {
     let replies_bytes = serde_json::to_vec(replies).unwrap();
-    let files = collect_files(env.folder(), None);
+    let files = crate::collect_files(env.folder());
     let mut outputs = vec![
         Output::Bytes {
             name: "replies",
@@ -385,8 +360,11 @@ fn a_before_request_hook_secret_placeholder_is_dropped_on_cross_domain_redirect(
         }
     });
 
-    let cross_domain_redirect = redirect_url(&proving_ground, 302, HOOK_ELSEWHERE_HOST);
-    let same_domain_redirect = redirect_url(&proving_ground, 307, HOOK_ENDPOINT_HOST);
+    let cross_domain_redirect =
+        redirect_url(&proving_ground, 302, HOOK_ELSEWHERE_HOST, HOOK_RECORD_PATH);
+    let same_domain_redirect =
+        redirect_url(&proving_ground, 307, HOOK_ENDPOINT_HOST, HOOK_RECORD_PATH);
+    let anon_redirect = redirect_url(&proving_ground, 302, HOOK_ELSEWHERE_HOST, PATH);
     let run_id = format!("hook-secret-redirect-{tier}");
 
     crawl_from(
@@ -396,6 +374,7 @@ fn a_before_request_hook_secret_placeholder_is_dropped_on_cross_domain_redirect(
             "seeds": [
                 { "url": cross_domain_redirect, "label": "authed" },
                 { "url": same_domain_redirect, "label": "authed" },
+                { "url": anon_redirect, "label": "anon" },
             ],
             "labels": {
                 "authed": {
@@ -409,7 +388,8 @@ fn a_before_request_hook_secret_placeholder_is_dropped_on_cross_domain_redirect(
                             }
                         }
                     }
-                }
+                },
+                "anon": {}
             },
             "settings": hook_settings(&proving_ground, tier, &json!({})),
             "hooks": [
@@ -465,14 +445,21 @@ fn a_before_request_hook_secret_placeholder_is_dropped_on_cross_domain_redirect(
     let same = &by_url[&same_domain_redirect];
     assert_eq!(same["kind"], json!("succeeded"), "{same}\n{stderr}");
 
-    // Second host received ZERO requests and ZERO secret sightings.
-    let elsewhere_hits = proving_ground
+    let anon = &by_url[&anon_redirect];
+    assert_eq!(anon["kind"], json!("succeeded"), "{anon}\n{stderr}");
+
+    // Second host received ZERO requests for the authenticated redirect's target
+    // and ZERO secret sightings.
+    let elsewhere_secret_hits = proving_ground
         .received_requests()
         .unwrap()
         .of_the_case()
-        .filter(|req| req.host == HOOK_ELSEWHERE_HOST)
+        .filter(|req| req.host == HOOK_ELSEWHERE_HOST && req.target == HOOK_RECORD_PATH)
         .count();
-    assert_eq!(elsewhere_hits, 0, "elsewhere.test must receive no request");
+    assert_eq!(
+        elsewhere_secret_hits, 0,
+        "elsewhere.test must receive no request for the secret-bearing redirect"
+    );
 
     let sightings = canaries.sightings(&proving_ground).unwrap();
     assert!(
@@ -481,5 +468,196 @@ fn a_before_request_hook_secret_placeholder_is_dropped_on_cross_domain_redirect(
                 .iter()
                 .all(|s| { s.placement == Placement::Planted && s.host == HOOK_ENDPOINT_HOST }),
         "secret canary must only appear on {HOOK_ENDPOINT_HOST}, got {sightings:?}"
+    );
+}
+
+fn sign_api_token_hook(params: &Value) -> Value {
+    if params.get("hook").is_some() {
+        return json!({
+            "result": {
+                "secret_headers": {
+                    "Authorization": {
+                        "form": "value",
+                        "placeholder": "api_token",
+                        "prefix": "Bearer ",
+                    }
+                }
+            }
+        });
+    }
+    json!({ "result": { "records": [] } })
+}
+
+/// Concurrent multi-Label browser crawls keep each Label's pooled browser
+/// Session `secrets.placeholders` strictly isolated: an anonymous Label never
+/// inherits an authenticated Label's placeholder bindings even when both
+/// Labels open pooled browser Sessions concurrently (ADRs 0092 and 0093).
+///
+/// Covers: story:4-111, setting:secrets.placeholders
+#[test]
+fn concurrent_multi_label_browser_sessions_isolate_secrets_placeholders() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 693).unwrap();
+    let mut canaries = Canaries::new(env.seed());
+    let secret_value = canaries
+        .plant_through(&proving_ground, SecretKind::HeaderValue)
+        .unwrap()
+        .value()
+        .to_owned();
+    let cache = browser_cache(&env).expect("Playwright's Chrome for Testing is installed");
+    let mut engine = attached_with(&env, Some(Duration::from_secs(90)), |command| {
+        command
+            .env(HOOK_SECRET_ENV, &secret_value)
+            .env(BROWSERS_PATH_VARIABLE, &cache);
+    });
+
+    let authed_urls = [
+        proving_ground.url(HOOK_ENDPOINT_HOST, "/api/record?label=authed-1"),
+        proving_ground.url(HOOK_ENDPOINT_HOST, "/api/record?label=authed-2"),
+    ];
+    let anon_urls = [
+        proving_ground.url(HOOK_ENDPOINT_HOST, "/api/record?label=anon-1"),
+        proving_ground.url(HOOK_ENDPOINT_HOST, "/api/record?label=anon-2"),
+    ];
+    let mut crawl_settings = hook_settings(&proving_ground, "browser", &json!({}));
+    crawl_settings["crawl"]["handler"] = json!({ "concurrency": 4 });
+    crawl_settings["politeness"] = json!({ "domain": { "delay": 0, "concurrency": 4 } });
+
+    crawl_from(
+        &mut engine,
+        &json!({
+            "run_id": "hook-multi-label-isolation",
+            "seeds": [
+                { "url": anon_urls[0], "label": "anon" },
+                { "url": authed_urls[0], "label": "authed" },
+                { "url": anon_urls[1], "label": "anon" },
+                { "url": authed_urls[1], "label": "authed" },
+            ],
+            "labels": {
+                "authed": {
+                    "settings": {
+                        "secrets": {
+                            "placeholders": {
+                                "api_token": {
+                                    "reference": format!("env:{HOOK_SECRET_ENV}"),
+                                    "domains": [HOOK_BOUND_DOMAIN],
+                                }
+                            }
+                        }
+                    }
+                },
+                "anon": {}
+            },
+            "settings": crawl_settings,
+            "hooks": [
+                { "name": "sign", "stage": "before_request" },
+            ],
+        }),
+        &mut |_, params| sign_api_token_hook(params),
+    );
+
+    let read = engine.call(
+        "outcomes",
+        "run.outcomes",
+        &json!({ "run_id": "hook-multi-label-isolation" }),
+        &mut |_| None,
+    );
+    let (_, stderr) = engine.finish_with_stderr();
+
+    let by_url: Map<String, Value> = read["result"]["outcomes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{read}\n{stderr}"))
+        .iter()
+        .map(|entry| {
+            (
+                entry["request"]["url"].as_str().unwrap().to_owned(),
+                entry.clone(),
+            )
+        })
+        .collect();
+
+    for url in &authed_urls {
+        let entry = &by_url[url];
+        assert_eq!(entry["kind"], json!("succeeded"), "{entry}\n{stderr}");
+    }
+    for url in &anon_urls {
+        let entry = &by_url[url];
+        assert_eq!(entry["kind"], json!("failed"), "{entry}\n{stderr}");
+        assert_eq!(
+            entry["error"]["code"],
+            json!("secret_unbound"),
+            "anonymous Label must never inherit authed Label secrets.placeholders: {entry}\n{stderr}"
+        );
+    }
+}
+
+/// A single `before_request` Hook returning two case-insensitively equal keys
+/// in `secret_headers` fails the attempt with `invalid_params` instead of
+/// silently dropping one key (ADR 0092).
+///
+/// Covers: story:4-111
+#[test]
+fn single_before_request_hook_duplicate_secret_headers_fails_with_invalid_params() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 694).unwrap();
+    let mut engine = attached_with(&env, Some(Duration::from_secs(60)), |command| {
+        command.env(HOOK_SECRET_ENV, "gf-fake-dup-secret-value");
+    });
+    let target_url = proving_ground.url(HOOK_ENDPOINT_HOST, HOOK_RECORD_PATH);
+
+    crawl_from(
+        &mut engine,
+        &json!({
+            "run_id": "hook-dup-secret-header",
+            "seeds": [{ "url": target_url, "label": "authed" }],
+            "labels": { "authed": {} },
+            "settings": hook_settings(
+                &proving_ground,
+                "http",
+                &json!({
+                    "api_token": {
+                        "reference": format!("env:{HOOK_SECRET_ENV}"),
+                        "domains": [HOOK_BOUND_DOMAIN],
+                    }
+                }),
+            ),
+            "hooks": [{ "name": "dup", "stage": "before_request" }],
+        }),
+        &mut |_, params| {
+            if params.get("hook").is_some() {
+                return json!({
+                    "result": {
+                        "secret_headers": {
+                            "Authorization": {
+                                "form": "value",
+                                "placeholder": "api_token",
+                                "prefix": "Bearer ",
+                            },
+                            "authorization": {
+                                "form": "value",
+                                "placeholder": "api_token",
+                                "prefix": "Token ",
+                            },
+                        }
+                    }
+                });
+            }
+            json!({ "result": { "records": [] } })
+        },
+    );
+
+    let read = engine.call(
+        "outcomes",
+        "run.outcomes",
+        &json!({ "run_id": "hook-dup-secret-header" }),
+        &mut |_| None,
+    );
+    let (_, stderr) = engine.finish_with_stderr();
+    let outcome = &read["result"]["outcomes"][0];
+    assert_eq!(outcome["kind"], json!("failed"), "{outcome}\n{stderr}");
+    assert_eq!(
+        outcome["error"]["code"],
+        json!("invalid_params"),
+        "{outcome}\n{stderr}"
     );
 }

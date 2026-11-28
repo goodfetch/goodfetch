@@ -718,8 +718,7 @@ impl Sessions {
         })
     }
 
-    /// Reads a new Session's own settings, layers them over any Label settings
-    /// handed over for the Run, and checks its extractor.
+    /// Reads a new Run-level Session's own settings and checks its extractor.
     async fn session_settings_for(
         &self,
         run: &Arc<BrowserRun>,
@@ -727,10 +726,7 @@ impl Sessions {
         context: &CallContext,
     ) -> Result<Values, CallError> {
         let own = own_settings(raw, run, context)?;
-        let label = self
-            .handler_pages
-            .session_settings(run.identity.id(), &SessionId(String::new()));
-        extractor_installed(label.with_nearer(&own), run, context).await
+        extractor_installed(own, run, context).await
     }
 
     /// Opens a page in the default Session of the live Run `run_id`, opened

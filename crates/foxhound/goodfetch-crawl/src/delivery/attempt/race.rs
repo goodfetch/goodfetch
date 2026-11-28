@@ -84,7 +84,7 @@ impl On<'_> {
                         tiers: tiers.clone(),
                         hand_over: Arc::clone(&hand_over),
                         pooled: self.in_browser.clone(),
-                        crawl_request: request,
+                        crawl_request: request.into_owned(),
                         context: self.context.clone(),
                         second_copies: tiering.second_copies.clone(),
                         domain_key: leased.waiting.key.clone(),

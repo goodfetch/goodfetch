@@ -989,7 +989,8 @@ impl On<'_> {
         for stage in stages {
             if *stage == CrawlHookStage::BeforeRequest {
                 match hook_call::before_request(self.hook_target()).await {
-                    Ok(changes) => *self.before_request.lock().await = Some(changes),
+                    Ok(Some(changes)) => *self.before_request.lock().await = Some(changes),
+                    Ok(None) => {}
                     Err(ended) => return Some(ended),
                 }
             } else {
@@ -1009,17 +1010,21 @@ impl On<'_> {
 
     /// The crawl request and hand-over with any `before_request` Hook plain
     /// headers and Secret-placeholder `secret_headers` applied (never
-    /// resolved values).
+    /// resolved values); borrows the leased request without cloning when no
+    /// `before_request` Hook ran.
     pub(super) async fn effective_request(
         &self,
         hand_over: &Arc<HandOver>,
     ) -> (
-        goodfetch_protocol::foxhound::crawl::CrawlRequest,
+        std::borrow::Cow<'_, goodfetch_protocol::foxhound::crawl::CrawlRequest>,
         Arc<HandOver>,
     ) {
         let guard = self.before_request.lock().await;
         let Some(changes) = guard.as_ref() else {
-            return (self.leased.crawl_request.clone(), Arc::clone(hand_over));
+            return (
+                std::borrow::Cow::Borrowed(&self.leased.crawl_request),
+                Arc::clone(hand_over),
+            );
         };
         let mut request = self.leased.crawl_request.clone();
         request.headers = changes.headers.clone();
@@ -1028,7 +1033,7 @@ impl On<'_> {
         } else {
             Arc::new(hand_over.with_secret_headers(changes.secret_headers.clone()))
         };
-        (request, hand_over)
+        (std::borrow::Cow::Owned(request), hand_over)
     }
 
     /// The attempt's handler request `params`, once its page-ready Hooks
@@ -1460,6 +1465,30 @@ impl On<'_> {
         if let Some(ended) = self.ended_in(before_fetch(navigates)).await {
             return Err(ended);
         }
+        // Lightpanda cannot send headers or before_request Hook secret headers;
+        // under `auto` escalate to the browser (or skip a light sample) before
+        // fetching.
+        if choice.tier == FetchTier::LightBrowser && choice.forced.is_none() {
+            let (effective, effective_hand_over) = self.effective_request(hand_over).await;
+            let unsent = light_browser_unsent(&effective).or_else(|| {
+                (!effective_hand_over.secret_headers.is_empty()).then_some("crawl_request.headers")
+            });
+            if let Some(call) = unsent {
+                let message = "Lightpanda cannot send headers added by before_request Hooks.";
+                if matches!(how, Chosen::Sample(_)) {
+                    return Err(Answer::failed(AttemptFailure::named(
+                        goodfetch_protocol::foxhound::fetch::BROWSER_REQUIRED.name,
+                        false,
+                        message.to_owned(),
+                    )));
+                }
+                return Ok(escalated_unhandled(
+                    goodfetch_protocol::foxhound::fetch::BROWSER_REQUIRED.name,
+                    message,
+                    call,
+                ));
+            }
+        }
         let (served, facts) = self
             .document(tiering, http, choice, hand_over)
             .await
@@ -1852,7 +1881,11 @@ impl On<'_> {
     /// Opens this attempt's browser Session when it has not opened yet,
     /// reporting `session` as the domain's waiting reason until it opens
     /// (spec #600; ADR 0102).
-    async fn ensure_browser_session_open(&self, tiers: &FetchTiers) -> Result<(), Answer> {
+    async fn ensure_browser_session_open(
+        &self,
+        tiers: &FetchTiers,
+        hand_over: &Arc<HandOver>,
+    ) -> Result<(), Answer> {
         if tiers
             .browser_session_open(self.run.identity.id(), self.in_browser)
             .await
@@ -1866,7 +1899,7 @@ impl On<'_> {
         );
         let opened = tokio::select! {
             biased;
-            opened = tiers.open_browser_session(self.run.identity.id(), self.in_browser, self.context) => {
+            opened = tiers.open_browser_session(hand_over, self.in_browser, self.context) => {
                 opened.map_err(|error| failed(&error))
             }
             _ = self.lease.ended() => Err(Answer::LeaseEnded),
@@ -1918,7 +1951,7 @@ impl On<'_> {
             None => base_hand_over,
         };
         let handed_over = tiers.hand_over(Arc::clone(&hand_over));
-        if let Err(answer) = self.ensure_browser_session_open(tiers).await {
+        if let Err(answer) = self.ensure_browser_session_open(tiers, &hand_over).await {
             return ended(answer);
         }
         let opened = tokio::select! {

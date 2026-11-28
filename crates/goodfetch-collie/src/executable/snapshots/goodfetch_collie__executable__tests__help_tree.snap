@@ -11,6 +11,7 @@ Commands:
   browser          Manages the browser builds this version pins in the Browser cache
   audit            Exports and verifies the user's Audit log
   certs            Lists, accepts and forgets the certificate pins of the user's known-certificates store
+  plugin           Installs Plugins into the Plugin store and pins them in the Plugin lockfile
   config           Shows the settings and where each value comes from
   doctor           Checks the installation: Goodfetch home, the installed executables, the Daemon, the version it runs and the browser build a Run launches, with a fix for each finding not in order, and writes a bug-report file to attach to an issue, which it sends nowhere. Exits 0 whatever it finds
   init             Writes a starter project this executable carries, which runs and tests itself, in TypeScript, Python or Rust, or deployment files for a Supported target with `--deploy`, never replacing a file already there
@@ -189,6 +190,148 @@ Options:
       --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
       --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
   -h, --help          Print help
+
+$ goodfetch-collie plugin --help
+Installs Plugins into the Plugin store and pins them in the Plugin lockfile
+
+Usage: goodfetch-collie plugin [OPTIONS] <COMMAND>
+
+Commands:
+  search  Searches the local signed Plugin index, returning each matching Plugin's name, OCI reference, pinned digest, kinds, signer identity, origin and conformance results so users choose a Plugin by what it has proved. Available on every surface
+  list    Lists every Plugin installed in the shared Plugin store with its kinds, digest, signer, network level, approvals, conformance results and `settings_schema`, marking Plugins of a kind the running Product lacks (`available_in_product: false`, `unsupported_kinds`) without deleting them. Available on every surface
+  add     Installs a Plugin from its OCI reference, `<registry>/<repository>@sha256:<hex>`, and pins its digest in the Plugin lockfile beside the project's configuration: a person's answer, asked at the terminal, and refused with `person_required` under `--json` or when stdin is no terminal
+  index   Manages the local signed Plugin index (for air-gapped hosts)
+  remove  Removes an installed Plugin from the Plugin store, its lockfile entry and its approvals in the Operator policy: a person's answer, asked at the terminal, and refused with `person_required` under `--json` or when stdin is no terminal
+  update  Updates an installed Plugin to a new digest-pinned release after printing the new digest, signer and permission diff once: a person's answer, asked at the terminal, and refused with `person_required` under `--json` or when stdin is no terminal
+  setup   Installs the host's attested confinement helper (`goodfetch-sandbox` and its AppArmor profile on Ubuntu 23.10+, or `goodfetch-filter-broker` and its Windows service on Windows) after verifying its Sigstore provenance attestation: a person's answer, asked at the terminal, and refused with `person_required` under `--json` or when stdin is no terminal
+
+Options:
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-collie plugin search --help
+Searches the local signed Plugin index, returning each matching Plugin's name, OCI reference, pinned digest, kinds, signer identity, origin and conformance results so users choose a Plugin by what it has proved. Available on every surface
+
+Usage: goodfetch-collie plugin search [OPTIONS]
+
+Options:
+      --kind <KIND>    Optional filter restricting results to Plugins implementing this kind
+      --query <QUERY>  Optional case-insensitive text query matching a Plugin's name, kinds or signer identity; omitted lists every Plugin in the index
+      --json           Prints the result as JSON
+      --attached       Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon         Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>   When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help           Print help
+
+$ goodfetch-collie plugin list --help
+Lists every Plugin installed in the shared Plugin store with its kinds, digest, signer, network level, approvals, conformance results and `settings_schema`, marking Plugins of a kind the running Product lacks (`available_in_product: false`, `unsupported_kinds`) without deleting them. Available on every surface
+
+Usage: goodfetch-collie plugin list [OPTIONS]
+
+Options:
+      --project <PROJECT>  The project configuration the Client found, layer 3 (ADR 0083): used to read the project's lockfile and settings when present
+      --json               Prints the result as JSON
+      --attached           Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon             Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>       When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help               Print help
+
+$ goodfetch-collie plugin add --help
+Installs a Plugin from its OCI reference, `<registry>/<repository>@sha256:<hex>`, and pins its digest in the Plugin lockfile beside the project's configuration: a person's answer, asked at the terminal, and refused with `person_required` under `--json` or when stdin is no terminal
+
+Usage: goodfetch-collie plugin add [OPTIONS] <REFERENCE>
+
+Arguments:
+  <REFERENCE>  The Plugin's OCI reference, pinned by its image index's digest
+
+Options:
+      --json          Refused: a person answers at a terminal, never under `--json`
+      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-collie plugin index --help
+Manages the local signed Plugin index (for air-gapped hosts)
+
+Usage: goodfetch-collie plugin index [OPTIONS] <COMMAND>
+
+Commands:
+  import  Imports a fresh signed Plugin index verified offline against the bundled trust root: a person's answer, asked at the terminal, and refused with `person_required` under `--json` or when stdin is no terminal
+
+Options:
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-collie plugin index import --help
+Imports a fresh signed Plugin index verified offline against the bundled trust root: a person's answer, asked at the terminal, and refused with `person_required` under `--json` or when stdin is no terminal
+
+Usage: goodfetch-collie plugin index import [OPTIONS] <FILE>
+
+Arguments:
+  <FILE>  Path to the signed Plugin index JSON file
+
+Options:
+      --json          Refused: a person answers at a terminal, never under `--json`
+      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-collie plugin remove --help
+Removes an installed Plugin from the Plugin store, its lockfile entry and its approvals in the Operator policy: a person's answer, asked at the terminal, and refused with `person_required` under `--json` or when stdin is no terminal
+
+Usage: goodfetch-collie plugin remove [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  The name of the Plugin to remove
+
+Options:
+      --json          Refused: a person answers at a terminal, never under `--json`
+      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-collie plugin update --help
+Updates an installed Plugin to a new digest-pinned release after printing the new digest, signer and permission diff once: a person's answer, asked at the terminal, and refused with `person_required` under `--json` or when stdin is no terminal
+
+Usage: goodfetch-collie plugin update [OPTIONS] <REFERENCE>
+
+Arguments:
+  <REFERENCE>  The target OCI reference (`<registry>/<repository>@sha256:<hex>`) or Plugin name listed in the Plugin index
+
+Options:
+      --json          Refused: a person answers at a terminal, never under `--json`
+      --attached      Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon        Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-collie plugin setup --help
+Installs the host's attested confinement helper (`goodfetch-sandbox` and its AppArmor profile on Ubuntu 23.10+, or `goodfetch-filter-broker` and its Windows service on Windows) after verifying its Sigstore provenance attestation: a person's answer, asked at the terminal, and refused with `person_required` under `--json` or when stdin is no terminal
+
+Usage: goodfetch-collie plugin setup [OPTIONS] --helper <HELPER> --attestation <ATTESTATION>
+
+Options:
+      --helper <HELPER>
+          Path to the confinement helper executable (`goodfetch-sandbox` on Linux or `goodfetch-filter-broker.exe` on Windows) to verify and install
+      --attestation <ATTESTATION>
+          Path to the Sigstore provenance attestation JSON for `--helper`
+      --profile <PROFILE>
+          Optional path to a Linux AppArmor profile to verify and install alongside `goodfetch-sandbox`
+      --profile-attestation <PROFILE_ATTESTATION>
+          Path to the Sigstore provenance attestation JSON for `--profile`
+      --json
+          Refused: a person answers at a terminal, never under `--json`
+      --attached
+          Runs the call on an Attached engine in this process, even when a Daemon runs
+      --color <WHEN>
+          When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --daemon
+          Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+  -h, --help
+          Print help
 
 $ goodfetch-collie config --help
 Shows the settings and where each value comes from

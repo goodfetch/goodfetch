@@ -8,6 +8,7 @@
 //! approved (ADRs 0016, 0033).
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -35,7 +36,7 @@ pub const FILE_RULES: &[&str] = &[
 
 /// One instance's own folders and values, which the engine sets up before
 /// it starts the instance.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Instance {
     /// The Plugin's unpacked bundle in the Plugin store.
     pub bundle: PathBuf,
@@ -49,8 +50,21 @@ pub struct Instance {
     pub env: BTreeMap<String, String>,
 }
 
+impl fmt::Debug for Instance {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let env_keys: Vec<&str> = self.env.keys().map(String::as_str).collect();
+        formatter
+            .debug_struct("Instance")
+            .field("bundle", &self.bundle)
+            .field("runtime", &self.runtime)
+            .field("folders", &self.folders)
+            .field("env_keys", &env_keys)
+            .finish()
+    }
+}
+
 /// What one instance may do, which its OS's applier enforces.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Policy {
     pub network_level: NetworkLevel,
     /// The paths it may read: its bundle, its runtime and the files its
@@ -64,6 +78,21 @@ pub struct Policy {
     /// Its whole environment; nothing is inherited.
     pub env: BTreeMap<String, String>,
     pub limits: Limits,
+}
+
+impl fmt::Debug for Policy {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let env_keys: Vec<&str> = self.env.keys().map(String::as_str).collect();
+        formatter
+            .debug_struct("Policy")
+            .field("network_level", &self.network_level)
+            .field("reads", &self.reads)
+            .field("writes", &self.writes)
+            .field("executables", &self.executables)
+            .field("env_keys", &env_keys)
+            .field("limits", &self.limits)
+            .finish()
+    }
 }
 
 /// Why no policy can be built for an instance.

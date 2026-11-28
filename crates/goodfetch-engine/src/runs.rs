@@ -108,6 +108,10 @@ pub use self::clean_up::{Answering, Chosen, CleanUpVersions, Fallback, Holding, 
 pub use self::end::RunEnd;
 pub use self::import::fuzz_run_state_import;
 pub use self::keys::RunKeys;
+pub use self::plugin_effects::RunEffectJournal;
+pub use self::plugin_spend::{
+    RunSpendAccountant, RunStreamAccountant, limit_not_understood, limit_reached,
+};
 pub use self::progress::{PartValue, PauseHeld, Progress, ProgressPart, TypedPart, TypedParts};
 pub use self::reader::{RunFileOpener, RunReader};
 pub use self::reindex::{Reindexed, reindex};
@@ -125,6 +129,7 @@ use self::folder::{
 };
 use self::keys::KeysParts;
 use self::lifecycle::{InvalidRunTransition, Next, RunEvent};
+use self::plugin_secret::PluginSecretResolver;
 use self::progress::Progressing;
 use self::reader::Following;
 use self::report::EndFacts;
@@ -148,6 +153,7 @@ use crate::ledger::{ChargeError, Charged, ChargingParts, RunCharging, StorageFai
 use crate::local_addresses::{self, Rotation};
 use crate::mask::{Masks, Redaction, Scope};
 use crate::metrics::{FolderStorage, Metrics};
+use crate::plugin_kinds::SdkHandlers;
 use crate::plugin_kinds::run_plugins::RunPlugins;
 use crate::politeness::{
     OnStorageFailures, PolitenessOptions, PolitenessTables, RunPoliteness, RunPolitenessParts,
@@ -451,6 +457,25 @@ pub struct Resume {
     /// so its kind's [`Driving::reopen_check`] is not run: a start's
     /// resume, or `run.retry_failed` after one.
     pub redeclared: bool,
+    /// Third-party Plugins whose changed digest this resume accepts (ADR 0033).
+    pub accept_plugin_change: Vec<String>,
+    /// Who asked to accept any third-party Plugin digest change on resume,
+    /// as the Audit log records them.
+    pub accepted_by: Option<RollbackBy>,
+}
+
+/// A third-party Plugin recorded in a Run's state whose installed digest
+/// changed before a resume without `--accept-plugin-change` (ADR 0033).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginChanged {
+    /// The Run ID.
+    pub run_id: RunId,
+    /// The third-party Plugin's name.
+    pub plugin: String,
+    /// The multi-platform image index digest recorded when the Run used it.
+    pub recorded_digest: String,
+    /// The digest currently installed in the Plugin store, or none.
+    pub current_digest: Option<String>,
 }
 
 /// The Checkpoint a resume makes the Run's run file here (ADR 0002).
@@ -994,6 +1019,19 @@ pub enum RunError {
     /// note of #2322).
     #[error("the Checkpoint of `{}` is behind its run file here", .0.run_id)]
     Behind(Behind),
+    /// A third-party Plugin recorded in the Run's state changed digest before
+    /// the resume and was not named in `accept_plugin_change` (ADR 0033).
+    #[error("the third-party Plugin `{}` of `{}` changed digest", .0.plugin, .0.run_id)]
+    PluginChanged(PluginChanged),
+    /// An SDK handler recorded in the Run's state is no longer registered on
+    /// the resuming Connection (ADR 0104).
+    #[error("SDK handler `{handler}` used by Run `{run_id}` is not registered")]
+    MissingSdkHandler {
+        /// The Run ID being resumed.
+        run_id: RunId,
+        /// The missing SDK handler's name.
+        handler: String,
+    },
     /// Its kind's [`Driving::reopen_check`] refused a reopen no start
     /// under the Run's ID declared again, with the error it carries.
     #[error("the reopen was refused: {0}")]
@@ -1293,7 +1331,9 @@ enum Command {
     StopAll(Cause, oneshot::Sender<Vec<watch::Receiver<Option<Ended>>>>),
     StopConnection(ConnectionId, oneshot::Sender<ConnectionEnded>),
     Outlive(ConnectionId),
+    SetSdkHandlers(Option<ConnectionId>, SdkHandlers),
     LiveCount(oneshot::Sender<usize>),
+    LivePlugins(oneshot::Sender<Vec<(RunId, Arc<RunPlugins>)>>),
     Health(oneshot::Sender<RegistryHealth>),
     Folder(RunId, oneshot::Sender<PathBuf>),
     Governor(oneshot::Sender<Governor>),
@@ -1377,12 +1417,13 @@ impl Command {
             | Self::Locate(run_id, _)
             | Self::Discard(run_id, _)
             | Self::Edit(run_id, _) => Reach::Run(run_id.clone()),
-            Self::Outlive(_) => Reach::InOrder,
+            Self::Outlive(_) | Self::SetSdkHandlers(..) => Reach::InOrder,
             Self::Drain(..) | Self::StopAll(..) | Self::StopConnection(..) => Reach::Every,
             Self::Ended(..)
             | Self::Checkpointed(..)
             | Self::Discarded(..)
             | Self::LiveCount(_)
+            | Self::LivePlugins(_)
             | Self::Health(_)
             | Self::Folder(..)
             | Self::Governor(_)
@@ -1822,6 +1863,7 @@ impl Runs {
             turned_busy: Vec::new(),
             draining: false,
             outliving: std::collections::BTreeSet::new(),
+            sdk_handlers: BTreeMap::new(),
             found_ended: std::collections::BTreeSet::new(),
             sampled: Vec::new(),
             discarding: std::collections::BTreeSet::new(),
@@ -3011,6 +3053,72 @@ impl Runs {
         }
     }
 
+    /// Binds `handlers` to the Runs started or resumed by this Connection
+    /// (ADR 0104), so only this Connection's Runs route calls to its SDK
+    /// handlers.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future may leave the binding unset.
+    pub(crate) async fn set_sdk_handlers(&self, handlers: SdkHandlers) {
+        let _ = self
+            .commands
+            .send(Command::SetSdkHandlers(self.connection, handlers))
+            .await;
+    }
+
+    /// Live Runs currently using the Plugin `name` (ADR 0033, issue 928).
+    pub(crate) async fn runs_using_plugin(&self, name: &str) -> Vec<RunId> {
+        let (answer, answered) = oneshot::channel();
+        if self
+            .commands
+            .send(Command::LivePlugins(answer))
+            .await
+            .is_err()
+        {
+            return Vec::new();
+        }
+        let Ok(live) = answered.await else {
+            return Vec::new();
+        };
+        let mut using = Vec::new();
+        for (run_id, plugins) in live {
+            if plugins.is_using(name).await {
+                using.push(run_id);
+            }
+        }
+        using
+    }
+
+    /// Enforces Plugin revocations from `index` across every live Run, stopping
+    /// any running instance whose digest or signer is revoked and auditing each
+    /// stop (ADR 0033, issue 911).
+    pub(crate) async fn enforce_plugin_revocations(
+        &self,
+        index: &goodfetch_protocol::plugin::index::PluginIndex,
+    ) -> Vec<(RunId, Vec<String>)> {
+        let (answer, answered) = oneshot::channel();
+        if self
+            .commands
+            .send(Command::LivePlugins(answer))
+            .await
+            .is_err()
+        {
+            return Vec::new();
+        }
+        let Ok(live) = answered.await else {
+            return Vec::new();
+        };
+        let mut stopped = Vec::new();
+        for (run_id, plugins) in live {
+            let names = plugins.enforce_revocations(index).await;
+            if !names.is_empty() {
+                stopped.push((run_id, names));
+            }
+        }
+        stopped
+    }
+
     /// How many Runs are live; none once the registry has stopped.
     ///
     /// # Cancel safety
@@ -3489,6 +3597,10 @@ struct Registry {
     /// The Daemon's Connections whose Runs go on once they end: the CLI's,
     /// one per command.
     outliving: std::collections::BTreeSet<ConnectionId>,
+    /// The SDK handlers declared by each Connection (ADR 0104): keyed by
+    /// `Option<ConnectionId>` (`None` on an Attached engine, `Some(id)` per
+    /// Daemon Connection) so each Client's Runs route only to its own Client.
+    sdk_handlers: BTreeMap<Option<ConnectionId>, SdkHandlers>,
     /// The Runs a start found finished: a later call that ends one did
     /// nothing, which its report says (ADR 0102).
     found_ended: std::collections::BTreeSet<RunId>,
@@ -3728,7 +3840,11 @@ impl Registry {
                 let _ = answer.send(ended);
             }
             Command::Outlive(connection) => _ = self.outliving.insert(connection),
+            Command::SetSdkHandlers(connection, handlers) => {
+                self.sdk_handlers.insert(connection, handlers);
+            }
             Command::LiveCount(answer) => _ = answer.send(self.live.len()),
+            Command::LivePlugins(answer) => _ = answer.send(self.live_plugins()),
             Command::Health(answer) => {
                 let _ = answer.send(self.health());
             }
@@ -4171,6 +4287,7 @@ impl Registry {
     /// stop with it, and answers their ends and those of the Runs that
     /// outlive it, unless the engine drains, whose drain ends them.
     async fn connection_ended(&mut self, connection: ConnectionId) -> ConnectionEnded {
+        self.sdk_handlers.remove(&Some(connection));
         let outlives = self.outliving.contains(&connection) && !self.draining;
         let stopping = self.stopping_with(connection);
         let stopping = self.stop_by_client(stopping).await;
@@ -4643,20 +4760,8 @@ impl Registry {
         let resolved = settings.as_ref().map(RunSettings::resolved);
         let share = get_or_default(resolved, &RUN_SHARE);
         let read_interval = ledger_read_interval(settings.as_ref());
-        // A kind whose contribution names no setting for it logs its
-        // Provenance (ADR 0138).
-        let logs_provenance = self
-            .driving(kind)
-            .provenance_log
-            .is_none_or(|setting| get_or_default(resolved, setting));
         let owner = Arc::new(self.owner.child_for(OwnerKind::Run));
-        let trace = run_trace::RunTrace::new(
-            Arc::clone(&owner),
-            folder,
-            keys.secrets.mask().clone(),
-            self.setup.metrics.counted_work().clone(),
-            logs_provenance,
-        );
+        let trace = self.run_trace(kind, &owner, folder, resolved, keys.secrets.mask().clone());
         let (identity, stop) = RunIdentity::new(run_identity::Parts {
             id: run_id.clone(),
             folder: folder.to_owned(),
@@ -4683,15 +4788,7 @@ impl Registry {
         let runs = self.handle(connection);
         let (let_finish, finish) = watch::channel(false);
         let warnings = ReportWarnings::new(state.clone(), keys.secrets.mask().clone());
-        let keys = RunKeys::new(KeysParts {
-            secrets: keys.secrets,
-            key: keys.key,
-            unsealed_open: keys.unsealed_open,
-            identity: identity.clone(),
-            state: state.clone(),
-            settings: self.setup.engine.settings().clone(),
-            engine_secrets: self.setup.secrets.clone(),
-        });
+        let keys = self.run_keys(keys, &identity, &state);
         let politeness = RunPoliteness::new(RunPolitenessParts {
             shared: Arc::clone(&self.politeness),
             run_id: run_id.to_string(),
@@ -4720,6 +4817,16 @@ impl Registry {
                     finish,
                     send_window.clone(),
                 ),
+                plugins: self.plugins(
+                    keys.secrets(),
+                    &identity,
+                    &owner,
+                    &charging,
+                    &warnings,
+                    &trace,
+                    &state,
+                    self.sdk_handlers.get(&connection).cloned(),
+                ),
                 charging,
                 keys,
                 warnings,
@@ -4731,7 +4838,6 @@ impl Registry {
                 trace,
                 entropy: RunEntropy::new(self.setup.entropy.fork()),
                 send_window,
-                plugins: self.plugins(run_id, &owner),
             }),
             identity,
             state,
@@ -4741,16 +4847,105 @@ impl Registry {
         (run, let_finish)
     }
 
-    /// The process Plugins of the Run `run_id`, started as tasks of its
-    /// `owner` (ADR 0145).
-    fn plugins(&self, run_id: &RunId, owner: &Arc<TaskOwner>) -> Arc<RunPlugins> {
-        Arc::new(RunPlugins::new(
-            self.setup.engine.home(),
-            self.setup.engine.places().cloned(),
-            self.setup.product,
-            run_id.clone(),
+    /// Builds a Run's trace writer with its kind's provenance-logging rule
+    /// (ADR 0138).
+    fn run_trace(
+        &self,
+        kind: RunKind,
+        owner: &Arc<TaskOwner>,
+        folder: &Path,
+        resolved: Option<&Resolved>,
+        mask: crate::mask::Mask,
+    ) -> run_trace::RunTrace {
+        let logs_provenance = self
+            .driving(kind)
+            .provenance_log
+            .is_none_or(|setting| get_or_default(resolved, setting));
+        run_trace::RunTrace::new(
             Arc::clone(owner),
-        ))
+            folder,
+            mask,
+            self.setup.metrics.counted_work().clone(),
+            logs_provenance,
+        )
+    }
+
+    /// Live `(RunId, RunPlugins)` pairs for `plugin.remove`'s live-use check.
+    fn live_plugins(&self) -> Vec<(RunId, Arc<RunPlugins>)> {
+        self.live
+            .iter()
+            .filter_map(|(id, entry)| {
+                entry
+                    .run
+                    .as_ref()
+                    .map(|live| (id.clone(), Arc::clone(&live.shared.plugins)))
+            })
+            .collect()
+    }
+
+    /// The process Plugins of the Run `identity` names, started as tasks of
+    /// its `owner` (ADR 0145), wired with its spend accountant and attached as
+    /// its process-Plugin Secret provider.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "wires one live Run's Plugin powers (audit, spend, effects journal and secret provider)"
+    )]
+    fn plugins(
+        &self,
+        secrets: &RunSecrets,
+        identity: &RunIdentity,
+        owner: &Arc<TaskOwner>,
+        charging: &RunCharging,
+        warnings: &ReportWarnings,
+        trace: &run_trace::RunTrace,
+        state: &RunState,
+        sdk_handlers: Option<SdkHandlers>,
+    ) -> Arc<RunPlugins> {
+        let clock = self.setup.engine.clock();
+        let plugins = Arc::new(
+            RunPlugins::new(
+                self.setup.engine.home(),
+                self.setup.engine.places().cloned(),
+                self.setup.product,
+                identity.id().clone(),
+                (Arc::clone(owner), clock),
+            )
+            .with_audit(self.setup.engine.audit().clone())
+            .with_run_recorder(report::RunPluginRecorder::new(state.clone()))
+            .with_spend(RunSpendAccountant::new(
+                crate::tasks::TaskStarter::clone(owner),
+                charging.clone(),
+                warnings.clone(),
+            ))
+            .with_streams(RunStreamAccountant::new(charging.clone(), trace.clone()))
+            .with_effects_journal(RunEffectJournal::new(state.clone(), clock))
+            .with_shim(self.setup.engine.plugin_shim().clone())
+            .with_governor(self.setup.governor.clone())
+            .with_sdk_handlers(sdk_handlers)
+            .with_sandbox_probe(self.setup.engine.sandbox_probe().clone()),
+        );
+        secrets.set_plugin_provider(Arc::new(PluginSecretResolver::new(
+            Arc::clone(&plugins),
+            identity.clone(),
+            charging.clone(),
+            trace.clone(),
+            secrets.without_plugin_provider(),
+            self.setup.engine.sandbox_probe().clone(),
+        )));
+        plugins
+    }
+
+    /// The live Run's Secrets and data key holder (ADR 0145).
+    fn run_keys(&self, keys: Keys, identity: &RunIdentity, state: &RunState) -> RunKeys {
+        RunKeys::new(KeysParts {
+            secrets: keys.secrets,
+            key: keys.key,
+            unsealed_open: keys.unsealed_open,
+            identity: identity.clone(),
+            state: state.clone(),
+            settings: self.setup.engine.settings().clone(),
+            engine_secrets: self.setup.secrets.clone(),
+        })
     }
 
     /// The progress of the live Run `run_id`, as `start` is, whose every
@@ -5863,6 +6058,9 @@ pub mod lifecycle;
 mod list;
 mod opening;
 pub mod outcome;
+mod plugin_effects;
+mod plugin_secret;
+mod plugin_spend;
 mod progress;
 mod reader;
 mod reindex;

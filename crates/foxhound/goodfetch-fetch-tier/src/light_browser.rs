@@ -58,7 +58,7 @@ const BODY_CALL: &str = "crawl_request.body";
 /// What Provenance and `browser_required` name, in place of a call, as
 /// the cause of a crawl request the tier cannot send: its headers (issue
 /// 3660).
-const HEADERS_CALL: &str = "crawl_request.headers";
+pub(crate) const HEADERS_CALL: &str = "crawl_request.headers";
 
 /// What of `request` the tier cannot send, by the name Provenance and
 /// `browser_required` give it: its method when it is no `GET`, else its

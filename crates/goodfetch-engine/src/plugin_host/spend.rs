@@ -16,7 +16,6 @@ use goodfetch_protocol::plugin::settings::SpendOverride;
 use goodfetch_protocol::plugin::spend::{PLUGIN_PRICE_UNKNOWN, PluginPriceUnknownDetails};
 
 use crate::call_error::CallError;
-use crate::plugin_host::instance::CallFailure;
 
 /// Spend accounting and operator price overrides handed to a
 /// [`PluginInstance`](super::instance::PluginInstance) (ADR 0033, issues 940
@@ -166,12 +165,11 @@ impl DeclaredSpend {
     /// Reserves each priced unit before a call goes, refusing an unpriced unit
     /// under a currency Limit with `plugin_price_unknown` and a crossed Limit
     /// with `limit_reached`.
-    pub(super) async fn reserve(&self) -> Result<CallSpend, CallFailure> {
+    pub(super) async fn reserve(&self) -> Result<CallSpend, CallError> {
         let ticket = self
             .accountant
             .reserve(&self.plugin, self.units.clone())
-            .await
-            .map_err(CallFailure::Refused)?;
+            .await?;
         Ok(CallSpend { ticket })
     }
 }
@@ -188,15 +186,12 @@ impl CallSpend {
         sent: bool,
         answered: bool,
         reported: ReportedSpend,
-    ) -> Result<(), CallFailure> {
+    ) -> Result<(), CallError> {
         if !sent {
             self.ticket.cancel().await;
             return Ok(());
         }
-        self.ticket
-            .finish(answered, reported)
-            .await
-            .map_err(CallFailure::Refused)
+        self.ticket.finish(answered, reported).await
     }
 }
 

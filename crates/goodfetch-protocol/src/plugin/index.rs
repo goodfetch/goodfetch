@@ -194,7 +194,7 @@ pub struct Revocation {
 impl Revocation {
     /// Whether this revocation matches `digest` or `signer`.
     #[must_use]
-    pub fn matches(&self, digest: Option<&str>, signer: Option<&SignerIdentity>) -> bool {
+    fn matches(&self, digest: Option<&str>, signer: Option<&SignerIdentity>) -> bool {
         let digest_hit = self
             .digest
             .as_deref()

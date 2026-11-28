@@ -303,7 +303,7 @@ pub async fn add(
         lockfile,
         &cache,
         &catalog,
-        fetching.clock.timestamp(),
+        fetching.now(),
     )
     .await
 }

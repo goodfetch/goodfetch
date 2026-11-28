@@ -1456,13 +1456,13 @@ impl Pages {
         let Some(response) = arrival::arrived(page_id, navigated?, events).await else {
             return Ok(Navigated { response: None });
         };
-        self.finish_navigation(
+        Box::pin(self.finish_navigation(
             page_id,
             &page,
             (destination, wait_until, timeout),
             (response, blocked_before, run_hooks),
             events,
-        )
+        ))
         .await
     }
 

@@ -225,6 +225,12 @@ pub struct Fetching {
 }
 
 impl Fetching {
+    /// Current wall-clock timestamp from this fetcher's clock.
+    #[must_use]
+    pub fn now(&self) -> jiff::Timestamp {
+        self.clock.timestamp()
+    }
+
     /// Downloads allowed from their pinned URLs, with no mapping, no
     /// private-endpoint refusal, Mozilla's roots alone and RFC 8305's
     /// delays, on `clock`.

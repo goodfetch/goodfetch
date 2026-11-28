@@ -4851,7 +4851,8 @@ impl Registry {
             .with_effects_journal(RunEffectJournal::new(state.clone(), clock))
             .with_shim(self.setup.engine.plugin_shim().clone())
             .with_governor(self.setup.governor.clone())
-            .with_sdk_handlers(sdk_handlers),
+            .with_sdk_handlers(sdk_handlers)
+            .with_sandbox_probe(self.setup.engine.sandbox_probe().clone()),
         );
         secrets.set_plugin_provider(Arc::new(PluginSecretResolver::new(
             Arc::clone(&plugins),

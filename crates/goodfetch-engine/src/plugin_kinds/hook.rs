@@ -78,6 +78,26 @@ impl ProcessHook {
         &self.name
     }
 
+    /// Authorizes a page call-back made by this Hook, returning a journaled
+    /// effect handle when the call requires effect journaling.
+    ///
+    /// # Errors
+    ///
+    /// Returns the gate's `CallError` when the action is refused or denied.
+    pub async fn authorize_page_call(
+        &self,
+        method: &str,
+        stage: HookStageName,
+        logged_in: bool,
+        current_url: &url::Url,
+    ) -> Result<Option<Box<dyn crate::plugin_gate::PluginEffectEntry>>, CallError> {
+        let Some(gate) = &self.effects else {
+            return Ok(None);
+        };
+        gate.authorize_page_call(method, Some(stage), logged_in, current_url, None)
+            .await
+    }
+
     /// Its [`EffectsGate`] for authorizing `page.*` / `locator.*` callbacks.
     #[must_use]
     pub fn effects(&self) -> Option<&EffectsGate> {

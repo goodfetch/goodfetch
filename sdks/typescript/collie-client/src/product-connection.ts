@@ -34,7 +34,6 @@ import {
   type GoodfetchError,
   type OperationNames,
 } from "./goodfetch-error.ts";
-import { refuseHandlersOnEdge } from "./edge-runtime.ts";
 import {
   DaemonUnreachableError,
   EngineNotFoundError,

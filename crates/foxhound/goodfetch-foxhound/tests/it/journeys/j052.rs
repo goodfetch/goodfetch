@@ -4,10 +4,11 @@
 
 use std::path::Path;
 
-use goodfetch_protocol::home::RUN_TRACE_PLUGIN_CALLS;
 use goodfetch_protocol::result_document::ResultDocument;
-use goodfetch_test_client::HomeLayout;
-use goodfetch_test_support::{JourneyRun, run_plugin_journey_add_and_run};
+use goodfetch_test_support::JourneyRun;
+
+#[path = "../../../../../goodfetch-collie/tests/it/journeys/j052_steps.rs"]
+mod j052_steps;
 
 const FOXHOUND: &str = env!("CARGO_BIN_EXE_goodfetch-foxhound");
 
@@ -21,10 +22,7 @@ fn foxhound_cli() {
         ResultDocument::journey,
     )
     .expect("J-052's foxhound-cli variant starts");
-    let layout = HomeLayout::of(run.env().home());
-    let policy_path = layout.operator_policy();
-    let trace_path = layout.run_trace("plugin-journey", RUN_TRACE_PLUGIN_CALLS);
-    run_plugin_journey_add_and_run(&mut run, &policy_path, &trace_path);
+    j052_steps::run_plugin_journey_add_and_run(&mut run);
     run.finish()
         .expect("J-052's document is written")
         .assert_proved();

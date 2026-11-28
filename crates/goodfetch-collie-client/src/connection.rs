@@ -1012,21 +1012,23 @@ async fn open_transport(
     deadline: Option<&(Duration, goodfetch_protocol::settings::SettingLimit)>,
 ) -> Result<transport::Opened, Error> {
     let (opened_network, opened_endpoint) = (network.clone(), endpoint.clone());
-    let mut opening = tasks.spawn_on(
-        async move { transport::open(&opened_network, &opened_endpoint).await },
+    let deadline_owned = deadline.cloned();
+    let opening = tasks.spawn_on(
+        async move {
+            let fut = transport::open(&opened_network, &opened_endpoint);
+            match (expiry, deadline_owned) {
+                (Some(expiry), Some((after, limit))) => {
+                    let Ok(opened) = tokio::time::timeout_at(expiry, fut).await else {
+                        return Err(connect_timeout::exceeded(after, limit));
+                    };
+                    opened.map_err(Error::unreachable)
+                }
+                _ => fut.await.map_err(Error::unreachable),
+            }
+        },
         handle,
     );
-    match (expiry, deadline) {
-        (Some(expiry), Some((after, limit))) => {
-            let Ok(opened) = tokio::time::timeout_at(expiry, &mut opening).await else {
-                opening.abort();
-                return Err(connect_timeout::exceeded(*after, limit.clone()));
-            };
-            joined(opened)?
-        }
-        _ => joined(opening.await)?,
-    }
-    .map_err(Error::unreachable)
+    joined(opening.await)?
 }
 
 /// The save of a file to the program's path, whose reply reads as `T`.

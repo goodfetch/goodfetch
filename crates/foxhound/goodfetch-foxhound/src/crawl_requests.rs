@@ -13,7 +13,6 @@ use std::sync::PoisonError;
 use goodfetch_collie_client::{ClientConnection, Error, HandlerCall, HandlerRequests};
 use goodfetch_protocol::foxhound::crawl::CRAWL_REQUEST_HANDLE;
 use goodfetch_protocol::run::RunId;
-use serde_json::Value;
 use tokio::sync::Notify;
 
 use crate::sync::{Mutex, MutexGuard};
@@ -172,5 +171,5 @@ impl Drop for Reader<'_> {
 
 /// The Run ID a Crawl request names.
 fn run_of(call: &HandlerCall) -> Option<&str> {
-    call.params().get("run_id").and_then(Value::as_str)
+    call.param_str("run_id")
 }

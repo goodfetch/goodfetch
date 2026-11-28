@@ -78,9 +78,18 @@ impl Permission {
     /// `direct`.
     #[must_use]
     pub fn needed_by(manifest: &PluginManifest) -> Vec<Self> {
-        let permissions = &manifest.permissions;
-        let granted = |grant| permissions.grants.contains(&grant);
         let mut needed = Vec::new();
+        Self::push_domain_permissions(manifest, &mut needed);
+        Self::push_secret_permissions(manifest, &mut needed);
+        Self::push_browser_permissions(manifest, &mut needed);
+        if manifest.network_level == NetworkLevel::Direct {
+            needed.push(Self::Direct);
+        }
+        needed
+    }
+
+    fn push_domain_permissions(manifest: &PluginManifest, needed: &mut Vec<Self>) {
+        let permissions = &manifest.permissions;
         for (grant, each) in [
             (
                 Grant::Effects,
@@ -91,14 +100,18 @@ impl Permission {
                 Self::SessionCredentials { domain }
             }),
         ] {
-            if granted(grant) {
+            if permissions.grants.contains(&grant) {
                 needed.extend(permissions.domains.iter().cloned().map(each));
             }
         }
+    }
+
+    fn push_secret_permissions(manifest: &PluginManifest, needed: &mut Vec<Self>) {
+        let permissions = &manifest.permissions;
         needed.extend(permissions.secrets.iter().map(|reference| Self::Secret {
             reference: reference.clone(),
         }));
-        if granted(Grant::SecretValue) {
+        if permissions.grants.contains(&Grant::SecretValue) {
             needed.extend(
                 permissions
                     .secrets
@@ -108,6 +121,9 @@ impl Permission {
                     }),
             );
         }
+    }
+
+    fn push_browser_permissions(manifest: &PluginManifest, needed: &mut Vec<Self>) {
         for browser in &manifest.browsers {
             needed.extend(
                 browser
@@ -120,10 +136,6 @@ impl Permission {
                     }),
             );
         }
-        if manifest.network_level == NetworkLevel::Direct {
-            needed.push(Self::Direct);
-        }
-        needed
     }
 
     /// Its key under `plugins.<name>.approved`.
@@ -175,7 +187,16 @@ pub struct StatedPermission {
 /// limits.
 #[must_use]
 pub fn stated(permission: Permission) -> StatedPermission {
-    let (lets, cannot_check) = match &permission {
+    let (lets, cannot_check) = describe_permission(&permission);
+    StatedPermission {
+        permission,
+        lets,
+        cannot_check,
+    }
+}
+
+fn describe_permission(permission: &Permission) -> (String, String) {
+    match permission {
         Permission::Effects { domain } => (
             format!("cause Effects on {domain}: page actions that change a page, navigations while logged in, and requests other than GET or HEAD, each through the Effect journal"),
             "whether an Effect is the one you meant: the engine holds it to the Effects rule and journals it, but does not judge its purpose".to_owned(),
@@ -204,11 +225,6 @@ pub fn stated(permission: Permission) -> StatedPermission {
             "reach the network directly rather than through the engine".to_owned(),
             "connections beyond its configured destinations, including addresses learned during the run, DNS rebinding, loopback, the local network and the cloud-metadata address (on Linux and macOS), nor its writes, which are not held to the Effects rule or the egress policy".to_owned(),
         ),
-    };
-    StatedPermission {
-        permission,
-        lets,
-        cannot_check,
     }
 }
 
@@ -257,6 +273,20 @@ pub(crate) fn is_false(flag: &bool) -> bool {
 }
 
 impl Approvals {
+    /// Whether any approved entry for `permission`'s kind satisfies `predicate`
+    /// (for [`Permission::Direct`], whether `direct` is approved).
+    #[must_use]
+    pub fn covers_matching(
+        &self,
+        permission: &Permission,
+        predicate: impl Fn(&str) -> bool,
+    ) -> bool {
+        match self.set(permission) {
+            Some(set) => set.iter().any(|entry| predicate(entry)),
+            None => self.direct,
+        }
+    }
+
     /// The set that approves `permission`'s kind, none for `direct`.
     fn set(&self, permission: &Permission) -> Option<&BTreeSet<String>> {
         Some(match permission {
@@ -279,22 +309,28 @@ impl Approvals {
         }
     }
 
-    /// Approves `permission`, and nothing else.
-    pub fn approve(&mut self, permission: &Permission) {
-        let Some(value) = permission.value().map(str::to_owned) else {
-            self.direct = true;
-            return;
-        };
-        let set = match permission {
+    /// The mutable set that approves `permission`'s kind, none for `direct`.
+    fn set_mut(&mut self, permission: &Permission) -> Option<&mut BTreeSet<String>> {
+        Some(match permission {
             Permission::Effects { .. } => &mut self.effects,
             Permission::PageScript { .. } => &mut self.page_script,
             Permission::SessionCredentials { .. } => &mut self.session_credentials,
             Permission::Secret { .. } => &mut self.secrets,
             Permission::SecretValue { .. } => &mut self.secret_values,
             Permission::Browser { .. } => &mut self.browsers,
-            Permission::Direct => return,
+            Permission::Direct => return None,
+        })
+    }
+
+    /// Approves `permission`, and nothing else.
+    pub fn approve(&mut self, permission: &Permission) {
+        let Some(value) = permission.value().map(str::to_owned) else {
+            self.direct = true;
+            return;
         };
-        set.insert(value);
+        if let Some(set) = self.set_mut(permission) {
+            set.insert(value);
+        }
     }
 
     /// Whether it approves nothing.
@@ -355,6 +391,11 @@ pub fn admit(
     if allow == Some(false) {
         return Err(PluginRefusal::Denied);
     }
+    check_pinned_digest(pinned, digest)?;
+    check_origin_allowed(origin, allow)
+}
+
+fn check_pinned_digest(pinned: Option<&str>, digest: Option<&str>) -> Result<(), PluginRefusal> {
     if let Some(pinned) = pinned
         && Some(pinned) != digest
     {
@@ -362,6 +403,10 @@ pub fn admit(
             pinned: pinned.to_owned(),
         });
     }
+    Ok(())
+}
+
+fn check_origin_allowed(origin: Origin, allow: Option<bool>) -> Result<(), PluginRefusal> {
     if allow == Some(true) || origin == Origin::FirstParty {
         Ok(())
     } else {

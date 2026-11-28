@@ -131,12 +131,7 @@ pub(super) async fn answered(
     let settings = run.identity.settings().map(RunSettings::resolved);
     let extractor = run
         .plugins
-        .extractor(
-            name,
-            settings,
-            run.keys.secrets(),
-            run.engine.sandbox_probe(),
-        )
+        .extractor_for_run(name, settings, run.keys.secrets())
         .await
         .map_err(|error| match error {
             StartError::Refused(error) => error,

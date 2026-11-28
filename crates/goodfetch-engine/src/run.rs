@@ -1159,8 +1159,11 @@ pub(crate) fn run_origin(surface: goodfetch_protocol::connection::Surface) -> Ru
     }
 }
 
-async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarted, CallError> {
-    if !params.accept_plugin_change.is_empty() && context.surface().acts_for_model() {
+fn check_accept_plugin_change_surface(
+    accept_plugin_change: &[String],
+    context: &CallContext,
+) -> Result<(), CallError> {
+    if !accept_plugin_change.is_empty() && context.surface().acts_for_model() {
         let executable = context.identity().product.executable_name();
         return Err(CallError::new(
             &PERSON_REQUIRED,
@@ -1172,6 +1175,11 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
             },
         ));
     }
+    Ok(())
+}
+
+async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarted, CallError> {
+    check_accept_plugin_change_surface(&params.accept_plugin_change, &context)?;
     let run_id = run_id(params.run_id.as_deref())?;
     client_tags(&params.tags)?;
     // A `timeout` of 0 is refused before any Run starts; one given is the

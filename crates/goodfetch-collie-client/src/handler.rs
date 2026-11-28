@@ -566,6 +566,25 @@ impl HandlerCall {
         &self.params
     }
 
+    /// Deserializes the request's params into `T`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the `serde_json::Error` if the params do not match `T`.
+    #[doc(hidden)]
+    pub fn deserialize_params<T: serde::de::DeserializeOwned>(
+        &self,
+    ) -> Result<T, serde_json::Error> {
+        T::deserialize(&self.params)
+    }
+
+    /// Reads a top-level string field `key` from the request's params.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn param_str(&self, key: &str) -> Option<&str> {
+        self.params.get(key).and_then(Value::as_str)
+    }
+
     /// Whether the engine cancelled this call with `$/cancel` or the
     /// Connection ended (ADR 0104).
     #[must_use]

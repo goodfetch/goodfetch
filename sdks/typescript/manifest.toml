@@ -3786,10 +3786,6 @@ words = ["checkpoint"]
 form = "type"
 
 [[unreached]]
-entries = ["run.outcomes", "run.failed_requests", "run.retry_failed"]
-reason = "Issue 1495 adds `outcomes`, `failedRequests` and `retryFailed`."
-
-[[unreached]]
 entries = ["plugin.search", "plugin.list"]
 reason = "Reached through the CLI (`plugin search`, `plugin list`) and raw `connection.call(...)` (issues 919, 928); typed SDK plugin-management helpers are not added yet."
 

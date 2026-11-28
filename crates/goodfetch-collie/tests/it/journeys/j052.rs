@@ -3,10 +3,11 @@
 
 use std::path::Path;
 
-use goodfetch_protocol::home::RUN_TRACE_PLUGIN_CALLS;
 use goodfetch_protocol::result_document::ResultDocument;
-use goodfetch_test_client::HomeLayout;
-use goodfetch_test_support::{JourneyRun, run_plugin_journey_add_and_run};
+use goodfetch_test_support::JourneyRun;
+
+#[path = "j052_steps.rs"]
+mod j052_steps;
 
 const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
 
@@ -15,10 +16,7 @@ const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
 fn cli() {
     let mut run = JourneyRun::start("J-052", "cli", Path::new(COLLIE), ResultDocument::journey)
         .expect("J-052's cli variant starts");
-    let layout = HomeLayout::of(run.env().home());
-    let policy_path = layout.operator_policy();
-    let trace_path = layout.run_trace("plugin-journey", RUN_TRACE_PLUGIN_CALLS);
-    run_plugin_journey_add_and_run(&mut run, &policy_path, &trace_path);
+    j052_steps::run_plugin_journey_add_and_run(&mut run);
     run.finish()
         .expect("J-052's document is written")
         .assert_proved();

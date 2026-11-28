@@ -36,9 +36,13 @@ extend-exclude = ["rnd/", "vendor/", "crates/goodfetch-cdp/protocol.json", "crat
 # `mail-send`'s `Error::UnparseableReply`, as the crate spells it. And the
 # `whpk_` key the webhook verification tests give with no endpoint (#1391).
 # And POSIX `msghdr.msg_controllen` for `SCM_RIGHTS` descriptor passing (#833).
+# And Windows SDDL Builtin Administrators (`BA`) and W3C Trace Context example
+# span ID (`00f067aa0ba902b7`) (#873, #879, #1029).
 # One entry a line, so two branches that each add one do not edit the same
 # line.
 extend-ignore-re = [
+  "\\bBA\\b",
+  "00f067aa0ba902b7",
   "\\bmsg_controllen\\b",
   "2zPwzAhd9xyyTX6hydEXQjvUWwvpqA",
   "\\bUnparseableReply\\b",

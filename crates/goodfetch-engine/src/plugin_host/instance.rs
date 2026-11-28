@@ -622,6 +622,11 @@ impl PluginInstance {
             plugin_instance = %config.manifest.name,
             scope = %scope,
         );
+        let (dummy_answers, _) = mpsc::channel(CALL_BACKS);
+        let (dummy_streams, _) = mpsc::channel(STREAM_EVENTS);
+        let max_concurrency = usize::try_from(config.manifest.limits.concurrency)
+            .unwrap_or(usize::MAX)
+            .max(1);
         let running = Running {
             owner: own,
             stopping: stopping.clone(),
@@ -636,6 +641,21 @@ impl PluginInstance {
             mailbox,
             cancels: cancelled_calls,
             ending,
+            state: InstanceState::Starting,
+            max_concurrency,
+            queued: VecDeque::new(),
+            waiting: BTreeMap::new(),
+            abandoned_set: BTreeSet::new(),
+            abandoned_order: VecDeque::new(),
+            hello_awaited: true,
+            pending_pings: BTreeSet::new(),
+            missed_pings: 0,
+            call_backs: CallBacks {
+                serving: BTreeMap::new(),
+                running: 0,
+                answers: dummy_answers,
+            },
+            streams: StreamRegistry::new(dummy_streams),
         };
         let handle = Self {
             calls,
@@ -704,7 +724,7 @@ impl PluginInstance {
             return Err(CallFailure::Unavailable(lease.withheld(ended, method)));
         }
         let call_spend = match &self.spend {
-            Some(declared) => Some(declared.reserve().await?),
+            Some(declared) => Some(declared.reserve().await.map_err(CallFailure::Refused)?),
             None => None,
         };
         let id = RequestId::Number(self.next.fetch_add(1, Ordering::Relaxed));
@@ -778,7 +798,7 @@ impl PluginInstance {
             if outcome.is_ok()
                 && let Err(refusal) = settled
             {
-                return Err(refusal);
+                return Err(CallFailure::Refused(refusal));
             }
         }
         outcome
@@ -962,10 +982,6 @@ struct Running {
     mailbox: mpsc::Receiver<Call>,
     cancels: mpsc::UnboundedReceiver<Cancel>,
     ending: watch::Sender<Option<CallError>>,
-}
-
-/// The instance's state and the data beside it.
-struct Instance {
     state: InstanceState,
     /// The maximum number of concurrent calls the Plugin may hold at once.
     max_concurrency: usize,
@@ -1019,35 +1035,7 @@ impl CallBacks {
     }
 }
 
-impl Instance {
-    /// A new instance in `Starting`, bounded to `max_concurrency` in-flight
-    /// calls.
-    fn new(
-        max_concurrency: u32,
-        answers: mpsc::Sender<Vec<u8>>,
-        stream_events: mpsc::Sender<StreamEvent>,
-    ) -> Self {
-        Self {
-            state: InstanceState::Starting,
-            max_concurrency: usize::try_from(max_concurrency)
-                .unwrap_or(usize::MAX)
-                .max(1),
-            queued: VecDeque::new(),
-            waiting: BTreeMap::new(),
-            abandoned_set: BTreeSet::new(),
-            abandoned_order: VecDeque::new(),
-            hello_awaited: true,
-            pending_pings: BTreeSet::new(),
-            missed_pings: 0,
-            call_backs: CallBacks {
-                serving: BTreeMap::new(),
-                running: 0,
-                answers,
-            },
-            streams: StreamRegistry::new(stream_events),
-        }
-    }
-
+impl Running {
     /// Resets per-process-generation state when starting a replacement process
     /// while keeping `state` and `queued` calls intact.
     fn reset_generation(
@@ -1141,12 +1129,11 @@ impl Running {
     /// instance ends or `None` to launch a replacement generation.
     async fn handle_crash(
         &mut self,
-        instance: &mut Instance,
         can_restart: bool,
         ping_missed: bool,
         reason: CallError,
     ) -> Option<CallError> {
-        let waiting = std::mem::take(&mut instance.waiting);
+        let waiting = std::mem::take(&mut self.waiting);
         for call in waiting.into_values() {
             self.report_if_effect(&call);
             let _ = call
@@ -1154,7 +1141,7 @@ impl Running {
                 .send(Err(CallFailure::Unavailable(reason.clone())));
         }
         if !can_restart {
-            let _ = instance.apply(InstanceEvent::Crash(RecentCrashes::Fewer));
+            let _ = self.apply(InstanceEvent::Crash(RecentCrashes::Fewer));
             return Some(reason);
         }
         let decision = self.crash_tracker.record(self.clock.now());
@@ -1163,15 +1150,15 @@ impl Running {
         } else {
             InstanceEvent::Crash(decision.recent())
         };
-        match instance.apply(event) {
+        match self.apply(event) {
             Ok(InstanceEffect::Restart) => {
                 let CrashDecision::Restart { wait } = decision else {
                     return Some(internal("restart effect without restart decision"));
                 };
-                if let Some(stop_exit) = self.wait_backoff(instance, wait).await {
+                if let Some(stop_exit) = self.wait_backoff(wait).await {
                     return Some(match stop_exit {
                         Exit::Stopped(ev) => {
-                            let _ = instance.apply(ev);
+                            let _ = self.apply(ev);
                             self.take_stop_reason()
                         }
                         Exit::Failed(err) | Exit::Crashed { reason: err, .. } => err,
@@ -1184,9 +1171,9 @@ impl Running {
                     CrashDecision::Quarantine { crashes } => crashes,
                     CrashDecision::Restart { .. } => self.crash_tracker.total_crashes(),
                 };
-                self.enter_quarantine(instance, crashes, &reason).await;
-                let stop_event = self.serve_quarantined(instance).await;
-                let _ = instance.apply(stop_event);
+                self.enter_quarantine(crashes, &reason).await;
+                let stop_event = self.serve_quarantined().await;
+                let _ = self.apply(stop_event);
                 Some(self.take_stop_reason())
             }
             Ok(InstanceEffect::Nothing) => None,
@@ -1247,41 +1234,23 @@ impl Running {
     /// waits, restarts, and quarantine until `run_ended`, `stop`, a fatal
     /// `hello`/confinement refusal, or all handles being dropped (ADR 0033).
     async fn run_lifecycle(mut self, mut factory: TransportFactory) {
-        let (dummy_answers, _) = mpsc::channel(CALL_BACKS);
-        let (dummy_streams, _) = mpsc::channel(STREAM_EVENTS);
-        let mut instance = Instance::new(
-            self.config.manifest.limits.concurrency,
-            dummy_answers,
-            dummy_streams,
-        );
         let folder = factory.folder();
         let final_reason: CallError = loop {
             let (answers, call_backs_answered) = mpsc::channel(CALL_BACKS);
             let (stream_tx, stream_rx) = mpsc::channel(STREAM_EVENTS);
-            instance.reset_generation(answers, stream_tx);
+            self.reset_generation(answers, stream_tx);
 
             let exit = match &mut factory {
                 TransportFactory::Process(start) => {
-                    self.run_process_generation(
-                        &mut instance,
-                        start,
-                        call_backs_answered,
-                        stream_rx,
-                    )
-                    .await
+                    self.run_process_generation(start, call_backs_answered, stream_rx)
+                        .await
                 }
                 TransportFactory::InMemorySingle(pipes) => {
                     let Some((stdin, stdout)) = pipes.take() else {
                         break code(&PLUGIN_CRASHED, "the in-memory Plugin ended");
                     };
-                    self.run_in_memory_generation(
-                        &mut instance,
-                        stdin,
-                        stdout,
-                        call_backs_answered,
-                        stream_rx,
-                    )
-                    .await
+                    self.run_in_memory_generation(stdin, stdout, call_backs_answered, stream_rx)
+                        .await
                 }
                 TransportFactory::InMemoryRestarting(peers_tx) => {
                     let (engine_write, from_engine) = tokio::io::duplex(READ_BYTES);
@@ -1296,7 +1265,6 @@ impl Running {
                         break cancelled();
                     }
                     self.run_in_memory_generation(
-                        &mut instance,
                         engine_write,
                         engine_read,
                         call_backs_answered,
@@ -1306,12 +1274,12 @@ impl Running {
                 }
             };
 
-            instance.streams.close_all();
-            instance.call_backs.cancel_all();
+            self.streams.close_all();
+            self.call_backs.cancel_all();
 
             match exit {
                 Exit::Stopped(event) => {
-                    let _ = instance.apply(event);
+                    let _ = self.apply(event);
                     break self.take_stop_reason();
                 }
                 Exit::Failed(reason) => break reason,
@@ -1320,7 +1288,7 @@ impl Running {
                     reason,
                 } => {
                     if let Some(done) = self
-                        .handle_crash(&mut instance, factory.can_restart(), ping_missed, reason)
+                        .handle_crash(factory.can_restart(), ping_missed, reason)
                         .await
                     {
                         break done;
@@ -1332,12 +1300,13 @@ impl Running {
         if let Some(folder) = folder {
             self.forget_folder(folder).await;
         }
-        self.end(&final_reason, instance.queued, instance.waiting);
+        let queued = std::mem::take(&mut self.queued);
+        let waiting = std::mem::take(&mut self.waiting);
+        self.end(&final_reason, queued, waiting);
     }
 
     async fn run_in_memory_generation(
         &mut self,
-        instance: &mut Instance,
         mut stdin: DuplexStream,
         stdout: DuplexStream,
         call_backs_answered: mpsc::Receiver<Vec<u8>>,
@@ -1352,7 +1321,6 @@ impl Running {
         };
         let mut backend = Backend::InMemory;
         self.run_generation_pipes(
-            instance,
             &mut backend,
             &guards,
             (&mut stdin, stdout, call_backs_answered, stream_rx),
@@ -1526,7 +1494,6 @@ impl Running {
 
     async fn run_process_generation(
         &mut self,
-        instance: &mut Instance,
         start: &ProcessStart,
         call_backs_answered: mpsc::Receiver<Vec<u8>>,
         stream_rx: mpsc::Receiver<StreamEvent>,
@@ -1588,7 +1555,6 @@ impl Running {
         let mut backend = Backend::Process(Box::new(process));
         let exit = self
             .run_generation_pipes(
-                instance,
                 &mut backend,
                 &guards,
                 (&mut stdin, stdout, call_backs_answered, stream_rx),
@@ -1604,7 +1570,6 @@ impl Running {
 
     async fn run_generation_pipes<W: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
         &mut self,
-        instance: &mut Instance,
         backend: &mut Backend,
         guards: &GenerationGuards,
         (stdin, stdout, call_backs_answered, stream_rx): (
@@ -1618,7 +1583,6 @@ impl Running {
             Ok(line) => {
                 write(&self.stopping, stdin, &line).await;
                 self.serve(
-                    instance,
                     backend,
                     guards,
                     (stdin, stdout, call_backs_answered, stream_rx),
@@ -1630,10 +1594,11 @@ impl Running {
     }
 
     /// Waits for `wait` backoff before starting the replacement process while
-    /// still accepting incoming calls into `instance.queued`, honouring
+    /// still accepting incoming calls into `self.queued`, honouring
     /// cancellations, and stopping immediately on `run_ended` or `stop`.
-    async fn wait_backoff(&mut self, instance: &mut Instance, wait: Duration) -> Option<Exit> {
-        let sleep = self.clock.sleep(wait);
+    async fn wait_backoff(&mut self, wait: Duration) -> Option<Exit> {
+        let clock = self.clock;
+        let sleep = clock.sleep(wait);
         tokio::pin!(sleep);
         loop {
             tokio::select! {
@@ -1647,8 +1612,8 @@ impl Running {
                     return Some(Exit::Stopped(event));
                 }
                 Some(cancel) = self.cancels.recv() => {
-                    if let Some(pos) = instance.queued.iter().position(|call| call.id == cancel.id) {
-                        instance.queued.remove(pos);
+                    if let Some(pos) = self.queued.iter().position(|call| call.id == cancel.id) {
+                        self.queued.remove(pos);
                     }
                     if let Some(ack) = cancel.ack {
                         let _ = ack.send(());
@@ -1662,8 +1627,8 @@ impl Running {
                     if call.answer.is_closed() {
                         continue;
                     }
-                    match instance.apply(InstanceEvent::Call) {
-                        Ok(InstanceEffect::Queue) => instance.queued.push_back(call),
+                    match self.apply(InstanceEvent::Call) {
+                        Ok(InstanceEffect::Queue) => self.queued.push_back(call),
                         Ok(effect) => answer_internal(call, effect),
                         Err(refused) => {
                             let _ = call.answer.send(Err(CallFailure::Unavailable(internal(
@@ -1678,14 +1643,9 @@ impl Running {
 
     /// Fails all queued calls with `plugin_quarantined`, appends the Audit log
     /// record, and fires the "a Plugin quarantined" Notification at most once.
-    async fn enter_quarantine(
-        &mut self,
-        instance: &mut Instance,
-        crashes: u32,
-        reason: &CallError,
-    ) {
+    async fn enter_quarantine(&mut self, crashes: u32, reason: &CallError) {
         let quarantined = quarantined_error(&self.config.manifest.name);
-        for call in instance.queued.drain(..) {
+        for call in self.queued.drain(..) {
             let _ = call
                 .answer
                 .send(Err(CallFailure::Unavailable(quarantined.clone())));
@@ -1734,7 +1694,7 @@ impl Running {
 
     /// Serves a quarantined instance until its Run or task stops, failing
     /// every incoming call immediately with `plugin_quarantined`.
-    async fn serve_quarantined(&mut self, instance: &mut Instance) -> InstanceEvent {
+    async fn serve_quarantined(&mut self) -> InstanceEvent {
         let quarantined = quarantined_error(&self.config.manifest.name);
         loop {
             tokio::select! {
@@ -1758,7 +1718,7 @@ impl Running {
                     if call.answer.is_closed() {
                         continue;
                     }
-                    let _ = instance.apply(InstanceEvent::Call);
+                    let _ = self.apply(InstanceEvent::Call);
                     let _ = call
                         .answer
                         .send(Err(CallFailure::Unavailable(quarantined.clone())));
@@ -1791,7 +1751,6 @@ impl Running {
     /// its heartbeat, exceeds a resource limit, or fails `hello`.
     async fn serve<W: AsyncWrite + Unpin, R: AsyncRead + Unpin>(
         &mut self,
-        instance: &mut Instance,
         backend: &mut Backend,
         guards: &GenerationGuards,
         (stdin, mut stdout, mut call_backs_answered, mut stream_events): (
@@ -1815,7 +1774,7 @@ impl Running {
         }
         let clock = self.clock;
         loop {
-            if instance.state == InstanceState::Ready && next_ping.is_none() {
+            if self.state == InstanceState::Ready && next_ping.is_none() {
                 next_ping = Some(clock.now() + PING_INTERVAL);
             }
             let ping_at = next_ping.unwrap_or_else(|| clock.now() + PING_INTERVAL);
@@ -1845,7 +1804,7 @@ impl Running {
                 // is delivered.
                 Some(cancel) = self.cancels.recv() => {
                     if let Some(exit) = self
-                        .cancel_call(instance, stdin, cancel, guards.proxied_streams.as_ref())
+                        .cancel_call(stdin, cancel, guards.proxied_streams.as_ref())
                         .await
                     {
                         return exit;
@@ -1854,7 +1813,7 @@ impl Running {
                 // Before its end, so that what it said last is read.
                 read = stdout.read(&mut buffer), if reading => {
                     if let Some(exit) = self
-                        .handle_stdout_read(instance, stdin, backend, (&mut reading, &mut framer, &mut parsed, &buffer, read))
+                        .handle_stdout_read(stdin, backend, (&mut reading, &mut framer, &mut parsed, &buffer, read))
                         .await
                     {
                         return exit;
@@ -1864,7 +1823,7 @@ impl Running {
                     return self.exit_from_ended(ended, backend.program());
                 }
                 () = clock.sleep_until(ping_at), if next_ping.is_some() => {
-                    if let Some(exit) = self.on_ping_tick(instance, stdin).await {
+                    if let Some(exit) = self.on_ping_tick(stdin).await {
                         return exit;
                     }
                     next_ping = Some(clock.now() + PING_INTERVAL);
@@ -1884,17 +1843,17 @@ impl Running {
                 }
                 // The instance holds a sender, so this never ends.
                 Some(line) = call_backs_answered.recv() => {
-                    instance.call_backs.running = instance.call_backs.running.saturating_sub(1);
+                    self.call_backs.running = self.call_backs.running.saturating_sub(1);
                     write(&self.stopping, stdin, &line).await;
                 }
                 Some(event) = stream_events.recv() => {
-                    self.handle_stream_event(instance, stdin, event).await;
+                    self.handle_stream_event(stdin, event).await;
                 }
                 call = self.mailbox.recv() => {
                     let Some(call) = call else {
                         return Exit::Stopped(InstanceEvent::Stop);
                     };
-                    self.called(instance, stdin, call).await;
+                    self.called(stdin, call).await;
                 }
             }
         }
@@ -1902,14 +1861,10 @@ impl Running {
 
     /// Handles one `PING_INTERVAL` tick on a ready instance: counts missed
     /// heartbeats and sends the next `$/ping`.
-    async fn on_ping_tick<W: AsyncWrite + Unpin>(
-        &mut self,
-        instance: &mut Instance,
-        stdin: &mut W,
-    ) -> Option<Exit> {
-        if !instance.pending_pings.is_empty() {
-            instance.missed_pings = instance.missed_pings.saturating_add(1);
-            if instance.missed_pings >= MISSED_PINGS {
+    async fn on_ping_tick<W: AsyncWrite + Unpin>(&mut self, stdin: &mut W) -> Option<Exit> {
+        if !self.pending_pings.is_empty() {
+            self.missed_pings = self.missed_pings.saturating_add(1);
+            if self.missed_pings >= MISSED_PINGS {
                 return Some(Exit::Crashed {
                     ping_missed: true,
                     reason: code(
@@ -1922,7 +1877,7 @@ impl Running {
         let ping_id = RequestId::Number(self.next_ping_id);
         self.next_ping_id = self.next_ping_id.saturating_sub(1);
         if let Ok(line) = wire::request_line(&ping_id, PING, &PluginPingParams {}) {
-            instance.pending_pings.insert(ping_id);
+            self.pending_pings.insert(ping_id);
             write(&self.stopping, stdin, &line).await;
         }
         None
@@ -1942,7 +1897,6 @@ impl Running {
 
     async fn handle_stdout_read<W: AsyncWrite + Unpin>(
         &mut self,
-        instance: &mut Instance,
         stdin: &mut W,
         backend: &Backend,
         (reading, framer, parsed, buffer, read): (
@@ -1962,7 +1916,7 @@ impl Running {
             Ok(count) => framer.feed(&buffer[..count], parsed),
         }
         for frame in parsed.drain(..) {
-            if let Some(exit) = self.received(instance, stdin, frame).await {
+            if let Some(exit) = self.received(stdin, frame).await {
                 return Some(exit);
             }
         }
@@ -1998,18 +1952,17 @@ impl Running {
     /// restarts the instance under the crash rules when abandoned calls exceed
     /// concurrency or a proxied stream is open.
     async fn cancel_call<W: AsyncWrite + Unpin>(
-        &self,
-        instance: &mut Instance,
+        &mut self,
         stdin: &mut W,
         cancel: Cancel,
         proxied_streams: Option<&OpenStreams>,
     ) -> Option<Exit> {
         let mut restart_reason = None;
-        if let Some(position) = instance.queued.iter().position(|call| call.id == cancel.id) {
-            instance.queued.remove(position);
-        } else if let Some(call) = instance.waiting.remove(&cancel.id) {
-            instance.call_backs.answered(&cancel.id);
-            instance.mark_abandoned(cancel.id.clone());
+        if let Some(position) = self.queued.iter().position(|call| call.id == cancel.id) {
+            self.queued.remove(position);
+        } else if let Some(call) = self.waiting.remove(&cancel.id) {
+            self.call_backs.answered(&cancel.id);
+            self.mark_abandoned(cancel.id.clone());
             let line = wire::notification_line(
                 CANCEL,
                 &PluginCancelParams {
@@ -2022,11 +1975,11 @@ impl Running {
             if proxied_streams.is_some_and(|streams| streams.count() > 0) {
                 restart_reason =
                     Some("a call was abandoned while the Plugin held an open proxied stream");
-            } else if instance.abandoned_set.len() > instance.max_concurrency {
+            } else if self.abandoned_set.len() > self.max_concurrency {
                 restart_reason =
                     Some("the Plugin holds more abandoned calls than its concurrency limit");
             } else {
-                self.drain_queued(instance, stdin).await;
+                self.drain_queued(stdin).await;
             }
         }
         if let Some(ack) = cancel.ack {
@@ -2064,17 +2017,15 @@ impl Running {
     /// Sends queued calls in FIFO order while the instance is ready and
     /// holds fewer than `max_concurrency` in-flight calls, skipping any
     /// whose caller has already gone away.
-    async fn drain_queued<W: AsyncWrite + Unpin>(&self, instance: &mut Instance, stdin: &mut W) {
-        while instance.state == InstanceState::Ready
-            && instance.waiting.len() < instance.max_concurrency
-        {
-            let Some(call) = instance.queued.pop_front() else {
+    async fn drain_queued<W: AsyncWrite + Unpin>(&mut self, stdin: &mut W) {
+        while self.state == InstanceState::Ready && self.waiting.len() < self.max_concurrency {
+            let Some(call) = self.queued.pop_front() else {
                 break;
             };
             if call.answer.is_closed() {
                 continue;
             }
-            send(&self.stopping, instance, stdin, call).await;
+            self.send_call(stdin, call).await;
         }
     }
 
@@ -2082,14 +2033,13 @@ impl Running {
     /// raw spend units synchronously, and `net.fetch` runs as a task of the
     /// instance's owner, whose answer comes back through [`CallBacks::answers`].
     async fn called_back<W: AsyncWrite + Unpin>(
-        &self,
-        instance: &mut Instance,
+        &mut self,
         stdin: &mut W,
         id: RequestId,
         call: &framing::Call,
     ) {
         if call.method() == USAGE_REPORT {
-            let line = match self.record_usage_report(instance, call) {
+            let line = match self.record_usage_report(call) {
                 Ok(()) => match wire::success_line(&id, &UsageReportResult {}) {
                     Ok(line) => line,
                     Err(error) => wire::failure_line(
@@ -2103,10 +2053,10 @@ impl Running {
             return write(&self.stopping, stdin, &line).await;
         }
         if is_page_call_back(call.method()) {
-            return self.serve_page_call_back(instance, stdin, id, call).await;
+            return self.serve_page_call_back(stdin, id, call).await;
         }
         if call.method() == NET_CONNECT {
-            return self.serve_net_connect(instance, stdin, id, call).await;
+            return self.serve_net_connect(stdin, id, call).await;
         }
         if self.config.manifest.kinds.contains(&PluginKindName::HOOK)
             && is_forbidden_hook_call_back(call.method())
@@ -2121,12 +2071,8 @@ impl Running {
             return write(&self.stopping, stdin, &call_back_line(id, Some(Err(error)))).await;
         }
         let admitted = served(call).and_then(|params| {
-            admit_call_back(
-                &instance.waiting,
-                instance.call_backs.running,
-                &params.call_id,
-            )
-            .map(|()| params)
+            admit_call_back(&self.waiting, self.call_backs.running, &params.call_id)
+                .map(|()| params)
         });
         let params = match admitted {
             Ok(params) => params,
@@ -2134,7 +2080,7 @@ impl Running {
                 return write(&self.stopping, stdin, &call_back_line(id, Some(Err(error)))).await;
             }
         };
-        let call_backs = &mut instance.call_backs;
+        let call_backs = &mut self.call_backs;
         let stopped = call_backs
             .serving
             .entry(params.call_id.clone())
@@ -2155,8 +2101,7 @@ impl Running {
     /// opens the validated TCP stream on a spawned task bound to the call's
     /// lease token.
     async fn serve_net_connect<W: AsyncWrite + Unpin>(
-        &self,
-        instance: &mut Instance,
+        &mut self,
         stdin: &mut W,
         id: RequestId,
         call: &framing::Call,
@@ -2182,12 +2127,8 @@ impl Running {
                 )
             })
             .and_then(|params| {
-                admit_call_back(
-                    &instance.waiting,
-                    instance.call_backs.running,
-                    &params.call_id,
-                )
-                .map(|()| params)
+                admit_call_back(&self.waiting, self.call_backs.running, &params.call_id)
+                    .map(|()| params)
             });
         let params = match parsed {
             Ok(params) => params,
@@ -2195,14 +2136,14 @@ impl Running {
                 return write(&self.stopping, stdin, &call_back_line(id, Some(Err(error)))).await;
             }
         };
-        let call_backs = &mut instance.call_backs;
+        let call_backs = &mut self.call_backs;
         let stopped = call_backs
             .serving
             .entry(params.call_id.clone())
             .or_insert_with(|| self.stopping.child_token())
             .child_token();
         call_backs.running += 1;
-        let events = instance.streams.sender();
+        let events = self.streams.sender();
         let fetch = Arc::clone(&self.config.fetch);
         self.owner.spawn(async move {
             let outcome = stopped
@@ -2223,8 +2164,7 @@ impl Running {
     /// Processes a completed `net.connect` or an outbound `net.stream.*`
     /// notification frame.
     async fn handle_stream_event<W: AsyncWrite + Unpin>(
-        &self,
-        instance: &mut Instance,
+        &mut self,
         stdin: &mut W,
         event: StreamEvent,
     ) {
@@ -2236,13 +2176,13 @@ impl Running {
                 port,
                 outcome,
             } => {
-                instance.call_backs.running = instance.call_backs.running.saturating_sub(1);
+                self.call_backs.running = self.call_backs.running.saturating_sub(1);
                 let line = match outcome {
                     Some(Ok(tcp)) => {
-                        if let Some(lease_token) = instance.call_backs.serving.get(&call_id)
-                            && instance.waiting.contains_key(&call_id)
+                        if let Some(lease_token) = self.call_backs.serving.get(&call_id)
+                            && self.waiting.contains_key(&call_id)
                         {
-                            let stream_id = instance.streams.open(
+                            let stream_id = self.streams.open(
                                 &self.owner,
                                 self.config.manifest.name.clone(),
                                 &host,
@@ -2290,11 +2230,11 @@ impl Running {
                 bytes,
                 frame,
             } => {
-                instance.streams.credit_returned(&stream_id, bytes);
+                self.streams.credit_returned(&stream_id, bytes);
                 write(&self.stopping, stdin, &frame).await;
             }
             StreamEvent::Closed { stream_id, frame } => {
-                instance.streams.remove(&stream_id);
+                self.streams.remove(&stream_id);
                 write(&self.stopping, stdin, &frame).await;
             }
         }
@@ -2302,16 +2242,15 @@ impl Running {
 
     /// Serves a `page.*` or `locator.*` call back from an in-flight Hook call.
     async fn serve_page_call_back<W: AsyncWrite + Unpin>(
-        &self,
-        instance: &mut Instance,
+        &mut self,
         stdin: &mut W,
         id: RequestId,
         call: &framing::Call,
     ) {
         let method = call.method().to_owned();
         let parsed = parse_page_call_back(call).and_then(|(call_id, params)| {
-            admit_call_back(&instance.waiting, instance.call_backs.running, &call_id)?;
-            let callback = instance
+            admit_call_back(&self.waiting, self.call_backs.running, &call_id)?;
+            let callback = self
                 .waiting
                 .get(&call_id)
                 .and_then(|active| active.page_callback.clone())
@@ -2330,7 +2269,7 @@ impl Running {
                 return write(&self.stopping, stdin, &line).await;
             }
         };
-        let call_backs = &mut instance.call_backs;
+        let call_backs = &mut self.call_backs;
         let stopped = call_backs
             .serving
             .entry(call_id)
@@ -2350,11 +2289,7 @@ impl Running {
 
     /// Validates and records a Plugin's `usage.report` call back against its
     /// active in-flight call.
-    fn record_usage_report(
-        &self,
-        instance: &Instance,
-        call: &framing::Call,
-    ) -> Result<(), CallError> {
+    fn record_usage_report(&self, call: &framing::Call) -> Result<(), CallError> {
         let params: UsageReportParams = serde_json::from_str(call.params().unwrap_or("null"))
             .map_err(|error| {
                 CallError::protocol(
@@ -2362,7 +2297,7 @@ impl Running {
                     format!("the params of `{USAGE_REPORT}` cannot be read: {error}"),
                 )
             })?;
-        let Some(active) = instance.waiting.get(&params.call_id) else {
+        let Some(active) = self.waiting.get(&params.call_id) else {
             return Err(code(
                 &PLUGIN_CALL_BACK_REFUSED,
                 &format!(
@@ -2387,22 +2322,17 @@ impl Running {
     }
 
     /// A call its caller made.
-    async fn called<W: AsyncWrite + Unpin>(
-        &self,
-        instance: &mut Instance,
-        stdin: &mut W,
-        call: Call,
-    ) {
+    async fn called<W: AsyncWrite + Unpin>(&mut self, stdin: &mut W, call: Call) {
         if call.answer.is_closed() {
             return;
         }
-        match instance.apply(InstanceEvent::Call) {
-            Ok(InstanceEffect::Queue) => instance.queued.push_back(call),
+        match self.apply(InstanceEvent::Call) {
+            Ok(InstanceEffect::Queue) => self.queued.push_back(call),
             Ok(InstanceEffect::Send) => {
-                if instance.waiting.len() < instance.max_concurrency && instance.queued.is_empty() {
-                    send(&self.stopping, instance, stdin, call).await;
+                if self.waiting.len() < self.max_concurrency && self.queued.is_empty() {
+                    self.send_call(stdin, call).await;
                 } else {
-                    instance.queued.push_back(call);
+                    self.queued.push_back(call);
                 }
             }
             Ok(effect) => answer_internal(call, effect),
@@ -2421,24 +2351,24 @@ impl Running {
 
     /// Handles a notification sent by the Plugin (`usage.report` or
     /// `net.stream.*`).
-    async fn received_notification(&self, instance: &mut Instance, call: &crate::framing::Call) {
+    async fn received_notification(&mut self, call: &crate::framing::Call) {
         let params = call.params().unwrap_or("{}");
         match call.method() {
             USAGE_REPORT => {
-                if let Err(error) = self.record_usage_report(instance, call) {
+                if let Err(error) = self.record_usage_report(call) {
                     stray(&format!("refused `{USAGE_REPORT}` notification: {error}"));
                 }
             }
             NET_STREAM_DATA => match serde_json::from_str::<NetStreamDataParams>(params) {
-                Ok(parsed) => instance.streams.on_data(parsed).await,
+                Ok(parsed) => self.streams.on_data(parsed).await,
                 Err(error) => stray(&format!("invalid `{NET_STREAM_DATA}`: {error}")),
             },
             NET_STREAM_CREDITS => match serde_json::from_str::<NetStreamCreditsParams>(params) {
-                Ok(parsed) => instance.streams.on_credits(&parsed),
+                Ok(parsed) => self.streams.on_credits(&parsed),
                 Err(error) => stray(&format!("invalid `{NET_STREAM_CREDITS}`: {error}")),
             },
             NET_STREAM_CLOSE => match serde_json::from_str::<NetStreamCloseParams>(params) {
-                Ok(parsed) => instance.streams.on_close(&parsed),
+                Ok(parsed) => self.streams.on_close(&parsed),
                 Err(error) => stray(&format!("invalid `{NET_STREAM_CLOSE}`: {error}")),
             },
             method => {
@@ -2451,8 +2381,7 @@ impl Running {
 
     /// A frame the Plugin sent: the exit it leads to, if any.
     async fn received<W: AsyncWrite + Unpin>(
-        &self,
-        instance: &mut Instance,
+        &mut self,
         stdin: &mut W,
         frame: Frame,
     ) -> Option<Exit> {
@@ -2468,23 +2397,23 @@ impl Running {
         let (id, answer) = match decode(line) {
             Ok(Incoming::Reply { id, answer }) => (id, answer.map_err(CallFailure::Answered)),
             Ok(Incoming::Request { id, call }) => {
-                self.called_back(instance, stdin, id, &call).await;
+                self.called_back(stdin, id, &call).await;
                 return None;
             }
             Ok(Incoming::Notification(call)) => {
-                self.received_notification(instance, &call).await;
+                self.received_notification(&call).await;
                 return None;
             }
             Err(error) => match error.id {
-                Some(id) if instance.awaits(&id) => (
+                Some(id) if self.awaits(&id) => (
                     id,
                     Err(CallFailure::Malformed(Malformed {
                         detail: error.detail,
                     })),
                 ),
-                Some(id) if instance.is_abandoned(&id) => {
-                    instance.take_abandoned(&id);
-                    let _ = instance.apply(InstanceEvent::LateResult);
+                Some(id) if self.is_abandoned(&id) => {
+                    self.take_abandoned(&id);
+                    let _ = self.apply(InstanceEvent::LateResult);
                     late_result(&id);
                     return None;
                 }
@@ -2494,28 +2423,28 @@ impl Running {
                 }
             },
         };
-        if id == RequestId::Number(HELLO_ID) && instance.hello_awaited {
-            instance.hello_awaited = false;
-            return self.hello_answered(instance, stdin, answer).await;
+        if id == RequestId::Number(HELLO_ID) && self.hello_awaited {
+            self.hello_awaited = false;
+            return self.hello_answered(stdin, answer).await;
         }
-        if instance.pending_pings.remove(&id) {
+        if self.pending_pings.remove(&id) {
             if answer.is_ok() {
-                instance.pending_pings.clear();
-                instance.missed_pings = 0;
+                self.pending_pings.clear();
+                self.missed_pings = 0;
             }
             return None;
         }
-        let Some(call) = instance.waiting.remove(&id) else {
-            if instance.take_abandoned(&id) {
-                let _ = instance.apply(InstanceEvent::LateResult);
+        let Some(call) = self.waiting.remove(&id) else {
+            if self.take_abandoned(&id) {
+                let _ = self.apply(InstanceEvent::LateResult);
                 late_result(&id);
             } else {
                 stray(&format!("the Plugin answered {id:?}, which no call awaits"));
             }
             return None;
         };
-        instance.call_backs.answered(&id);
-        match instance.apply(InstanceEvent::Result) {
+        self.call_backs.answered(&id);
+        match self.apply(InstanceEvent::Result) {
             Ok(InstanceEffect::Deliver) => {
                 // A caller that went away leaves the answer to nobody.
                 let _ = call.answer.send(answer);
@@ -2527,15 +2456,14 @@ impl Running {
                 ))));
             }
         }
-        self.drain_queued(instance, stdin).await;
+        self.drain_queued(stdin).await;
         None
     }
 
     /// The Plugin's answer to `hello`: ready, or stopped when it differs
     /// from the approved manifest.
     async fn hello_answered<W: AsyncWrite + Unpin>(
-        &self,
-        instance: &mut Instance,
+        &mut self,
         stdin: &mut W,
         answer: Result<Received, CallFailure>,
     ) -> Option<Exit> {
@@ -2558,9 +2486,9 @@ impl Running {
                 )),
             ),
         };
-        match instance.apply(event) {
+        match self.apply(event) {
             Ok(InstanceEffect::Open) => {
-                self.drain_queued(instance, stdin).await;
+                self.drain_queued(stdin).await;
                 None
             }
             Ok(InstanceEffect::Refuse) => {
@@ -2621,15 +2549,12 @@ impl Running {
 }
 
 /// Sends `call` to the Plugin and awaits its answer.
-async fn send<W: AsyncWrite + Unpin>(
-    stopping: &CancellationToken,
-    instance: &mut Instance,
-    stdin: &mut W,
-    call: Call,
-) {
-    call.sent.store(true, Ordering::Release);
-    write(stopping, stdin, &call.line).await;
-    instance.waiting.insert(call.id.clone(), call);
+impl Running {
+    async fn send_call<W: AsyncWrite + Unpin>(&mut self, stdin: &mut W, call: Call) {
+        call.sent.store(true, Ordering::Release);
+        write(&self.stopping, stdin, &call.line).await;
+        self.waiting.insert(call.id.clone(), call);
+    }
 }
 
 /// Writes `line` to the Plugin, unless the instance is stopping. A write

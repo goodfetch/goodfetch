@@ -77,46 +77,17 @@ impl PermissionDiff {
     pub fn between(old: &PluginManifest, new: &PluginManifest) -> Self {
         let old_perms: Vec<Permission> = Permission::needed_by(old);
         let new_perms: Vec<Permission> = Permission::needed_by(new);
-        let old_set: BTreeSet<&Permission> = old_perms.iter().collect();
-        let new_set: BTreeSet<&Permission> = new_perms.iter().collect();
-
-        let mut added = Vec::new();
-        let mut widened = Vec::new();
-        let mut superseded: BTreeSet<Permission> = BTreeSet::new();
-
-        if new.network_level > old.network_level {
-            widened.push(WidenedPermission {
-                kind: "network_level".to_owned(),
-                from: old.network_level.as_str().to_owned(),
-                to: new.network_level.as_str().to_owned(),
-                statement: (new.network_level == NetworkLevel::Direct)
-                    .then(|| stated(Permission::Direct)),
-            });
-        }
-
-        for perm in &new_perms {
-            if old_set.contains(perm) {
-                continue;
-            }
-            if matches!(perm, Permission::Direct) && new.network_level > old.network_level {
-                continue;
-            }
-            if let Some((item, replaced)) = find_widening(perm, &old_perms) {
-                widened.push(item);
-                if let Some(old_perm) = replaced {
-                    superseded.insert(old_perm);
-                }
-            } else {
-                added.push(stated(perm.clone()));
-            }
-        }
-
-        let removed = old_perms
-            .into_iter()
-            .filter(|perm| !new_set.contains(perm) && !superseded.contains(perm))
-            .map(stated)
-            .collect();
-
+        let mut widened: Vec<WidenedPermission> =
+            network_level_widening(old.network_level, new.network_level)
+                .into_iter()
+                .collect();
+        let (added, superseded) = classify_new_permissions(
+            &old_perms,
+            &new_perms,
+            new.network_level > old.network_level,
+            &mut widened,
+        );
+        let removed = removed_permissions(old_perms, &new_perms, &superseded);
         let requires_approval = !added.is_empty() || !widened.is_empty();
         Self {
             added,
@@ -131,6 +102,53 @@ impl PermissionDiff {
     pub fn is_empty(&self) -> bool {
         self.added.is_empty() && self.widened.is_empty() && self.removed.is_empty()
     }
+}
+
+fn network_level_widening(old: NetworkLevel, new: NetworkLevel) -> Option<WidenedPermission> {
+    (new > old).then(|| WidenedPermission {
+        kind: "network_level".to_owned(),
+        from: old.as_str().to_owned(),
+        to: new.as_str().to_owned(),
+        statement: (new == NetworkLevel::Direct).then(|| stated(Permission::Direct)),
+    })
+}
+
+fn classify_new_permissions(
+    old_perms: &[Permission],
+    new_perms: &[Permission],
+    network_widened: bool,
+    widened: &mut Vec<WidenedPermission>,
+) -> (Vec<StatedPermission>, BTreeSet<Permission>) {
+    let old_set: BTreeSet<&Permission> = old_perms.iter().collect();
+    let mut added = Vec::new();
+    let mut superseded = BTreeSet::new();
+    for perm in new_perms {
+        if old_set.contains(perm) || (matches!(perm, Permission::Direct) && network_widened) {
+            continue;
+        }
+        if let Some((item, replaced)) = find_widening(perm, old_perms) {
+            widened.push(item);
+            if let Some(old_perm) = replaced {
+                superseded.insert(old_perm);
+            }
+        } else {
+            added.push(stated(perm.clone()));
+        }
+    }
+    (added, superseded)
+}
+
+fn removed_permissions(
+    old_perms: Vec<Permission>,
+    new_perms: &[Permission],
+    superseded: &BTreeSet<Permission>,
+) -> Vec<StatedPermission> {
+    let new_set: BTreeSet<&Permission> = new_perms.iter().collect();
+    old_perms
+        .into_iter()
+        .filter(|perm| !new_set.contains(perm) && !superseded.contains(perm))
+        .map(stated)
+        .collect()
 }
 
 /// Checks whether `new_perm` widens an existing permission in `old_perms`,

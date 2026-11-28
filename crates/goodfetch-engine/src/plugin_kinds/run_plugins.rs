@@ -138,6 +138,8 @@ pub struct RunPlugins {
     /// SDK handler names already recorded via [`Self::record_sdk_handler`] so
     /// each name is recorded once per Run.
     recorded_sdk_handlers: tokio::sync::Mutex<BTreeSet<String>>,
+    /// The engine's shared confinement probe, set once when the Run opens.
+    sandbox_probe: Option<SandboxProbe>,
 }
 
 impl std::fmt::Debug for RunPlugins {
@@ -187,7 +189,57 @@ impl RunPlugins {
             notification_channels: tokio::sync::Mutex::new(BTreeMap::new()),
             sdk_handlers: None,
             recorded_sdk_handlers: tokio::sync::Mutex::new(BTreeSet::new()),
+            sandbox_probe: None,
         }
+    }
+
+    /// Attaches the engine's shared [`SandboxProbe`] so page-layer callers can
+    /// start Extractors and Hooks without reading `EngineContext::sandbox_probe`.
+    #[must_use]
+    pub fn with_sandbox_probe(mut self, probe: SandboxProbe) -> Self {
+        self.sandbox_probe = Some(probe);
+        self
+    }
+
+    /// Starts or reuses the Extractor `name` using the Run's attached
+    /// [`SandboxProbe`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::extractor`].
+    pub async fn extractor_for_run(
+        &self,
+        name: &str,
+        settings: Option<&Resolved>,
+        secrets: &RunSecrets,
+    ) -> Result<RunExtractor, StartError> {
+        let probe = self
+            .sandbox_probe
+            .as_ref()
+            .expect("invariant: RunPlugins created for a live Run carries its SandboxProbe");
+        self.extractor(name, settings, secrets, probe).await
+    }
+
+    /// Starts or reuses the process-Plugin Hook `plugin_name` using the Run's
+    /// attached [`SandboxProbe`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::hook`].
+    pub async fn hook_for_run(
+        &self,
+        plugin_name: &str,
+        hook_name: &str,
+        stage: &HookStageName,
+        settings: Option<&Resolved>,
+        secrets: &RunSecrets,
+    ) -> Result<ProcessHook, StartError> {
+        let probe = self
+            .sandbox_probe
+            .as_ref()
+            .expect("invariant: RunPlugins created for a live Run carries its SandboxProbe");
+        self.hook(plugin_name, hook_name, stage, settings, secrets, probe)
+            .await
     }
 
     /// Attaches the owning Connection's declared [`SdkHandlers`] so this Run

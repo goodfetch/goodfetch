@@ -273,23 +273,17 @@ impl HelloRefusal {
 ///
 /// # Errors
 ///
-/// [`HelloRefusal::ProtocolUnsupported`] when the version is none of
-/// `engine`'s, and otherwise [`HelloRefusal::ManifestMismatch`] naming the
-/// first part that differs, in the manifest's order.
-pub fn check_hello(
-    engine: PluginProtocolRange,
-    approved: &PluginManifest,
-    result: &PluginHelloResult,
-) -> Result<(), HelloRefusal> {
-    if !engine.contains(result.protocol_version) {
-        return Err(HelloRefusal::ProtocolUnsupported {
-            found: result.protocol_version,
-            engine,
-        });
-    }
+fn declared_kinds(result: &PluginHelloResult) -> Option<BTreeSet<PluginKindName>> {
     let kinds: BTreeSet<PluginKindName> =
         result.kinds.iter().map(|declared| declared.kind).collect();
-    let mismatch = if kinds != approved.kinds || kinds.len() != result.kinds.len() {
+    (kinds.len() == result.kinds.len()).then_some(kinds)
+}
+
+fn manifest_mismatch(
+    approved: &PluginManifest,
+    result: &PluginHelloResult,
+) -> Option<ManifestField> {
+    if declared_kinds(result).as_ref() != Some(&approved.kinds) {
         Some(ManifestField::Kinds)
     } else if result.hook_stages != approved.hook_stages {
         Some(ManifestField::HookStages)
@@ -299,10 +293,37 @@ pub fn check_hello(
         Some(ManifestField::NetworkLevel)
     } else {
         None
-    };
-    match mismatch {
+    }
+}
+
+/// Checks `result`, a Plugin's answer to `hello`, against `engine`'s plugin
+/// protocol range and the Plugin's `approved` manifest (ADR 0066).
+///
+/// # Errors
+///
+/// [`HelloRefusal::ProtocolUnsupported`] when the version is none of
+/// `engine`'s, and otherwise [`HelloRefusal::ManifestMismatch`] naming the
+/// first part that differs, in the manifest's order.
+pub fn check_hello(
+    engine: PluginProtocolRange,
+    approved: &PluginManifest,
+    result: &PluginHelloResult,
+) -> Result<(), HelloRefusal> {
+    check_protocol_version(engine, result.protocol_version)?;
+    match manifest_mismatch(approved, result) {
         Some(field) => Err(HelloRefusal::ManifestMismatch { field }),
         None => Ok(()),
+    }
+}
+
+fn check_protocol_version(
+    engine: PluginProtocolRange,
+    found: ProtocolVersion,
+) -> Result<(), HelloRefusal> {
+    if engine.contains(found) {
+        Ok(())
+    } else {
+        Err(HelloRefusal::ProtocolUnsupported { found, engine })
     }
 }
 

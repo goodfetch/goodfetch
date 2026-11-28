@@ -237,7 +237,7 @@ pub use no_exec::NoExec;
 pub use observation::{
     Epoch, Fault, LOG_FILE, ObservationLog, Operation, REDACTED, Record, Redacted, ValueDigest,
 };
-pub use oci_registry::{OciRegistryStandIn, run_plugin_journey_add_and_run};
+pub use oci_registry::OciRegistryStandIn;
 pub use older_engine::older_engine;
 pub use player::{
     ATTACHED_ENVIRONMENT, ATTACHED_RECORD, ATTACHED_SCRIPT, Ending, PlayError, play, play_relinking,

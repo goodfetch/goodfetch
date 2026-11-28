@@ -452,6 +452,12 @@ impl PluginManifest {
     /// Whether its kinds allow its network level and its environment holds
     /// no loader variable.
     fn check(&self) -> Result<(), ManifestError> {
+        self.check_network_level()?;
+        self.check_env()?;
+        self.check_scheme()
+    }
+
+    fn check_network_level(&self) -> Result<(), ManifestError> {
         let allowed = NetworkLevel::allowed_for(&self.kinds);
         if !allowed.contains(&self.network_level) {
             return Err(ManifestError::NetworkLevel {
@@ -459,6 +465,10 @@ impl PluginManifest {
                 allowed,
             });
         }
+        Ok(())
+    }
+
+    fn check_env(&self) -> Result<(), ManifestError> {
         if let Some(variable) = self
             .env
             .keys()
@@ -466,6 +476,10 @@ impl PluginManifest {
         {
             return Err(ManifestError::LoaderVariable(variable.clone()));
         }
+        Ok(())
+    }
+
+    fn check_scheme(&self) -> Result<(), ManifestError> {
         if let Some(scheme) = &self.scheme {
             if !is_plugin_scheme(scheme) {
                 return Err(ManifestError::InvalidScheme(scheme.clone()));

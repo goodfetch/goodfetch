@@ -248,16 +248,17 @@ pub fn decide(ctx: &ActionContext<'_>) -> PolicyDecision {
             if !ctx.grants.contains(&Grant::PageScript) {
                 return PolicyDecision::Refuse(PolicyRefusal::GrantUndeclared(Grant::PageScript));
             }
-            if !domain_approved(ctx.target_host, &ctx.approved.page_script) {
-                return PolicyDecision::DenyPermission(Permission::PageScript {
-                    domain: target_domain,
-                });
+            let permission = Permission::PageScript {
+                domain: target_domain,
+            };
+            if !ctx.approved.covers_matching(&permission, |entry| {
+                secrets::allowed(ctx.target_host, &[entry.to_owned()])
+            }) {
+                return PolicyDecision::DenyPermission(permission);
             }
             PolicyDecision::Allow(AllowPlan {
                 journal_effect: ctx.logged_in,
-                audit: vec![Permission::PageScript {
-                    domain: target_domain,
-                }],
+                audit: vec![permission],
             })
         }
 
@@ -289,16 +290,17 @@ fn require_effects(ctx: &ActionContext<'_>, target_domain: String) -> PolicyDeci
     if !ctx.grants.contains(&Grant::Effects) {
         return PolicyDecision::Refuse(PolicyRefusal::GrantUndeclared(Grant::Effects));
     }
-    if !domain_approved(ctx.target_host, &ctx.approved.effects) {
-        return PolicyDecision::DenyPermission(Permission::Effects {
-            domain: target_domain,
-        });
+    let permission = Permission::Effects {
+        domain: target_domain,
+    };
+    if !ctx.approved.covers_matching(&permission, |entry| {
+        secrets::allowed(ctx.target_host, &[entry.to_owned()])
+    }) {
+        return PolicyDecision::DenyPermission(permission);
     }
     PolicyDecision::Allow(AllowPlan {
         journal_effect: true,
-        audit: vec![Permission::Effects {
-            domain: target_domain,
-        }],
+        audit: vec![permission],
     })
 }
 

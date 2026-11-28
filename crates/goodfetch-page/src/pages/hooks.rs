@@ -9,9 +9,8 @@ use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
 use goodfetch_engine::CallError;
-use goodfetch_engine::plugin_gate::EffectsGate;
 use goodfetch_engine::plugin_host::instance::PageCallBack;
-use goodfetch_engine::plugin_kinds::hook::{HookDriver, hook_deadline, hook_failed};
+use goodfetch_engine::plugin_kinds::hook::{HookDriver, ProcessHook, hook_deadline, hook_failed};
 use goodfetch_engine::plugin_kinds::run_plugins::StartError;
 use goodfetch_engine::run::accounts::RunAccounts;
 use goodfetch_engine::secrets::secret_error;
@@ -109,13 +108,12 @@ pub(super) async fn dispatch(
         let hook = page
             .run
             .plugins
-            .hook(
+            .hook_for_run(
                 plugin_name,
                 &entry.name,
                 &stage,
                 settings,
                 page.run.keys.secrets(),
-                page.run.engine.sandbox_probe(),
             )
             .await
             .map_err(|error| match error {
@@ -127,7 +125,7 @@ pub(super) async fn dispatch(
             page: page.clone(),
             stage,
             current_url: current_url.clone(),
-            effects: hook.effects().cloned(),
+            hook: hook.clone(),
             logged_in: page.page_check.holds_login,
         });
         let params = HookCallParams {
@@ -179,7 +177,7 @@ struct HookPageCallBack {
     page: OpenPage,
     stage: HookStageName,
     current_url: Url,
-    effects: Option<EffectsGate>,
+    hook: ProcessHook,
     logged_in: bool,
 }
 
@@ -213,21 +211,12 @@ impl PageCallBack for HookPageCallBack {
                     "a Hook cannot call `{method}` to change a logged-in Session's requests"
                 )));
             }
-            let effect_entry = if let Some(gate) = &self.effects {
-                if is_hook_safe_page_op(method) {
-                    None
-                } else {
-                    gate.authorize_page_call(
-                        method,
-                        Some(self.stage),
-                        self.logged_in,
-                        &self.current_url,
-                        None,
-                    )
-                    .await?
-                }
-            } else {
+            let effect_entry = if is_hook_safe_page_op(method) {
                 None
+            } else {
+                self.hook
+                    .authorize_page_call(method, self.stage, self.logged_in, &self.current_url)
+                    .await?
             };
             let result = self.execute(method, params).await;
             if let Some(entry) = effect_entry {

@@ -154,6 +154,12 @@ export interface FoxhoundSettings {
      */
     readonly fetchTimeout?: number;
     /**
+     * Whether a Run adopts a newly published Clean-up rules version at its next Safe point instead of keeping the version it started with pinned for its whole life. Unset (`null`, the default) is on in a Continuous crawl (`crawl.continuous.enabled: true`) and off elsewhere; `false` keeps the rules pinned even in a Continuous crawl. A `clean_up.version` digest still pins the exact version.
+     *
+     * `clean_up.follow_latest`.
+     */
+    readonly followLatest?: boolean | null;
+    /**
      * Where a new Run's Clean-up rules come from: `release` (the default), the set this release pins, with the embedded part as fallback; `daily`, the opt-in daily channel, whose registry it makes a configured destination, refused with `capability_unavailable` until the engine checks the channel's signature; `upstream`, the Filter lists from their authors' URLs, which it makes configured destinations. A Run holds to the version it starts with for its whole life, a resume included; `egress.offline` turns the fetching off. Operator policy can lock it.
      *
      * `clean_up.update`.
@@ -221,6 +227,44 @@ export interface FoxhoundSettings {
      * `crawl.content_types`.
      */
     readonly contentTypes?: readonly string[];
+    readonly continuous?: {
+      /**
+       * Whether a crawl's Run is a Continuous crawl (ADR 0139): it stays `running` when its Frontier empties, implies `crawl.keep_alive`, and revisits each URL when due under its Label's `revisit.policy` until `run.finish`, `run.stop`, an abort, a Limit or `timeout.run` ends it. Fixed for the Run's life: a resume that changes it is refused with `setting_not_applicable`. `false` by default.
+       *
+       * `crawl.continuous.enabled`.
+       */
+      readonly enabled?: boolean;
+      /**
+       * How long a visited identity not seen by a Continuous crawl is kept before being forgotten, in whole milliseconds: unset (`null`, never forgotten) by default. Once forgotten, a source that names its URL again adds it as new. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `crawl.continuous.forget_after`.
+       */
+      readonly forgetAfter?: number | null;
+      /**
+       * Maximum age of a dated sitemap or syndication entry to admit in a Continuous crawl, in whole milliseconds: 30 days (2,592,000,000 ms, CC-NEWS's rule) by default; `null` turns the bound off. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `crawl.continuous.max_entry_age`.
+       */
+      readonly maxEntryAge?: number | null;
+      /**
+       * Maximum number of recent merged URLs kept per Learned rule in a Continuous crawl, beside its total count: 1,000 by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `crawl.continuous.merged_kept`.
+       */
+      readonly mergedKept?: number;
+      /**
+       * Named overlay of default values for a Continuous crawl on ADR 0028's layers: `custom` (the default, no overlay), `news`, `monitoring`, or `archive`. Every key a preset sets stays overridable, and `config explain` names the preset as the origin. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `crawl.continuous.preset`.
+       */
+      readonly preset?: "custom" | "news" | "monitoring" | "archive";
+      /**
+       * How long a Continuous crawl keeps Records in its run file after every Sink has acknowledged them, in whole milliseconds: 7 days (604,800,000 ms) by default. A Record no Sink acknowledged is never removed. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `crawl.continuous.retention`.
+       */
+      readonly retention?: number;
+    };
     /**
      * Host names, each with the domain key its requests and those of the hosts under it share, the longest name winning, in place of the registrable domain under the Public Suffix List: a Recipe's override of the key its per-domain queues use. None by default.
      *
@@ -347,6 +391,20 @@ export interface FoxhoundSettings {
        */
       readonly max?: number;
     };
+    readonly revisit?: {
+      /**
+       * Maximum share of a domain's starts revisits may take while first visits wait on that domain in a Continuous crawl (0.0 to 1.0, `0.5` by default). Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `crawl.revisit.domain_share`.
+       */
+      readonly domainShare?: number;
+      /**
+       * Order in which each turn of a domain in a Continuous crawl picks among `sources`, `first_visits` and `revisits`: `["sources", "first_visits", "revisits"]` by default. Within each kind, ADR 0004's priority and `forefront` order holds. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `crawl.revisit.order`.
+       */
+      readonly order?: readonly ("sources" | "first_visits" | "revisits")[];
+    };
     /**
      * How many pages the sample crawl visits.
      *
@@ -372,6 +430,74 @@ export interface FoxhoundSettings {
        * `crawl.scope.strategy`.
        */
       readonly strategy?: "same_hostname" | "same_domain" | "same_origin" | "all";
+    };
+    readonly sitemap?: {
+      readonly lastmodTrust?: {
+        /**
+         * Minimum number of judged `<lastmod>` claims before a host can earn trust in a Continuous crawl: `10` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+         *
+         * `crawl.sitemap.lastmod_trust.min_claims`.
+         */
+        readonly minClaims?: number;
+        /**
+         * Minimum share of confirmed `<lastmod>` claims in the rolling window required for a host to earn and keep trust in a Continuous crawl, in `(0, 1]`: `0.9` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+         *
+         * `crawl.sitemap.lastmod_trust.min_precision`.
+         */
+        readonly minPrecision?: number;
+        /**
+         * Rolling window size of recent judged `<lastmod>` claims over which a host's precision is measured in a Continuous crawl: `20` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+         *
+         * `crawl.sitemap.lastmod_trust.window`.
+         */
+        readonly window?: number;
+      };
+      /**
+       * Revisit policy for Google News sitemaps in a Continuous crawl: `adaptive` (initial 1 hour, 15 minutes to 24 hours) by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `crawl.sitemap.news_revisit`.
+       */
+      readonly newsRevisit?: { readonly kind: "never" } | { readonly interval: number; readonly kind: "every" } | { readonly initial?: number; readonly kind: "adaptive"; readonly max?: number; readonly min?: number; readonly rateChanged?: number; readonly rateUnchanged?: number } | { readonly initial?: number; readonly kind: "estimated"; readonly max?: number; readonly min?: number; readonly targetFreshness?: number } | { readonly kind: "entry_rate"; readonly max?: number; readonly min?: number };
+      /**
+       * Whether sitemap reads read `<lastmod>` and the `news:` extension (`<news:publication_date>`) in any crawl: `true` by default.
+       *
+       * `crawl.sitemap.read_lastmod`.
+       */
+      readonly readLastmod?: boolean;
+      /**
+       * Revisit policy for standing sitemaps (other than Google News sitemaps) in a Continuous crawl: `adaptive` (initial 24 hours, 1 hour to 30 days) by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `crawl.sitemap.revisit`.
+       */
+      readonly revisit?: { readonly kind: "never" } | { readonly interval: number; readonly kind: "every" } | { readonly initial?: number; readonly kind: "adaptive"; readonly max?: number; readonly min?: number; readonly rateChanged?: number; readonly rateUnchanged?: number } | { readonly initial?: number; readonly kind: "estimated"; readonly max?: number; readonly min?: number; readonly targetFreshness?: number } | { readonly kind: "entry_rate"; readonly max?: number; readonly min?: number };
+    };
+    readonly syndication?: {
+      /**
+       * Whether pages in scope that link an RSS or Atom feed via `<link rel="alternate" type="application/rss+xml|application/atom+xml">` add that feed as a syndication source. Unset (`null`, the default) is on in a Continuous crawl (`crawl.continuous.enabled: true`) and off elsewhere.
+       *
+       * `crawl.syndication.discover`.
+       */
+      readonly discover?: boolean | null;
+      /**
+       * Revisit policy for syndication sources (RSS and Atom feeds) in a Continuous crawl: `entry_rate` (one week divided by new entries per week, clamped to 15 minutes–24 hours with validators and 1 hour–24 hours without) by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `crawl.syndication.revisit`.
+       */
+      readonly revisit?: { readonly kind: "never" } | { readonly interval: number; readonly kind: "every" } | { readonly initial?: number; readonly kind: "adaptive"; readonly max?: number; readonly min?: number; readonly rateChanged?: number; readonly rateUnchanged?: number } | { readonly initial?: number; readonly kind: "estimated"; readonly max?: number; readonly min?: number; readonly targetFreshness?: number } | { readonly kind: "entry_rate"; readonly max?: number; readonly min?: number };
+      readonly websub?: {
+        /**
+         * Whether a Continuous crawl subscribes to `WebSub` hubs advertised by syndication sources (`Link: rel="hub"` header or `<link rel="hub">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.
+         *
+         * `crawl.syndication.websub.mode`.
+         */
+        readonly mode?: "off" | "auto" | "on";
+        /**
+         * Factor by which a syndication source's polling interval slows while verified `WebSub` pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.
+         *
+         * `crawl.syndication.websub.poll_factor`.
+         */
+        readonly pollFactor?: number;
+      };
     };
     readonly trapLinks?: {
       /**
@@ -1024,6 +1150,88 @@ export interface FoxhoundSettings {
      */
     readonly resolutionDelay?: number;
   };
+  readonly revisit?: {
+    /**
+     * How a Continuous crawl checks whether a revisited URL changed, set for the Run or for one of its Labels: `conditional+signature` (the default) sends `If-None-Match` and `If-Modified-Since`, treating 304 as unchanged and otherwise comparing the Page signature; `conditional` treats every 200 as changed; `signature` sends no validators and compares the Page signature; `none` treats every revisit as changed. A URL last served by a browser tier always uses `signature`. Accepted on a batch crawl, where `config explain` marks it inactive.
+     *
+     * `revisit.change_check`.
+     */
+    readonly changeCheck?: "conditional+signature" | "conditional" | "signature" | "none";
+    /**
+     * How many consecutive 404 or 410 revisit responses end a URL `gone` so it is not revisited again, set for the Run or for one of its Labels: 1 by default (at least 1). Accepted on a batch crawl, where `config explain` marks it inactive.
+     *
+     * `revisit.gone_after`.
+     */
+    readonly goneAfter?: number;
+    /**
+     * How long a Continuous crawl waits before revisiting a URL whose revisit fetch failed retryably, in whole milliseconds, set for the Run or for one of its Labels: 2 hours (7,200,000 ms) by default (`StormCrawler`'s `fetchInterval.fetch.error`). Accepted on a batch crawl, where `config explain` marks it inactive.
+     *
+     * `revisit.on_error`.
+     */
+    readonly onError?: number;
+    /**
+     * What a Continuous crawl does when a revisit finds the page unchanged, set for the Run or for one of its Labels: `skip` (the default) runs no handler, pushes no Record, and ends the request `unchanged`; `handler` runs the handler anyway. Accepted on a batch crawl, where `config explain` marks it inactive.
+     *
+     * `revisit.on_unchanged`.
+     */
+    readonly onUnchanged?: "skip" | "handler";
+    /**
+     * How a Continuous crawl schedules revisits of each URL, set for the Run or for one of its Labels: `never` for pages read once, `every` for a fixed interval, `adaptive` (the default for pages: initial 1 day, min 1 hour, max 30 days, both rates 0.5) for multiplicative adjustment, or `estimated` (Cho and Garcia-Molina's estimator targeting `target_freshness`). Accepted on a batch crawl, where `config explain` marks it inactive (`yields_to` `crawl.continuous.enabled`).
+     *
+     * `revisit.policy`.
+     */
+    readonly policy?: { readonly kind: "never" } | { readonly interval: number; readonly kind: "every" } | { readonly initial?: number; readonly kind: "adaptive"; readonly max?: number; readonly min?: number; readonly rateChanged?: number; readonly rateUnchanged?: number } | { readonly initial?: number; readonly kind: "estimated"; readonly max?: number; readonly min?: number; readonly targetFreshness?: number } | { readonly kind: "entry_rate"; readonly max?: number; readonly min?: number };
+    readonly siteHints?: {
+      /**
+       * Whether `Cache-Control: max-age` on a response acts as a floor for the URL's next revisit in a Continuous crawl, set for the Run or for one of its Labels: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `revisit.site_hints.cache_control`.
+       */
+      readonly cacheControl?: boolean;
+      /**
+       * Whether a sitemap entry's `<changefreq>` sets its initial revisit interval in a Continuous crawl, set for the Run or for one of its Labels: `false` by default (search engines ignore it). Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `revisit.site_hints.changefreq`.
+       */
+      readonly changefreq?: boolean;
+      /**
+       * Whether `Expires` on a response acts as a floor for the URL's next revisit in a Continuous crawl, set for the Run or for one of its Labels: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `revisit.site_hints.expires`.
+       */
+      readonly expires?: boolean;
+      /**
+       * How a Continuous crawl treats sitemap `<lastmod>` claims, set for the Run or for one of its Labels: `learned` (the default) trusts a host once its claims earn trust, `always` brings revisits forward without waiting for trust, and `off` ignores `<lastmod>` claims. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `revisit.site_hints.lastmod`.
+       */
+      readonly lastmod?: "learned" | "always" | "off";
+      /**
+       * Whether a sitemap entry's `<priority>` steers its queue priority in a Continuous crawl, set for the Run or for one of its Labels: `false` by default (search engines ignore it). Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `revisit.site_hints.priority`.
+       */
+      readonly priority?: boolean;
+      /**
+       * Whether `Retry-After` on a response acts as a floor for the URL's next revisit in a Continuous crawl, set for the Run or for one of its Labels: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `revisit.site_hints.retry_after`.
+       */
+      readonly retryAfter?: boolean;
+      /**
+       * Whether an RSS feed's `sy:updatePeriod` (and `sy:updateFrequency`) acts as a floor for the source's next revisit in a Continuous crawl: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `revisit.site_hints.sy_update_period`.
+       */
+      readonly syUpdatePeriod?: boolean;
+      /**
+       * Whether an RSS feed's `<ttl>` element acts as a floor for the source's next revisit in a Continuous crawl: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `revisit.site_hints.ttl`.
+       */
+      readonly ttl?: boolean;
+    };
+  };
   readonly runState?: {
     readonly batch?: {
       /**
@@ -1263,6 +1471,28 @@ export interface FoxhoundSettings {
      * `session.source`.
      */
     readonly source?: { readonly kind: "saved_identity"; readonly name: string } | { readonly domains?: readonly string[] | null; readonly format?: "storage_state" | "cookies_txt" | "cdp_cookies" | "session_export" | null; readonly key?: string | null; readonly kind: "state_file"; readonly path: string } | { readonly domain: string; readonly header: string; readonly kind: "cookie_header" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "profile_directory"; readonly path: string } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "installed_browser" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly domains: readonly string[]; readonly kind: "running_browser" } | { readonly domains?: readonly string[] | null; readonly exclusive?: boolean | null; readonly headers?: { readonly [key: string]: string } | null; readonly kind: "cdp_url"; readonly url: string } | null;
+  };
+  readonly sink?: {
+    readonly files?: {
+      /**
+       * Maximum age in milliseconds of an open Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 24 hours (86400000) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_age` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `sink.files.rotate_after`.
+       */
+      readonly rotateAfter?: number;
+      /**
+       * Maximum size in bytes of a Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 1 GiB (1073741824) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_bytes` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `sink.files.rotate_size`.
+       */
+      readonly rotateSize?: number;
+    };
+    /**
+     * How often a Continuous crawl probes its Sinks again while the Run goes on, in milliseconds: 24 hours (86400000) by default (ADR 0139). A failing reprobe follows `crawl.on_sink_failure` (`continue` marks the Sink failed and keeps collecting; `stop` stops the Run at the next safe point). Accepted on a batch crawl, where `config explain` marks it inactive.
+     *
+     * `sink.reprobe_interval`.
+     */
+    readonly reprobeInterval?: number;
   };
   /**
    * The Sinks a crawl's Run delivers its Records to, each by its name, as `sinks.<name>.*`: `type`, the catalog destination, left out for a program's own Sink handler of that name; `datasets`, the Datasets it receives; `mode`, `append` (the default), `upsert`, `insert_only`, `replace` or `history`; `key`, the fields a keyed mode uses, each Dataset's own key when left out; `deliver`, `records`, `files` or `both`; `destination`, the Secret reference of its DSN, URL or credentials, a value given in its place being refused with `setting_invalid`; `target`, its table, collection, index, topic, queue, sheet or object prefix; and `files`, `schema`, `rate`, `batch`, `webhook`, `embedding` and `image`, which only some types take. Every delivery carries its delivery ID, the Record's Dataset and number and the run epoch. None by default. Set on a connection or a crawl's Run, from code, the project file, the CLI or a Recipe; a Label refuses it with `setting_not_applicable`.
@@ -1646,6 +1876,12 @@ export interface CrawlSettings {
      */
     readonly fetchTimeout?: number;
     /**
+     * Whether a Run adopts a newly published Clean-up rules version at its next Safe point instead of keeping the version it started with pinned for its whole life. Unset (`null`, the default) is on in a Continuous crawl (`crawl.continuous.enabled: true`) and off elsewhere; `false` keeps the rules pinned even in a Continuous crawl. A `clean_up.version` digest still pins the exact version.
+     *
+     * `clean_up.follow_latest`.
+     */
+    readonly followLatest?: boolean | null;
+    /**
      * Where a new Run's Clean-up rules come from: `release` (the default), the set this release pins, with the embedded part as fallback; `daily`, the opt-in daily channel, whose registry it makes a configured destination, refused with `capability_unavailable` until the engine checks the channel's signature; `upstream`, the Filter lists from their authors' URLs, which it makes configured destinations. A Run holds to the version it starts with for its whole life, a resume included; `egress.offline` turns the fetching off. Operator policy can lock it.
      *
      * `clean_up.update`.
@@ -1693,6 +1929,44 @@ export interface CrawlSettings {
      * `crawl.content_types`.
      */
     readonly contentTypes?: readonly string[];
+    readonly continuous?: {
+      /**
+       * Whether a crawl's Run is a Continuous crawl (ADR 0139): it stays `running` when its Frontier empties, implies `crawl.keep_alive`, and revisits each URL when due under its Label's `revisit.policy` until `run.finish`, `run.stop`, an abort, a Limit or `timeout.run` ends it. Fixed for the Run's life: a resume that changes it is refused with `setting_not_applicable`. `false` by default.
+       *
+       * `crawl.continuous.enabled`.
+       */
+      readonly enabled?: boolean;
+      /**
+       * How long a visited identity not seen by a Continuous crawl is kept before being forgotten, in whole milliseconds: unset (`null`, never forgotten) by default. Once forgotten, a source that names its URL again adds it as new. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `crawl.continuous.forget_after`.
+       */
+      readonly forgetAfter?: number | null;
+      /**
+       * Maximum age of a dated sitemap or syndication entry to admit in a Continuous crawl, in whole milliseconds: 30 days (2,592,000,000 ms, CC-NEWS's rule) by default; `null` turns the bound off. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `crawl.continuous.max_entry_age`.
+       */
+      readonly maxEntryAge?: number | null;
+      /**
+       * Maximum number of recent merged URLs kept per Learned rule in a Continuous crawl, beside its total count: 1,000 by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `crawl.continuous.merged_kept`.
+       */
+      readonly mergedKept?: number;
+      /**
+       * Named overlay of default values for a Continuous crawl on ADR 0028's layers: `custom` (the default, no overlay), `news`, `monitoring`, or `archive`. Every key a preset sets stays overridable, and `config explain` names the preset as the origin. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `crawl.continuous.preset`.
+       */
+      readonly preset?: "custom" | "news" | "monitoring" | "archive";
+      /**
+       * How long a Continuous crawl keeps Records in its run file after every Sink has acknowledged them, in whole milliseconds: 7 days (604,800,000 ms) by default. A Record no Sink acknowledged is never removed. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `crawl.continuous.retention`.
+       */
+      readonly retention?: number;
+    };
     /**
      * Host names, each with the domain key its requests and those of the hosts under it share, the longest name winning, in place of the registrable domain under the Public Suffix List: a Recipe's override of the key its per-domain queues use. None by default.
      *
@@ -1819,6 +2093,20 @@ export interface CrawlSettings {
        */
       readonly max?: number;
     };
+    readonly revisit?: {
+      /**
+       * Maximum share of a domain's starts revisits may take while first visits wait on that domain in a Continuous crawl (0.0 to 1.0, `0.5` by default). Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `crawl.revisit.domain_share`.
+       */
+      readonly domainShare?: number;
+      /**
+       * Order in which each turn of a domain in a Continuous crawl picks among `sources`, `first_visits` and `revisits`: `["sources", "first_visits", "revisits"]` by default. Within each kind, ADR 0004's priority and `forefront` order holds. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `crawl.revisit.order`.
+       */
+      readonly order?: readonly ("sources" | "first_visits" | "revisits")[];
+    };
     /**
      * How many pages the sample crawl visits.
      *
@@ -1844,6 +2132,74 @@ export interface CrawlSettings {
        * `crawl.scope.strategy`.
        */
       readonly strategy?: "same_hostname" | "same_domain" | "same_origin" | "all";
+    };
+    readonly sitemap?: {
+      readonly lastmodTrust?: {
+        /**
+         * Minimum number of judged `<lastmod>` claims before a host can earn trust in a Continuous crawl: `10` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+         *
+         * `crawl.sitemap.lastmod_trust.min_claims`.
+         */
+        readonly minClaims?: number;
+        /**
+         * Minimum share of confirmed `<lastmod>` claims in the rolling window required for a host to earn and keep trust in a Continuous crawl, in `(0, 1]`: `0.9` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+         *
+         * `crawl.sitemap.lastmod_trust.min_precision`.
+         */
+        readonly minPrecision?: number;
+        /**
+         * Rolling window size of recent judged `<lastmod>` claims over which a host's precision is measured in a Continuous crawl: `20` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+         *
+         * `crawl.sitemap.lastmod_trust.window`.
+         */
+        readonly window?: number;
+      };
+      /**
+       * Revisit policy for Google News sitemaps in a Continuous crawl: `adaptive` (initial 1 hour, 15 minutes to 24 hours) by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `crawl.sitemap.news_revisit`.
+       */
+      readonly newsRevisit?: { readonly kind: "never" } | { readonly interval: number; readonly kind: "every" } | { readonly initial?: number; readonly kind: "adaptive"; readonly max?: number; readonly min?: number; readonly rateChanged?: number; readonly rateUnchanged?: number } | { readonly initial?: number; readonly kind: "estimated"; readonly max?: number; readonly min?: number; readonly targetFreshness?: number } | { readonly kind: "entry_rate"; readonly max?: number; readonly min?: number };
+      /**
+       * Whether sitemap reads read `<lastmod>` and the `news:` extension (`<news:publication_date>`) in any crawl: `true` by default.
+       *
+       * `crawl.sitemap.read_lastmod`.
+       */
+      readonly readLastmod?: boolean;
+      /**
+       * Revisit policy for standing sitemaps (other than Google News sitemaps) in a Continuous crawl: `adaptive` (initial 24 hours, 1 hour to 30 days) by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `crawl.sitemap.revisit`.
+       */
+      readonly revisit?: { readonly kind: "never" } | { readonly interval: number; readonly kind: "every" } | { readonly initial?: number; readonly kind: "adaptive"; readonly max?: number; readonly min?: number; readonly rateChanged?: number; readonly rateUnchanged?: number } | { readonly initial?: number; readonly kind: "estimated"; readonly max?: number; readonly min?: number; readonly targetFreshness?: number } | { readonly kind: "entry_rate"; readonly max?: number; readonly min?: number };
+    };
+    readonly syndication?: {
+      /**
+       * Whether pages in scope that link an RSS or Atom feed via `<link rel="alternate" type="application/rss+xml|application/atom+xml">` add that feed as a syndication source. Unset (`null`, the default) is on in a Continuous crawl (`crawl.continuous.enabled: true`) and off elsewhere.
+       *
+       * `crawl.syndication.discover`.
+       */
+      readonly discover?: boolean | null;
+      /**
+       * Revisit policy for syndication sources (RSS and Atom feeds) in a Continuous crawl: `entry_rate` (one week divided by new entries per week, clamped to 15 minutes–24 hours with validators and 1 hour–24 hours without) by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `crawl.syndication.revisit`.
+       */
+      readonly revisit?: { readonly kind: "never" } | { readonly interval: number; readonly kind: "every" } | { readonly initial?: number; readonly kind: "adaptive"; readonly max?: number; readonly min?: number; readonly rateChanged?: number; readonly rateUnchanged?: number } | { readonly initial?: number; readonly kind: "estimated"; readonly max?: number; readonly min?: number; readonly targetFreshness?: number } | { readonly kind: "entry_rate"; readonly max?: number; readonly min?: number };
+      readonly websub?: {
+        /**
+         * Whether a Continuous crawl subscribes to `WebSub` hubs advertised by syndication sources (`Link: rel="hub"` header or `<link rel="hub">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.
+         *
+         * `crawl.syndication.websub.mode`.
+         */
+        readonly mode?: "off" | "auto" | "on";
+        /**
+         * Factor by which a syndication source's polling interval slows while verified `WebSub` pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.
+         *
+         * `crawl.syndication.websub.poll_factor`.
+         */
+        readonly pollFactor?: number;
+      };
     };
     readonly trapLinks?: {
       /**
@@ -2496,6 +2852,88 @@ export interface CrawlSettings {
      */
     readonly resolutionDelay?: number;
   };
+  readonly revisit?: {
+    /**
+     * How a Continuous crawl checks whether a revisited URL changed, set for the Run or for one of its Labels: `conditional+signature` (the default) sends `If-None-Match` and `If-Modified-Since`, treating 304 as unchanged and otherwise comparing the Page signature; `conditional` treats every 200 as changed; `signature` sends no validators and compares the Page signature; `none` treats every revisit as changed. A URL last served by a browser tier always uses `signature`. Accepted on a batch crawl, where `config explain` marks it inactive.
+     *
+     * `revisit.change_check`.
+     */
+    readonly changeCheck?: "conditional+signature" | "conditional" | "signature" | "none";
+    /**
+     * How many consecutive 404 or 410 revisit responses end a URL `gone` so it is not revisited again, set for the Run or for one of its Labels: 1 by default (at least 1). Accepted on a batch crawl, where `config explain` marks it inactive.
+     *
+     * `revisit.gone_after`.
+     */
+    readonly goneAfter?: number;
+    /**
+     * How long a Continuous crawl waits before revisiting a URL whose revisit fetch failed retryably, in whole milliseconds, set for the Run or for one of its Labels: 2 hours (7,200,000 ms) by default (`StormCrawler`'s `fetchInterval.fetch.error`). Accepted on a batch crawl, where `config explain` marks it inactive.
+     *
+     * `revisit.on_error`.
+     */
+    readonly onError?: number;
+    /**
+     * What a Continuous crawl does when a revisit finds the page unchanged, set for the Run or for one of its Labels: `skip` (the default) runs no handler, pushes no Record, and ends the request `unchanged`; `handler` runs the handler anyway. Accepted on a batch crawl, where `config explain` marks it inactive.
+     *
+     * `revisit.on_unchanged`.
+     */
+    readonly onUnchanged?: "skip" | "handler";
+    /**
+     * How a Continuous crawl schedules revisits of each URL, set for the Run or for one of its Labels: `never` for pages read once, `every` for a fixed interval, `adaptive` (the default for pages: initial 1 day, min 1 hour, max 30 days, both rates 0.5) for multiplicative adjustment, or `estimated` (Cho and Garcia-Molina's estimator targeting `target_freshness`). Accepted on a batch crawl, where `config explain` marks it inactive (`yields_to` `crawl.continuous.enabled`).
+     *
+     * `revisit.policy`.
+     */
+    readonly policy?: { readonly kind: "never" } | { readonly interval: number; readonly kind: "every" } | { readonly initial?: number; readonly kind: "adaptive"; readonly max?: number; readonly min?: number; readonly rateChanged?: number; readonly rateUnchanged?: number } | { readonly initial?: number; readonly kind: "estimated"; readonly max?: number; readonly min?: number; readonly targetFreshness?: number } | { readonly kind: "entry_rate"; readonly max?: number; readonly min?: number };
+    readonly siteHints?: {
+      /**
+       * Whether `Cache-Control: max-age` on a response acts as a floor for the URL's next revisit in a Continuous crawl, set for the Run or for one of its Labels: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `revisit.site_hints.cache_control`.
+       */
+      readonly cacheControl?: boolean;
+      /**
+       * Whether a sitemap entry's `<changefreq>` sets its initial revisit interval in a Continuous crawl, set for the Run or for one of its Labels: `false` by default (search engines ignore it). Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `revisit.site_hints.changefreq`.
+       */
+      readonly changefreq?: boolean;
+      /**
+       * Whether `Expires` on a response acts as a floor for the URL's next revisit in a Continuous crawl, set for the Run or for one of its Labels: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `revisit.site_hints.expires`.
+       */
+      readonly expires?: boolean;
+      /**
+       * How a Continuous crawl treats sitemap `<lastmod>` claims, set for the Run or for one of its Labels: `learned` (the default) trusts a host once its claims earn trust, `always` brings revisits forward without waiting for trust, and `off` ignores `<lastmod>` claims. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `revisit.site_hints.lastmod`.
+       */
+      readonly lastmod?: "learned" | "always" | "off";
+      /**
+       * Whether a sitemap entry's `<priority>` steers its queue priority in a Continuous crawl, set for the Run or for one of its Labels: `false` by default (search engines ignore it). Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `revisit.site_hints.priority`.
+       */
+      readonly priority?: boolean;
+      /**
+       * Whether `Retry-After` on a response acts as a floor for the URL's next revisit in a Continuous crawl, set for the Run or for one of its Labels: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `revisit.site_hints.retry_after`.
+       */
+      readonly retryAfter?: boolean;
+      /**
+       * Whether an RSS feed's `sy:updatePeriod` (and `sy:updateFrequency`) acts as a floor for the source's next revisit in a Continuous crawl: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `revisit.site_hints.sy_update_period`.
+       */
+      readonly syUpdatePeriod?: boolean;
+      /**
+       * Whether an RSS feed's `<ttl>` element acts as a floor for the source's next revisit in a Continuous crawl: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `revisit.site_hints.ttl`.
+       */
+      readonly ttl?: boolean;
+    };
+  };
   readonly runState?: {
     readonly batch?: {
       /**
@@ -2735,6 +3173,28 @@ export interface CrawlSettings {
      * `session.source`.
      */
     readonly source?: { readonly kind: "saved_identity"; readonly name: string } | { readonly domains?: readonly string[] | null; readonly format?: "storage_state" | "cookies_txt" | "cdp_cookies" | "session_export" | null; readonly key?: string | null; readonly kind: "state_file"; readonly path: string } | { readonly domain: string; readonly header: string; readonly kind: "cookie_header" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "profile_directory"; readonly path: string } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "installed_browser" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly domains: readonly string[]; readonly kind: "running_browser" } | { readonly domains?: readonly string[] | null; readonly exclusive?: boolean | null; readonly headers?: { readonly [key: string]: string } | null; readonly kind: "cdp_url"; readonly url: string } | null;
+  };
+  readonly sink?: {
+    readonly files?: {
+      /**
+       * Maximum age in milliseconds of an open Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 24 hours (86400000) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_age` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `sink.files.rotate_after`.
+       */
+      readonly rotateAfter?: number;
+      /**
+       * Maximum size in bytes of a Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 1 GiB (1073741824) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_bytes` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `sink.files.rotate_size`.
+       */
+      readonly rotateSize?: number;
+    };
+    /**
+     * How often a Continuous crawl probes its Sinks again while the Run goes on, in milliseconds: 24 hours (86400000) by default (ADR 0139). A failing reprobe follows `crawl.on_sink_failure` (`continue` marks the Sink failed and keeps collecting; `stop` stops the Run at the next safe point). Accepted on a batch crawl, where `config explain` marks it inactive.
+     *
+     * `sink.reprobe_interval`.
+     */
+    readonly reprobeInterval?: number;
   };
   /**
    * The Sinks a crawl's Run delivers its Records to, each by its name, as `sinks.<name>.*`: `type`, the catalog destination, left out for a program's own Sink handler of that name; `datasets`, the Datasets it receives; `mode`, `append` (the default), `upsert`, `insert_only`, `replace` or `history`; `key`, the fields a keyed mode uses, each Dataset's own key when left out; `deliver`, `records`, `files` or `both`; `destination`, the Secret reference of its DSN, URL or credentials, a value given in its place being refused with `setting_invalid`; `target`, its table, collection, index, topic, queue, sheet or object prefix; and `files`, `schema`, `rate`, `batch`, `webhook`, `embedding` and `image`, which only some types take. Every delivery carries its delivery ID, the Record's Dataset and number and the run epoch. None by default. Set on a connection or a crawl's Run, from code, the project file, the CLI or a Recipe; a Label refuses it with `setting_not_applicable`.
@@ -3040,6 +3500,76 @@ export interface LabelSettings {
      */
     readonly tier?: "auto" | "http" | "discovered_api" | "browser_fetch" | "light_browser" | "browser";
   };
+  readonly revisit?: {
+    /**
+     * How a Continuous crawl checks whether a revisited URL changed, set for the Run or for one of its Labels: `conditional+signature` (the default) sends `If-None-Match` and `If-Modified-Since`, treating 304 as unchanged and otherwise comparing the Page signature; `conditional` treats every 200 as changed; `signature` sends no validators and compares the Page signature; `none` treats every revisit as changed. A URL last served by a browser tier always uses `signature`. Accepted on a batch crawl, where `config explain` marks it inactive.
+     *
+     * `revisit.change_check`.
+     */
+    readonly changeCheck?: "conditional+signature" | "conditional" | "signature" | "none";
+    /**
+     * How many consecutive 404 or 410 revisit responses end a URL `gone` so it is not revisited again, set for the Run or for one of its Labels: 1 by default (at least 1). Accepted on a batch crawl, where `config explain` marks it inactive.
+     *
+     * `revisit.gone_after`.
+     */
+    readonly goneAfter?: number;
+    /**
+     * How long a Continuous crawl waits before revisiting a URL whose revisit fetch failed retryably, in whole milliseconds, set for the Run or for one of its Labels: 2 hours (7,200,000 ms) by default (`StormCrawler`'s `fetchInterval.fetch.error`). Accepted on a batch crawl, where `config explain` marks it inactive.
+     *
+     * `revisit.on_error`.
+     */
+    readonly onError?: number;
+    /**
+     * What a Continuous crawl does when a revisit finds the page unchanged, set for the Run or for one of its Labels: `skip` (the default) runs no handler, pushes no Record, and ends the request `unchanged`; `handler` runs the handler anyway. Accepted on a batch crawl, where `config explain` marks it inactive.
+     *
+     * `revisit.on_unchanged`.
+     */
+    readonly onUnchanged?: "skip" | "handler";
+    /**
+     * How a Continuous crawl schedules revisits of each URL, set for the Run or for one of its Labels: `never` for pages read once, `every` for a fixed interval, `adaptive` (the default for pages: initial 1 day, min 1 hour, max 30 days, both rates 0.5) for multiplicative adjustment, or `estimated` (Cho and Garcia-Molina's estimator targeting `target_freshness`). Accepted on a batch crawl, where `config explain` marks it inactive (`yields_to` `crawl.continuous.enabled`).
+     *
+     * `revisit.policy`.
+     */
+    readonly policy?: { readonly kind: "never" } | { readonly interval: number; readonly kind: "every" } | { readonly initial?: number; readonly kind: "adaptive"; readonly max?: number; readonly min?: number; readonly rateChanged?: number; readonly rateUnchanged?: number } | { readonly initial?: number; readonly kind: "estimated"; readonly max?: number; readonly min?: number; readonly targetFreshness?: number } | { readonly kind: "entry_rate"; readonly max?: number; readonly min?: number };
+    readonly siteHints?: {
+      /**
+       * Whether `Cache-Control: max-age` on a response acts as a floor for the URL's next revisit in a Continuous crawl, set for the Run or for one of its Labels: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `revisit.site_hints.cache_control`.
+       */
+      readonly cacheControl?: boolean;
+      /**
+       * Whether a sitemap entry's `<changefreq>` sets its initial revisit interval in a Continuous crawl, set for the Run or for one of its Labels: `false` by default (search engines ignore it). Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `revisit.site_hints.changefreq`.
+       */
+      readonly changefreq?: boolean;
+      /**
+       * Whether `Expires` on a response acts as a floor for the URL's next revisit in a Continuous crawl, set for the Run or for one of its Labels: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `revisit.site_hints.expires`.
+       */
+      readonly expires?: boolean;
+      /**
+       * How a Continuous crawl treats sitemap `<lastmod>` claims, set for the Run or for one of its Labels: `learned` (the default) trusts a host once its claims earn trust, `always` brings revisits forward without waiting for trust, and `off` ignores `<lastmod>` claims. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `revisit.site_hints.lastmod`.
+       */
+      readonly lastmod?: "learned" | "always" | "off";
+      /**
+       * Whether a sitemap entry's `<priority>` steers its queue priority in a Continuous crawl, set for the Run or for one of its Labels: `false` by default (search engines ignore it). Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `revisit.site_hints.priority`.
+       */
+      readonly priority?: boolean;
+      /**
+       * Whether `Retry-After` on a response acts as a floor for the URL's next revisit in a Continuous crawl, set for the Run or for one of its Labels: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+       *
+       * `revisit.site_hints.retry_after`.
+       */
+      readonly retryAfter?: boolean;
+    };
+  };
   readonly secrets?: {
     /**
      * Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `form_field`, the one form field a Plugin's `net.fetch` may insert the value in, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
@@ -3122,6 +3652,7 @@ const SPELLING: Spelling = {
   cleanUp: ["clean_up", {
     channel: "channel",
     fetchTimeout: "fetch_timeout",
+    followLatest: "follow_latest",
     lists: "lists",
     update: "update",
     version: "version",
@@ -3141,6 +3672,14 @@ const SPELLING: Spelling = {
   }],
   crawl: ["crawl", {
     contentTypes: "content_types",
+    continuous: ["continuous", {
+      enabled: "enabled",
+      forgetAfter: "forget_after",
+      maxEntryAge: "max_entry_age",
+      mergedKept: "merged_kept",
+      preset: "preset",
+      retention: "retention",
+    }],
     domainKeys: "domain_keys",
     domainOrder: "domain_order",
     handleStatuses: "handle_statuses",
@@ -3167,11 +3706,33 @@ const SPELLING: Spelling = {
       handlerFailed: "handler_failed",
       max: "max",
     }],
+    revisit: ["revisit", {
+      domainShare: "domain_share",
+      order: "order",
+    }],
     samplePages: "sample_pages",
     scope: ["scope", {
       exclude: "exclude",
       include: "include",
       strategy: "strategy",
+    }],
+    sitemap: ["sitemap", {
+      lastmodTrust: ["lastmod_trust", {
+        minClaims: "min_claims",
+        minPrecision: "min_precision",
+        window: "window",
+      }],
+      newsRevisit: { setting: "news_revisit", value: { fields: { "rate_changed": "rateChanged", "rate_unchanged": "rateUnchanged", "target_freshness": "targetFreshness" } } },
+      readLastmod: "read_lastmod",
+      revisit: { setting: "revisit", value: { fields: { "rate_changed": "rateChanged", "rate_unchanged": "rateUnchanged", "target_freshness": "targetFreshness" } } },
+    }],
+    syndication: ["syndication", {
+      discover: "discover",
+      revisit: { setting: "revisit", value: { fields: { "rate_changed": "rateChanged", "rate_unchanged": "rateUnchanged", "target_freshness": "targetFreshness" } } },
+      websub: ["websub", {
+        mode: "mode",
+        pollFactor: "poll_factor",
+      }],
     }],
     trapLinks: ["trap_links", {
       avoid: "avoid",
@@ -3329,6 +3890,7 @@ const SPELLING: Spelling = {
     address: "address",
     enabled: "enabled",
     port: "port",
+    publicURL: "public_url",
   }],
   identified: ["identified", {
     signatureAgent: "signature_agent",
@@ -3434,6 +3996,23 @@ const SPELLING: Spelling = {
     attemptDelay: "attempt_delay",
     resolutionDelay: "resolution_delay",
   }],
+  revisit: ["revisit", {
+    changeCheck: "change_check",
+    goneAfter: "gone_after",
+    onError: "on_error",
+    onUnchanged: "on_unchanged",
+    policy: { setting: "policy", value: { fields: { "rate_changed": "rateChanged", "rate_unchanged": "rateUnchanged", "target_freshness": "targetFreshness" } } },
+    siteHints: ["site_hints", {
+      cacheControl: "cache_control",
+      changefreq: "changefreq",
+      expires: "expires",
+      lastmod: "lastmod",
+      priority: "priority",
+      retryAfter: "retry_after",
+      syUpdatePeriod: "sy_update_period",
+      ttl: "ttl",
+    }],
+  }],
   runState: ["run_state", {
     batch: ["batch", {
       bytes: "bytes",
@@ -3522,6 +4101,13 @@ const SPELLING: Spelling = {
       sessionConcurrency: "session_concurrency",
     }],
     source: { setting: "source", value: { fields: { "chromium_profile": "chromiumProfile" } } },
+  }],
+  sink: ["sink", {
+    files: ["files", {
+      rotateAfter: "rotate_after",
+      rotateSize: "rotate_size",
+    }],
+    reprobeInterval: "reprobe_interval",
   }],
   sinks: { setting: "sinks", value: { values: { fields: { "batch": ["batch", { fields: { "max_bytes": "maxBytes", "max_records": "maxRecords" } }], "embedding": ["embedding", { fields: { "chunk_chars": "chunkChars" } }], "files": ["files", { fields: { "part": ["part", { fields: { "max_age": "maxAge", "max_bytes": "maxBytes", "max_records": "maxRecords" } }] } }], "rate": ["rate", { fields: { "per_second": "perSecond" } }], "webhook": ["webhook", { fields: { "max_batch_bytes": "maxBatchBytes", "signing_secret": "signingSecret" } }] } } } },
   sitePreferences: ["site_preferences", {

@@ -20,7 +20,8 @@ use goodfetch_protocol::catalog::ProtocolVersion;
 use goodfetch_protocol::connection::{EngineInstance, Form, HelloParams, ProductVersion, Surface};
 use goodfetch_protocol::events::{LastRead, Position};
 use goodfetch_protocol::http_listener::{
-    EVENTS_PATH, HEADER_FORM, HEADER_PRODUCT, HEADER_PROTOCOL, RPC_PATH, parse_form, parse_product,
+    EVENTS_PATH, HEADER_FORM, HEADER_PRODUCT, HEADER_PROTOCOL, RPC_PATH, WEBSUB_PATH, parse_form,
+    parse_product,
 };
 use goodfetch_protocol::jsonrpc::{ProtocolFailure, TraceContext};
 use goodfetch_protocol::run::RunId;
@@ -329,12 +330,51 @@ impl Serving {
             RPC_PATH => self.answer_rpc(request).await,
             EVENTS_PATH => self.answer_events(&request).await,
             path if parse_records_path(path).is_some() => self.answer_records(&request).await,
+            path if path.starts_with(WEBSUB_PATH)
+                && path
+                    .strip_prefix(WEBSUB_PATH)
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
+            {
+                self.answer_websub(request).await
+            }
             _ => self.json_error(
                 StatusCode::NOT_FOUND,
                 &CallError::protocol(ProtocolFailure::InvalidRequest, "route not found"),
                 Form::Catalog,
             ),
         }
+    }
+
+    async fn answer_websub(&self, request: Request<Incoming>) -> Response<HttpBody> {
+        let method = request.method().clone();
+        let id = request
+            .uri()
+            .path()
+            .strip_prefix(WEBSUB_PATH)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .unwrap_or_default()
+            .to_owned();
+        let query = request.uri().query().map(str::to_owned);
+        let headers = request.headers().clone();
+        let body = if method == Method::POST {
+            match read_body(request.into_body()).await {
+                Ok(bytes) => bytes,
+                Err((status, error)) => return self.json_error(status, &error, Form::Catalog),
+            }
+        } else {
+            Vec::new()
+        };
+        let answer =
+            self.daemon
+                .engine
+                .websub()
+                .handle(&method, &id, query.as_deref(), &headers, &body);
+        Response::builder()
+            .status(answer.status)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(HttpBody::Full(Full::new(Bytes::from(answer.body))))
+            .expect("invariant: plain-text WebSub response builds")
     }
 
     async fn answer_rpc(&self, request: Request<Incoming>) -> Response<HttpBody> {

@@ -65,13 +65,21 @@ export type NotificationEvent = CollieNotificationEvent | "dataset_schema_change
  *
  * - `block_classification_off`: The crawl ran with `fetch.block_classification` off: no document was read for a Challenge or a captcha, so a page a site blocked may be among its successes.
  * - `browser_version_unread`: The installed browser's version could not be read, so a `standard` Session's own HTTP transport presented no browser identity.
+ * - `continuous_no_sink`: A Continuous crawl has no Sink configured, so committed Records remain in its run file and the file will keep growing.
+ * - `lastmod_generated`: A sitemap file of at least 10 entries carried the same `<lastmod>` on at least 90 % of its entries, so its dates were ignored as generated at build time.
  * - `learning_off`: The crawl ran with `frontier.learning` off: its Frontier learned no URL rule, so `learned_rules` is empty by the setting, not for want of evidence.
  * - `local_address_rotated_within_block`: A Session replacing one a block retired found every block of `egress.local_addresses` blocked on its domain, so it took an address within a blocked block; `sessions` names it.
  * - `provenance_off`: The crawl ran with `provenance.log` off: its Run trace holds no Provenance log, while each Record still carries its own Provenance.
  * - `records_off`: The crawl ran with `dataset.records` off: it kept no Record, so its Datasets are empty by the setting, not for want of pages.
+ * - `revisit_browser_signature`: A Continuous crawl revisited a URL last served by a browser tier using `signature` instead of the configured `revisit.change_check`.
+ * - `revisit_domain_behind`: A domain in a Continuous crawl fell behind its revisit schedule because Politeness limits hold its requests.
  * - `trap_links_off`: The crawl ran with its trap-link detection off.
+ * - `websub_bad_signature`: A WebSub push delivery arrived with an invalid `X-Hub-Signature` and was ignored.
+ * - `websub_lease_lapsed`: A verified WebSub lease expired before renewal was verified, restoring normal syndication polling.
+ * - `websub_listener_unavailable`: `crawl.syndication.websub.mode: auto` started without `http_listener.public_url`, so WebSub subscriptions are disabled and syndication feeds poll normally.
+ * - `websub_private_hub`: A syndication feed advertised a WebSub hub on a private address, which was refused.
  */
-export type RunWarningCode = CollieRunWarningCode | "block_classification_off" | "browser_version_unread" | "learning_off" | "local_address_rotated_within_block" | "provenance_off" | "records_off" | "trap_links_off";
+export type RunWarningCode = CollieRunWarningCode | "block_classification_off" | "browser_version_unread" | "continuous_no_sink" | "lastmod_generated" | "learning_off" | "local_address_rotated_within_block" | "provenance_off" | "records_off" | "revisit_browser_signature" | "revisit_domain_behind" | "trap_links_off" | "websub_bad_signature" | "websub_lease_lapsed" | "websub_listener_unavailable" | "websub_private_hub";
 
 /**
  * A `usage_kind`, a type both Products share (ADR 0095): Collie's values and Foxhound's own below; a value this package does not know is kept as received (ADR 0079).

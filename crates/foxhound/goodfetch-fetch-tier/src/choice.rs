@@ -18,6 +18,13 @@ use goodfetch_engine::settings::Values;
 use goodfetch_engine::{CallError, named};
 use goodfetch_extractor::BuiltIn;
 use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::foxhound::continuous::{
+    LastmodHint, REVISIT_CHANGE_CHECK, REVISIT_CHANGE_CHECK_VALUES, REVISIT_GONE_AFTER,
+    REVISIT_ON_ERROR, REVISIT_ON_UNCHANGED, REVISIT_ON_UNCHANGED_VALUES, REVISIT_POLICY,
+    REVISIT_SITE_HINTS_CACHE_CONTROL, REVISIT_SITE_HINTS_CHANGEFREQ, REVISIT_SITE_HINTS_EXPIRES,
+    REVISIT_SITE_HINTS_LASTMOD, REVISIT_SITE_HINTS_LASTMOD_VALUES, REVISIT_SITE_HINTS_PRIORITY,
+    REVISIT_SITE_HINTS_RETRY_AFTER, RevisitChangeCheck, RevisitOnUnchanged, RevisitPolicy,
+};
 use goodfetch_protocol::foxhound::crawl::{
     ATTEMPT_ENDED, CRAWL_CONTENT_TYPES, CRAWL_RETRY_HANDLER_FAILED, LabelDeclaration,
 };
@@ -56,7 +63,7 @@ const PROXY_KEYS: &str = "proxy.";
 /// requests may run (`timeout.hook`) and whether a failed handler or Hook
 /// call is tried again (`crawl.retry.handler_failed`, ADR 0104). Its
 /// `session.source` is the Session pool's to read.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LabelSettings {
     tiers: BTreeMap<String, SetTier>,
     http_from: BTreeMap<String, HttpFrom>,
@@ -69,6 +76,17 @@ pub struct LabelSettings {
     extractors: BTreeMap<String, BuiltIn>,
     hook_timeouts: BTreeMap<String, u64>,
     retries_handler_failed: BTreeMap<String, bool>,
+    revisit_policies: BTreeMap<String, RevisitPolicy>,
+    revisit_change_checks: BTreeMap<String, RevisitChangeCheck>,
+    revisit_on_unchanged: BTreeMap<String, RevisitOnUnchanged>,
+    revisit_on_error: BTreeMap<String, u64>,
+    revisit_gone_after: BTreeMap<String, u32>,
+    revisit_site_hints_cache_control: BTreeMap<String, bool>,
+    revisit_site_hints_expires: BTreeMap<String, bool>,
+    revisit_site_hints_retry_after: BTreeMap<String, bool>,
+    revisit_site_hints_changefreq: BTreeMap<String, bool>,
+    revisit_site_hints_priority: BTreeMap<String, bool>,
+    revisit_site_hints_lastmod: BTreeMap<String, LastmodHint>,
     secret_placeholders: BTreeMap<String, Value>,
 }
 
@@ -161,99 +179,280 @@ impl LabelSettings {
     /// no duration in milliseconds or a `crawl.retry.handler_failed` that
     /// is no Boolean.
     pub fn of(labels: &BTreeMap<String, LabelDeclaration>) -> Result<Self, CallError> {
-        let mut tiers = BTreeMap::new();
-        let mut http_from = BTreeMap::new();
-        let mut encodings = BTreeMap::new();
-        let mut content_types = BTreeMap::new();
-        let mut page_checks = BTreeMap::new();
-        let mut fragments = BTreeMap::new();
-        let mut avoid_trap_links = BTreeMap::new();
-        let mut kept_responses = BTreeMap::new();
-        let mut extractors = BTreeMap::new();
-        let mut hook_timeouts = BTreeMap::new();
-        let mut retries_handler_failed = BTreeMap::new();
-        let mut secret_placeholders = BTreeMap::new();
+        let mut settings = Self {
+            tiers: BTreeMap::new(),
+            http_from: BTreeMap::new(),
+            encodings: BTreeMap::new(),
+            content_types: BTreeMap::new(),
+            page_checks: BTreeMap::new(),
+            fragments: BTreeMap::new(),
+            avoid_trap_links: BTreeMap::new(),
+            kept_responses: BTreeMap::new(),
+            extractors: BTreeMap::new(),
+            hook_timeouts: BTreeMap::new(),
+            retries_handler_failed: BTreeMap::new(),
+            revisit_policies: BTreeMap::new(),
+            revisit_change_checks: BTreeMap::new(),
+            revisit_on_unchanged: BTreeMap::new(),
+            revisit_on_error: BTreeMap::new(),
+            revisit_gone_after: BTreeMap::new(),
+            revisit_site_hints_cache_control: BTreeMap::new(),
+            revisit_site_hints_expires: BTreeMap::new(),
+            revisit_site_hints_retry_after: BTreeMap::new(),
+            revisit_site_hints_changefreq: BTreeMap::new(),
+            revisit_site_hints_priority: BTreeMap::new(),
+            revisit_site_hints_lastmod: BTreeMap::new(),
+            secret_placeholders: BTreeMap::new(),
+        };
         for (name, declaration) in labels {
             let mut keys = Vec::new();
             flatten("", &declaration.settings, &mut keys);
             let mut tier = SetTier::Unset;
             for (key, value) in keys {
-                if key == FETCH_HTTP_FROM.name {
-                    http_from.insert(name.clone(), http_from_of(name, &key, &value)?);
-                    continue;
-                }
-                if key == FETCH_ENCODING.name {
-                    if let Some(encoding) = encoding(name, &value)? {
-                        encodings.insert(name.clone(), encoding);
-                    }
-                    continue;
-                }
-                if key == CRAWL_CONTENT_TYPES.name {
-                    let types = ContentTypes::of(&value)
-                        .map_err(|reason| invalid(name, &key, &value, &reason))?;
-                    content_types.insert(name.clone(), types);
-                    continue;
-                }
-                if key == SESSION_PAGE_CHECK.name {
-                    if let Some(check) = page_check_of(name, &value)? {
-                        page_checks.insert(name.clone(), check);
-                    }
-                    continue;
-                }
-                if key == CRAWL_KEEP_URL_FRAGMENT.name {
-                    fragments.insert(name.clone(), boolean(name, &key, &value)?);
-                    continue;
-                }
-                if key == CRAWL_TRAP_LINKS_AVOID.name {
-                    avoid_trap_links.insert(name.clone(), boolean(name, &key, &value)?);
-                    continue;
-                }
-                if key == FETCH_KEPT_RESPONSES_URLS.name {
-                    kept_responses.insert(name.clone(), kept_responses_of(name, &key, &value)?);
-                    continue;
-                }
-                if key == CONTENT_EXTRACTOR.name {
-                    extractors.insert(name.clone(), extractor_of(name, &key, &value)?);
-                    continue;
-                }
-                if key == TIMEOUT_HOOK.name {
-                    hook_timeouts.insert(name.clone(), millis(name, &key, &value)?);
-                    continue;
-                }
-                if key == CRAWL_RETRY_HANDLER_FAILED.name {
-                    retries_handler_failed.insert(name.clone(), boolean(name, &key, &value)?);
-                    continue;
-                }
-                if key == SECRETS_PLACEHOLDERS.name {
-                    let placeholders = secret_placeholders_of(name, &value)?;
-                    secret_placeholders.insert(name.clone(), placeholders);
-                    continue;
-                }
-                // The Session pool reads a Label's own Session source.
-                if key == SESSION_SOURCE.name || key.starts_with(SESSION_SOURCE_KEYS) {
-                    continue;
-                }
-                if key != FETCH_TIER.name {
-                    return Err(not_taken(name, key));
-                }
-                tier = tier_of(name, key, &value)?;
+                settings.apply_key(name, key, &value, &mut tier)?;
             }
-            tiers.insert(name.clone(), tier);
+            settings.tiers.insert(name.clone(), tier);
         }
-        Ok(Self {
-            tiers,
-            http_from,
-            encodings,
-            content_types,
-            page_checks,
-            fragments,
-            avoid_trap_links,
-            kept_responses,
-            extractors,
-            hook_timeouts,
-            retries_handler_failed,
-            secret_placeholders,
-        })
+        Ok(settings)
+    }
+
+    fn apply_key(
+        &mut self,
+        name: &str,
+        key: String,
+        value: &Value,
+        tier: &mut SetTier,
+    ) -> Result<(), CallError> {
+        if key == FETCH_HTTP_FROM.name {
+            self.http_from
+                .insert(name.to_owned(), http_from_of(name, &key, value)?);
+        } else if key == FETCH_ENCODING.name {
+            if let Some(encoding) = encoding(name, value)? {
+                self.encodings.insert(name.to_owned(), encoding);
+            }
+        } else if key == CRAWL_CONTENT_TYPES.name {
+            let types =
+                ContentTypes::of(value).map_err(|reason| invalid(name, &key, value, &reason))?;
+            self.content_types.insert(name.to_owned(), types);
+        } else if key == SESSION_PAGE_CHECK.name {
+            if let Some(check) = page_check_of(name, value)? {
+                self.page_checks.insert(name.to_owned(), check);
+            }
+        } else if key == CRAWL_KEEP_URL_FRAGMENT.name {
+            self.fragments
+                .insert(name.to_owned(), boolean(name, &key, value)?);
+        } else if key == CRAWL_TRAP_LINKS_AVOID.name {
+            self.avoid_trap_links
+                .insert(name.to_owned(), boolean(name, &key, value)?);
+        } else if key == FETCH_KEPT_RESPONSES_URLS.name {
+            self.kept_responses
+                .insert(name.to_owned(), kept_responses_of(name, &key, value)?);
+        } else if key == CONTENT_EXTRACTOR.name {
+            self.extractors
+                .insert(name.to_owned(), extractor_of(name, &key, value)?);
+        } else if key == TIMEOUT_HOOK.name {
+            self.hook_timeouts
+                .insert(name.to_owned(), millis(name, &key, value)?);
+        } else if key == CRAWL_RETRY_HANDLER_FAILED.name {
+            self.retries_handler_failed
+                .insert(name.to_owned(), boolean(name, &key, value)?);
+        } else if key == SECRETS_PLACEHOLDERS.name {
+            let placeholders = secret_placeholders_of(name, value)?;
+            self.secret_placeholders
+                .insert(name.to_owned(), placeholders);
+        } else if self.apply_revisit_key(name, &key, value)? {
+            // Handled by `apply_revisit_key`.
+        } else if key == SESSION_SOURCE.name || key.starts_with(SESSION_SOURCE_KEYS) {
+            // The Session pool reads a Label's own Session source.
+        } else if key == FETCH_TIER.name {
+            *tier = tier_of(name, key, value)?;
+        } else {
+            return Err(not_taken(name, key));
+        }
+        Ok(())
+    }
+
+    fn apply_revisit_key(
+        &mut self,
+        name: &str,
+        key: &str,
+        value: &Value,
+    ) -> Result<bool, CallError> {
+        if key == REVISIT_POLICY.name {
+            let policy =
+                RevisitPolicy::read(value).map_err(|reason| invalid(name, key, value, &reason))?;
+            self.revisit_policies.insert(name.to_owned(), policy);
+        } else if key == REVISIT_CHANGE_CHECK.name {
+            let Some(check) = RevisitChangeCheck::read(value) else {
+                return Err(invalid(
+                    name,
+                    key,
+                    value,
+                    &format!("is none of {}", REVISIT_CHANGE_CHECK_VALUES.join(", ")),
+                ));
+            };
+            self.revisit_change_checks.insert(name.to_owned(), check);
+        } else if key == REVISIT_ON_UNCHANGED.name {
+            let Some(on_unchanged) = RevisitOnUnchanged::read(value) else {
+                return Err(invalid(
+                    name,
+                    key,
+                    value,
+                    &format!("is none of {}", REVISIT_ON_UNCHANGED_VALUES.join(", ")),
+                ));
+            };
+            self.revisit_on_unchanged
+                .insert(name.to_owned(), on_unchanged);
+        } else if key == REVISIT_ON_ERROR.name {
+            self.revisit_on_error
+                .insert(name.to_owned(), millis(name, key, value)?);
+        } else if key == REVISIT_GONE_AFTER.name {
+            let Some(count) = value
+                .as_u64()
+                .filter(|&count| count >= 1)
+                .and_then(|count| u32::try_from(count).ok())
+            else {
+                return Err(invalid(
+                    name,
+                    key,
+                    value,
+                    "is not a whole number of at least 1",
+                ));
+            };
+            self.revisit_gone_after.insert(name.to_owned(), count);
+        } else if key == REVISIT_SITE_HINTS_CACHE_CONTROL.name {
+            self.revisit_site_hints_cache_control
+                .insert(name.to_owned(), boolean(name, key, value)?);
+        } else if key == REVISIT_SITE_HINTS_EXPIRES.name {
+            self.revisit_site_hints_expires
+                .insert(name.to_owned(), boolean(name, key, value)?);
+        } else if key == REVISIT_SITE_HINTS_RETRY_AFTER.name {
+            self.revisit_site_hints_retry_after
+                .insert(name.to_owned(), boolean(name, key, value)?);
+        } else if key == REVISIT_SITE_HINTS_CHANGEFREQ.name {
+            self.revisit_site_hints_changefreq
+                .insert(name.to_owned(), boolean(name, key, value)?);
+        } else if key == REVISIT_SITE_HINTS_PRIORITY.name {
+            self.revisit_site_hints_priority
+                .insert(name.to_owned(), boolean(name, key, value)?);
+        } else if key == REVISIT_SITE_HINTS_LASTMOD.name {
+            let Some(raw) = value.as_str() else {
+                return Err(invalid(
+                    name,
+                    key,
+                    value,
+                    "is not one of `learned`, `always`, `off`",
+                ));
+            };
+            if !REVISIT_SITE_HINTS_LASTMOD_VALUES.contains(&raw) {
+                return Err(invalid(
+                    name,
+                    key,
+                    value,
+                    "is not one of `learned`, `always`, `off`",
+                ));
+            }
+            self.revisit_site_hints_lastmod
+                .insert(name.to_owned(), LastmodHint::from_setting(raw));
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// The `revisit.policy` of `label`, falling back to `run` when the Label
+    /// sets none (ADR 0139).
+    #[must_use]
+    pub fn revisit_policy<'a>(&'a self, label: &str, run: &'a RevisitPolicy) -> &'a RevisitPolicy {
+        self.revisit_policies.get(label).unwrap_or(run)
+    }
+
+    /// The `revisit.change_check` of `label`, falling back to `run` when the
+    /// Label sets none (ADR 0139).
+    #[must_use]
+    pub fn revisit_change_check(&self, label: &str, run: RevisitChangeCheck) -> RevisitChangeCheck {
+        self.revisit_change_checks
+            .get(label)
+            .copied()
+            .unwrap_or(run)
+    }
+
+    /// The `revisit.on_unchanged` of `label`, falling back to `run` when the
+    /// Label sets none (ADR 0139).
+    #[must_use]
+    pub fn revisit_on_unchanged(&self, label: &str, run: RevisitOnUnchanged) -> RevisitOnUnchanged {
+        self.revisit_on_unchanged.get(label).copied().unwrap_or(run)
+    }
+
+    /// The `revisit.on_error` of `label` in milliseconds, falling back to `run`
+    /// when the Label sets none (ADR 0139).
+    #[must_use]
+    pub fn revisit_on_error(&self, label: &str, run: u64) -> u64 {
+        self.revisit_on_error.get(label).copied().unwrap_or(run)
+    }
+
+    /// The `revisit.gone_after` of `label`, falling back to `run` when the
+    /// Label sets none (ADR 0139).
+    #[must_use]
+    pub fn revisit_gone_after(&self, label: &str, run: u32) -> u32 {
+        self.revisit_gone_after.get(label).copied().unwrap_or(run)
+    }
+
+    /// The `(cache_control, expires, retry_after)` site-hint switches of
+    /// `label`, each falling back to `run` when the Label sets none (ADR 0139).
+    #[must_use]
+    pub fn revisit_site_hints(&self, label: &str, run: (bool, bool, bool)) -> (bool, bool, bool) {
+        (
+            self.revisit_site_hints_cache_control
+                .get(label)
+                .copied()
+                .unwrap_or(run.0),
+            self.revisit_site_hints_expires
+                .get(label)
+                .copied()
+                .unwrap_or(run.1),
+            self.revisit_site_hints_retry_after
+                .get(label)
+                .copied()
+                .unwrap_or(run.2),
+        )
+    }
+
+    /// The `revisit.site_hints.changefreq` switch of `label`, falling back to
+    /// `run` when the Label sets none (ADR 0139).
+    #[must_use]
+    pub fn revisit_site_hints_changefreq(&self, label: &str, run: bool) -> bool {
+        self.revisit_site_hints_changefreq
+            .get(label)
+            .copied()
+            .unwrap_or(run)
+    }
+
+    /// The `revisit.site_hints.priority` switch of `label`, falling back to
+    /// `run` when the Label sets none (ADR 0139).
+    #[must_use]
+    pub fn revisit_site_hints_priority(&self, label: &str, run: bool) -> bool {
+        self.revisit_site_hints_priority
+            .get(label)
+            .copied()
+            .unwrap_or(run)
+    }
+
+    /// The `revisit.site_hints.lastmod` mode of `label`, falling back to `run`
+    /// when the Label sets none (ADR 0139, spec #1836).
+    #[must_use]
+    pub fn revisit_site_hints_lastmod(&self, label: &str, run: LastmodHint) -> LastmodHint {
+        self.revisit_site_hints_lastmod
+            .get(label)
+            .copied()
+            .unwrap_or(run)
+    }
+
+    /// Each Label that declares `revisit.change_check`, with its value.
+    pub fn revisit_change_checks(&self) -> impl Iterator<Item = (&str, RevisitChangeCheck)> {
+        self.revisit_change_checks
+            .iter()
+            .map(|(name, check)| (name.as_str(), *check))
     }
 
     /// Each declared Label that sets `timeout.hook`, with its value in
@@ -564,9 +763,11 @@ fn flatten(prefix: &str, settings: &Map<String, Value>, keys: &mut Vec<(String, 
             format!("{prefix}.{name}")
         };
         match value {
-            // A Page check and Secret placeholders are each one setting's value, read whole.
+            // A Page check, a Revisit policy and Secret placeholders are each one setting's value, read whole.
             Value::Object(nested)
-                if key != SESSION_PAGE_CHECK.name && key != SECRETS_PLACEHOLDERS.name =>
+                if key != SESSION_PAGE_CHECK.name
+                    && key != REVISIT_POLICY.name
+                    && key != SECRETS_PLACEHOLDERS.name =>
             {
                 flatten(&key, nested, keys);
             }

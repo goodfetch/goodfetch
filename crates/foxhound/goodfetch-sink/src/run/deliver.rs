@@ -2,6 +2,7 @@
 //! after a Run finishes, and `sink.deliver` (`redeliver`, `recover`, `replay`
 //! and `backfill`) against past Runs and Sinks configured later.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -38,6 +39,7 @@ pub(super) struct PassOutput {
     pub(super) rejected: Vec<DeadLetter>,
     pub(super) notifications: Vec<SinkNotification>,
     pub(super) state_row: SinkStateRow,
+    pub(super) acknowledged: BTreeMap<String, u64>,
 }
 
 /// Runs one delivery pass on `driver` against `run_file` and drains the
@@ -52,6 +54,7 @@ pub(super) fn deliver_pass(
     let side_effects = guard.drain_side_effects();
     let rejected = side_effects.dead_letters;
     let notifications = side_effects.notifications;
+    let acknowledged = guard.acknowledged();
     let state_row = SinkStateRow {
         sink: sink_name.to_owned(),
         guarantee_class: guard.class().unwrap_or(GuaranteeClass::AtLeastOnce),
@@ -65,6 +68,7 @@ pub(super) fn deliver_pass(
         rejected,
         notifications,
         state_row,
+        acknowledged,
     })
 }
 
@@ -154,6 +158,7 @@ async fn deliver_backlog(
             rejected,
             notifications,
             mut state_row,
+            acknowledged,
         }) = delivered
         else {
             return;
@@ -173,6 +178,7 @@ async fn deliver_backlog(
             }
         }
         let sink_name = sink.name.clone();
+        let sink_name_for_write = sink_name.clone();
         let masks_for_write = masks.clone();
         if let Err(error) = sink
             .runs
@@ -183,6 +189,14 @@ async fn deliver_backlog(
                 for notification in &notifications {
                     let _ =
                         report::record_notification(connection, notification, &masks_for_write)?;
+                }
+                for (dataset, number) in &acknowledged {
+                    goodfetch_dataset::acknowledge_sink(
+                        connection,
+                        dataset,
+                        &sink_name_for_write,
+                        *number,
+                    )?;
                 }
                 report::record_state(connection, &state_row)?;
                 report::refresh_stored_report(connection)
@@ -289,6 +303,7 @@ async fn open_deliver_driver(
         run_id: Some(run_id),
         endpoint: &endpoint,
         http_listener_origin: context.engine().http_listener_origin(),
+        files_rotation: None,
     };
     let run_copy = RunCopy {
         run_id: run_id.as_str().to_owned(),

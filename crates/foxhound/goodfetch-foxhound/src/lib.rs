@@ -92,7 +92,9 @@ pub use goodfetch_protocol::foxhound::outcomes::{
 pub use goodfetch_protocol::foxhound::progress::{CrawlRunProgress, RequestProgress};
 pub use goodfetch_protocol::foxhound::provenance::RecordProvenance;
 pub use goodfetch_protocol::foxhound::rejections::RejectedRecord;
-pub use goodfetch_protocol::foxhound::report::{CrawlRunReport, RequestCounts, SinkReport};
+pub use goodfetch_protocol::foxhound::report::{
+    CrawlRunReport, DomainFreshness, FreshnessReport, RequestCounts, RunReportSoFar, SinkReport,
+};
 pub use goodfetch_protocol::foxhound::sink::{
     DeliveredAs, GuaranteeClass, OnSinkFailure, SchemaContract, SinkBatch, SinkEmbedding,
     SinkFilePart, SinkFiles, SinkRate, SinkSchema, SinkSettings, SinkStatus, SinkType, SinkWebhook,

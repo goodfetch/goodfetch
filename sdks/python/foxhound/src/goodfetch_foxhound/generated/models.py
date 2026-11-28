@@ -8,10 +8,12 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
+from goodfetch_collie_client.duration import Duration
 from goodfetch_collie_client.generated.models import (
     AllowanceSource,
     AxisReason,
     Checkpoint,
+    CleanUpRulesReport,
     Completeness,
     EndingError,
     ExplainedSetting,
@@ -62,6 +64,7 @@ from goodfetch_foxhound.generated.open_values import (
     SkipReason,
 )
 from pydantic import BaseModel, ConfigDict, Field, RootModel
+from typing_extensions import TypeAliasType
 
 
 class FoxhoundTypes(BaseModel):
@@ -607,6 +610,31 @@ class DiscoveryClickRefusal(BaseModel):
     """Why the guard refused the click."""
 
 
+class DomainFreshness(BaseModel):
+    """Freshness metrics for one domain in a Continuous crawl (ADR 0139)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    changed: Annotated[int, Field(ge=0)]
+    """How many revisits on this domain observed a change (excluding first visits)."""
+    domain: str
+    """The domain key."""
+    gone: Annotated[int, Field(ge=0)]
+    """How many URLs on this domain ended `gone`."""
+    largest_lag: Duration | None = None
+    """Largest lag across overdue revisits on this domain; absent when none are overdue."""
+    median_lag: Duration | None = None
+    """Median lag across overdue revisits on this domain; absent when none are overdue."""
+    overdue: Annotated[int, Field(ge=0)]
+    """How many scheduled revisits on this domain are currently overdue."""
+    trusted_lastmod_hosts: list[str] | None = None
+    """Hosts in this domain whose sitemap `<lastmod>` claims are currently trusted, sorted."""
+    unchanged: Annotated[int, Field(ge=0)]
+    """How many revisits on this domain ended `unchanged`."""
+
+
 class EncodingSource(StrEnum):
     """
     Where a document's encoding came from, in the order the tiers look
@@ -1054,6 +1082,11 @@ class FoundRecord(BaseModel):
     """The Record, as JSON."""
 
 
+NewsFalseClaimsAdditionalProperty = TypeAliasType(
+    "NewsFalseClaimsAdditionalProperty", Annotated[int, Field(ge=0)]
+)
+
+
 class GuaranteeClass(StrEnum):
     """
     What a Sink's probe proves of its destination (ADR 0026), from the
@@ -1242,6 +1275,32 @@ class LabelUnknownDetails(BaseModel):
     """The names of the Labels the crawl declares, in order."""
     label: str
     """The Label's name."""
+
+
+class LastmodTrustHost(BaseModel):
+    """
+    Per-host `<lastmod>` trust counts in a Continuous crawl's Freshness report
+    (ADR 0139, spec #1836).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    claims_judged: Annotated[int, Field(ge=0)]
+    """Total `<lastmod>` claims judged for this host."""
+    confirmed: Annotated[int, Field(ge=0)]
+    """Claims confirmed by a content change on the next revisit."""
+    false_claims: Annotated[int, Field(ge=0)]
+    """Claims disproved by an unchanged revisit."""
+    host: str
+    """Host name whose `<lastmod>` claims were judged."""
+    misses: Annotated[int, Field(ge=0)]
+    """
+    Content changes observed on revisits with no open `<lastmod>` claim
+    (counted and reported, never counted against trust).
+    """
+    trusted: bool
+    """Whether this host's `<lastmod>` claims are currently trusted."""
 
 
 class LearnedRuleKind(StrEnum):
@@ -1611,12 +1670,16 @@ class RequestCounts(BaseModel):
     """The skipped ones, by skip reason."""
     failed: Annotated[int, Field(ge=0)]
     """How many failed."""
+    gone: Annotated[int | None, Field(ge=0)] = None
+    """How many Continuous crawl URLs ended gone (ADR 0139)."""
     pending: Annotated[int, Field(ge=0)]
     """How many were left pending."""
     skipped: Annotated[int, Field(ge=0)]
     """How many were skipped."""
     succeeded: Annotated[int, Field(ge=0)]
     """How many succeeded."""
+    unchanged: Annotated[int | None, Field(ge=0)] = None
+    """How many Continuous crawl revisits ended unchanged (ADR 0139)."""
 
 
 class RequestProgress(BaseModel):
@@ -1637,6 +1700,8 @@ class RequestProgress(BaseModel):
     """How many failed."""
     fetching: Annotated[int, Field(ge=0)]
     """How many are being fetched."""
+    gone: Annotated[int | None, Field(ge=0)] = None
+    """How many Continuous crawl URLs ended gone (ADR 0139)."""
     handling: Annotated[int, Field(ge=0)]
     """How many a handler handles."""
     in_human_pause: Annotated[int, Field(ge=0)]
@@ -1647,6 +1712,8 @@ class RequestProgress(BaseModel):
     """How many were skipped."""
     succeeded: Annotated[int, Field(ge=0)]
     """How many succeeded."""
+    unchanged: Annotated[int | None, Field(ge=0)] = None
+    """How many Continuous crawl revisits ended unchanged (ADR 0139)."""
 
 
 class RequestSeed(BaseModel):
@@ -2406,6 +2473,56 @@ class SortDirection(StrEnum):
     """Largest first."""
 
 
+class SourceFailure(BaseModel):
+    """Why a syndication source could not be read (ADRs 0102 and 0139)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    code: str
+    """
+    Why, as a name: its fetch's Error code (`response_unavailable`,
+    `response_not_ok` for a status or an unreadable feed,
+    `response_limit_exceeded`), its skip reason (`robots_txt`), or its
+    Block cause.
+    """
+    message: str
+    """Why, in words."""
+    status: Annotated[int | None, Field(ge=0, le=65535)] = None
+    """The HTTP status the site answered, when one answered."""
+    url: str
+    """Its URL."""
+
+
+class SourceReport(BaseModel):
+    """
+    A syndication source's reads, failures and entry counts (ADRs 0102 and
+    0139): entries are counted rather than listed, since a feed can hold up to
+    50,000.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    added: Annotated[int, Field(ge=0)]
+    """How many of its entries were added."""
+    failed: Annotated[int, Field(ge=0)]
+    """How many times reading the feed failed."""
+    failure: SourceFailure | None = None
+    """The latest failure when the feed could not be read, if any."""
+    not_added: Annotated[int, Field(ge=0)]
+    """How many of its entries were not added."""
+    not_added_by_reason: list[CountOf]
+    """
+    Those not added, by the reason the Frontier gave, `no_rule` for an
+    entry no rule matched, sorted by name.
+    """
+    read: Annotated[int, Field(ge=0)]
+    """How many times the feed was read."""
+    url: str
+    """The URL of the syndication feed."""
+
+
 class StagingFullDetails(BaseModel):
     """
     What `staging_full` names: the setting that bounds an attempt's staged
@@ -2419,6 +2536,30 @@ class StagingFullDetails(BaseModel):
     """The setting's name, `crawl.max_staged_enqueues`."""
     max: Annotated[int, Field(ge=0)]
     """How many admissions it lets one attempt stage."""
+
+
+class SyndicationSeed(BaseModel):
+    """
+    A syndication feed seed (ADRs 0093, 0119 and 0139): `syndication` names an
+    RSS 2.0, RSS 1.0 or Atom 1.0 feed. The engine reads it once the Run is
+    running, through the domain policy, Politeness and robots.txt, running no
+    handler; each entry's link is checked as an enqueue is, at depth 0, with
+    the Label of the first rule whose pattern matches its URL and no Payload,
+    and one no rule matches is not added, with `no_rule`, while one outside the
+    scope is not added, with `out_of_scope`. The seed widens the crawl's scope
+    by the host of the URL it names. In a batch crawl it is read once.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    rules: list[SitemapRule]
+    """
+    The rules that give each entry its Label, in order: the first whose
+    pattern matches the entry's URL wins.
+    """
+    syndication: str
+    """The URL of the RSS 2.0, RSS 1.0 or Atom 1.0 feed."""
 
 
 class TierChosen(StrEnum):
@@ -2872,7 +3013,59 @@ class CrawlRequestOutcome4(BaseModel):
     kind: Literal["blocked"]
 
 
-class CrawlRequestOutcome5(UnknownMember):
+class CrawlRequestOutcome5(BaseModel):
+    """
+    A Continuous crawl revisit found the page unchanged and ran no handler
+    (ADR 0139).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    attempts: Annotated[int, Field(ge=0)]
+    """How many attempts it took: retries are a count, not an outcome."""
+    ended_at: PointInTime
+    """When it ended."""
+    errors: list[AttemptError]
+    """The error of each failed attempt, in order."""
+    position: Annotated[int, Field(ge=0)]
+    """
+    Its place in the Run's commit order, from 1, which `run.outcomes`'s
+    `after` takes.
+    """
+    request: OutcomeRequest
+    """The request it ends."""
+    kind: Literal["unchanged"]
+
+
+class CrawlRequestOutcome6(BaseModel):
+    """
+    A Continuous crawl URL answered 404 or 410 on `revisit.gone_after`
+    revisits in a row and will not be revisited (ADR 0139).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    attempts: Annotated[int, Field(ge=0)]
+    """How many attempts it took: retries are a count, not an outcome."""
+    ended_at: PointInTime
+    """When it ended."""
+    errors: list[AttemptError]
+    """The error of each failed attempt, in order."""
+    position: Annotated[int, Field(ge=0)]
+    """
+    Its place in the Run's commit order, from 1, which `run.outcomes`'s
+    `after` takes.
+    """
+    request: OutcomeRequest
+    """The request it ends."""
+    kind: Literal["gone"]
+
+
+class CrawlRequestOutcome7(UnknownMember):
     """A member this package does not know, which a newer engine may send: the tag it was sent in `tag`, the fields every member shares, and what else it carries as sent (ADR 0079)."""
 
     model_config = ConfigDict(
@@ -2904,6 +3097,8 @@ class CrawlRequestOutcome(
         | CrawlRequestOutcome3
         | CrawlRequestOutcome4
         | CrawlRequestOutcome5
+        | CrawlRequestOutcome6
+        | CrawlRequestOutcome7
     ]
 ):
     root: (
@@ -2912,6 +3107,8 @@ class CrawlRequestOutcome(
         | CrawlRequestOutcome3
         | CrawlRequestOutcome4
         | CrawlRequestOutcome5
+        | CrawlRequestOutcome6
+        | CrawlRequestOutcome7
     )
     """
     How one crawl request ended (ADRs 0079 and 0102). A request that
@@ -2957,8 +3154,9 @@ class CrawlRunProgress(RunProgress):
     """Its run epoch (ADR 0003), which a resume or a migration advances."""
     idle: bool | None = None
     """
-    Whether `crawl.keep_alive` holds it `running` with an empty Frontier
-    and nothing in flight, until `run.add_seed` gives it work.
+    Whether `crawl.keep_alive` or `crawl.continuous.enabled` holds it `running`
+    with an empty Frontier and nothing in flight, until new work or a due
+    revisit arrives.
     """
     in_flight: list[InFlightRequest] | None = None
     """Each request being fetched or handled."""
@@ -2972,6 +3170,8 @@ class CrawlRunProgress(RunProgress):
     """Where the Run is."""
     message: ProgressMessage | None = None
     """The program's own status line, once it set one."""
+    next_due_at: PointInTime | None = None
+    """When a Continuous crawl's next revisit is due while idle (ADR 0139)."""
     pauses: list[HumanPause]
     """Each Human pause waiting (ADR 0092)."""
     position: Annotated[int, Field(ge=0)]
@@ -2985,6 +3185,8 @@ class CrawlRunProgress(RunProgress):
     """The Run's ID."""
     sitemaps: list[SitemapReport] | None = None
     """Each sitemap seed's sitemaps."""
+    sources: list[SourceReport] | None = None
+    """Each syndication source's reads, failures and entry counts (ADR 0139)."""
     stop_reason: StopReason | None = None
     """Why it stopped, once it did."""
     storage: RunStorage | None = None
@@ -3146,6 +3348,46 @@ class FailedRequests(BaseModel):
     """The latest outcome of each such request, in commit order."""
 
 
+class FreshnessReport(BaseModel):
+    """
+    Freshness metrics of a Continuous crawl (ADR 0139): revisits overdue,
+    median and largest lag across overdue revisits, counts of `unchanged`,
+    `gone` and changed revisits, and trusted `<lastmod>` hosts, overall
+    and per domain.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    changed: Annotated[int, Field(ge=0)]
+    """How many revisits observed a change (excluding first visits)."""
+    domains: list[DomainFreshness] | None = None
+    """The same Freshness metrics broken down per domain, sorted by domain."""
+    gone: Annotated[int, Field(ge=0)]
+    """How many URLs ended `gone`."""
+    largest_lag: Duration | None = None
+    """Largest lag across overdue revisits; absent when none are overdue."""
+    lastmod_trust: list[LastmodTrustHost] | None = None
+    """
+    Per-host `<lastmod>` trust ledger entries (confirmed, false claims,
+    misses, and current trust status), sorted by host (ADR 0139, spec #1836).
+    """
+    median_lag: Duration | None = None
+    """Median lag across overdue revisits; absent when none are overdue."""
+    news_false_claims: dict[str, NewsFalseClaimsAdditionalProperty] | None = None
+    """
+    False claims per host from unlearned freshness hints
+    (`news:publication_date` and feed update dates, ADR 0139, spec #1836).
+    """
+    overdue: Annotated[int, Field(ge=0)]
+    """How many scheduled revisits are currently overdue."""
+    trusted_lastmod_hosts: list[str] | None = None
+    """Hosts whose sitemap `<lastmod>` claims are currently trusted, sorted."""
+    unchanged: Annotated[int, Field(ge=0)]
+    """How many revisits ended `unchanged`."""
+
+
 class InvalidRecord(BaseModel):
     """
     One Record that does not hold for its Dataset, as `record_invalid`
@@ -3192,7 +3434,13 @@ class LearnedRule(BaseModel):
     """
     Each URL it merged with another or refused, in the order the crawl
     met them, a pending request it ended `skipped` with `duplicate`
-    included.
+    included. In a Continuous crawl, bounded to the last
+    `crawl.continuous.merged_kept` URLs.
+    """
+    merged_total: Annotated[int | None, Field(ge=0)] = None
+    """
+    Total URLs this rule merged, present on a Continuous crawl where
+    `crawl.continuous.merged_kept` bounds `merged` (ADR 0139).
     """
     parameter: str | None = None
     """
@@ -3304,11 +3552,11 @@ class RunAddSeedsParams(BaseModel):
     """The crawl's Run."""
 
 
-class Seed(RootModel[RequestSeed | SitemapSeed]):
-    root: RequestSeed | SitemapSeed
+class Seed(RootModel[RequestSeed | SitemapSeed | SyndicationSeed]):
+    root: RequestSeed | SitemapSeed | SyndicationSeed
     """
-    What a crawl starts from (ADR 0093): a request, or a sitemap seed, which
-    seeds the entries of a site's sitemaps.
+    What a crawl starts from (ADR 0093): a request, a sitemap seed, or a
+    syndication seed, which seeds the entries of an RSS or Atom feed.
     """
 
 
@@ -3518,6 +3766,12 @@ class CrawlRunReport(RunReport):
     """
     checkpoint: Checkpoint | None = None
     """The last Checkpoint written of it in this engine, when one was."""
+    clean_up_rules: CleanUpRulesReport | None = None
+    """
+    The Clean-up rules version and publication date the Run held to, and
+    any switches adopted under `clean_up.follow_latest` (ADRs 0047 and
+    0139).
+    """
     completeness: Completeness
     """Whether its results cover its scope."""
     completeness_reasons: list[AxisReason] | None = None
@@ -3529,6 +3783,12 @@ class CrawlRunReport(RunReport):
     The error the call that ends it raises: the one that failed a
     `failed` Run, or a write at its end that failed, such as its Plan
     file's (ADR 0116).
+    """
+    freshness: FreshnessReport | None = None
+    """
+    Freshness metrics of a Continuous crawl: revisits overdue, lag,
+    revisit outcome counts and trusted `<lastmod>` hosts, overall and
+    per domain (ADR 0139). Absent on a batch crawl.
     """
     learned_rules: list[LearnedRule] | None = None
     """Its Frontier's learned URL rules (ADR 0005)."""
@@ -3551,6 +3811,11 @@ class CrawlRunReport(RunReport):
     """Its Records, per Dataset (ADR 0103)."""
     requests: RequestCounts | None = None
     """How its requests ended."""
+    revisits_at_min: list[str] | None = None
+    """
+    URLs in a Continuous crawl changing faster than their Revisit policy's
+    `min` interval allows, each clamped to `min` (ADR 0139).
+    """
     run_id: RunId
     """The Run's ID."""
     settings: list[ExplainedSetting] | None = None
@@ -3562,6 +3827,8 @@ class CrawlRunReport(RunReport):
     """Each Sink that applies to it (ADRs 0026 and 0103)."""
     sitemaps: list[SitemapReport] | None = None
     """Each sitemap seed's sitemaps, as its progress gives them."""
+    sources: list[SourceReport] | None = None
+    """Each syndication source's reads, failures and entry counts (ADR 0139)."""
     started_at: PointInTime
     """When it started."""
     stop_reason: StopReason | None = None
@@ -3786,6 +4053,79 @@ class RunAddSeedParams(BaseModel):
     """The crawl's Run."""
     seed: Seed
     """The seed."""
+
+
+class RunReportSoFar(BaseModel):
+    """
+    What `run.report_so_far` answers for a Continuous crawl while it runs
+    (ADR 0139): built from the same parts as the Run report, with no Verdict
+    and no Completeness.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    checkpoint: Checkpoint | None = None
+    """The last Checkpoint written of it in this engine, when one was."""
+    clean_up_rules: CleanUpRulesReport | None = None
+    """
+    The Clean-up rules version and publication date the Run holds to, and
+    any switches adopted under `clean_up.follow_latest` (ADRs 0047 and
+    0139).
+    """
+    error: EndingError | None = None
+    """The error that ended it, if it already ended failed."""
+    freshness: FreshnessReport | None = None
+    """Freshness metrics overall and per domain (ADR 0139)."""
+    learned_rules: list[LearnedRule] | None = None
+    """Its Frontier's learned URL rules so far (ADR 0005)."""
+    lifecycle: Lifecycle
+    """Where it stands in its lifecycle (`running` while live)."""
+    nothing_done: NothingDone | None = None
+    """Why the Run did nothing, if applicable."""
+    plan: PlanReport | None = None
+    """What it did with its Plan file (ADR 0091)."""
+    plugins: list[PluginRun] | None = None
+    """Each Plugin that ran (ADRs 0016 and 0033)."""
+    policy_version: str | None = None
+    """
+    The version of the Operator policy it ran under, when one applied
+    (ADR 0031).
+    """
+    recording: RecordingReport | None = None
+    """What it did with the Response recording its start named (ADR 0105)."""
+    records: list[DatasetRecords] | None = None
+    """Its Records so far, per Dataset (ADR 0103)."""
+    requests: RequestCounts | None = None
+    """How its requests ended so far."""
+    revisits_at_min: list[str] | None = None
+    """URLs changing faster than their Revisit policy's `min` interval allows (ADR 0139)."""
+    run_id: RunId
+    """The Run's ID."""
+    settings: list[ExplainedSetting] | None = None
+    """Each effective value it runs with, when recorded (ADR 0028)."""
+    sinks: list[SinkReport] | None = None
+    """Each Sink that applies to it (ADRs 0026 and 0103)."""
+    sitemaps: list[SitemapReport] | None = None
+    """Each sitemap seed's sitemaps so far."""
+    sources: list[SourceReport] | None = None
+    """Each syndication source's reads, failures and entry counts so far (ADR 0139)."""
+    started_at: PointInTime
+    """When it started."""
+    stop_reason: StopReason | None = None
+    """Why it stopped, if it already ended stopped."""
+    uncertain_effects: list[UncertainEffect] | None = None
+    """Each Effect left uncertain so far (ADR 0106)."""
+    usage: RunUsage
+    """
+    What it has used so far, as the Usage ledger charged it, with the
+    Limits that apply to it (ADR 0101).
+    """
+    warnings: list[RunWarning] | None = None
+    """What the areas warn of so far, each with a code and a message."""
+    weakened: list[WeakenedSetting] | None = None
+    """Every setting that weakened a safeguard for it (ADR 0028)."""
 
 
 class SinkList(BaseModel):

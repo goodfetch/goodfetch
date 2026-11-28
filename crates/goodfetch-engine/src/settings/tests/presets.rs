@@ -382,3 +382,147 @@ fn a_zero_budget_or_every_threshold_none_alone_is_taken(
         json!(budget.unwrap_or(64 * 1024 * 1024))
     );
 }
+
+const CONTINUOUS_PRESET: &str = "crawl.continuous.preset";
+
+fn continuous_preset(name: &str) -> SettingPreset {
+    SettingPreset {
+        key: CONTINUOUS_PRESET.to_owned(),
+        value: json!(name),
+    }
+}
+
+/// `news`, `monitoring`, and `archive` unfold their preset overlays and name
+/// `crawl.continuous.preset` as the origin in `config explain` (ADR 0139,
+/// issue 1875).
+///
+/// Covers: setting:crawl.continuous.preset, setting:revisit.policy,
+/// setting:crawl.syndication.revisit, setting:crawl.sitemap.news_revisit,
+/// setting:crawl.continuous.max_entry_age, setting:crawl.syndication.discover,
+/// setting:revisit.on_unchanged, setting:crawl.continuous.retention
+#[test]
+fn continuous_presets_unfold_expected_keys_and_name_preset_in_explain() {
+    // 1. news
+    let news = resolved(&only(SettingsLayer::Run, CONTINUOUS_PRESET, &json!("news")));
+    let news_origin = Some(continuous_preset("news"));
+    let news_policy = news.effective(catalog_key("revisit.policy")).unwrap();
+    assert_eq!(news_policy.value, json!({ "kind": "never" }));
+    assert_eq!(news_policy.preset, news_origin);
+    assert_eq!(
+        news.effective(catalog_key("crawl.syndication.revisit"))
+            .unwrap()
+            .value["kind"],
+        json!("entry_rate")
+    );
+    assert_eq!(
+        news.effective(catalog_key("crawl.sitemap.news_revisit"))
+            .unwrap()
+            .preset,
+        news_origin
+    );
+    assert_eq!(
+        news.effective(catalog_key("crawl.continuous.max_entry_age"))
+            .unwrap()
+            .value,
+        json!(30_u64 * 24 * 60 * 60 * 1000)
+    );
+    assert_eq!(
+        news.effective(catalog_key("crawl.syndication.discover"))
+            .unwrap()
+            .value,
+        json!(true)
+    );
+    let explained = news.explain(&["revisit.policy".to_owned()], Vec::new());
+    assert_eq!(explained.settings[0].preset, news_origin);
+
+    // 2. monitoring
+    let monitoring = resolved(&only(
+        SettingsLayer::Run,
+        CONTINUOUS_PRESET,
+        &json!("monitoring"),
+    ));
+    let mon_origin = Some(continuous_preset("monitoring"));
+    let mon_policy = monitoring.effective(catalog_key("revisit.policy")).unwrap();
+    assert_eq!(mon_policy.value["kind"], json!("adaptive"));
+    assert_eq!(mon_policy.value["min"], json!(3_600_000));
+    assert_eq!(mon_policy.value["max"], json!(2_592_000_000_u64));
+    assert_eq!(mon_policy.preset, mon_origin);
+    assert_eq!(
+        monitoring
+            .effective(catalog_key("revisit.on_unchanged"))
+            .unwrap()
+            .value,
+        json!("skip")
+    );
+    assert_eq!(
+        monitoring
+            .effective(catalog_key("crawl.syndication.discover"))
+            .unwrap()
+            .value,
+        json!(false)
+    );
+
+    // 3. archive
+    let archive = resolved(&only(
+        SettingsLayer::Run,
+        CONTINUOUS_PRESET,
+        &json!("archive"),
+    ));
+    let arch_origin = Some(continuous_preset("archive"));
+    let arch_policy = archive.effective(catalog_key("revisit.policy")).unwrap();
+    assert_eq!(arch_policy.value["kind"], json!("adaptive"));
+    assert_eq!(arch_policy.value["min"], json!(86_400_000));
+    assert_eq!(
+        arch_policy.value["max"],
+        json!(90_u64 * 24 * 60 * 60 * 1000)
+    );
+    assert_eq!(arch_policy.preset, arch_origin);
+    let arch_ret = archive
+        .effective(catalog_key("crawl.continuous.retention"))
+        .unwrap();
+    assert_eq!(arch_ret.value, json!(30_u64 * 24 * 60 * 60 * 1000));
+    assert_eq!(arch_ret.preset, arch_origin);
+}
+
+/// Every key a Continuous preset sets can be overridden at the same or higher
+/// layer, and an unknown preset answers `setting_invalid` (issue 1875).
+///
+/// Covers: setting:crawl.continuous.preset, setting:revisit.policy
+#[test]
+fn continuous_preset_keys_are_overridable_and_unknown_preset_is_invalid() {
+    let mut layers = only(
+        SettingsLayer::UserConfiguration,
+        CONTINUOUS_PRESET,
+        &json!("news"),
+    );
+    layers.run = values(
+        SettingsLayer::Run,
+        json!({ "revisit.policy": { "kind": "every", "interval": 60_000 } }),
+    );
+    let effective = resolved(&layers);
+    let policy = effective.effective(catalog_key("revisit.policy")).unwrap();
+    assert_eq!(policy.value, json!({ "kind": "every", "interval": 60_000 }));
+    assert_eq!(policy.layer, SettingsLayer::Run);
+    assert_eq!(policy.preset, None);
+    // Other keys from the preset still carry the preset origin.
+    let discover = effective
+        .effective(catalog_key("crawl.syndication.discover"))
+        .unwrap();
+    assert_eq!(discover.value, json!(true));
+    assert_eq!(discover.preset, Some(continuous_preset("news")));
+
+    // Unknown preset is refused with `setting_invalid`.
+    let invalid = Values::read(
+        SettingsLayer::Run,
+        &nested(json!({ CONTINUOUS_PRESET: "bogus" })),
+        Product::Foxhound,
+    );
+    assert!(
+        matches!(
+            &invalid,
+            Err(SettingsError::Invalid { key, .. }) if key == CONTINUOUS_PRESET
+        ),
+        "{invalid:?}"
+    );
+    assert_eq!(invalid.unwrap_err().code(), "setting_invalid");
+}

@@ -42,6 +42,7 @@ from goodfetch_foxhound.crawl import (
     Label,
     seed,
     sitemap,
+    syndication,
 )
 from goodfetch_foxhound.crawl_run import AsyncCrawlRun, CodeFreeCrawl, CrawlRun
 from goodfetch_foxhound.crawl_run_view import AsyncCrawlRunView, CrawlRunView
@@ -116,4 +117,5 @@ __all__ = [
     "SkipReason",
     "seed",
     "sitemap",
+    "syndication",
 ]

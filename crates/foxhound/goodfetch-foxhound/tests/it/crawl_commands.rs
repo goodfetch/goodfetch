@@ -797,3 +797,53 @@ fn run_add_seeds_reads_its_seeds_from_stdin() {
         added.output
     );
 }
+
+/// `run report-so-far` prints a live `RunReportSoFar` (validated against the
+/// protocol bundle) with `lifecycle == "running"` and a `freshness` block for
+/// a Continuous crawl, both under `--json` and as human output (ADR 0139,
+/// issue 1860).
+///
+/// Covers: command:run.report-so-far
+#[test]
+fn run_report_so_far_prints_live_report_for_a_continuous_crawl() {
+    let env = TestEnv::new();
+    short_idle(&env);
+    let _daemon = start_home_daemon(&env);
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let settings = settings_file(&env, &proving_ground);
+    let index = proving_ground.start_url(MARKDOWN_TASK).unwrap();
+    let path = env.folder().join("continuous.json");
+    let mut continuous: Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    continuous["crawl"] = json!({ "continuous": { "enabled": true } });
+    std::fs::write(&path, continuous.to_string()).unwrap();
+    crawl_start(&env, &path, "cont-cli", std::slice::from_ref(&index));
+
+    let so_far_json = cli(&env, FOXHOUND)
+        .args(["run", "report-so-far", "cont-cli", "--json"])
+        .json("RunReportSoFar")
+        .unwrap();
+    let so_far_human = cli(&env, FOXHOUND)
+        .args(["run", "report-so-far", "cont-cli"])
+        .run()
+        .unwrap();
+    let finished = cli(&env, FOXHOUND)
+        .args(["run", "finish", "cont-cli", "--json"])
+        .run()
+        .unwrap();
+
+    let report = &so_far_json.documents[0];
+    assert_eq!(
+        (
+            so_far_json.output.exit,
+            so_far_human.exit,
+            finished.exit,
+            report["lifecycle"].clone(),
+            report["freshness"].is_object(),
+            so_far_human.stdout.trim().is_empty(),
+        ),
+        (Some(0), Some(0), Some(0), json!("running"), true, false,),
+        "json:\n{}\nhuman:\n{so_far_human}",
+        so_far_json.output
+    );
+}

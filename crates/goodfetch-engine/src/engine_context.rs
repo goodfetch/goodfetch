@@ -47,6 +47,7 @@ use crate::signed_set::TrustRoot;
 use crate::sync::Mutex;
 use crate::tasks::TaskOwner;
 use crate::user_store::{UserStore, UserStoreKind};
+use crate::websub::WebSubRegistry;
 
 /// Who a Connection acts for: the OS user on a single-user install (ADR
 /// 0102), the only caller until accounts arrive (area 12), and the
@@ -159,6 +160,8 @@ pub(crate) struct Host {
     /// What forwards the calls the major's Daemon keeps to it: an
     /// Attached engine's that can start its Daemon; none on a Daemon.
     pub(crate) daemon: Option<Arc<dyn ToTheDaemon>>,
+    /// The engine's `WebSub` callback registry shared with the HTTP listener.
+    pub(crate) websub: Arc<WebSubRegistry>,
     /// The trust root verifying signed Plugin index updates and offline
     /// imports (bundled in production, injected as a value in tests, ADR 0059).
     pub(crate) plugin_index_trust_root: TrustRoot,
@@ -279,6 +282,7 @@ struct Held {
     entropy: Mutex<Entropy>,
     places: Option<Arc<Places>>,
     daemon: Option<Arc<dyn ToTheDaemon>>,
+    websub: Arc<WebSubRegistry>,
     plugin_index_trust_root: TrustRoot,
     plugin_attestation_trust_root: AttestationTrustRoot,
     plugin_shim: PluginShim,
@@ -322,6 +326,7 @@ impl EngineContext {
             entropy,
             places,
             daemon,
+            websub,
             plugin_index_trust_root,
             plugin_attestation_trust_root,
             plugin_shim,
@@ -343,6 +348,7 @@ impl EngineContext {
                 entropy: Mutex::new(entropy),
                 places: places.map(Arc::new),
                 daemon,
+                websub,
                 plugin_index_trust_root,
                 plugin_attestation_trust_root,
                 plugin_shim,
@@ -350,6 +356,12 @@ impl EngineContext {
                 http_listener_origin: OnceLock::new(),
             }),
         }
+    }
+
+    /// The engine's `WebSub` callback registry shared with the HTTP listener
+    /// (`/v1/websub/<id>`, ADR 0139, issue 1880).
+    pub fn websub(&self) -> &Arc<WebSubRegistry> {
+        &self.held.websub
     }
 
     /// How this engine locates its `plugin-shim` launcher executable (ADR

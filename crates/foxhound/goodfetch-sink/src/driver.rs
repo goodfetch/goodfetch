@@ -8,6 +8,10 @@
 //! in place of the older copy's. Under a keyed write mode it gives each
 //! Record its key's values, from the Sink's own key or its Dataset's
 //! (ADR 0103).
+//!
+//! Size: one Sink delivery state machine (`Driver<S>` probe/reprobe,
+//! batched Record reading and writes, retry/pause/failure transitions,
+//! dead-letter retries, and Run-end finish).
 
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
@@ -440,6 +444,26 @@ impl<S: Primitives> Driver<S> {
         self.sink
     }
 
+    /// Highest durably acknowledged Record number per Dataset for this Sink,
+    /// excluding any Records still buffered in memory (e.g. an open Files-mode
+    /// part) so `crawl.continuous.retention` never prunes unuploaded Records.
+    #[must_use]
+    pub fn acknowledged(&self) -> BTreeMap<String, u64> {
+        let Some(delivered) = &self.delivered else {
+            return BTreeMap::new();
+        };
+        delivered
+            .iter()
+            .filter_map(|(dataset, &number)| {
+                let durable = match self.sink.unacknowledged_from(dataset) {
+                    Some(buffered) => number.min(buffered.saturating_sub(1)),
+                    None => number,
+                };
+                (durable > 0).then(|| (dataset.clone(), durable))
+            })
+            .collect()
+    }
+
     /// Probes the Sink now, as the first delivery would, and answers the
     /// guarantee class its destination proves; the next delivery takes up
     /// after what the probe found the destination holds (ADR 0026).
@@ -454,6 +478,27 @@ impl<S: Primitives> Driver<S> {
                 self.class = Some(probe.class);
                 self.delivered = Some(probe.delivered);
                 Ok(probe.class)
+            }
+            Err(error) => {
+                self.delivered = None;
+                Err(self.sink.map_failure(error))
+            }
+        }
+    }
+
+    /// Periodically checks destination reachability and guarantee class during
+    /// a Continuous crawl (`sink.reprobe_interval`, ADR 0139) without wiping
+    /// healthy unflushed buffers or resetting the delivered cursor.
+    ///
+    /// # Errors
+    ///
+    /// The reprobe's failure, as the Sink's translation point maps it; clears
+    /// the cached delivered cursor so a subsequent recovery re-probes.
+    pub fn reprobe(&mut self) -> Result<GuaranteeClass, Failure> {
+        match self.sink.reprobe(&self.run) {
+            Ok(class) => {
+                self.class = Some(class);
+                Ok(class)
             }
             Err(error) => {
                 self.delivered = None;

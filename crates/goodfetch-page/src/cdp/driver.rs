@@ -633,30 +633,9 @@ impl Behind {
         }
     }
 
-    /// The starting side of the browser's owner, whose tasks end with it.
-    pub(crate) fn tasks(&self) -> &TaskStarter {
+    /// The browser's task owner, whose tasks end with it.
+    pub(crate) fn tasks(&self) -> &TaskOwner {
         self.owned().0
-    }
-
-    /// Waits until a task of the browser's owner panics; at once if one
-    /// did.
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future loses nothing: it only reads.
-    pub(crate) fn panicked(&self) -> impl Future<Output = ()> + Send + 'static {
-        self.owned().0.panicked()
-    }
-
-    /// Whether a task of the browser's owner panicked.
-    pub(crate) fn has_panicked(&self) -> bool {
-        self.owned().0.has_panicked()
-    }
-
-    /// The name of the crash report the panic of a task of the browser's
-    /// owner left, when one was written.
-    pub(crate) fn panicked_crash_report(&self) -> Option<&str> {
-        self.owned().0.panicked_crash_report()
     }
 
     /// Treats the browser as crashed, so its connection's end, the
@@ -1119,7 +1098,7 @@ impl<B: Connect> SessionDriver<B> {
             reason = "called by the Lent page attach driver once A05-55 wires it"
         )
     )]
-    pub(crate) async fn reapply_after_attach(&self, page: &PageDriver) -> Result<(), CallError> {
+    async fn reapply_after_attach(&self, page: &PageDriver) -> Result<(), CallError> {
         if self.emulation.is_borrowed() {
             return Ok(());
         }
@@ -1416,11 +1395,6 @@ impl PageDriver {
     /// The page's target, by which a popup names it as its opener.
     pub(crate) fn target(&self) -> TargetId {
         TargetId(self.frame.clone())
-    }
-
-    /// Whether `target` is the page's target.
-    pub(crate) fn is_target(&self, target: &TargetId) -> bool {
-        self.frame == target.0
     }
 
     /// What its browser reports as its product, such as

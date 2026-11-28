@@ -335,7 +335,7 @@ impl Pool {
             };
             drop(browser);
             // A panicked browser's loss is its panic watch's to tell.
-            if !behind.has_panicked() {
+            if !behind.tasks().has_panicked() {
                 pool.lost(LostAt::Browser(number), lost).await;
             }
         });
@@ -360,7 +360,7 @@ impl Pool {
             };
             drop(browser);
             // A panicked browser's loss is its panic watch's to tell.
-            if !behind.has_panicked() {
+            if !behind.tasks().has_panicked() {
                 pool.lost(LostAt::Borrowed { seat }, lost).await;
             }
         });
@@ -384,10 +384,13 @@ impl Pool {
             tokio::select! {
                 biased;
                 () = stopping.cancelled() => return,
-                () = browser.panicked() => {}
+                () = browser.tasks().panicked() => {}
                 () = closed.cancelled() => return,
             }
-            let error = browser_panicked(run.identity.metrics(), browser.panicked_crash_report());
+            let error = browser_panicked(
+                run.identity.metrics(),
+                browser.tasks().panicked_crash_report(),
+            );
             tracing::error!(
                 ?at,
                 %error,

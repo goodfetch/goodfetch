@@ -545,7 +545,7 @@ impl Sessions {
         let Some(open) = self.index.session(session) else {
             return false;
         };
-        let Some((opener_id, opener)) = open.pages.find(|page| page.driver.is_target(opener))
+        let Some((opener_id, opener)) = open.pages.find(|page| page.driver.target() == *opener)
         else {
             return false;
         };

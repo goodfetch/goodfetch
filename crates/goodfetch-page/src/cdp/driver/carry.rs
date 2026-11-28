@@ -48,7 +48,7 @@ pub(crate) struct Watcher {
 impl Watcher {
     /// Adds the origin of the document `event` shows a frame of the page
     /// navigated to, when it does.
-    pub(crate) fn read(&self, event: &RawEvent) {
+    pub(super) fn read(&self, event: &RawEvent) {
         let Some(navigated) = event.read::<page::FrameNavigatedEvent>() else {
             return;
         };
@@ -64,7 +64,7 @@ impl Watcher {
     /// # Cancel safety
     ///
     /// Dropping the future loses no ask.
-    pub(crate) async fn asked(&mut self) {
+    pub(super) async fn asked(&mut self) {
         match self.asked.recv().await {
             Some(answer) => {
                 let _ = answer.send(());

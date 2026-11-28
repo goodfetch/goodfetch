@@ -222,7 +222,7 @@ test(
         });
 
         await run.expectTask(CHECK_READ, { records: [observedRecord] });
-        await run.expectTask(CHECK_EFFECT, { status: "success" });
+        await run.expectTask(CHECK_EFFECT, { records: [] });
 
         await run.check(CHECK_FAIL_RECOVER, () => {
           expect(recoveredText).toBe("recovered");

@@ -106,6 +106,7 @@ use tokio::time::Instant;
 
 pub use self::clean_up::{Answering, Chosen, CleanUpVersions, Fallback, Holding, RulesContext};
 pub use self::end::RunEnd;
+pub(crate) use self::end::StopPhase;
 pub use self::import::fuzz_run_state_import;
 pub use self::keys::RunKeys;
 pub use self::progress::{PartValue, PauseHeld, Progress, ProgressPart, TypedPart, TypedParts};

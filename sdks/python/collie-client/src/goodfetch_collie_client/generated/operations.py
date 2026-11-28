@@ -652,7 +652,7 @@ class AsyncCollieOperations:
         return result_of(RunStarted, await self._caller.call("run.start", params))
 
     async def run_stop(self, params: RunStopParams) -> RunReport:
-        """Stops a Run at its next safe point with a Checkpoint, `stopped` and `incomplete` as an abort by its program, resumable by its Run ID, and answers its Run report; an ended Run's report is answered as it is. The wait is bounded by `timeout.close`, or the call's `timeout`: past it, the call fails with `deadline_exceeded` and the Run still stops at its next safe point. A Run that ended `failed` fails the call as `run.finish` does.
+        """Stops a Run at its next safe point with a Checkpoint, `stopped` and `incomplete` as an abort by its program, resumable by its Run ID, and answers its Run report; an ended Run's report is answered as it is. By default, waiting for the safe point is bounded by `timeout.close` and the safe point then waits up to `timeout.close` for any running Effect bodies to settle; an explicit `timeout` bounds the whole wait (or `null` for no bound). Past the bound, the call fails with `deadline_exceeded` and the Run still stops. A Run that ended `failed` fails the call as `run.finish` does.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
@@ -1460,7 +1460,7 @@ class CollieOperations:
         return result_of(RunStarted, self._caller.call("run.start", params))
 
     def run_stop(self, params: RunStopParams) -> RunReport:
-        """Stops a Run at its next safe point with a Checkpoint, `stopped` and `incomplete` as an abort by its program, resumable by its Run ID, and answers its Run report; an ended Run's report is answered as it is. The wait is bounded by `timeout.close`, or the call's `timeout`: past it, the call fails with `deadline_exceeded` and the Run still stops at its next safe point. A Run that ended `failed` fails the call as `run.finish` does.
+        """Stops a Run at its next safe point with a Checkpoint, `stopped` and `incomplete` as an abort by its program, resumable by its Run ID, and answers its Run report; an ended Run's report is answered as it is. By default, waiting for the safe point is bounded by `timeout.close` and the safe point then waits up to `timeout.close` for any running Effect bodies to settle; an explicit `timeout` bounds the whole wait (or `null` for no bound). Past the bound, the call fails with `deadline_exceeded` and the Run still stops. A Run that ended `failed` fails the call as `run.finish` does.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """

@@ -1370,9 +1370,13 @@ async fn finish(params: RunFinishParams, context: CallContext) -> Result<RunRepo
 }
 
 /// `run.stop`: the Run stops at its next safe point as an abort by its
-/// program; the wait is bounded by `timeout.close`, or the call's own
-/// `timeout`, none when it is `null`, and only the wait ends past it
-/// (ADRs 0080 and 0102).
+/// program; by default waiting for the safe point is bounded by
+/// `timeout.close`, the safe point then waits up to `timeout.close` for
+/// live Effect bodies to settle without `run.stop` answering
+/// `deadline_exceeded` during settlement, and the final close is bounded
+/// by `timeout.close` (#3537). An explicit call `timeout` bounds the whole
+/// wait, or none when `null`, and only the wait ends past it (ADRs 0080
+/// and 0102).
 async fn stop(params: RunStopParams, context: CallContext) -> Result<RunReport, CallError> {
     // A `timeout` of 0 is refused before the stop is asked.
     let given = match params.timeout {
@@ -1385,12 +1389,8 @@ async fn stop(params: RunStopParams, context: CallContext) -> Result<RunReport, 
     let stopping = context
         .runs()
         .stop_at_safe_point(params.run_id.clone(), StoppedBy::Program);
-    let deadline = match given {
-        Some(given) => given,
-        None => Some(close_deadline(&context, &params.run_id).await),
-    };
-    let report = match deadline {
-        Some(deadline) => {
+    let report = match given {
+        Some(Some(deadline)) => {
             deadline
                 .within(
                     &context.engine().clock(),
@@ -1399,21 +1399,112 @@ async fn stop(params: RunStopParams, context: CallContext) -> Result<RunReport, 
                 )
                 .await?
         }
-        None => stopping.await,
+        Some(None) => stopping.await,
+        None => {
+            let (deadline, phase) = close_wait(&context, &params.run_id).await;
+            wait_stop_phases(&deadline, &context, phase, stopping).await?
+        }
     };
     ending(report.map_err(|error| run_error(error, &context))?)
 }
 
-/// The `timeout.close` the live Run `run_id` resolved, or its default.
-async fn close_deadline(context: &CallContext, run_id: &RunId) -> Deadline {
-    let resolved = match context.runs().live(run_id.clone()).await {
-        Ok(run) => run
-            .identity
-            .settings()
-            .map(|settings| settings.resolved().clone()),
-        Err(_) => None,
+/// Waits for `stopping` under default `timeout.close` bounds across the stop's
+/// phases (#3537): at most `deadline` to reach the safe point, through Effect
+/// settlement (which `settle_run` itself bounds to `timeout.close`), and at
+/// most `deadline` for the final close after Effects settle.
+async fn wait_stop_phases<T>(
+    deadline: &Deadline,
+    context: &CallContext,
+    phase: Option<tokio::sync::watch::Receiver<crate::runs::StopPhase>>,
+    stopping: impl std::future::Future<Output = T>,
+) -> Result<T, CallError> {
+    use crate::runs::StopPhase;
+    let Some(mut phase) = phase else {
+        return deadline
+            .within(
+                &context.engine().clock(),
+                WaitedFor::RUN_SAFE_POINT,
+                stopping,
+            )
+            .await;
     };
-    Deadline::of_resolved(resolved.as_ref(), &TIMEOUT_CLOSE)
+    tokio::pin!(stopping);
+    // Phase 1: wait for the Run to reach its safe point (or end directly).
+    if *phase.borrow() == StopPhase::Running {
+        enum Phase1<T> {
+            Ended(T),
+            Reached(bool),
+        }
+        let step = deadline
+            .within(
+                &context.engine().clock(),
+                WaitedFor::RUN_SAFE_POINT,
+                async {
+                    tokio::select! {
+                        biased;
+                        answer = &mut stopping => Phase1::Ended(answer),
+                        changed = phase.wait_for(|state| *state != StopPhase::Running) => {
+                            Phase1::Reached(changed.is_ok())
+                        }
+                    }
+                },
+            )
+            .await?;
+        match step {
+            Phase1::Ended(answer) => return Ok(answer),
+            Phase1::Reached(false) => {
+                return deadline
+                    .within(
+                        &context.engine().clock(),
+                        WaitedFor::RUN_SAFE_POINT,
+                        stopping,
+                    )
+                    .await;
+            }
+            Phase1::Reached(true) => {}
+        }
+    }
+    // Phase 2: while the safe point settles running Effect bodies, wait without
+    // racing `settle_run`'s own `timeout.close` bound.
+    if *phase.borrow() == StopPhase::SettlingEffects {
+        tokio::select! {
+            biased;
+            answer = &mut stopping => return Ok(answer),
+            _ = phase.wait_for(|state| *state == StopPhase::Closing) => {}
+        }
+    }
+    // Phase 3: Effects are settled; wait for the Run's final end commit.
+    deadline
+        .within(
+            &context.engine().clock(),
+            WaitedFor::RUN_SAFE_POINT,
+            stopping,
+        )
+        .await
+}
+
+/// The `timeout.close` the live Run `run_id` resolved (or its default), along
+/// with its stop-phase watch if the Run is live in this engine.
+async fn close_wait(
+    context: &CallContext,
+    run_id: &RunId,
+) -> (
+    Deadline,
+    Option<tokio::sync::watch::Receiver<crate::runs::StopPhase>>,
+) {
+    match context.runs().live(run_id.clone()).await {
+        Ok(run) => {
+            let resolved = run
+                .identity
+                .settings()
+                .map(|settings| settings.resolved().clone());
+            (
+                Deadline::of_resolved(resolved.as_ref(), &TIMEOUT_CLOSE),
+                Some(run.end.stop_phase()),
+            )
+        }
+        Err(_) => (Deadline::of_resolved(None, &TIMEOUT_CLOSE), None),
+    }
 }
 
 /// What a call that ends a Run answers once it ended: its report, or the

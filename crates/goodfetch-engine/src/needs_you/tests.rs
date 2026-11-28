@@ -126,7 +126,7 @@ async fn started(index: &Path, sources: Vec<NeedsYouSource>) -> Started {
         &owner,
         goodfetch_counted_work::CountedWork::default(),
     );
-    let changes = events.subscribe(None, false).await.unwrap();
+    let changes = events.subscribe_for_run(None, None, false).await.unwrap();
     let context = SourceContext {
         clock: Clock::paused(UNIX_EPOCH + Duration::from_hours(500_000)),
         storage: watch::channel(Arc::new(StorageSample::default())).1,

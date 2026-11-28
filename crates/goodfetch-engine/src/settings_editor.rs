@@ -28,7 +28,7 @@ use crate::composition::CallContext;
 use crate::durable;
 use crate::settings::{
     HostDefaults, Layers, MachineLayers, Policy, Settings, SettingsError, Values, arrived_in,
-    operator_policy, resolve, set, user_configuration,
+    operator_policy, resolve, set,
 };
 use crate::tasks::TaskOwner;
 
@@ -313,11 +313,20 @@ impl Draft<'_> {
     ///
     /// The refusals of [`user_configuration`].
     pub(crate) fn user_configuration(&mut self) -> Result<Values, Refused> {
+        self.user_configuration_with_members()
+            .map(|(values, _)| values)
+    }
+
+    fn user_configuration_with_members(
+        &mut self,
+    ) -> Result<(Values, std::collections::BTreeMap<String, Values>), Refused> {
         let product = self.editor.settings.product();
         let version = self.editor.version.clone();
         let layer = SettingsLayer::UserConfiguration;
         let text = &self.drafted(layer)?.text;
-        Ok(user_configuration(layer, text, product, &version)?)
+        Ok(crate::settings::user_configuration_with_members(
+            layer, text, product, &version,
+        )?)
     }
 
     /// Sets `key` to `value` in `table` of `layer`'s file, as [`set`] sets
@@ -380,15 +389,36 @@ impl Draft<'_> {
             .then(|| self.operator_policy())
             .transpose()?;
         let user = changed(&self.user_configuration)
-            .then(|| self.user_configuration())
+            .then(|| self.user_configuration_with_members())
             .transpose()?;
         if let Some(host) = self.editor.resolving.clone() {
             let product = self.editor.settings.product();
             let machine = self.machine()?;
+            let operator_policy = policy.unwrap_or_else(|| machine.operator_policy.clone());
+            let (user_configuration, user_group_members) = user.unwrap_or_else(|| {
+                (
+                    machine.user_configuration.clone(),
+                    machine.user_group_members.clone(),
+                )
+            });
+            let group_member = if let Some(member) = machine.group_member.as_deref() {
+                let mut combined = operator_policy
+                    .group_members
+                    .get(member)
+                    .cloned()
+                    .unwrap_or_default();
+                if let Some(user_member) = user_group_members.get(member) {
+                    combined.merge_from(user_member);
+                }
+                combined
+            } else {
+                Values::default()
+            };
             let layers = Layers {
                 host: machine.defaults_under(host),
-                operator_policy: policy.unwrap_or_else(|| machine.operator_policy.clone()),
-                user_configuration: user.unwrap_or_else(|| machine.user_configuration.clone()),
+                operator_policy,
+                user_configuration,
+                group_member,
                 ..Layers::default()
             };
             resolve(&layers, product, product)?;

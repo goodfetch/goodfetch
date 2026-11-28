@@ -954,48 +954,24 @@ const TRACE_ENTRY: Operation = Operation {
     ..NOTE
 };
 
-const COPY_TRACE: Operation = Operation {
-    name: "test.copy_trace",
-    description: "Copies a Run's trace to a destination path through Runs::copy_trace.",
-    ..NOTE
-};
-
 fn tracing_ops() -> Contribution {
-    Contribution::new("test-storage-trace")
-        .with_handler(Handler::new(
-            &TRACE_ENTRY,
-            |params: Value, context: CallContext| async move {
-                let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
-                let step = params["step"].as_i64().unwrap();
-                let run = context.runs().live(run_id).await.unwrap();
-                run.trace
-                    .provenance(json!({ "action": "step", "step": step }))
-                    .await
-                    .unwrap();
-                crate::run_trace::RequestLog::new(&run.trace)
-                    .record(&PAGE_REQUEST_FAILED, &json!({ "step": step }))
-                    .await
-                    .unwrap();
-                Ok::<Value, CallError>(json!({ "stopped": run.trace.is_stopped() }))
-            },
-        ))
-        .with_handler(Handler::new(
-            &COPY_TRACE,
-            |params: Value, context: CallContext| async move {
-                let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
-                let destination = std::path::PathBuf::from(params["destination"].as_str().unwrap());
-                let copied = context
-                    .runs()
-                    .copy_trace(run_id, destination)
-                    .await
-                    .map_err(|error| crate::run::run_error(error, &context))?;
-                Ok::<Value, CallError>(json!({
-                    "location": copied.location.display().to_string(),
-                    "size": copied.size,
-                    "sha256": copied.sha256,
-                }))
-            },
-        ))
+    Contribution::new("test-storage-trace").with_handler(Handler::new(
+        &TRACE_ENTRY,
+        |params: Value, context: CallContext| async move {
+            let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+            let step = params["step"].as_i64().unwrap();
+            let run = context.runs().live(run_id).await.unwrap();
+            run.trace
+                .provenance(json!({ "action": "step", "step": step }))
+                .await
+                .unwrap();
+            crate::run_trace::RequestLog::new(&run.trace)
+                .record(&PAGE_REQUEST_FAILED, &json!({ "step": step }))
+                .await
+                .unwrap();
+            Ok::<Value, CallError>(json!({ "stopped": run.trace.is_stopped() }))
+        },
+    ))
 }
 
 #[derive(Default)]
@@ -1118,24 +1094,21 @@ fn a_run_trace_on_a_filesystem_at_critical_stops_with_no_trace_mark_and_shows_wh
     }
 }
 
-/// A Run trace copy onto a filesystem at `critical` fails at once with
+/// A `run.trace` copy onto a filesystem at `critical` fails at once with
 /// `file_write_failed`, side `engine`, reason `storage_full`, naming the
-/// folder, and leaves no file; once space is freed, copying succeeds (ADR 0122).
+/// folder, and leaves no trace copy; once space is freed, `run.trace` succeeds (ADR 0122).
 ///
-/// Covers: row:RT-03, error:file_write_failed
+/// Covers: row:RT-03, error:file_write_failed, operation:run.trace
 #[test]
 fn a_run_trace_copy_onto_a_filesystem_at_critical_fails_with_storage_full_and_writes_nothing() {
     let env = TestEnv::new();
     configure(&env, LEVELS);
     let view = DiskView::default();
-    view.mount(env.home(), 100 * MB, 50 * MB);
-    let full = env.folder().join("full-trace");
-    std::fs::create_dir_all(&full).unwrap();
-    let full_disk = view.mount(&full, 100 * MB, MB / 2);
-    let freed = view.clone();
-    let destination = full.join("trace-copy.json");
-    let asked = destination.display().to_string();
-    let checked_full = full.clone();
+    let home_disk = view.mount(env.home(), 100 * MB, 50 * MB);
+    let folder = run_folder(&env, "trace-copy");
+    let trace_copies = folder.join("trace-copies");
+    let filling = view.clone();
+    let checked_copies = trace_copies.clone();
 
     let (failed, succeeded) = attached_on(
         &engine_with(Product::Collie, Some(tracing_ops())).with_governor(view.system()),
@@ -1156,27 +1129,31 @@ fn a_run_trace_copy_onto_a_filesystem_at_critical_fails_with_storage_full_and_wr
                 json!({ "run_id": "trace-copy", "step": 1 }),
             )
             .await;
-            let failed = call(
-                &mut client,
-                3,
-                "test.copy_trace",
-                json!({ "run_id": "trace-copy", "destination": asked }),
-            )
-            .await;
-            let no_file_at_critical = std::fs::read_dir(&checked_full).unwrap().next().is_none();
-            assert!(no_file_at_critical, "critical copy must leave no file");
-            freed.set_free(full_disk, 50 * MB);
-            let succeeded = call(
-                &mut client,
-                4,
-                "test.copy_trace",
-                json!({ "run_id": "trace-copy", "destination": asked }),
-            )
-            .await;
             call(
                 &mut client,
-                5,
+                3,
                 "run.finish",
+                json!({ "run_id": "trace-copy" }),
+            )
+            .await;
+            filling.set_free(home_disk, MB / 2);
+            let failed = call(
+                &mut client,
+                4,
+                "run.trace",
+                json!({ "run_id": "trace-copy" }),
+            )
+            .await;
+            assert!(
+                !checked_copies.exists()
+                    || std::fs::read_dir(&checked_copies).unwrap().next().is_none(),
+                "critical run.trace must leave no trace copy"
+            );
+            filling.set_free(home_disk, 50 * MB);
+            let succeeded = call(
+                &mut client,
+                5,
+                "run.trace",
                 json!({ "run_id": "trace-copy" }),
             )
             .await;
@@ -1186,20 +1163,19 @@ fn a_run_trace_copy_onto_a_filesystem_at_critical_fails_with_storage_full_and_wr
 
     let data = &failed["error"]["data"];
     assert_eq!(
-        (&data["code"], &data["side"], &data["reason"], &data["path"],),
+        (&data["code"], &data["side"], &data["reason"], &data["path"]),
         (
             &json!("file_write_failed"),
             &json!("engine"),
             &json!("storage_full"),
-            &json!(full.display().to_string()),
+            &json!(folder.display().to_string()),
         ),
         "{failed}"
     );
-    assert!(
-        succeeded["result"]["size"].as_u64().unwrap() > 0,
-        "{succeeded}"
-    );
-    assert!(destination.exists());
+    let trace = &succeeded["result"]["trace"];
+    assert!(trace["size"].as_u64().unwrap_or(0) > 0, "{succeeded}");
+    let location = trace["location"].as_str().unwrap();
+    assert!(std::path::Path::new(location).exists(), "{succeeded}");
 }
 
 /// Stopping a Run at the `critical` storage level raises ADR 0027's

@@ -631,15 +631,32 @@ fn settings_file_schema(generator: &mut SchemaGenerator, tables: &[Table]) -> Sc
     .expect("invariant: a settings file's schema is an object")
 }
 
+fn group_member_schema() -> Value {
+    let mut member_table =
+        settings_table(|setting| crate::setting_scopes::group_member_sets(setting.name));
+    member_table["description"] =
+        json!("Machine-specific settings scoped to one Group member (ADR 0055).");
+    json!({
+        "type": "object",
+        "additionalProperties": member_table,
+        "description": "Per-Group-member machine-specific settings, keyed by Group member name (ADR 0055).",
+        "arrived_in": "0.1",
+    })
+}
+
 fn configuration_schema(generator: &mut SchemaGenerator) -> Schema {
-    settings_file_schema(
+    let mut schema = settings_file_schema(
         generator,
         &[Table {
             name: "settings",
             description: "The settings it sets, nested by key.",
             holds: any_key,
         }],
-    )
+    );
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.insert("group_member".to_owned(), group_member_schema());
+    }
+    schema
 }
 
 fn operator_policy_schema(generator: &mut SchemaGenerator) -> Schema {
@@ -670,6 +687,7 @@ fn operator_policy_schema(generator: &mut SchemaGenerator) -> Schema {
     });
     if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
         properties.insert("managed".to_owned(), managed);
+        properties.insert("group_member".to_owned(), group_member_schema());
     }
     schema
 }

@@ -36,29 +36,73 @@ pub(super) struct PendingErasure {
     pub(super) target: ErasureTarget,
 }
 
-/// Queue of erasures awaiting delivery to temporarily offline Group members.
+/// Queue of erasures awaiting delivery to temporarily offline Group members,
+/// backed durably by the group store's `pending_erasures` table.
 #[derive(Debug, Default)]
 pub(super) struct PendingErasures {
-    items: Mutex<Vec<PendingErasure>>,
+    state: Mutex<(bool, Vec<PendingErasure>)>,
 }
 
 impl PendingErasures {
-    async fn push(&self, member: String, target: ErasureTarget) {
-        let mut items = self.items.lock().await;
-        let entry = PendingErasure { member, target };
-        if !items.contains(&entry) {
-            items.push(entry);
+    async fn ensure_loaded(&self, group_store: &crate::user_store::UserStore) {
+        let already = self.state.lock().await.0;
+        if already {
+            return;
+        }
+        if let Ok(rows) = store::load_pending_erasures(group_store).await {
+            let mut guard = self.state.lock().await;
+            if !guard.0 {
+                for (member, target) in rows {
+                    let entry = PendingErasure { member, target };
+                    if !guard.1.contains(&entry) {
+                        guard.1.push(entry);
+                    }
+                }
+                guard.0 = true;
+            }
         }
     }
 
-    async fn snapshot(&self) -> Vec<PendingErasure> {
-        self.items.lock().await.clone()
+    async fn push(
+        &self,
+        group_store: &crate::user_store::UserStore,
+        member: String,
+        target: ErasureTarget,
+    ) {
+        self.ensure_loaded(group_store).await;
+        if let Err(error) =
+            store::record_pending_erasure(group_store, member.clone(), target.clone()).await
+        {
+            tracing::warn!(%error, %member, "failed to persist pending group erasure");
+        }
+        let mut guard = self.state.lock().await;
+        let entry = PendingErasure { member, target };
+        if !guard.1.contains(&entry) {
+            guard.1.push(entry);
+        }
     }
 
-    async fn mark_acknowledged(&self, member: &str, target: &ErasureTarget) {
-        self.items
+    async fn snapshot(&self, group_store: &crate::user_store::UserStore) -> Vec<PendingErasure> {
+        self.ensure_loaded(group_store).await;
+        self.state.lock().await.1.clone()
+    }
+
+    async fn mark_acknowledged(
+        &self,
+        group_store: &crate::user_store::UserStore,
+        member: &str,
+        target: &ErasureTarget,
+    ) {
+        self.ensure_loaded(group_store).await;
+        if let Err(error) =
+            store::remove_pending_erasure(group_store, member.to_owned(), target.clone()).await
+        {
+            tracing::warn!(%error, %member, "failed to delete acknowledged pending group erasure");
+        }
+        self.state
             .lock()
             .await
+            .1
             .retain(|item| !(item.member == member && &item.target == target));
     }
 }
@@ -196,7 +240,7 @@ impl Peering {
                         "group erasure delivery failed; queued for retry until acknowledged"
                     );
                     self.pending_erasures
-                        .push(member.name.clone(), target.clone())
+                        .push(&self.store, member.name.clone(), target.clone())
                         .await;
                     pending.push(member.name);
                 }
@@ -269,7 +313,7 @@ impl Peering {
                 () = owner.token().cancelled() => return,
                 () = self.clock.sleep(ERASURE_RETRY_INTERVAL) => {}
             }
-            let pending = self.pending_erasures.snapshot().await;
+            let pending = self.pending_erasures.snapshot(&self.store).await;
             if pending.is_empty() {
                 continue;
             }
@@ -286,7 +330,7 @@ impl Peering {
             for item in pending {
                 let Some(member) = members.iter().find(|m| m.name == item.member) else {
                     self.pending_erasures
-                        .mark_acknowledged(&item.member, &item.target)
+                        .mark_acknowledged(&self.store, &item.member, &item.target)
                         .await;
                     continue;
                 };
@@ -313,7 +357,7 @@ impl Peering {
                         let _ = self.admit_epoch(answered.lead_epoch).await;
                     }
                     self.pending_erasures
-                        .mark_acknowledged(&item.member, &item.target)
+                        .mark_acknowledged(&self.store, &item.member, &item.target)
                         .await;
                 }
             }

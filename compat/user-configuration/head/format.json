@@ -10,6 +10,562 @@
     },
     "additionalProperties": false,
     "properties": {
+      "group_member": {
+        "additionalProperties": {
+          "additionalProperties": false,
+          "description": "Machine-specific settings scoped to one Group member (ADR 0055).",
+          "properties": {
+            "browser": {
+              "additionalProperties": false,
+              "properties": {
+                "executable_path": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "The path of an installed Chromium-family browser executable on this machine, launched in place of the Browser cache's pinned Chrome for Testing build: `null` by default. Set in user configuration, an Operator policy, or a Group member's scope."
+                }
+              },
+              "type": "object"
+            },
+            "daemon": {
+              "additionalProperties": false,
+              "properties": {
+                "advertise_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "The URL Clients reach this Group member at, such as a per-pod Ingress or a VM address. When set, another Group member redirects a Client's event stream (`events.subscribe`) and Live view channel to this URL instead of forwarding them over the peer link. Unset by default, in which case those streams are forwarded over the peer link. Set in user configuration or an Operator policy, including under `[group_member.<name>]`."
+                },
+                "tls": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "cert_file": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "The certificate chain `daemon run`, the foreground Daemon, serves TLS with on `daemon.address`, a PEM or DER file, set together with `daemon.tls.key_file`. With both set, every Connection opens with a TLS handshake, its JSON-RPC lines and its WebSocket alike, and one that does not is closed and recorded in the Audit log; a replaced file is read again at the next Connection, with no restart. Unset by default, which limits `daemon.address` to loopback unless `daemon.tls.upstream` is set. Set in user configuration or an Operator policy."
+                    },
+                    "key_file": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "The private key of `daemon.tls.cert_file`'s certificate, a PEM file (PKCS #8, PKCS #1 or SEC 1) or a DER file, set together with it. A replaced file is read again at the next Connection, with no restart. Unset by default. Set in user configuration or an Operator policy."
+                    },
+                    "upstream": {
+                      "description": "Whether TLS is terminated in front of `daemon run`, the foreground Daemon, by an ingress or a reverse proxy, which lets `daemon.address` be other than loopback with no `daemon.tls.cert_file`. The Daemon then serves in plain, still requires its token, checks each WebSocket handshake's `Host` and `Origin`, and reads `X-Forwarded-Host` and `X-Forwarded-Proto` only from the addresses `daemon.trusted_proxies` lists. `false` by default, and refused together with the TLS files. A Daemon started with it records `tls_terminated_upstream` in the Audit log. Set in user configuration or an Operator policy.",
+                      "type": "boolean"
+                    }
+                  },
+                  "type": "object"
+                }
+              },
+              "type": "object"
+            },
+            "egress": {
+              "additionalProperties": false,
+              "properties": {
+                "local_addresses": {
+                  "anyOf": [
+                    {
+                      "oneOf": [
+                        {
+                          "description": "IP addresses of the host.",
+                          "items": {
+                            "format": "ip",
+                            "type": "string"
+                          },
+                          "minItems": 1,
+                          "type": "array"
+                        },
+                        {
+                          "description": "An interface's name, such as `eth0`, or an IPv6 prefix, such as `2001:db8:1::/48`.",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "The addresses a Session's connections and DNS queries leave from (ADR 0044): a list of the host's IP addresses, such as `[\"192.0.2.10\", \"2001:db8::10\"]`, a network interface's name, such as `eth0`, whose addresses are read when each Session starts, or an IPv6 prefix, such as `2001:db8:1::/48`. Each Session binds one address of each IP family for its life, new Sessions spread round-robin across the blocks `egress.rotation_block.ipv4` and `.ipv6` size. Naming an interface also binds each socket to its device on Linux (`SO_BINDTODEVICE`), macOS and illumos (`IP_BOUND_IF`); Windows binds by the interface's address under its strong host model (the interface needs its own route, and an administrator can change this with `WeakHostSend`). A prefix covers the host's addresses inside it, and on Linux any address of it once `net.ipv6.ip_nonlocal_bind` is 1 and the prefix is routed locally. A value that yields no address the host can use refuses the run with `local_address_unavailable`, and a site with no address in a family the Session holds fails with `address_family_unavailable`. None by default: the address the OS chooses. A Recipe may expose it but never sets it, since its addresses are the machine's own."
+                },
+                "rotation_block": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "ipv4": {
+                      "description": "The prefix length of the IPv4 blocks new Sessions are spread across, round-robin, when `egress.local_addresses` gives several: 24 by default, so consecutive Sessions leave from different /24 networks while the addresses allow it. Set for a connection or a Run.",
+                      "maximum": 32,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "ipv6": {
+                      "description": "The prefix length of the IPv6 blocks new Sessions are spread across, round-robin, when `egress.local_addresses` gives several: 64 by default, the block a rate limiter such as Cloudflare's counts as one client. Set for a connection or a Run.",
+                      "maximum": 128,
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              },
+              "type": "object"
+            },
+            "session": {
+              "additionalProperties": false,
+              "properties": {
+                "source": {
+                  "anyOf": [
+                    {
+                      "description": "Where a Session's login comes from (ADR 0056): exactly one kind.",
+                      "oneOf": [
+                        {
+                          "additionalProperties": false,
+                          "description": "A Saved identity, by its name.",
+                          "properties": {
+                            "kind": {
+                              "const": "saved_identity",
+                              "type": "string"
+                            },
+                            "name": {
+                              "arrived_in": "0.1",
+                              "description": "Its name.",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "name"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "description": "A file of cookies and storage, read on the program's machine and\nsent over the connection.",
+                          "properties": {
+                            "domains": {
+                              "arrived_in": "0.1",
+                              "description": "The registrable domains its navigation is bound to.",
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": [
+                                "array",
+                                "null"
+                              ]
+                            },
+                            "format": {
+                              "anyOf": [
+                                {
+                                  "description": "The format of a `state_file`, detected when left out.",
+                                  "oneOf": [
+                                    {
+                                      "const": "storage_state",
+                                      "description": "Playwright's `storageState`.",
+                                      "type": "string"
+                                    },
+                                    {
+                                      "const": "cookies_txt",
+                                      "description": "A Netscape `cookies.txt`.",
+                                      "type": "string"
+                                    },
+                                    {
+                                      "const": "cdp_cookies",
+                                      "description": "A CDP `Network.Cookie` array.",
+                                      "type": "string"
+                                    },
+                                    {
+                                      "const": "session_export",
+                                      "description": "A session export bundle, opened with `key` (ADR 0015).",
+                                      "type": "string"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ],
+                              "arrived_in": "0.1",
+                              "description": "Its format, detected when left out."
+                            },
+                            "key": {
+                              "arrived_in": "0.1",
+                              "description": "The Secret reference that opens a session export bundle: its\nage identity or its passphrase, never the value itself.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "kind": {
+                              "const": "state_file",
+                              "type": "string"
+                            },
+                            "path": {
+                              "arrived_in": "0.1",
+                              "description": "The file.",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "path"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "description": "A `Cookie` header's cookies, for one domain.",
+                          "properties": {
+                            "domain": {
+                              "arrived_in": "0.1",
+                              "description": "Its domain.",
+                              "type": "string"
+                            },
+                            "header": {
+                              "arrived_in": "0.1",
+                              "description": "The header's value.",
+                              "type": "string"
+                            },
+                            "kind": {
+                              "const": "cookie_header",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "header",
+                            "domain"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "description": "A Profile directory, used in place.",
+                          "properties": {
+                            "browser": {
+                              "arrived_in": "0.1",
+                              "description": "Its browser family.",
+                              "oneOf": [
+                                {
+                                  "const": "chrome",
+                                  "description": "Google Chrome.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "edge",
+                                  "description": "Microsoft Edge.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "brave",
+                                  "description": "Brave.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "chromium",
+                                  "description": "Chromium.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "firefox",
+                                  "description": "Firefox.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "safari",
+                                  "description": "Safari.",
+                                  "type": "string"
+                                }
+                              ]
+                            },
+                            "chromium_profile": {
+                              "arrived_in": "0.1",
+                              "description": "A Chromium-family profile within it.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "domains": {
+                              "arrived_in": "0.1",
+                              "description": "The registrable domains its navigation is bound to.",
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            },
+                            "kind": {
+                              "const": "profile_directory",
+                              "type": "string"
+                            },
+                            "path": {
+                              "arrived_in": "0.1",
+                              "description": "The directory.",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "path",
+                            "browser",
+                            "domains"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "description": "The data of a browser the person installed, read once.",
+                          "properties": {
+                            "browser": {
+                              "arrived_in": "0.1",
+                              "description": "Its browser family.",
+                              "oneOf": [
+                                {
+                                  "const": "chrome",
+                                  "description": "Google Chrome.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "edge",
+                                  "description": "Microsoft Edge.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "brave",
+                                  "description": "Brave.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "chromium",
+                                  "description": "Chromium.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "firefox",
+                                  "description": "Firefox.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "safari",
+                                  "description": "Safari.",
+                                  "type": "string"
+                                }
+                              ]
+                            },
+                            "chromium_profile": {
+                              "arrived_in": "0.1",
+                              "description": "A Chromium-family profile of it.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "domains": {
+                              "arrived_in": "0.1",
+                              "description": "The registrable domains its data is read for.",
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            },
+                            "kind": {
+                              "const": "installed_browser",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "browser",
+                            "domains"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "description": "A browser the person runs, reached through its consented connection.",
+                          "properties": {
+                            "browser": {
+                              "arrived_in": "0.1",
+                              "description": "Its browser family.",
+                              "oneOf": [
+                                {
+                                  "const": "chrome",
+                                  "description": "Google Chrome.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "edge",
+                                  "description": "Microsoft Edge.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "brave",
+                                  "description": "Brave.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "chromium",
+                                  "description": "Chromium.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "firefox",
+                                  "description": "Firefox.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "safari",
+                                  "description": "Safari.",
+                                  "type": "string"
+                                }
+                              ]
+                            },
+                            "domains": {
+                              "arrived_in": "0.1",
+                              "description": "The registrable domains its navigation is bound to.",
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            },
+                            "kind": {
+                              "const": "running_browser",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "browser",
+                            "domains"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "description": "A browser at a CDP address (ADR 0115).",
+                          "properties": {
+                            "domains": {
+                              "arrived_in": "0.1",
+                              "description": "The registrable domains its navigation is bound to.",
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": [
+                                "array",
+                                "null"
+                              ]
+                            },
+                            "exclusive": {
+                              "arrived_in": "0.1",
+                              "description": "Whether nothing else drives the browser (ADR 0114).",
+                              "type": [
+                                "boolean",
+                                "null"
+                              ]
+                            },
+                            "headers": {
+                              "additionalProperties": {
+                                "type": "string"
+                              },
+                              "arrived_in": "0.1",
+                              "description": "Headers its connection sends, each value a Secret reference.",
+                              "type": [
+                                "object",
+                                "null"
+                              ]
+                            },
+                            "kind": {
+                              "const": "cdp_url",
+                              "type": "string"
+                            },
+                            "url": {
+                              "arrived_in": "0.1",
+                              "description": "The address.",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "url"
+                          ],
+                          "type": "object"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Where a Session's login comes from: exactly one kind of ADR 0056's tagged union, or none for a fresh Session. Set at a Run or a connection, it is the default of the Sessions opened beneath; opening a Session takes its own as the call's `source`, and in that Session's own `settings` it is refused with `setting_not_applicable`. A Recipe never sets or locks it; it may only expose it to its users."
+                }
+              },
+              "type": "object"
+            },
+            "tls": {
+              "additionalProperties": false,
+              "properties": {
+                "client_certificates": {
+                  "additionalProperties": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "certificate": {
+                        "description": "The file of the client certificate and its chain, PEM or DER.",
+                        "type": "string"
+                      },
+                      "key": {
+                        "description": "The Secret reference of the certificate's private key, such as `env:CLIENT_KEY`, resolved at the handshake.",
+                        "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "certificate",
+                      "key"
+                    ],
+                    "type": "object"
+                  },
+                  "description": "Client certificates for mutual TLS by domain: a host or a registrable domain with its subdomains, mapped to a table of `certificate`, the file of the certificate and its chain (PEM or DER), and `key`, the Secret reference of its private key, such as `env:CLIENT_KEY`, resolved only when a handshake with a host of that domain starts; a key given as a value is refused with `setting_invalid`. The certificate goes to the domain's hosts and nowhere else, and never to a host reached through an exception of `tls.accept_invalid_certs`. Set from every layer, a Recipe and a run included; nothing is installed on the machine.",
+                  "type": "object"
+                },
+                "trusted_cas": {
+                  "additionalProperties": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "description": "Extra certificate authorities by domain: a host or a registrable domain with its subdomains, mapped to certificate files or Secret references, trusted beside the default roots for that domain and nowhere else. Taken only from an Operator policy and user and project configuration, never from a Recipe or a run; on a Daemon with accounts only the operator role writes it, in the Operator policy.",
+                  "type": "object"
+                }
+              },
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "arrived_in": "0.1",
+        "description": "Per-Group-member machine-specific settings, keyed by Group member name (ADR 0055).",
+        "type": "object"
+      },
       "lowest_minor": {
         "arrived_in": "0.1",
         "description": "The lowest minor of its Product major that can use it (ADR 0098); 0 when absent. A project's configuration ignores it.",

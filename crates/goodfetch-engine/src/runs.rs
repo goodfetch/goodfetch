@@ -2480,7 +2480,7 @@ impl Runs {
         if let Some(client) = &self.caller {
             secrets.answered_by(resume.run_id.clone(), client.clone());
         }
-        let mut _staged_checkpoint = None;
+        let mut staged_checkpoint = None;
         if let Some(from) = &mut resume.checkpoint
             && let Some(raw) = from.path.to_str()
         {
@@ -2534,10 +2534,22 @@ impl Runs {
                             error: error.to_string(),
                         })?;
                     from.path.clone_from(&staged);
-                    _staged_checkpoint = Some(StagedCheckpointFile(staged));
+                    staged_checkpoint = Some(StagedCheckpointFile::new(staged));
                 }
             }
         }
+        let result = self.resume_staged(resume, secrets).await;
+        if let Some(staged) = staged_checkpoint {
+            staged.remove(&self.engine.blocking_threads()).await;
+        }
+        result
+    }
+
+    async fn resume_staged(
+        &self,
+        resume: Resume,
+        secrets: RunSecrets,
+    ) -> Result<Resumed, RunError> {
         let unwrapped = self.unwrapped_key(&resume, &secrets).await?;
         let (stored, key) = match unwrapped {
             Some(Unwrapped { stored, key }) => (Some(stored), Some(key)),
@@ -2721,67 +2733,6 @@ impl Runs {
             .await
             .map_err(|error| KeepError::io(&error, "write the Export in the Run's folder"))?;
         Ok(KeptExport { sha256, size })
-    }
-
-    /// Copies the Run trace of `run_id` whole-or-nothing to `destination`
-    /// (ADRs 0102, 0116 and 0122). While the destination filesystem is at the
-    /// `critical` storage level, as read afresh now, it fails at once with
-    /// [`RunError::TraceWriteFailed`] (`reason: "storage_full"`, naming the
-    /// destination folder) and writes nothing.
-    ///
-    /// # Errors
-    ///
-    /// `TraceWriteFailed` when the destination filesystem is at `critical` or
-    /// the write fails; `Stopped` when the registry has stopped.
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future never leaves a partial file at `destination`.
-    pub async fn copy_trace(
-        &self,
-        run_id: RunId,
-        destination: PathBuf,
-    ) -> Result<run_trace::TraceCopy, RunError> {
-        let folder = self.folder(run_id.clone()).await?;
-        let (answer, answered) = oneshot::channel();
-        self.commands
-            .send(Command::Governor(answer))
-            .await
-            .map_err(|_| RunError::Stopped)?;
-        let governor = answered.await.map_err(|_| RunError::Stopped)?;
-        let dest_folder = destination
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(destination.as_path())
-            .to_owned();
-        let owner = Arc::clone(&self.limits.owner);
-        let probed = dest_folder.clone();
-        let critical = owner
-            .blocking(move || governor.storage_at(&probed))
-            .await
-            .is_some_and(|filesystem| filesystem.is_critical());
-        if critical {
-            return Err(RunError::TraceWriteFailed {
-                run_id,
-                folder: dest_folder.clone(),
-                reason: "storage_full",
-                os_code: None,
-                message: format!(
-                    "the filesystem of `{}` is at the critical storage level",
-                    dest_folder.display()
-                ),
-            });
-        }
-        owner
-            .blocking(move || run_trace::copy_trace_folder(&folder, &destination))
-            .await
-            .map_err(|error| RunError::TraceWriteFailed {
-                run_id,
-                folder: dest_folder,
-                reason: run_files::reason_of(error.kind()),
-                os_code: error.raw_os_error().and_then(run_files::os_code),
-                message: error.to_string(),
-            })
     }
 
     /// Packages the Run `run_id`'s `trace/` folder into a whole ZIP copy in
@@ -5362,7 +5313,7 @@ impl Registry {
         let folder = self.folder(&run_id);
         let live_run = self.live.get(&run_id).and_then(|live| live.run.as_ref());
         let live_state = live_run.map(|run| run.state.clone());
-        let object_storage = live_run.and_then(|run| {
+        let mut object_storage = live_run.and_then(|run| {
             run.identity.settings().map(|s| {
                 (
                     Arc::new(s.resolved().clone()),
@@ -5375,21 +5326,39 @@ impl Registry {
             let _ = answer.send(Err(RunError::refused(&run_id, &folder, refused)));
             return;
         }
-        let taking = Taking {
-            destination: location.unwrap_or_else(|| folder.join(CHECKPOINT_FILE)),
-            run_id,
-            folder,
-            vfs: self.setup.run_state.vfs.clone(),
-            nonce: self.setup.entropy.next_u64(),
-            clock: self.setup.engine.clock(),
-            events: self.setup.events.clone(),
-            tasks: Arc::new(self.ending_owner.child()),
-            governor: self.setup.governor.clone(),
-            sealing: live_state,
-            object_storage,
-        };
+        let fallback_engine = object_storage
+            .is_none()
+            .then(|| (self.setup.engine.clone(), self.setup.secrets.clone()));
+        let destination = location.unwrap_or_else(|| folder.join(CHECKPOINT_FILE));
+        let vfs = self.setup.run_state.vfs.clone();
+        let nonce = self.setup.entropy.next_u64();
+        let clock = self.setup.engine.clock();
+        let events = self.setup.events.clone();
+        let tasks = Arc::new(self.ending_owner.child());
+        let governor = self.setup.governor.clone();
         let registry = self.runs.clone();
         self.ending_owner.spawn(async move {
+            if object_storage.is_none()
+                && let Some((engine, secrets)) = fallback_engine
+                && let Ok(resolved) = engine.settings().snapshot().await.resolved()
+            {
+                let resolved = Arc::new(resolved.clone());
+                let run_secrets = run_secrets(&secrets, None);
+                object_storage = Some((resolved, run_secrets));
+            }
+            let taking = Taking {
+                destination,
+                run_id,
+                folder,
+                vfs,
+                nonce,
+                clock,
+                events,
+                tasks,
+                governor,
+                sealing: live_state,
+                object_storage,
+            };
             let taken = taking.take(live_epoch).await;
             if let (Ok(checkpoint), Some(registry)) = (&taken, registry.upgrade()) {
                 let checkpointed =
@@ -5613,16 +5582,36 @@ async fn periodic_checkpoints(run: LiveRun, interval: Duration) {
     }
 }
 
-/// Removes a temporary staged Checkpoint file when dropped.
-struct StagedCheckpointFile(PathBuf);
+/// Removes a temporary staged Checkpoint file on async blocking threads when
+/// explicitly cleaned up, with a best-effort fallback on drop for panics or
+/// cancelled futures.
+struct StagedCheckpointFile(Option<PathBuf>);
+
+impl StagedCheckpointFile {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    async fn remove(mut self, blocking: &crate::tasks::BlockingThreads) {
+        if let Some(path) = self.0.take() {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "removes temporary staged Checkpoint file on the owner's blocking threads"
+            )]
+            let _ = blocking.run(move || std::fs::remove_file(&path)).await;
+        }
+    }
+}
 
 impl Drop for StagedCheckpointFile {
     fn drop(&mut self) {
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "best-effort cleanup of a temporary Checkpoint staging file on drop"
-        )]
-        let _ = std::fs::remove_file(&self.0);
+        if let Some(path) = self.0.take() {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "best-effort fallback cleanup of a temporary Checkpoint staging file on drop"
+            )]
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -5712,7 +5701,7 @@ impl Taking {
                 let staged = self
                     .folder
                     .join(format!(".upload-checkpoint-{}.sqlite", self.nonce));
-                let guard = StagedCheckpointFile(staged.clone());
+                let guard = StagedCheckpointFile::new(staged.clone());
                 Ok((Some((object, driver)), staged, Some(guard)))
             }
         }
@@ -5723,8 +5712,26 @@ impl Taking {
     /// filesystem at the `critical` storage level fails at once with a
     /// full disk, before a byte is written (ADR 0122).
     async fn take(self, live_epoch: Option<u64>) -> Result<Checkpoint, RunError> {
-        let (object_target, local_destination, _staged_guard) = self.prepare_destination().await?;
+        let (object_target, local_destination, staged_guard) = self.prepare_destination().await?;
+        let blocking = self.tasks.blocking_threads();
+        let result = self
+            .take_prepared(live_epoch, object_target, local_destination)
+            .await;
+        if let Some(guard) = staged_guard {
+            guard.remove(&blocking).await;
+        }
+        result
+    }
 
+    async fn take_prepared(
+        self,
+        live_epoch: Option<u64>,
+        object_target: Option<(
+            crate::checkpoint_storage::ObjectLocation,
+            crate::checkpoint_storage::Driver,
+        )>,
+        local_destination: PathBuf,
+    ) -> Result<Checkpoint, RunError> {
         let (governor, check_path) = (self.governor.clone(), local_destination.clone());
         let critical = self
             .tasks
@@ -5941,7 +5948,7 @@ impl Recording {
     /// 0027's `run_incomplete` Notification once per stop.
     async fn end(self, closing: Closing) {
         let run_id = closing.run.identity.id().clone();
-        let ended = closing.end().await;
+        let ended = Box::pin(closing.end()).await;
         match &ended {
             Ended::Report(report)
                 if matches!(
@@ -6110,10 +6117,13 @@ impl Closing {
         let limits = run.shared.charging.give_back(&writer).await;
         exceptions_used(&run, clock).await;
         let (run_id, folder) = (run.identity.id().clone(), run.identity.folder().to_owned());
+        let no_trace = run
+            .shared
+            .trace
+            .is_stopped()
+            .then(|| folder.join("trace").display().to_string());
         let facts = build_end_facts(
-            &run,
             &run_id,
-            &folder,
             kind,
             lifecycle,
             end,
@@ -6121,7 +6131,10 @@ impl Closing {
             clock.point_in_time(),
             policy_version,
             weakened,
+            kept_settings(&run),
             limits,
+            no_trace,
+            replay_cache_mode(&run.identity),
         );
         let (state, mask) = (run.state.clone(), run.shared.keys.secrets().mask().clone());
         let rolled_back = state.rolled_back();
@@ -6183,9 +6196,7 @@ impl Closing {
     reason = "internal helper assembling EndFacts so Ending::end stays concise"
 )]
 fn build_end_facts(
-    run: &LiveRun,
     run_id: &RunId,
-    folder: &Path,
     kind: RunKind,
     lifecycle: Lifecycle,
     end: End,
@@ -6193,18 +6204,16 @@ fn build_end_facts(
     ended_at: std::time::SystemTime,
     policy_version: Option<String>,
     weakened: Vec<WeakenedSetting>,
+    settings: Option<Vec<ExplainedSetting>>,
     limits: Vec<goodfetch_protocol::run::AppliedLimit>,
+    no_trace_folder: Option<String>,
+    cache_mode: Option<String>,
 ) -> EndFacts {
     let (stop_reason, error, finished) = match end {
         End::Finished(reasons) => (None, None, reasons),
         End::Failed(error) => (None, Some(error), Vec::new()),
         End::Stopped(reason) => (Some(reason), None, Vec::new()),
     };
-    let no_trace_folder = run
-        .shared
-        .trace
-        .is_stopped()
-        .then(|| folder.join("trace").display().to_string());
     EndFacts {
         run_id: run_id.clone(),
         kind,
@@ -6214,13 +6223,13 @@ fn build_end_facts(
         ended_at,
         policy_version,
         weakened,
-        settings: kept_settings(run),
+        settings,
         checkpoint: None,
         limits,
         error,
         finished,
         no_trace_folder,
-        cache_mode: replay_cache_mode(&run.identity),
+        cache_mode,
     }
 }
 

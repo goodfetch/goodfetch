@@ -1760,31 +1760,25 @@ impl Session<'_> {
         let (outgoing, completed) = (self.outgoing.clone(), self.completed.clone());
         let closing = self.closing.clone().filter(|_| operation.cancellable);
         let form = self.form();
+        let fallback_trace = self.fallback_trace.clone();
         self.owner.spawn(async move {
-            let line: Line = match router.route_unary(forwarded, run_id, placement).await {
-                Ok(RoutedCall::Forwarded(bytes)) => {
-                    record(operation.name, None);
-                    Line::copying(bytes)
-                }
-                Ok(RoutedCall::Local) => {
-                    run_routed_locally(
-                        &dispatch,
-                        connection,
-                        &handler,
-                        operation,
-                        &id,
-                        &token,
-                        params_raw.as_deref(),
-                        closing.as_ref(),
-                        form,
-                    )
-                    .await
-                }
-                Err(error) => {
-                    record(operation.name, Some(error.code()));
-                    failure_line(Some(id.clone()), &error, form).into()
-                }
-            };
+            let line = route_or_run_locally(
+                router,
+                forwarded,
+                run_id,
+                placement,
+                &dispatch,
+                connection,
+                &handler,
+                operation,
+                &id,
+                &token,
+                params_raw.as_deref(),
+                closing.as_ref(),
+                form,
+                fallback_trace.as_ref(),
+            )
+            .await;
             let _ = completed.send(Told::CallEnded(id)).await;
             let _ = outgoing.send(line).await;
         });
@@ -2177,8 +2171,33 @@ fn extract_run_id_fast(params: Option<&str>) -> Option<RunId> {
     RunId::parse(&raw).ok()
 }
 
+#[derive(serde::Deserialize, Default)]
+struct RawTraceContext {
+    #[serde(default)]
+    traceparent: Option<String>,
+    #[serde(default)]
+    tracestate: Option<String>,
+}
+
+#[derive(serde::Deserialize, Default)]
+struct RawMetaOnly {
+    #[serde(rename = "_meta", default)]
+    meta: Option<RawTraceContext>,
+}
+
+fn inject_trace_meta(params_raw: Option<&str>, context: &TraceContext) -> String {
+    let mut obj = params_raw
+        .and_then(|raw| serde_json::from_str::<Map<String, Value>>(raw).ok())
+        .unwrap_or_default();
+    if let Ok(meta_val) = serde_json::to_value(context) {
+        obj.insert("_meta".to_owned(), meta_val);
+    }
+    serde_json::to_string(&Value::Object(obj)).unwrap_or_else(|_| "{}".to_owned())
+}
+
 /// Extracts placement hints (`group_member` pin, `session.source`,
-/// `egress.local_addresses`) from a start/resume call's raw JSON params.
+/// `egress.local_addresses`, required browsers and plugins) from a
+/// start/resume call's raw JSON params.
 fn extract_placement_request(
     params: Option<&str>,
     connection_settings: Option<&Map<String, Value>>,
@@ -2211,12 +2230,120 @@ fn extract_placement_request(
             .collect()
     })
     .unwrap_or_default();
+    let mut required_browsers = Vec::new();
+    if let Some(exe) = setting_value(
+        &hint.settings,
+        connection_settings,
+        "browser",
+        "executable_path",
+    )
+    .and_then(Value::as_str)
+    {
+        let lower = exe.to_ascii_lowercase();
+        for name in ["chrome", "chromium", "edge", "brave", "firefox", "safari"] {
+            if lower.contains(name) {
+                required_browsers.push(name.to_owned());
+            }
+        }
+    }
+    let required_plugins = setting_value(&hint.settings, connection_settings, "plugins", "enabled")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
     PlacementRequest {
         receiving_member,
         group_member: hint.group_member,
         session_source,
+        required_browsers,
+        required_plugins,
         required_local_addresses,
         ..PlacementRequest::default()
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "group-routing dispatch helper carrying trace spans and local fallback"
+)]
+async fn route_or_run_locally(
+    router: Arc<dyn crate::engine_context::GroupRouter>,
+    mut forwarded: ForwardedCall,
+    run_id: Option<RunId>,
+    placement: Option<PlacementRequest>,
+    dispatch: &Dispatch,
+    connection: Arc<ConnectionContext>,
+    handler: &Handler,
+    operation: &'static goodfetch_protocol::catalog::Operation,
+    id: &RequestId,
+    token: &CancellationToken,
+    params_raw: Option<&str>,
+    closing: Option<&Closing>,
+    form: Form,
+    fallback_trace: Option<&TraceContext>,
+) -> Line {
+    let ids: trace::Ids<'_> = [
+        run_id
+            .as_ref()
+            .map(|r| std::borrow::Cow::Borrowed(r.as_str())),
+        None,
+    ];
+    let incoming_meta = params_raw
+        .and_then(|raw| serde_json::from_str::<RawMetaOnly>(raw).ok())
+        .and_then(|m| m.meta)
+        .map(|m| TraceContext {
+            traceparent: m.traceparent,
+            tracestate: m.tracestate,
+        });
+    let effective_meta = incoming_meta
+        .as_ref()
+        .filter(|m| m.traceparent.is_some() || m.tracestate.is_some())
+        .or(fallback_trace);
+    let server_span = trace::server_span(operation.name, id, &ids, effective_meta);
+    let client_span = server_span.in_scope(|| trace::client_span(operation.name));
+    if let Some(sent_ctx) = trace::sent(&client_span) {
+        forwarded.params_raw = Some(inject_trace_meta(
+            forwarded.params_raw.as_deref(),
+            &sent_ctx,
+        ));
+    } else if incoming_meta.is_none()
+        && let Some(fallback) = fallback_trace
+    {
+        forwarded.params_raw = Some(inject_trace_meta(forwarded.params_raw.as_deref(), fallback));
+    }
+    let outcome = router
+        .route_unary(forwarded, run_id, placement)
+        .instrument(client_span)
+        .instrument(server_span)
+        .await;
+    match outcome {
+        Ok(RoutedCall::Forwarded(bytes)) => {
+            record(operation.name, None);
+            Line::copying(bytes)
+        }
+        Ok(RoutedCall::Local) => {
+            run_routed_locally(
+                dispatch,
+                connection,
+                handler,
+                operation,
+                id,
+                token,
+                params_raw,
+                closing,
+                form,
+                fallback_trace,
+            )
+            .await
+        }
+        Err(error) => {
+            record(operation.name, Some(error.code()));
+            failure_line(Some(id.clone()), &error, form).into()
+        }
     }
 }
 
@@ -2234,6 +2361,7 @@ async fn run_routed_locally(
     params_raw: Option<&str>,
     closing: Option<&Closing>,
     form: Form,
+    fallback_trace: Option<&TraceContext>,
 ) -> Line {
     let context = CallContext::new(connection, operation, id.clone(), token.clone(), None);
     let arrived = Arrived::new(params_raw, dispatch.work());
@@ -2242,8 +2370,12 @@ async fn run_routed_locally(
         .and_then(|answer| Ok((answer, arrived.preamble()?)));
     match started {
         Ok((answer, preamble)) => {
-            let span =
-                trace::server_span(operation.name, id, &preamble.ids, preamble.meta.as_ref());
+            let effective_meta = preamble
+                .meta
+                .as_ref()
+                .filter(|meta| meta.traceparent.is_some() || meta.tracestate.is_some())
+                .or(fallback_trace);
+            let span = trace::server_span(operation.name, id, &preamble.ids, effective_meta);
             let answer = CallWatch {
                 answer: answer.instrument(span.clone()),
                 metrics: dispatch.metrics.clone(),
@@ -2645,16 +2777,16 @@ mod tests {
     use std::time::Duration;
 
     use goodfetch_protocol::catalog::{
-        Operation, OperationClass, OperationKind, Product, Reach, Stability, schema_of,
+        HandlerRequest, Operation, OperationClass, OperationKind, Product, Reach, Stability,
+        schema_of,
     };
     use goodfetch_protocol::connection::ProductVersion;
-    use goodfetch_protocol::jsonrpc::RequestId;
     use goodfetch_test_support::TestEnv;
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
     use tokio::sync::oneshot;
 
-    use crate::client::{Client, Outgoing};
+    use crate::client::{Client, ClientRequestError};
     use crate::clock::Clock;
     use crate::composition::{CallContext, Composition, Contribution, Handler};
     use crate::engine::{Dependencies, Engine};
@@ -2683,6 +2815,16 @@ mod tests {
         stability: Stability::Experimental,
         deprecated: None,
         arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
+    };
+
+    static LATE_REQUEST: HandlerRequest = HandlerRequest {
+        name: "test.late",
+        description: "test handler request",
+        params: schema_of::<Value>,
+        result: schema_of::<Value>,
+        stability: Stability::Stable,
+        deprecated: None,
+        arrived_in: goodfetch_protocol::catalog::ProtocolVersion { major: 0, minor: 1 },
     };
 
     /// Issue 2594: a send permit reserved on `Client`'s outgoing requests
@@ -2771,24 +2913,15 @@ mod tests {
             writer.flush().await.unwrap();
             let _ = lines.next_line().await.unwrap();
             let client = rx.await.unwrap();
-
-            // Reserve a permit BEFORE closing the connection.
-            let permit = client.requests_sender().reserve().await.unwrap();
+            let pending = client.send::<Value>(&LATE_REQUEST, &json!({})).await;
             drop(lines);
             drop(writer);
-            // Yield so `session.run` sees EOF and enters `serve_carried`'s teardown.
-            tokio::task::yield_now().await;
-            tokio::task::yield_now().await;
-            tokio::task::yield_now().await;
-
-            let (reply, replied) = oneshot::channel();
-            permit.send(Outgoing::Request {
-                id: RequestId::Number(99),
-                method: "test.late",
-                line: b"{}".to_vec(),
-                reply,
-            });
-            let outcome = tokio::time::timeout(Duration::from_secs(1), replied).await;
+            let outcome = match pending {
+                Ok(mut pending) => {
+                    tokio::time::timeout(Duration::from_secs(1), pending.answer()).await
+                }
+                Err(_) => Ok(Err(ClientRequestError::Gone)),
+            };
             drop(client);
             owner.wait().await;
             outcome
@@ -2796,7 +2929,7 @@ mod tests {
 
         assert!(
             matches!(resolved, Ok(Err(_))),
-            "reserved client permit sent after Session ended must resolve with Gone, got {resolved:?}"
+            "in-flight client request after Session ended must resolve with Gone, got {resolved:?}"
         );
     }
 }

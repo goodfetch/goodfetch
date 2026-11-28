@@ -315,7 +315,10 @@ impl RedirectClient {
         })?;
         let _ = stream.set_read_timeout(Some(REDIRECT_TIMEOUT));
         let _ = stream.set_write_timeout(Some(REDIRECT_TIMEOUT));
-        let request = RedirectRequest { token, action };
+        let request = RedirectRequest {
+            token: goodfetch_protocol::daemon::DaemonToken::new(token),
+            action,
+        };
         let mut payload = serde_json::to_vec(&request)
             .map_err(|error| Refusal::LeadUnreachable(error.to_string()))?;
         payload.push(b'\n');
@@ -332,7 +335,7 @@ impl RedirectClient {
             ))
         })?;
         let mut line = String::new();
-        let mut reader = BufReader::new(stream);
+        let mut reader = BufReader::new(std::io::Read::take(stream, MAX_REDIRECT_REPLY_BYTES + 1));
         let read = reader.read_line(&mut line).map_err(|error| {
             Refusal::LeadUnreachable(format!(
                 "local Group member `{}` closed before answering: {error}",
@@ -345,6 +348,12 @@ impl RedirectClient {
                 self.row.member_name
             )));
         }
+        if line.len() as u64 > MAX_REDIRECT_REPLY_BYTES {
+            return Err(Refusal::LeadUnreachable(format!(
+                "local Group member `{}` exceeded maximum redirect reply size",
+                self.row.member_name
+            )));
+        }
         serde_json::from_str(&line).map_err(|error| {
             Refusal::LeadUnreachable(format!(
                 "invalid redirect answer from local Group member `{}`: {error}",
@@ -353,6 +362,9 @@ impl RedirectClient {
         })
     }
 }
+
+/// Maximum bytes accepted in one local group redirect reply (1 MiB).
+const MAX_REDIRECT_REPLY_BYTES: u64 = 1024 * 1024;
 
 fn map_refused(code: &str, message: String) -> Refusal {
     if code == "lead_unreachable" || code == "group_lead_unreachable" || code == "lead_unconfirmed"

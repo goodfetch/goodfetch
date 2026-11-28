@@ -12,7 +12,7 @@ use goodfetch_protocol::run::{Lifecycle, Presence, RunId, RunIndexRow, RunKind, 
 use goodfetch_test_support::{TestEnv, real_time_runtime};
 
 use super::super::loopback::{clock_at, identity, name, now};
-use super::super::{PeerServices, Peering, serve};
+use super::super::{PeerServices, Peering};
 use super::{feed_run_index, reindex_to_lead};
 use crate::Identity;
 use crate::group::identity::KeptIdentity;
@@ -93,7 +93,7 @@ async fn start_lead(id: &Identity, clock: crate::clock::Clock) -> LeadFixture {
         )
         .unwrap(),
     );
-    owner.spawn(serve(listener, peering, owner.part("peer link")));
+    owner.spawn(peering.serve(listener, owner.part("peer link")));
     LeadFixture {
         _env: env,
         owner,

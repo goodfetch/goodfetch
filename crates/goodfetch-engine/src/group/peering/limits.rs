@@ -24,10 +24,13 @@ use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::politeness::POLITENESS_SHARING;
 use goodfetch_protocol::politeness::store::POLITENESS_STORE;
 use goodfetch_protocol::settings::SettingsLayer;
+use goodfetch_protocol::usage::{THRESHOLDS_DEFAULT, USAGE_THRESHOLDS};
 use jiff::Timestamp;
 use rustls::pki_types::CertificateDer;
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use secrecy::{ExposeSecret as _, SecretString};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 
 use super::{Asked, Peering, ask_lead, presented_name};
 use crate::accounts::{AccountsStore, NamedTokenLookup};
@@ -39,7 +42,7 @@ use crate::group::errors::{internal, store_failed};
 use crate::group::{failure_line, result_line, store};
 use crate::ledger::{
     DEFAULT_REDIRECT_HEARTBEAT_TTL_MS, Ledger, LedgerError, PeerLedgerClient, Refusal, StoredLimit,
-    from_wire_holder, from_wire_limit, from_wire_sizing, to_wire_limit,
+    ThresholdCrossing, from_wire_holder, from_wire_limit, from_wire_sizing, to_wire_limit,
 };
 use crate::settings::get_or_default;
 use crate::sync::Mutex;
@@ -48,6 +51,18 @@ use crate::tasks::TaskOwner;
 /// Maximum time a cached named-token check stays valid while the Lead Daemon
 /// is unreachable (ADR 0055): 10 minutes.
 pub const TOKEN_CHECK_CACHE_MAX_TTL: Duration = Duration::from_secs(600);
+
+/// Maximum number of cached named-token checks retained in memory.
+const TOKEN_CHECK_CACHE_MAX_ENTRIES: usize = 4096;
+
+/// Maximum concurrent connections accepted by the local redirect server.
+const MAX_REDIRECT_CONNECTIONS: usize = 64;
+
+/// Maximum bytes read for a single local redirect request line (1 MiB).
+const MAX_REDIRECT_REQUEST_BYTES: u64 = 1024 * 1024;
+
+/// Maximum time a local redirect client has to send its request line.
+const REDIRECT_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// File name inside the per-major folder holding the `0600` bearer token for
 /// this Group member's local redirect endpoint.
@@ -70,7 +85,8 @@ pub struct TokenCheckCache {
 }
 
 impl TokenCheckCache {
-    /// Records the result of checking `token_sha256` at `now`.
+    /// Records the result of checking `token_sha256` at `now`, pruning expired
+    /// entries and bounding the cache size.
     pub fn record(
         &self,
         token_sha256: String,
@@ -79,18 +95,31 @@ impl TokenCheckCache {
         expires_at: Option<SystemTime>,
         now: SystemTime,
     ) {
-        self.entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                token_sha256,
-                CachedTokenCheck {
-                    valid,
-                    token_name,
-                    expires_at,
-                    checked_at: now,
-                },
-            );
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.retain(|_, entry| {
+            let elapsed = now
+                .duration_since(entry.checked_at)
+                .unwrap_or(Duration::ZERO);
+            elapsed <= TOKEN_CHECK_CACHE_MAX_TTL && entry.expires_at.is_none_or(|exp| now < exp)
+        });
+        if !entries.contains_key(&token_sha256)
+            && entries.len() >= TOKEN_CHECK_CACHE_MAX_ENTRIES
+            && let Some(oldest_key) = entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.checked_at)
+                .map(|(key, _)| key.clone())
+        {
+            entries.remove(&oldest_key);
+        }
+        entries.insert(
+            token_sha256,
+            CachedTokenCheck {
+                valid,
+                token_name,
+                expires_at,
+                checked_at: now,
+            },
+        );
     }
 
     /// Looks up a cached token check while the Lead Daemon is unreachable at
@@ -383,9 +412,36 @@ impl Peering {
             action,
             PeerLedgerAction::AddLimit { .. } | PeerLedgerAction::Raise { .. }
         );
-        let reply = self
-            .run_blocking(move || run_local_ledger_action(&ledger, action))
+        let thresholds = if matches!(action, PeerLedgerAction::TakeSlice { .. }) {
+            if let Some(settings) = &self.services.settings {
+                let snapshot = settings.snapshot().await;
+                snapshot
+                    .resolved()
+                    .ok()
+                    .and_then(|resolved| resolved.value(&USAGE_THRESHOLDS).as_array())
+                    .map_or_else(
+                        || THRESHOLDS_DEFAULT.to_vec(),
+                        |items| items.iter().filter_map(serde_json::Value::as_u64).collect(),
+                    )
+            } else {
+                THRESHOLDS_DEFAULT.to_vec()
+            }
+        } else {
+            Vec::new()
+        };
+        let (reply, crossings) = self
+            .run_blocking(move || run_local_ledger_action(&ledger, action, &thresholds))
             .await?;
+        if !crossings.is_empty()
+            && let Some(engine) = &self.services.engine
+        {
+            crate::notification::dispatch_threshold_crossings(
+                engine,
+                self.identity.product,
+                crossings,
+            )
+            .await;
+        }
         if mutates_limits {
             self.control_wake.notify_one();
         }
@@ -505,21 +561,25 @@ fn parse_ts(text: &str) -> Result<Timestamp, CallError> {
 fn run_local_ledger_action(
     ledger: &Ledger,
     action: PeerLedgerAction,
-) -> Result<PeerLedgerReply, CallError> {
+    thresholds: &[u64],
+) -> Result<(PeerLedgerReply, Vec<ThresholdCrossing>), CallError> {
     let map_err = |error: LedgerError| internal(&error);
     match action {
         PeerLedgerAction::Limits => {
             let limits = ledger.non_redirect_limits().map_err(map_err)?;
-            Ok(PeerLedgerReply::Limits {
-                limits: limits.iter().map(to_wire_limit).collect(),
-            })
+            Ok((
+                PeerLedgerReply::Limits {
+                    limits: limits.iter().map(to_wire_limit).collect(),
+                },
+                Vec::new(),
+            ))
         }
         PeerLedgerAction::Left { stored, at } => {
             let now = parse_ts(&at)?;
             let left = ledger
                 .left_direct(&from_wire_limit(stored), now)
                 .map_err(map_err)?;
-            Ok(PeerLedgerReply::Left { left })
+            Ok((PeerLedgerReply::Left { left }, Vec::new()))
         }
         PeerLedgerAction::TakeSlice {
             stored,
@@ -529,30 +589,34 @@ fn run_local_ledger_action(
             needing,
         } => {
             let now = parse_ts(&at)?;
-            let slice = ledger
-                .take_slice_direct(
+            let (slice, crossings) = ledger
+                .take_slice_direct_with_thresholds(
                     &from_wire_limit(stored),
                     &from_wire_holder(holder),
                     now,
                     from_wire_sizing(sizing),
                     needing,
+                    thresholds,
                 )
                 .map_err(map_err)?;
-            Ok(PeerLedgerReply::Slice {
-                slice: slice.map(|s| WireSlice {
-                    id: s.id,
-                    size: s.size,
-                }),
-            })
+            Ok((
+                PeerLedgerReply::Slice {
+                    slice: slice.map(|s| WireSlice {
+                        id: s.id,
+                        size: s.size,
+                    }),
+                },
+                crossings,
+            ))
         }
         PeerLedgerAction::GiveBack { used } => {
             ledger.give_back_direct(&used).map_err(map_err)?;
-            Ok(PeerLedgerReply::GivenBack)
+            Ok((PeerLedgerReply::GivenBack, Vec::new()))
         }
         PeerLedgerAction::Usage { product, at } => {
             let now = parse_ts(&at)?;
             let limits = ledger.usage(product, now).map_err(map_err)?;
-            Ok(PeerLedgerReply::Usage { limits })
+            Ok((PeerLedgerReply::Usage { limits }, Vec::new()))
         }
         PeerLedgerAction::AddLimit { limit, product, at } => {
             let now = parse_ts(&at)?;
@@ -561,7 +625,7 @@ fn run_local_ledger_action(
                 .usage_of(id, product, now)
                 .map_err(map_err)?
                 .ok_or_else(|| internal(&"the Limit written is gone"))?;
-            Ok(PeerLedgerReply::Limit { limit: usage })
+            Ok((PeerLedgerReply::Limit { limit: usage }, Vec::new()))
         }
         PeerLedgerAction::Raise { limit, product, at } => {
             let now = parse_ts(&at)?;
@@ -570,11 +634,14 @@ fn run_local_ledger_action(
                 .usage_of(id, product, now)
                 .map_err(map_err)?
                 .ok_or_else(|| internal(&"the Limit written is gone"))?;
-            Ok(PeerLedgerReply::Limit { limit: usage })
+            Ok((PeerLedgerReply::Limit { limit: usage }, Vec::new()))
         }
         PeerLedgerAction::CheckRunLimits { run_id, given } => {
             let res = ledger.check_run_limits(&run_id, &given).map_err(map_err)?;
-            Ok(PeerLedgerReply::RunLimits { refused: res.err() })
+            Ok((
+                PeerLedgerReply::RunLimits { refused: res.err() },
+                Vec::new(),
+            ))
         }
         PeerLedgerAction::GiveRunLimits {
             run_id,
@@ -586,11 +653,14 @@ fn run_local_ledger_action(
             let res = ledger
                 .give_run_limits(&run_id, &given, began, now)
                 .map_err(map_err)?;
-            Ok(PeerLedgerReply::RunLimits { refused: res.err() })
+            Ok((
+                PeerLedgerReply::RunLimits { refused: res.err() },
+                Vec::new(),
+            ))
         }
         PeerLedgerAction::Reclaim { charges } => {
             ledger.apply_reclaim_charges(&charges).map_err(map_err)?;
-            Ok(PeerLedgerReply::Reclaimed)
+            Ok((PeerLedgerReply::Reclaimed, Vec::new()))
         }
     }
 }
@@ -629,7 +699,7 @@ impl PeerLedgerClient for GroupMemberLedger {
 /// Active local redirect endpoint resources started for a Group member.
 pub(super) struct LocalRedirect {
     listener: TcpListener,
-    token: String,
+    token: SecretString,
     row: GroupRedirectRow,
 }
 
@@ -650,14 +720,21 @@ impl Peering {
         if getrandom::fill(&mut raw).is_err() {
             return None;
         }
-        let token = HEXLOWER.encode(&raw);
+        let token = SecretString::from(HEXLOWER.encode(&raw));
         let token_path: PathBuf = home
             .per_major(&self.identity.product_version)
             .join(REDIRECT_TOKEN_FILE);
-        if let Some(parent) = token_path.parent() {
-            let _ = durable::create_folder(parent);
-        }
-        if let Err(error) = write_token_file(&token_path, &token) {
+        let write_path = token_path.clone();
+        let write_token = token.clone();
+        let write_result = self
+            .run_blocking(move || {
+                if let Some(parent) = write_path.parent() {
+                    let _ = durable::create_folder(parent);
+                }
+                write_token_file(&write_path, write_token.expose_secret())
+            })
+            .await;
+        if let Err(error) = write_result {
             tracing::warn!(%error, path = %token_path.display(), "failed to write group redirect token file");
             return None;
         }
@@ -719,6 +796,7 @@ pub(super) async fn serve_local_redirect(
     ));
 
     let token = Arc::new(token);
+    let open = Arc::new(Semaphore::new(MAX_REDIRECT_CONNECTIONS));
     loop {
         let accepted = tokio::select! {
             () = owner.token().cancelled() => return,
@@ -727,10 +805,16 @@ pub(super) async fn serve_local_redirect(
         let Ok((stream, _)) = accepted else {
             continue;
         };
+        let Ok(permit) = Arc::clone(&open).try_acquire_owned() else {
+            tracing::debug!("a local group redirect connection past the limit is closed");
+            drop(stream);
+            continue;
+        };
         let peering = Arc::clone(&peering);
         let token = Arc::clone(&token);
         owner.spawn(async move {
-            handle_redirect_connection(peering, token, stream).await;
+            let _permit = permit;
+            peering.handle_redirect_connection(token, stream).await;
         });
     }
 }
@@ -760,53 +844,59 @@ impl Peering {
     }
 }
 
-async fn handle_redirect_connection(
-    peering: Arc<Peering>,
-    expected_token: Arc<String>,
-    stream: tokio::net::TcpStream,
-) {
-    let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
-    let Ok(read) = reader.read_line(&mut line).await else {
-        return;
-    };
-    if read == 0 {
-        return;
-    }
-    let reply = match serde_json::from_str::<RedirectRequest>(&line) {
-        Ok(request) => {
-            if same_token(&request.token, &expected_token) {
-                match request.action {
-                    RedirectAction::Ledger { action } => {
-                        match peering.execute_redirect_ledger_action(*action).await {
-                            Ok(reply) => RedirectReply::Ledger { reply },
-                            Err(error) => RedirectReply::Refused {
-                                code: error.code().to_owned(),
-                                message: error.to_string(),
-                            },
+impl Peering {
+    async fn handle_redirect_connection(
+        self: Arc<Self>,
+        expected_token: Arc<SecretString>,
+        stream: tokio::net::TcpStream,
+    ) {
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half.take(MAX_REDIRECT_REQUEST_BYTES + 1));
+        let mut line = String::new();
+        let read = tokio::select! {
+            res = reader.read_line(&mut line) => match res {
+                Ok(n) => n,
+                Err(_) => return,
+            },
+            () = self.clock.sleep(REDIRECT_READ_TIMEOUT) => return,
+        };
+        if read == 0 || line.len() as u64 > MAX_REDIRECT_REQUEST_BYTES {
+            return;
+        }
+        let reply = match serde_json::from_str::<RedirectRequest>(&line) {
+            Ok(request) => {
+                if same_token(request.token.expose(), expected_token.expose_secret()) {
+                    match request.action {
+                        RedirectAction::Ledger { action } => {
+                            match self.execute_redirect_ledger_action(*action).await {
+                                Ok(reply) => RedirectReply::Ledger { reply },
+                                Err(error) => RedirectReply::Refused {
+                                    code: error.code().to_owned(),
+                                    message: error.to_string(),
+                                },
+                            }
                         }
+                        RedirectAction::Config => RedirectReply::Config {
+                            config: self.local_redirect_config().await,
+                        },
                     }
-                    RedirectAction::Config => RedirectReply::Config {
-                        config: peering.local_redirect_config().await,
-                    },
-                }
-            } else {
-                RedirectReply::Refused {
-                    code: "unauthorized".to_owned(),
-                    message: "group redirect token mismatch".to_owned(),
+                } else {
+                    RedirectReply::Refused {
+                        code: "unauthorized".to_owned(),
+                        message: "group redirect token mismatch".to_owned(),
+                    }
                 }
             }
+            Err(error) => RedirectReply::Refused {
+                code: "invalid_request".to_owned(),
+                message: error.to_string(),
+            },
+        };
+        if let Ok(mut out) = serde_json::to_vec(&reply) {
+            out.push(b'\n');
+            let _ = write_half.write_all(&out).await;
+            let _ = write_half.flush().await;
         }
-        Err(error) => RedirectReply::Refused {
-            code: "invalid_request".to_owned(),
-            message: error.to_string(),
-        },
-    };
-    if let Ok(mut out) = serde_json::to_vec(&reply) {
-        out.push(b'\n');
-        let _ = write_half.write_all(&out).await;
-        let _ = write_half.flush().await;
     }
 }
 

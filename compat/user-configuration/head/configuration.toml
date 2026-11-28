@@ -514,3 +514,28 @@ max_rows = 4
 
 [settings.dataset.search]
 index = true
+
+[group_member.member-a.daemon]
+advertise_url = "example"
+
+[group_member.member-a.daemon.tls]
+cert_file = "example"
+key_file = "example"
+upstream = true
+
+[group_member.member-a.browser]
+executable_path = "example"
+
+[group_member.member-a.egress]
+local_addresses = ["192.0.2.10", "2001:db8::10"]
+
+[group_member.member-a.egress.rotation_block]
+ipv4 = 24
+ipv6 = 64
+
+[group_member.member-a.tls]
+trusted_cas = { "example.test" = ["example"] }
+client_certificates = { "example.test" = { certificate = "client.pem", key = "env:CLIENT_KEY" } }
+
+[group_member.member-a.session]
+source = { kind = "saved_identity", name = "example" }

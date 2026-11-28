@@ -227,7 +227,10 @@ impl Peering {
                 }
             }
             let runs_root = home.runs(&self.identity.product_version);
-            for folder in scan_run_folders(&[runs_root]) {
+            let scanned = self
+                .run_blocking(move || scan_run_folders(&[runs_root]))
+                .await;
+            for folder in scanned {
                 folders.insert(folder);
             }
         }
@@ -257,6 +260,7 @@ impl Peering {
         let request = PlacementRequest {
             receiving_member: self.name.clone(),
             exclude_members: vec![self.name.clone()],
+            run_state_version: run_state_product_version(&prepared.held.run_state_version),
             ..PlacementRequest::default()
         };
         let route = self.place_run(&request).await?;
@@ -685,6 +689,18 @@ impl crate::engine_context::AdoptPeerClient for KeptAdoptPeerClient {
     }
 }
 
+/// Brings checkpointed Runs from `paths` on a removed Group member's kept
+/// volume into another Group member via `group.run.handoff` (ADR 0055).
+///
+/// # Errors
+///
+/// `not_in_a_group` if this Daemon is not in a group, `session_bound_to_machine`
+/// for machine-bound Runs, or peer/store failures.
+///
+/// # Cancel safety
+///
+/// Dropping the future stops adopting further Run folders; Runs already handed
+/// off to another Group member remain adopted.
 pub async fn adopt_runs(
     home: &Home,
     identity: &Identity,
@@ -703,6 +719,11 @@ pub async fn adopt_runs(
 /// # Errors
 ///
 /// As [`adopt_runs`].
+///
+/// # Cancel safety
+///
+/// Dropping the future stops adopting remaining Run folders; Runs already
+/// handed off remain adopted on their new owners.
 pub async fn adopt_runs_with_hooks(
     home: &Home,
     identity: &Identity,
@@ -711,18 +732,19 @@ pub async fn adopt_runs_with_hooks(
     from_member: Option<&str>,
     hooks: &[Arc<dyn crate::engine_context::RunAdoptHook>],
 ) -> Result<AdoptedSummary, CallError> {
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
     let group_path = home
         .per_major(&identity.product_version)
         .join(store::STORE.file());
-    if !is_file_sync(&group_path) {
+    let probe_path = group_path.clone();
+    if !owner.blocking(move || is_file_sync(&probe_path)).await {
         return Err(CallError::new(
             &NOT_IN_A_GROUP,
             "This Daemon is not in a Daemon group, so it cannot adopt Runs into one.",
             &(),
         ));
     }
-    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
-    let store = UserStore::open(group_path, &store::STORE, None, owner);
+    let store = UserStore::open(group_path, &store::STORE, None, Arc::clone(&owner));
     let Some((kept, lead_epoch)) = store::identity(&store)
         .await
         .map_err(|error| store_failed(&error))?
@@ -742,7 +764,8 @@ pub async fn adopt_runs_with_hooks(
             lead_epoch,
         });
 
-    let folders = scan_run_folders(paths);
+    let scan_paths = paths.to_vec();
+    let folders = owner.blocking(move || scan_run_folders(&scan_paths)).await;
     let mut summary = AdoptedSummary::default();
     let nonce_base = clock.wall_nonce();
 
@@ -750,68 +773,94 @@ pub async fn adopt_runs_with_hooks(
         if try_adopt_with_hooks(hooks, &folder, from_member, &peer_client, &mut summary).await? {
             continue;
         }
-        let Some(prepared) = prepare_checkpoint(&folder, nonce_base.wrapping_add(idx as u64))?
+        let prep_folder = folder.clone();
+        let prep_nonce = nonce_base.wrapping_add(idx as u64);
+        let Some(prepared) = owner
+            .blocking(move || prepare_checkpoint(&prep_folder, prep_nonce))
+            .await?
         else {
             continue;
         };
-        if matches!(
-            prepared.held.lifecycle,
-            Lifecycle::Finished | Lifecycle::Failed
-        ) {
-            summary.skipped.push(prepared.run_id.as_str().to_owned());
-            continue;
-        }
-        if matches!(prepared.held.binding, Some(RunBinding::Machine { .. })) {
-            return Err(session_bound_for_run(
-                prepared.run_id,
-                "This Run is bound to the removed Group member's machine and cannot be adopted.",
-            ));
-        }
-        let current_owner =
-            lookup_owner_for_adopt(&kept, identity, clock, lead_epoch, &prepared.run_id).await?;
-        if let (Some(expected_from), Some(current)) = (from_member, &current_owner)
-            && current != expected_from
-        {
-            // Already adopted or owned by another Group member: do not run twice.
-            summary.skipped.push(prepared.run_id.as_str().to_owned());
-            continue;
-        }
-        let mut exclude = Vec::new();
-        if let Some(from) = from_member {
-            exclude.push(from.to_owned());
-        } else if let Some(current) = &current_owner {
-            exclude.push(current.clone());
-        }
-        let placed = place_for_adopt(
+        adopt_prepared_run(
             &kept,
             identity,
             clock,
             lead_epoch,
-            PlacementRequest {
-                receiving_member: kept.name.clone(),
-                exclude_members: exclude,
-                ..PlacementRequest::default()
-            },
-        )
-        .await?;
-        let answered = send_handoff_to_route(
-            &kept,
-            identity,
-            clock,
-            lead_epoch,
-            &placed,
+            from_member,
             &prepared,
-            from_member.map(str::to_owned).or(current_owner),
-            true,
+            &mut summary,
         )
         .await?;
-        summary.adopted.push(AdoptedRun {
-            run_id: answered.run_id,
-            owner: answered.owner,
-            run_epoch: answered.run_epoch,
-        });
     }
     Ok(summary)
+}
+
+async fn adopt_prepared_run(
+    kept: &KeptIdentity,
+    identity: &Identity,
+    clock: Clock,
+    lead_epoch: LeadEpoch,
+    from_member: Option<&str>,
+    prepared: &PreparedCheckpoint,
+    summary: &mut AdoptedSummary,
+) -> Result<(), CallError> {
+    if matches!(
+        prepared.held.lifecycle,
+        Lifecycle::Finished | Lifecycle::Failed
+    ) {
+        summary.skipped.push(prepared.run_id.as_str().to_owned());
+        return Ok(());
+    }
+    if matches!(prepared.held.binding, Some(RunBinding::Machine { .. })) {
+        return Err(session_bound_for_run(
+            prepared.run_id.clone(),
+            "This Run is bound to the removed Group member's machine and cannot be adopted.",
+        ));
+    }
+    let current_owner =
+        lookup_owner_for_adopt(kept, identity, clock, lead_epoch, &prepared.run_id).await?;
+    if let (Some(expected_from), Some(current)) = (from_member, &current_owner)
+        && current != expected_from
+    {
+        summary.skipped.push(prepared.run_id.as_str().to_owned());
+        return Ok(());
+    }
+    let mut exclude = Vec::new();
+    if let Some(from) = from_member {
+        exclude.push(from.to_owned());
+    } else if let Some(current) = &current_owner {
+        exclude.push(current.clone());
+    }
+    let placed = place_for_adopt(
+        kept,
+        identity,
+        clock,
+        lead_epoch,
+        PlacementRequest {
+            receiving_member: kept.name.clone(),
+            exclude_members: exclude,
+            run_state_version: run_state_product_version(&prepared.held.run_state_version),
+            ..PlacementRequest::default()
+        },
+    )
+    .await?;
+    let answered = send_handoff_to_route(
+        kept,
+        identity,
+        clock,
+        lead_epoch,
+        &placed,
+        prepared,
+        from_member.map(str::to_owned).or(current_owner),
+        true,
+    )
+    .await?;
+    summary.adopted.push(AdoptedRun {
+        run_id: answered.run_id,
+        owner: answered.owner,
+        run_epoch: answered.run_epoch,
+    });
+    Ok(())
 }
 
 async fn try_adopt_with_hooks(
@@ -1004,6 +1053,20 @@ fn session_bound_for_run(run_id: RunId, message: &str) -> CallError {
         message,
         &SessionBoundToMachineDetails { run_id },
     )
+}
+
+/// Converts a `run-state` format version string (`"<major>.<minor>"`) into a
+/// [`goodfetch_protocol::connection::ProductVersion`] for placement minor
+/// comparison (`member.minor >= run_state.minor`, ADRs 0030 and 0055).
+pub(crate) fn run_state_product_version(
+    version: &str,
+) -> Option<goodfetch_protocol::connection::ProductVersion> {
+    let candidate = if version.matches('.').count() == 1 {
+        format!("{version}.0")
+    } else {
+        version.to_owned()
+    };
+    goodfetch_protocol::connection::ProductVersion::parse(&candidate).ok()
 }
 
 fn is_file_sync(path: &Path) -> bool {

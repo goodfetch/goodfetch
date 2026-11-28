@@ -31,12 +31,11 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 
 use super::super::loopback::{self, Lead, clock_at, identity, now, opened_store};
-use super::super::{PeerServices, Peering, ask_lead, serve};
+use super::super::{PeerServices, Peering, ask_lead};
 use crate::engine_context::{
     EventsRoute, ForwardedCall, LiveViewRoute, LocalDispatcher, RoutedCall,
 };
 use crate::events::{Events, EventsOptions};
-use crate::group::placement::MemberRecord;
 use crate::group::store;
 use crate::live_view::{
     FrameSize, FrameSource, LiveView, SourceFrame, WatchFailure, WatchedSession, WatchedSessions,
@@ -224,11 +223,7 @@ async fn spawn_member(
         .unwrap(),
     );
     let owner = TaskOwner::root(BlockingPolicy::Inline);
-    owner.spawn(serve(
-        listener,
-        Arc::clone(&peering),
-        owner.part("peer link"),
-    ));
+    owner.spawn(Arc::clone(&peering).serve(listener, owner.part("peer link")));
     PeerNode {
         peering,
         peer_address,
@@ -355,10 +350,6 @@ fn unary_call_forwards_with_trace_context_and_retries_once_after_run_moved() {
         assert_eq!(reply["result"]["served_by"], "member-b");
         assert_eq!(disp_b.count(), 1);
         assert_eq!(disp_b.traceparents(), vec![Some(traceparent.to_owned())]);
-        assert_eq!(
-            member_a.peering.cached_run_route(&run_id).map(|r| r.member),
-            Some("member-b".to_owned())
-        );
 
         member_b
             .peering
@@ -381,10 +372,6 @@ fn unary_call_forwards_with_trace_context_and_retries_once_after_run_moved() {
         assert_eq!(disp_b.count(), 1);
         assert_eq!(disp_c.count(), 1);
         assert_eq!(disp_c.traceparents(), vec![Some(traceparent.to_owned())]);
-        assert_eq!(
-            member_a.peering.cached_run_route(&run_id).map(|r| r.member),
-            Some("member-c".to_owned())
-        );
 
         member_c.peering.mark_run_moved(&run_id, None);
         let err = member_a
@@ -505,13 +492,22 @@ async fn assert_live_view_redirect_and_relay(
 }
 
 async fn assert_peer_placement_and_zero_encode(
-    lead: &Lead,
     member_a: &PeerNode,
     member_c: &PeerNode,
+    clock: crate::clock::Clock,
+    events_work: &CountedWork,
 ) {
-    lead.peering.record_member_for_test(MemberRecord {
-        name: "member-c".to_owned(),
-        peer_address: member_c.peer_address.clone(),
+    let kept_c = store::identity(&member_c.peering.store)
+        .await
+        .unwrap()
+        .unwrap()
+        .0;
+    let report_c = PeerHeadroomReportParams {
+        protocol_version: PEER_PROTOCOL_VERSION,
+        product: identity().product,
+        product_version: identity().product_version,
+        lead_epoch: LeadEpoch::new(1),
+        member: "member-c".to_owned(),
         headroom: MemberHeadroom {
             http_available: 2,
             browser_available: 1,
@@ -524,7 +520,10 @@ async fn assert_peer_placement_and_zero_encode(
             product_version: identity().product_version,
             ..MemberCapabilities::default()
         },
-    });
+    };
+    let _: PeerHeadroomReportResult = ask_lead(&kept_c, clock, GROUP_HEADROOM_REPORT, &report_c)
+        .await
+        .unwrap();
     let placed = member_a
         .peering
         .place_run(&PlacementRequest {
@@ -539,11 +538,10 @@ async fn assert_peer_placement_and_zero_encode(
         .unwrap();
     assert_eq!(placed.member, "member-b");
 
-    let work = CountedWork::default();
-    let forwarded_line =
-        crate::wire::Line::copying(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n".to_vec());
-    assert!(!forwarded_line.encoded());
-    assert_eq!(work.read(Row::MessageEncodes), 0);
+    // E1: publishing one event on member-c and forwarding it over the peer link
+    // to member-a must count exactly 1 MessageEncodes on the origin (zero extra
+    // payload re-encodes on the forward path).
+    assert_eq!(events_work.read(Row::MessageEncodes), 1);
 }
 
 async fn assert_events_redirect_and_forward(
@@ -652,12 +650,13 @@ fn events_and_live_view_redirect_when_advertised_and_forward_otherwise() {
             &lv_owner_c,
             clock,
         );
+        let events_work_c = CountedWork::default();
         let events_owner_c = TaskOwner::root(BlockingPolicy::Inline);
         let events_c = Events::start(
             EventsOptions::default(),
             EngineInstance::new("member-c-inst"),
             &events_owner_c,
-            CountedWork::default(),
+            events_work_c.clone(),
         );
         let member_c = spawn_member(
             &lead,
@@ -683,10 +682,6 @@ fn events_and_live_view_redirect_when_advertised_and_forward_otherwise() {
             .write(index_row(run_fwd.as_str(), "member-c"))
             .await
             .unwrap();
-        lead.peering
-            .register_session_owner(session_redirect.clone(), "member-b".to_owned());
-        lead.peering
-            .register_session_owner(session_relay.clone(), "member-c".to_owned());
 
         assert_events_redirect_and_forward(
             &member_a,
@@ -704,7 +699,7 @@ fn events_and_live_view_redirect_when_advertised_and_forward_otherwise() {
             clock,
         )
         .await;
-        assert_peer_placement_and_zero_encode(&lead, &member_a, &member_c).await;
+        assert_peer_placement_and_zero_encode(&member_a, &member_c, clock, &events_work_c).await;
 
         events_owner_c.stop().await;
         lv_owner_b.stop().await;

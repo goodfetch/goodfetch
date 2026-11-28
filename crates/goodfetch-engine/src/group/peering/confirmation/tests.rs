@@ -14,7 +14,7 @@ use goodfetch_protocol::group::{
 use goodfetch_test_support::real_time_runtime;
 
 use super::super::loopback::{clock_at, closed_address, identity, lead, now};
-use super::super::{PeerServices, Peering, ask_peer, serve};
+use super::super::{PeerServices, Peering, ask_peer};
 use crate::group::CERTIFICATE_LIFETIME;
 use crate::group::identity::KeptIdentity;
 use crate::group::store;
@@ -60,11 +60,7 @@ async fn serving_member(
         .unwrap(),
     );
     let owner = TaskOwner::root(BlockingPolicy::Inline);
-    owner.spawn(serve(
-        listener,
-        Arc::clone(&peering),
-        owner.part("peer link"),
-    ));
+    owner.spawn(Arc::clone(&peering).serve(listener, owner.part("peer link")));
     (kept, peering, store, owner, env)
 }
 
@@ -113,7 +109,7 @@ fn a_group_member_durably_records_a_higher_lead_epoch_across_restarts() {
             .unwrap(),
         );
         let owner2 = TaskOwner::root(BlockingPolicy::Inline);
-        owner2.spawn(serve(listener, Arc::clone(&restarted), owner2.part("peer")));
+        owner2.spawn(Arc::clone(&restarted).serve(listener, owner2.part("peer")));
 
         let refused = ask_peer::<PeerHelloResult>(
             &lead.kept,

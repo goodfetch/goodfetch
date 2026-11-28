@@ -25,7 +25,7 @@ mod stream;
 mod websocket;
 
 pub use self::stream::send_events;
-pub(crate) use self::stream::{SseStream, open_sse_stream};
+pub(crate) use self::stream::{SseStream, open_forwarded_sse_stream, open_sse_stream};
 
 use std::num::NonZeroU64;
 

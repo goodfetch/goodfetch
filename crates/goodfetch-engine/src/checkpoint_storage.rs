@@ -30,6 +30,7 @@ use goodfetch_protocol::checkpoint::{
 };
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::secret_reference::SecretReference;
+use goodfetch_protocol::settings::SettingsLayer;
 use hyper::body::Bytes;
 use hyper::{Method, Request};
 use secrecy::{ExposeSecret as _, SecretString};
@@ -37,7 +38,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 use crate::aws_signing::Credentials as AwsCredentials;
 use crate::clock::Clock;
 use crate::durable;
-use crate::egress::{ConfiguredKind, Refused};
+use crate::egress::{ConfiguredKind, EgressClass, Policy as EgressPolicy, Refused};
 use crate::http_client::{EndpointSettings, WholeFailure};
 use crate::retry_after;
 use crate::secrets::{Purpose, RunSecrets};
@@ -100,6 +101,7 @@ impl StoreKind {
 ///
 /// Never carries raw credential values or authorization headers.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum StoreError {
     /// Invalid object-storage URL.
     #[error("{0}")]
@@ -242,6 +244,11 @@ impl Driver {
     /// [`StoreError::CredentialUnavailable`] when any configured Secret
     /// reference fails to resolve, or [`StoreError::InvalidConfig`] when a
     /// Secret reference setting is malformed or incomplete.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future cancels any in-flight Secret resolution and leaves
+    /// no state behind.
     pub async fn from_settings(
         scheme: Scheme,
         settings: &Resolved,
@@ -251,7 +258,23 @@ impl Driver {
         blocking: BlockingThreads,
     ) -> Result<Self, StoreError> {
         let config = resolve_config(scheme, settings, secrets, run_id).await?;
-        let endpoint = EndpointSettings::of(settings, clock, blocking.clone());
+        let mut endpoint = EndpointSettings::of(settings, clock, blocking.clone());
+        let endpoint_setting = match scheme {
+            Scheme::S3 => &CHECKPOINT_OBJECT_STORAGE_S3_ENDPOINT,
+            Scheme::Gs => &CHECKPOINT_OBJECT_STORAGE_GS_ENDPOINT,
+            Scheme::Az => &CHECKPOINT_OBJECT_STORAGE_AZ_ENDPOINT,
+        };
+        if let Some(effective) = settings.effective(endpoint_setting)
+            && effective.layer != SettingsLayer::Default
+            && ConfiguredKind::CheckpointStorage
+                .classed()
+                .class(effective.layer)
+                == EgressClass::PageReachable
+        {
+            let page_policy = EgressPolicy::of(settings)
+                .map_err(|error| StoreError::InvalidConfig(error.to_string()))?;
+            endpoint = endpoint.with_page_policy(page_policy);
+        }
         Ok(Self {
             endpoint,
             clock,
@@ -268,6 +291,12 @@ impl Driver {
     ///
     /// [`StoreError`] on read, egress, auth, or store failure. On any failure,
     /// no object is left at `object`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops the upload; an in-progress S3 multipart upload
+    /// or staged Azure blocks are never committed, so no partial object becomes
+    /// visible at `object` (uncommitted parts expire per bucket lifecycle).
     pub async fn upload(
         &self,
         local_path: &Path,
@@ -291,6 +320,12 @@ impl Driver {
     /// # Errors
     ///
     /// [`StoreError`] on egress, auth, or store failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future cancels any in-flight HTTP request; uncommitted S3
+    /// multipart parts or Azure staged blocks are not committed, so no partial
+    /// object becomes visible at `object`.
     pub async fn upload_bytes(
         &self,
         bytes: Bytes,
@@ -309,16 +344,21 @@ impl Driver {
     /// # Errors
     ///
     /// [`StoreError`] on egress, auth, store, or local I/O failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future cancels the download before renaming; `destination`
+    /// is never partially written.
     pub async fn download(
         &self,
         object: &ObjectLocation,
         destination: &Path,
-        nonce: u64,
+        _nonce: u64,
     ) -> Result<(), StoreError> {
         let bytes = self.download_bytes(object).await?;
         let dest = destination.to_owned();
         self.blocking
-            .run(move || write_atomic(&dest, &bytes, nonce))
+            .run(move || write_atomic(&dest, &bytes))
             .await
             .map_err(|error| StoreError::LocalIo(error.to_string()))
     }
@@ -328,6 +368,11 @@ impl Driver {
     /// # Errors
     ///
     /// [`StoreError`] on egress, auth, or store failure.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future closes the HTTP request and discards any buffered
+    /// response bytes.
     pub async fn download_bytes(&self, object: &ObjectLocation) -> Result<Bytes, StoreError> {
         match &self.config {
             StoreConfig::S3(cfg) => {
@@ -653,7 +698,21 @@ impl Driver {
         } else {
             let text = String::from_utf8_lossy(&body);
             let header_code = headers.get("x-ms-error-code").and_then(|v| v.to_str().ok());
-            Err(Box::new((translate(status, &text, header_code), wait)))
+            let translated = translate(status, &text, header_code);
+            if let StoreError::Unrecognized {
+                store,
+                status,
+                ref code,
+            } = translated
+            {
+                tracing::warn!(
+                    store = store.as_str(),
+                    status,
+                    code = code.as_deref(),
+                    "object store returned an unrecognized HTTP error response"
+                );
+            }
+            Err(Box::new((translated, wait)))
         }
     }
 }
@@ -841,33 +900,8 @@ async fn resolve_azure_config(
     })
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "invoked on the owner's blocking threads to stage downloaded Checkpoint bytes atomically"
-)]
-fn write_atomic(destination: &Path, bytes: &[u8], nonce: u64) -> std::io::Result<()> {
-    use std::io::Write as _;
+fn write_atomic(destination: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = destination.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent)?;
-    let name = destination
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("checkpoint.sqlite");
-    let tmp = parent.join(format!(".{name}.{nonce}.tmp"));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(error) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(error);
-    }
-    if let Err(error) = std::fs::rename(&tmp, destination) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(error);
-    }
-    durable::sync_folder(parent);
-    Ok(())
+    durable::create_folder(parent)?;
+    durable::replace(destination, bytes)
 }

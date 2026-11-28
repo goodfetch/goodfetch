@@ -101,7 +101,7 @@ impl Origins {
     /// handed it so far, so an origin the browser reported before an answer
     /// the caller already holds is listed, however far the reader's task
     /// lagged. A watcher that went has nothing more to add.
-    async fn caught_up(&self) {
+    pub(crate) async fn caught_up(&self) {
         let watchers = self.watched().watchers.clone();
         for watcher in watchers {
             let (answer, answered) = oneshot::channel();
@@ -126,11 +126,6 @@ impl Origins {
             origins: self,
             asked,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_watchers(&self) -> Vec<mpsc::Sender<oneshot::Sender<()>>> {
-        self.watched().watchers.clone()
     }
 }
 

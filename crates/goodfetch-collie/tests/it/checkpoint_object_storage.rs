@@ -306,9 +306,45 @@ fn create_azure_container(port: u16, container: &str) {
     }
 }
 
+/// Writes a `user-configuration.toml` with the given `[settings]` TOML body
+/// so Operator-configured loopback emulator endpoints use `OperatorConfigured`
+/// egress (ADR 0017, issue 3472).
+fn write_user_config(env: &TestEnv, settings_toml: &str) {
+    let layout = HomeLayout::of(env.home());
+    let dir = layout.per_major();
+    std::fs::create_dir_all(dir).unwrap();
+    let content = format!("version = \"0.1\"\n\n{settings_toml}\n");
+    std::fs::write(dir.join("user-configuration.toml"), content).unwrap();
+}
+
+/// Recursively checks that no file under `dir` contains any secret canary.
+fn assert_no_canary_in_tree(dir: &std::path::Path, canaries: &[&str]) {
+    if !dir.exists() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            assert_no_canary_in_tree(&path, canaries);
+        } else if let Ok(bytes) = std::fs::read(&path) {
+            let content = String::from_utf8_lossy(&bytes);
+            for canary in canaries {
+                assert!(
+                    !content.contains(canary),
+                    "secret canary leaked in {}",
+                    path.display()
+                );
+            }
+        }
+    }
+}
+
 /// Runs a full Checkpoint-to-object-storage + delete local run folder +
 /// `run.resume` round trip on Collie's executable, returning the checkpoint
-/// report and checking that `canaries` appear nowhere in report or logs.
+/// report and checking that `canaries` appear nowhere in report, logs, or Run trace.
 fn round_trip_object_checkpoint(
     env: &TestEnv,
     extra_env: &[(&str, &str)],
@@ -389,19 +425,9 @@ fn round_trip_object_checkpoint(
         );
     }
     let logs_dir = env.home().join("logs");
-    if logs_dir.exists() {
-        for entry in std::fs::read_dir(&logs_dir).unwrap().flatten() {
-            if let Ok(content) = std::fs::read_to_string(entry.path()) {
-                for canary in canaries {
-                    assert!(
-                        !content.contains(canary),
-                        "secret canary leaked in log {}: {content}",
-                        entry.path().display()
-                    );
-                }
-            }
-        }
-    }
+    assert_no_canary_in_tree(&logs_dir, canaries);
+    let trace_dir = run_folder.join("trace");
+    assert_no_canary_in_tree(&trace_dir, canaries);
     cp
 }
 
@@ -424,11 +450,17 @@ fn checkpoint_and_resume_through_rustfs_s3() {
     create_s3_bucket(rustfs.port, "checkpoints", canary_id, canary_secret);
 
     let env = TestEnv::new();
+    write_user_config(
+        &env,
+        &format!(
+            "[settings.checkpoint.object_storage.s3]\nendpoint = \"http://127.0.0.1:{}\"\n",
+            rustfs.port
+        ),
+    );
     let settings = json!({
         "checkpoint": {
             "object_storage": {
                 "s3": {
-                    "endpoint": format!("http://127.0.0.1:{}", rustfs.port),
                     "region": "us-east-1",
                     "access_key_id": "env:TEST_CP_S3_KEY_ID",
                     "secret_access_key": "env:TEST_CP_S3_SECRET",
@@ -444,7 +476,7 @@ fn checkpoint_and_resume_through_rustfs_s3() {
         ],
         &settings,
         "s3://checkpoints/runs/r1/checkpoint.sqlite",
-        &[canary_secret],
+        &[canary_id, canary_secret],
     );
 }
 
@@ -456,11 +488,17 @@ fn checkpoint_and_resume_through_fake_gcs() {
     create_gcs_bucket(gcs.port, "checkpoints");
 
     let env = TestEnv::new();
+    write_user_config(
+        &env,
+        &format!(
+            "[settings.checkpoint.object_storage.gs]\nendpoint = \"http://127.0.0.1:{}\"\n",
+            gcs.port
+        ),
+    );
     let settings = json!({
         "checkpoint": {
             "object_storage": {
                 "gs": {
-                    "endpoint": format!("http://127.0.0.1:{}", gcs.port),
                     "access_token": "env:TEST_CP_GCS_TOKEN",
                 }
             }
@@ -494,11 +532,17 @@ fn checkpoint_and_resume_through_azurite_blob() {
     create_azure_container(azurite.port, "checkpoints");
 
     let env = TestEnv::new();
+    write_user_config(
+        &env,
+        &format!(
+            "[settings.checkpoint.object_storage.az]\nendpoint = \"http://127.0.0.1:{}/{AZURITE_ACCOUNT}\"\n",
+            azurite.port
+        ),
+    );
     let settings = json!({
         "checkpoint": {
             "object_storage": {
                 "az": {
-                    "endpoint": format!("http://127.0.0.1:{}/{AZURITE_ACCOUNT}", azurite.port),
                     "account": AZURITE_ACCOUNT,
                     "account_key": "env:TEST_CP_AZ_KEY",
                 }
@@ -511,6 +555,77 @@ fn checkpoint_and_resume_through_azurite_blob() {
         &settings,
         "az://checkpoints/runs/r1/checkpoint.sqlite",
         &[AZURITE_KEY],
+    );
+}
+
+/// A Run-layer object-storage endpoint targeting loopback is judged under
+/// `PageReachable` egress and refused before connecting (ADRs 0017 and 0043).
+///
+/// Covers: story:3-31, setting:checkpoint.object_storage.gs.endpoint
+#[test]
+fn run_layer_loopback_object_storage_endpoint_is_refused_by_page_reachable_egress() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hits);
+    let stop = Arc::new(AtomicUsize::new(0));
+    let stop_bg = Arc::clone(&stop);
+    let server = std::thread::spawn(move || {
+        while stop_bg.load(Ordering::Relaxed) == 0 {
+            if let Ok((stream, _)) = listener.accept() {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                drop(stream);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+
+    let env = TestEnv::new();
+    let mut engine = Attached::start(&env, COLLIE);
+    engine.send(&hello(Product::Collie));
+    let _ = engine.next();
+    let started = engine.ask(
+        1,
+        "run.start",
+        &json!({
+            "settings": {
+                "checkpoint": {
+                    "object_storage": {
+                        "gs": {
+                            "endpoint": format!("http://127.0.0.1:{port}"),
+                        }
+                    }
+                }
+            }
+        }),
+    );
+    let run_id = started["result"]["run_id"].as_str().unwrap().to_owned();
+    let failed = engine.ask(
+        2,
+        "run.checkpoint",
+        &json!({
+            "run_id": run_id,
+            "location": "gs://checkpoints/ssrf.sqlite",
+        }),
+    );
+    assert_eq!(
+        failed["error"]["data"]["code"], "file_write_failed",
+        "{failed}"
+    );
+    assert_eq!(
+        failed["error"]["data"]["reason"], "permission_denied",
+        "{failed}"
+    );
+    let _ = engine.ask(3, "run.finish", &json!({ "run_id": run_id }));
+    let _ = engine.finish();
+
+    stop.store(1, Ordering::Relaxed);
+    let _ = server.join();
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "Run-layer loopback object-storage endpoint must be refused before any TCP connection"
     );
 }
 
@@ -585,24 +700,17 @@ fn failed_upload_returns_file_write_failed_and_leaves_no_object() {
     let gcs = Container::start("fake_gcs", 4443, &[], &["-scheme", "http", "-port", "4443"]);
     // Intentionally do NOT create bucket `missing-bucket` so upload fails.
     let env = TestEnv::new();
+    write_user_config(
+        &env,
+        &format!(
+            "[settings.checkpoint.object_storage.gs]\nendpoint = \"http://127.0.0.1:{}\"\n",
+            gcs.port
+        ),
+    );
     let mut engine = Attached::start(&env, COLLIE);
     engine.send(&hello(Product::Collie));
     let _ = engine.next();
-    let started = engine.ask(
-        1,
-        "run.start",
-        &json!({
-            "settings": {
-                "checkpoint": {
-                    "object_storage": {
-                        "gs": {
-                            "endpoint": format!("http://127.0.0.1:{}", gcs.port),
-                        }
-                    }
-                }
-            }
-        }),
-    );
+    let started = engine.ask(1, "run.start", &json!({}));
     let run_id = started["result"]["run_id"].as_str().unwrap().to_owned();
     let failed = engine.ask(
         2,

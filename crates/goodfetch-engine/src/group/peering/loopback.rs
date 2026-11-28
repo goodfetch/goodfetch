@@ -11,7 +11,7 @@ use goodfetch_protocol::group::LeadEpoch;
 use goodfetch_test_support::TestEnv;
 use secrecy::ExposeSecret;
 
-use super::{PeerServices, Peering, serve};
+use super::{PeerServices, Peering};
 use crate::clock::Clock;
 use crate::group::identity::KeptIdentity;
 use crate::group::store::{self, Certified, Joining, STORE};
@@ -108,11 +108,7 @@ pub(super) async fn lead_with_services(
         .unwrap(),
     );
     let owner = TaskOwner::root(BlockingPolicy::Inline);
-    owner.spawn(serve(
-        listener,
-        Arc::clone(&peering),
-        owner.part("peer link"),
-    ));
+    owner.spawn(Arc::clone(&peering).serve(listener, owner.part("peer link")));
     Lead {
         authority,
         kept,

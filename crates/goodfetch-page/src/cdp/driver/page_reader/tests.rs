@@ -2164,9 +2164,9 @@ prop_state_machine! {
     );
 }
 
-/// Issue 2594: send permits reserved on both `PageReader`'s `asks` channel and
-/// its `Origins` watcher before the page's events end still resolve once sent
-/// while handles live.
+/// Issue 2594: a capture waiting on `Origins` and a send permit reserved on
+/// `PageReader`'s `asks` channel before the page's events end both resolve once
+/// the page's events end while handles live.
 #[test]
 fn a_permit_reserved_on_page_reader_and_origins_watcher_resolves_when_events_end() {
     let (ask_resolved, origin_resolved) = runtime().block_on(async {
@@ -2175,16 +2175,21 @@ fn a_permit_reserved_on_page_reader_and_origins_watcher_resolves_when_events_end
         let reader = super::PageReader::new(&connection, &TargetSession(SESSION.to_owned()));
         let origins = crate::cdp::driver::carry::Origins::default();
         let watcher = origins.clone().watcher();
-        let watcher_tx = origins.test_watchers().pop().unwrap();
 
         owner.spawn(async move {
             let _ = driver.run().await;
         });
         owner.spawn(reader.reading(Some(watcher)));
 
-        // Reserve permits BEFORE the page's events end.
+        // Reserve a permit on `PageReader`'s channel and start an `Origins`
+        // capture wait BEFORE the page's events end.
         let ask_permit = reader.0.asks.reserve().await.unwrap();
-        let origin_permit = watcher_tx.reserve().await.unwrap();
+        let (origin_done_tx, origin_done_rx) = oneshot::channel();
+        let wait_origins = origins.clone();
+        owner.spawn(async move {
+            wait_origins.caught_up().await;
+            let _ = origin_done_tx.send(());
+        });
 
         // End the browser connection so `events` ends and `page_reader::read` exits.
         drop(played);
@@ -2194,12 +2199,10 @@ fn a_permit_reserved_on_page_reader_and_origins_watcher_resolves_when_events_end
 
         let (ask_tx, ask_rx) = oneshot::channel();
         ask_permit.send(ask_tx);
-        let (origin_tx, origin_rx) = oneshot::channel();
-        origin_permit.send(origin_tx);
 
         let ask_res = tokio::time::timeout(Duration::from_secs(1), ask_rx).await;
-        let origin_res = tokio::time::timeout(Duration::from_secs(1), origin_rx).await;
-        drop((reader, watcher_tx, origins, connection));
+        let origin_res = tokio::time::timeout(Duration::from_secs(1), origin_done_rx).await;
+        drop((reader, origins, connection));
         owner.stop().await;
         (ask_res, origin_res)
     });

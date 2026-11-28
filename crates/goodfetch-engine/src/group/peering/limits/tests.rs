@@ -34,7 +34,7 @@ use sha2::{Digest as _, Sha256};
 use super::super::control_state::{replicate_control_state, sync_control_state};
 use super::super::erasure::retry_pending_erasures;
 use super::super::loopback::{clock_at, identity, name, now};
-use super::super::{PeerServices, Peering, serve};
+use super::super::{PeerServices, Peering};
 use super::{
     GroupMemberLedger, TOKEN_CHECK_CACHE_MAX_TTL, TokenCheckCache, serve_local_redirect,
     start_local_redirect,
@@ -157,11 +157,7 @@ async fn start_lead_node(clock: Clock) -> GroupNode {
     );
     peering.hydrate_control_state().await;
     let redirect = start_local_redirect(&peering).await;
-    owner.spawn(serve(
-        listener,
-        Arc::clone(&peering),
-        owner.part("peer link"),
-    ));
+    owner.spawn(Arc::clone(&peering).serve(listener, owner.part("peer link")));
     if let Some(redirect) = redirect {
         owner.spawn(serve_local_redirect(
             Arc::clone(&peering),
@@ -293,11 +289,7 @@ async fn start_worker_node(lead: &mut GroupNode, member_name: &str, clock: Clock
         tokio::runtime::Handle::current(),
     ))));
     let redirect = start_local_redirect(&peering).await;
-    owner.spawn(serve(
-        listener,
-        Arc::clone(&peering),
-        owner.part("peer link"),
-    ));
+    owner.spawn(Arc::clone(&peering).serve(listener, owner.part("peer link")));
     if let Some(redirect) = redirect {
         owner.spawn(serve_local_redirect(
             Arc::clone(&peering),
@@ -659,7 +651,7 @@ fn unreachable_lead_spends_held_slices_caches_tokens_and_emits_event() {
 
         let mut sub = worker
             .events
-            .subscribe(None, false)
+            .subscribe_for_run(None, None, false)
             .await
             .expect("event subscription opens");
 

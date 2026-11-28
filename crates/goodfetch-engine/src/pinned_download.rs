@@ -290,6 +290,7 @@ impl Fetching {
         ConfiguredEndpoint {
             kind,
             policy: self.endpoints,
+            page_policy: None,
             resolve: &self.resolve,
             trust: &self.trust,
             presenting: None,

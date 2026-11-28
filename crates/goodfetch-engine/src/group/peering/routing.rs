@@ -14,40 +14,47 @@ use std::sync::{Arc, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use data_encoding::HEXLOWER;
+use goodfetch_protocol::browser_cache::BROWSER_EXECUTABLE_PATH;
 use goodfetch_protocol::catalog::ProtocolVersion;
 use goodfetch_protocol::connection::{Form, Surface};
 use goodfetch_protocol::daemon::{ADVERTISE_URL, DaemonToken};
 use goodfetch_protocol::egress::EGRESS_LOCAL_ADDRESSES;
-use goodfetch_protocol::events::{EventEnvelope, EventsSubscribeParams, LastRead, Position};
+use goodfetch_protocol::events::{EventsSubscribeParams, LastRead, Position};
 use goodfetch_protocol::group::{
-    GROUP_EVENTS_SUBSCRIBE, GROUP_HEADROOM_REPORT, GROUP_LIVE_VIEW_MINT, GROUP_LIVE_VIEW_RELAY,
-    GROUP_MEMBERS_ELIGIBLE, GROUP_PEER_EXTENSION, GROUP_RPC_FORWARD, GROUP_RUN_INDEX_LOOKUP,
-    GROUP_RUN_PLACE, MemberCapabilities, MemberHeadroom, MemberRoute, PEER_PROTOCOL_VERSION,
-    PeerEventsSubscribeParams, PeerExtensionParams, PeerExtensionResult, PeerHeadroomReportParams,
-    PeerHeadroomReportResult, PeerLiveViewMintParams, PeerLiveViewMintResult,
-    PeerLiveViewRelayParams, PeerMembersEligibleParams, PeerMembersEligibleResult,
-    PeerRpcForwardParams, PeerRpcForwardResult, PeerRunIndexLookupParams, PeerRunIndexLookupResult,
-    PeerRunPlaceParams, PeerRunPlaceResult, PlacementRequest, RUN_MOVED, RunMovedDetails,
+    GROUP_EVENTS_SUBSCRIBE, GROUP_HEADROOM_REPORT, GROUP_LEAD_UNREACHABLE, GROUP_LIVE_VIEW_MINT,
+    GROUP_LIVE_VIEW_RELAY, GROUP_MEMBERS_ELIGIBLE, GROUP_PEER_EXTENSION, GROUP_RPC_FORWARD,
+    GROUP_RUN_INDEX_LOOKUP, GROUP_RUN_PLACE, MemberCapabilities, MemberHeadroom, MemberRoute,
+    PEER_PROTOCOL_VERSION, PeerEventsSubscribeParams, PeerExtensionParams, PeerExtensionResult,
+    PeerHeadroomReportParams, PeerHeadroomReportResult, PeerLiveViewMintParams,
+    PeerLiveViewMintResult, PeerLiveViewRelayParams, PeerMembersEligibleParams,
+    PeerMembersEligibleResult, PeerRpcForwardParams, PeerRpcForwardResult,
+    PeerRunIndexLookupParams, PeerRunIndexLookupResult, PeerRunPlaceParams, PeerRunPlaceResult,
+    PlacementRequest, RUN_MOVED, RunMovedDetails,
 };
 use goodfetch_protocol::jsonrpc::{ErrorObject, ProtocolFailure, RequestId};
 use goodfetch_protocol::live_view::LiveViewScreen;
 use goodfetch_protocol::page::SessionId;
 use goodfetch_protocol::run::{RunId, RunOwner};
+use goodfetch_protocol::settings::SESSION_SOURCE;
+use goodfetch_protocol::settings::session_source::SessionSource;
 use rustls::pki_types::CertificateDer;
 use serde_json::value::RawValue;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::sync::mpsc;
 
+use super::limits::lead_unreachable_error;
 use super::wire::{Lines, OPENING_TIMEOUT, connect_peer_tls, write};
 use super::{Asked, Peering, ask_lead, ask_peer, presented_name};
 use crate::call_error::CallError;
-use crate::engine_context::{EventsRoute, ForwardedCall, LiveViewRelay, LiveViewRoute, RoutedCall};
+use crate::engine_context::{
+    EventsRoute, ForwardedCall, ForwardedEvent, LiveViewRelay, LiveViewRoute, RoutedCall,
+};
 use crate::forward::answered_failure;
 use crate::framing::{Frame, Incoming, decode};
 use crate::group::errors::{internal, store_failed};
 use crate::group::placement::{
     MemberRecord, eligible_members, headroom_changed_noticeably, headroom_from_system_info,
-    select_member,
+    machine_bound_source_key, select_member,
 };
 use crate::group::{failure_line, result_line, store};
 use crate::live_view::{Admission, LiveView, serve_relayed};
@@ -154,7 +161,6 @@ impl MemberDirectory {
             .remove(name);
     }
 
-    #[cfg(test)]
     pub(super) fn register_session(&self, session: SessionId, owner: String) {
         self.sessions
             .lock()
@@ -262,13 +268,18 @@ pub(super) async fn push_headroom(peering: Arc<Peering>, owner: TaskOwner) {
 
 impl Peering {
     /// Reads this Group member's current capabilities (`daemon.advertise_url`,
-    /// `egress.local_addresses`, product version, and any registered capabilities).
+    /// `egress.local_addresses`, browsers, Plugins, machine-bound
+    /// `session.source`s, and product version).
     async fn read_local_capabilities(&self) -> MemberCapabilities {
         let mut caps = MemberCapabilities {
             product_version: self.identity.product_version.clone(),
             ..MemberCapabilities::default()
         };
         if let Some(settings) = &self.services.settings {
+            // Every engine supports Chromium-family launches by default; add any
+            // explicit browser named by `browser.executable_path` as well.
+            caps.browsers.push("chrome".to_owned());
+            caps.browsers.push("chromium".to_owned());
             let machine = settings.snapshot().await;
             if let Ok(resolved) = machine.resolved() {
                 caps.advertise_url = get_or_default::<Option<&str>>(Some(resolved), &ADVERTISE_URL)
@@ -280,7 +291,29 @@ impl Peering {
                         .filter_map(|v| v.as_str().map(str::to_owned))
                         .collect();
                 }
+                if let Some(exe) = resolved.get::<Option<&str>>(&BROWSER_EXECUTABLE_PATH) {
+                    let lower = exe.to_ascii_lowercase();
+                    for name in ["chrome", "chromium", "edge", "brave", "firefox", "safari"] {
+                        if lower.contains(name) && !caps.browsers.iter().any(|b| b == name) {
+                            caps.browsers.push(name.to_owned());
+                        }
+                    }
+                }
+                let raw_source = resolved.value(&SESSION_SOURCE);
+                if !raw_source.is_null()
+                    && let Ok(source) = serde_json::from_value::<SessionSource>(raw_source.clone())
+                    && let Some(key) = machine_bound_source_key(&source)
+                {
+                    caps.session_sources.push(key);
+                }
             }
+        }
+        if let Some(home) = &self.services.home {
+            let plugins_dir = home.plugins();
+            let plugins = self
+                .run_blocking(move || read_installed_plugins(&plugins_dir))
+                .await;
+            caps.plugins = plugins;
         }
         caps
     }
@@ -376,26 +409,6 @@ impl Peering {
         self.route_cache.invalidate_run(run_id);
     }
 
-    /// Registers a Session on `owner` in the Lead Daemon's directory (used by
-    /// tests and Session registration).
-    #[cfg(test)]
-    pub(super) fn register_session_owner(&self, session: SessionId, owner: String) {
-        self.directory.register_session(session, owner);
-    }
-
-    /// Records a Group member's headroom and capabilities in the Lead Daemon's
-    /// directory.
-    #[cfg(test)]
-    pub(super) fn record_member_for_test(&self, record: MemberRecord) {
-        self.directory.upsert(record);
-    }
-
-    /// Returns the cached route for `run_id`, if present.
-    #[cfg(test)]
-    pub(super) fn cached_run_route(&self, run_id: &RunId) -> Option<MemberRoute> {
-        self.route_cache.get_run(run_id)
-    }
-
     /// Answers `group.headroom.report` on the Lead Daemon.
     pub(super) async fn headroom_report(
         &self,
@@ -461,8 +474,36 @@ impl Peering {
         params: PeerRunIndexLookupParams,
     ) -> Result<PeerRunIndexLookupResult, CallError> {
         let lead_epoch = self.admit_epoch(params.lead_epoch).await?;
-        let _ = self.require_confirmed_lead()?;
         let _ = presented_name(presented, &params.member)?;
+        if let Some(session_id) = &params.session_id
+            && params.run_id.is_none()
+        {
+            let kept = store::identity(&self.store)
+                .await
+                .map_err(|error| store_failed(&error))?;
+            if let Some((kept, _)) = kept
+                && !kept.is_lead()
+            {
+                let route = if self
+                    .current_live_view()
+                    .is_some_and(|lv| lv.has_session(session_id))
+                {
+                    Some(MemberRoute {
+                        member: self.name.clone(),
+                        peer_address: kept.peer_address,
+                        advertise_url: self.read_local_capabilities().await.advertise_url,
+                    })
+                } else {
+                    None
+                };
+                return Ok(PeerRunIndexLookupResult {
+                    protocol_version: settled,
+                    lead_epoch,
+                    route,
+                });
+            }
+        }
+        let _ = self.require_confirmed_lead()?;
         let route = if let Some(run_id) = &params.run_id {
             self.lead_lookup_run(run_id).await?
         } else if let Some(session_id) = &params.session_id {
@@ -498,18 +539,70 @@ impl Peering {
 
     /// Looks up `session_id` on the Lead Daemon: first in the session directory,
     /// then locally on the Lead Daemon's `LiveView`, then probing active Group
-    /// members.
+    /// members over mTLS and caching the discovered owner.
     async fn lead_lookup_session(
         &self,
         session_id: &SessionId,
     ) -> Result<Option<MemberRoute>, CallError> {
-        if let Some(owner) = self.directory.session_owner(session_id) {
-            return self.member_route_on_lead(&owner).await;
+        if let Some(owner) = self.directory.session_owner(session_id)
+            && let Some(route) = self.member_route_on_lead(&owner).await?
+        {
+            return Ok(Some(route));
         }
         if let Some(lv) = self.current_live_view()
             && lv.has_session(session_id)
         {
             return self.member_route_on_lead(&self.name).await;
+        }
+        let Some((kept, lead_epoch)) = store::identity(&self.store)
+            .await
+            .map_err(|error| store_failed(&error))?
+        else {
+            return Ok(None);
+        };
+        let members = store::members(&self.store)
+            .await
+            .map_err(|error| store_failed(&error))?;
+        for member in members {
+            if member.name == self.name {
+                continue;
+            }
+            let probe = PeerRunIndexLookupParams {
+                protocol_version: PEER_PROTOCOL_VERSION,
+                product: self.identity.product,
+                product_version: self.identity.product_version.clone(),
+                lead_epoch,
+                member: kept.name.clone(),
+                run_id: None,
+                session_id: Some(session_id.clone()),
+            };
+            let Ok(answered) = ask_peer::<PeerRunIndexLookupResult>(
+                &kept,
+                &member.name,
+                &member.peer_address,
+                self.clock,
+                GROUP_RUN_INDEX_LOOKUP,
+                &probe,
+            )
+            .await
+            else {
+                continue;
+            };
+            if answered.lead_epoch > lead_epoch {
+                let _ = self.admit_epoch(answered.lead_epoch).await;
+            }
+            if let Some(mut found) = answered.route {
+                self.directory
+                    .register_session(session_id.clone(), member.name.clone());
+                if found.advertise_url.is_none() {
+                    found.advertise_url = self
+                        .directory
+                        .get(&member.name)
+                        .and_then(|record| record.capabilities.advertise_url);
+                }
+                found.peer_address = member.peer_address;
+                return Ok(Some(found));
+            }
         }
         Ok(None)
     }
@@ -1071,17 +1164,44 @@ impl Peering {
             {
                 return Ok(RoutedCall::Local);
             }
-            self.lookup_run_owner(run_id, false).await?
+            match self.lookup_run_owner(run_id, false).await {
+                Ok(route) => route,
+                Err(error) if error.code() == GROUP_LEAD_UNREACHABLE.name => {
+                    self.report_lead_reachable(false, Some(error.to_string()))
+                        .await;
+                    if let Some(ref req) = placement
+                        && req.group_member.is_none()
+                    {
+                        return Ok(RoutedCall::Local);
+                    }
+                    return Err(lead_unreachable_error(error.to_string()));
+                }
+                Err(error) => return Err(error),
+            }
         } else {
             None
         };
 
         // For start/resume calls with no existing remote owner, ask the Lead
-        // Daemon to place the run.
+        // Daemon to place the run. If the Lead Daemon is unreachable and no
+        // remote `group_member` was pinned, fall through to local execution so
+        // limit-free Runs still start and limit-bound Runs fail with
+        // `lead_unreachable` (ADR 0055, issue 258).
         let placed_new = target.is_none() && placement.is_some();
         if let (None, Some(mut req)) = (&target, placement) {
             req.receiving_member = self.name.clone();
-            target = Some(self.place_run(&req).await?);
+            match self.place_run(&req).await {
+                Ok(route) => target = Some(route),
+                Err(error) if error.code() == GROUP_LEAD_UNREACHABLE.name => {
+                    self.report_lead_reachable(false, Some(error.to_string()))
+                        .await;
+                    if req.group_member.is_none() {
+                        return Ok(RoutedCall::Local);
+                    }
+                    return Err(lead_unreachable_error(error.to_string()));
+                }
+                Err(error) => return Err(error),
+            }
         }
 
         let Some(route) = target else {
@@ -1204,7 +1324,7 @@ impl Peering {
         owner: String,
         peer_address: String,
         params: EventsSubscribeParams,
-    ) -> Result<mpsc::Receiver<Vec<EventEnvelope>>, CallError> {
+    ) -> Result<mpsc::Receiver<Vec<ForwardedEvent>>, CallError> {
         match self
             .open_events_peer_stream(&owner, &peer_address, &params)
             .await
@@ -1229,7 +1349,7 @@ impl Peering {
         peer_name: &str,
         peer_address: &str,
         params: &EventsSubscribeParams,
-    ) -> Result<mpsc::Receiver<Vec<EventEnvelope>>, CallError> {
+    ) -> Result<mpsc::Receiver<Vec<ForwardedEvent>>, CallError> {
         let Some((kept, lead_epoch)) = store::identity(&self.store)
             .await
             .map_err(|error| store_failed(&error))?
@@ -1291,7 +1411,7 @@ impl Peering {
                 let Some(Frame::Line(line)) = frame else {
                     break;
                 };
-                let Ok(batch) = serde_json::from_slice::<Vec<EventEnvelope>>(&line) else {
+                let Ok(batch) = serde_json::from_slice::<Vec<ForwardedEvent>>(&line) else {
                     break;
                 };
                 if tx.send(batch).await.is_err() {
@@ -1344,7 +1464,10 @@ impl Peering {
                 position: Position(position),
             },
         );
-        let Some(mut subscription) = events.subscribe(after, params.system_info).await else {
+        let Some(mut subscription) = events
+            .subscribe_for_run(after, params.run_id.clone(), params.system_info)
+            .await
+        else {
             let _ = write(
                 stream,
                 &failure_line(Some(request.id), &internal(&"event stream stopped")),
@@ -1369,17 +1492,7 @@ impl Peering {
                     None => break,
                 },
             };
-            let mut wire_batch = Vec::with_capacity(batch.len());
-            for env in batch {
-                let data = serde_json::from_str(env.data.json()).unwrap_or(serde_json::Value::Null);
-                wire_batch.push(EventEnvelope {
-                    position: env.position,
-                    event: env.event.to_owned(),
-                    data,
-                    dropped: env.dropped,
-                });
-            }
-            let Ok(mut encoded) = serde_json::to_vec(&wire_batch) else {
+            let Ok(mut encoded) = serde_json::to_vec(&batch) else {
                 break;
             };
             encoded.push(b'\n');
@@ -1723,6 +1836,24 @@ pub(super) fn live_view_from_engine(
     engine
         .live_view_handle::<LiveView>()
         .map(|lv| (*lv).clone())
+}
+
+/// Scans `plugins_dir` on a blocking thread for installed Plugin folder names.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "runs on Peering's blocking TaskOwner to read installed Plugin directories"
+)]
+fn read_installed_plugins(plugins_dir: &std::path::Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(plugins_dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    names
 }
 
 #[cfg(test)]

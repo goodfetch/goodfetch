@@ -81,7 +81,6 @@ use goodfetch_protocol::page::{RequestFailed, SERVICE_WORKER_REQUEST, ServiceWor
 use goodfetch_protocol::run::RunId;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{OnceCell, mpsc, oneshot};
 
@@ -117,18 +116,6 @@ pub struct TraceStopped {
     /// Lines written to each trace file before stopping, keyed by relative
     /// trace path (e.g. `trace/requests.jsonl`).
     pub files: BTreeMap<String, u64>,
-}
-
-/// The result of copying a Run's trace whole-or-nothing to a destination file
-/// (ADRs 0102, 0116 and 0122).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TraceCopy {
-    /// Where the copy was written.
-    pub location: PathBuf,
-    /// Its size, in bytes.
-    pub size: u64,
-    /// Its SHA-256 hex digest.
-    pub sha256: String,
 }
 
 /// What every handle of a Run's Run trace shares.
@@ -965,54 +952,6 @@ fn write_stopped_marker(run_folder: &Path, info: &TraceStopped) {
     if let Err(error) = durable::replace(&path, &bytes) {
         tracing::warn!(%error, path = %path.display(), "the Run trace stop mark could not be written");
     }
-}
-
-/// Copies the Run trace in `run_folder/trace/` whole-or-nothing to
-/// `destination` (ADRs 0102, 0116 and 0122), writing through a synced
-/// temporary file renamed into place. Blocking; call under the tasks module's
-/// blocking policy.
-///
-/// # Errors
-///
-/// When reading the trace files or writing `destination` fails.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "blocking trace copy runs under the tasks module's blocking policy"
-)]
-pub(crate) fn copy_trace_folder(run_folder: &Path, destination: &Path) -> io::Result<TraceCopy> {
-    let trace_dir = run_folder.join("trace");
-    let mut entries: BTreeMap<String, String> = BTreeMap::new();
-    if trace_dir.is_dir() {
-        for entry in std::fs::read_dir(&trace_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_file() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let content = std::fs::read_to_string(&path)?;
-                entries.insert(name, content);
-            }
-        }
-    }
-    let payload =
-        serde_json::to_vec(&serde_json::json!({ "files": entries })).map_err(io::Error::other)?;
-    if let Some(parent) = destination.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        durable::create_folder(parent)?;
-    }
-    durable::replace(destination, &payload)?;
-    let size = u64::try_from(payload.len()).unwrap_or(u64::MAX);
-    let digest = Sha256::digest(&payload);
-    let mut sha256 = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut sha256, "{byte:02x}");
-    }
-    Ok(TraceCopy {
-        location: destination.to_owned(),
-        size,
-        sha256,
-    })
 }
 
 #[cfg(test)]

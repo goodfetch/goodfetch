@@ -51,6 +51,7 @@ pub enum Location {
 
 /// Why an object-storage URL is invalid.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum LocationError {
     /// Missing bucket/container name.
     #[error("the {scheme}:// Checkpoint location `{raw}` names no bucket or container")]

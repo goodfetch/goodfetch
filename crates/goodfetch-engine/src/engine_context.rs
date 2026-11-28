@@ -27,7 +27,7 @@ use goodfetch_counted_work::CountedWork;
 use goodfetch_protocol::catalog::{Operation, Product};
 use goodfetch_protocol::connection::{Form, ProductVersion, Surface};
 use goodfetch_protocol::daemon::DaemonToken;
-use goodfetch_protocol::events::{EventEnvelope, EventsSubscribeParams};
+use goodfetch_protocol::events::EventsSubscribeParams;
 use goodfetch_protocol::group::{ErasureTarget, LeadEpoch, MemberRoute, PlacementRequest};
 use goodfetch_protocol::jsonrpc::RequestId;
 use goodfetch_protocol::live_view::LiveViewScreen;
@@ -409,9 +409,32 @@ pub(crate) struct LiveViewRelay {
 /// `daemon::serve` constructs it (avoids an `Arc` cycle back to `EngineContext`).
 pub(crate) type LiveViewSlot = Arc<Mutex<Option<Arc<dyn std::any::Any + Send + Sync>>>>;
 
+/// One peer-forwarded event whose pre-encoded JSON `data` payload is kept as a
+/// raw JSON slice so forwarding never decodes or re-encodes payloads (ADR 0140's E1).
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ForwardedEvent {
+    /// Its position in the originating engine's stream.
+    pub(crate) position: goodfetch_protocol::events::Position,
+    /// The catalog's name of the event.
+    pub(crate) event: String,
+    /// Its pre-encoded JSON payload.
+    pub(crate) data: Box<serde_json::value::RawValue>,
+    /// For a telemetry event, how many of the same kind and scope it replaced.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub(crate) dropped: u64,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's `skip_serializing_if` passes a reference"
+)]
+fn is_zero_u64(count: &u64) -> bool {
+    *count == 0
+}
+
 /// Boxed future yielding a peer-forwarded event batch receiver.
 pub(crate) type ForwardedEventsFuture =
-    Pin<Box<dyn Future<Output = Result<mpsc::Receiver<Vec<EventEnvelope>>, CallError>> + Send>>;
+    Pin<Box<dyn Future<Output = Result<mpsc::Receiver<Vec<ForwardedEvent>>, CallError>> + Send>>;
 
 /// Routes unary Client calls, event streams, Live view channels and run
 /// placement across a Daemon group (ADRs 0055, 0056, 0132, 0140 and 0149).

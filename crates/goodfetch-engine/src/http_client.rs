@@ -335,6 +335,10 @@ pub(crate) struct ConfiguredEndpoint<'a> {
     pub(crate) kind: ConfiguredKind,
     /// What the Operator policy lets it reach.
     pub(crate) policy: EndpointPolicy,
+    /// When set, the endpoint came from a Run or Recipe layer and is judged
+    /// under the `PageReachable` egress class instead of `OperatorConfigured`
+    /// (ADRs 0017 and 0043).
+    pub(crate) page_policy: Option<&'a crate::egress::Policy>,
     /// The `resolve` setting.
     pub(crate) resolve: &'a HostMapping,
     /// What its certificate may chain to beside Mozilla's roots: the
@@ -378,7 +382,14 @@ impl ConfiguredEndpoint<'_> {
     ) -> Result<Response, EndpointFailure> {
         let failed = |failure| EndpointFailure::Failed(failure);
         let url = request.uri().to_string();
-        let passed = Gate::Endpoint(self.policy)
+        let gate = match self.page_policy {
+            Some(policy) => Gate::Session {
+                policy,
+                kind: crate::egress::RequestKind::Fetch,
+            },
+            None => Gate::Endpoint(self.policy),
+        };
+        let passed = gate
             .pass(&url, async |host, port| {
                 let server = Server {
                     host,
@@ -448,6 +459,7 @@ impl ConfiguredEndpoint<'_> {
 #[derive(Clone, Debug)]
 pub(crate) struct EndpointSettings {
     policy: EndpointPolicy,
+    page_policy: Option<crate::egress::Policy>,
     resolve: HostMapping,
     trusted_cas: TrustedCas,
     client_certificates: ClientCertificates,
@@ -497,6 +509,7 @@ impl EndpointSettings {
     pub(crate) fn of(settings: &Resolved, clock: Clock, blocking: BlockingThreads) -> Self {
         Self {
             policy: EndpointPolicy::of(settings),
+            page_policy: None,
             resolve: HostMapping::of(settings),
             trusted_cas: TrustedCas::of(settings),
             client_certificates: ClientCertificates::default(),
@@ -505,6 +518,14 @@ impl EndpointSettings {
             delays: Delays::of(settings),
             max_body_size: Limits::of(settings).max_body_size,
         }
+    }
+
+    /// Switches this endpoint to the `PageReachable` egress class under
+    /// `policy`, used when the endpoint URL itself was supplied by a Run or
+    /// Recipe layer (ADRs 0017 and 0043).
+    pub(crate) fn with_page_policy(mut self, policy: crate::egress::Policy) -> Self {
+        self.page_policy = Some(policy);
+        self
     }
 
     /// Judges `url`, an endpoint's absolute URL, before any lookup, as a
@@ -557,6 +578,7 @@ impl EndpointSettings {
         let endpoint = ConfiguredEndpoint {
             kind,
             policy: self.policy,
+            page_policy: self.page_policy.as_ref(),
             resolve: &self.resolve,
             trust: &trust,
             presenting: Some(&self.client_certificates),

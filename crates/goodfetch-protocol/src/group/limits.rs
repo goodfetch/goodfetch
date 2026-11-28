@@ -525,7 +525,7 @@ pub struct RedirectConfig {
 pub struct RedirectRequest {
     /// Bearer token read from the `0600` token file named by the redirect row.
     #[schemars(extend("arrived_in" = "0.1"))]
-    pub token: String,
+    pub token: crate::daemon::DaemonToken,
     /// Action requested.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub action: RedirectAction,

@@ -20,7 +20,7 @@ use goodfetch_test_support::{TestEnv, real_time_runtime};
 use serde_json::json;
 
 use super::super::loopback::{clock_at, identity, name, now};
-use super::super::{PeerServices, Peering, ask_peer, serve};
+use super::super::{PeerServices, Peering, ask_peer};
 use super::{replicate_control_state, sync_control_state};
 use crate::control_state::{STORE_OPERATOR_POLICY, STORE_USER_CONFIGURATION};
 use crate::group::identity::KeptIdentity;
@@ -83,11 +83,7 @@ async fn start_lead_node(clock: crate::clock::Clock) -> PeerNode {
         .unwrap(),
     );
     peering.hydrate_control_state().await;
-    owner.spawn(serve(
-        listener,
-        Arc::clone(&peering),
-        owner.part("peer link"),
-    ));
+    owner.spawn(Arc::clone(&peering).serve(listener, owner.part("peer link")));
     owner.spawn(replicate_control_state(
         Arc::clone(&peering),
         owner.part("control state replication"),
@@ -188,11 +184,7 @@ async fn start_worker_node(
         .unwrap(),
     );
     peering.hydrate_control_state().await;
-    owner.spawn(serve(
-        listener,
-        Arc::clone(&peering),
-        owner.part("peer link"),
-    ));
+    owner.spawn(Arc::clone(&peering).serve(listener, owner.part("peer link")));
     owner.spawn(sync_control_state(
         Arc::clone(&peering),
         owner.part("control state sync"),

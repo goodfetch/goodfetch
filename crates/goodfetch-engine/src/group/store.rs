@@ -55,6 +55,7 @@ const TABLES: &[&str] = &[
     "members",
     "certificates",
     "replicated_stores",
+    "pending_erasures",
 ];
 
 /// The statements that make them.
@@ -102,6 +103,11 @@ const STATEMENTS: &[&str] = &[
         store TEXT PRIMARY KEY,
         version INTEGER NOT NULL,
         content TEXT
+    ) STRICT",
+    "CREATE TABLE IF NOT EXISTS pending_erasures (
+        member TEXT NOT NULL,
+        target TEXT NOT NULL,
+        PRIMARY KEY (member, target)
     ) STRICT",
 ];
 
@@ -788,6 +794,86 @@ pub(crate) async fn save_replicated_store(
                     snapshot.content,
                 ])?;
             Ok(changed > 0)
+        })
+        .await
+}
+
+/// Loads all durable pending erasures awaiting acknowledgement from offline
+/// Group members (ADR 0055).
+///
+/// # Errors
+///
+/// The store's, or a row that cannot be decoded.
+pub(crate) async fn load_pending_erasures(
+    store: &UserStore,
+) -> Result<Vec<(String, goodfetch_protocol::group::ErasureTarget)>, UserStoreError> {
+    store
+        .read(Vec::new(), |connection| {
+            connection
+                .prepare_cached(
+                    "SELECT member, target FROM pending_erasures ORDER BY member, target",
+                )?
+                .query_map([], |row| {
+                    let member: String = row.get(0)?;
+                    let raw: String = row.get(1)?;
+                    let target = serde_json::from_str(&raw).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(1, Type::Text, Box::new(error))
+                    })?;
+                    Ok((member, target))
+                })?
+                .collect()
+        })
+        .await
+}
+
+/// Durably records a pending erasure for `member` so it survives Lead Daemon
+/// restarts until acknowledged.
+///
+/// # Errors
+///
+/// The store's.
+pub(crate) async fn record_pending_erasure(
+    store: &UserStore,
+    member: String,
+    target: goodfetch_protocol::group::ErasureTarget,
+) -> Result<(), UserStoreError> {
+    let raw = serde_json::to_string(&target).map_err(|error| UserStoreError::Sqlite {
+        path: std::path::PathBuf::from("group-store.sqlite"),
+        message: error.to_string(),
+    })?;
+    store
+        .write(move |connection| {
+            connection
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO pending_erasures (member, target) VALUES (?1, ?2)",
+                )?
+                .execute(params![member, raw])?;
+            Ok(())
+        })
+        .await
+}
+
+/// Removes an acknowledged (or departed-member) pending erasure from the group
+/// store.
+///
+/// # Errors
+///
+/// The store's.
+pub(crate) async fn remove_pending_erasure(
+    store: &UserStore,
+    member: String,
+    target: goodfetch_protocol::group::ErasureTarget,
+) -> Result<(), UserStoreError> {
+    let raw = serde_json::to_string(&target).map_err(|error| UserStoreError::Sqlite {
+        path: std::path::PathBuf::from("group-store.sqlite"),
+        message: error.to_string(),
+    })?;
+    store
+        .write(move |connection| {
+            connection
+                .prepare_cached("DELETE FROM pending_erasures WHERE member = ?1 AND target = ?2")?
+                .execute(params![member, raw])?;
+            Ok(())
         })
         .await
 }

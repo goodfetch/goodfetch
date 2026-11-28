@@ -92,6 +92,8 @@ const ACCEPT_PAUSE: Duration = Duration::from_secs(1);
 /// all services; isolated loopback unit tests may leave unused ones empty).
 #[derive(Clone)]
 pub(super) struct PeerServices {
+    /// Engine services (settings, Run index, endpoint refusals, ledger, cache).
+    pub(super) engine: Option<EngineContext>,
     pub(super) settings: Option<Settings>,
     pub(super) run_index: Option<RunIndex>,
     pub(super) refusals: Option<Refusals>,
@@ -119,6 +121,7 @@ pub(super) struct PeerServices {
 impl Default for PeerServices {
     fn default() -> Self {
         Self {
+            engine: None,
             settings: None,
             run_index: None,
             refusals: None,
@@ -143,6 +146,7 @@ impl Default for PeerServices {
 
 fn peer_services_from_engine(engine: &EngineContext) -> PeerServices {
     PeerServices {
+        engine: Some(engine.clone()),
         settings: Some(engine.settings().clone()),
         run_index: Some(engine.run_index().clone()),
         refusals: Some(engine.refusals().clone()),
@@ -644,11 +648,6 @@ impl crate::engine_context::GroupPeer for GroupPeerImpl {
     }
 }
 
-#[cfg(test)]
-async fn serve(listener: PeerListener, peering: Arc<Peering>, owner: TaskOwner) {
-    peering.serve(listener, owner).await;
-}
-
 impl Peering {
     /// Accepts links on `listener` until `owner` stops, answering each in
     /// a task of its own: at most [`OPEN_AT_MOST`] at once.
@@ -1006,7 +1005,7 @@ impl Peering {
                     self.fence_if_higher(persisted);
                 }
                 Err(details) => {
-                    *epochs = LeadEpochs::new(details.highest_lead_epoch);
+                    *epochs = LeadEpochs::for_member(self.name.clone(), details.highest_lead_epoch);
                     self.fence_if_higher(details.highest_lead_epoch);
                     return Err(stale(&details));
                 }
@@ -1173,12 +1172,15 @@ impl Peering {
                     if after > before {
                         match store::admit_epoch(&self.store, after).await {
                             Ok(Ok(persisted)) => {
-                                *epochs = LeadEpochs::new(persisted);
+                                *epochs = LeadEpochs::for_member(self.name.clone(), persisted);
                                 self.fence_if_higher(persisted);
                                 answer
                             }
                             Ok(Err(details)) => {
-                                *epochs = LeadEpochs::new(details.highest_lead_epoch);
+                                *epochs = LeadEpochs::for_member(
+                                    self.name.clone(),
+                                    details.highest_lead_epoch,
+                                );
                                 self.fence_if_higher(details.highest_lead_epoch);
                                 Answer {
                                     reply: Some(failure_line(None, &stale(&details))),

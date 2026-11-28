@@ -836,16 +836,26 @@ fn parse_tz_offset(rest: &str) -> Option<i64> {
     Some(sign * (hours * 3_600 + mins * 60))
 }
 
-/// Days since 1970-01-01 (Howard Hinnant's civil calendar algorithm).
-fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
-    let y = year - i64::from(month <= 2);
+/// Days since 1970-01-01 (Howard Hinnant's civil calendar algorithm), rejecting
+/// years outside `1970..=9999` and invalid month/day pairs.
+pub(crate) fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || day == 0 {
+        return None;
+    }
+    if day > days_in_month(year, month) {
+        return None;
+    }
+    let y = year.checked_sub(i64::from(month <= 2))?;
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
     let m = i64::from(month);
     let d = i64::from(day);
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
+    let days = era
+        .checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)?;
     (days >= 0).then_some(days)
 }
 

@@ -524,4 +524,29 @@ fn discovers_websub_hub_header_before_document_link() {
     );
 }
 
+#[test]
+fn extreme_pub_date_years_return_none_without_overflow_panic() {
+    for year in [
+        "-9223372036854775808",
+        "9223372036854775807",
+        "99999999999999999",
+        "0",
+        "1969",
+        "10000",
+    ] {
+        let xml = format!(
+            r#"<?xml version="1.0"?><rss version="2.0"><channel><item>
+                <link>https://news.example/p</link>
+                <pubDate>01 Jan {year} 00:00:00 GMT</pubDate>
+            </item></channel></rss>"#
+        );
+        let doc = parse(xml.as_bytes()).expect("rss parses without panicking");
+        assert_eq!(doc.entries.len(), 1);
+        assert_eq!(
+            doc.entries[0].updated_at, None,
+            "out-of-range year `{year}` must yield None"
+        );
+    }
+}
+
 goodfetch_test_support::fuzz_replay!(crate::syndication::fuzz_syndication, "fuzz/syndication");

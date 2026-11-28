@@ -14,6 +14,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use goodfetch_engine::run_state::RunStateOptions;
@@ -4211,18 +4212,21 @@ fn websub_refuses_without_listener_warns_on_auto_and_brings_source_forward_on_pu
                 goodfetch_engine::websub::handle_post_delivery(registry, sub_id, None, b"<feed/>");
             assert_eq!(unsigned, 400);
 
-            // Bad signature -> ignored + 2xx + warning.
-            let bad = goodfetch_engine::websub::handle_post_delivery(
-                registry,
-                sub_id,
-                Some("sha256=deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
-                b"<feed/>",
-            );
-            assert!((200..300).contains(&bad));
+            // Bad signature -> ignored + 2xx + deduplicated warning (sending twice warns once).
+            for _ in 0..2 {
+                let bad = goodfetch_engine::websub::handle_post_delivery(
+                    registry,
+                    sub_id,
+                    Some("sha256=deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+                    b"<feed/>",
+                );
+                assert!((200..300).contains(&bad));
+            }
 
             // Valid signed push -> brings source's next read forward before its 24h interval!
             let payload = b"<feed>stub</feed>";
             let sig = goodfetch_engine::websub::sign_sha256(secret, payload);
+            let before_push = tokio::time::Instant::now();
             let good = goodfetch_engine::websub::handle_post_delivery(
                 registry,
                 sub_id,
@@ -4231,7 +4235,8 @@ fn websub_refuses_without_listener_warns_on_auto_and_brings_source_forward_on_pu
             );
             assert!((200..300).contains(&good));
 
-            // Advance 1 second (far less than 24h) and verify the feed is re-read and `/a2` fetched!
+            // Advance 1 second (far less than 24h) and verify the feed is re-read immediately
+            // without virtual time auto-advancing to the 24h revisit due time (D2).
             advance(Duration::from_secs(1)).await;
             let _ = progress_matching(
                 client,
@@ -4240,6 +4245,11 @@ fn websub_refuses_without_listener_warns_on_auto_and_brings_source_forward_on_pu
                 &mut handler,
             )
             .await;
+            assert!(
+                before_push.elapsed() < Duration::from_secs(60),
+                "verified WebSub push must wake idle crawl promptly, not after 24h: {:?}",
+                before_push.elapsed()
+            );
 
             let _ = client
                 .call("run.finish", json!({ "run_id": "websub-live" }), &mut handler)
@@ -4261,9 +4271,13 @@ fn websub_refuses_without_listener_warns_on_auto_and_brings_source_forward_on_pu
         warnings.iter().any(|w| w["code"] == "websub_private_hub"),
         "expected websub_private_hub warning: {warnings:?}"
     );
-    assert!(
-        warnings.iter().any(|w| w["code"] == "websub_bad_signature"),
-        "expected websub_bad_signature warning: {warnings:?}"
+    assert_eq!(
+        warnings
+            .iter()
+            .filter(|w| w["code"] == "websub_bad_signature")
+            .count(),
+        1,
+        "repeated invalid signatures must be deduplicated into one warning: {warnings:?}"
     );
 }
 
@@ -4411,7 +4425,9 @@ fn continuous_crawl_reprobes_sinks_following_on_sink_failure() {
                 "Run must still be running before 24h reprobe: {mid}"
             );
 
-            // At 24h, the reprobe fires, fails, and stops the Run under `on_sink_failure: stop`.
+            // At 24h, the reprobe fires, fails, and stops the Run promptly under
+            // `on_sink_failure: stop` without waiting for the 48h revisit interval (D2).
+            let before_reprobe = tokio::time::Instant::now();
             advance(Duration::from_hours(12) + Duration::from_secs(1)).await;
             let stop_report = client
                 .call(
@@ -4420,6 +4436,11 @@ fn continuous_crawl_reprobes_sinks_following_on_sink_failure() {
                     &mut handler,
                 )
                 .await;
+            assert!(
+                before_reprobe.elapsed() < Duration::from_hours(13),
+                "failing reprobe must wake idle crawl at 24h, not 48h revisit: {:?}",
+                before_reprobe.elapsed()
+            );
 
             // 3. Custom `sink.reprobe_interval` + `crawl.on_sink_failure: "continue"` (default).
             let started2 = client
@@ -4547,5 +4568,862 @@ fn continuous_crawl_reprobes_sinks_following_on_sink_failure() {
     assert_eq!(
         continue_final["result"]["lifecycle"], "finished",
         "continue run finishes cleanly when asked: {continue_final}"
+    );
+}
+
+/// Regression for D1: `goodfetch-sink` registers each Sink on `sink_acknowledgements`
+/// and advances its watermark in `persist_state`, so `crawl.continuous.retention`
+/// prunes Records acknowledged by every Sink while never pruning Records behind an
+/// unacknowledged/failed Sink.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end retention test with two live SQLite Sinks"
+)]
+fn continuous_retention_prunes_only_sink_acknowledged_records() {
+    let env = TestEnv::new();
+    let fast_db = env.folder().join("retention-fast.sqlite");
+    let slow_db = env.folder().join("retention-slow.sqlite");
+    let fast_db_str = fast_db.to_string_lossy().into_owned();
+    let slow_db_str = slow_db.to_string_lossy().into_owned();
+
+    let site = std::sync::Arc::new(ScriptedSite {
+        recorded: std::sync::Mutex::new(Vec::new()),
+        respond: Box::new(|hop| {
+            if hop.url.path() == "/robots.txt" {
+                return (
+                    200,
+                    vec![("content-type".to_owned(), "text/plain".to_owned())],
+                    String::new(),
+                );
+            }
+            (
+                200,
+                vec![("content-type".to_owned(), "text/html".to_owned())],
+                format!("<html><body>{}</body></html>", hop.url.path()),
+            )
+        }),
+    });
+    let engine = engine_with_site(site);
+    let run_id = "retention-live-sinks";
+
+    super::crawl_on(
+        &engine,
+        || super::Dependencies {
+            environment: [
+                (
+                    std::ffi::OsString::from("RET_FAST_DB"),
+                    std::ffi::OsString::from(&fast_db_str),
+                ),
+                (
+                    std::ffi::OsString::from("RET_SLOW_DB"),
+                    std::ffi::OsString::from(&slow_db_str),
+                ),
+            ]
+            .into(),
+            ..dependencies(&env, RunStateOptions::default())
+        },
+        async |client| {
+            let mut handler = |params: &Value| {
+                let url = params["crawl_request"]["url"].as_str().unwrap_or("");
+                Reply::Records(vec![json!({ "url": url })])
+            };
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": run_id,
+                        "seeds": [{ "url": "https://ret.test/p1", "label": "page" }],
+                        "datasets": [{ "name": "pages" }],
+                        "labels": {
+                            "page": { "settings": { "revisit": { "policy": { "kind": "never" } } } }
+                        },
+                        "settings": {
+                            "crawl": {
+                                "continuous": { "enabled": true, "retention": 10_000 },
+                                "on_sink_failure": "continue"
+                            },
+                            "sinks": {
+                                "fast": {
+                                    "type": "sqlite",
+                                    "datasets": ["pages"],
+                                    "destination": "env:RET_FAST_DB"
+                                },
+                                "slow": {
+                                    "type": "sqlite",
+                                    "datasets": ["pages"],
+                                    "destination": "env:RET_SLOW_DB"
+                                }
+                            }
+                        }
+                    }),
+                    &mut handler,
+                )
+                .await;
+            assert!(started["result"].is_object(), "start failed: {started}");
+            let _ =
+                progress_matching(client, run_id, |p| p["idle"] == json!(true), &mut handler).await;
+
+            // Give both Sinks a brief tick to acknowledge record #1.
+            for _ in 0..40 {
+                tokio::task::yield_now().await;
+                advance(Duration::from_millis(25)).await;
+                let conn = super::run_file(&env, run_id);
+                let min_ack: Option<i64> = conn
+                    .query_row(
+                        "SELECT min(acknowledged_number) FROM sink_acknowledgements WHERE dataset = 'pages'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .ok()
+                    .flatten();
+                let count: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM sink_acknowledgements WHERE dataset = 'pages'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap_or(0);
+                if count == 2 && min_ack == Some(1) {
+                    break;
+                }
+            }
+
+            // Break `slow` Sink so it fails before acknowledging record #2.
+            {
+                let conn = rusqlite::Connection::open(&slow_db).unwrap();
+                conn.execute_batch(
+                    "DROP TABLE records; CREATE TABLE records (broken INTEGER NOT NULL);",
+                )
+                .unwrap();
+            }
+
+            // Add seed #2 -> record #2 committed; `fast` acknowledges #2, `slow` stays at #1.
+            let added = client
+                .call(
+                    "run.add_seed",
+                    json!({ "run_id": run_id, "seed": { "url": "https://ret.test/p2", "label": "page" } }),
+                    &mut handler,
+                )
+                .await;
+            assert!(added["result"].is_object(), "add_seed failed: {added}");
+            let _ = progress_matching(
+                client,
+                run_id,
+                |p| p["idle"] == json!(true) && p["requests"]["succeeded"] == json!(2),
+                &mut handler,
+            )
+            .await;
+
+            // Advance past 10s retention so periodic maintenance prunes acknowledged records.
+            advance(Duration::from_secs(12)).await;
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+                advance(Duration::from_millis(50)).await;
+                let conn = super::run_file(&env, run_id);
+                let remaining: Vec<i64> = conn
+                    .prepare("SELECT number FROM records WHERE dataset = 'pages' ORDER BY number")
+                    .unwrap()
+                    .query_map([], |row| row.get(0))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect();
+                if remaining == vec![2] {
+                    break;
+                }
+            }
+
+            let conn = super::run_file(&env, run_id);
+            let remaining: Vec<i64> = conn
+                .prepare("SELECT number FROM records WHERE dataset = 'pages' ORDER BY number")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert_eq!(
+                remaining,
+                vec![2],
+                "record #1 (acknowledged by both Sinks) must be pruned, record #2 (unacknowledged by slow) must remain"
+            );
+
+            let _ = client
+                .call("run.finish", json!({ "run_id": run_id }), &mut handler)
+                .await;
+            let _ = client
+                .call("run.report", json!({ "run_id": run_id }), &mut handler)
+                .await;
+        },
+    );
+}
+
+/// Regression for D3: a standing syndication source failing a re-read backs off
+/// by `revisit.on_error` instead of tight-looping, and page revisits ending
+/// `skipped` or `blocked` clear their schedule instead of re-enqueueing forever.
+#[test]
+fn continuous_revisit_skipped_blocked_and_failing_source_do_not_tight_loop() {
+    let env = TestEnv::new();
+    let feed_fetches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let feed_fetches_http = std::sync::Arc::clone(&feed_fetches);
+    let page_fetches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let page_fetches_http = std::sync::Arc::clone(&page_fetches);
+    let block_fetches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let block_fetches_http = std::sync::Arc::clone(&block_fetches);
+
+    let site = std::sync::Arc::new(ScriptedSite {
+        recorded: std::sync::Mutex::new(Vec::new()),
+        respond: Box::new(move |hop| {
+            let path = hop.url.path();
+            if path == "/robots.txt" {
+                return (
+                    200,
+                    vec![("content-type".to_owned(), "text/plain".to_owned())],
+                    String::new(),
+                );
+            }
+            if path == "/feed.xml" {
+                let n = feed_fetches_http.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    return (
+                        200,
+                        vec![("content-type".to_owned(), "application/rss+xml".to_owned())],
+                        r#"<?xml version="1.0"?><rss version="2.0"><channel><item><link>https://d3.test/p-skip</link></item><item><link>https://d3.test/p-block</link></item></channel></rss>"#.to_owned(),
+                    );
+                }
+                return (
+                    500,
+                    vec![("content-type".to_owned(), "text/plain".to_owned())],
+                    "upstream error".to_owned(),
+                );
+            }
+            if path == "/p-skip" {
+                let n = page_fetches_http.fetch_add(1, Ordering::SeqCst) + 1;
+                return (
+                    200,
+                    vec![("content-type".to_owned(), "text/html".to_owned())],
+                    format!("<html><body>skip-v{n}</body></html>"),
+                );
+            }
+            let n = block_fetches_http.fetch_add(1, Ordering::SeqCst) + 1;
+            (
+                200,
+                vec![("content-type".to_owned(), "text/html".to_owned())],
+                format!("<html><body>block-v{n}</body></html>"),
+            )
+        }),
+    });
+    let engine = engine_with_site(site);
+    let run_id = "d3-no-tight-loop";
+
+    super::crawl_on(
+        &engine,
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let skip_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let block_seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut handler = |params: &Value| {
+                let url = params["crawl_request"]["url"].as_str().unwrap_or("");
+                if url.ends_with("/p-skip") {
+                    if skip_seen.fetch_add(1, Ordering::SeqCst) >= 1 {
+                        return Reply::Skips("skip on revisit");
+                    }
+                } else if url.ends_with("/p-block")
+                    && block_seen.fetch_add(1, Ordering::SeqCst) >= 1
+                {
+                    return Reply::Blocked("captcha");
+                }
+                Reply::Records(vec![json!({ "url": url })])
+            };
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": run_id,
+                        "seeds": [
+                            { "syndication": "https://d3.test/feed.xml", "rules": [{ "pattern": "**", "label": "page" }] }
+                        ],
+                        "datasets": [{ "name": "pages" }],
+                        "labels": {
+                            "page": {
+                                "settings": {
+                                    "revisit": {
+                                        "policy": { "kind": "every", "interval": 60_000 },
+                                        "change_check": "none"
+                                    }
+                                }
+                            }
+                        },
+                        "settings": {
+                            "crawl": {
+                                "continuous": { "enabled": true },
+                                "retry": { "max": 0 },
+                                "syndication": { "revisit": { "kind": "every", "interval": 60_000 } }
+                            },
+                            "revisit": { "on_error": 120_000 }
+                        }
+                    }),
+                    &mut handler,
+                )
+                .await;
+            assert!(started["result"].is_object(), "start failed: {started}");
+            let _ = progress_matching(
+                client,
+                run_id,
+                |p| p["idle"] == json!(true) && p["requests"]["succeeded"] == json!(2),
+                &mut handler,
+            )
+            .await;
+
+            // Advance 61s so feed re-reads (500) and both pages revisit (skip & block).
+            advance(Duration::from_secs(61)).await;
+            let _ = progress_matching(
+                client,
+                run_id,
+                |p| p["idle"] == json!(true) && feed_fetches.load(Ordering::SeqCst) >= 2,
+                &mut handler,
+            )
+            .await;
+
+            // Advance 10s (well under 120s revisit.on_error): nothing may tight-loop.
+            advance(Duration::from_secs(10)).await;
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            let _ = client
+                .call("run.finish", json!({ "run_id": run_id }), &mut handler)
+                .await;
+            let _ = client
+                .call("run.report", json!({ "run_id": run_id }), &mut handler)
+                .await;
+        },
+    );
+
+    assert_eq!(
+        feed_fetches.load(Ordering::SeqCst),
+        2,
+        "failing standing source must back off by revisit.on_error instead of tight-looping"
+    );
+    assert_eq!(
+        page_fetches.load(Ordering::SeqCst),
+        2,
+        "skipped revisit must clear next_visit_at instead of tight-looping"
+    );
+    assert_eq!(
+        block_fetches.load(Ordering::SeqCst),
+        2,
+        "blocked revisit must clear next_visit_at instead of tight-looping"
+    );
+}
+
+/// Regression for D5, D9.2, and D15: under `run_state.memory.budget: 0` (spilled),
+/// a verified WebSub push still brings a source forward from SQLite, a verified
+/// subscription multiplies the source's poll interval by `poll_factor` (12x),
+/// the idle crawl wakes before expiry to send a renewal POST, and an unrenewed
+/// lapsed lease emits `websub_lease_lapsed` and restores normal polling.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end WebSub spilled push, 12x poll_factor, renewal, and lapsed lease scenario"
+)]
+fn websub_poll_factor_renewal_lapsed_lease_and_spilled_push() {
+    let env = TestEnv::new();
+    let feed_fetches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let feed_fetches_http = std::sync::Arc::clone(&feed_fetches);
+    let hub_posts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let hub_posts_http = std::sync::Arc::clone(&hub_posts);
+
+    let site = std::sync::Arc::new(ScriptedSite {
+        recorded: std::sync::Mutex::new(Vec::new()),
+        respond: Box::new(move |hop| {
+            let url = hop.url.as_str();
+            if hop.url.path() == "/robots.txt" {
+                return (
+                    200,
+                    vec![("content-type".to_owned(), "text/plain".to_owned())],
+                    String::new(),
+                );
+            }
+            if url == "https://hub.example/push" {
+                let body = hop
+                    .body
+                    .as_deref()
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .unwrap_or_default();
+                hub_posts_http.lock().unwrap().push(body);
+                return (202, vec![], String::new());
+            }
+            if url == "https://ws-spilled.test/feed.xml" {
+                let n = feed_fetches_http.fetch_add(1, Ordering::SeqCst) + 1;
+                return (
+                    200,
+                    vec![
+                        ("content-type".to_owned(), "application/rss+xml".to_owned()),
+                        (
+                            "link".to_owned(),
+                            r#"<https://hub.example/push>; rel="hub""#.to_owned(),
+                        ),
+                    ],
+                    format!(
+                        r#"<?xml version="1.0"?><rss version="2.0"><channel><item><link>https://ws-spilled.test/a{n}</link></item></channel></rss>"#
+                    ),
+                );
+            }
+            (
+                200,
+                vec![("content-type".to_owned(), "text/html".to_owned())],
+                format!("<html><body>{url}</body></html>"),
+            )
+        }),
+    });
+    let engine = engine_with_site(site);
+    let run_id = "websub-spilled-lifecycle";
+    let (report, post_count, interval_verified, interval_after_lapse) = super::crawl_on(
+        &engine,
+        || {
+            let deps = dependencies(&env, RunStateOptions::default());
+            let files = goodfetch_engine::settings::SettingsFiles::of(
+                &deps.home,
+                &goodfetch_protocol::connection::ProductVersion::parse("1.4.0").unwrap(),
+            );
+            let mut cfg_text =
+                std::fs::read_to_string(files.user_configuration()).unwrap_or_default();
+            cfg_text
+                .push_str("\n[settings.http_listener]\npublic_url = \"https://crawler.example\"\n");
+            std::fs::write(files.user_configuration(), cfg_text).unwrap();
+            deps
+        },
+        async |client| {
+            let mut handler = |_: &Value| Reply::Records(vec![]);
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": run_id,
+                        "seeds": [
+                            { "syndication": "https://ws-spilled.test/feed.xml", "rules": [{ "pattern": "**", "label": "page" }] }
+                        ],
+                        "labels": {
+                            "page": { "settings": { "revisit": { "policy": { "kind": "never" } } } }
+                        },
+                        "settings": {
+                            "run_state": { "memory": { "budget": 0 } },
+                            "crawl": {
+                                "continuous": { "enabled": true },
+                                "syndication": {
+                                    "revisit": { "kind": "every", "interval": 60_000 },
+                                    "websub": { "mode": "on", "poll_factor": 12 }
+                                }
+                            }
+                        }
+                    }),
+                    &mut handler,
+                )
+                .await;
+            assert!(started["result"].is_object(), "{started}");
+            let _ = progress_matching(
+                client,
+                run_id,
+                |p| p["idle"] == json!(true),
+                &mut handler,
+            )
+            .await;
+            advance(Duration::from_millis(50)).await;
+            let first_form = hub_posts.lock().unwrap()[0].clone();
+            let form = goodfetch_engine::websub::parse_form_urlencoded(first_form.as_bytes());
+            let sub_id = form
+                .get("hub.callback")
+                .unwrap()
+                .strip_prefix("https://crawler.example/v1/websub/")
+                .unwrap();
+            let secret = form.get("hub.secret").unwrap();
+
+            // Verify with a short 300s lease.
+            let registry = engine.websub();
+            let verify_q = format!(
+                "hub.mode=subscribe&hub.topic={}&hub.challenge=tok-spilled&hub.lease_seconds=300",
+                goodfetch_engine::websub::encode_query_value("https://ws-spilled.test/feed.xml")
+            );
+            let (status, body) =
+                goodfetch_engine::websub::handle_get_challenge(registry, sub_id, &verify_q);
+            assert_eq!((status, body.as_str()), (200, "tok-spilled"));
+            advance(Duration::from_millis(50)).await;
+
+            // Spilled-mode push (D9.2): brings source forward from SQLite even with budget = 0!
+            let payload = b"<feed>push</feed>";
+            let sig = goodfetch_engine::websub::sign_sha256(secret, payload);
+            let before_push = tokio::time::Instant::now();
+            assert!((200..300).contains(&goodfetch_engine::websub::handle_post_delivery(
+                registry,
+                sub_id,
+                Some(&sig),
+                payload,
+            )));
+            advance(Duration::from_secs(1)).await;
+            let _ = progress_matching(
+                client,
+                run_id,
+                |p| p["idle"] == json!(true) && feed_fetches.load(Ordering::SeqCst) >= 2,
+                &mut handler,
+            )
+            .await;
+            assert!(
+                before_push.elapsed() < Duration::from_secs(30),
+                "spilled-mode push must wake immediately: {:?}",
+                before_push.elapsed()
+            );
+
+            // Check 12x poll_factor applied on verified feed read #2 (60s * 12 = 720s).
+            let interval_verified: i64 = {
+                let conn = super::run_file(&env, run_id);
+                conn.query_row(
+                    "SELECT interval_ms FROM revisits WHERE identity = 'https://ws-spilled.test/feed.xml'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            };
+
+            // Advance 250s (within renewal lead of 300s lease, well before 720s poll):
+            // idle crawl wakes and sends a renewal POST to the hub!
+            advance(Duration::from_secs(250)).await;
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+                if hub_posts.lock().unwrap().len() >= 2 {
+                    break;
+                }
+                advance(Duration::from_millis(50)).await;
+            }
+            let post_count = hub_posts.lock().unwrap().len();
+
+            // Do not verify renewal -> advance 60s past 300s lease expiry:
+            // idle crawl detects lapse, emits `websub_lease_lapsed`, and clears `verified`.
+            advance(Duration::from_secs(60)).await;
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+                advance(Duration::from_millis(50)).await;
+            }
+
+            // Advance to next feed read (420s left of the 720s interval) -> after lapse,
+            // feed read #3 schedules normal 60s interval (not 12x 720s!).
+            advance(Duration::from_secs(430)).await;
+            let _ = progress_matching(
+                client,
+                run_id,
+                |p| p["idle"] == json!(true) && feed_fetches.load(Ordering::SeqCst) >= 3,
+                &mut handler,
+            )
+            .await;
+            let interval_after_lapse: i64 = {
+                let conn = super::run_file(&env, run_id);
+                conn.query_row(
+                    "SELECT interval_ms FROM revisits WHERE identity = 'https://ws-spilled.test/feed.xml'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            };
+
+            let _ = client
+                .call("run.finish", json!({ "run_id": run_id }), &mut handler)
+                .await;
+            let report = client
+                .call("run.report", json!({ "run_id": run_id }), &mut handler)
+                .await;
+            (report, post_count, interval_verified, interval_after_lapse)
+        },
+    )
+    .0;
+
+    assert!(
+        post_count >= 2,
+        "idle crawl must wake before lease expiry and send renewal POST (saw {post_count})"
+    );
+    assert_eq!(
+        interval_verified, 720_000,
+        "verified WebSub subscription must slow poll interval by 12x (60s -> 720s)"
+    );
+    assert_eq!(
+        interval_after_lapse, 60_000,
+        "lapsed WebSub lease must restore normal 60s polling interval"
+    );
+    let warnings = report["result"]["warnings"].as_array().expect("warnings");
+    assert!(
+        warnings.iter().any(|w| w["code"] == "websub_lease_lapsed"),
+        "expected websub_lease_lapsed warning after lease expiry: {warnings:?}"
+    );
+}
+
+/// Regression for D8 & D10:
+/// - Under `run_state.memory.budget: 0`, revisiting `unchanged` and `failed` URLs
+///   keeps in-memory `Tally` (`run.report_so_far`) identical to SQLite `run.report`.
+/// - When `write_source` forgets a stale identity under `crawl.continuous.forget_after`,
+///   its old `work_item` is evicted from `RevisitTracker` and never revisited alongside
+///   the newly admitted `work_item`.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies spilled Tally accuracy (D8) and write_source forget eviction (D10)"
+)]
+fn spilled_revisit_tally_and_source_forget_evict_revisits() {
+    let env = TestEnv::new();
+    let unchanged_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let unchanged_http = std::sync::Arc::clone(&unchanged_hits);
+    let fail_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let fail_http = std::sync::Arc::clone(&fail_hits);
+    let d10_page_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let d10_page_http = std::sync::Arc::clone(&d10_page_hits);
+
+    let site = std::sync::Arc::new(ScriptedSite {
+        recorded: std::sync::Mutex::new(Vec::new()),
+        respond: Box::new(move |hop| {
+            let path = hop.url.path();
+            if path == "/robots.txt" {
+                return (
+                    200,
+                    vec![("content-type".to_owned(), "text/plain".to_owned())],
+                    String::new(),
+                );
+            }
+            match path {
+                "/unchanged" => {
+                    let n = unchanged_http.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n >= 2 {
+                        return (304, vec![], String::new());
+                    }
+                    (
+                        200,
+                        vec![
+                            ("content-type".to_owned(), "text/html".to_owned()),
+                            ("etag".to_owned(), "\"v1\"".to_owned()),
+                        ],
+                        "<html><body>same</body></html>".to_owned(),
+                    )
+                }
+                "/flaky" => {
+                    let n = fail_http.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 2 {
+                        return (500, vec![], "boom".to_owned());
+                    }
+                    (
+                        200,
+                        vec![("content-type".to_owned(), "text/html".to_owned())],
+                        format!("<html><body>ok-v{n}</body></html>"),
+                    )
+                }
+                "/d10-feed.xml" => (
+                    200,
+                    vec![("content-type".to_owned(), "application/rss+xml".to_owned())],
+                    r#"<?xml version="1.0"?><rss version="2.0"><channel><item><link>https://d8d10.test/story</link></item></channel></rss>"#.to_owned(),
+                ),
+                "/story" => {
+                    let n = d10_page_http.fetch_add(1, Ordering::SeqCst) + 1;
+                    (
+                        200,
+                        vec![("content-type".to_owned(), "text/html".to_owned())],
+                        format!("<html><body>story-{n}</body></html>"),
+                    )
+                }
+                _ => (404, vec![], String::new()),
+            }
+        }),
+    });
+    let engine = engine_with_site(site);
+
+    let (so_far, final_report, d10_revisit_rows) = super::crawl_on(
+        &engine,
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            let mut handler = |_: &Value| Reply::Records(vec![]);
+
+            // Part 1 (D8): spilled revisits of `unchanged` and `failed` URLs.
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "d8-spilled-tally",
+                        "seeds": [
+                            { "url": "https://d8d10.test/unchanged", "label": "page" },
+                            { "url": "https://d8d10.test/flaky", "label": "page" }
+                        ],
+                        "labels": {
+                            "page": {
+                                "settings": {
+                                    "revisit": {
+                                        "policy": { "kind": "every", "interval": 30_000 },
+                                        "on_error": 30_000
+                                    }
+                                }
+                            }
+                        },
+                        "settings": {
+                            "run_state": { "memory": { "budget": 0 } },
+                            "crawl": { "continuous": { "enabled": true }, "retry": { "max": 0 } }
+                        }
+                    }),
+                    &mut handler,
+                )
+                .await;
+            assert!(started["result"].is_object(), "{started}");
+            let _ = progress_matching(
+                client,
+                "d8-spilled-tally",
+                |p| p["idle"] == json!(true) && p["requests"]["succeeded"] == json!(2),
+                &mut handler,
+            )
+            .await;
+
+            // Round 2 (30s): /unchanged -> 304 (unchanged), /flaky -> 500 (failed).
+            advance(Duration::from_secs(31)).await;
+            let _ = progress_matching(
+                client,
+                "d8-spilled-tally",
+                |p| p["idle"] == json!(true) && unchanged_hits.load(Ordering::SeqCst) >= 2 && fail_hits.load(Ordering::SeqCst) >= 2,
+                &mut handler,
+            )
+            .await;
+
+            // Round 3 (60s): /unchanged -> 304 (reopens Unchanged!), /flaky -> 200 (reopens Failed!).
+            advance(Duration::from_secs(31)).await;
+            let _ = progress_matching(
+                client,
+                "d8-spilled-tally",
+                |p| p["idle"] == json!(true) && unchanged_hits.load(Ordering::SeqCst) >= 3 && fail_hits.load(Ordering::SeqCst) >= 3,
+                &mut handler,
+            )
+            .await;
+
+            let so_far = client
+                .call(
+                    "run.report_so_far",
+                    json!({ "run_id": "d8-spilled-tally" }),
+                    &mut handler,
+                )
+                .await;
+            let _ = client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "d8-spilled-tally" }),
+                    &mut handler,
+                )
+                .await;
+            let final_report = client
+                .call(
+                    "run.report",
+                    json!({ "run_id": "d8-spilled-tally" }),
+                    &mut handler,
+                )
+                .await;
+
+            // Part 2 (D10): standing feed triggers `forget_stale` in `write_source`.
+            let started2 = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "d10-source-forget",
+                        "seeds": [
+                            { "syndication": "https://d8d10.test/d10-feed.xml", "rules": [{ "pattern": "**", "label": "page" }] }
+                        ],
+                        "labels": {
+                            "page": {
+                                "settings": {
+                                    "revisit": {
+                                        "policy": { "kind": "every", "interval": 30_000 },
+                                        "change_check": "none"
+                                    }
+                                }
+                            }
+                        },
+                        "settings": {
+                            "crawl": {
+                                "continuous": { "enabled": true, "forget_after": 15_000 },
+                                "syndication": { "revisit": { "kind": "every", "interval": 20_000 } }
+                            }
+                        }
+                    }),
+                    &mut handler,
+                )
+                .await;
+            assert!(started2["result"].is_object(), "{started2}");
+            let _ = progress_matching(
+                client,
+                "d10-source-forget",
+                |p| p["idle"] == json!(true) && d10_page_hits.load(Ordering::SeqCst) >= 1,
+                &mut handler,
+            )
+            .await;
+
+            // Advance 21s (past forget_after=15s and feed revisit=20s, before page revisit=30s):
+            // feed re-reads, `write_source` forgets stale /story (old work_item) and admits a new one.
+            advance(Duration::from_secs(21)).await;
+            let _ = progress_matching(
+                client,
+                "d10-source-forget",
+                |p| p["idle"] == json!(true) && d10_page_hits.load(Ordering::SeqCst) >= 2,
+                &mut handler,
+            )
+            .await;
+
+            // Advance 12s past old work_item's 30s revisit time (33s total, before new work_item's 51s):
+            // old forgotten work_item must NOT be revisited!
+            advance(Duration::from_secs(12)).await;
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            let hits_after_old_due = d10_page_hits.load(Ordering::SeqCst);
+            assert_eq!(
+                hits_after_old_due, 2,
+                "forgotten old work_item must be evicted from RevisitTracker and not revisited at t=30s"
+            );
+
+            let _ = client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "d10-source-forget" }),
+                    &mut handler,
+                )
+                .await;
+            let _ = client
+                .call(
+                    "run.report",
+                    json!({ "run_id": "d10-source-forget" }),
+                    &mut handler,
+                )
+                .await;
+
+            let conn = super::run_file(&env, "d10-source-forget");
+            let rows: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM revisits WHERE identity = 'https://d8d10.test/story'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            (so_far, final_report, rows)
+        },
+    )
+    .0;
+
+    assert_eq!(
+        so_far["result"]["requests"]["succeeded"],
+        json!(1),
+        "spilled Tally succeeded count must match SQLite: {so_far}"
+    );
+    assert_eq!(
+        so_far["result"]["requests"]["unchanged"],
+        json!(1),
+        "spilled Tally unchanged count must match SQLite: {so_far}"
+    );
+    assert_eq!(
+        so_far["result"]["requests"]["failed"],
+        json!(0),
+        "spilled Tally failed count must match SQLite after recovery: {so_far}"
+    );
+    assert_eq!(
+        so_far["result"]["requests"], final_report["result"]["requests"],
+        "in-memory Tally and SQLite final report must agree with zero drift"
+    );
+    assert_eq!(
+        d10_revisit_rows, 1,
+        "only the newly admitted work_item should remain in revisits"
     );
 }

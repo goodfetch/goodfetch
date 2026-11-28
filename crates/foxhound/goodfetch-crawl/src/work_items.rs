@@ -194,6 +194,10 @@ pub(crate) struct Leased {
     /// Previous persisted [`RevisitRow`] for this URL when known (loaded on
     /// revisit lease for conditional GET validators, signature, and `last_tier`).
     pub(crate) revisit_row: Option<goodfetch_frontier::revisit::RevisitRow>,
+    /// Prior outcome counted in `request_counts` for this revisit, loaded from
+    /// SQLite when `RevisitTracker` spilled or after resume so in-memory `Tally`
+    /// decrements the exact same bucket SQLite decrements (ADR 0139).
+    pub(crate) revisit_previous_outcome: Option<CountedAs>,
     /// Optional initial revisit interval hint in milliseconds (e.g. from a
     /// sitemap `<changefreq>` when `revisit.site_hints.changefreq` is enabled).
     pub(crate) initial_interval_ms: Option<u64>,
@@ -1707,6 +1711,8 @@ pub(crate) fn leasable_revisits(
     let mut rows = leased_rows(connection, &mut statement, ids)?;
     for row in &mut rows {
         row.is_revisit = true;
+        row.revisit_previous_outcome =
+            latest_outcome(connection, &row.crawl_request.id)?.map(|o| counted_as(&o.ending));
         if let Some(prev_row) = prev_stmt
             .query_row([&row.crawl_request.id], |r| {
                 let opt_u64 = |idx| -> rusqlite::Result<Option<u64>> {
@@ -1848,6 +1854,7 @@ fn leased_rows(
                     is_revisit: false,
                     revisit_previous: goodfetch_frontier::revisit::PreviousState::default(),
                     revisit_row: None,
+                    revisit_previous_outcome: None,
                     initial_interval_ms: row
                         .get::<_, Option<i64>>(13)?
                         .and_then(|v| u64::try_from(v).ok()),

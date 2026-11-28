@@ -77,6 +77,29 @@ impl Primitives for BuiltInSink {
         }
     }
 
+    fn reprobe(&mut self, run: &RunCopy) -> Result<crate::contract::GuaranteeClass, BuiltInError> {
+        match self {
+            Self::Sqlite(sink) => sink.reprobe(run).map_err(BuiltInError::Sqlite),
+            Self::Webhook(sink) => sink.reprobe(run).map_err(BuiltInError::Webhook),
+            Self::ObjectStore(sink) => sink.reprobe(run).map_err(BuiltInError::ObjectStore),
+            Self::Postgres(sink) => sink.reprobe(run).map_err(BuiltInError::Postgres),
+            Self::MySql(sink) => sink.reprobe(run).map_err(BuiltInError::MySql),
+            Self::DuckDb(sink) => sink.reprobe(run).map_err(BuiltInError::DuckDb),
+            Self::Smtp(sink) => sink.reprobe(run).map_err(BuiltInError::Smtp),
+            Self::Sftp(sink) => sink.reprobe(run).map_err(BuiltInError::Sftp),
+            Self::Ftp(sink) => sink.reprobe(run).map_err(BuiltInError::Ftp),
+        }
+    }
+
+    fn unacknowledged_from(&self, dataset: &str) -> Option<u64> {
+        match self {
+            Self::ObjectStore(sink) => sink.unacknowledged_from(dataset),
+            Self::Sftp(sink) => sink.unacknowledged_from(dataset),
+            Self::Ftp(sink) => sink.unacknowledged_from(dataset),
+            _ => None,
+        }
+    }
+
     fn write(&mut self, batch: &Batch) -> Result<Written, BuiltInError> {
         match self {
             Self::Sqlite(sink) => sink.write(batch).map_err(BuiltInError::Sqlite),

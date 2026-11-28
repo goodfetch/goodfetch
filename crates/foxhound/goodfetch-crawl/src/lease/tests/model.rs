@@ -692,6 +692,7 @@ fn commit(
                 scored: goodfetch_session_pool::Changes::default(),
                 chosen: None,
                 revisit: None,
+                touch_visited: false,
                 claim_judgement: None,
                 discovered_feeds: None,
                 ending: Ending::Commit {

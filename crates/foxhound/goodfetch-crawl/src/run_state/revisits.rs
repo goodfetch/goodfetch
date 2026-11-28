@@ -16,7 +16,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use goodfetch_engine::admission::Waiting;
 use goodfetch_frontier::revisit::{self, DueEntry, PreviousState, RevisitRow};
 use goodfetch_frontier::{LANE_REVISIT, LANE_SOURCE, SharedBudget};
-use goodfetch_protocol::foxhound::outcomes::OutcomeKind;
 use rusqlite::Connection;
 
 use crate::work_items::{CountedAs, Leased};
@@ -298,10 +297,10 @@ impl RevisitTracker {
         let id = row.work_item.clone();
         self.active.remove(&id);
         self.unwritten.insert(id.clone(), (row.clone(), committed));
-        self.last_outcomes.insert(id.clone(), outcome);
         if let Some(whole) = &mut self.whole {
             if whole.insert(row, beside()) {
-                self.templates.insert(id, leased);
+                self.templates.insert(id.clone(), leased);
+                self.last_outcomes.insert(id, outcome);
             } else {
                 self.whole = None;
                 self.templates.clear();
@@ -434,12 +433,9 @@ impl RevisitTracker {
             }
             l
         });
-        let previous_outcome = (!is_source).then(|| {
-            self.last_outcomes
-                .get(&entry.work_item)
-                .cloned()
-                .unwrap_or_else(|| (OutcomeKind::Succeeded, String::new()))
-        });
+        let previous_outcome = (!is_source)
+            .then(|| self.last_outcomes.get(&entry.work_item).cloned())
+            .flatten();
         self.active.insert(
             entry.work_item.clone(),
             ActiveRevisit {
@@ -507,6 +503,7 @@ impl RevisitTracker {
         {
             self.whole = None;
             self.templates.clear();
+            self.last_outcomes.clear();
         }
         self.unwritten.insert(id, (row, committed));
     }

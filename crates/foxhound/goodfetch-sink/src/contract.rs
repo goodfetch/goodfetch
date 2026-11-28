@@ -332,6 +332,26 @@ pub trait Primitives {
     /// The destination's, when it cannot be reached or readied.
     fn probe(&mut self, run: &RunCopy) -> Result<Probe, Self::Error>;
 
+    /// Checks destination reachability and guarantee class during a periodic
+    /// Continuous-crawl reprobe (`sink.reprobe_interval`, ADR 0139) without
+    /// discarding healthy unflushed buffers. Destinations without in-memory
+    /// part buffers default to [`Self::probe`].
+    ///
+    /// # Errors
+    ///
+    /// The destination's, when it cannot be reached or readied.
+    fn reprobe(&mut self, run: &RunCopy) -> Result<GuaranteeClass, Self::Error> {
+        self.probe(run).map(|probe| probe.class)
+    }
+
+    /// First Record number still buffered in memory and not yet durably
+    /// published to the destination for `dataset` (e.g. an open Files-mode
+    /// part), so retention never prunes Records before their part is written.
+    fn unacknowledged_from(&self, dataset: &str) -> Option<u64> {
+        let _ = dataset;
+        None
+    }
+
     /// Writes `batch`, unless the destination holds a later copy of the
     /// Run. A Record it already holds from this copy is not written twice.
     ///

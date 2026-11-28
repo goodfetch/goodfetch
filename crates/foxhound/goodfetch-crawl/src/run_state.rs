@@ -843,7 +843,10 @@ impl RunState {
                 .collect()
         };
         if !unread_revisits.is_empty() {
-            for leased in self.stored.leasable_revisits(unread_revisits).await? {
+            for mut leased in self.stored.leasable_revisits(unread_revisits).await? {
+                if let Some(prev) = leased.revisit_previous_outcome.take() {
+                    reopened.push(prev);
+                }
                 read.insert(leased.crawl_request.id.clone(), leased);
             }
         }

@@ -160,6 +160,9 @@ pub(crate) struct Outcome {
     /// Updated Continuous crawl revisit row written in the same transaction
     /// when the attempt commits (ADR 0139, ADR 0140); `None` on batch crawls.
     pub(crate) revisit: Option<RevisitRow>,
+    /// Whether `crawl.continuous.forget_after` is configured so `visited.last_seen_at`
+    /// must be stamped alongside the revisit row (ADR 0139).
+    pub(crate) touch_visited: bool,
     /// `<lastmod>` / `news:publication_date` claim judgement written in the
     /// same transaction as the outcome (0 extra transactions, ADR 0140 F2).
     pub(crate) claim_judgement: Option<ClaimJudgement>,
@@ -193,6 +196,7 @@ pub(crate) enum Ended {
         added: Option<Vec<Leased>>,
         revisit: Option<Box<RevisitRow>>,
         brought_forward: Vec<RevisitRow>,
+        forgotten_work_items: Vec<String>,
         lastmod_generated: bool,
         discovered_hub: Option<goodfetch_frontier::Url>,
     },
@@ -220,6 +224,7 @@ impl Outcome {
             scored,
             chosen,
             revisit,
+            touch_visited,
             claim_judgement,
             discovered_feeds,
             ending,
@@ -237,7 +242,12 @@ impl Outcome {
                 match commit.write(connection, &mut changed)? {
                     Some(Ok(mut committed)) => {
                         if let Some(row) = revisit {
-                            write_revisit_and_claim(connection, &row, claim_judgement)?;
+                            write_revisit_and_claim(
+                                connection,
+                                &row,
+                                touch_visited,
+                                claim_judgement,
+                            )?;
                         }
                         if let Some(discovered) = discovered_feeds {
                             let added = work_items::admit_discovered_feeds(
@@ -282,7 +292,7 @@ impl Outcome {
                 if matches!(ended, Ended::Unsuccessful { ended: true, .. })
                     && let Some(row) = revisit
                 {
-                    write_revisit_and_claim(connection, &row, claim_judgement)?;
+                    write_revisit_and_claim(connection, &row, touch_visited, claim_judgement)?;
                 }
                 ended
             }
@@ -317,11 +327,12 @@ impl Outcome {
 fn write_revisit_and_claim(
     connection: &Connection,
     row: &RevisitRow,
+    touch_visited: bool,
     claim_judgement: Option<ClaimJudgement>,
 ) -> rusqlite::Result<()> {
     revisit::upsert(connection, row)?;
     work_items::prune_old_outcomes(connection, &row.work_item)?;
-    if let Some(seen_at_ms) = row.last_fetched_at {
+    if touch_visited && let Some(seen_at_ms) = row.last_fetched_at {
         goodfetch_frontier::touch_visited(connection, &row.work_item, seen_at_ms)?;
     }
     if let Some(judge) = claim_judgement {
@@ -380,16 +391,18 @@ fn write_source(
     options: SourceReadOptions,
     (keys, work, changed): (&Keys, &CountedWork, &mut Changed),
 ) -> rusqlite::Result<Ended> {
+    let mut forgotten_work_items = Vec::new();
     if let Some(forget_ms) = invariants.forget_after_ms()
         && let Some(now_ms) = options.revisit.as_ref().map(|plan| plan.now_ms)
     {
         goodfetch_frontier::stamp_unseen_visited(connection, now_ms)?;
         let stale = goodfetch_frontier::forget_stale(connection, now_ms.saturating_sub(forget_ms))?;
-        if !stale.is_empty()
-            && let Some(unwritten) = invariants.unwritten()
-        {
-            let identities: Vec<String> = stale.into_iter().map(|(id, _)| id).collect();
-            unwritten.forget(&identities);
+        if !stale.is_empty() {
+            let (identities, work_items): (Vec<String>, Vec<String>) = stale.into_iter().unzip();
+            if let Some(unwritten) = invariants.unwritten() {
+                unwritten.forget(&identities);
+            }
+            forgotten_work_items = work_items;
         }
     }
     let (read, source_revisit, brought_forward, lastmod_generated, discovered_hub) = match document
@@ -457,6 +470,7 @@ fn write_source(
             .transpose()?,
         revisit: source_revisit,
         brought_forward,
+        forgotten_work_items,
         lastmod_generated,
         discovered_hub,
     })

@@ -42,6 +42,8 @@ pub const TABLES: RunStateTables = RunStateTables {
             crawl_request TEXT NOT NULL,
             last_seen_at INTEGER
         ) STRICT, WITHOUT ROWID",
+        "CREATE INDEX IF NOT EXISTS visited_by_last_seen
+            ON visited (last_seen_at) WHERE last_seen_at IS NOT NULL",
         "CREATE TABLE IF NOT EXISTS learned_identities (
             identity TEXT NOT NULL PRIMARY KEY,
             rule INTEGER NOT NULL,
@@ -491,6 +493,20 @@ pub(crate) fn visit(
     Ok(())
 }
 
+/// Creates secondary lookup indexes used only when `crawl.continuous.forget_after`
+/// is enabled, keeping batch crawls and non-forgetting Continuous crawls free of
+/// extra index writes (ADR 0139, ADR 0140).
+///
+/// # Errors
+///
+/// When the run file cannot be written.
+pub fn ensure_forget_indexes(connection: &Connection) -> rusqlite::Result<()> {
+    connection.execute_batch(
+        "CREATE INDEX IF NOT EXISTS visited_by_crawl_request ON visited (crawl_request);
+         CREATE INDEX IF NOT EXISTS learned_identities_by_crawl_request ON learned_identities (crawl_request);",
+    )
+}
+
 /// Stamps `last_seen_at = seen_at_ms` on every `visited` row belonging to
 /// `crawl_request` (used by Continuous crawls under `crawl.continuous.forget_after`,
 /// ADR 0139).
@@ -554,10 +570,13 @@ pub fn forget_stale(
     let mut del_learned =
         connection.prepare_cached("DELETE FROM learned_identities WHERE crawl_request = ?1")?;
     let mut del_revisit = connection.prepare_cached("DELETE FROM revisits WHERE work_item = ?1")?;
+    let mut del_claim =
+        connection.prepare_cached("DELETE FROM open_lastmod_claims WHERE work_item = ?1")?;
     for (identity, crawl_request) in &stale {
         del_visited.execute([identity])?;
         del_learned.execute([crawl_request])?;
         del_revisit.execute([crawl_request])?;
+        del_claim.execute([crawl_request])?;
     }
     Ok(stale)
 }

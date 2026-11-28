@@ -40,7 +40,7 @@ use crate::admit::{Candidate, widen};
 use crate::invariants::Invariants;
 use crate::sitemap::{
     MAX_BYTES, MAX_ENTRIES, ReadOptions, Refusal, SitemapDate, Unreadable, admit_source_entry,
-    decode_body, grouped, parse_w3c_datetime, reason_name,
+    days_from_civil, decode_body, grouped, parse_w3c_datetime, reason_name,
 };
 use crate::staged::Admitting;
 use crate::url::parse as parse_url;
@@ -686,14 +686,23 @@ fn parse_rfc2822_date(raw: &str) -> Option<SitemapDate> {
         "dec" => 12,
         _ => return None,
     };
-    let year_raw: i64 = parts.next()?.parse().ok()?;
-    let year = if (0..=49).contains(&year_raw) {
-        2000 + year_raw
-    } else if (50..=99).contains(&year_raw) {
-        1900 + year_raw
+    let year_str = parts.next()?;
+    if !matches!(year_str.len(), 2 | 4) || !year_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year_raw: i64 = year_str.parse().ok()?;
+    let year = if year_str.len() == 2 {
+        if year_raw <= 49 {
+            2000 + year_raw
+        } else {
+            1900 + year_raw
+        }
     } else {
         year_raw
     };
+    if !(1970..=9999).contains(&year) {
+        return None;
+    }
     let time_str = parts.next()?;
     let mut time_parts = time_str.split(':');
     let hour: u32 = time_parts.next()?.parse().ok()?;
@@ -741,35 +750,6 @@ fn parse_rfc2822_tz(tz: &str) -> Option<i64> {
         "PST" => Some(-8 * 3_600),
         _ => None,
     }
-}
-
-fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
-    if !(1..=12).contains(&month) || day == 0 {
-        return None;
-    }
-    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => {
-            if is_leap {
-                29
-            } else {
-                28
-            }
-        }
-        _ => return None,
-    };
-    if day > max_day {
-        return None;
-    }
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let m = i64::from(month);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe - 719_468)
 }
 
 fn no_feed() -> Unreadable {

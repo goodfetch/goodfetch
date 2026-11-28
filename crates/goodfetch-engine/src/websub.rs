@@ -209,7 +209,7 @@ impl WebSubRegistry {
                 body: "missing hub.challenge".to_owned(),
             };
         };
-        if !matches!(mode, "subscribe" | "unsubscribe") {
+        if mode != "subscribe" {
             return WebSubHttpResponse {
                 status: StatusCode::NOT_FOUND,
                 body: "unsupported hub.mode".to_owned(),
@@ -522,6 +522,21 @@ mod tests {
                 lease_seconds: Some(3600),
             }
         );
+
+        // 1b. Unsolicited hub.mode=unsubscribe must be rejected with 404 (W3C WebSub §5.3).
+        let unsub_query = format!(
+            "hub.mode=unsubscribe&hub.topic={}&hub.challenge=ch-unsub",
+            encode_query_value(&topic)
+        );
+        let unsub_resp = registry.handle(
+            &Method::GET,
+            &id,
+            Some(&unsub_query),
+            &HeaderMap::new(),
+            &[],
+        );
+        assert_eq!(unsub_resp.status, StatusCode::NOT_FOUND);
+        assert!(registry.is_verified(&id));
 
         // 2. Delivery with NO signature is rejected (400).
         let no_sig = registry.handle(&Method::POST, &id, None, &HeaderMap::new(), b"<feed/>");

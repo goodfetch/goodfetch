@@ -618,3 +618,74 @@ async fn continuous_crawl_files_sink_rolls_by_rotate_size_and_rotate_after_witho
     assert_eq!(all_ids, vec![1, 2, 3, 4]);
     let _ = seen_ids;
 }
+
+/// Regression for D6 & D1: periodic `Driver::reprobe()` preserves unflushed
+/// `FilesSink` part buffers and `opened_at` so `sink.files.rotate_after` is not
+/// starved, `Driver::acknowledged()` excludes buffered unuploaded Records, and
+/// `FilesSink::written_keys()` stays bounded in long-running Continuous crawls.
+#[tokio::test(start_paused = true)]
+async fn files_sink_reprobe_preserves_buffer_and_bounds_written_keys() {
+    let clock = Clock::system();
+    let dest = MemoryFiles::new();
+    let config = FilesConfig::from_settings_with_rotation(
+        Some(&goodfetch_protocol::foxhound::sink::SinkFiles {
+            format: Some(ExportFormat::Jsonl),
+            compression: Some(ExportCompression::None),
+            part: None,
+        }),
+        Some((1024 * 1024, Duration::from_hours(24))),
+    );
+    let sink = FilesSink::new(SINK, "reprobe", config, clock, dest.clone());
+    let mut driver =
+        Driver::new(SINK, sink, copy(1), vec!["articles".to_owned()]).with_clock(clock);
+
+    let db = run_file(&[("articles", vec![json!({ "id": 1, "body": "buffered" })])]);
+    assert_eq!(driver.deliver(&db).unwrap(), Status::Complete);
+    assert!(
+        dest.snapshot().is_empty(),
+        "single small record must stay buffered before rotate_after"
+    );
+    assert!(
+        driver.acknowledged().is_empty(),
+        "buffered record not yet uploaded must not be acknowledged for pruning"
+    );
+    assert!(driver.next_flush_after().is_some());
+
+    // Advance 12h and run periodic reprobe: must NOT wipe the buffer or reset opened_at.
+    tokio::time::advance(Duration::from_hours(12)).await;
+    assert_eq!(driver.reprobe().unwrap(), GuaranteeClass::Keyed);
+    let remaining = driver
+        .next_flush_after()
+        .expect("reprobe must preserve opened_at on unflushed FilesSink buffer");
+    assert!(
+        remaining <= Duration::from_hours(12) + Duration::from_secs(1),
+        "remaining rotate_after wait must stay ~12h, got {remaining:?}"
+    );
+
+    // Advance the remaining 12h -> part flushes with record 1 and becomes acknowledged!
+    tokio::time::advance(Duration::from_hours(12)).await;
+    assert_eq!(driver.deliver(&db).unwrap(), Status::Complete);
+    assert_eq!(
+        dest.snapshot().len(),
+        1,
+        "buffered record must flush at 24h"
+    );
+    assert_eq!(driver.acknowledged().get("articles").copied(), Some(1));
+
+    // Bound `written_keys` over >256 rolled parts.
+    let small_cfg = FilesConfig {
+        format: ExportFormat::Jsonl,
+        compression: ExportCompression::None,
+        max_records: 1,
+        ..FilesConfig::default()
+    };
+    let dest2 = MemoryFiles::new();
+    let sink2 = FilesSink::new(SINK, "bound", small_cfg, clock, dest2);
+    let mut driver2 = Driver::new(SINK, sink2, copy(1), vec!["items".to_owned()]).with_clock(clock);
+    let many = run_file(&[("items", items("k-", 270))]);
+    assert_eq!(driver2.deliver(&many).unwrap(), Status::Complete);
+    assert!(
+        driver2.into_sink().written_keys().len() <= 256,
+        "written_keys must be bounded in long-running Continuous crawls"
+    );
+}

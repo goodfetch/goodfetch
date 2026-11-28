@@ -1519,6 +1519,7 @@ impl Subject {
             scored: goodfetch_session_pool::Changes::default(),
             chosen: None,
             revisit: None,
+            touch_visited: false,
             claim_judgement: None,
             discovered_feeds: None,
             ending,
@@ -1889,6 +1890,7 @@ fn a_work_item_readmitted_before_its_failed_attempt_settles_stays_pending() {
         scored: goodfetch_session_pool::Changes::default(),
         chosen: None,
         revisit: None,
+        touch_visited: false,
         claim_judgement: None,
         discovered_feeds: None,
         ending: Ending::End {

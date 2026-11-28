@@ -129,8 +129,8 @@ how = "holds no value: `skill install` writes the skill files the executable emb
 
 [[writer]]
 path = "crates/goodfetch-confinement/src/bin/goodfetch-confinement-probe.rs"
-count = 1
-how = "holds no value: the probe maps its own user ID to itself in `/proc/self/uid_map`, numbers only"
+count = 4
+how = "holds no value: the confinement probe maps its own user ID in `/proc/self/uid_map` (numbers only) and opens probe target paths to test whether the OS confinement refuses writes"
 
 [[writer]]
 path = "crates/goodfetch-confinement/src/linux/mounts.rs"
@@ -143,9 +143,19 @@ count = 1
 how = "holds no value: the user namespace's `uid_map`, `gid_map` and `setgroups` lines, numbers and `deny` the launcher computes"
 
 [[writer]]
+path = "crates/goodfetch-engine/src/plugin_bundle.rs"
+count = 1
+how = "holds no value: unpacks a Plugin's OCI tar bundle files into a staging folder during `plugin add` or `plugin update`, never a Run's value"
+
+[[writer]]
 path = "crates/goodfetch-engine/src/plugin_setup.rs"
 count = 1
 how = "holds no value: `plugin setup` installs the attested `goodfetch-sandbox` binary and its static AppArmor profile, no Run's value"
+
+[[writer]]
+path = "crates/goodfetch-engine/src/plugin_store.rs"
+count = 3
+how = "holds no value: writes a Plugin's pinned OCI image index digest marker beside its unpacked bundle in the Plugin store, never a Run's value"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/accounts/store.rs"

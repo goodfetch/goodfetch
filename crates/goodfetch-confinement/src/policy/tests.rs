@@ -241,15 +241,29 @@ fn nothing_a_user_or_a_plugin_sets_names_a_way_out_of_confinement() {
     let read = |file: &str| -> Value {
         serde_json::from_str(&fs::read_to_string(generated.join(file)).unwrap()).unwrap()
     };
+    let mut settings_names = Vec::new();
     let mut found = Vec::new();
     let catalog = read("catalog.json");
-    names(&catalog["settings"], &mut found);
+    names(&catalog["settings"], &mut settings_names);
     names(&catalog["operations"], &mut found);
-    assert!(found.len() > 100, "the catalog's settings and operations");
+    assert!(
+        settings_names.len() + found.len() > 100,
+        "the catalog's settings and operations"
+    );
     names(&read("plugin-manifest.schema.json"), &mut found);
     names(&read("plugin-protocol.schema.json"), &mut found);
     let policy = Host::new().policy(json!({})).unwrap();
     names(&serde_json::to_value(&policy).unwrap(), &mut found);
+
+    // `plugins.<name>.reduced_confinement` is an Operator-policy-only escape
+    // hatch for first-party Plugins on hosts lacking full confinement (ADR
+    // 0033): it is never settable by a user or a Plugin, never disables
+    // confinement, and must appear nowhere outside `catalog["settings"]`.
+    found.extend(
+        settings_names
+            .into_iter()
+            .filter(|name| name != "reduced_confinement"),
+    );
 
     let ways_out: Vec<&String> = found
         .iter()

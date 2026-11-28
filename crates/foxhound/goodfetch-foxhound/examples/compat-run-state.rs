@@ -981,10 +981,10 @@ async fn bind(_: Value, context: CallContext) -> Result<Value, CallError> {
         run.state
             .write(move |connection| {
                 let switch = goodfetch_protocol::clean_up_rules::CleanUpRulesSwitch {
-                    from_version: CLEAN_UP_DIGEST.to_owned(),
-                    to_version:
+                    from_version:
                         "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                             .to_owned(),
+                    to_version: CLEAN_UP_DIGEST.to_owned(),
                     published_at,
                     switched_at,
                 };

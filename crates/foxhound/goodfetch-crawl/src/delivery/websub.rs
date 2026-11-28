@@ -24,7 +24,7 @@ use goodfetch_protocol::foxhound::continuous::{
 use goodfetch_protocol::foxhound::report::{
     WEBSUB_BAD_SIGNATURE, WEBSUB_LEASE_LAPSED, WEBSUB_LISTENER_UNAVAILABLE, WEBSUB_PRIVATE_HUB,
 };
-use goodfetch_protocol::http_listener::{PUBLIC_URL as HTTP_LISTENER_PUBLIC_URL, WEBSUB_PATH};
+use goodfetch_protocol::http_listener::{PUBLIC_URL, WEBSUB_PATH};
 use goodfetch_protocol::run::RunWarning;
 use tokio::sync::mpsc;
 
@@ -90,7 +90,7 @@ impl WebSubManager {
             .filter(|&f| f >= 1)
             .unwrap_or(WEBSUB_DEFAULT_POLL_FACTOR);
         let public_url = resolved
-            .get::<Option<&str>>(&HTTP_LISTENER_PUBLIC_URL)
+            .get::<Option<&str>>(&PUBLIC_URL)
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(|value| value.trim_end_matches('/').to_owned());

@@ -1249,7 +1249,7 @@ fn code_free_declaration_accepts_syndication_seed() {
             assert!(started["error"].is_null(), "crawl.start: {started}");
             let run_id = started["result"]["run_id"].as_str().unwrap().to_owned();
             let finished = client
-                .call("run.finish", json!({ "run_id": run_id }), &mut |_| {
+                .call("run.report", json!({ "run_id": run_id }), &mut |_| {
                     Reply::Silent
                 })
                 .await;

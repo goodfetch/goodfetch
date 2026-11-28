@@ -159,11 +159,13 @@ pub struct PresetSource {
     pub values: fn(&str) -> &'static [run::durability::PresetValue],
 }
 
+use crate::run::RUN_STATE_DURABILITY;
+
 /// Every preset-selecting setting across Products, resolved before the keys
 /// its presets unfold into (ADR 0139, ADR 0142).
 pub const PRESET_SOURCES: [PresetSource; 2] = [
     PresetSource {
-        setting: &run::RUN_STATE_DURABILITY,
+        setting: &RUN_STATE_DURABILITY,
         values: run::durability::durability_preset,
     },
     PresetSource {

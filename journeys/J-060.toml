@@ -1,0 +1,38 @@
+#:schema ./journey.schema.json
+id = "J-060"
+title = "Give a framework's agent the browser tools and run a read, an Effect and a failing call"
+goal = """
+A developer gives a framework agent (Vercel AI SDK, LangChain.js, or Mastra) \
+Collie's `browser` profile tools against a real Attached Collie engine and \
+the Proving ground. The agent MUST read structured fields from a page, \
+perform an Effect once, receive a typed Error code and `fix` from a failing \
+tool call, and recover to finish the Run (ADRs 0011, 0063, 0070; spec #609, \
+issue 1458)."""
+area = 11
+product = "collie"
+status = "active"
+covers = ["story:11-241", "story:11-242", "story:11-243", "row:AI-06"]
+
+[proving_ground]
+seed = 60
+tasks = []
+
+[surfaces]
+adapter-ai-sdk = "M4"
+adapter-langchain = "M4"
+adapter-mastra = "M4"
+
+[[steps]]
+text = "Configure the Proving ground's Fake model and host resolution and give the framework agent Collie's browser tools"
+
+[[steps]]
+text = "Run the agent to perform an Effect once and read structured fields from the Proving ground page"
+
+[[steps]]
+text = "Have the agent issue a failing tool call, receive its Error code and fix, recover, and finish the Run"
+
+[[expect]]
+text = "The agent reads the page's fields and performs the Effect once"
+
+[[expect]]
+text = "The failing call returns a typed Error code with a non-empty fix, and the agent recovers to finish the Run"

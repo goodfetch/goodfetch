@@ -115,15 +115,18 @@ impl CrawlRun {
         declared_datasets: Option<&BTreeSet<String>>,
         own_sinks: &BTreeSet<String>,
     ) -> Arc<Self> {
-        let daemon = context
-            .is_daemon()
-            .then(|| Arc::clone(context.engine().owner()));
+        let host = goodfetch_sink::DeliveryHost {
+            daemon: context
+                .is_daemon()
+                .then(|| Arc::clone(context.engine().owner())),
+            http_listener_origin: context.engine().http_listener_origin().map(str::to_owned),
+        };
         Arc::new(Self {
             sinks: sinks.deliver(
                 parts,
                 settings,
                 context.runs(),
-                daemon,
+                host,
                 declared_datasets,
                 own_sinks,
             ),

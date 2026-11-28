@@ -8,4 +8,4 @@ actions = [
   "get-records",
   "export-dataset",
 ]
-triggers = ["notification"]
+triggers = ["notification", "new-records"]

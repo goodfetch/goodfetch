@@ -49,7 +49,8 @@
     ],
     "nodes": [
       "dist/nodes/GoodfetchFoxhound/GoodfetchFoxhound.node.js",
-      "dist/nodes/GoodfetchFoxhound/GoodfetchFoxhoundTrigger.node.js"
+      "dist/nodes/GoodfetchFoxhound/GoodfetchFoxhoundTrigger.node.js",
+      "dist/nodes/GoodfetchFoxhound/GoodfetchFoxhoundNewRecordsTrigger.node.js"
     ]
   }
 }

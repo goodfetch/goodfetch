@@ -2,6 +2,7 @@
 // 0095; spec #611, issue 1524).
 export { GoodfetchFoxhoundApi } from "./credentials/GoodfetchFoxhoundApi.credentials.ts";
 export { GoodfetchFoxhound } from "./nodes/GoodfetchFoxhound/GoodfetchFoxhound.node.ts";
+export { GoodfetchFoxhoundNewRecordsTrigger } from "./nodes/GoodfetchFoxhound/GoodfetchFoxhoundNewRecordsTrigger.node.ts";
 export { GoodfetchFoxhoundTrigger } from "./nodes/GoodfetchFoxhound/GoodfetchFoxhoundTrigger.node.ts";
 export {
   callFoxhoundRpc,
@@ -14,10 +15,12 @@ export {
   MAX_RECORDS_PER_ANSWER,
   parseCredentials,
   parseJsonObjectParam,
+  parseRecordsAvailablePayload,
   parseRpcErrorResponse,
   rangePageParams,
   readFoxhoundErrorMetadata,
   recordsAnswer,
+  recordsAvailableDedupKey,
   RPC_PATH,
   verifyStandardWebhookSignature,
   type FoxhoundCredentials,
@@ -26,4 +29,5 @@ export {
   type N8nFoxhoundErrorInfo,
   type N8nFoxhoundErrorMetadata,
   type RecordRange,
+  type RecordsAvailablePayload,
 } from "./nodes/GoodfetchFoxhound/rpc.ts";

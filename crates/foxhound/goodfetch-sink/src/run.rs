@@ -55,6 +55,18 @@ mod ops;
 
 use built_in::{BuiltInSink, Destination};
 
+/// Host engine facilities that Sink delivery reaches when running inside a
+/// Daemon: the Daemon's task owner for outliving backlog delivery (ADR 0026)
+/// and the HTTP listener's origin (`http://host:port` or `https://host:port`)
+/// for thin webhook `fetch_url` values (ADR 0027, issue 1525).
+#[derive(Clone, Debug, Default)]
+pub struct DeliveryHost {
+    /// The Daemon's task owner when running in a Daemon engine.
+    pub daemon: Option<Arc<TaskOwner>>,
+    /// The HTTP listener's origin when `http_listener.enabled` is on.
+    pub http_listener_origin: Option<String>,
+}
+
 /// Goodfetch-sink's composition value (ADR 0087): what the crawl's Run
 /// asks of its Sinks, the catalog's in-binary destinations this engine
 /// delivers to (`sqlite`, `webhook`, `s3`, `gcs`, `azure_blob`, `postgres`,
@@ -121,10 +133,14 @@ impl Sinks {
         run: &RunParts,
         settings: &Resolved,
         runs: &Runs,
-        daemon: Option<Arc<TaskOwner>>,
+        host: DeliveryHost,
         declared_datasets: Option<&BTreeSet<String>>,
         own_sinks: &BTreeSet<String>,
     ) -> Delivery {
+        let DeliveryHost {
+            daemon,
+            http_listener_origin,
+        } = host;
         let layer = layer(settings);
         let on_failure = on_sink_failure(settings);
         let write_timeout = sink_write_timeout(settings);
@@ -159,6 +175,7 @@ impl Sinks {
                     layer,
                     write_timeout,
                     endpoint: endpoint.clone(),
+                    http_listener_origin: http_listener_origin.clone(),
                     identity: run.identity.clone(),
                     state: run.state.clone(),
                     keys: run.keys.clone(),
@@ -359,6 +376,7 @@ struct Sink {
     layer: SettingsLayer,
     write_timeout: Duration,
     endpoint: NotificationEndpoint,
+    http_listener_origin: Option<String>,
     identity: RunIdentity,
     state: RunState,
     keys: RunKeys,
@@ -739,6 +757,7 @@ impl Sink {
                     write_timeout: self.write_timeout,
                     run_id: Some(self.identity.id()),
                     endpoint: &self.endpoint,
+                    http_listener_origin: self.http_listener_origin.as_deref(),
                 };
                 destination
                     .open(

@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import {
   GoodfetchFoxhound,
   GoodfetchFoxhoundApi,
+  GoodfetchFoxhoundNewRecordsTrigger,
   GoodfetchFoxhoundTrigger,
   mapCatalogErrorToN8n,
   readFoxhoundErrorMetadata,
@@ -507,6 +508,109 @@ describe("@goodfetch/n8n-nodes-foxhound", () => {
       }
       expect(readFoxhoundErrorMetadata(rangeError)?.code).toBe("invalid_params");
       expect(seen).toHaveLength(3);
+    },
+  );
+
+  test(
+    "new-records trigger changes no engine configuration, verifies thin-webhook signatures fail-closed, and deduplicates on (run_id, dataset, from) across resumes",
+    { tags: ["story:11-1140", "integration:n8n/new-records"] },
+    async () => {
+      const trigger = new GoodfetchFoxhoundNewRecordsTrigger();
+      // Static webhook trigger: no remote subscribe/unsubscribe hook methods (changes no engine config).
+      expect("webhookMethods" in trigger).toBe(false);
+      expect(trigger.description.webhooks?.[0]?.path).toBe("new-records");
+
+      const secret = `whsec_${Buffer.alloc(32, 0x45).toString("base64")}`;
+      const now = Math.floor(Date.now() / 1000);
+      const staticData: IDataObject = {};
+      const makeDelivery = (runEpoch: number, webhookId: string, from: number, to: number) => {
+        const body: IDataObject = {
+          run_epoch: runEpoch,
+          data: {
+            type: "records.available",
+            run_id: "r_resume_1",
+            dataset: "products",
+            from,
+            to,
+            count: to - from + 1,
+            fetch_url: `http://127.0.0.1:7801/v1/runs/r_resume_1/datasets/products/records?from=${from}&to=${to}`,
+          },
+        };
+        const rawBody = JSON.stringify(body);
+        const headers = {
+          "webhook-id": webhookId,
+          "webhook-timestamp": String(now),
+          "webhook-signature": signStandardWebhookV1(secret, webhookId, now, rawBody),
+        };
+        return { body, rawBody, headers };
+      };
+      const makeCtx = (
+        delivery: ReturnType<typeof makeDelivery>,
+        params: { readonly signingSecret: string; readonly dataset?: string },
+      ): IWebhookFunctions =>
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- partial n8n IWebhookFunctions test harness.
+        ({
+          getRequestObject: () => ({
+            rawBody: delivery.rawBody,
+            body: delivery.body,
+            headers: delivery.headers,
+          }),
+          getBodyData: () => delivery.body,
+          getHeaderData: () => delivery.headers,
+          getNodeParameter: (name: string, fallbackValue?: unknown) =>
+            name === "signingSecret"
+              ? params.signingSecret
+              : name === "dataset"
+                ? (params.dataset ?? "")
+                : fallbackValue,
+          getWorkflowStaticData: () => staticData,
+          getNode: () => TEST_NODE,
+          helpers: {
+            returnJsonArray: (items: IDataObject[]) => items.map((json) => ({ json })),
+          },
+        }) as unknown as IWebhookFunctions;
+
+      const first = makeDelivery(1, "r_resume_1/hooks/products/1-10", 1, 10);
+
+      // Fail closed with missing secret or invalid signature.
+      expect(
+        (await trigger.webhook.call(makeCtx(first, { signingSecret: "" }))).workflowData,
+      ).toBeUndefined();
+      const tampered = { ...first, headers: { ...first.headers, "webhook-signature": "v1,AAAA" } };
+      expect(
+        (await trigger.webhook.call(makeCtx(tampered, { signingSecret: secret }))).workflowData,
+      ).toBeUndefined();
+
+      // Dataset filter ignores non-matching datasets without consuming dedup state.
+      expect(
+        (await trigger.webhook.call(makeCtx(first, { signingSecret: secret, dataset: "other" })))
+          .workflowData,
+      ).toBeUndefined();
+
+      // First valid delivery fires once.
+      const fired = await trigger.webhook.call(
+        makeCtx(first, { signingSecret: secret, dataset: "products" }),
+      );
+      expect(fired.workflowData?.[0]?.[0]?.json).toMatchObject({
+        type: "records.available",
+        run_id: "r_resume_1",
+        dataset: "products",
+        from: 1,
+        to: 10,
+        count: 10,
+      });
+
+      // Resumed Run (`run_epoch = 2`, new `webhook-id`) re-delivering same (run_id, dataset, from) never fires twice.
+      const resumedDuplicate = makeDelivery(2, "r_resume_1/hooks/products/1-12-resumed", 1, 12);
+      expect(
+        (await trigger.webhook.call(makeCtx(resumedDuplicate, { signingSecret: secret })))
+          .workflowData,
+      ).toBeUndefined();
+
+      // Next committed range (`from = 11`) fires cleanly.
+      const nextRange = makeDelivery(2, "r_resume_1/hooks/products/11-20", 11, 20);
+      const secondFire = await trigger.webhook.call(makeCtx(nextRange, { signingSecret: secret }));
+      expect(secondFire.workflowData?.[0]?.[0]?.json["from"]).toBe(11);
     },
   );
 });

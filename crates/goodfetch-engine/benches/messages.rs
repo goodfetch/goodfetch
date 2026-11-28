@@ -442,13 +442,91 @@ async fn fulfill(
     Ok(RouteAnswered {})
 }
 
+#[derive(serde::Deserialize)]
+struct StandInRecordsParams {
+    #[serde(default)]
+    after: Option<u64>,
+    #[serde(default)]
+    through: Option<u64>,
+}
+
+async fn stand_in_run_records(
+    params: StandInRecordsParams,
+    context: CallContext,
+) -> Result<Value, CallError> {
+    #[derive(serde::Serialize)]
+    struct SyntheticRecord<'a> {
+        number: u64,
+        value: SyntheticValue<'a>,
+        request_id: &'a str,
+        url: &'a str,
+        committed_at: &'a str,
+        provenance: SyntheticProvenance<'a>,
+    }
+    #[derive(serde::Serialize)]
+    struct SyntheticValue<'a> {
+        sku: u64,
+        title: &'a str,
+    }
+    #[derive(serde::Serialize)]
+    struct SyntheticProvenance<'a> {
+        request_id: &'a str,
+    }
+
+    let stream = context.stream();
+    let start = params.after.unwrap_or(0).saturating_add(1);
+    let end = params.through.unwrap_or(start);
+    let mut count = 0_u64;
+    let mut last = params.after.unwrap_or(0);
+    for number in start..=end {
+        let _ = stream.spend(1).await;
+        let record = SyntheticRecord {
+            number,
+            value: SyntheticValue {
+                sku: number,
+                title: "b3-item",
+            },
+            request_id: "req-1",
+            url: "https://shop.test/item",
+            committed_at: "2026-11-28T00:00:00Z",
+            provenance: SyntheticProvenance {
+                request_id: "req-1",
+            },
+        };
+        if !stream.notify_record("$/record", number, &record).await {
+            break;
+        }
+        count += 1;
+        last = number;
+    }
+    Ok(json!({ "count": count, "last": last }))
+}
+
+const STAND_IN_RUN_RECORDS: Operation = Operation {
+    name: "run.records",
+    description: "B3 stand-in `run.records` for the HTTP listener Records route.",
+    class: OperationClass::Read,
+    kind: OperationKind::Sequence,
+    reach: Reach::AllSurfaces,
+    params: schema_of::<Value>,
+    result: schema_of::<Value>,
+    events: &[],
+    cancellable: true,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: PROTOCOL_VERSION,
+};
+
 /// The engine's own operations and the stand-ins, each call doing `plant`
 /// first.
 fn composition(plant: Option<Plant>) -> Composition {
     let stand_ins = Contribution::new("b3-stand-ins")
         .with_handler(Handler::new(&ROUTE_FULFILL, fulfill))
         .with_handler(Handler::new(&PLUGIN_CALL, plugin_call))
-        .with_handler(Handler::new(&PLUGIN_STORE_BODY, store_body));
+        .with_handler(Handler::new(&PLUGIN_STORE_BODY, store_body))
+        .with_handler(Handler::new(&STAND_IN_RUN_RECORDS, stand_in_run_records).streaming());
     let engine = goodfetch_engine::contribution();
     match plant {
         None => Composition::default().with(engine).with(stand_ins),
@@ -773,15 +851,20 @@ async fn send_http_rpc_traffic(
     let mut outgoing = 0;
     let large_body = "QUJD".repeat(LARGE_BYTES / 4);
     let large_count = traffic.large + 2 * traffic.plugin;
+    // Reserve one of the large calls for a 1,000-Record HTTP Records route
+    // answer (`GET /v1/runs/b3-http/datasets/records/records?from=1&to=1000`,
+    // ADR 0140's E1, issue 1525) so B3 holds it to the same register figures.
+    let records_route_calls = usize::from(large_count > 0);
+    let fulfill_count = large_count - records_route_calls;
     let start_id = 1_usize;
-    let finish_id = 2 + traffic.small + large_count;
+    let finish_id = 2 + traffic.small + fulfill_count;
     let bodies = std::iter::once(format!(
         "{{\"jsonrpc\":\"2.0\",\"id\":{start_id},\"method\":\"run.start\",\"params\":{{\"run_id\":\"b3-http\"}}}}"
     ))
     .chain((2..=1 + traffic.small).map(|current| {
         format!("{{\"jsonrpc\":\"2.0\",\"id\":{current},\"method\":\"engine.info\",\"params\":{{}}}}")
     }))
-    .chain((2 + traffic.small..=1 + traffic.small + large_count).map(|current| {
+    .chain((2 + traffic.small..=1 + traffic.small + fulfill_count).map(|current| {
         format!(
             "{{\"jsonrpc\":\"2.0\",\"id\":{current},\"method\":\"route.fulfill\",\"params\":{{\"route_id\":\"route-1\",\"status\":200,\"body\":\"{large_body}\"}}}}"
         )
@@ -796,7 +879,7 @@ async fn send_http_rpc_traffic(
             .header("Host", HTTP_ADDRESS)
             .header("Authorization", auth)
             .header(HEADER_PROTOCOL, &protocol)
-            .header(HEADER_PRODUCT, "collie")
+            .header(HEADER_PRODUCT, "foxhound")
             .header(HEADER_FORM, "catalog")
             .body(Full::new(Bytes::from(body)))
             .expect("invariant: literal HTTP RPC request");
@@ -810,6 +893,29 @@ async fn send_http_rpc_traffic(
             .collect()
             .await
             .expect("invariant: HTTP RPC response body reads");
+        outgoing += 1;
+    }
+    if records_route_calls > 0 {
+        let request = hyper::Request::builder()
+            .method(hyper::Method::GET)
+            .uri("/v1/runs/b3-http/datasets/records/records?from=1&to=1000")
+            .header("Host", HTTP_ADDRESS)
+            .header("Authorization", auth)
+            .header(HEADER_PROTOCOL, &protocol)
+            .header(HEADER_PRODUCT, "foxhound")
+            .header(HEADER_FORM, "catalog")
+            .body(Full::new(Bytes::new()))
+            .expect("invariant: literal HTTP Records request");
+        let response = sender
+            .send_request(request)
+            .await
+            .expect("invariant: HTTP Records request succeeds");
+        assert_eq!(response.status(), hyper::StatusCode::OK);
+        let _ = response
+            .into_body()
+            .collect()
+            .await
+            .expect("invariant: HTTP Records response body reads");
         outgoing += 1;
     }
     outgoing
@@ -946,7 +1052,10 @@ pub(crate) fn run(
     home: &Path,
 ) -> Sent {
     let identity = Identity {
-        product: Product::Collie,
+        product: match carriage {
+            Carriage::HttpRpc => Product::Foxhound,
+            Carriage::Stdio | Carriage::WebSocket => Product::Collie,
+        },
         product_version: ProductVersion::parse("0.0.0").expect("invariant: a literal version"),
         channel: Channel::CratesIo,
     };

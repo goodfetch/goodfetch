@@ -140,6 +140,9 @@ secrecy.workspace = true
 # The tracer crawl served from an axum handler, its Router driven as a
 # tower Service (tests/it/sdk/crawl.rs).
 axum.workspace = true
+# J-055 signs a self-signed certificate for the Exposed Daemon HTTP listener's
+# endpoint-table (#375) verification over TLS.
+rcgen = { workspace = true, features = ["pem", "ring"] }
 tower-service.workspace = true
 goodfetch-dev-workspace-hack.workspace = true
 

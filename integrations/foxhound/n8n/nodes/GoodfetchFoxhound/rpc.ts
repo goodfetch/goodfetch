@@ -607,3 +607,69 @@ export async function verifyStandardWebhookSignature(options: {
   }
   return false;
 }
+
+export interface RecordsAvailablePayload {
+  readonly type: "records.available";
+  readonly run_id: string;
+  readonly dataset: string;
+  readonly from: number;
+  readonly to: number;
+  readonly count: number;
+  readonly fetch_url: string;
+  readonly run_epoch?: number | undefined;
+}
+
+export function recordsAvailableDedupKey(
+  payload: Pick<RecordsAvailablePayload, "run_id" | "dataset" | "from">,
+): string {
+  return `${payload.run_id}\0${payload.dataset}\0${String(payload.from)}`;
+}
+
+export function parseRecordsAvailablePayload(body: unknown): RecordsAvailablePayload | undefined {
+  if (!isRecord(body)) {
+    return undefined;
+  }
+  const runEpoch =
+    typeof body["run_epoch"] === "number" && Number.isSafeInteger(body["run_epoch"])
+      ? body["run_epoch"]
+      : undefined;
+  const candidate = isRecord(body["data"]) ? body["data"] : body;
+  if (candidate["type"] !== "records.available") {
+    return undefined;
+  }
+  const runId = candidate["run_id"];
+  const dataset = candidate["dataset"];
+  const from = candidate["from"];
+  const to = candidate["to"];
+  const count = candidate["count"];
+  const fetchUrl = candidate["fetch_url"];
+  if (
+    typeof runId !== "string" ||
+    runId.length === 0 ||
+    typeof dataset !== "string" ||
+    dataset.length === 0 ||
+    typeof from !== "number" ||
+    !Number.isSafeInteger(from) ||
+    from < 1 ||
+    typeof to !== "number" ||
+    !Number.isSafeInteger(to) ||
+    to < from ||
+    typeof count !== "number" ||
+    !Number.isSafeInteger(count) ||
+    count < 1 ||
+    typeof fetchUrl !== "string" ||
+    fetchUrl.length === 0
+  ) {
+    return undefined;
+  }
+  return {
+    type: "records.available",
+    run_id: runId,
+    dataset,
+    from,
+    to,
+    count,
+    fetch_url: fetchUrl,
+    ...(runEpoch === undefined ? {} : { run_epoch: runEpoch }),
+  };
+}

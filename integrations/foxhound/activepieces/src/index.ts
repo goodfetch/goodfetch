@@ -10,6 +10,7 @@ import { startCatalogRunAction } from "./actions/start-catalog-run.ts";
 import { startCrawlAction } from "./actions/start-crawl.ts";
 import { startRecipeAction } from "./actions/start-recipe.ts";
 import { goodfetchFoxhoundAuth } from "./common/client.ts";
+import { newRecordsTrigger } from "./triggers/new-records.ts";
 import { notificationTrigger } from "./triggers/notification.ts";
 
 export const PIECE_NAME = "goodfetch-foxhound" as const;
@@ -30,7 +31,7 @@ export const goodfetchFoxhoundPiece: Piece<typeof goodfetchFoxhoundAuth> = creat
     getRecordsAction,
     exportDatasetAction,
   ],
-  triggers: [notificationTrigger],
+  triggers: [notificationTrigger, newRecordsTrigger],
 });
 
 export {
@@ -41,6 +42,7 @@ export {
   startCatalogRunAction,
   startCrawlAction,
   startRecipeAction,
+  newRecordsTrigger,
   notificationTrigger,
   goodfetchFoxhoundAuth,
 };
@@ -59,4 +61,5 @@ export type { GetRunReportProps } from "./actions/get-run-report.ts";
 export type { StartCatalogRunProps } from "./actions/start-catalog-run.ts";
 export type { StartCrawlProps } from "./actions/start-crawl.ts";
 export type { StartRecipeProps } from "./actions/start-recipe.ts";
+export type { NewRecordsTriggerProps } from "./triggers/new-records.ts";
 export type { NotificationTriggerProps } from "./triggers/notification.ts";

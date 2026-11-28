@@ -3926,6 +3926,16 @@
       ]
     },
     {
+      "id": "integration:activepieces/new-records",
+      "kind": "integration",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "integration:activepieces/notification",
       "kind": "integration",
       "area": 11,
@@ -4007,6 +4017,16 @@
       "status": "active",
       "products": [
         "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "integration:n8n/new-records",
+      "kind": "integration",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
         "foxhound"
       ]
     },
@@ -15961,6 +15981,16 @@
       ]
     },
     {
+      "id": "story:11-1140",
+      "kind": "story",
+      "area": 11,
+      "milestone": "M4 Everything else",
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "story:11-1142",
       "kind": "story",
       "area": 11,
@@ -15975,6 +16005,16 @@
       "kind": "story",
       "area": 11,
       "milestone": "M2 Client surfaces",
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "story:11-1144",
+      "kind": "story",
+      "area": 11,
+      "milestone": "M4 Everything else",
       "status": "active",
       "products": [
         "foxhound"

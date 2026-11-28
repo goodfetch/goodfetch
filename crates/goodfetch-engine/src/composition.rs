@@ -63,7 +63,7 @@ use goodfetch_protocol::run::{RunId, RunKind};
 use goodfetch_protocol::secret_reference::Provider;
 
 pub use call_streams::{CallInput, CallStream};
-pub(crate) use call_streams::{CallNotifier, InputSender};
+pub(crate) use call_streams::{CallNotifier, InputSender, RecordsCollector};
 pub(crate) use closing::Closing;
 pub use params::Params;
 

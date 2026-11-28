@@ -2840,3 +2840,20 @@ journey = false
 not_journey = "part"
 product = "foxhound"
 status = "active"
+
+[[story]]
+id = 1140
+title = "As a workflow-tool user, I want a trigger for new Records, a record-range thin webhook that carries the range and not the Records and whose fetch URL is `GET /v1/runs/<run>/datasets/<dataset>/records?from=<n>&to=<m>` on the HTTP listener, so that a flow starts when a crawl commits and fetches only what it needs **(shape)** (ADRs 0027, 0095)."
+milestone = "M4 Everything else"
+journey = true
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1144
+title = "As a developer, I want the HTTP listener's Foxhound route and Collie's `POST /v1/rpc` and `GET /v1/events` to share one token and one set of refusals, configured only by `http_listener.*`, so that a crawl's Records are fetched over HTTP by anything that holds the token **(shape)** (ADRs 0027, 0049)."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"

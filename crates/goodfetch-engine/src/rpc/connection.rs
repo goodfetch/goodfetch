@@ -97,7 +97,8 @@ use crate::clock::Clock;
 use crate::composition::params::Arrived;
 use crate::composition::{
     Answered, CallChannels, CallContext, CallInput, CallNotifier, CallStream, Closing,
-    ConnectionContext, DaemonSide, Driver, Handler, Handlers, InputSender, RunOfCall,
+    ConnectionContext, DaemonSide, Driver, Handler, Handlers, InputSender, RecordsCollector,
+    RunOfCall,
 };
 use crate::crash_report;
 use crate::endpoint::{Authorities, Exposure, Termination, same_token};
@@ -1860,6 +1861,21 @@ fn engine_panicked(metrics: &Metrics) -> CallError {
     )
 }
 
+/// The most Records one `GET /v1/runs/<run>/datasets/<dataset>/records` answer
+/// carries (ADR 0027; spec #611, issue 1525).
+pub(crate) const MAX_RECORDS_PER_ANSWER: u64 = 1_000;
+
+/// One `GET /v1/runs/<run>/datasets/<dataset>/records?from=<n>&to=<m>` request
+/// handed to `rpc` by the Daemon's HTTP listener (ADR 0027; ADR 0140's E1).
+pub(crate) struct HttpRecordsRequest {
+    pub(crate) hello: Option<HelloParams>,
+    pub(crate) run_id: goodfetch_protocol::run::RunId,
+    pub(crate) dataset: String,
+    pub(crate) from: u64,
+    pub(crate) to: Option<u64>,
+    pub(crate) fallback_trace: Option<TraceContext>,
+}
+
 /// One `POST /v1/rpc` request handed to `rpc` by the Daemon's HTTP listener
 /// (ADR 0027; ADR 0140's E1): its `hello` fields from the HTTP headers, its
 /// raw JSON-RPC body, and any W3C Trace Context from HTTP headers.
@@ -1869,15 +1885,17 @@ pub(crate) struct HttpRequest {
     pub(crate) fallback_trace: Option<TraceContext>,
 }
 
-/// What HTTP status category `rpc` answered a `POST /v1/rpc` request with.
+/// What HTTP status category `rpc` answered an HTTP listener request with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HttpStatus {
-    /// A JSON-RPC response (`result` or application `error`) was produced.
+    /// A JSON payload (`result`, application `error`, or Records range) was produced.
     Ok,
     /// A JSON-RPC notification was accepted with no reply body.
     Accepted,
     /// The `hello` headers, JSON syntax, or JSON-RPC framing were refused.
     BadRequest,
+    /// The named Run or Dataset was not found.
+    NotFound,
 }
 
 /// The single answer to a `POST /v1/rpc` request.
@@ -1935,6 +1953,294 @@ pub(crate) async fn check_http_hello(
             Err(error)
         }
     }
+}
+
+/// Serves one `GET /v1/runs/<run>/datasets/<dataset>/records?from=<n>&to=<m>`
+/// request by dispatching `run.records` ONCE through `composition` with a
+/// direct [`RecordsCollector`] stream so each Record is encoded once straight
+/// into the HTTP response bytes (ADRs 0027 and 0140's E1/F2; spec #611, issue
+/// 1525).
+///
+/// # Cancel safety
+///
+/// Dropping the future leaves the call's task to `owner`, which stops it.
+pub(crate) async fn serve_http_records(
+    context: HttpContext,
+    request: HttpRecordsRequest,
+    owner: &TaskOwner,
+) -> HttpAnswer {
+    let form = request
+        .hello
+        .as_ref()
+        .and_then(|hello| hello.form)
+        .unwrap_or(Surface::HttpListener.form());
+    let metrics = context.dispatch.metrics.clone();
+    let masks = context.dispatch.masks.clone();
+    let work = context.dispatch.work().clone();
+    let serving = serve_http_records_inner(context, request, form, owner);
+    if let Ok(answer) = AssertUnwindSafe(serving).catch_unwind().await {
+        answer
+    } else {
+        metrics.panicked(PanicEnded::Connection);
+        tracing::error!(
+            owner = OwnerKind::Connection.as_str(),
+            crash_report = crash_report::take_written().as_deref(),
+            "the task that serves an HTTP Records request panicked"
+        );
+        HttpAnswer {
+            status: HttpStatus::Ok,
+            body: Some(http_error_bytes(
+                &engine_panicked(&metrics),
+                form,
+                &masks,
+                &work,
+            )),
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct RecordsQuery<'a> {
+    run_id: &'a goodfetch_protocol::run::RunId,
+    dataset: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    after: Option<u64>,
+    through: u64,
+}
+
+async fn resolve_http_records_setup(
+    context: &HttpContext,
+    hello: Option<&HelloParams>,
+    form: Form,
+) -> Result<(handshake::Accepted, Handler), HttpAnswer> {
+    const RUN_RECORDS: &str = "run.records";
+
+    let accepted = match hello {
+        Some(hello) => {
+            match handshake::answer(&context.dispatch.identity, context.events.instance(), hello) {
+                Ok(accepted) => {
+                    record(HELLO, None);
+                    Some(accepted)
+                }
+                Err(refusal) => {
+                    let handover = if refusal.by_product_or_version() {
+                        context.daemon.refusing().await
+                    } else {
+                        false
+                    };
+                    let error = refusal.into_error(handover);
+                    record(HELLO, Some(error.code()));
+                    return Err(HttpAnswer {
+                        status: HttpStatus::BadRequest,
+                        body: Some(http_error_bytes(
+                            &error,
+                            form,
+                            &context.dispatch.masks,
+                            context.dispatch.work(),
+                        )),
+                    });
+                }
+            }
+        }
+        None => None,
+    };
+
+    let Some(handler) = context.dispatch.handlers.get(RUN_RECORDS).cloned() else {
+        let error = if !context
+            .dispatch
+            .identity
+            .product
+            .contains(Product::Foxhound)
+            && foxhound_names::OPERATIONS.contains(&RUN_RECORDS)
+        {
+            not_in_product(
+                &context.dispatch.identity,
+                Requested::Name(RUN_RECORDS),
+                Product::Foxhound,
+                accepted.as_ref().is_some_and(|a| a.behind_gateway),
+            )
+        } else {
+            CallError::protocol(
+                ProtocolFailure::MethodNotFound,
+                format!("no Product carries the operation `{RUN_RECORDS}`"),
+            )
+        };
+        record(RUN_RECORDS, Some(error.code()));
+        return Err(HttpAnswer {
+            status: HttpStatus::BadRequest,
+            body: Some(http_error_bytes(
+                &error,
+                form,
+                &context.dispatch.masks,
+                context.dispatch.work(),
+            )),
+        });
+    };
+
+    let accepted = accepted.unwrap_or_else(|| {
+        let default_hello = HelloParams {
+            protocol_version: goodfetch_protocol::catalog::PROTOCOL_VERSION,
+            surface: Surface::HttpListener,
+            client_surface: None,
+            needs: Some(context.dispatch.identity.product),
+            product_version: context.dispatch.identity.product_version.clone(),
+            token: None,
+            form: Some(form),
+            log_level: None,
+            settings: Map::new(),
+            handlers: BTreeMap::new(),
+            keep_daemon_alive: false,
+        };
+        handshake::answer(
+            &context.dispatch.identity,
+            context.events.instance(),
+            &default_hello,
+        )
+        .ok()
+        .expect("invariant: default HTTP listener hello matches this engine")
+    });
+    Ok((accepted, handler))
+}
+
+fn finish_http_records_outcome(
+    context: &HttpContext,
+    collector: RecordsCollector,
+    requested_to: Option<u64>,
+    form: Form,
+    span: tracing::Span,
+    outcome: Result<crate::composition::Answered, CallError>,
+) -> HttpAnswer {
+    const RUN_RECORDS: &str = "run.records";
+
+    match outcome {
+        Ok(_answered) => {
+            record(RUN_RECORDS, None);
+            drop(span);
+            match collector.finish(requested_to) {
+                Ok(bytes) => {
+                    context.dispatch.work().count(Row::MessageEncodes);
+                    let masked = context
+                        .dispatch
+                        .masks
+                        .apply_json_line(bytes, Scope::Returned);
+                    HttpAnswer {
+                        status: HttpStatus::Ok,
+                        body: Some(masked),
+                    }
+                }
+                Err(detail) => {
+                    let error = CallError::protocol(ProtocolFailure::InternalError, detail);
+                    HttpAnswer {
+                        status: HttpStatus::BadRequest,
+                        body: Some(http_error_bytes(
+                            &error,
+                            form,
+                            &context.dispatch.masks,
+                            context.dispatch.work(),
+                        )),
+                    }
+                }
+            }
+        }
+        Err(error) => {
+            record(RUN_RECORDS, Some(error.code()));
+            trace::record_failure(&span, error.code(), error.wire_code());
+            drop(span);
+            let status = match error.code() {
+                "run_not_found" | "dataset_unknown" => HttpStatus::NotFound,
+                _ => HttpStatus::BadRequest,
+            };
+            HttpAnswer {
+                status,
+                body: Some(http_error_bytes(
+                    &error,
+                    form,
+                    &context.dispatch.masks,
+                    context.dispatch.work(),
+                )),
+            }
+        }
+    }
+}
+
+async fn serve_http_records_inner(
+    context: HttpContext,
+    request: HttpRecordsRequest,
+    form: Form,
+    owner: &TaskOwner,
+) -> HttpAnswer {
+    const RUN_RECORDS: &str = "run.records";
+
+    let (accepted, handler) =
+        match resolve_http_records_setup(&context, request.hello.as_ref(), form).await {
+            Ok(setup) => setup,
+            Err(answer) => return answer,
+        };
+
+    let connection = http_connection_context(&context, &accepted, form).await;
+    let _opened_client = context.daemon.opened(accepted.surface, accepted.holding);
+
+    let lookahead = request.from.saturating_add(MAX_RECORDS_PER_ANSWER);
+    let through = request.to.map_or(lookahead, |to| to.min(lookahead));
+    let after = (request.from > 1).then_some(request.from - 1);
+    let params_json = serde_json::to_string(&RecordsQuery {
+        run_id: &request.run_id,
+        dataset: &request.dataset,
+        after,
+        through,
+    })
+    .expect("invariant: RecordsQuery always encodes");
+
+    let collector = RecordsCollector::new(&request.dataset, request.from, MAX_RECORDS_PER_ANSWER);
+    let credits = Credits::new();
+    credits.grant(u32::try_from(MAX_RECORDS_PER_ANSWER + 1).unwrap_or(u32::MAX));
+    let id = RequestId::Number(1);
+    let notifier = CallNotifier::for_records(id.clone(), collector.clone());
+    let stream = CallStream::new(notifier, credits);
+    let token = owner.token().child_token();
+    let call_context = CallContext::new(
+        connection,
+        handler.operation(),
+        id.clone(),
+        token.clone(),
+        Some(CallChannels::new(Some(stream), None)),
+    );
+
+    let arrived = Arrived::new(Some(&params_json), context.dispatch.work());
+    let answer = match handler.call(arrived.params(), call_context) {
+        Ok(answer) => answer,
+        Err(error) => {
+            record(RUN_RECORDS, Some(error.code()));
+            return HttpAnswer {
+                status: HttpStatus::BadRequest,
+                body: Some(http_error_bytes(
+                    &error,
+                    form,
+                    &context.dispatch.masks,
+                    context.dispatch.work(),
+                )),
+            };
+        }
+    };
+
+    let span = trace::server_span(
+        RUN_RECORDS,
+        &id,
+        &trace::Ids::default(),
+        request.fallback_trace.as_ref(),
+    );
+    let watch = CallWatch {
+        answer: answer.instrument(span.clone()),
+        metrics: context.dispatch.metrics.clone(),
+    };
+    let closing = context.daemon.closing().clone();
+    let outcome = tokio::select! {
+        biased;
+        outcome = watch => outcome,
+        () = token.cancelled() => Err(closing.error().unwrap_or_else(cancelled_by_client)),
+        () = closing.closed() => Err(closing.error().unwrap_or_else(cancelled_by_client)),
+    };
+    finish_http_records_outcome(&context, collector, request.to, form, span, outcome)
 }
 
 /// Serves one `POST /v1/rpc` request as a single-request Connection carriage

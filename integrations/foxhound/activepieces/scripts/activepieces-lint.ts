@@ -118,11 +118,13 @@ export function lintActivepiecesPiece(packageDir: string): ActivepiecesLintResul
   }
 
   const triggersMap = goodfetchFoxhoundPiece.triggers();
-  if (triggersMap["notification"] === undefined) {
-    violations.push({
-      rule: "activepieces/missing-trigger",
-      message: "Missing trigger notification on goodfetch-foxhound piece.",
-    });
+  for (const name of ["notification", "new-records"]) {
+    if (triggersMap[name] === undefined) {
+      violations.push({
+        rule: "activepieces/missing-trigger",
+        message: `Missing trigger ${name} on goodfetch-foxhound piece.`,
+      });
+    }
   }
 
   return {

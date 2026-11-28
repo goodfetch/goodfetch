@@ -50,9 +50,9 @@ export interface IntegrationActionSpec {
 }
 
 export interface IntegrationTriggerSpec {
-  readonly id: "notification";
-  readonly subscribeOperation: "notification.subscribe";
-  readonly unsubscribeOperation: "notification.unsubscribe";
+  readonly id: "notification" | "new-records";
+  readonly subscribeOperation: "notification.subscribe" | null;
+  readonly unsubscribeOperation: "notification.unsubscribe" | null;
   readonly description: string;
 }
 
@@ -108,6 +108,13 @@ export const INTEGRATION_TRIGGERS: readonly IntegrationTriggerSpec[] = [
     subscribeOperation: "notification.subscribe",
     unsubscribeOperation: "notification.unsubscribe",
     description: "Fire when a Foxhound Run emits a selected Notification event.",
+  },
+  {
+    id: "new-records",
+    subscribeOperation: null,
+    unsubscribeOperation: null,
+    description:
+      "Fire when a Foxhound crawl commits a range of Records through a thin webhook Sink (`records.available`); changes no engine configuration.",
   },
 ] as const;
 
@@ -582,4 +589,241 @@ export async function verifyNotificationDelivery(
   options?: VerifyWebhookOptions,
 ): Promise<NotificationPayload> {
   return verifyWebhook(body, headers, secret, options);
+}
+
+/** A thin webhook Sink's `records.available` payload (ADRs 0026, 0027; spec #611, issue 1525). */
+export interface RecordsAvailablePayload {
+  readonly type: "records.available";
+  readonly run_id: string;
+  readonly dataset: string;
+  readonly from: number;
+  readonly to: number;
+  readonly count: number;
+  readonly fetch_url: string;
+  readonly run_epoch?: number | undefined;
+}
+
+/** Deduplication key `(run_id, dataset, from)` for `new-records` triggers so a
+ * resumed Run or retry never fires the same range twice. */
+export function recordsAvailableDedupKey(
+  payload: Pick<RecordsAvailablePayload, "run_id" | "dataset" | "from">,
+): string {
+  return `${payload.run_id}\0${payload.dataset}\0${String(payload.from)}`;
+}
+
+/** Parses and validates a `records.available` payload (accepting either the
+ * Standard Webhooks Sink envelope `{ run_epoch, data }` or the direct payload
+ * object); returns `undefined` when invalid. */
+export function parseRecordsAvailablePayload(body: unknown): RecordsAvailablePayload | undefined {
+  if (!isRecord(body)) {
+    return undefined;
+  }
+  const runEpoch =
+    typeof body["run_epoch"] === "number" && Number.isSafeInteger(body["run_epoch"])
+      ? body["run_epoch"]
+      : undefined;
+  const candidate = isRecord(body["data"]) ? body["data"] : body;
+  if (candidate["type"] !== "records.available") {
+    return undefined;
+  }
+  const runId = candidate["run_id"];
+  const dataset = candidate["dataset"];
+  const from = candidate["from"];
+  const to = candidate["to"];
+  const count = candidate["count"];
+  const fetchUrl = candidate["fetch_url"];
+  if (
+    typeof runId !== "string" ||
+    runId.length === 0 ||
+    typeof dataset !== "string" ||
+    dataset.length === 0 ||
+    typeof from !== "number" ||
+    !Number.isSafeInteger(from) ||
+    from < 1 ||
+    typeof to !== "number" ||
+    !Number.isSafeInteger(to) ||
+    to < from ||
+    typeof count !== "number" ||
+    !Number.isSafeInteger(count) ||
+    count < 1 ||
+    typeof fetchUrl !== "string" ||
+    fetchUrl.length === 0
+  ) {
+    return undefined;
+  }
+  return {
+    type: "records.available",
+    run_id: runId,
+    dataset,
+    from,
+    to,
+    count,
+    fetch_url: fetchUrl,
+    ...(runEpoch === undefined ? {} : { run_epoch: runEpoch }),
+  };
+}
+
+function readWebhookHeader(headers: WebhookHeaders, name: string): string | undefined {
+  if (headers instanceof Headers) {
+    return headers.get(name) ?? undefined;
+  }
+  const lower = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() !== lower || value === undefined) {
+      continue;
+    }
+    const first = typeof value === "string" ? value : value[0];
+    if (first !== undefined) {
+      return first;
+    }
+  }
+  return undefined;
+}
+
+function decodeBase64(input: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(input);
+  const buffer = new ArrayBuffer(binary.length);
+  const bytes = new Uint8Array(buffer);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function encodeBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
+  }
+  return btoa(binary);
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+/** Verifies a Standard Webhooks signed `records.available` thin-webhook Sink
+ * delivery (fail-closed) and returns its validated [`RecordsAvailablePayload`]. */
+export async function verifyRecordsAvailableDelivery(
+  body: string | Uint8Array,
+  headers: WebhookHeaders,
+  secret: string | readonly string[],
+  options: VerifyWebhookOptions = {},
+): Promise<RecordsAvailablePayload> {
+  const secrets = (typeof secret === "string" ? [secret] : secret).filter(
+    (s) => typeof s === "string" && s.trim().length > 0,
+  );
+  if (secrets.length === 0) {
+    throw new IntegrationToolError({
+      code: "webhook_invalid",
+      group: "program",
+      fix: "Configure the thin webhook Sink's `whsec_` signing secret on the trigger.",
+      message: "no webhook signing secret was provided",
+    });
+  }
+  const id = readWebhookHeader(headers, "webhook-id");
+  const timestamp = readWebhookHeader(headers, "webhook-timestamp");
+  const signature = readWebhookHeader(headers, "webhook-signature");
+  if (id === undefined || timestamp === undefined || signature === undefined) {
+    throw new IntegrationToolError({
+      code: "webhook_invalid",
+      group: "program",
+      fix: "Ensure the thin webhook delivery carries `webhook-id`, `webhook-timestamp`, and `webhook-signature` headers.",
+      message: "missing Standard Webhooks signature headers",
+    });
+  }
+  const parsedTs = Number(timestamp);
+  if (!Number.isSafeInteger(parsedTs)) {
+    throw new IntegrationToolError({
+      code: "webhook_invalid",
+      group: "program",
+      fix: "Check that `webhook-timestamp` is a Unix timestamp in seconds.",
+      message: "invalid `webhook-timestamp` header",
+    });
+  }
+  const nowSeconds = Math.floor((options.at ?? new Date()).getTime() / 1000);
+  const toleranceSeconds = Math.floor((options.tolerance ?? 5 * 60 * 1000) / 1000);
+  if (Math.abs(nowSeconds - parsedTs) > toleranceSeconds) {
+    throw new IntegrationToolError({
+      code: "webhook_invalid",
+      group: "program",
+      fix: "Verify clock skew between the Foxhound Daemon and the workflow host.",
+      message: "webhook timestamp is outside the allowed tolerance",
+    });
+  }
+  const rawBody = typeof body === "string" ? body : new TextDecoder().decode(body);
+  const signedBytes = new TextEncoder().encode(`${id}.${timestamp}.${rawBody}`);
+  const candidates = signature.trim().split(/\s+/);
+
+  let verified = false;
+  for (const current of secrets) {
+    const rawKey = current.startsWith("whsec_") ? current.slice("whsec_".length) : current;
+    let keyBytes: Uint8Array<ArrayBuffer>;
+    try {
+      keyBytes = decodeBase64(rawKey);
+    } catch {
+      continue;
+    }
+    const cryptoKey = await crypto.subtle.importKey(
+      "raw",
+      keyBytes,
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    const mac = await crypto.subtle.sign("HMAC", cryptoKey, signedBytes);
+    const expected = encodeBase64(new Uint8Array(mac));
+    for (const candidate of candidates) {
+      const parts = candidate.split(",");
+      if (
+        parts.length === 2 &&
+        parts[0] === "v1" &&
+        parts[1] !== undefined &&
+        constantTimeEqual(parts[1], expected)
+      ) {
+        verified = true;
+        break;
+      }
+    }
+    if (verified) {
+      break;
+    }
+  }
+  if (!verified) {
+    throw new IntegrationToolError({
+      code: "webhook_invalid",
+      group: "program",
+      fix: "Verify that the trigger's signing secret matches the thin webhook Sink's `webhook.signing_secret`.",
+      message: "webhook signature did not match any trusted secret",
+    });
+  }
+
+  let parsedBody: unknown;
+  try {
+    parsedBody = JSON.parse(rawBody);
+  } catch {
+    throw new IntegrationToolError({
+      code: "webhook_invalid",
+      group: "program",
+      fix: "Deliver a JSON `records.available` payload from a Foxhound thin webhook Sink.",
+      message: "webhook body is not valid JSON",
+    });
+  }
+  const payload = parseRecordsAvailablePayload(parsedBody);
+  if (payload === undefined) {
+    throw new IntegrationToolError({
+      code: "webhook_invalid",
+      group: "program",
+      fix: "Deliver a `records.available` thin webhook payload carrying `run_id`, `dataset`, `from`, `to`, `count`, and `fetch_url`.",
+      message: "webhook body is not a valid `records.available` payload",
+    });
+  }
+  return payload;
 }

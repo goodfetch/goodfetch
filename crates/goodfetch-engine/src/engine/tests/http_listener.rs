@@ -1285,3 +1285,228 @@ fn http_listener_runs_report_form_origin_in_explained_settings() {
     assert_eq!(timeout_nav["layer"], "run");
     assert_eq!(timeout_nav["origin"], "form");
 }
+
+const TEST_RUN_RECORDS: Operation = Operation {
+    name: "run.records",
+    description: "Test streaming `run.records` handler for HTTP Records route tests.",
+    class: OperationClass::Read,
+    kind: OperationKind::Sequence,
+    reach: Reach::AllSurfaces,
+    params: schema_of::<Value>,
+    result: schema_of::<Value>,
+    events: &[],
+    cancellable: true,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
+};
+
+fn records_contribution(total: u64) -> Contribution {
+    Contribution::new("test-http-records").with_handler(
+        Handler::new(
+            &TEST_RUN_RECORDS,
+            move |params: Value, context: CallContext| async move {
+                let after = params.get("after").and_then(Value::as_u64).unwrap_or(0);
+                let through = params
+                    .get("through")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(total);
+                let stream = context.stream();
+                let start = after.saturating_add(1);
+                let end = through.min(total);
+                let mut count = 0_u64;
+                let mut last = after;
+                for number in start..=end {
+                    let _ = stream.spend(1).await;
+                    let record = json!({
+                        "number": number,
+                        "value": { "sku": format!("sku-{number}") },
+                        "request_id": format!("req-{number}"),
+                        "url": format!("https://shop.test/item/{number}"),
+                        "committed_at": "2026-11-28T00:00:00Z",
+                        "provenance": { "request_id": format!("req-{number}") }
+                    });
+                    if !stream.notify_record("$/record", number, &record).await {
+                        break;
+                    }
+                    count += 1;
+                    last = number;
+                }
+                Ok::<Value, CallError>(json!({ "count": count, "last": last }))
+            },
+        )
+        .streaming(),
+    )
+}
+
+fn valid_records_request(uri: &str, headers: &[(&str, &str)]) -> Request<Full<Bytes>> {
+    let mut builder = Request::builder()
+        .method(Method::GET)
+        .uri(uri)
+        .header("Host", HTTP_ADDRESS)
+        .header(
+            "Authorization",
+            format!("Bearer {HTTP_LISTENER_TEST_TOKEN}"),
+        );
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    builder.body(Full::new(Bytes::new())).unwrap()
+}
+
+async fn exercise_records_refusals(
+    http_dialer: &InMemoryDialer,
+) -> (u16, Option<String>, u16, u16, u16, u16, Value) {
+    let (s_missing, www_missing, _) = send_http(
+        http_dialer,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/v1/runs/r-big/datasets/products/records?from=1&to=10")
+            .header("Host", HTTP_ADDRESS)
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    let (s_query, _, _) = send_http(
+        http_dialer,
+        Request::builder()
+            .method(Method::GET)
+            .uri(format!(
+                "/v1/runs/r-big/datasets/products/records?from=1&to=10&access_token={HTTP_LISTENER_TEST_TOKEN}"
+            ))
+            .header("Host", HTTP_ADDRESS)
+            .header(
+                "Authorization",
+                format!("Bearer {HTTP_LISTENER_TEST_TOKEN}"),
+            )
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    let (s_host, _, _) = send_http(
+        http_dialer,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/v1/runs/r-big/datasets/products/records?from=1&to=10")
+            .header("Host", "foreign.invalid")
+            .header(
+                "Authorization",
+                format!("Bearer {HTTP_LISTENER_TEST_TOKEN}"),
+            )
+            .body(Full::new(Bytes::new()))
+            .unwrap(),
+    )
+    .await;
+    let (s_origin, _, _) = send_http(
+        http_dialer,
+        valid_records_request(
+            "/v1/runs/r-big/datasets/products/records?from=1&to=10",
+            &[("Origin", "https://foreign.invalid")],
+        ),
+    )
+    .await;
+    let (s_proto, _, p_proto) = send_http(
+        http_dialer,
+        valid_records_request(
+            "/v1/runs/r-big/datasets/products/records?from=1&to=10",
+            &[(HEADER_PROTOCOL, "999.0")],
+        ),
+    )
+    .await;
+    (
+        s_missing,
+        www_missing,
+        s_query,
+        s_host,
+        s_origin,
+        s_proto,
+        p_proto,
+    )
+}
+
+/// `GET /v1/runs/<run>/datasets/<dataset>/records?from=<n>&to=<m>` pages with
+/// `next` over a Dataset larger than 1,000 Records (at most 1,000 per answer),
+/// enforces Bearer token (401), `Host`/`Origin` (403) and refused `hello`
+/// headers (400) identically to `POST /v1/rpc`, and returns `not_in_product` on
+/// a Collie engine (ADRs 0027, 0049 and 0140; spec #611, issue 1525).
+///
+/// Covers: story:11-1140, story:11-1144
+#[test]
+fn get_records_route_pages_over_1000_records_and_enforces_http_listener_refusals() {
+    let test_engine = engine_with(Product::Foxhound, Some(records_contribution(1_250)));
+    let (options, http_dialer) = with_http_listener();
+    let (_, ((s1, p1), (s2, p2), refusals)) = served(
+        &test_engine,
+        &TestEnv::new(),
+        options,
+        |_socket_dialer| async move {
+            let (s1, _, p1) = send_http(
+                &http_dialer,
+                valid_records_request(
+                    "/v1/runs/r-big/datasets/products/records?from=1&to=1250",
+                    &[],
+                ),
+            )
+            .await;
+            let (s2, _, p2) = send_http(
+                &http_dialer,
+                valid_records_request(
+                    "/v1/runs/r-big/datasets/products/records?from=1001&to=1250",
+                    &[],
+                ),
+            )
+            .await;
+            let refusals = exercise_records_refusals(&http_dialer).await;
+            drop(http_dialer);
+            ((s1, p1), (s2, p2), refusals)
+        },
+    );
+
+    let (s_missing, www_missing, s_query, s_host, s_origin, s_proto, p_proto) = refusals;
+    assert_eq!(s1, 200, "{p1}");
+    assert_eq!(p1["dataset"], json!("products"));
+    assert_eq!(p1["from"], json!(1));
+    assert_eq!(p1["to"], json!(1000));
+    assert_eq!(p1["records"].as_array().unwrap().len(), 1000);
+    assert_eq!(p1["next"], json!(1001));
+
+    assert_eq!(s2, 200, "{p2}");
+    assert_eq!(p2["from"], json!(1001));
+    assert_eq!(p2["to"], json!(1250));
+    assert_eq!(p2["records"].as_array().unwrap().len(), 250);
+    assert!(p2["next"].is_null(), "{p2}");
+
+    assert_eq!(s_missing, 401);
+    assert_eq!(www_missing.as_deref(), Some("Bearer"));
+    assert_eq!(s_query, 401);
+    assert_eq!(s_host, 403);
+    assert_eq!(s_origin, 403);
+    assert_eq!(s_proto, 400, "{p_proto}");
+    assert_eq!(
+        p_proto["error"]["data"]["code"],
+        json!("protocol_version_unsupported")
+    );
+
+    let (collie_options, collie_dialer) = with_http_listener();
+    let (_, (collie_status, _, collie_body)) = served(
+        &engine(Product::Collie),
+        &TestEnv::new(),
+        collie_options,
+        |_socket_dialer| async move {
+            let answer = send_http(
+                &collie_dialer,
+                valid_records_request("/v1/runs/r-1/datasets/products/records?from=1&to=10", &[]),
+            )
+            .await;
+            drop(collie_dialer);
+            answer
+        },
+    );
+    assert_eq!(collie_status, 400, "{collie_body}");
+    assert_eq!(
+        collie_body["error"]["data"]["code"],
+        json!("not_in_product")
+    );
+}

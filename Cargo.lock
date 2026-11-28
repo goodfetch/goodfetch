@@ -3500,6 +3500,7 @@ dependencies = [
  "parquet",
  "pulldown-cmark",
  "quick-xml 0.41.0",
+ "rcgen",
  "rstest",
  "rusqlite",
  "schemars",

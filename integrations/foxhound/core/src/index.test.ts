@@ -16,9 +16,11 @@ import {
   IntegrationToolError,
   rangePageParams,
   recordsAnswer,
+  recordsAvailableDedupKey,
   KEPT_OFF_INTEGRATION_OPERATIONS,
   mapCatalogError,
   verifyNotificationDelivery,
+  verifyRecordsAvailableDelivery,
 } from "./index.ts";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("../../../..", import.meta.url)));
@@ -62,7 +64,10 @@ describe("@goodfetch/foxhound-integrations-core", () => {
         "get-records",
         "export-dataset",
       ]);
-      expect(INTEGRATION_TRIGGERS.map((trigger) => trigger.id)).toEqual(["notification"]);
+      expect(INTEGRATION_TRIGGERS.map((trigger) => trigger.id)).toEqual([
+        "notification",
+        "new-records",
+      ]);
 
       const keptOff = new Set(KEPT_OFF_INTEGRATION_OPERATIONS);
       for (const action of INTEGRATION_ACTIONS) {
@@ -247,6 +252,72 @@ describe("@goodfetch/foxhound-integrations-core", () => {
       expect(recordsAnswer("products", range, { records: [{}], next: 5000 }).next).toBeNull();
       expect(recordsAnswer("products", range, { records: [{}] }).next).toBeNull();
       expect(recordsAnswer("products", range, { records: [], next: 900 }).next).toBeNull();
+    },
+  );
+
+  test(
+    "verifies signed records.available thin-webhook deliveries and deduplicates on (run_id, dataset, from)",
+    { tags: ["story:11-1140"] },
+    async () => {
+      const fakeSecret = `whsec_${Buffer.alloc(32, 0x42).toString("base64")}`;
+      const signedAt = 1_760_000_000;
+      const body = JSON.stringify({
+        run_epoch: 1,
+        data: {
+          type: "records.available",
+          run_id: "r_01JTHINWEBHOOK000000000001",
+          dataset: "products",
+          from: 1,
+          to: 25,
+          count: 25,
+          fetch_url:
+            "http://127.0.0.1:7801/v1/runs/r_01JTHINWEBHOOK000000000001/datasets/products/records?from=1&to=25",
+        },
+      });
+      const id = "r_01JTHINWEBHOOK000000000001/hooks/products/1-25";
+      const headers = {
+        "webhook-id": id,
+        "webhook-timestamp": String(signedAt),
+        "webhook-signature": signStandardWebhookV1(fakeSecret, id, signedAt, body),
+      };
+
+      const verified = await verifyRecordsAvailableDelivery(body, headers, fakeSecret, {
+        at: new Date(signedAt * 1000),
+      });
+      expect(verified).toEqual({
+        type: "records.available",
+        run_id: "r_01JTHINWEBHOOK000000000001",
+        dataset: "products",
+        from: 1,
+        to: 25,
+        count: 25,
+        fetch_url:
+          "http://127.0.0.1:7801/v1/runs/r_01JTHINWEBHOOK000000000001/datasets/products/records?from=1&to=25",
+        run_epoch: 1,
+      });
+      expect(recordsAvailableDedupKey(verified)).toBe(
+        recordsAvailableDedupKey({
+          run_id: "r_01JTHINWEBHOOK000000000001",
+          dataset: "products",
+          from: 1,
+        }),
+      );
+      expect(recordsAvailableDedupKey(verified)).not.toBe(
+        recordsAvailableDedupKey({
+          run_id: "r_01JTHINWEBHOOK000000000001",
+          dataset: "products",
+          from: 26,
+        }),
+      );
+
+      await expect(
+        verifyRecordsAvailableDelivery(
+          body,
+          { ...headers, "webhook-signature": "v1,AAAA" },
+          fakeSecret,
+          { at: new Date(signedAt * 1000) },
+        ),
+      ).rejects.toThrow("signature");
     },
   );
 });

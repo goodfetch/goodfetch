@@ -28,6 +28,7 @@ import {
   goodfetchFoxhoundAuth,
   goodfetchFoxhoundPiece,
   mapCatalogErrorToActivepieces,
+  newRecordsTrigger,
   notificationTrigger,
   startCatalogRunAction,
   startCrawlAction,
@@ -244,7 +245,10 @@ describe("goodfetch-foxhound (Activepieces piece)", () => {
         "get-records",
         "export-dataset",
       ]);
-      expect(Object.keys(goodfetchFoxhoundPiece.triggers())).toEqual(["notification"]);
+      expect(Object.keys(goodfetchFoxhoundPiece.triggers())).toEqual([
+        "notification",
+        "new-records",
+      ]);
     },
   );
 
@@ -604,6 +608,134 @@ describe("goodfetch-foxhound (Activepieces piece)", () => {
           { run_id: "r_1", dataset: "products", through: 1, limit: 1 },
           { run_id: "r_1", dataset: "products", format: "jsonl" },
         ]);
+      } finally {
+        await server.close();
+      }
+    },
+  );
+
+  test(
+    "new-records trigger changes no engine configuration on enable/disable, verifies thin-webhook signatures fail-closed, and deduplicates on (run_id, dataset, from) across resumes",
+    { tags: ["story:11-1140", "integration:activepieces/new-records"] },
+    async () => {
+      const server = await startStubRpcServer(() => ({ status: 500, body: {} }));
+      try {
+        const auth = makeAuth(server.url);
+        const store = createMemoryStore();
+        const secret = `whsec_${Buffer.alloc(32, 0x46).toString("base64")}`;
+        const hookCtx: TriggerHookContext<
+          typeof goodfetchFoxhoundAuth,
+          typeof newRecordsTrigger.props,
+          TriggerStrategy.WEBHOOK
+        > = {
+          ...createMockActionContext({
+            propsValue: { signingSecret: secret, dataset: "products" },
+          }),
+          auth,
+          propsValue: { instructions: undefined, signingSecret: secret, dataset: "products" },
+          store,
+          webhookUrl: "https://ap.example.test/hooks/new-records",
+          payload: { body: {}, headers: {}, queryParams: {} },
+        };
+
+        await newRecordsTrigger.onEnable(hookCtx);
+        await newRecordsTrigger.onDisable(hookCtx);
+        // Zero RPC calls made to the Foxhound Daemon.
+        expect(server.requests).toHaveLength(0);
+
+        const now = Math.floor(Date.now() / 1000);
+        const makeRunCtx = (
+          runEpoch: number,
+          webhookId: string,
+          from: number,
+          to: number,
+          overrideSecret?: string,
+          overrideSig?: string,
+          datasetFilter?: string,
+        ): TestOrRunHookContext<
+          typeof goodfetchFoxhoundAuth,
+          typeof newRecordsTrigger.props,
+          TriggerStrategy.WEBHOOK
+        > => {
+          const body = {
+            run_epoch: runEpoch,
+            data: {
+              type: "records.available",
+              run_id: "r_ap_resume_1",
+              dataset: "products",
+              from,
+              to,
+              count: to - from + 1,
+              fetch_url: `http://127.0.0.1:7801/v1/runs/r_ap_resume_1/datasets/products/records?from=${from}&to=${to}`,
+            },
+          };
+          const rawBody = JSON.stringify(body);
+          return {
+            ...createMockActionContext({
+              propsValue: {
+                signingSecret: overrideSecret ?? secret,
+                dataset: datasetFilter,
+              },
+            }),
+            auth,
+            propsValue: {
+              instructions: undefined,
+              signingSecret: overrideSecret ?? secret,
+              dataset: datasetFilter,
+            },
+            store,
+            webhookUrl: "https://ap.example.test/hooks/new-records",
+            payload: {
+              body,
+              rawBody,
+              headers: {
+                "webhook-id": webhookId,
+                "webhook-timestamp": String(now),
+                "webhook-signature":
+                  overrideSig ?? signStandardWebhookV1(secret, webhookId, now, rawBody),
+              },
+              queryParams: {},
+            },
+          };
+        };
+
+        // Fail closed when secret is missing or signature is invalid.
+        expect(await newRecordsTrigger.run(makeRunCtx(1, "d1", 1, 5, ""))).toEqual([]);
+        expect(await newRecordsTrigger.run(makeRunCtx(1, "d1", 1, 5, secret, "v1,AAAA"))).toEqual(
+          [],
+        );
+
+        // Dataset filter skips non-matching datasets.
+        expect(
+          await newRecordsTrigger.run(makeRunCtx(1, "d1", 1, 5, secret, undefined, "other")),
+        ).toEqual([]);
+
+        // Valid delivery fires once.
+        const first = await newRecordsTrigger.run(
+          makeRunCtx(1, "r_ap_resume_1/hooks/products/1-5", 1, 5, secret, undefined, "products"),
+        );
+        expect(first).toHaveLength(1);
+        expect(first[0]).toMatchObject({
+          type: "records.available",
+          run_id: "r_ap_resume_1",
+          dataset: "products",
+          from: 1,
+          to: 5,
+          count: 5,
+        });
+
+        // Resumed Run (`run_epoch = 2`, new webhook-id) re-delivering same (run_id, dataset, from) never fires twice.
+        const dup = await newRecordsTrigger.run(
+          makeRunCtx(2, "r_ap_resume_1/hooks/products/1-7-resumed", 1, 7),
+        );
+        expect(dup).toEqual([]);
+
+        // Next range (`from = 6`) fires cleanly.
+        const next = await newRecordsTrigger.run(
+          makeRunCtx(2, "r_ap_resume_1/hooks/products/6-10", 6, 10),
+        );
+        expect(next).toHaveLength(1);
+        expect(next[0]).toMatchObject({ from: 6, to: 10 });
       } finally {
         await server.close();
       }

@@ -201,6 +201,9 @@ pub(super) struct Destination<'a> {
     pub(super) run_id: Option<&'a RunId>,
     /// Operator-configured HTTP endpoint for webhook Sinks.
     pub(super) endpoint: &'a NotificationEndpoint,
+    /// Bound HTTP listener origin (e.g. `http://127.0.0.1:7801`), when on, for
+    /// thin webhook `fetch_url` construction (ADR 0027).
+    pub(super) http_listener_origin: Option<&'a str>,
 }
 
 impl Destination<'_> {
@@ -604,7 +607,7 @@ impl Destination<'_> {
         let config = WebhookConfig {
             payload: webhook_settings.and_then(|w| w.payload).unwrap_or_default(),
             max_batch_bytes,
-            ..WebhookConfig::default()
+            fetch_base_url: self.http_listener_origin.unwrap_or_default().to_owned(),
         };
         let sink = WebhookSink::new(self.name, url, signer, self.endpoint.clone(), clock, config)
             .map_err(|error| error.to_string())?;

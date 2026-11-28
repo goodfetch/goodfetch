@@ -314,7 +314,7 @@ async fn thin_payload_carries_record_range_and_fetch_url() {
         WebhookConfig {
             payload: WebhookPayload::Thin,
             max_batch_bytes: DEFAULT_MAX_BATCH_BYTES,
-            fetch_base_url: "https://api.example.test/runs".to_owned(),
+            fetch_base_url: "https://api.example.test".to_owned(),
         },
     )
     .unwrap();
@@ -342,14 +342,18 @@ async fn thin_payload_carries_record_range_and_fetch_url() {
     assert_eq!(deliveries.len(), 1);
     let checked = verify_delivery(&verifier, &deliveries[0], now_secs);
     assert_eq!(checked["run_epoch"], json!(2));
-    assert_eq!(checked["data"]["shape"], json!("thin"));
+    assert_eq!(checked["data"]["type"], json!("records.available"));
+    assert_eq!(checked["data"]["run_id"], json!("thin-run"));
+    assert_eq!(checked["data"]["dataset"], json!("products"));
     assert_eq!(checked["data"]["from"], json!(1));
-    assert_eq!(checked["data"]["through"], json!(3));
+    assert_eq!(checked["data"]["to"], json!(3));
     assert_eq!(checked["data"]["count"], json!(3));
     assert_eq!(
         checked["data"]["fetch_url"],
-        json!("https://api.example.test/runs/thin-run/datasets/products/records?after=0&through=3")
+        json!("https://api.example.test/v1/runs/thin-run/datasets/products/records?from=1&to=3")
     );
+    assert!(checked["data"].get("records").is_none());
+    assert!(checked["data"].get("token").is_none());
 }
 
 /// Webhook retries follow the Standard Webhooks schedule (honouring

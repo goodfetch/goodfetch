@@ -81,12 +81,19 @@ impl CrawlRun {
     pub(crate) async fn started(
         parts: &RunParts,
         context: &CallContext,
-        sinks: (Sinks, &Resolved),
+        (sinks, settings): (Sinks, &Resolved),
         declared_datasets: Option<&BTreeSet<String>>,
         own_sinks: &BTreeSet<String>,
     ) -> Result<Arc<Self>, CallError> {
-        let run = Self::of(parts, context, sinks, declared_datasets, own_sinks);
+        let run = Self::of(
+            parts,
+            context,
+            (sinks, settings),
+            declared_datasets,
+            own_sinks,
+        );
         let Err(error) = run.sinks.start().await else {
+            goodfetch_dataset::start_retention_pruning(settings, run.state.clone(), &run.identity);
             return Ok(run);
         };
         run.end(Ending::Failed(EndingError {

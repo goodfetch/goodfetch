@@ -10,17 +10,17 @@ use goodfetch_protocol::page::proxy::ProxyProviderConfiguration;
 use super::{Endpoint, Offer, ProxyProvider, Sticky};
 
 /// The `list` provider's name, as `proxy.provider` takes it.
-pub(crate) const NAME: &str = "list";
+pub(super) const NAME: &str = "list";
 
 /// The `list` provider of one configuration.
-pub(crate) struct List {
+pub(super) struct List {
     offer: Offer,
     username: Option<String>,
 }
 
 impl List {
     /// The provider of `configuration`'s servers.
-    pub(crate) fn new(configuration: &ProxyProviderConfiguration) -> Self {
+    pub(super) fn new(configuration: &ProxyProviderConfiguration) -> Self {
         let endpoints = configuration
             .servers
             .iter()

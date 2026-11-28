@@ -34,7 +34,7 @@ impl ProviderAnswer {
     /// The parameter `name` of the provider's own member of the answer's
     /// `Proxy-Status` field (RFC 9209), the last, which the intermediary
     /// nearest the relay appends: such as `error` or `details`.
-    pub(crate) fn proxy_status(&self, name: &str) -> Option<String> {
+    pub(super) fn proxy_status(&self, name: &str) -> Option<String> {
         let member = proxy_status::nearest(self.header(proxy_status::PROXY_STATUS)?)?;
         proxy_status::parameter(member, name)
     }
@@ -42,7 +42,7 @@ impl ProviderAnswer {
 
 /// A provider's failure, as its adapter reads it.
 #[derive(Debug)]
-pub(crate) enum ProviderFailure {
+pub(super) enum ProviderFailure {
     /// The account's traffic quota or balance is spent.
     QuotaExhausted,
     /// The Session's sticky exit is gone.
@@ -62,7 +62,7 @@ pub(crate) enum ProviderFailure {
 
 /// A failure the adapter does not know: the provider's text, kept and
 /// logged, never returned.
-pub(crate) struct Unrecognized {
+pub(super) struct Unrecognized {
     #[expect(
         dead_code,
         reason = "ADR 0127: the text is kept for the failure's life and logged where it is read, and no code reads it"
@@ -72,7 +72,7 @@ pub(crate) struct Unrecognized {
 
 impl Unrecognized {
     /// The unknown failure `provider` answered with `text`, logged now.
-    pub(crate) fn new(provider: &str, text: String) -> Self {
+    pub(super) fn new(provider: &str, text: String) -> Self {
         tracing::warn!(
             provider,
             answer = %text,
@@ -93,7 +93,7 @@ impl std::fmt::Debug for Unrecognized {
 impl ProviderFailure {
     /// The failure's name in `proxy_provider_unavailable`'s details; none
     /// for a refusal of the credentials, which is `proxy_auth_failed`.
-    pub(crate) fn unavailable_as(&self) -> Option<ProxyProviderFailure> {
+    pub(super) fn unavailable_as(&self) -> Option<ProxyProviderFailure> {
         match self {
             Self::QuotaExhausted => Some(ProxyProviderFailure::QuotaExhausted),
             Self::StickySessionExpired => Some(ProxyProviderFailure::StickySessionExpired),
@@ -105,7 +105,7 @@ impl ProviderFailure {
     /// `proxy_provider_unavailable` for the failure `provider`'s proxy
     /// `proxy` gave a request to `url`; none for a refusal of the
     /// credentials, which is `proxy_auth_failed`.
-    pub(crate) fn unavailable(
+    pub(super) fn unavailable(
         &self,
         provider: &str,
         proxy: &ProxyServer,

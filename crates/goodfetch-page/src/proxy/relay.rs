@@ -74,8 +74,7 @@ use crate::egress_relay::deadlines::{HEAD_DEADLINE, within, within_or_none};
 use crate::egress_relay::head::{self, HEAD_LIMIT, Head, Target, Unread};
 use crate::egress_relay::serve::{Met, socks5_request};
 use crate::egress_relay::{ByAuthority, Outcomes, authority_of, connect_deadline};
-use crate::proxy_provider::failure::ProviderAnswer;
-use crate::proxy_provider::{Ahead, ProxyUsage};
+use crate::proxy_provider::{Ahead, ProviderAnswer, ProxyUsage};
 
 /// How long the relay waits before it accepts again after an error that is
 /// not one connection's own, such as too many open files.

@@ -415,22 +415,22 @@ pub struct InvalidRecord {
     pub issues: Vec<RecordIssue>,
 }
 
-/// One Dataset's settings, the entry of its name in `datasets` (ADR 0016).
+/// Per-Dataset settings, as `datasets.<name>.*` (ADR 0016).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DatasetSettings {
-    /// How long, in milliseconds, the Dataset's Records are kept before
-    /// retention prunes them; unset by default.
+    /// How long, in milliseconds, the engine keeps committed Records of this
+    /// Dataset before deleting them; none by default (nothing is deleted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub retention: Option<u64>,
 }
 
-/// Reads `value` as a Dataset's settings entry.
+/// Reads `value` as one Dataset's settings entry (`datasets.<name>`).
 ///
 /// # Errors
 ///
-/// What is wrong with it.
+/// What is wrong with the entry, for `setting_invalid`.
 pub fn read_dataset_settings(value: &Value) -> Result<DatasetSettings, String> {
     serde_json::from_value(value.clone())
         .map_err(|error| format!("expected a Dataset's settings entry (`retention`): {error}"))
@@ -458,17 +458,17 @@ pub const DATASET_SETTINGS_SHAPE: ValueShape = ValueShape {
         }
         schema
     },
-    examples: || vec![json!({ "retention": 2_592_000_000_u64 })],
+    examples: || vec![json!({ "retention": 86_400_000 })],
 };
 
 fn no_datasets() -> Value {
     json!({})
 }
 
-/// `datasets` (ADR 0016).
+/// `datasets` (`datasets.<name>.retention`, ADR 0016).
 pub const DATASETS: Setting = Setting {
     name: "datasets",
-    description: "Per-Dataset settings, each by its Dataset's name, as `datasets.<name>.*`: `retention`, how long in milliseconds the Dataset's Records are kept before retention prunes them (unset by default). None by default. Set on a connection or a crawl's Run, from code, the project file, the CLI or a Recipe; a Label refuses it with `setting_not_applicable`.",
+    description: "Per-Dataset settings, each by its Dataset's name, as `datasets.<name>.*`: `retention`, how long in milliseconds the engine keeps committed Records of that Dataset before deleting them (none by default: nothing is deleted). Applied when the Run starts and then on a timer task of the Run's tasks, never on a Record's commit or an attempt (ADRs 0016 and 0140). Empty by default. Set on a connection or a crawl's Run; a Label refuses it with `setting_not_applicable`.",
     kind: ValueKind::Map(&ValueKind::Shape(&DATASET_SETTINGS_SHAPE)),
     default: no_datasets,
     clearable: false,

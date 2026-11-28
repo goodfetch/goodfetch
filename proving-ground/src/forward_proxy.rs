@@ -604,7 +604,14 @@ async fn carry(
     (request, address, destination): (RelayRequest, SocketAddr, &Destination),
     in_flight: Option<InFlight<'_>>,
 ) {
-    let Ok((socket, side)) = bound_socket(address.ip()) else {
+    let Ok((socket, side)) = bound_socket(
+        address.ip(),
+        request.exit.as_deref(),
+        request
+            .sticky
+            .as_ref()
+            .is_some_and(|sticky| sticky.session.is_some()),
+    ) else {
         let answer = failure("502 Bad Gateway", "proxy_internal_error");
         let _ = client.write_all(&answer).await;
         return;
@@ -704,9 +711,49 @@ fn accepted(given: Option<&(String, String)>, credentials: &Credentials) -> Opti
     username::read(username, &credentials.username)
 }
 
+/// A distinct loopback IPv4 address for a proxy kind's exit within
+/// `127.0.0.2..=127.0.0.9` (the macOS aliased range in `ci/os-services.sh`):
+/// a static proxy without a sticky session uses one address per kind
+/// (`datacenter` -> `127.0.0.2`, `isp` -> `127.0.0.3`,
+/// `residential` -> `127.0.0.4`, `mobile` -> `127.0.0.5`), while a sticky
+/// session maps its exit index across `127.0.0.2..=127.0.0.9` so consecutive
+/// rotated exits bind distinct loopback addresses on macOS as well as Linux.
+fn exit_loopback(ip: IpAddr, exit: &str, sticky: bool) -> Option<IpAddr> {
+    if !ip.is_ipv4() || !ip.is_loopback() {
+        return None;
+    }
+    let (kind, number) = exit.rsplit_once('-')?;
+    let (static_octet, sticky_offset): (u8, u64) = match kind {
+        "datacenter" => (2, 0),
+        "isp" => (3, 2),
+        "residential" => (4, 4),
+        "mobile" => (5, 6),
+        _ => return None,
+    };
+    let last = if sticky {
+        let index: u64 = number.parse().ok()?;
+        let slot = u8::try_from(sticky_offset.wrapping_add(index.saturating_sub(1)) % 8).ok()?;
+        2 + slot
+    } else {
+        static_octet
+    };
+    Some(IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, last)))
+}
+
 /// A socket bound on this host before it connects to `ip`, and its address,
 /// so the relay is recorded with it before the connection is accepted.
-fn bound_socket(ip: IpAddr) -> std::io::Result<(TcpSocket, SocketAddr)> {
+fn bound_socket(
+    ip: IpAddr,
+    exit: Option<&str>,
+    sticky: bool,
+) -> std::io::Result<(TcpSocket, SocketAddr)> {
+    if let Some(loopback) = exit.and_then(|exit| exit_loopback(ip, exit, sticky))
+        && let Ok(socket) = TcpSocket::new_v4()
+        && socket.bind(SocketAddr::new(loopback, 0)).is_ok()
+        && let Ok(side) = socket.local_addr()
+    {
+        return Ok((socket, side));
+    }
     let socket = if ip.is_ipv4() {
         TcpSocket::new_v4()?
     } else {

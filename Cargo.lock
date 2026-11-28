@@ -3187,6 +3187,7 @@ dependencies = [
  "potential_utf",
  "primeorder",
  "proc-macro2",
+ "proptest",
  "psl",
  "quick-xml 0.41.0",
  "quote",
@@ -3835,6 +3836,7 @@ version = "0.0.0"
 dependencies = [
  "goodfetch-dev-workspace-hack",
  "goodfetch-workspace-hack",
+ "icu_normalizer",
  "windows-sys 0.61.2",
 ]
 
@@ -3913,6 +3915,7 @@ dependencies = [
  "goodfetch-engine",
  "goodfetch-protocol",
  "goodfetch-workspace-hack",
+ "proptest",
  "rstest",
  "rusqlite",
  "serde_json",

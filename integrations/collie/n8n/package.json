@@ -31,6 +31,7 @@
   "devDependencies": {
     "@n8n/node-cli": "0.20.0",
     "@types/node": "catalog:",
+    "eslint": "^9.39.0",
     "n8n-workflow": "2.49.6",
     "typescript": "5.9.3"
   },

@@ -827,6 +827,16 @@
       ]
     },
     {
+      "id": "command:run.erase",
+      "kind": "command",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "command:run.export",
       "kind": "command",
       "area": 11,
@@ -5063,6 +5073,16 @@
       "status": "active",
       "products": [
         "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:run.erase",
+      "kind": "operation",
+      "area": 4,
+      "milestone": null,
+      "status": "active",
+      "products": [
         "foxhound"
       ]
     },
@@ -10090,6 +10110,16 @@
       ]
     },
     {
+      "id": "setting:crawl.trap_links.avoid",
+      "kind": "setting",
+      "area": 8,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "setting:daemon.address",
       "kind": "setting",
       "area": 3,
@@ -10209,7 +10239,7 @@
     {
       "id": "setting:datasets",
       "kind": "setting",
-      "area": 6,
+      "area": null,
       "milestone": null,
       "status": "active",
       "products": [
@@ -10343,6 +10373,26 @@
       "status": "active",
       "products": [
         "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:escalation.proxy_kinds",
+      "kind": "setting",
+      "area": 8,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:escalation.trial_interval",
+      "kind": "setting",
+      "area": 8,
+      "milestone": null,
+      "status": "active",
+      "products": [
         "foxhound"
       ]
     },

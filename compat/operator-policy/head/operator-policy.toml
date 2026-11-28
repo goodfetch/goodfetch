@@ -2,7 +2,7 @@ version = "0.1"
 lowest_minor = 0
 
 [settings]
-datasets = { "example.test" = { retention = 2592000000 } }
+datasets = { "example.test" = { retention = 86400000 } }
 sinks = { "example.test" = { batch = { max_bytes = 262144, max_records = 100 }, datasets = ["products"], deliver = "both", destination = "env:HOOK_URL", embedding = { chunk_chars = 2000, fields = ["body"], model = "openai/text-embedding-3-small" }, files = { compression = "zstd", format = "jsonl", part = { max_age = 300000, max_bytes = 268435456, max_records = 100000 } }, image = "airbyte/destination-postgres@sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0", key = ["sku"], mode = "upsert", rate = { burst = 2, per_second = 10 }, schema = { contract = "evolve", flatten = false }, target = "products", type = "webhook", webhook = { max_batch_bytes = 262144, payload = "batch", signing_secret = "env:HOOK_SECRET" } } }
 
 [settings.timeout]
@@ -420,6 +420,9 @@ exclude = ["example"]
 [settings.crawl.payload]
 max_size = 4
 
+[settings.crawl.trap_links]
+avoid = true
+
 [settings.fetch]
 tier = "auto"
 tier_race = true
@@ -473,6 +476,10 @@ link = "example"
 published = "example"
 summary = "example"
 
+[settings.escalation]
+proxy_kinds = ["datacenter"]
+trial_interval = 30000
+
 [settings.paid_fetch]
 domains = ["example"]
 max_price_per_page = "0.05 USD"
@@ -497,7 +504,7 @@ max_rows = 4
 index = true
 
 [lock]
-datasets = { "example.test" = { retention = 2592000000 } }
+datasets = { "example.test" = { retention = 86400000 } }
 sinks = { "example.test" = { batch = { max_bytes = 262144, max_records = 100 }, datasets = ["products"], deliver = "both", destination = "env:HOOK_URL", embedding = { chunk_chars = 2000, fields = ["body"], model = "openai/text-embedding-3-small" }, files = { compression = "zstd", format = "jsonl", part = { max_age = 300000, max_bytes = 268435456, max_records = 100000 } }, image = "airbyte/destination-postgres@sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0", key = ["sku"], mode = "upsert", rate = { burst = 2, per_second = 10 }, schema = { contract = "evolve", flatten = false }, target = "products", type = "webhook", webhook = { max_batch_bytes = 262144, payload = "batch", signing_secret = "env:HOOK_SECRET" } } }
 
 [lock.timeout]
@@ -915,6 +922,9 @@ exclude = ["example"]
 [lock.crawl.payload]
 max_size = 4
 
+[lock.crawl.trap_links]
+avoid = true
+
 [lock.fetch]
 tier = "auto"
 tier_race = true
@@ -967,6 +977,10 @@ title = "example"
 link = "example"
 published = "example"
 summary = "example"
+
+[lock.escalation]
+proxy_kinds = ["datacenter"]
+trial_interval = 30000
 
 [lock.paid_fetch]
 domains = ["example"]
@@ -1184,6 +1198,9 @@ max_uses = 4
 max_age = 30000
 max_error_score = 4
 session_concurrency = 4
+
+[cap.escalation]
+trial_interval = 30000
 
 [cap.site_preferences]
 max_crawl_delay = 30000

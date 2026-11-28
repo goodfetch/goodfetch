@@ -956,6 +956,7 @@ impl PageContext {
         } else {
             &self.blocking
         };
+        let own_secrets = self.admit_own_secrets(held).await?;
         let replaying = self.replays_url(held.url());
         let stepped = self
             .step_request(held, &paused, blocking, fetch, replaying)
@@ -970,44 +971,29 @@ impl PageContext {
         {
             return Err(withheld);
         }
-        // The page whose navigation a service worker's request carries.
-        let mut gated: Option<Arc<PageState>> = None;
-        let command = match stepped {
+        let (command, gated) = match stepped {
             Ok(steps::Sent::Continue(mut command)) => {
                 // Step 5: the Response cache and a replaying Run's Response
                 // recording, before the gate and the proxy, since a response
-                // served here sends no request.
-                if !fetch {
-                    match self.served_from_cache(held, &mut command).await {
-                        Ok(true) => return Ok(()),
-                        Ok(false) => {}
-                        Err(error) => return Err(error),
-                    }
+                // served here sends no request. Secret-bearing requests bypass
+                // the Response cache.
+                if !fetch
+                    && own_secrets.is_none()
+                    && self.served_from_cache(held, &mut command).await?
+                {
+                    return Ok(());
                 }
                 // Step 6: the page's navigation gate; its lease check is
                 // asked before the command that sends the request on.
-                let admitted = if held.navigation {
-                    self.admit(held)
-                        .await
-                        .map(|()| None)
-                        .map_err(|refusal| (refusal, None))
-                } else {
-                    self.admit_for_worker(held).await
-                };
-                match admitted {
-                    Err((refusal, carried)) => {
-                        return Err(self.gate_refused(held, &refusal, carried.as_deref()).await);
-                    }
-                    // The document it brings back is judged when it arrives.
-                    Ok(Some(carried)) => {
-                        lock(&self.carried).insert(id.clone(), Arc::downgrade(&carried));
-                        command.intercept_response = true;
-                        gated = Some(carried);
-                    }
-                    Ok(None) => {}
+                let gated = self.admit_gate(held, &mut command).await?;
+                // Step 7: Secret placeholder headers from before-request Hooks,
+                // added after routes and navigation gate on every admitted hop
+                // (ADRs 0092 and 0104).
+                if let Some(secrets) = &own_secrets {
+                    self.fill_own_secrets(held, secrets, &mut command).await?;
                 }
                 self.trace_service_worker(held, None);
-                command
+                (command, gated)
             }
             Ok(steps::Sent::StandIn(stand_in)) => {
                 self.trace_service_worker(held, None);
@@ -1039,6 +1025,80 @@ impl PageContext {
             }
         };
         self.sent_on(held, command, fetch, gated.as_deref()).await
+    }
+
+    /// Checks a main-frame navigation's Secret placeholder headers against
+    /// `held`'s URL before any hop is sent, failing with `BlockedByClient` if
+    /// the hop leaves any placeholder's bound domains.
+    async fn admit_own_secrets(
+        &self,
+        held: &Held,
+    ) -> Result<Option<Arc<crate::placeholders::HeaderPlaceholders>>, CallError> {
+        let Some(secrets) = held.navigation.then(|| self.state.own_secrets()).flatten() else {
+            return Ok(None);
+        };
+        if let Err(error) = secrets.admit(held.url()) {
+            return Err(self.fail_own_secrets(held, error).await);
+        }
+        Ok(Some(secrets))
+    }
+
+    /// Resolves and injects `secrets` into `command` for an admitted hop,
+    /// failing the navigation with `BlockedByClient` on resolution or header
+    /// refusal.
+    async fn fill_own_secrets(
+        &self,
+        held: &Held,
+        secrets: &crate::placeholders::HeaderPlaceholders,
+        command: &mut ContinueRequest,
+    ) -> Result<(), CallError> {
+        if let Err(error) = secrets
+            .fill_command(held.url(), held.paused.headers(), command)
+            .await
+        {
+            return Err(self.fail_own_secrets(held, error).await);
+        }
+        Ok(())
+    }
+
+    /// Records `error` on the navigation state and fails `held` in CDP so the
+    /// request never leaves the browser.
+    async fn fail_own_secrets(&self, held: &Held, error: CallError) -> CallError {
+        self.state.leave(error.clone());
+        record_outcome(self.run.identity(), error.code());
+        self.fail(held.paused.id(), AbortReason::BlockedByClient)
+            .await;
+        error
+    }
+
+    /// Runs Step 6 (the page's or carried service worker's navigation gate)
+    /// for `held`, returning the carried page when a service worker's response
+    /// must also be intercepted.
+    async fn admit_gate(
+        &self,
+        held: &Held,
+        command: &mut ContinueRequest,
+    ) -> Result<Option<Arc<PageState>>, CallError> {
+        let admitted = if held.navigation {
+            self.admit(held)
+                .await
+                .map(|()| None)
+                .map_err(|refusal| (refusal, None))
+        } else {
+            self.admit_for_worker(held).await
+        };
+        match admitted {
+            Err((refusal, carried)) => {
+                Err(self.gate_refused(held, &refusal, carried.as_deref()).await)
+            }
+            // The document it brings back is judged when it arrives.
+            Ok(Some(carried)) => {
+                lock(&self.carried).insert(held.paused.id().clone(), Arc::downgrade(&carried));
+                command.intercept_response = true;
+                Ok(Some(carried))
+            }
+            Ok(None) => Ok(None),
+        }
     }
 
     /// Runs steps 3 and 4 (and address lookup when not replaying) for `paused`.

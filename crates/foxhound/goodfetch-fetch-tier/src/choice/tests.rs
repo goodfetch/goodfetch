@@ -129,6 +129,16 @@ fn a_labels_tier_forces_its_own_requests_over_the_runs(
 #[case::a_stealth_item(json!({ "stealth": { "fingerprint_method": "engine" } }), "setting_not_applicable", "stealth.fingerprint_method")]
 #[case::a_hook_timeout_not_a_duration(json!({ "timeout": { "hook": "fast" } }), "setting_invalid", "timeout.hook")]
 #[case::a_retry_not_a_boolean(json!({ "crawl": { "retry": { "handler_failed": "yes" } } }), "setting_invalid", "crawl.retry.handler_failed")]
+#[case::a_secret_placeholder_raw_value(
+    json!({ "secrets": { "placeholders": { "api": { "reference": "raw-secret-not-a-ref", "domains": ["example.com"] } } } }),
+    "setting_invalid",
+    "secrets.placeholders"
+)]
+#[case::a_secret_placeholder_subdomain(
+    json!({ "secrets": { "placeholders": { "api": { "reference": "env:API", "domains": ["www.example.com"] } } } }),
+    "setting_invalid",
+    "secrets.placeholders"
+)]
 fn a_label_setting_it_cannot_take_is_refused(
     #[case] settings: Value,
     #[case] code: &str,

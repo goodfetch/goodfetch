@@ -26,14 +26,204 @@ use serde_json::Value;
 
 use crate::cdp::{self, ContinueRequest, RequestHeaders};
 
+/// Secret placeholder headers bound to their nearest scope's
+/// `secrets.placeholders` (ADRs 0092 and 0104), shared by `page.request`,
+/// browser-tier crawl navigations and Foxhound's HTTP fetch tiers: checked
+/// against each hop's URL before any value is resolved or sent, failing with
+/// `secret_domain_not_allowed` on a hop outside the bound domains.
+pub struct HeaderPlaceholders {
+    run: RunIdentity,
+    keys: RunKeys,
+    headers: Vec<Header>,
+}
+
+impl HeaderPlaceholders {
+    /// Binds `secret_headers` through `settings`, resolving later through
+    /// `keys` for `run`; returns `None` when `secret_headers` is empty.
+    ///
+    /// # Errors
+    ///
+    /// `secret_unbound` for an unbound placeholder; `header_value_invalid` for
+    /// a header name, prefix or username holding CR, LF or NUL;
+    /// `invalid_params` for a duplicate case-insensitive header name, a Basic
+    /// username holding a colon, or a placeholder bound to a TOTP seed or code
+    /// source.
+    pub fn bind(
+        (run, keys): (&RunIdentity, &RunKeys),
+        settings: Option<&Resolved>,
+        secret_headers: &BTreeMap<String, SecretHeader>,
+    ) -> Result<Option<Self>, CallError> {
+        if secret_headers.is_empty() {
+            return Ok(None);
+        }
+        let headers = secret_headers
+            .iter()
+            .map(|(name, header)| {
+                check_header_value(name, name).map_err(|refused| refused.error())?;
+                let named_twice = secret_headers
+                    .keys()
+                    .filter(|other| other.eq_ignore_ascii_case(name))
+                    .count()
+                    > 1;
+                if named_twice {
+                    return Err(invalid(format!(
+                        "the header `{name}` is named twice in `{}`",
+                        named::parameter("secret_headers"),
+                    )));
+                }
+                header_of(name, header, |placeholder| bound(settings, placeholder))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Some(Self {
+            run: run.clone(),
+            keys: keys.clone(),
+            headers,
+        }))
+    }
+
+    /// Checks whether a hop to `url` may carry every bound header's secret,
+    /// before any value is resolved or sent.
+    ///
+    /// # Errors
+    ///
+    /// `secret_domain_not_allowed` when the hop's host is outside any bound
+    /// placeholder's domains.
+    pub fn admit(&self, url: &str) -> Result<(), CallError> {
+        let host = host_of(url);
+        for header in &self.headers {
+            if !secrets::allowed(&host, &header.bound.domains) {
+                return Err(secret_error(&SecretError::DomainNotAllowed {
+                    placeholder: header.bound.placeholder.clone(),
+                    reference: header.bound.reference.clone(),
+                    domain: host,
+                    domains: header.bound.domains.clone(),
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolves every bound header for the admitted hop to `url`, registering
+    /// each resolved value (and its Basic form) with the Run's `Mask` and
+    /// verifying no value contains CR, LF or NUL.
+    ///
+    /// # Errors
+    ///
+    /// Secret resolution failures (`secret_unavailable`, etc.) or
+    /// `header_value_invalid`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future abandons pending resolutions; resolved values stay
+    /// registered in the Run's `Mask`.
+    pub async fn resolve_for(&self, url: &str) -> Result<Vec<(String, SecretString)>, CallError> {
+        let host = host_of(url);
+        let mut resolved = Vec::with_capacity(self.headers.len());
+        for header in &self.headers {
+            let purpose = Purpose {
+                placeholder: &header.bound.placeholder,
+                domain: Some(&host),
+                domains: &header.bound.domains,
+                layer: header.bound.layer,
+                run_id: Some(self.run.id()),
+            };
+            let value = self
+                .keys
+                .secrets()
+                .resolve(&header.bound.reference, &purpose)
+                .await
+                .map_err(|error| secret_error(&error))?;
+            let built = header.form.build(&value);
+            check_header_value(&header.name, built.expose_secret())
+                .map_err(|refused| refused.error())?;
+            resolved.push((header.name.clone(), built));
+        }
+        Ok(resolved)
+    }
+
+    /// Resolves and injects these headers into `headers` (a list of HTTP
+    /// request headers) for the admitted hop to `url`, replacing any existing
+    /// header of the same name (case-insensitively).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::resolve_for`].
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`Self::resolve_for`].
+    pub async fn apply_to_headers(
+        &self,
+        url: &str,
+        headers: &mut Vec<(String, String)>,
+    ) -> Result<(), CallError> {
+        let resolved = self.resolve_for(url).await?;
+        if resolved.is_empty() {
+            return Ok(());
+        }
+        headers.retain(|(existing, _)| {
+            !resolved
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(existing))
+        });
+        for (name, value) in resolved {
+            headers.push((name, value.expose_secret().to_owned()));
+        }
+        Ok(())
+    }
+
+    /// Resolves and injects these headers into `command` for the admitted hop
+    /// to `url`, replacing any existing header of the same name (case-insensitively).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::resolve_for`].
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`Self::resolve_for`].
+    pub(crate) async fn fill_command(
+        &self,
+        url: &str,
+        sent: RequestHeaders<'_>,
+        command: &mut ContinueRequest,
+    ) -> Result<(), CallError> {
+        let resolved = self.resolve_for(url).await?;
+        if resolved.is_empty() {
+            return Ok(());
+        }
+        let mut entries = command.headers.take().unwrap_or_else(|| {
+            sent.iter()
+                .map(|(name, value)| cdp::Header {
+                    name: name.to_owned(),
+                    value: value.to_owned(),
+                })
+                .collect()
+        });
+        entries.retain(|entry| {
+            !resolved
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(&entry.name))
+        });
+        for (name, value) in resolved {
+            entries.push(cdp::Header {
+                name,
+                value: value.expose_secret().to_owned(),
+            });
+        }
+        command.headers = Some(entries);
+        Ok(())
+    }
+}
+
 /// The Secret placeholders of one `page.request`, bound.
 pub(crate) struct Placeholders {
     /// The Run whose Secrets resolve their values.
     run: RunIdentity,
     /// Its Secrets.
     keys: RunKeys,
-    /// The headers whose value holds one.
-    headers: Vec<Header>,
+    /// The headers whose value holds one, shared with [`HeaderPlaceholders`].
+    headers: Option<HeaderPlaceholders>,
     /// The JSON body whose strings hold them, when any does.
     json: Option<JsonBody>,
 }
@@ -76,9 +266,9 @@ impl Placeholders {
     /// # Errors
     ///
     /// `secret_unbound` for a placeholder no scope binds;
-    /// `header_value_invalid` for a prefix or a username holding a CR, an
-    /// LF or a NUL; `invalid_params` for a placeholder bound to a TOTP seed
-    /// or a code source, whose values are only typed, a header also named
+    /// `header_value_invalid` for a header name, prefix or username holding a
+    /// CR, an LF or a NUL; `invalid_params` for a placeholder bound to a TOTP
+    /// seed or a code source, whose values are only typed, a header also named
     /// in `headers` or named twice, a username holding a colon, and a JSON
     /// placeholder without a JSON body holding its pointer's parent.
     pub(crate) fn bind(
@@ -91,19 +281,14 @@ impl Placeholders {
         if secret_headers.is_none() && json_secrets.is_none() {
             return Ok(None);
         }
-        let headers = secret_headers
-            .into_iter()
-            .flatten()
-            .map(|(name, header)| {
-                let named_twice = params
+        if let Some(map) = secret_headers {
+            for name in map.keys() {
+                let also_plain = params
                     .headers
                     .iter()
                     .flat_map(BTreeMap::keys)
-                    .chain(secret_headers.into_iter().flat_map(BTreeMap::keys))
-                    .filter(|other| other.eq_ignore_ascii_case(name))
-                    .count()
-                    > 1;
-                if named_twice {
+                    .any(|other| other.eq_ignore_ascii_case(name));
+                if also_plain {
                     return Err(invalid(format!(
                         "the header `{name}` is named twice: once in `{}` and again in `{}` or `{}`",
                         named::parameter("secret_headers"),
@@ -111,9 +296,12 @@ impl Placeholders {
                         named::parameter("secret_headers"),
                     )));
                 }
-                header_of(name, header, |placeholder| bound(settings, placeholder))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+            }
+        }
+        let headers = secret_headers
+            .map(|map| HeaderPlaceholders::bind((run, keys), settings, map))
+            .transpose()?
+            .flatten();
         let json = json_secrets
             .map(|strings| json_body(params.post_data.as_deref(), strings, settings))
             .transpose()?;
@@ -136,20 +324,20 @@ impl Placeholders {
     /// out, is outside the bound domains of a placeholder it would carry.
     /// The hop is then not sent.
     pub(crate) fn admit(&self, url: &str, carries_body: bool) -> Result<(), CallError> {
-        let host = host_of(url);
-        let body = self.json.as_ref().filter(|_| carries_body);
-        let used = self.headers.iter().map(|header| &header.bound).chain(
-            body.into_iter()
-                .flat_map(|json| json.strings.iter().map(|(_, bound)| bound)),
-        );
-        for bound in used {
-            if !secrets::allowed(&host, &bound.domains) {
-                return Err(secret_error(&SecretError::DomainNotAllowed {
-                    placeholder: bound.placeholder.clone(),
-                    reference: bound.reference.clone(),
-                    domain: host,
-                    domains: bound.domains.clone(),
-                }));
+        if let Some(headers) = &self.headers {
+            headers.admit(url)?;
+        }
+        if let Some(json) = self.json.as_ref().filter(|_| carries_body) {
+            let host = host_of(url);
+            for (_, bound) in &json.strings {
+                if !secrets::allowed(&host, &bound.domains) {
+                    return Err(secret_error(&SecretError::DomainNotAllowed {
+                        placeholder: bound.placeholder.clone(),
+                        reference: bound.reference.clone(),
+                        domain: host,
+                        domains: bound.domains.clone(),
+                    }));
+                }
             }
         }
         Ok(())
@@ -177,36 +365,11 @@ impl Placeholders {
         sent: RequestHeaders<'_>,
         command: &mut ContinueRequest,
     ) -> Result<(), CallError> {
-        let host = host_of(url);
-        let body = self.json.as_ref().filter(|_| carries_body);
-        if !self.headers.is_empty() {
-            let mut entries = command.headers.take().unwrap_or_else(|| {
-                sent.iter()
-                    .map(|(name, value)| cdp::Header {
-                        name: name.to_owned(),
-                        value: value.to_owned(),
-                    })
-                    .collect()
-            });
-            entries.retain(|entry| {
-                !self
-                    .headers
-                    .iter()
-                    .any(|header| header.name.eq_ignore_ascii_case(&entry.name))
-            });
-            for header in &self.headers {
-                let value = self.resolve(&header.bound, &host).await?;
-                let built = header.form.build(&value);
-                check_header_value(&header.name, built.expose_secret())
-                    .map_err(|refused| refused.error())?;
-                entries.push(cdp::Header {
-                    name: header.name.clone(),
-                    value: built.expose_secret().to_owned(),
-                });
-            }
-            command.headers = Some(entries);
+        if let Some(headers) = &self.headers {
+            headers.fill_command(url, sent, command).await?;
         }
-        if let Some(json) = body {
+        if let Some(json) = self.json.as_ref().filter(|_| carries_body) {
+            let host = host_of(url);
             let mut filled = json.body.clone();
             for (pointer, bound) in &json.strings {
                 let value = self.resolve(bound, &host).await?;

@@ -106,6 +106,9 @@ case "$part" in
     # build took on the server on 2026-10-23).
     cargo run --quiet --locked --bin xtask -- test-tools build --cargo-profile ci-test \
       --target "$target" --out "$GOODFETCH_TEST_TOOLS"
+    if [[ "$target" == *-linux-* ]]; then
+      cargo build --locked --profile ci-test --target "$target" -p goodfetch-mcp-fixture-server
+    fi
     cargo run --quiet --locked --bin xtask -- quarantine exclude >"$exclusions"
     cargo run --quiet --locked --bin xtask -- test-tools build --cargo-profile ci \
       --target "$target" --out "$rss_tools"
@@ -113,6 +116,9 @@ case "$part" in
   tools)
     cargo run --quiet --locked --bin xtask -- test-tools build --cargo-profile ci-test \
       --target "$target" --out "$GOODFETCH_TEST_TOOLS"
+    if [[ "$target" == *-linux-* ]]; then
+      cargo build --locked --profile ci-test --target "$target" -p goodfetch-mcp-fixture-server
+    fi
     cargo run --quiet --locked --bin xtask -- quarantine exclude >"$exclusions"
     ;;
   size)

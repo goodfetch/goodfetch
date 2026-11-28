@@ -206,13 +206,15 @@ fn run_variant(surface: &str) {
             let answer: Value = serde_json::from_slice(&output.stdout)
                 .unwrap_or_else(|error| panic!("invalid JSON from {substituted:?}: {error}"));
             if substituted[1] == "start" {
-                run_id = answer["run_id"]
+                answer["run_id"]
                     .as_str()
                     .expect("run start returns run_id")
-                    .to_owned();
+                    .clone_into(&mut run_id);
             } else if substituted[1] == "report" {
-                example_report_lifecycle =
-                    answer["lifecycle"].as_str().unwrap_or_default().to_owned();
+                answer["lifecycle"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .clone_into(&mut example_report_lifecycle);
             }
         }
     });

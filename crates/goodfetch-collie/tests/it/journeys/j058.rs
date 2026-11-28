@@ -32,6 +32,7 @@ const CHECK_READ_FINISH: &str =
     "The MCP server navigates to the rendered page, reads its content, and finishes the Run";
 const CHECK_CLI_RUN: &str = "The finished Run is visible in the CLI's run list";
 
+#[derive(Clone, Copy)]
 enum Transport {
     Stdio,
     Http,

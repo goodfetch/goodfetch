@@ -30,7 +30,12 @@ import {
   type TriggerHookContext,
   type TriggerStrategy,
 } from "@activepieces/pieces-framework";
-import { startActivepieces, test, toolPath } from "@goodfetch/test-support";
+import { judgeTask, startActivepieces, test, toolPath } from "@goodfetch/test-support";
+import {
+  CATALOG_TASK,
+  extractRecordValues,
+  runCatalogCrawlOnDaemon,
+} from "../../core/tests/crawl-fixture.ts";
 import { beforeAll, describe, expect } from "vitest";
 import type {
   getRunProgressAction,
@@ -273,6 +278,7 @@ describe.skipIf(process.platform !== "linux")(
       withDaemon: true,
       withHttpListener: true,
       withBrowser: true,
+      provingGroundSeed: 1467,
     });
 
     beforeAll(() => {
@@ -283,7 +289,7 @@ describe.skipIf(process.platform !== "linux")(
     }, 60_000);
 
     test(
-      "loads compiled dist/ piece, executes actions + real Daemon webhook delivery + scripted-engine errors, and exercises Activepieces container when available",
+      "loads compiled dist/ piece, executes actions (start-crawl, get-records, export-dataset included) + real Daemon webhook delivery + scripted-engine errors, and exercises Activepieces container when available",
       {
         tags: [
           "story:11-1139",
@@ -291,11 +297,14 @@ describe.skipIf(process.platform !== "linux")(
           "integration:activepieces/start-catalog-run",
           "integration:activepieces/get-run-report",
           "integration:activepieces/get-run-progress",
+          "integration:activepieces/start-crawl",
+          "integration:activepieces/get-records",
+          "integration:activepieces/export-dataset",
           "integration:activepieces/notification",
         ],
         timeout: 300_000,
       },
-      async ({ daemon, testEnv }) => {
+      async ({ daemon, provingGround, testEnv }) => {
         const daemonHttp = daemon.http;
         const httpToken = daemon.http_token;
         if (daemonHttp === undefined || httpToken === undefined) {
@@ -315,8 +324,11 @@ describe.skipIf(process.platform !== "linux")(
           "start-catalog-run",
           "get-run-report",
           "get-run-progress",
+          "start-crawl",
+          "get-records",
+          "export-dataset",
         ]);
-        expect(Object.keys(compiledTriggers)).toEqual(["notification"]);
+        expect(Object.keys(compiledTriggers)).toEqual(["notification", "new-records"]);
 
         const auth = makeAuth(daemonHttp, httpToken);
         const rawClient = compiled.createFoxhoundClient(auth);
@@ -365,6 +377,62 @@ describe.skipIf(process.platform !== "linux")(
           ),
         );
         expect(["program", "unavailable", "refused"]).toContain(catalogErr.group);
+
+        // 2b. Foxhound actions (`start-crawl`, `get-records`, `export-dataset`)
+        //     against a Foxhound crawl with committed Records judged by the oracle.
+        const crawlRecipeErr = await expectActivepiecesError(
+          compiled.startCrawlAction.run(
+            makeActionCtx(compiled.startCrawlAction, auth, {
+              recipe: "nonexistent-crawl-recipe",
+              tags: ["surface:activepieces-crawl"],
+              settings: { timeout: { navigation: 15_000 } },
+            }),
+          ),
+        );
+        expect(crawlRecipeErr.code).toBe("run_target_unbuilt");
+        expect(crawlRecipeErr.group).toBe("unavailable");
+
+        const crawlRunId = await runCatalogCrawlOnDaemon({
+          daemon,
+          provingGround,
+          runId: "ap-catalog-crawl",
+        });
+
+        const recordsAnswer = expectRecord(
+          await compiled.getRecordsAction.run(
+            makeActionCtx(compiled.getRecordsAction, auth, {
+              runId: crawlRunId,
+              dataset: "products",
+              from: 1,
+              to: 100,
+            }),
+          ),
+          "get-records result",
+        );
+        expect(recordsAnswer["dataset"]).toBe("products");
+        const fetchedRecords = Array.isArray(recordsAnswer["records"])
+          ? (recordsAnswer["records"] as ReadonlyArray<Record<string, unknown>>)
+          : [];
+        expect(fetchedRecords.length).toBe(100);
+        expect(recordsAnswer["next"]).toBeNull();
+        const judged = await judgeTask(provingGround, {
+          task: CATALOG_TASK,
+          records: extractRecordValues(fetchedRecords),
+        });
+        expect(judged.outcome).toBe("verified");
+
+        const exported = expectRecord(
+          await compiled.exportDatasetAction.run(
+            makeActionCtx(compiled.exportDatasetAction, auth, {
+              runId: crawlRunId,
+              dataset: "products",
+              format: "jsonl",
+            }),
+          ),
+          "export-dataset output",
+        );
+        expect(exported["format"]).toBe("jsonl");
+        expect(exported["records"]).toBe(100);
 
         // 3. Refused token and refused hello version arrive as Activepieces errors with fix.
         const tokenErr = await expectActivepiecesError(

@@ -7,9 +7,10 @@
 import { spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test, toolPath } from "@goodfetch/test-support";
+import { judgeTask, test, toolPath } from "@goodfetch/test-support";
 import { describe, expect } from "vitest";
 import { IntegrationHttpClient, IntegrationToolError } from "../src/index.ts";
+import { CATALOG_TASK, extractRecordValues, runCatalogCrawlOnDaemon } from "./crawl-fixture.ts";
 
 async function expectToolError(promise: Promise<unknown>): Promise<IntegrationToolError> {
   let caught: unknown;
@@ -114,9 +115,10 @@ describe("@goodfetch/foxhound-integrations-core against a real Foxhound Daemon H
   test.override({ product: "foxhound", withDaemon: true });
   test.override("withHttpListener", true);
   test.override("withBrowser", true);
+  test.override("provingGroundSeed", 1467);
 
   test(
-    "starts detached runs, reads report and progress, subscribes/unsubscribes idempotently, and enforces acting-for-model rules",
+    "starts detached runs, crawls and reads committed Records, exports a Dataset, subscribes/unsubscribes idempotently, and enforces acting-for-model rules",
     {
       tags: [
         "story:11-1139",
@@ -124,8 +126,9 @@ describe("@goodfetch/foxhound-integrations-core against a real Foxhound Daemon H
         "operation:notification.subscribe",
         "operation:notification.unsubscribe",
       ],
+      timeout: 120_000,
     },
-    async ({ daemon, testEnv }) => {
+    async ({ daemon, provingGround, testEnv }) => {
       if (daemon.http === undefined || daemon.http_token === undefined) {
         throw new Error("expected Daemon HTTP listener URL and token from goodfetch-test-env");
       }
@@ -191,6 +194,59 @@ describe("@goodfetch/foxhound-integrations-core against a real Foxhound Daemon H
         }),
       );
       expect(["program", "unavailable", "refused"]).toContain(catalogRunErr.group);
+
+      // 2b. Foxhound actions (`start-crawl`, `get-records`, `export-dataset`)
+      //     against a real Foxhound crawl with committed Records judged by the oracle.
+      const crawlRecipeErr = await expectToolError(
+        client.startCrawl({
+          recipe: "nonexistent-crawl-recipe",
+          tags: ["source:integration-core-crawl"],
+          settings: { timeout: { navigation: 15_000 } },
+        }),
+      );
+      expect(crawlRecipeErr.code).toBe("run_target_unbuilt");
+      expect(crawlRecipeErr.group).toBe("unavailable");
+
+      const crawlRunId = await runCatalogCrawlOnDaemon({
+        daemon,
+        provingGround,
+        runId: "integration-core-catalog",
+      });
+
+      const firstPage = await client.getRecords({
+        runId: crawlRunId,
+        dataset: "products",
+        range: { from: 1, to: 10 },
+      });
+      expect(firstPage.dataset).toBe("products");
+      expect(firstPage.from).toBe(1);
+      expect(firstPage.to).toBe(10);
+      expect(firstPage.records.length).toBe(10);
+      expect(firstPage.next).toBeNull();
+
+      const allRecords = await client.getRecords({
+        runId: crawlRunId,
+        dataset: "products",
+        range: { from: 1, to: 100 },
+      });
+      expect(allRecords.records.length).toBe(100);
+      expect(allRecords.next).toBeNull();
+      const judged = await judgeTask(provingGround, {
+        task: CATALOG_TASK,
+        records: extractRecordValues(allRecords.records),
+      });
+      expect(judged.outcome).toBe("verified");
+
+      const exported = await client.exportDataset({
+        runId: crawlRunId,
+        dataset: "products",
+        format: "jsonl",
+      });
+      expect(typeof exported["export_id"]).toBe("string");
+      expect(exported["format"]).toBe("jsonl");
+      expect(exported["records"]).toBe(100);
+      expect(exported["last_number"]).toBe(100);
+      expect(typeof exported["size"] === "number" && exported["size"] > 0).toBe(true);
 
       // 3. Idempotent notification.subscribe and notification.unsubscribe.
       const sub1 = await client.subscribeNotification({

@@ -26,7 +26,8 @@ import {
   GoodfetchFoxhoundTrigger,
   readFoxhoundErrorMetadata,
 } from "@goodfetch/n8n-nodes-foxhound";
-import { runN8nWorkflow, test, toolPath } from "@goodfetch/test-support";
+import { judgeTask, runN8nWorkflow, test, toolPath } from "@goodfetch/test-support";
+import { CATALOG_TASK, extractRecordValues, runCatalogCrawlOnDaemon } from "./crawl-fixture.ts";
 import {
   NodeOperationError,
   type IDataObject,
@@ -332,6 +333,7 @@ describe.skipIf(process.platform !== "linux")(
       withDaemon: true,
       withHttpListener: true,
       withBrowser: true,
+      provingGroundSeed: 1467,
     });
 
     beforeAll(() => {
@@ -342,7 +344,7 @@ describe.skipIf(process.platform !== "linux")(
     }, 60_000);
 
     test(
-      "executes actions, receives real Daemon webhook delivery, surfaces Scripted-engine errors, and runs pinned n8n container when available",
+      "executes actions (start-crawl, get-records, export-dataset included), receives real Daemon webhook delivery, surfaces Scripted-engine errors, and runs pinned n8n container when available",
       {
         tags: [
           "story:11-1139",
@@ -350,11 +352,14 @@ describe.skipIf(process.platform !== "linux")(
           "integration:n8n/start-catalog-run",
           "integration:n8n/get-run-report",
           "integration:n8n/get-run-progress",
+          "integration:n8n/start-crawl",
+          "integration:n8n/get-records",
+          "integration:n8n/export-dataset",
           "integration:n8n/notification",
         ],
         timeout: 300_000,
       },
-      async ({ daemon, testEnv }) => {
+      async ({ daemon, provingGround, testEnv }) => {
         const daemonHttp = daemon.http;
         const httpToken = daemon.http_token;
         if (daemonHttp === undefined || httpToken === undefined) {
@@ -400,6 +405,63 @@ describe.skipIf(process.platform !== "linux")(
         }
         expect(recipeErr).toBeInstanceOf(NodeOperationError);
         expect(readFoxhoundErrorMetadata(recipeErr)?.code).toBe("run_target_unbuilt");
+
+        // 1b. Foxhound actions (`startCrawl`, `getRecords`, `exportDataset`) against
+        //     a Foxhound crawl with committed Records judged by the Proving ground oracle.
+        let crawlRecipeErr: unknown;
+        try {
+          await actionNode.execute.call(
+            makeExecuteCtx(okCreds, {
+              operation: "startCrawl",
+              recipe: "nonexistent-crawl-recipe",
+              additionalFields: {
+                tags: '["surface:n8n-crawl"]',
+                settings: '{"timeout":{"navigation":15000}}',
+              },
+            }),
+          );
+        } catch (err) {
+          crawlRecipeErr = err;
+        }
+        expect(crawlRecipeErr).toBeInstanceOf(NodeOperationError);
+        expect(readFoxhoundErrorMetadata(crawlRecipeErr)?.code).toBe("run_target_unbuilt");
+
+        const crawlRunId = await runCatalogCrawlOnDaemon({
+          daemon,
+          provingGround,
+          runId: "n8n-catalog-crawl",
+        });
+
+        const recordsOut = await actionNode.execute.call(
+          makeExecuteCtx(okCreds, {
+            operation: "getRecords",
+            runId: crawlRunId,
+            dataset: "products",
+            from: 1,
+            to: 100,
+          }),
+        );
+        const recordsJson = recordsOut[0]?.[0]?.json;
+        const rawRecords = recordsJson?.["records"];
+        expect(Array.isArray(rawRecords)).toBe(true);
+        expect(Array.isArray(rawRecords) ? rawRecords.length : 0).toBe(100);
+        expect(recordsJson?.["next"]).toBeNull();
+        const judged = await judgeTask(provingGround, {
+          task: CATALOG_TASK,
+          records: extractRecordValues(Array.isArray(rawRecords) ? rawRecords : []),
+        });
+        expect(judged.outcome).toBe("verified");
+
+        const exportOut = await actionNode.execute.call(
+          makeExecuteCtx(okCreds, {
+            operation: "exportDataset",
+            runId: crawlRunId,
+            dataset: "products",
+            format: "jsonl",
+          }),
+        );
+        expect(exportOut[0]?.[0]?.json["format"]).toBe("jsonl");
+        expect(exportOut[0]?.[0]?.json["records"]).toBe(100);
 
         // 2. P13: Real Daemon webhook delivery -> GoodfetchFoxhoundTrigger (no synthetic signing).
         const receiver = await startWebhookReceiver();

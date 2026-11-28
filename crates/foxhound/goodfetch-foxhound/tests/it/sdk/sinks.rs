@@ -317,7 +317,7 @@ fn start_refuses_undeclared_dataset_missing_key_unrequired_key_literal_destinati
         let mut undeclared = BTreeMap::new();
         undeclared.insert(
             "bad_ds".to_owned(),
-            base_sink(SinkType::Sqlite, vec!["prodcts".to_owned()], "env:SINK_DB"),
+            base_sink(SinkType::Sqlite, vec!["productz".to_owned()], "env:SINK_DB"),
         );
         let err = foxhound
             .start_crawl(&crawl, seed())

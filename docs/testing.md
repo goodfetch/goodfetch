@@ -63,7 +63,7 @@ test("starts an offline test engine", async () => {
   await using engine = await TestEngine.start();
   const run = await engine.connection.start();
   const report = await run.finish();
-  assertThat(report.status).toBe("finished");
+  assertThat(report.lifecycle).toBe("finished");
 });
 ```
 
@@ -80,7 +80,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let run = engine.connection().start().await?;
     let report = run.finish().await?;
     engine.close().await?;
-    assert_eq!(report.status.as_str(), "finished");
+    assert_eq!(report.lifecycle.as_str(), "finished");
     Ok(())
 }
 ```

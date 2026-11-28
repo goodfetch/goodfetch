@@ -1,0 +1,30 @@
+id = "J-963"
+title = "Read a product through agent and integration surfaces"
+goal = "A person reads the product a catalog page shows through MCP, skills, an adapter, or an Integration. The Record MUST be that product."
+area = 3
+product = "collie"
+status = "active"
+covers = []
+
+[proving_ground]
+seed = 963
+tasks = [
+  { id = "catalog/2", digest = "0000000000000000000000000000000000000000000000000000000000000000" },
+]
+
+[surfaces]
+mcp-stdio = "M2"
+mcp-http = "M2"
+skills = "M2"
+adapter-ai-sdk = "M4"
+integration-n8n = "M4"
+
+[[steps]]
+text = "Connect the surface runner to the Product's artifact"
+
+[[steps]]
+text = "Read the product its task's start page shows"
+
+[[expect]]
+text = "The oracle verifies the product's Record"
+task = "catalog/2"

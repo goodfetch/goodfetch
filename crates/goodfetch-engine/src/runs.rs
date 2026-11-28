@@ -5728,7 +5728,7 @@ impl Closing {
         run.shared.send_window.settle(Some(clock.now())).await;
         let limits = run.shared.charging.give_back(&writer).await;
         exceptions_used(&run, clock).await;
-        let facts = end_facts(
+        let facts = Self::end_facts(
             &run,
             end,
             lifecycle,
@@ -5795,42 +5795,42 @@ impl Closing {
         drop(lock);
         kept(Box::new(report))
     }
-}
 
-/// Assembles the [`EndFacts`] for a closing Run.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal helper keeping `Closing::end` within clippy::too_many_lines"
-)]
-fn end_facts(
-    run: &LiveRun,
-    end: End,
-    lifecycle: Lifecycle,
-    started_at: SystemTime,
-    clock: Clock,
-    policy_version: Option<String>,
-    weakened: Vec<WeakenedSetting>,
-    limits: Vec<goodfetch_protocol::run::AppliedLimit>,
-) -> EndFacts {
-    let (stop_reason, error, finished) = match end {
-        End::Finished(reasons) => (None, None, reasons),
-        End::Failed(error) => (None, Some(error), Vec::new()),
-        End::Stopped(reason) => (Some(reason), None, Vec::new()),
-    };
-    EndFacts {
-        run_id: run.identity.id().clone(),
-        lifecycle,
-        stop_reason,
-        started_at,
-        ended_at: clock.point_in_time(),
-        policy_version,
-        weakened,
-        settings: kept_settings(run),
-        checkpoint: None,
-        limits,
-        error,
-        finished,
-        cache_mode: replay_cache_mode(&run.identity),
+    /// Assembles the [`EndFacts`] for a closing Run.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper keeping `Closing::end` within clippy::too_many_lines"
+    )]
+    fn end_facts(
+        run: &LiveRun,
+        end: End,
+        lifecycle: Lifecycle,
+        started_at: SystemTime,
+        clock: Clock,
+        policy_version: Option<String>,
+        weakened: Vec<WeakenedSetting>,
+        limits: Vec<goodfetch_protocol::run::AppliedLimit>,
+    ) -> EndFacts {
+        let (stop_reason, error, finished) = match end {
+            End::Finished(reasons) => (None, None, reasons),
+            End::Failed(error) => (None, Some(error), Vec::new()),
+            End::Stopped(reason) => (Some(reason), None, Vec::new()),
+        };
+        EndFacts {
+            run_id: run.identity.id().clone(),
+            lifecycle,
+            stop_reason,
+            started_at,
+            ended_at: clock.point_in_time(),
+            policy_version,
+            weakened,
+            settings: kept_settings(run),
+            checkpoint: None,
+            limits,
+            error,
+            finished,
+            cache_mode: replay_cache_mode(&run.identity),
+        }
     }
 }
 

@@ -218,10 +218,7 @@ impl RunTrace {
             .blocking(move || {
                 let mut files = Files::new(&folder, work);
                 files.append(Log::Calls, &line)?;
-                if let Some(file) = &mut files.held[Log::Calls.at()] {
-                    file.flush()?;
-                }
-                Ok(())
+                files.flush(Log::Calls)
             })
             .await
     }
@@ -752,6 +749,13 @@ impl Files {
         self.held[at]
             .insert(BufWriter::with_capacity(BUFFER, file))
             .write_all(line)
+    }
+
+    fn flush(&mut self, log: Log) -> io::Result<()> {
+        if let Some(file) = &mut self.held[log.at()] {
+            file.flush()?;
+        }
+        Ok(())
     }
 }
 

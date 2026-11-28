@@ -51,7 +51,7 @@ pub(crate) fn parse_html(html: &str) -> Document {
         }
     }
     tokenizer.end();
-    tokenizer.sink.tree_builder.sink.finish()
+    tokenizer.sink.finish()
 }
 
 /// Returns whether `name` is an HTML void element that `TreeBuilder` never
@@ -243,21 +243,8 @@ impl DepthCappedTokenSink {
         }
     }
 
-    /// Recomputes `current_depth` from `TreeBuilder`'s live open-elements stack
-    /// after an end tag is forwarded at the depth cap (`html5ever`'s
-    /// `pop_until_named` / `truncate` pops without calling `TreeSink::pop`).
-    fn sync_open_depth(&self) {
-        let tracer = OpenDepthTracer {
-            sink: &self.tree_builder.sink,
-            prev: Cell::new(None),
-            open_depth: Cell::new(0),
-            stopped: Cell::new(false),
-        };
-        self.tree_builder.trace_handles(&tracer);
-        self.tree_builder
-            .sink
-            .current_depth
-            .set(tracer.open_depth.get());
+    fn finish(self) -> Document {
+        self.tree_builder.sink.finish()
     }
 }
 
@@ -290,7 +277,7 @@ impl TokenSink for DepthCappedTokenSink {
             };
         }
 
-        let at_cap = self.tree_builder.sink.current_depth.get() >= MAX_HTML_NESTING_DEPTH;
+        let at_cap = self.tree_builder.sink.is_at_depth_cap();
         match token {
             Token::TagToken(tag) if at_cap && tag.kind == TagKind::StartTag => {
                 self.skip_start_tag(tag)
@@ -299,21 +286,17 @@ impl TokenSink for DepthCappedTokenSink {
                 let result = self
                     .tree_builder
                     .process_token(Token::TagToken(tag), line_number);
-                self.sync_open_depth();
+                self.tree_builder.sink.sync_open_depth(&self.tree_builder);
                 result
             }
             Token::TagToken(tag) if tag.kind == TagKind::StartTag && tag.self_closing => {
-                let depth_before = self.tree_builder.sink.current_depth.get();
                 let in_foreign = self
                     .tree_builder
                     .adjusted_current_node_present_but_not_in_html_namespace();
-                let result = self
-                    .tree_builder
-                    .process_token(Token::TagToken(tag), line_number);
-                if in_foreign {
-                    self.tree_builder.sink.current_depth.set(depth_before);
-                }
-                result
+                self.tree_builder.sink.preserving_depth_if(in_foreign, || {
+                    self.tree_builder
+                        .process_token(Token::TagToken(tag), line_number)
+                })
             }
             other => self.tree_builder.process_token(other, line_number),
         }
@@ -381,6 +364,33 @@ impl DepthCappedTreeSink {
             depths: RefCell::new(depths),
             current_depth: Cell::new(0),
         }
+    }
+
+    fn is_at_depth_cap(&self) -> bool {
+        self.current_depth.get() >= MAX_HTML_NESTING_DEPTH
+    }
+
+    /// Recomputes `current_depth` from `TreeBuilder`'s live open-elements stack
+    /// after an end tag is forwarded at the depth cap (`html5ever`'s
+    /// `pop_until_named` / `truncate` pops without calling `TreeSink::pop`).
+    fn sync_open_depth(&self, tree_builder: &TreeBuilder<NodeId, Self>) {
+        let tracer = OpenDepthTracer {
+            sink: self,
+            prev: Cell::new(None),
+            open_depth: Cell::new(0),
+            stopped: Cell::new(false),
+        };
+        tree_builder.trace_handles(&tracer);
+        self.current_depth.set(tracer.open_depth.get());
+    }
+
+    fn preserving_depth_if<R>(&self, preserve: bool, run: impl FnOnce() -> R) -> R {
+        let depth_before = self.current_depth.get();
+        let result = run();
+        if preserve {
+            self.current_depth.set(depth_before);
+        }
+        result
     }
 
     fn depth_of(&self, id: NodeId) -> usize {

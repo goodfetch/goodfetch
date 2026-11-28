@@ -98,8 +98,10 @@ pub const KIND_PARTS: [&KindPart; 1] = [&foxhound::progress::CRAWL_RUN_PROGRESS]
 
 /// Every setting value that yields to another setting, which
 /// `config explain` names in its `yields_to` (#2418).
-pub const YIELDING: [&Yielding; 40] = [
+pub const YIELDING: [&Yielding; 42] = [
     &foxhound::continuous::CRAWL_CONTINUOUS_PRESET_YIELDS_TO_BATCH,
+    &foxhound::continuous::CRAWL_SYNDICATION_WEBSUB_MODE_YIELDS_TO_BATCH,
+    &foxhound::continuous::CRAWL_SYNDICATION_WEBSUB_POLL_FACTOR_YIELDS_TO_BATCH,
     &foxhound::continuous::REVISIT_POLICY_YIELDS_TO_BATCH,
     &foxhound::continuous::REVISIT_CHANGE_CHECK_YIELDS_TO_BATCH,
     &foxhound::continuous::REVISIT_ON_UNCHANGED_YIELDS_TO_BATCH,

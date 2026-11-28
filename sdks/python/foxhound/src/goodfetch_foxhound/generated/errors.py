@@ -363,6 +363,14 @@ class StagingFullError(ProgramError):
         self.typed_details = details_of(StagingFullDetails, self.details)
 
 
+class WebsubListenerRequiredError(ProgramError):
+    """A Continuous crawl was started with `crawl.syndication.websub.mode: on` and no public HTTP listener address (`http_listener.public_url`) configured."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="websub_listener_required", group="program", retryable=False, **fields)
+
+
 ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "attempt_ended": AttemptEndedError,
     "browser_required": BrowserRequiredError,
@@ -396,5 +404,6 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "sample_crawl_refused": SampleCrawlRefusedError,
     "sheet_capacity_exceeded": SheetCapacityExceededError,
     "staging_full": StagingFullError,
+    "websub_listener_required": WebsubListenerRequiredError,
 }
 """The exception class of each Error code."""

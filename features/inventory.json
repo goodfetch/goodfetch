@@ -2997,6 +2997,16 @@
       ]
     },
     {
+      "id": "error:websub_listener_required",
+      "kind": "error",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "event:browser_cache.download_progress",
       "kind": "event",
       "area": 3,
@@ -5941,6 +5951,17 @@
     },
     {
       "id": "row:CO-101",
+      "kind": "row",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "row:CO-102",
       "kind": "row",
       "area": 6,
       "milestone": null,
@@ -9872,6 +9893,26 @@
       ]
     },
     {
+      "id": "setting:crawl.syndication.websub.mode",
+      "kind": "setting",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:crawl.syndication.websub.poll_factor",
+      "kind": "setting",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "setting:daemon.address",
       "kind": "setting",
       "area": 3,
@@ -10742,6 +10783,17 @@
     },
     {
       "id": "setting:http_listener.port",
+      "kind": "setting",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:http_listener.public_url",
       "kind": "setting",
       "area": 11,
       "milestone": null,

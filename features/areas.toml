@@ -606,6 +606,11 @@ prefix = "crawl.syndication."
 
 [[area]]
 number = 3
+kind = "error"
+prefix = "websub_"
+
+[[area]]
+number = 3
 kind = "setting"
 prefix = "revisit."
 

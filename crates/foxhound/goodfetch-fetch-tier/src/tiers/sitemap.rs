@@ -32,6 +32,9 @@ pub struct SourceHeaders {
     pub retry_after: Option<String>,
     /// `Date` header, if returned.
     pub date: Option<String>,
+    /// All `Link` headers returned on the response (RFC 8288; `WebSub` hub
+    /// discovery, ADR 0139).
+    pub link: Vec<String>,
 }
 
 impl SourceHeaders {
@@ -42,6 +45,11 @@ impl SourceHeaders {
                 .find(|(name, _)| name.eq_ignore_ascii_case(target))
                 .map(|(_, value)| value.clone())
         };
+        let link = pairs
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("link"))
+            .map(|(_, value)| value.clone())
+            .collect();
         Self {
             etag: find("etag"),
             last_modified: find("last-modified"),
@@ -49,6 +57,7 @@ impl SourceHeaders {
             expires: find("expires"),
             retry_after: find("retry-after"),
             date: find("date"),
+            link,
         }
     }
 }
@@ -123,6 +132,43 @@ impl HttpTier {
     ) -> Result<SyndicationFetched, FetchFailure> {
         self.source_fetch("syndication feed", url, hand_over, conditional)
             .await
+    }
+
+    /// Sends a `WebSub` `POST` subscription (or renewal) request to `hub` with
+    /// `application/x-www-form-urlencoded` `form_body` (W3C `WebSub` §5.1,
+    /// ADR 0139, issue 1880).
+    ///
+    /// # Errors
+    ///
+    /// Returns a reason string when the transport fails or the hub answers a
+    /// non-2xx status.
+    pub async fn websub_subscribe(
+        &self,
+        hub: &Url,
+        form_body: Vec<u8>,
+        clock: &goodfetch_engine::clock::Clock,
+    ) -> Result<(), String> {
+        let hop = Hop {
+            url: hub.clone(),
+            method: http::Method::POST,
+            headers: vec![(
+                "content-type".to_owned(),
+                "application/x-www-form-urlencoded".to_owned(),
+            )],
+            body: Some(Bytes::from(form_body)),
+            read: false,
+        };
+        let answer = fetch(self.transport.as_ref(), &hop, &self.bounds, clock)
+            .await
+            .map_err(|error| format!("WebSub subscribe request to `{hub}` failed: {error:?}"))?;
+        if (200..300).contains(&answer.status) {
+            Ok(())
+        } else {
+            Err(format!(
+                "WebSub hub `{hub}` answered HTTP {} to subscription request",
+                answer.status
+            ))
+        }
     }
 
     async fn source_fetch(

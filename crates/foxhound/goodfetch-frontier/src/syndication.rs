@@ -156,7 +156,7 @@ impl SyUpdatePeriod {
 }
 
 /// What a syndication feed lists, plus its channel-level refresh hints
-/// (`<ttl>`, `<sy:updatePeriod>`, `<sy:updateFrequency>`).
+/// (`<ttl>`, `<sy:updatePeriod>`, `<sy:updateFrequency>`) and `WebSub` hub URL.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FeedDocument {
     /// Each entry in document order.
@@ -167,6 +167,9 @@ pub struct FeedDocument {
     pub sy_update_period: Option<SyUpdatePeriod>,
     /// RSS Syndication Module `<sy:updateFrequency>` (defaults to 1 when absent).
     pub sy_update_frequency: Option<u32>,
+    /// `WebSub` hub URL declared in `<link rel="hub" href="...">` (or
+    /// `<atom:link rel="hub" href="..."/>`), when present (ADR 0139, issue 1880).
+    pub hub: Option<String>,
 }
 
 impl FeedDocument {
@@ -313,6 +316,7 @@ struct FeedParser {
     ttl_minutes: Option<u64>,
     sy_update_period: Option<SyUpdatePeriod>,
     sy_update_frequency: Option<u32>,
+    hub: Option<String>,
     depth: usize,
     in_channel: bool,
     in_item: bool,
@@ -353,6 +357,18 @@ impl FeedParser {
             {
                 self.reading_text =
                     Some((TextTarget::SyUpdateFrequency, self.depth, String::new()));
+            }
+            (2, Some(FeedFormat::Atom1), b"link") if !self.in_item && self.hub.is_none() => {
+                if let Some(href) = hub_link_href(element)? {
+                    self.hub = Some(href);
+                }
+            }
+            (3, Some(FeedFormat::Rss2 | FeedFormat::Rss1), b"link")
+                if self.in_channel && !self.in_item && self.hub.is_none() =>
+            {
+                if let Some(href) = hub_link_href(element)? {
+                    self.hub = Some(href);
+                }
             }
             (3, Some(FeedFormat::Rss2), b"item") if self.in_channel => {
                 self.begin_item(element, None);
@@ -417,6 +433,16 @@ impl FeedParser {
             && let Some(href) = atom_alternate_href(element)?
         {
             self.item_link = Some(href);
+        } else if !self.in_item
+            && self.hub.is_none()
+            && element.local_name().as_ref() == b"link"
+            && ((self.depth == 1 && self.format == Some(FeedFormat::Atom1))
+                || (self.depth == 2
+                    && self.in_channel
+                    && matches!(self.format, Some(FeedFormat::Rss2 | FeedFormat::Rss1))))
+            && let Some(href) = hub_link_href(element)?
+        {
+            self.hub = Some(href);
         }
         Ok(None)
     }
@@ -513,8 +539,103 @@ impl FeedParser {
             ttl_minutes: self.ttl_minutes,
             sy_update_period: self.sy_update_period,
             sy_update_frequency: self.sy_update_frequency,
+            hub: self.hub,
         })
     }
+}
+
+/// Returns the `href` attribute of a `<link rel="hub" href="...">` element
+/// when its `rel` token list contains `hub` (case-insensitive, W3C `WebSub` §4).
+fn hub_link_href(element: &BytesStart<'_>) -> Result<Option<String>, Unreadable> {
+    let rel = attr_local(element, b"rel")?;
+    let is_hub = rel.as_deref().is_some_and(|value| {
+        value
+            .split_ascii_whitespace()
+            .any(|token| token.eq_ignore_ascii_case("hub"))
+    });
+    if !is_hub {
+        return Ok(None);
+    }
+    Ok(attr_local(element, b"href")?
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty()))
+}
+
+/// Parses RFC 8288 `Link` HTTP response headers for the first `rel="hub"`
+/// target URL, resolved against `base` (W3C `WebSub` §4, ADR 0139).
+#[must_use]
+pub fn parse_link_header_hub(headers: &[String], base: &Url) -> Option<Url> {
+    for header in headers {
+        for part in split_link_values(header) {
+            let trimmed = part.trim();
+            let Some(rest) = trimmed.strip_prefix('<') else {
+                continue;
+            };
+            let Some((raw_url, params)) = rest.split_once('>') else {
+                continue;
+            };
+            let has_hub_rel = params.split(';').skip(1).any(|param| {
+                let Some((name, val)) = param.split_once('=') else {
+                    return false;
+                };
+                if !name.trim().eq_ignore_ascii_case("rel") {
+                    return false;
+                }
+                let val = val.trim().trim_matches('"');
+                val.split_ascii_whitespace()
+                    .any(|token| token.eq_ignore_ascii_case("hub"))
+            });
+            if has_hub_rel
+                && let Ok(resolved) = base.join(raw_url.trim())
+                && matches!(resolved.scheme(), "http" | "https")
+            {
+                return Some(resolved);
+            }
+        }
+    }
+    None
+}
+
+/// Splits a comma-separated `Link` header value outside `<...>` and `"..."`.
+fn split_link_values(header: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut in_angle = false;
+    let mut in_quote = false;
+    for (idx, ch) in header.char_indices() {
+        match ch {
+            '<' if !in_quote => in_angle = true,
+            '>' if !in_quote => in_angle = false,
+            '"' if !in_angle => in_quote = !in_quote,
+            ',' if !in_angle && !in_quote => {
+                parts.push(&header[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if start <= header.len() {
+        parts.push(&header[start..]);
+    }
+    parts
+}
+
+/// Discovers a syndication source's `WebSub` hub URL: checks HTTP `Link:
+/// rel="hub"` headers first, then falls back to `<link rel="hub">` from the
+/// feed document, resolving relative URLs against `base` (W3C `WebSub` §4,
+/// ADR 0139, issue 1880).
+#[must_use]
+pub fn discover_hub(
+    link_headers: &[String],
+    document_hub: Option<&str>,
+    base: &Url,
+) -> Option<Url> {
+    if let Some(hub) = parse_link_header_hub(link_headers, base) {
+        return Some(hub);
+    }
+    document_hub
+        .and_then(|raw| base.join(raw.trim()).ok())
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
 }
 
 fn push_entry(entries: &mut Vec<FeedEntry>, entry: FeedEntry) -> Result<(), Unreadable> {

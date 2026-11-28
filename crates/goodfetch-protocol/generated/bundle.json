@@ -32784,6 +32784,25 @@
                             "type": "object"
                           }
                         ]
+                      },
+                      "websub": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "mode": {
+                            "description": "Whether a Continuous crawl subscribes to WebSub hubs advertised by syndication sources (`Link: rel=\"hub\"` header or `<link rel=\"hub\">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.",
+                            "enum": [
+                              "off",
+                              "auto",
+                              "on"
+                            ]
+                          },
+                          "poll_factor": {
+                            "description": "Factor by which a syndication source's polling interval slows while verified WebSub pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                            "minimum": 1,
+                            "type": "integer"
+                          }
+                        },
+                        "type": "object"
                       }
                     },
                     "type": "object"
@@ -33497,6 +33516,17 @@
                     "maximum": 65535,
                     "minimum": 0,
                     "type": "integer"
+                  },
+                  "public_url": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Public base URL external hubs use to reach the Daemon's HTTP listener (for example `https://crawler.example.com`), used for WebSub callbacks (`/v1/websub/<id>`, ADR 0139). Unset (`null`) by default. Set in user configuration or an Operator policy only."
                   }
                 },
                 "type": "object"
@@ -38674,6 +38704,25 @@
                             "type": "object"
                           }
                         ]
+                      },
+                      "websub": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "mode": {
+                            "description": "Whether a Continuous crawl subscribes to WebSub hubs advertised by syndication sources (`Link: rel=\"hub\"` header or `<link rel=\"hub\">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.",
+                            "enum": [
+                              "off",
+                              "auto",
+                              "on"
+                            ]
+                          },
+                          "poll_factor": {
+                            "description": "Factor by which a syndication source's polling interval slows while verified WebSub pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                            "minimum": 1,
+                            "type": "integer"
+                          }
+                        },
+                        "type": "object"
                       }
                     },
                     "type": "object"
@@ -39387,6 +39436,17 @@
                     "maximum": 65535,
                     "minimum": 0,
                     "type": "integer"
+                  },
+                  "public_url": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Public base URL external hubs use to reach the Daemon's HTTP listener (for example `https://crawler.example.com`), used for WebSub callbacks (`/v1/websub/<id>`, ADR 0139). Unset (`null`) by default. Set in user configuration or an Operator policy only."
                   }
                 },
                 "type": "object"
@@ -44580,6 +44640,25 @@
                             "type": "object"
                           }
                         ]
+                      },
+                      "websub": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "mode": {
+                            "description": "Whether a Continuous crawl subscribes to WebSub hubs advertised by syndication sources (`Link: rel=\"hub\"` header or `<link rel=\"hub\">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.",
+                            "enum": [
+                              "off",
+                              "auto",
+                              "on"
+                            ]
+                          },
+                          "poll_factor": {
+                            "description": "Factor by which a syndication source's polling interval slows while verified WebSub pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.",
+                            "minimum": 1,
+                            "type": "integer"
+                          }
+                        },
+                        "type": "object"
                       }
                     },
                     "type": "object"
@@ -45293,6 +45372,17 @@
                     "maximum": 65535,
                     "minimum": 0,
                     "type": "integer"
+                  },
+                  "public_url": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Public base URL external hubs use to reach the Daemon's HTTP listener (for example `https://crawler.example.com`), used for WebSub callbacks (`/v1/websub/<id>`, ADR 0139). Unset (`null`) by default. Set in user configuration or an Operator policy only."
                   }
                 },
                 "type": "object"

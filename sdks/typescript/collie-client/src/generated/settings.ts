@@ -2221,6 +2221,7 @@ const SPELLING: Spelling = {
     address: "address",
     enabled: "enabled",
     port: "port",
+    publicURL: "public_url",
   }],
   identified: ["identified", {
     signatureAgent: "signature_agent",

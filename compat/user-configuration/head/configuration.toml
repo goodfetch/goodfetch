@@ -67,6 +67,7 @@ upstream = true
 enabled = true
 address = "example"
 port = 4
+public_url = "example"
 
 [settings.accounts]
 enabled = true
@@ -416,6 +417,10 @@ window = 4
 [settings.crawl.syndication]
 revisit = { kind = "never" }
 discover = true
+
+[settings.crawl.syndication.websub]
+mode = "off"
+poll_factor = 4
 
 [settings.crawl.revisit]
 order = ["sources", "first_visits", "revisits"]

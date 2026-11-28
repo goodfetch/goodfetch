@@ -668,6 +668,22 @@ class CrawlSyndicationRevisitEntryRate(TypedDict):
     """
 
 
+class ConnectionCrawlSyndicationWebsubSettings(TypedDict):
+    """The `crawl.syndication.websub` settings of `FoxhoundSettings`."""
+
+    mode: NotRequired[Literal["off", "auto", "on"]]
+    """Whether a Continuous crawl subscribes to WebSub hubs advertised by syndication sources (`Link: rel="hub"` header or `<link rel="hub">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.syndication.websub.mode`.
+    """
+
+    poll_factor: NotRequired[int]
+    """Factor by which a syndication source's polling interval slows while verified WebSub pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.syndication.websub.poll_factor`.
+    """
+
+
 class ConnectionCrawlSyndicationSettings(TypedDict):
     """The `crawl.syndication` settings of `FoxhoundSettings`."""
 
@@ -682,6 +698,8 @@ class ConnectionCrawlSyndicationSettings(TypedDict):
 
     `crawl.syndication.revisit`.
     """
+
+    websub: NotRequired[ConnectionCrawlSyndicationWebsubSettings]
 
 
 class ConnectionCrawlSettings(TypedDict):
@@ -3038,6 +3056,22 @@ class RunCrawlSitemapSettings(TypedDict):
     """
 
 
+class RunCrawlSyndicationWebsubSettings(TypedDict):
+    """The `crawl.syndication.websub` settings of `CrawlSettings`."""
+
+    mode: NotRequired[Literal["off", "auto", "on"]]
+    """Whether a Continuous crawl subscribes to WebSub hubs advertised by syndication sources (`Link: rel="hub"` header or `<link rel="hub">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.syndication.websub.mode`.
+    """
+
+    poll_factor: NotRequired[int]
+    """Factor by which a syndication source's polling interval slows while verified WebSub pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.syndication.websub.poll_factor`.
+    """
+
+
 class RunCrawlSyndicationSettings(TypedDict):
     """The `crawl.syndication` settings of `CrawlSettings`."""
 
@@ -3052,6 +3086,8 @@ class RunCrawlSyndicationSettings(TypedDict):
 
     `crawl.syndication.revisit`.
     """
+
+    websub: NotRequired[RunCrawlSyndicationWebsubSettings]
 
 
 class RunCrawlSettings(TypedDict):

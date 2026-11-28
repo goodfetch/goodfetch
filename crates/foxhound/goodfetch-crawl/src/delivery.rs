@@ -179,6 +179,7 @@ use failure::{AttemptFailure, RETRY_AFTER_FIX, Why, kept_failure, retried_or_fai
 mod pages;
 mod politeness;
 mod watch;
+mod websub;
 
 use attempt::{
     Answer, Attempt, Escalating, Handling, Lessons, Tiering, TransportSession, effect,
@@ -729,17 +730,27 @@ async fn forget_stale_identities(run: &CrawlRun, state: &mut RunState, forget_af
 }
 
 /// Starts Continuous-crawl housekeeping: emits `continuous_no_sink` when no
-/// Sink is configured and builds the periodic maintenance state if needed.
+/// Sink is configured, builds the periodic maintenance state if needed, and
+/// initializes the `WebSub` manager (emitting `websub_listener_unavailable` in
+/// `auto` mode when no public listener address is configured).
 async fn start_continuous(
     run: &CrawlRun,
     continuous: bool,
     resolved: &Resolved,
-) -> Option<ContinuousMaintenance> {
+    websub_registry: std::sync::Arc<goodfetch_engine::websub::WebSubRegistry>,
+) -> (
+    Option<ContinuousMaintenance>,
+    Option<Box<websub::WebSubManager>>,
+) {
     if !continuous {
-        return None;
+        return (None, None);
     }
     warn_continuous_no_sink(run, resolved).await;
-    ContinuousMaintenance::of(run, resolved)
+    let websub = websub::WebSubManager::of(continuous, resolved, websub_registry);
+    if let Some(ws) = &websub {
+        ws.warn_if_auto_without_listener(run).await;
+    }
+    (ContinuousMaintenance::of(run, resolved), websub)
 }
 
 /// Emits `continuous_no_sink` once when a Continuous crawl has no Sink configured
@@ -854,6 +865,10 @@ async fn prepare_and_lease(
 }
 
 /// (ADR 0142).
+#[expect(
+    clippy::too_many_lines,
+    reason = "central select! loop coordinating delivery, politeness, settlements, revisits, and WebSub"
+)]
 async fn deliver(
     run: &std::sync::Arc<CrawlRun>,
     servers: &mut Vec<Serving>,
@@ -880,10 +895,16 @@ async fn deliver(
     // Resolved once, as the Run opened: no turn reads the settings again
     // (ADR 0138).
     let (resolved, read) = (settings.resolved(), Read::of(settings.resolved()));
-    let mut maintenance = start_continuous(run, read.continuous, resolved).await;
+    let websub_registry = std::sync::Arc::clone(servers[0].context.engine().websub());
+    let (mut maintenance, mut websub) =
+        start_continuous(run, read.continuous, resolved, websub_registry).await;
     loop {
         if let Some(maint) = &mut maintenance {
             maint.maybe_run(run, &mut state).await;
+        }
+        if let Some(ws) = &mut websub {
+            let http = fetching.http.cloned().map(std::sync::Arc::new);
+            ws.renew_expiring(run, http.as_ref(), now_ms_of(run));
         }
         if !prepare_and_lease(
             (run, &read, &run_leases),
@@ -919,11 +940,16 @@ async fn deliver(
             }
         }
         let free = stop.is_none() && has_room(servers, read.policy);
-        let wake = next_wake_at(run, &read, &admission, &state, free && !starved);
+        let wake = wake_with_websub(
+            run,
+            next_wake_at(run, &read, &admission, &state, free && !starved),
+            websub.as_deref(),
+        );
         let shown = (resolved, read.policy);
         let room = [stop.is_some(), free, starved];
         show(run, &mut admission, shown, servers, room);
         let settles = !settling.is_empty();
+        let has_websub = websub.is_some();
         tokio::select! {
             biased;
             () = run.identity.owner().cancelled() => {
@@ -936,6 +962,9 @@ async fn deliver(
             reason = run.identity.stopping(), if stop.is_none() => {
                 stop = Some(reason);
             }
+            Some(event) = next_websub_event(websub.as_deref_mut()), if has_websub => {
+                handle_websub_event(run, &mut state, websub.as_deref_mut(), event).await;
+            }
             Some(server) = arrivals.joined.recv() => {
                 servers.push(Serving::joined(server));
             }
@@ -945,14 +974,14 @@ async fn deliver(
             () = admission.serve_politeness() => {}
             Some(written) = settling.next(), if settles => {
                 let on = (&mut admission, servers.as_mut_slice());
-                completed(run, on, (&mut state, fetching), written).await;
+                completed(run, on, (&mut state, fetching, websub.as_deref_mut()), written).await;
             }
             moved = taught.taken() => {
                 merged(run, (&mut admission, &mut state), in_flight, moved).await;
             }
             ended = pages.ended() => {
                 let state = (&mut state, fetching);
-                let settlement = settled(run, read, state, servers, ended).await;
+                let settlement = settled(run, read, state, servers, websub.as_deref(), ended).await;
                 settling.push(settlement);
             }
             () = sleep_until(run.identity.clock(), wake), if wake.is_some() => {}
@@ -964,6 +993,61 @@ async fn deliver(
             // to the page and draws again as an attempt ends (#2178).
             () = run.governor.share().turn(WorkKind::BrowserPage), if undrawn && pages.idle() => {}
             key = next_wake(wakes.as_mut()) => admission.wake(key.as_deref()),
+        }
+    }
+}
+
+fn wake_with_websub(
+    run: &CrawlRun,
+    wake: Option<Instant>,
+    websub: Option<&websub::WebSubManager>,
+) -> Option<Instant> {
+    let Some(renewal_ms) = websub.and_then(websub::WebSubManager::next_renewal_at_ms) else {
+        return wake;
+    };
+    let renewal_wake = due_instant(run, run.identity.clock().now(), renewal_ms);
+    Some(wake.map_or(renewal_wake, |w| w.min(renewal_wake)))
+}
+
+async fn handle_websub_event(
+    run: &CrawlRun,
+    state: &mut RunState,
+    websub: Option<&mut websub::WebSubManager>,
+    event: goodfetch_engine::websub::WebSubEvent,
+) {
+    if let Some(ws) = websub
+        && let Some(work_item) = ws.handle_event(run, event, now_ms_of(run)).await
+    {
+        bring_source_forward_on_push(run, state, &work_item).await;
+    }
+}
+
+async fn next_websub_event(
+    websub: Option<&mut websub::WebSubManager>,
+) -> Option<goodfetch_engine::websub::WebSubEvent> {
+    match websub {
+        Some(ws) => ws.next_event().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Brings a syndication source's next read forward to `now` when a verified
+/// `WebSub` push arrives (never replacing the read, ADR 0139, issue 1880).
+async fn bring_source_forward_on_push(run: &CrawlRun, state: &mut RunState, work_item: &str) {
+    let Some(mut row) = state.revisit_row(work_item).cloned() else {
+        return;
+    };
+    let now_ms = now_ms_of(run);
+    if row.next_visit_at.is_none_or(|due| now_ms < due) {
+        row.next_visit_at = Some(now_ms);
+        let row_for_db = row.clone();
+        if run
+            .state
+            .write(move |connection| goodfetch_frontier::revisit::upsert(connection, &row_for_db))
+            .await
+            .is_ok()
+        {
+            state.bring_revisit_forward(row, 0);
         }
     }
 }
@@ -2045,6 +2129,7 @@ async fn settled(
     read: Read,
     (state, fetching): (&mut RunState, &Fetching<'_>),
     servers: &mut [Serving],
+    websub: Option<&websub::WebSubManager>,
     ended: Vec<Attempt>,
 ) -> Settlement {
     let (attempts, settlings, scores) = scored(run, read, &mut *state, servers, ended);
@@ -2073,7 +2158,8 @@ async fn settled(
         let revisit_row = planned_revisit(run, read, state, fetching, &attempt, now_ms);
         let claim_judgement =
             planned_claim_judgement(read, fetching, &attempt, revisit_row.as_ref());
-        let source_options = source_read_options(run, read, state, fetching, &attempt, now_ms);
+        let source_options =
+            source_read_options(run, read, state, fetching, websub, &attempt, now_ms);
         queued.push(
             queue_outcome(
                 on,
@@ -2099,6 +2185,7 @@ fn source_read_options(
     read: Read,
     state: &RunState,
     fetching: &Fetching<'_>,
+    websub: Option<&websub::WebSubManager>,
     attempt: &Attempt,
     now_ms: u64,
 ) -> Option<attempt_outcome::SourceReadOptions> {
@@ -2146,6 +2233,8 @@ fn source_read_options(
             run_policy: read.run_revisit_policy,
             run_hint: cfg.lastmod_hint,
         })),
+        websub_poll_factor: websub
+            .and_then(|ws| ws.poll_factor_for(&attempt.leased.crawl_request.url)),
     });
     Some(attempt_outcome::SourceReadOptions {
         sitemap,
@@ -2453,12 +2542,17 @@ fn planned_revisit(
 async fn completed(
     run: &CrawlRun,
     (admission, servers): (&mut Admission, &mut [Serving]),
-    (state, fetching): (&mut RunState, &Fetching<'_>),
+    (state, fetching, websub): (
+        &mut RunState,
+        &Fetching<'_>,
+        Option<&mut websub::WebSubManager>,
+    ),
     (settlings, finished): (Vec<Settling>, Vec<Finished>),
 ) {
     let mut again = Vec::with_capacity(finished.len());
     let mut keyed = Vec::new();
     let mut lastmod_generated = false;
+    let mut discovered_hubs = Vec::new();
     for (outcome, settling) in finished.into_iter().zip(&settlings) {
         servers[settling.server].in_flight -= 1;
         if let Some((revisit_row, outcome_kind)) = outcome.revisit {
@@ -2474,11 +2568,25 @@ async fn completed(
         for row in outcome.brought_forward {
             state.bring_revisit_forward(row, outcome.commits);
         }
+        if let Some(hub) = outcome.discovered_hub {
+            discovered_hubs.push((
+                outcome.leased.crawl_request.id.clone(),
+                outcome.leased.crawl_request.url.clone(),
+                hub,
+            ));
+        }
         lastmod_generated |= outcome.lastmod_generated;
         state.settled(outcome.leased, outcome.again, outcome.commits);
         keyed.extend(state.added(outcome.keyed, outcome.commits));
         again.push(outcome.again);
         state.changed(outcome.changed);
+    }
+    if let Some(ws) = websub {
+        let http = fetching.http.cloned().map(std::sync::Arc::new);
+        for (work_item, topic, hub) in discovered_hubs {
+            ws.on_hub_discovered(run, http.clone(), &work_item, &topic, hub)
+                .await;
+        }
     }
     if lastmod_generated {
         let _ = run
@@ -3079,6 +3187,7 @@ struct Finished {
     revisit: Option<(RevisitRow, crate::work_items::CountedAs)>,
     brought_forward: Vec<RevisitRow>,
     lastmod_generated: bool,
+    discovered_hub: Option<goodfetch_frontier::Url>,
 }
 
 /// Queues `attempt`'s outcome as one job of the run state's writer (ADR
@@ -3362,6 +3471,7 @@ impl QueuedOutcome {
                     revisit: None,
                     brought_forward: Vec::new(),
                     lastmod_generated: false,
+                    discovered_hub: None,
                 };
             }
         };
@@ -3374,6 +3484,7 @@ impl QueuedOutcome {
             revisit: None,
             brought_forward: Vec::new(),
             lastmod_generated: false,
+            discovered_hub: None,
         };
         match written.answer.ended {
             attempt_outcome::Ended::Committed(committed) => {
@@ -3421,6 +3532,7 @@ impl QueuedOutcome {
                 revisit,
                 brought_forward,
                 lastmod_generated,
+                discovered_hub,
             } => {
                 lease.release();
                 if let Some(keyed) = added {
@@ -3429,6 +3541,7 @@ impl QueuedOutcome {
                         revisit.map(|row| (*row, (OutcomeKind::Succeeded, String::new())));
                     finished.brought_forward = brought_forward;
                     finished.lastmod_generated = lastmod_generated;
+                    finished.discovered_hub = discovered_hub;
                 } else {
                     tracing::debug!(run_id = %run.identity.id(), work_item = %leased.crawl_request.id, "a sitemap's fetch past its lease reads nothing");
                 }

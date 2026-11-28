@@ -23973,6 +23973,27 @@
     },
     {
       "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "Public base URL external hubs use to reach the Daemon's HTTP listener (for example `https://crawler.example.com`), used for WebSub callbacks (`/v1/websub/<id>`, ADR 0139). Unset (`null`) by default. Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "http_listener.public_url",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
       "authority": "every",
       "clearable": true,
       "default": null,

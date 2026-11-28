@@ -569,6 +569,53 @@ pub mod crawl {
                 ::goodfetch_protocol::catalog::SettingScope::Run,
             ],
         );
+
+        /// The `crawl.syndication.websub.*` settings.
+        pub mod websub {
+
+            /// Whether a Continuous crawl subscribes to WebSub hubs advertised by syndication sources (`Link: rel="hub"` header or `<link rel="hub">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.
+            ///
+            /// `crawl.syndication.websub.mode`.
+            pub const MODE: crate::settings::Setting<Mode> = crate::settings::Setting::new(
+                "crawl.syndication.websub.mode",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
+
+            /// Factor by which a syndication source's polling interval slows while verified WebSub pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.
+            ///
+            /// `crawl.syndication.websub.poll_factor`.
+            pub const POLL_FACTOR: crate::settings::Setting<u64> = crate::settings::Setting::new(
+                "crawl.syndication.websub.poll_factor",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
+
+            /// A word a setting of this module takes, as the catalog spells it.
+            #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+            pub enum Mode {
+                /// `off`.
+                Off,
+                /// `auto`.
+                Auto,
+                /// `on`.
+                On,
+            }
+
+            impl ::goodfetch_protocol::catalog::SettingWord for Mode {
+                fn word(&self) -> &'static str {
+                    match self {
+                        Self::Off => "off",
+                        Self::Auto => "auto",
+                        Self::On => "on",
+                    }
+                }
+            }
+        }
     }
 }
 

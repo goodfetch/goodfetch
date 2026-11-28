@@ -475,4 +475,53 @@ fn syndication_read_reports_changed_on_new_or_updated_entry() {
     assert_eq!(updated.added, 0);
 }
 
+/// `WebSub` hub discovery checks `Link: rel="hub"` HTTP headers first, then
+/// falls back to `<link rel="hub">` in Atom or RSS documents (ADR 0139,
+/// issue 1880).
+///
+/// Covers: row:CO-102
+#[test]
+fn discovers_websub_hub_header_before_document_link() {
+    use super::discover_hub;
+    use url::Url;
+
+    let base = Url::parse("https://news.example/feeds/main.xml").unwrap();
+    let atom = br#"<?xml version="1.0"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+            <link rel="hub" href="https://doc-hub.example/hub"/>
+            <entry><link href="https://news.example/a"/></entry>
+        </feed>"#;
+    let doc = parse(atom).expect("atom parses");
+    assert_eq!(doc.hub.as_deref(), Some("https://doc-hub.example/hub"));
+
+    // Link header takes precedence over document <link rel="hub">.
+    let headers = vec![
+        r#"<https://news.example/feeds/main.xml>; rel="self", </header-hub>; rel="hub""#.to_owned(),
+    ];
+    assert_eq!(
+        discover_hub(&headers, doc.hub.as_deref(), &base).map(|u| u.to_string()),
+        Some("https://news.example/header-hub".to_owned())
+    );
+
+    // Without Link header, falls back to document <link rel="hub">.
+    assert_eq!(
+        discover_hub(&[], doc.hub.as_deref(), &base).map(|u| u.to_string()),
+        Some("https://doc-hub.example/hub".to_owned())
+    );
+
+    // RSS 2.0 <atom:link rel="hub" href="..."/> is also discovered.
+    let rss = br#"<?xml version="1.0"?>
+        <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+            <channel>
+                <atom:link rel="hub" href="https://rss-hub.example/push"/>
+                <item><link>https://news.example/b</link></item>
+            </channel>
+        </rss>"#;
+    let rss_doc = parse(rss).expect("rss parses");
+    assert_eq!(
+        discover_hub(&[], rss_doc.hub.as_deref(), &base).map(|u| u.to_string()),
+        Some("https://rss-hub.example/push".to_owned())
+    );
+}
+
 goodfetch_test_support::fuzz_replay!(crate::syndication::fuzz_syndication, "fuzz/syndication");

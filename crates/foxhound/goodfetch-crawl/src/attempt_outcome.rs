@@ -104,6 +104,9 @@ pub(crate) struct SourceRevisitPlan {
     pub(crate) let_finish: bool,
     /// Per-Label policies and `<lastmod>` hint switches for claim evaluation.
     pub(crate) lastmod: Option<Arc<LastmodClaimConfig>>,
+    /// When the source has a verified `WebSub` subscription, multiply its
+    /// scheduled polling interval by this factor (default 12, ADR 0139).
+    pub(crate) websub_poll_factor: Option<u64>,
 }
 
 /// Parameters for judging an open `<lastmod>` / `news:publication_date` claim
@@ -191,6 +194,7 @@ pub(crate) enum Ended {
         revisit: Option<Box<RevisitRow>>,
         brought_forward: Vec<RevisitRow>,
         lastmod_generated: bool,
+        discovered_hub: Option<goodfetch_frontier::Url>,
     },
 }
 
@@ -388,7 +392,8 @@ fn write_source(
             unwritten.forget(&identities);
         }
     }
-    let (read, source_revisit, brought_forward, lastmod_generated) = match document {
+    let (read, source_revisit, brought_forward, lastmod_generated, discovered_hub) = match document
+    {
         SourceDocument::Sitemap(document) => {
             let read = work_items::read_sitemap(
                 connection,
@@ -413,9 +418,9 @@ fn write_source(
                     if let Some(row) = &row {
                         revisit::upsert(connection, row)?;
                     }
-                    (Some(added), row.map(Box::new), brought, stamped)
+                    (Some(added), row.map(Box::new), brought, stamped, None)
                 }
-                None => (None, None, Vec::new(), false),
+                None => (None, None, Vec::new(), false, None),
             }
         }
         SourceDocument::Syndication { document, headers } => write_syndication_source(
@@ -440,9 +445,9 @@ fn write_source(
                 if let Some(row) = &row {
                     revisit::upsert(connection, row)?;
                 }
-                (Some(Vec::new()), row.map(Box::new), Vec::new(), false)
+                (Some(Vec::new()), row.map(Box::new), Vec::new(), false, None)
             } else {
-                (None, None, Vec::new(), false)
+                (None, None, Vec::new(), false, None)
             }
         }
     };
@@ -453,6 +458,7 @@ fn write_source(
         revisit: source_revisit,
         brought_forward,
         lastmod_generated,
+        discovered_hub,
     })
 }
 
@@ -461,6 +467,7 @@ type SourceWriteParts = (
     Option<Box<RevisitRow>>,
     Vec<RevisitRow>,
     bool,
+    Option<goodfetch_frontier::Url>,
 );
 
 #[expect(
@@ -488,6 +495,17 @@ fn write_syndication_source(
     )?;
     match read {
         Some((added, outcome)) => {
+            let discovered_hub = options
+                .revisit
+                .as_ref()
+                .and_then(|plan| goodfetch_frontier::Url::parse(&plan.url).ok())
+                .and_then(|base| {
+                    goodfetch_frontier::syndication::discover_hub(
+                        &headers.link,
+                        document.hub.as_deref(),
+                        &base,
+                    )
+                });
             let brought = match options.revisit.as_ref() {
                 Some(plan) if !plan.let_finish => {
                     apply_syndication_update_claims(connection, document, plan)?
@@ -506,9 +524,15 @@ fn write_syndication_source(
             if let Some(row) = &row {
                 revisit::upsert(connection, row)?;
             }
-            Ok((Some(added), row.map(Box::new), brought, false))
+            Ok((
+                Some(added),
+                row.map(Box::new),
+                brought,
+                false,
+                discovered_hub,
+            ))
         }
-        None => Ok((None, None, Vec::new(), false)),
+        None => Ok((None, None, Vec::new(), false, None)),
     }
 }
 
@@ -775,6 +799,16 @@ fn schedule_syndication_revisit(
             hints,
             plan.now_ms,
         )
+        .map(|mut s| {
+            if let Some(factor) = plan.websub_poll_factor.filter(|&f| f > 1) {
+                s.interval_ms = s.interval_ms.saturating_mul(factor);
+                s.next_visit_at = plan
+                    .now_ms
+                    .saturating_add(s.interval_ms)
+                    .max(s.next_visit_at);
+            }
+            s
+        })
     };
     RevisitRow {
         work_item: work_item.to_owned(),

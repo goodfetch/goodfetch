@@ -95,6 +95,7 @@ pub struct Engine {
     driver_slot: DriverSlot,
     drain_grace: Duration,
     daemon_reach: Option<Arc<dyn DaemonReach>>,
+    websub: Arc<crate::websub::WebSubRegistry>,
 }
 
 /// What an engine runs on, which `main` builds once (the system versions)
@@ -158,7 +159,14 @@ impl Engine {
             driver_slot: DriverSlot::default(),
             drain_grace: get_or_default(None, &DRAIN_GRACE),
             daemon_reach: None,
+            websub: Arc::new(crate::websub::WebSubRegistry::new()),
         })
+    }
+
+    /// The engine's `WebSub` callback registry shared with the HTTP listener
+    /// (`/v1/websub/<id>`, ADR 0139, issue 1880).
+    pub fn websub(&self) -> &Arc<crate::websub::WebSubRegistry> {
+        &self.websub
     }
 
     /// The same, recording the runtime's metrics on `metrics` (ADR 0050).
@@ -562,6 +570,7 @@ impl Engine {
                 entropy: dependencies.entropy.stream(HANDLERS_STREAM),
                 places: places(&dependencies.home, &dependencies.environment),
                 daemon,
+                websub: Arc::clone(&self.websub),
             },
         );
         let secrets = Secrets::new(

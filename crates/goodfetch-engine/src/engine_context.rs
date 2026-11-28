@@ -40,6 +40,7 @@ use crate::settings::{Resolved, Settings};
 use crate::sync::Mutex;
 use crate::tasks::TaskOwner;
 use crate::user_store::{UserStore, UserStoreKind};
+use crate::websub::WebSubRegistry;
 
 /// Who a Connection acts for: the OS user on a single-user install (ADR
 /// 0102), the only caller until accounts arrive (area 12), and the
@@ -152,6 +153,8 @@ pub(crate) struct Host {
     /// What forwards the calls the major's Daemon keeps to it: an
     /// Attached engine's that can start its Daemon; none on a Daemon.
     pub(crate) daemon: Option<Arc<dyn ToTheDaemon>>,
+    /// The engine's `WebSub` callback registry shared with the HTTP listener.
+    pub(crate) websub: Arc<WebSubRegistry>,
 }
 
 /// The user's known-certificates store, Usage ledger, Run index, Response
@@ -253,6 +256,7 @@ struct Held {
     entropy: Mutex<Entropy>,
     places: Option<Arc<Places>>,
     daemon: Option<Arc<dyn ToTheDaemon>>,
+    websub: Arc<WebSubRegistry>,
 }
 
 impl std::fmt::Debug for EngineContext {
@@ -291,6 +295,7 @@ impl EngineContext {
             entropy,
             places,
             daemon,
+            websub,
         } = host;
         Self {
             stores: Arc::new(stores),
@@ -308,8 +313,15 @@ impl EngineContext {
                 entropy: Mutex::new(entropy),
                 places: places.map(Arc::new),
                 daemon,
+                websub,
             }),
         }
+    }
+
+    /// The engine's `WebSub` callback registry shared with the HTTP listener
+    /// (`/v1/websub/<id>`, ADR 0139, issue 1880).
+    pub fn websub(&self) -> &Arc<WebSubRegistry> {
+        &self.held.websub
     }
 
     /// The Goodfetch home the engine runs in.

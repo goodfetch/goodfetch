@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::catalog::{
-    Authority, Entries, ProtocolVersion, Setting, SettingJson, ValueKind, ValueShape, Yielding,
-    shape_json,
+    Authority, Entries, ErrorCodeDefinition, ErrorGroup, ProtocolVersion, Setting, SettingJson,
+    ValueKind, ValueShape, Yielding, shape_json,
 };
 use crate::foxhound::crawl::CRAWL_KEEP_ALIVE;
 use crate::run::durability::PresetValue;
@@ -1647,13 +1647,115 @@ pub fn continuous_preset(name: &str) -> &'static [PresetValue] {
     }
 }
 
+/// Allowed values of `crawl.syndication.websub.mode` (ADR 0139, issue 1880).
+pub const WEBSUB_MODE_VALUES: &[&str] = &["off", "auto", "on"];
+
+/// Default `crawl.syndication.websub.poll_factor` (`NewsBlur`'s factor, ADR 0139).
+pub const WEBSUB_DEFAULT_POLL_FACTOR: u64 = 12;
+
+/// Whether and how a Continuous crawl subscribes to `WebSub` hubs advertised by
+/// syndication sources (`crawl.syndication.websub.mode`, ADR 0139, issue 1880).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WebSubMode {
+    /// Never subscribe to `WebSub` hubs (default).
+    #[default]
+    Off,
+    /// Subscribe when a public HTTP listener address is configured and hub
+    /// verification reaches it; otherwise start with a warning and poll.
+    Auto,
+    /// Require a public HTTP listener address (refuse start with
+    /// `websub_listener_required` when absent) and subscribe to discovered hubs.
+    On,
+}
+
+impl WebSubMode {
+    /// Parses a [`WebSubMode`] from its setting string.
+    #[must_use]
+    pub fn from_setting(value: &str) -> Self {
+        match value {
+            "auto" => Self::Auto,
+            "on" => Self::On,
+            _ => Self::Off,
+        }
+    }
+}
+
+fn default_websub_mode() -> Value {
+    Value::String("off".to_owned())
+}
+
+fn default_websub_poll_factor() -> Value {
+    json!(WEBSUB_DEFAULT_POLL_FACTOR)
+}
+
+/// `crawl.syndication.websub.mode` (ADR 0139, issue 1880).
+pub const CRAWL_SYNDICATION_WEBSUB_MODE: Setting = Setting {
+    name: "crawl.syndication.websub.mode",
+    description: "Whether a Continuous crawl subscribes to WebSub hubs advertised by syndication sources (`Link: rel=\"hub\"` header or `<link rel=\"hub\">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.",
+    kind: ValueKind::Choice(WEBSUB_MODE_VALUES),
+    default: default_websub_mode,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `crawl.syndication.websub.poll_factor` (ADR 0139, issue 1880).
+pub const CRAWL_SYNDICATION_WEBSUB_POLL_FACTOR: Setting = Setting {
+    name: "crawl.syndication.websub.poll_factor",
+    description: "Factor by which a syndication source's polling interval slows while verified WebSub pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.",
+    kind: ValueKind::CountFromOne,
+    default: default_websub_poll_factor,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `crawl.syndication.websub.mode` yields to `crawl.continuous = false`.
+pub const CRAWL_SYNDICATION_WEBSUB_MODE_YIELDS_TO_BATCH: Yielding = Yielding {
+    key: &CRAWL_SYNDICATION_WEBSUB_MODE,
+    when: any_value,
+    to: &CRAWL_CONTINUOUS,
+    to_values: is_false,
+    unless: None,
+    reason: "a batch crawl does not subscribe to WebSub hubs",
+};
+
+/// `crawl.syndication.websub.poll_factor` yields to `crawl.continuous = false`.
+pub const CRAWL_SYNDICATION_WEBSUB_POLL_FACTOR_YIELDS_TO_BATCH: Yielding = Yielding {
+    key: &CRAWL_SYNDICATION_WEBSUB_POLL_FACTOR,
+    when: any_value,
+    to: &CRAWL_CONTINUOUS,
+    to_values: is_false,
+    unless: None,
+    reason: "a batch crawl does not subscribe to WebSub hubs",
+};
+
+/// `websub_listener_required` (ADR 0139, spec #1836, issue 1880).
+pub const WEBSUB_LISTENER_REQUIRED: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "websub_listener_required",
+    description: "A Continuous crawl was started with `crawl.syndication.websub.mode: on` and no public HTTP listener address (`http_listener.public_url`) configured.",
+    group: ErrorGroup::Program,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// Every entry this module defines.
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
     operations: &[],
     events: &[],
     handler_requests: &[],
-    error_codes: &[],
+    error_codes: &[WEBSUB_LISTENER_REQUIRED],
     plugin_kinds: &[],
     metrics: &[],
     settings: &[
@@ -1671,6 +1773,8 @@ pub const ENTRIES: Entries = Entries {
         CRAWL_SITEMAP_REVISIT,
         CRAWL_SYNDICATION_REVISIT,
         CRAWL_SYNDICATION_DISCOVER,
+        CRAWL_SYNDICATION_WEBSUB_MODE,
+        CRAWL_SYNDICATION_WEBSUB_POLL_FACTOR,
         REVISIT_POLICY,
         REVISIT_CHANGE_CHECK,
         REVISIT_ON_UNCHANGED,

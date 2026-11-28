@@ -472,6 +472,20 @@ export interface FoxhoundSettings {
        * `crawl.syndication.revisit`.
        */
       readonly revisit?: { readonly kind: "never" } | { readonly interval: number; readonly kind: "every" } | { readonly initial?: number; readonly kind: "adaptive"; readonly max?: number; readonly min?: number; readonly rateChanged?: number; readonly rateUnchanged?: number } | { readonly initial?: number; readonly kind: "estimated"; readonly max?: number; readonly min?: number; readonly targetFreshness?: number } | { readonly kind: "entry_rate"; readonly max?: number; readonly min?: number };
+      readonly websub?: {
+        /**
+         * Whether a Continuous crawl subscribes to WebSub hubs advertised by syndication sources (`Link: rel="hub"` header or `<link rel="hub">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.
+         *
+         * `crawl.syndication.websub.mode`.
+         */
+        readonly mode?: "off" | "auto" | "on";
+        /**
+         * Factor by which a syndication source's polling interval slows while verified WebSub pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.
+         *
+         * `crawl.syndication.websub.poll_factor`.
+         */
+        readonly pollFactor?: number;
+      };
     };
   };
   readonly dataset?: {
@@ -2086,6 +2100,20 @@ export interface CrawlSettings {
        * `crawl.syndication.revisit`.
        */
       readonly revisit?: { readonly kind: "never" } | { readonly interval: number; readonly kind: "every" } | { readonly initial?: number; readonly kind: "adaptive"; readonly max?: number; readonly min?: number; readonly rateChanged?: number; readonly rateUnchanged?: number } | { readonly initial?: number; readonly kind: "estimated"; readonly max?: number; readonly min?: number; readonly targetFreshness?: number } | { readonly kind: "entry_rate"; readonly max?: number; readonly min?: number };
+      readonly websub?: {
+        /**
+         * Whether a Continuous crawl subscribes to WebSub hubs advertised by syndication sources (`Link: rel="hub"` header or `<link rel="hub">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.
+         *
+         * `crawl.syndication.websub.mode`.
+         */
+        readonly mode?: "off" | "auto" | "on";
+        /**
+         * Factor by which a syndication source's polling interval slows while verified WebSub pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.
+         *
+         * `crawl.syndication.websub.poll_factor`.
+         */
+        readonly pollFactor?: number;
+      };
     };
   };
   readonly dataset?: {
@@ -3535,6 +3563,10 @@ const SPELLING: Spelling = {
     syndication: ["syndication", {
       discover: "discover",
       revisit: { setting: "revisit", value: { fields: { "rate_changed": "rateChanged", "rate_unchanged": "rateUnchanged", "target_freshness": "targetFreshness" } } },
+      websub: ["websub", {
+        mode: "mode",
+        pollFactor: "poll_factor",
+      }],
     }],
   }],
   daemon: ["daemon", {
@@ -3683,6 +3715,7 @@ const SPELLING: Spelling = {
     address: "address",
     enabled: "enabled",
     port: "port",
+    publicURL: "public_url",
   }],
   identified: ["identified", {
     signatureAgent: "signature_agent",

@@ -3920,3 +3920,337 @@ fn continuous_presets_and_template_recipes_run_end_to_end() {
         );
     }
 }
+
+/// `WebSub` end-to-end test: `on` without public URL fails with
+/// `websub_listener_required` (not retryable); `auto` without public URL starts
+/// with `websub_listener_unavailable`; `config.explain` yields on batch crawls;
+/// private hub is refused with `websub_private_hub`; public hub is discovered
+/// via `Link: rel="hub"` header before `<link rel="hub">`, subscribed with a
+/// per-subscription secret, verified by `hub.challenge`, ignores bad
+/// `X-Hub-Signature` with 2xx + warning, rejects unsigned deliveries, and
+/// brings the source's next read forward on a valid push (issue 1880).
+///
+/// Covers: row:CO-102, setting:crawl.syndication.websub.mode, setting:crawl.syndication.websub.poll_factor, setting:http_listener.public_url, error:websub_listener_required, operation:config.explain
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end WebSub lifecycle scenario covering refusal, auto warning, private hub, verification, signatures, and push"
+)]
+fn websub_refuses_without_listener_warns_on_auto_and_brings_source_forward_on_push() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let env_no_listener = TestEnv::new();
+    let mut handler = |_: &Value| Reply::Records(Vec::new());
+
+    // Part A: without `http_listener.public_url`:
+    //   - `mode: on` refuses with `websub_listener_required` (retryable: false)
+    //   - `mode: auto` starts with `websub_listener_unavailable` warning
+    //   - `config.explain` marks both WebSub settings inactive on batch crawl.
+    let (on_err, auto_report, explained) = crawl(
+        || dependencies(&env_no_listener, RunStateOptions::default()),
+        async |client| {
+            let explained = client
+                .call(
+                    "config.explain",
+                    json!({
+                        "settings": {
+                            "crawl": {
+                                "continuous": { "enabled": false },
+                                "syndication": {
+                                    "websub": { "mode": "auto", "poll_factor": 12 }
+                                }
+                            }
+                        }
+                    }),
+                    &mut handler,
+                )
+                .await;
+
+            let on_err = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "seeds": [seed("https://shop.test/a")],
+                        "labels": { "page": {} },
+                        "settings": {
+                            "crawl": {
+                                "continuous": { "enabled": true },
+                                "syndication": { "websub": { "mode": "on" } }
+                            }
+                        }
+                    }),
+                    &mut handler,
+                )
+                .await;
+
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "websub-auto-warn",
+                        "seeds": [seed("https://shop.test/a")],
+                        "labels": { "page": {} },
+                        "settings": {
+                            "crawl": {
+                                "continuous": { "enabled": true },
+                                "syndication": { "websub": { "mode": "auto" } }
+                            }
+                        }
+                    }),
+                    &mut handler,
+                )
+                .await;
+            assert!(started.get("error").is_none(), "{started}");
+            let _ = client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "websub-auto-warn" }),
+                    &mut handler,
+                )
+                .await;
+            let auto_report = client
+                .call(
+                    "run.report",
+                    json!({ "run_id": "websub-auto-warn" }),
+                    &mut handler,
+                )
+                .await;
+            (on_err, auto_report, explained)
+        },
+    );
+
+    assert_eq!(on_err["error"]["data"]["code"], "websub_listener_required");
+    assert_eq!(on_err["error"]["data"]["retryable"], false);
+    let auto_warnings = auto_report["result"]["warnings"]
+        .as_array()
+        .expect("auto warnings");
+    assert!(
+        auto_warnings
+            .iter()
+            .any(|w| w["code"] == "websub_listener_unavailable"),
+        "expected websub_listener_unavailable warning: {auto_warnings:?}"
+    );
+    let explained_settings = explained["result"]["settings"]
+        .as_array()
+        .expect("explained settings");
+    for key in [
+        "crawl.syndication.websub.mode",
+        "crawl.syndication.websub.poll_factor",
+    ] {
+        let entry = explained_settings
+            .iter()
+            .find(|s| s["key"] == key)
+            .unwrap_or_else(|| panic!("missing {key}"));
+        assert_eq!(entry["yields_to"]["key"], "crawl.continuous.enabled");
+    }
+
+    // Part B: with `http_listener.public_url` set in user configuration:
+    //   - private hub (`http://127.0.0.1:9999/hub`) is refused with `websub_private_hub` warning
+    //   - public hub (`https://hub.example/push` in `Link` header) receives POST subscribe
+    //   - verifying via `hub.challenge` marks subscription verified
+    //   - unsigned push is rejected (400), bad signature is ignored + 2xx + warning,
+    //     valid signed push brings the source's next read forward before its 24h interval!
+    let env = TestEnv::new();
+    let feed_fetches = Arc::new(AtomicU32::new(0));
+    let sub_request: Arc<std::sync::Mutex<Option<(String, String)>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let ff = Arc::clone(&feed_fetches);
+    let sr = Arc::clone(&sub_request);
+
+    let site = Arc::new(ScriptedSite {
+        recorded: std::sync::Mutex::new(Vec::new()),
+        respond: Box::new(move |hop| {
+            let url = hop.url.as_str();
+            if url == "https://hub.example/push" {
+                let body = hop
+                    .body
+                    .as_ref()
+                    .map(|b| String::from_utf8_lossy(b).into_owned())
+                    .unwrap_or_default();
+                *sr.lock().unwrap() = Some((url.to_owned(), body));
+                return (202, Vec::new(), String::new());
+            }
+            if url == "https://private-hub.test/feed.xml" {
+                return (
+                    200,
+                    vec![
+                        ("content-type".to_owned(), "application/atom+xml".to_owned()),
+                        ("link".to_owned(), "<http://127.0.0.1:9999/hub>; rel=\"hub\"".to_owned()),
+                    ],
+                    r#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><entry><link href="https://private-hub.test/p1"/></entry></feed>"#.to_owned(),
+                );
+            }
+            if url == "https://pub.test/feed.xml" {
+                let n = ff.fetch_add(1, Ordering::SeqCst) + 1;
+                let extra = if n >= 2 {
+                    r#"<entry><link href="https://pub.test/a2"/></entry>"#
+                } else {
+                    ""
+                };
+                return (
+                    200,
+                    vec![
+                        ("content-type".to_owned(), "application/atom+xml".to_owned()),
+                        (
+                            "link".to_owned(),
+                            "<https://hub.example/push>; rel=\"hub\"".to_owned(),
+                        ),
+                    ],
+                    format!(
+                        r#"<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><link rel="hub" href="https://doc-hub.example/ignored"/><entry><link href="https://pub.test/a1"/></entry>{extra}</feed>"#
+                    ),
+                );
+            }
+            (
+                200,
+                vec![("content-type".to_owned(), "text/html".to_owned())],
+                format!("<html><body><h1>{url}</h1></body></html>"),
+            )
+        }),
+    });
+    let engine = engine_with_site(site);
+    let (report,) = super::crawl_on(
+        &engine,
+        || {
+            let deps = dependencies(&env, RunStateOptions::default());
+            let files = goodfetch_engine::settings::SettingsFiles::of(
+                &deps.home,
+                &goodfetch_protocol::connection::ProductVersion::parse("1.4.0").unwrap(),
+            );
+            let mut cfg_text =
+                std::fs::read_to_string(files.user_configuration()).unwrap_or_default();
+            cfg_text
+                .push_str("\n[settings.http_listener]\npublic_url = \"https://crawler.example\"\n");
+            std::fs::write(files.user_configuration(), cfg_text).unwrap();
+            deps
+        },
+        async |client| {
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "websub-live",
+                        "seeds": [
+                            { "syndication": "https://private-hub.test/feed.xml", "rules": [{ "pattern": "**", "label": "page" }] },
+                            { "syndication": "https://pub.test/feed.xml", "rules": [{ "pattern": "**", "label": "page" }] },
+                        ],
+                        "labels": {
+                            "page": { "settings": { "revisit": { "policy": { "kind": "never" } } } }
+                        },
+                        "settings": {
+                            "crawl": {
+                                "continuous": { "enabled": true },
+                                "syndication": {
+                                    "revisit": { "kind": "every", "interval": 86_400_000 },
+                                    "websub": { "mode": "on", "poll_factor": 12 }
+                                }
+                            }
+                        }
+                    }),
+                    &mut handler,
+                )
+                .await;
+            assert!(started.get("error").is_none(), "{started}");
+
+            // Wait until initial reads settle and hub subscribe POST arrives.
+            let _ = progress_matching(
+                client,
+                "websub-live",
+                |p| p["idle"].as_bool() == Some(true),
+                &mut handler,
+            )
+            .await;
+            advance(Duration::from_millis(50)).await;
+            assert_eq!(feed_fetches.load(Ordering::SeqCst), 1);
+
+            let (hub_url, form_body) = sub_request
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("POST subscribe to Link-header hub");
+            assert_eq!(hub_url, "https://hub.example/push");
+            let form = goodfetch_engine::websub::parse_form_urlencoded(form_body.as_bytes());
+            assert_eq!(form.get("hub.mode").map(String::as_str), Some("subscribe"));
+            assert_eq!(
+                form.get("hub.topic").map(String::as_str),
+                Some("https://pub.test/feed.xml")
+            );
+            let callback = form.get("hub.callback").expect("hub.callback");
+            let sub_id = callback
+                .strip_prefix("https://crawler.example/v1/websub/")
+                .expect("callback path");
+            let secret = form.get("hub.secret").expect("hub.secret");
+            assert!(secret.len() >= 32);
+
+            // Simulate hub verification GET (hub.challenge).
+            let registry = engine.websub();
+            let verify_q = format!(
+                "hub.mode=subscribe&hub.topic={}&hub.challenge=tok-99&hub.lease_seconds=3600",
+                goodfetch_engine::websub::encode_query_value("https://pub.test/feed.xml")
+            );
+            let (verify_status, verify_body) =
+                goodfetch_engine::websub::handle_get_challenge(registry, sub_id, &verify_q);
+            assert_eq!(verify_status, 200);
+            assert_eq!(verify_body, "tok-99");
+
+            // Unsigned push -> rejected 400.
+            let unsigned =
+                goodfetch_engine::websub::handle_post_delivery(registry, sub_id, None, b"<feed/>");
+            assert_eq!(unsigned, 400);
+
+            // Bad signature -> ignored + 2xx + warning.
+            let bad = goodfetch_engine::websub::handle_post_delivery(
+                registry,
+                sub_id,
+                Some("sha256=deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+                b"<feed/>",
+            );
+            assert!((200..300).contains(&bad));
+
+            // Valid signed push -> brings source's next read forward before its 24h interval!
+            let payload = b"<feed>stub</feed>";
+            let sig = goodfetch_engine::websub::sign_sha256(secret, payload);
+            let good = goodfetch_engine::websub::handle_post_delivery(
+                registry,
+                sub_id,
+                Some(&sig),
+                payload,
+            );
+            assert!((200..300).contains(&good));
+
+            // Advance 1 second (far less than 24h) and verify the feed is re-read and `/a2` fetched!
+            advance(Duration::from_secs(1)).await;
+            let _ = progress_matching(
+                client,
+                "websub-live",
+                |p| p["idle"].as_bool() == Some(true) && feed_fetches.load(Ordering::SeqCst) >= 2,
+                &mut handler,
+            )
+            .await;
+
+            let _ = client
+                .call("run.finish", json!({ "run_id": "websub-live" }), &mut handler)
+                .await;
+            let report = client
+                .call("run.report", json!({ "run_id": "websub-live" }), &mut handler)
+                .await;
+            (report,)
+        },
+    )
+    .0;
+
+    assert!(
+        feed_fetches.load(Ordering::SeqCst) >= 2,
+        "valid WebSub push must bring source's next read forward"
+    );
+    let warnings = report["result"]["warnings"].as_array().expect("warnings");
+    assert!(
+        warnings.iter().any(|w| w["code"] == "websub_private_hub"),
+        "expected websub_private_hub warning: {warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w["code"] == "websub_bad_signature"),
+        "expected websub_bad_signature warning: {warnings:?}"
+    );
+}

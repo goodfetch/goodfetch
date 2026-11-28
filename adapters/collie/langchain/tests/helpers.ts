@@ -41,7 +41,9 @@ export class ScriptedToolChatModel extends FakeStreamingChatModel {
     this.decide = decide;
   }
 
-  override bindTools(tools: Parameters<FakeStreamingChatModel["bindTools"]>[0]) {
+  override bindTools(
+    tools: Parameters<FakeStreamingChatModel["bindTools"]>[0],
+  ): ScriptedToolChatModel {
     // Run `FakeStreamingChatModel.bindTools` to validate tool schema conversion,
     // then return a `ScriptedToolChatModel` copy so `decide` stays active
     // inside `createAgent` / `StateGraph`.

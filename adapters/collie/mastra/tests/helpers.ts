@@ -5,30 +5,49 @@ const EMPTY_USAGE = {
   outputTokens: { total: 5, text: 5, reasoning: undefined },
 } as const;
 
+export interface ScriptedToolCallResult {
+  readonly content: Array<{
+    readonly type: "tool-call";
+    readonly toolCallId: string;
+    readonly toolName: string;
+    readonly input: string;
+  }>;
+  readonly finishReason: { readonly unified: "tool-calls"; readonly raw: undefined };
+  readonly usage: typeof EMPTY_USAGE;
+  readonly warnings: never[];
+}
+
+export interface ScriptedTextResult {
+  readonly content: Array<{ readonly type: "text"; readonly text: string }>;
+  readonly finishReason: { readonly unified: "stop"; readonly raw: undefined };
+  readonly usage: typeof EMPTY_USAGE;
+  readonly warnings: never[];
+}
+
 export function toolCallResponse(
   toolCallId: string,
   toolName: string,
   input: Record<string, unknown>,
-) {
+): ScriptedToolCallResult {
   return {
     content: [
       {
-        type: "tool-call" as const,
+        type: "tool-call",
         toolCallId,
         toolName,
         input: JSON.stringify(input),
       },
     ],
-    finishReason: { unified: "tool-calls" as const, raw: undefined },
+    finishReason: { unified: "tool-calls", raw: undefined },
     usage: EMPTY_USAGE,
     warnings: [],
   };
 }
 
-export function textResponse(text: string) {
+export function textResponse(text: string): ScriptedTextResult {
   return {
-    content: [{ type: "text" as const, text }],
-    finishReason: { unified: "stop" as const, raw: undefined },
+    content: [{ type: "text", text }],
+    finishReason: { unified: "stop", raw: undefined },
     usage: EMPTY_USAGE,
     warnings: [],
   };

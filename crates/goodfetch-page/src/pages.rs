@@ -1083,6 +1083,32 @@ impl BrowserPages for Opener {
         })
     }
 
+    fn is_session_open<'a>(
+        &'a self,
+        run_id: &'a RunId,
+        pooled: &'a PooledSession,
+    ) -> Opening<'a, bool> {
+        Box::pin(async move {
+            self.pages
+                .sessions
+                .is_pool_session_open(run_id, pooled)
+                .await
+        })
+    }
+
+    fn open_session<'a>(
+        &'a self,
+        run_id: &'a RunId,
+        pooled: &'a PooledSession,
+        context: &'a CallContext,
+    ) -> Opening<'a, Result<(), CallError>> {
+        Box::pin(async move {
+            Box::pin(self.pages.sessions.pool_session(run_id, pooled, context))
+                .await
+                .map(|_| ())
+        })
+    }
+
     fn close<'a>(&'a self, page_id: &'a PageId) -> Opening<'a, ()> {
         Box::pin(async move {
             if let Err(error) = self.pages.sessions.close_page(page_id, false).await {

@@ -256,3 +256,425 @@ fn a_due_request_waits_under_handler_concurrency_while_the_handlers_are_busy() {
         )
     );
 }
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "the gated browser pages track opened sessions in one step, never held across awaits (ADR 0060)"
+)]
+mod replacement_session_wait {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::{Arc, Mutex};
+
+    use goodfetch_engine::run_identity::RunIdentity;
+    use goodfetch_engine::tls::ExceptionUsed;
+    use goodfetch_engine::transport::{self, InMemoryDialer};
+    use goodfetch_engine::{CallContext, CallError};
+    use goodfetch_fetch_tier::{BuiltIn, PooledSession};
+    use goodfetch_page::BrowserRun;
+    use goodfetch_page::blocks::Block;
+    use goodfetch_page::document_request::{DocumentRequest, Unread};
+    use goodfetch_page::page_value::{
+        BrowserPages, EngineFetch, EngineFetched, FetchedBody, Opening, OwnFetch, PageValue,
+        ServedFormatsAhead,
+    };
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::{ProductVersion, Surface};
+    use goodfetch_protocol::jsonrpc::ProtocolFailure;
+    use goodfetch_protocol::page::{
+        FormatsRequest, Navigated, PageFormats, PageId, PageResponse, SessionId,
+    };
+    use goodfetch_protocol::run::RunId;
+    use goodfetch_test_client::Hello;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::sync::Notify;
+
+    pub(super) struct GatedPages {
+        pub(super) opened: Mutex<BTreeSet<SessionId>>,
+        pub(super) pages: Mutex<u64>,
+        pub(super) replacement_started: Arc<Notify>,
+        pub(super) replacement_release: Arc<Notify>,
+    }
+
+    impl BrowserPages for GatedPages {
+        fn is_session_open<'a>(
+            &'a self,
+            _run_id: &'a RunId,
+            pooled: &'a PooledSession,
+        ) -> Opening<'a, bool> {
+            let is_open = self.opened.lock().unwrap().contains(&pooled.id);
+            Box::pin(std::future::ready(is_open))
+        }
+
+        fn open_session<'a>(
+            &'a self,
+            _run_id: &'a RunId,
+            pooled: &'a PooledSession,
+            _context: &'a CallContext,
+        ) -> Opening<'a, Result<(), CallError>> {
+            let id = pooled.id.clone();
+            let is_replacement =
+                pooled.proxy_kind == Some(goodfetch_protocol::page::proxy::ProxyKind::Isp);
+            Box::pin(async move {
+                if is_replacement {
+                    self.replacement_started.notify_one();
+                    self.replacement_release.notified().await;
+                }
+                self.opened.lock().unwrap().insert(id);
+                Ok(())
+            })
+        }
+
+        fn open<'a>(
+            &'a self,
+            _run_id: &'a RunId,
+            _pooled: &'a PooledSession,
+            own: OwnFetch<'a>,
+            _context: &'a CallContext,
+        ) -> Opening<'a, Result<(PageId, Navigated), CallError>> {
+            let url = own.url.to_owned();
+            Box::pin(async move {
+                let number = {
+                    let mut pages = self.pages.lock().unwrap();
+                    *pages += 1;
+                    *pages
+                };
+                Ok((
+                    PageId(format!("browser-{number}")),
+                    Navigated {
+                        response: Some(PageResponse {
+                            url,
+                            status: 200,
+                            status_text: "OK".to_owned(),
+                            headers: BTreeMap::from([(
+                                "content-type".to_owned(),
+                                "text/html; charset=utf-8".to_owned(),
+                            )]),
+                            encoding: Some("UTF-8".to_owned()),
+                            request_id: format!("req-{number}"),
+                            from_service_worker: false,
+                        }),
+                    },
+                ))
+            })
+        }
+
+        fn close<'a>(&'a self, _page_id: &'a PageId) -> Opening<'a, ()> {
+            Box::pin(async {})
+        }
+
+        fn document_request<'a>(
+            &'a self,
+            _run: &'a RunIdentity,
+        ) -> Opening<'a, Result<Option<DocumentRequest>, Unread>> {
+            Box::pin(std::future::ready(Ok(None)))
+        }
+
+        fn certificate_exception<'a>(
+            &'a self,
+            _page_id: &'a PageId,
+            _host: &'a str,
+        ) -> Opening<'a, Option<ExceptionUsed>> {
+            Box::pin(async { None })
+        }
+
+        fn retire<'a>(
+            &'a self,
+            _run_id: &'a RunId,
+            pooled: &'a SessionId,
+            _context: &'a CallContext,
+        ) -> Opening<'a, Result<(), CallError>> {
+            self.opened.lock().unwrap().remove(pooled);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn fetch<'a>(
+            &'a self,
+            _run_id: &'a RunId,
+            _pooled: &'a PooledSession,
+            _value: PageValue,
+            request: &'a EngineFetch,
+            _context: &'a CallContext,
+        ) -> Opening<'a, Result<EngineFetched, CallError>> {
+            let url = request.url.clone();
+            Box::pin(async move {
+                Ok(EngineFetched {
+                    url,
+                    status: 200,
+                    headers: Vec::new(),
+                    body: FetchedBody::Whole(Vec::new()),
+                    forwarded: false,
+                })
+            })
+        }
+
+        fn read<'a>(
+            &'a self,
+            _page_id: &'a PageId,
+            _function: &'static str,
+            _argument: Value,
+            _operation: &'static str,
+        ) -> Opening<'a, Result<Option<Value>, CallError>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn formats<'a>(
+            &'a self,
+            _page_id: &'a PageId,
+            _request: FormatsRequest,
+        ) -> Opening<'a, Result<PageFormats, CallError>> {
+            Box::pin(async {
+                Err(CallError::protocol(
+                    ProtocolFailure::InvalidParams,
+                    "no formats",
+                ))
+            })
+        }
+
+        fn served_formats<'a>(
+            &'a self,
+            _run: &'a BrowserRun,
+            _request: FormatsRequest,
+            _label: Option<BuiltIn>,
+        ) -> Opening<'a, Option<Arc<dyn ServedFormatsAhead>>> {
+            Box::pin(std::future::ready(None))
+        }
+
+        fn prepare_served_formats(&self, _run: &BrowserRun) {}
+
+        fn classify(&self, _response: &PageResponse, _markup: &str) -> Option<Block> {
+            None
+        }
+    }
+
+    async fn send_line(writer: &mut transport::ConnectionWriter, msg: &str) {
+        writer.write_all(msg.as_bytes()).await.unwrap();
+        writer.write_all(b"\n").await.unwrap();
+    }
+
+    pub(super) async fn drive_client(
+        dialer: InMemoryDialer,
+        replacement_started: Arc<Notify>,
+        replacement_release: Arc<Notify>,
+    ) -> Value {
+        let (reader, mut writer) = dialer.connect().await.unwrap().split();
+        let mut lines = BufReader::new(reader).lines();
+        let hello = Hello::needing(Product::Foxhound)
+            .id("hello")
+            .surface(Surface::Rust)
+            .with(|p| p.product_version = ProductVersion::parse("1.4.0").unwrap())
+            .message()
+            .to_string();
+        send_line(&mut writer, &hello).await;
+        let _ = lines.next_line().await.unwrap().unwrap();
+
+        let start = json!({
+            "jsonrpc": "2.0",
+            "id": "start",
+            "method": "crawl.start",
+            "params": {
+                "run_id": "session-wait",
+                "seeds": [{ "url": "https://shop.test/page/1", "label": "page" }],
+                "labels": { "page": {} },
+                "datasets": [{ "name": "pages" }],
+                "settings": {
+                    "fetch": { "tier": "browser" },
+                    "politeness": { "domain": { "concurrency": 1, "delay": 0 } },
+                    "session": { "pool": { "max_size": 1 } },
+                    "crawl": { "retry": { "max": 0 } },
+                    "network": { "resolve": { "shop.test": ["127.0.0.1"] } },
+                    "egress": { "private_ranges": ["shop.test"] },
+                    "proxy": { "provider": "list" },
+                },
+            },
+        });
+        send_line(&mut writer, &start.to_string()).await;
+
+        loop {
+            let line = lines.next_line().await.unwrap().unwrap();
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg["id"] == "start" {
+                assert!(msg.get("result").is_some(), "crawl.start failed: {msg}");
+            }
+            if msg["method"] == "crawl_request.handle" {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "error": {
+                        "code": -32003,
+                        "message": "blocked",
+                        "data": { "code": "blocked", "retryable": false, "cause": "ip_block" },
+                    },
+                });
+                send_line(&mut writer, &err.to_string()).await;
+                break;
+            }
+        }
+
+        replacement_started.notified().await;
+        let session_group = poll_session_wait(&mut writer, &mut lines).await;
+        replacement_release.notify_one();
+        finish_crawl(&mut writer, &mut lines).await;
+        session_group
+    }
+
+    async fn poll_session_wait(
+        writer: &mut transport::ConnectionWriter,
+        lines: &mut tokio::io::Lines<BufReader<transport::ConnectionReader>>,
+    ) -> Value {
+        let mut params = json!({ "run_id": "session-wait" });
+        loop {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": "progress",
+                "method": "run.progress",
+                "params": params,
+            });
+            send_line(writer, &req.to_string()).await;
+            let line = lines.next_line().await.unwrap().unwrap();
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg["id"] != "progress" {
+                continue;
+            }
+            let progress = &msg["result"];
+            if let Some(group) = progress["waiting"]
+                .as_array()
+                .and_then(|groups| groups.iter().find(|g| g["reason"] == "session"))
+            {
+                return group.clone();
+            }
+            assert_eq!(
+                progress["last"], false,
+                "crawl ended before session wait: {msg}"
+            );
+            params["after"] = progress["position"].clone();
+        }
+    }
+
+    async fn finish_crawl(
+        writer: &mut transport::ConnectionWriter,
+        lines: &mut tokio::io::Lines<BufReader<transport::ConnectionReader>>,
+    ) {
+        send_line(
+            writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "finish",
+                "method": "run.finish",
+                "params": { "run_id": "session-wait" },
+            })
+            .to_string(),
+        )
+        .await;
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg["method"] == "crawl_request.handle" {
+                send_line(
+                    writer,
+                    &json!({ "jsonrpc": "2.0", "id": msg["id"], "result": { "records": [] } })
+                        .to_string(),
+                )
+                .await;
+            } else if msg["id"] == "finish" {
+                assert_eq!(msg["result"]["lifecycle"], json!("finished"), "{msg}");
+                break;
+            }
+        }
+        writer.shutdown().await.unwrap();
+        while let Ok(Some(_)) = lines.next_line().await {}
+    }
+}
+
+/// A crawl whose Session was retired on an IP block reports waiting reason
+/// `session` in `run.progress()` while the replacement Session opens (ADR
+/// 0102; #1145).
+///
+/// Covers: story:8-225, operation:run.progress
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test runs on the paused Clock and Entropy in process (ADR 0059)"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "the gated browser pages track opened sessions in one step, never held across awaits (ADR 0060)"
+)]
+fn a_request_awaiting_a_replacement_session_reports_session_waiting_reason() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::{Arc, Mutex};
+
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::entropy::Entropy;
+    use goodfetch_engine::home::{Home, RunStateLocation};
+    use goodfetch_engine::run_state::RunStateOptions;
+    use goodfetch_engine::tasks::BlockingPolicy;
+    use goodfetch_engine::transport::{self, Network};
+    use goodfetch_engine::{Channel, Dependencies, Engine, Identity};
+    use goodfetch_fetch_tier::FetchTiers;
+    use goodfetch_memory_site::{MemorySite, Page};
+    use goodfetch_page::page_value::HandlerPages as _;
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+    use tokio::sync::Notify;
+
+    let env = TestEnv::new();
+    let config_folder = env.home().join("1");
+    std::fs::create_dir_all(&config_folder).unwrap();
+    std::fs::write(
+        config_folder.join("configuration.toml"),
+        "version = \"0.1\"\n\n[settings.proxy.providers.list]\nservers = [{ server = \"http://127.0.0.1:1\", kind = \"datacenter\" }, { server = \"http://127.0.0.1:2\", kind = \"isp\" }]\n",
+    )
+    .unwrap();
+    let replacement_started = Arc::new(Notify::new());
+    let replacement_release = Arc::new(Notify::new());
+    let pages = Arc::new(replacement_session_wait::GatedPages {
+        opened: Mutex::new(BTreeSet::new()),
+        pages: Mutex::new(0),
+        replacement_started: Arc::clone(&replacement_started),
+        replacement_release: Arc::clone(&replacement_release),
+    });
+    let tiers: FetchTiers =
+        MemorySite::new(|_| Page::html("<html><body><h1>Ok</h1></body></html>")).tiers();
+    tiers.opened(pages);
+    let identity = Identity {
+        product: Product::Foxhound,
+        product_version: ProductVersion::parse("1.4.0").unwrap(),
+        channel: Channel::CratesIo,
+    };
+    let composition = goodfetch_foxhound::composition_with(tiers);
+    let engine = Engine::new(identity, &composition).unwrap();
+
+    let observed_group = goodfetch_test_support::runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let deps = Dependencies {
+            environment: BTreeMap::new(),
+            keychain: goodfetch_engine::secrets::Keychain::absent(),
+            home: Home::new(env.home().to_owned()),
+            clock: Clock::paused(env.start_time()),
+            entropy: Entropy::seeded(env.seed()),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+        };
+        let (served, group) = tokio::join!(
+            engine.run_attached(Network::InMemory(network), deps),
+            replacement_session_wait::drive_client(
+                dialer,
+                replacement_started,
+                replacement_release
+            ),
+        );
+        served.unwrap();
+        group
+    });
+
+    assert_eq!(
+        observed_group,
+        json!({
+            "reason": "session",
+            "count": 1,
+            "domains": [{ "domain": "shop.test" }],
+        })
+    );
+}

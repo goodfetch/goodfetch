@@ -1201,6 +1201,7 @@ impl FetchTiers {
             caching,
             jar: None,
             proxies,
+            session_proxy: None,
             egress,
             bounds: FetchBounds::of(settings),
             redundant: Arc::new(Redundant::of(settings)),
@@ -2198,6 +2199,34 @@ impl FetchTiers {
     ///
     /// Those of `run.new_page` and `page.goto`.
     ///
+    /// Whether the browser context of `pooled` in `run_id` has already
+    /// opened (spec #600; ADR 0102).
+    pub async fn browser_session_open(&self, run_id: &RunId, pooled: &PooledSession) -> bool {
+        match self.served.browser.get() {
+            Some(pages) => pages.is_session_open(run_id, pooled).await,
+            None => true,
+        }
+    }
+
+    /// Opens the browser context of `pooled` in `run_id` before opening a
+    /// page, so a crawl can report waiting reason `session` while a new or
+    /// replacement Session opens (spec #600; ADR 0102).
+    ///
+    /// # Errors
+    ///
+    /// Those of `run.new_session`.
+    pub async fn open_browser_session(
+        &self,
+        run_id: &RunId,
+        pooled: &PooledSession,
+        context: &CallContext,
+    ) -> Result<(), CallError> {
+        match self.served.browser.get() {
+            Some(pages) => pages.open_session(run_id, pooled, context).await,
+            None => Ok(()),
+        }
+    }
+
     /// # Cancel safety
     ///
     /// Dropping the future once the page opened closes it, its navigation
@@ -2699,6 +2728,9 @@ pub struct HttpTier {
     /// The proxies of the Run's Sessions, when it sets one, which every
     /// clone shares (#1640).
     proxies: Option<Arc<SessionProxies>>,
+    /// The proxied transport of the specific Session [`HttpTier::of_session`]
+    /// bound this tier to, when the Run uses a proxy (spec #600).
+    session_proxy: Option<Arc<crate::proxied::Proxied>>,
     /// What its transports answer from before they send, unless the Run
     /// only sends (ADR 0046).
     caching: Option<Arc<Caching>>,
@@ -2873,6 +2905,7 @@ impl HttpTier {
     pub fn of_session(
         &self,
         session: &SessionId,
+        proxy_kind: Option<goodfetch_protocol::page::proxy::ProxyKind>,
         local: Option<&LocalSource>,
     ) -> Result<HttpTier, String> {
         let own = local.filter(|local| self.sessions.config.local.as_ref() != Some(*local));
@@ -2883,11 +2916,13 @@ impl HttpTier {
             }
             None => (None, self.addresses.clone()),
         };
-        let uncached = match (&self.proxies, direct) {
+        let (uncached, session_proxy) = match (&self.proxies, direct) {
             (Some(proxies), direct) => {
-                proxies.of(session, own.cloned(), direct) as Arc<dyn Transport>
+                let bound = proxies.of(session, proxy_kind, own.cloned(), direct);
+                let session_proxy = Arc::clone(&bound);
+                (bound as Arc<dyn Transport>, Some(session_proxy))
             }
-            (None, Some(direct)) => direct,
+            (None, Some(direct)) => (direct, None),
             // The Run's own transport, already answering from its source.
             (None, None) => {
                 return Ok(HttpTier {
@@ -2899,9 +2934,37 @@ impl HttpTier {
         Ok(HttpTier {
             transport: answering(self.caching.as_ref(), &uncached),
             uncached,
+            session_proxy,
             addresses,
             ..self.clone()
         })
+    }
+
+    /// Whether this Session's proxy has not finished opening yet (spec #600;
+    /// ADR 0102).
+    #[must_use]
+    pub fn needs_session_open(&self) -> bool {
+        self.session_proxy
+            .as_ref()
+            .is_some_and(|proxy| !proxy.is_open())
+    }
+
+    /// Opens this Session's proxy now if it has not opened yet, returning any
+    /// proxy open [`CallError`] (such as `proxy_unavailable` or
+    /// `setting_invalid`) without re-opening on the subsequent fetch (spec
+    /// #600; ADR 0102).
+    ///
+    /// # Errors
+    ///
+    /// A proxy open [`CallError`] when opening the Session's proxy failed.
+    pub async fn open_session(&self) -> Result<(), CallError> {
+        let Some(proxy) = &self.session_proxy else {
+            return Ok(());
+        };
+        match proxy.ensure_open().await {
+            Err(crate::driver::TransportFailure::Proxy(failure)) => Err(failure.0),
+            Ok(()) | Err(_) => Ok(()),
+        }
     }
 
     /// The tier as the pool Session `session` sends on it itself: its

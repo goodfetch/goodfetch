@@ -13,7 +13,7 @@ use super::failure::{ProviderAnswer, ProviderFailure, Unrecognized};
 use super::{Offer, ProxyProvider, Sticky, account, hosted, sticky_session};
 
 /// The adapter's name, as `proxy.provider` takes it.
-pub(crate) const NAME: &str = "oxylabs";
+pub(super) const NAME: &str = "oxylabs";
 
 /// Oxylabs' Residential Proxies entry.
 const PUBLIC: &str = "http://pr.oxylabs.io:7777";
@@ -22,7 +22,7 @@ const PUBLIC: &str = "http://pr.oxylabs.io:7777";
 const LONGEST: Duration = Duration::from_hours(24);
 
 /// The `oxylabs` adapter of one account.
-pub(crate) struct Oxylabs {
+pub(super) struct Oxylabs {
     offer: Offer,
     customer: String,
 }
@@ -33,7 +33,7 @@ impl Oxylabs {
     /// # Errors
     ///
     /// What is missing, for `setting_invalid`.
-    pub(crate) fn new(configuration: &ProxyProviderConfiguration) -> Result<Self, String> {
+    pub(super) fn new(configuration: &ProxyProviderConfiguration) -> Result<Self, String> {
         let customer = account(configuration, NAME, "the proxy user's name")?;
         Ok(Self {
             offer: hosted(configuration, PUBLIC, &[(ProxyKind::Residential, LONGEST)]),
@@ -71,7 +71,7 @@ impl ProxyProvider for Oxylabs {
 }
 
 /// Oxylabs' failure in `answer` (ADR 0127's translation point).
-pub(crate) fn failure(answer: &ProviderAnswer) -> ProviderFailure {
+pub(super) fn failure(answer: &ProviderAnswer) -> ProviderFailure {
     let description = answer
         .header("x-error-description")
         .map(str::to_ascii_lowercase);

@@ -89,6 +89,7 @@ impl On<'_> {
                         second_copies: tiering.second_copies.clone(),
                         domain_key: leased.waiting.key.clone(),
                         at: started + raced.delay,
+                        blocking_off: tiering.blocking_off,
                     }
                     .run(cancelled, sending, navigated),
                 ),
@@ -146,7 +147,9 @@ impl On<'_> {
         )
         .await;
         let latency = ended.latency;
-        let (answer, by_first) = self.after_race(&first, (tiers, sent_on), ended).await;
+        let (answer, by_first) = self
+            .after_race(&first, (tiers, sent_on, tiering.blocking_off), ended)
+            .await;
         drop(handed_over);
         let from_transport = by_first && first.sends_from == SendsFrom::Transport;
         let latency = latency.map(|latency| (raced.clone(), latency));
@@ -161,7 +164,7 @@ impl On<'_> {
     async fn after_race(
         &self,
         first: &On<'_>,
-        (tiers, sent_on): (&FetchTiers, FetchTier),
+        (tiers, sent_on, blocking_off): (&FetchTiers, FetchTier, bool),
         ended: RaceEnded<'_>,
     ) -> (Answer, bool) {
         let (run, leased) = (self.run, self.leased);
@@ -222,14 +225,16 @@ impl On<'_> {
                         // stages anew: what the first run staged goes with it.
                         self.lease.renew(self.lease.length());
                         self.lease.restage();
-                        let answer = self.browser(tiers, &BROWSER, Chosen::Escalated(call)).await;
+                        let answer = self
+                            .browser(tiers, &BROWSER, Chosen::Escalated(call), blocking_off)
+                            .await;
                         (answer, false)
                     }
                     None if self.moves(&answer, &FETCHED, Chosen::Raced) => {
                         self.lease.renew(self.lease.length());
                         self.lease.restage();
                         let answer = self
-                            .browser(tiers, &BROWSER, Chosen::Escalated(BLOCKED))
+                            .browser(tiers, &BROWSER, Chosen::Escalated(BLOCKED), blocking_off)
                             .await;
                         (answer, false)
                     }
@@ -404,6 +409,8 @@ struct Navigation {
     domain_key: String,
     /// When it starts: the race's delay after the first request started.
     at: tokio::time::Instant,
+    /// Whether the request's Label learned to keep Filter-list blocking off.
+    blocking_off: bool,
 }
 
 impl Navigation {
@@ -463,7 +470,7 @@ impl Navigation {
         let _ = sending.send(());
         let opened = tokio::select! {
             biased;
-            opened = self.tiers.browser_raced(&self.hand_over, &self.pooled, &self.crawl_request, &self.context) => Some(opened),
+            opened = self.tiers.browser_raced(&self.hand_over, &self.pooled, &self.crawl_request, &self.context, self.blocking_off) => Some(opened),
             // Dropped, the navigation's page closes, its load with it.
             _ = &mut cancelled => None,
         };

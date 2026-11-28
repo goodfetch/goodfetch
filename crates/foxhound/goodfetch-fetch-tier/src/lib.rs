@@ -74,8 +74,9 @@ pub use gate::{
 };
 pub use goodfetch_extractor::BuiltIn;
 pub use goodfetch_page::BrowserRun;
-pub use goodfetch_page::page_value::DiscoveredByClicking;
-pub use goodfetch_page::page_value::{HeldPlace, PooledSession};
+pub use goodfetch_page::page_value::{
+    BrowserSampleFacts, DiscoveredByClicking, HeldPlace, PooledSession, RemovedFields,
+};
 pub use goodfetch_page::{OfferedProxyKind, offered_proxy_kinds};
 pub use headers::Headers;
 pub use http_profile::HttpProfile;

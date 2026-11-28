@@ -94,7 +94,7 @@ mod steps;
 pub(crate) mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use data_encoding::BASE64;
@@ -143,7 +143,7 @@ use crate::cdp::{CdpPage, ContinueRequest, Fulfill, Header, PausedId, RequestHea
 use crate::clean_up_versions::{ListsRun, Versions};
 use crate::page_children::{Child, ChildKind, OnChild};
 use crate::page_events::Refusals;
-use crate::page_value::OwnFetch;
+use crate::page_value::{BrowserSampleFacts, OwnFetch, RemovedFields};
 use crate::placeholders::HeaderPlaceholders;
 use crate::url_pattern::UrlPattern;
 
@@ -480,10 +480,21 @@ pub(super) struct PageState {
     own: Mutex<Option<OwnSent>>,
     /// Whether its Session turns any Filter list on.
     lists_on: bool,
+    /// Whether Filter-list blocking is turned off for this page's lifetime
+    /// (a sample comparison's blocking-off sample, or a Label that learned
+    /// blocking off; ADR 0047, issue 1637).
+    filter_lists_off: AtomicBool,
     /// Whether it is loading once more with blocking off.
     retrying: AtomicBool,
-    /// How many of its requests the Filter lists blocked.
+    /// How many of its requests the Filter lists blocked or redirected to a
+    /// stand-in.
     lists_blocked: AtomicU64,
+    /// How many of those blocked requests were known Wall vendor scripts
+    /// (ADR 0052, issue 1637).
+    lists_blocked_wall: AtomicU64,
+    /// The `page.formats` fields ADR 0047's removal took elements out of on
+    /// this page (`RemovedFields` bits; issue 1637).
+    removed_fields: AtomicU16,
     /// The domains its Run learned blocking off for.
     learned: Arc<Learned>,
     /// What it does with each document its main frame receives, when a
@@ -937,15 +948,25 @@ impl PageState {
     }
 
     /// Whether step 4's Filter lists are off for a request sent from the
-    /// document at `source`: while the page loads once more with blocking
-    /// off, or on a domain its Run learned blocking off for.
+    /// document at `source`: disabled for this page, while the page loads
+    /// once more with blocking off, or on a domain its Run learned blocking
+    /// off for.
     fn lists_off(&self, source: &str) -> bool {
-        self.lists_on && (self.retrying.load(Ordering::Acquire) || self.learned.holds(source))
+        self.lists_on
+            && (self.filter_lists_off.load(Ordering::Acquire)
+                || self.retrying.load(Ordering::Acquire)
+                || self.learned.holds(source))
     }
 
-    /// Counts a request the Filter lists blocked.
+    /// Counts a request the Filter lists blocked or redirected to a stand-in.
     fn blocked_by_lists(&self) {
         self.lists_blocked.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Counts a blocked request that matched a known Wall vendor script
+    /// (ADR 0052).
+    fn blocked_wall_script(&self) {
+        self.lists_blocked_wall.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -1117,8 +1138,11 @@ impl Interception {
             files: Mutex::new(None),
             own: Mutex::new(None),
             lists_on: blocking.lists.is_some(),
+            filter_lists_off: AtomicBool::new(false),
             retrying: AtomicBool::new(false),
             lists_blocked: AtomicU64::new(0),
+            lists_blocked_wall: AtomicU64::new(0),
+            removed_fields: AtomicU16::new(0),
             learned: self.shared.learned(run.identity().id()),
             cosmetic,
             engine_requests: EngineRequests {
@@ -1271,8 +1295,11 @@ impl Interception {
                         files: Mutex::new(None),
                         own: Mutex::new(None),
                         lists_on: blocking.lists.is_some(),
+                        filter_lists_off: AtomicBool::new(false),
                         retrying: AtomicBool::new(false),
                         lists_blocked: AtomicU64::new(0),
+                        lists_blocked_wall: AtomicU64::new(0),
+                        removed_fields: AtomicU16::new(0),
                         learned: shared.learned(run.identity().id()),
                         cosmetic: None,
                         engine_requests: EngineRequests {
@@ -1479,18 +1506,52 @@ impl PageInterception {
     }
 
     /// What step 4's Filter lists do for its page's document at `url`;
-    /// [`Lists::Off`] once it closed.
+    /// [`Lists::Off`] once it closed or when Filter lists are disabled for
+    /// this page.
     pub(crate) fn lists_for(&self, url: &str) -> Lists {
         let Some(state) = self.held() else {
             return Lists::Off;
         };
-        if !state.lists_on {
+        if !state.lists_on || state.filter_lists_off.load(Ordering::Acquire) {
             Lists::Off
         } else if state.learned.holds(url) {
             Lists::LearnedOff
         } else {
             Lists::On
         }
+    }
+
+    /// Disables Filter-list blocking for this page's lifetime (ADR 0047;
+    /// issue 1637). The never-block list and `browser.block_resources` stay.
+    pub(crate) fn disable_lists(&self) {
+        if let Some(state) = self.held() {
+            state.filter_lists_off.store(true, Ordering::Release);
+        }
+    }
+
+    /// Records the `page.formats` fields ADR 0047's extraction-side removal
+    /// took elements out of during a read on this page (issue 1637).
+    pub(crate) fn record_removed_fields(&self, fields: RemovedFields) {
+        if !fields.is_empty()
+            && let Some(state) = self.held()
+        {
+            state
+                .removed_fields
+                .fetch_or(fields.bits(), Ordering::AcqRel);
+        }
+    }
+
+    /// Filter-list blocking counts and extraction removal fields recorded
+    /// on this page so far (ADRs 0047 and 0052; issue 1637).
+    pub(crate) fn sample_facts(&self) -> BrowserSampleFacts {
+        self.held()
+            .map_or(BrowserSampleFacts::default(), |state| BrowserSampleFacts {
+                lists_blocked: state.lists_blocked.load(Ordering::Acquire),
+                lists_blocked_wall: state.lists_blocked_wall.load(Ordering::Acquire),
+                removed_fields: RemovedFields::from_bits(
+                    state.removed_fields.load(Ordering::Acquire),
+                ),
+            })
     }
 
     /// How many of its page's requests the Filter lists blocked so far.

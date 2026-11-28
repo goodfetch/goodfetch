@@ -1001,6 +1001,7 @@ impl PageContext {
                 (command, gated)
             }
             Ok(steps::Sent::StandIn(stand_in)) => {
+                self.state.blocked_by_lists();
                 self.trace_service_worker(held, None);
                 if let Err(failure) = self.cdp.fulfill(stand_in).await {
                     tracing::debug!(
@@ -1013,6 +1014,9 @@ impl PageContext {
             Err(Stopped::Blocked { by_list }) => {
                 if by_list {
                     self.state.blocked_by_lists();
+                    if goodfetch_clean_up_rules::matching::is_wall_script(held.url(), paused.kind) {
+                        self.state.blocked_wall_script();
+                    }
                 }
                 return Err(self.blocked(held).await);
             }

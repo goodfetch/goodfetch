@@ -118,7 +118,7 @@ fn weigh_from(
     let AttemptPlan::Sample(sampled) = plan_from(choices, label, path, from, START) else {
         panic!("{path} is no sample");
     };
-    choices.classify(&sampled, weighed, START);
+    choices.classify(&sampled, weighed, false, START);
 }
 
 /// The tier a request at `path` takes once the choice is made, `None`
@@ -819,6 +819,7 @@ fn a_refused_transport_samples_its_label_again_onto_browser_fetch() {
                 samples: Vec::new(),
                 replay: None,
                 from: SendsFrom::Transport,
+                blocking_off: false,
             }),
             [true, true],
             None,
@@ -1099,4 +1100,53 @@ fn a_choice_stored_without_its_client_reads_back_as_sent_from_the_browser() {
             None,
         )
     );
+}
+
+/// A Label whose sample needed Filter-list blocking off keeps `blocking_off`
+/// through sampling, once learned, and across run-file persistence, and
+/// resets it on invalidation or stale refresh (ADR 0047; issue 1637).
+#[test]
+fn learned_blocking_off_persists_with_the_tier_choice_and_resets_on_invalidation() {
+    let mut choices = TierChoices::default();
+    let AttemptPlan::Sample(first) =
+        plan_from(&mut choices, "scripted", "/p/1", HttpFrom::Browser, START)
+    else {
+        panic!("expected first sample");
+    };
+    choices.classify(&first, differed(), true, START);
+    assert!(choices.blocking_off("scripted", KEY));
+
+    for page in 2..=SAMPLES {
+        let AttemptPlan::Sample(sampled) = plan_from(
+            &mut choices,
+            "scripted",
+            &format!("/p/{page}"),
+            HttpFrom::Browser,
+            START,
+        ) else {
+            panic!("expected sample {page}");
+        };
+        choices.classify(&sampled, differed(), false, START);
+    }
+    assert_eq!(
+        tier(&mut choices, "scripted", "/p/9"),
+        Some(FetchTier::Browser)
+    );
+    assert!(choices.blocking_off("scripted", KEY));
+
+    let connection = Connection::open_in_memory().unwrap();
+    for statement in TABLES.statements {
+        connection.execute(statement, []).unwrap();
+    }
+    let unit = &choices.units[&("scripted".to_owned(), KEY.to_owned())];
+    record(&connection, "scripted", KEY, unit).unwrap();
+    let mut reloaded = read(&connection).unwrap();
+    assert!(reloaded.blocking_off("scripted", KEY));
+    assert_eq!(
+        tier(&mut reloaded, "scripted", "/p/10"),
+        Some(FetchTier::Browser)
+    );
+
+    assert!(reloaded.invalidate("scripted", KEY).is_some());
+    assert!(!reloaded.blocking_off("scripted", KEY));
 }

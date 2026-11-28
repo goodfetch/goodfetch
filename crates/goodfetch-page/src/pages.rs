@@ -119,8 +119,9 @@ use crate::page_navigation::{self, Destination};
 use crate::page_owner::PageOwners;
 use crate::page_reads;
 use crate::page_value::{
-    BrowserPages, DiscoveredByClicking, EngineFetch, EngineFetched, FetchedBody, HandlerPages,
-    HeldPlace, Opening, OwnFetch, PageValue, PooledSession, ProgramPages, ServedFormatsAhead,
+    BrowserPages, BrowserSampleFacts, DiscoveredByClicking, EngineFetch, EngineFetched,
+    FetchedBody, HandlerPages, HeldPlace, Opening, OwnFetch, PageValue, PooledSession,
+    ProgramPages, ServedFormatsAhead,
 };
 use crate::placeholders::{HeaderPlaceholders, Placeholders};
 use crate::proxy;
@@ -1054,6 +1055,9 @@ impl BrowserPages for Opener {
             // Its document is fetched with the crawl request's method and
             // body for as long as the navigation goes on, its request charged
             // at its admission already.
+            if own.filter_lists_off {
+                page.owner.interception().disable_lists();
+            }
             let sent = page.owner.interception().send_own(own, own_placeholders);
             if own.bypass_cache {
                 CdpPage::of(&page.driver).set_cache_disabled(true).await?;
@@ -1153,6 +1157,15 @@ impl BrowserPages for Opener {
             page.driver
                 .proxy()
                 .is_some_and(|proxy| proxy.forwarded(url))
+        })
+    }
+
+    fn sample_facts<'a>(&'a self, page_id: &'a PageId) -> Opening<'a, BrowserSampleFacts> {
+        Box::pin(async move {
+            let Ok(page) = self.pages.sessions.page(page_id).await else {
+                return BrowserSampleFacts::default();
+            };
+            page.owner.interception().sample_facts()
         })
     }
 
@@ -1951,68 +1964,9 @@ impl Pages {
     #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %params.page_id.0, operation = PAGE_FORMATS.name, run_id = tracing::field::Empty))]
     async fn formats(&self, params: FormatsParams) -> Result<PageFormats, CallError> {
         if let Some(served) = self.product.document(&params.page_id) {
-            let identity = &served.run.identity;
-            tracing::Span::current().record("run_id", identity.id().as_str());
-            let request = params.formats;
-            // Formats read ahead in the document's hand-off answer a call
-            // asking for them (issue 2189).
-            if let Some(ahead) = &served.formats
-                && let Some(formats) = ahead.answers(request)
-            {
-                if let Some(entry) = ahead.entry(&params.page_id) {
-                    trace::provenance(&served.run.trace, entry).await;
-                }
-                return Ok(formats.clone());
-            }
-            let document = SerializedDocument {
-                html: served.html.clone(),
-                url: served.url.clone(),
-                base_url: served.base_url.clone(),
-            };
-            let resolved = identity.settings().map(RunSettings::resolved);
-            let extractor = extractor::served(resolved, served.extractor);
-            let measure = clean_up::ShareMeasure::of(resolved);
-            // A request that reads nothing takes no cosmetic rule, so it
-            // loads no Filter list (#2573).
-            let cosmetic = if clean_up::reads_nothing(&request) {
-                None
-            } else {
-                self.interception
-                    .served_cosmetic(&interception_run(&served.run))
-                    .await
-            };
-            let work = identity.metrics().counted_work().clone();
-            let read = move |kept: Option<&ParsedHtml>| {
-                clean_up::read(
-                    (&document, kept),
-                    Serialization::Served,
-                    request,
-                    (extractor.extractor(), measure),
-                    (cosmetic.as_ref(), &[]),
-                    &work,
-                )
-            };
-            // A page whose handler's reads keep its untouched tree reads a
-            // copy of it, on its owner (ADR 0138); any other parses it.
-            let (formats, read) = match &served.tree {
-                // A request that reads nothing of the page needs no tree
-                // and no blocking thread (issue 2189).
-                _ if clean_up::reads_nothing(&request) => read(None),
-                // Its tree is gone only as its Run stops, or after a read
-                // of it panicked.
-                Some(tree) => tree
-                    .read(move |kept| read(Some(kept)))
-                    .await
-                    .ok_or_else(|| sessions::page_closed(&params.page_id))?,
-                None => {
-                    let counted = identity.metrics().counted_work();
-                    identity.owner().analysis(counted, move || read(None)).await
-                }
-            };
-            if let Some(read) = read {
-                trace::provenance(&served.run.trace, read.entry(&params.page_id, None)).await;
-            }
-            return Ok(formats);
+            return self
+                .served_formats(&params.page_id, params.formats, &served)
+                .await;
         }
         let deadline = |page: &OpenPage| page.driver.navigation_deadline(None);
         let (page, _) = self.open(&params.page_id, deadline).await?;
@@ -2053,6 +2007,9 @@ impl Pages {
             })
             .await;
         if let Some(read) = read {
+            page.owner
+                .interception()
+                .record_removed_fields(read.removed_fields());
             trace::provenance(
                 &page.run.trace,
                 read.entry(&params.page_id, Some(&page.session)),
@@ -2060,6 +2017,79 @@ impl Pages {
             .await;
         }
         plugin_extractor::answered(&page.run, plugin.as_deref(), request, formats, raw).await
+    }
+
+    /// Reads `request` from a fetch-tier `served` document, using any
+    /// pre-computed formats ahead and recording removed fields and Provenance.
+    async fn served_formats(
+        &self,
+        page_id: &PageId,
+        request: FormatsRequest,
+        served: &crate::page_value::ServedDocument,
+    ) -> Result<PageFormats, CallError> {
+        let identity = &served.run.identity;
+        tracing::Span::current().record("run_id", identity.id().as_str());
+        // Formats read ahead in the document's hand-off answer a call
+        // asking for them (issue 2189).
+        if let Some(ahead) = &served.formats
+            && let Some(formats) = ahead.answers(request)
+        {
+            served.removed_fields.record(ahead.removed_fields());
+            if let Some(entry) = ahead.entry(page_id) {
+                trace::provenance(&served.run.trace, entry).await;
+            }
+            return Ok(formats.clone());
+        }
+        let document = SerializedDocument {
+            html: served.html.clone(),
+            url: served.url.clone(),
+            base_url: served.base_url.clone(),
+        };
+        let resolved = identity.settings().map(RunSettings::resolved);
+        let extractor = extractor::served(resolved, served.extractor);
+        let measure = clean_up::ShareMeasure::of(resolved);
+        // A request that reads nothing takes no cosmetic rule, so it
+        // loads no Filter list (#2573).
+        let cosmetic = if clean_up::reads_nothing(&request) {
+            None
+        } else {
+            self.interception
+                .served_cosmetic(&interception_run(&served.run))
+                .await
+        };
+        let work = identity.metrics().counted_work().clone();
+        let read = move |kept: Option<&ParsedHtml>| {
+            clean_up::read(
+                (&document, kept),
+                Serialization::Served,
+                request,
+                (extractor.extractor(), measure),
+                (cosmetic.as_ref(), &[]),
+                &work,
+            )
+        };
+        // A page whose handler's reads keep its untouched tree reads a
+        // copy of it, on its owner (ADR 0138); any other parses it.
+        let (formats, read) = match &served.tree {
+            // A request that reads nothing of the page needs no tree
+            // and no blocking thread (issue 2189).
+            _ if clean_up::reads_nothing(&request) => read(None),
+            // Its tree is gone only as its Run stops, or after a read
+            // of it panicked.
+            Some(tree) => tree
+                .read(move |kept| read(Some(kept)))
+                .await
+                .ok_or_else(|| sessions::page_closed(page_id))?,
+            None => {
+                let counted = identity.metrics().counted_work();
+                identity.owner().analysis(counted, move || read(None)).await
+            }
+        };
+        if let Some(read) = read {
+            served.removed_fields.record(read.removed_fields());
+            trace::provenance(&served.run.trace, read.entry(page_id, None)).await;
+        }
+        Ok(formats)
     }
 
     /// The fields `params` declares, read from the browser page's document

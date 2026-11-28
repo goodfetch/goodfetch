@@ -1098,6 +1098,7 @@ impl Fetching<'_> {
             }
         }
         .map(|(session, http)| http.keeping_cookies_of(session));
+        let blocking_off = state.blocking_off(&request.label, &leased.waiting.key);
         let tiering = Tiering::of(
             self.tiers,
             http.as_ref(),
@@ -1105,6 +1106,7 @@ impl Fetching<'_> {
             self.labels.settings.page_check(&request.label).cloned(),
             second_copies,
         )
+        .blocking_off(blocking_off)
         .sending(sends_from, transport)
         .reading_site_files(site_files.map(|(drawn, _)| drawn))
         .escalating((sends_from == SendsFrom::Transport).then(|| {
@@ -1620,10 +1622,13 @@ fn scored(
     let mut settlings = Vec::with_capacity(ended.len());
     let mut scores = Vec::with_capacity(ended.len());
     for mut attempt in ended {
-        let mut chosen = attempt.sampled.take().map(|(sampled, weighed)| {
-            let unit = state.classify(&sampled, weighed, wall_ms(&run.identity));
-            (sampled.label, sampled.domain_key, unit)
-        });
+        let mut chosen = attempt
+            .sampled
+            .take()
+            .map(|(sampled, weighed, blocking_off)| {
+                let unit = state.classify(&sampled, weighed, blocking_off, wall_ms(&run.identity));
+                (sampled.label, sampled.domain_key, unit)
+            });
         // A refusal of the transport drops its Label's choice on the
         // domain, which its outcome writes (#2419): never a sample's.
         if attempt.refused {

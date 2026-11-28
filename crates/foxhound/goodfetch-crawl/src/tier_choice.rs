@@ -267,6 +267,8 @@ pub(crate) enum Unit {
             with = "client"
         )]
         from: SendsFrom,
+        #[serde(default, skip_serializing_if = "is_false")]
+        blocking_off: bool,
     },
     /// One tier for every request, chosen at `since` (milliseconds since
     /// the Unix epoch) from samples sent `from` that client, having
@@ -284,6 +286,8 @@ pub(crate) enum Unit {
             with = "client"
         )]
         from: SendsFrom,
+        #[serde(default, skip_serializing_if = "is_false")]
+        blocking_off: bool,
     },
     /// A tier per path segment, in the order the segments came, chosen at
     /// `since` from samples sent `from` that client, having `served`
@@ -302,10 +306,25 @@ pub(crate) enum Unit {
             with = "client"
         )]
         from: SendsFrom,
+        #[serde(default, skip_serializing_if = "is_false")]
+        blocking_off: bool,
     },
     /// `browser` for every request, never sampled again: a browser sample
     /// showed a consent wall (ADR 0048).
-    Walled,
+    Walled {
+        #[serde(default, skip_serializing_if = "is_false")]
+        blocking_off: bool,
+    },
+}
+
+/// Whether `blocking_off` is false, left out of the run file so existing
+/// choices keep their exact JSON representation.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's `skip_serializing_if` passes the field by reference"
+)]
+fn is_false(flag: &bool) -> bool {
+    !*flag
 }
 
 /// Whether a choice served no request yet, its count then left out of
@@ -527,16 +546,32 @@ impl TierChoices {
         (plan, unit)
     }
 
+    /// Whether `label` on `domain_key` learned to keep Filter-list blocking
+    /// off (ADR 0047; issue 1637).
+    pub(crate) fn blocking_off(&self, label: &str, domain_key: &str) -> bool {
+        self.units
+            .get(&(label.to_owned(), domain_key.to_owned()))
+            .is_some_and(Unit::blocking_off)
+    }
+
     /// Takes the sample `sampled`, as the weighing judged its runs at
-    /// `now`; answers its unit as it now stands, for the run file. A unit
-    /// learned from another client than the sample's starts sampling
-    /// again from the sample's.
-    pub(crate) fn classify(&mut self, sampled: &Sampled, weighed: Weighed, now: u64) -> &Unit {
+    /// `now` and whether it needed Filter-list blocking off (`blocking_off`);
+    /// answers its unit as it now stands, for the run file. A unit learned
+    /// from another client than the sample's starts sampling again from the
+    /// sample's.
+    pub(crate) fn classify(
+        &mut self,
+        sampled: &Sampled,
+        weighed: Weighed,
+        blocking_off: bool,
+        now: u64,
+    ) -> &Unit {
         let count = self.sampling.count;
         let fresh = || Unit::Sampling {
             samples: Vec::new(),
             replay: None,
             from: sampled.from,
+            blocking_off: false,
         };
         let unit = self
             .units
@@ -545,10 +580,15 @@ impl TierChoices {
         if unit.from().is_some_and(|kept| kept != sampled.from) {
             *unit = fresh();
         }
+        let keep_off = unit.blocking_off() || blocking_off;
         match weighed {
-            Weighed::Walled => *unit = Unit::Walled,
+            Weighed::Walled => {
+                *unit = Unit::Walled {
+                    blocking_off: keep_off,
+                }
+            }
             Weighed::Matched | Weighed::Differed(_) => {
-                unit.classify(&sampled.segment, weighed, (count, now));
+                unit.classify(&sampled.segment, weighed, keep_off, (count, now));
             }
         }
         unit
@@ -570,10 +610,11 @@ impl TierChoices {
                     samples: Vec::new(),
                     replay: None,
                     from: *from,
+                    blocking_off: false,
                 };
                 Some(unit)
             }
-            Unit::Sampling { .. } | Unit::Walled => None,
+            Unit::Sampling { .. } | Unit::Walled { .. } => None,
         }
     }
 }
@@ -586,6 +627,17 @@ enum Plan {
 }
 
 impl Unit {
+    /// Whether this Label on this domain keeps Filter-list blocking off
+    /// (ADR 0047; issue 1637).
+    pub(crate) fn blocking_off(&self) -> bool {
+        match self {
+            Self::Sampling { blocking_off, .. }
+            | Self::Learned { blocking_off, .. }
+            | Self::Split { blocking_off, .. }
+            | Self::Walled { blocking_off } => *blocking_off,
+        }
+    }
+
     /// The client its samples were sent from; none for a walled Label,
     /// which stays on `browser` from either.
     fn from(&self) -> Option<SendsFrom> {
@@ -593,7 +645,7 @@ impl Unit {
             Self::Sampling { from, .. } | Self::Learned { from, .. } | Self::Split { from, .. } => {
                 Some(*from)
             }
-            Self::Walled => None,
+            Self::Walled { .. } => None,
         }
     }
 
@@ -604,7 +656,7 @@ impl Unit {
             Self::Split { segments, .. } => {
                 segments.iter().any(|segment| segment.tier == Some(tier))
             }
-            Self::Sampling { .. } | Self::Walled => false,
+            Self::Sampling { .. } | Self::Walled { .. } => false,
         }
     }
 
@@ -615,7 +667,7 @@ impl Unit {
             Self::Sampling { replay, .. }
             | Self::Learned { replay, .. }
             | Self::Split { replay, .. } => replay.as_ref(),
-            Self::Walled => None,
+            Self::Walled { .. } => None,
         }
     }
 
@@ -626,7 +678,7 @@ impl Unit {
             Self::Learned { since, served, .. } | Self::Split { since, served, .. } => {
                 *served >= sampling.requests || now.saturating_sub(*since) >= sampling.after_ms
             }
-            Self::Sampling { .. } | Self::Walled => false,
+            Self::Sampling { .. } | Self::Walled { .. } => false,
         }
     }
 
@@ -635,7 +687,7 @@ impl Unit {
     fn count_served(&mut self) {
         match self {
             Self::Learned { served, .. } | Self::Split { served, .. } => *served += 1,
-            Self::Sampling { .. } | Self::Walled => {}
+            Self::Sampling { .. } | Self::Walled { .. } => {}
         }
     }
 
@@ -645,7 +697,7 @@ impl Unit {
         match self {
             Self::Sampling { .. } => Some(Plan::Sample),
             Self::Learned { tier, .. } => Some(Plan::On(*tier)),
-            Self::Walled => Some(Plan::On(FetchTier::Browser)),
+            Self::Walled { .. } => Some(Plan::On(FetchTier::Browser)),
             Self::Split { segments, .. } => {
                 match segments.iter().find(|kept| kept.name == segment) {
                     Some(Segment {
@@ -661,9 +713,16 @@ impl Unit {
     }
 
     /// Takes a sample in `segment` weighed as `weighed`, of `count`
-    /// samples a choice takes, at `now`. A choice once made stands until
-    /// it is sampled again.
-    fn classify(&mut self, segment: &str, weighed: Weighed, (count, now): (usize, u64)) {
+    /// samples a choice takes, at `now`, keeping `keep_off` when any sample
+    /// needed blocking off. A choice once made stands until it is sampled
+    /// again.
+    fn classify(
+        &mut self,
+        segment: &str,
+        weighed: Weighed,
+        keep_off: bool,
+        (count, now): (usize, u64),
+    ) {
         let (sample, replayed) = match weighed {
             Weighed::Differed(Between { api, fetch, light }) => (
                 Sample {
@@ -693,22 +752,28 @@ impl Unit {
             ),
         };
         match self {
-            Self::Learned { .. } | Self::Walled => {}
+            Self::Learned { .. } | Self::Walled { .. } => {}
             Self::Sampling {
                 samples,
                 replay,
                 from,
+                blocking_off,
             } => {
+                *blocking_off = keep_off;
                 kept_with(replay, replayed);
                 samples.push(sample);
                 if samples.len() >= count {
                     let replay = replay.take();
-                    *self = Self::chosen(samples, count, (now, *from), replay);
+                    *self = Self::chosen(samples, count, (now, *from), replay, keep_off);
                 }
             }
             Self::Split {
-                segments, replay, ..
+                segments,
+                replay,
+                blocking_off,
+                ..
             } => {
+                *blocking_off = keep_off;
                 kept_with(replay, replayed);
                 Segment::take(segments, &sample, count);
             }
@@ -726,6 +791,7 @@ impl Unit {
         count: usize,
         (now, from): (u64, SendsFrom),
         replay: Option<Replay>,
+        blocking_off: bool,
     ) -> Self {
         if samples.iter().all(Sample::matched) {
             let tier = samples
@@ -738,6 +804,7 @@ impl Unit {
                 served: 0,
                 replay,
                 from,
+                blocking_off,
             };
         }
         let mut segments: Vec<Segment> = Vec::new();
@@ -754,6 +821,7 @@ impl Unit {
                 served: 0,
                 replay,
                 from,
+                blocking_off,
             }
         } else {
             Self::Learned {
@@ -762,6 +830,7 @@ impl Unit {
                 served: 0,
                 replay: None,
                 from,
+                blocking_off,
             }
         }
     }

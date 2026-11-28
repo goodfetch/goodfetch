@@ -62,7 +62,8 @@ use goodfetch_engine::{CallContext, CallError, GuardAnswer, ReadParams};
 use goodfetch_extractor::BuiltIn;
 use goodfetch_protocol::page::request::SecretHeader;
 use goodfetch_protocol::page::{
-    FormatsRequest, Navigated, PageFormats, PageId, PageResponse, SessionId, SitePreference,
+    FormatsRequest, HtmlKind, Navigated, PageFormats, PageId, PageResponse, SessionId,
+    SitePreference,
 };
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::page_check::PageCheck;
@@ -97,6 +98,165 @@ pub struct OwnFetch<'a> {
     /// tier race's navigation does not wait in Chrome's HTTP cache lock behind
     /// its in-flight browser-fetch for the same URL (ADR 0040; issue 1630).
     pub bypass_cache: bool,
+    /// Whether this browser page disables Filter-list blocking for its
+    /// lifetime: a sample comparison's blocking-off browser sample, or a
+    /// Label that learned blocking off (ADR 0047; issue 1637). The
+    /// never-block list and `browser.block_resources` stay.
+    pub filter_lists_off: bool,
+}
+
+/// The `page.formats` fields ADR 0047's extraction-side removal took content
+/// out of during an attempt's reads, stored as a zero-allocation bitmask so
+/// Foxhound's sample comparison feeds them to `weighing::weigh` without
+/// cloning Records (issue 1637).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RemovedFields(u16);
+
+impl RemovedFields {
+    const MAIN_CONTENT: u16 = 1 << 0;
+    const MARKDOWN: u16 = 1 << 1;
+    const HTML: u16 = 1 << 2;
+    const TEXT: u16 = 1 << 3;
+    const IMAGES: u16 = 1 << 4;
+    const MEDIA: u16 = 1 << 5;
+    const TABLES: u16 = 1 << 6;
+    const METADATA: u16 = 1 << 7;
+    const CONTACTS: u16 = 1 << 8;
+
+    /// No field removed.
+    pub const EMPTY: Self = Self(0);
+
+    /// The fields of `PageFormats` that `request` read from the cleaned
+    /// document (excluding `url`, `base_url`, `links` and `html.raw`).
+    #[must_use]
+    pub fn of_request(request: &FormatsRequest) -> Self {
+        let mut bits = 0_u16;
+        if request.reads_main_content() {
+            bits |= Self::MAIN_CONTENT;
+        }
+        if request.markdown.is_some() {
+            bits |= Self::MARKDOWN;
+        }
+        if request
+            .html
+            .is_some_and(|format| format.kind() != HtmlKind::Raw)
+        {
+            bits |= Self::HTML;
+        }
+        if request.text.is_some() {
+            bits |= Self::TEXT;
+        }
+        if request.images.is_some() {
+            bits |= Self::IMAGES;
+        }
+        if request.media.is_some() {
+            bits |= Self::MEDIA;
+        }
+        if request.tables.is_some() {
+            bits |= Self::TABLES;
+        }
+        if request.metadata.is_some() {
+            bits |= Self::METADATA;
+        }
+        if request.contacts.is_some() {
+            bits |= Self::CONTACTS;
+        }
+        Self(bits)
+    }
+
+    /// Reconstructs the mask from its raw bits.
+    #[must_use]
+    pub const fn from_bits(bits: u16) -> Self {
+        Self(bits)
+    }
+
+    /// Its raw bits, for atomic accumulation across reads of one page.
+    #[must_use]
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    /// Whether no field was affected by removal.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// The union of `self` and `other`.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// The field names marked in this report, in fixed order.
+    pub fn names(self) -> impl Iterator<Item = &'static str> {
+        const ALL: [(u16, &str); 9] = [
+            (RemovedFields::MAIN_CONTENT, "main_content"),
+            (RemovedFields::MARKDOWN, "markdown"),
+            (RemovedFields::HTML, "html"),
+            (RemovedFields::TEXT, "text"),
+            (RemovedFields::IMAGES, "images"),
+            (RemovedFields::MEDIA, "media"),
+            (RemovedFields::TABLES, "tables"),
+            (RemovedFields::METADATA, "metadata"),
+            (RemovedFields::CONTACTS, "contacts"),
+        ];
+        ALL.into_iter()
+            .filter(move |(bit, _)| self.0 & bit != 0)
+            .map(|(_, name)| name)
+    }
+}
+
+/// Lock-free accumulator of [`RemovedFields`] across all `page.formats` reads
+/// of one served document (issue 1637).
+#[derive(Default)]
+pub struct RemovedFieldsSlot(
+    #[expect(
+        clippy::disallowed_types,
+        reason = "single lock-free bitmask accumulated monotonically via fetch_or, never paired with any lock (ADR 0060)"
+    )]
+    std::sync::atomic::AtomicU16,
+);
+
+impl RemovedFieldsSlot {
+    /// Creates an empty slot.
+    #[must_use]
+    #[expect(
+        clippy::disallowed_types,
+        reason = "single lock-free bitmask accumulated monotonically via fetch_or, never paired with any lock (ADR 0060)"
+    )]
+    pub const fn new() -> Self {
+        Self(std::sync::atomic::AtomicU16::new(0))
+    }
+
+    /// Accumulates `fields` into the slot.
+    pub fn record(&self, fields: RemovedFields) {
+        if !fields.is_empty() {
+            self.0
+                .fetch_or(fields.bits(), std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    /// Returns all fields accumulated so far.
+    #[must_use]
+    pub fn load(&self) -> RemovedFields {
+        RemovedFields::from_bits(self.0.load(std::sync::atomic::Ordering::Acquire))
+    }
+}
+
+/// Filter-list and extraction-removal facts recorded on a browser page for a
+/// sample comparison (ADRs 0047 and 0052; issue 1637).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BrowserSampleFacts {
+    /// How many requests of the page the Filter lists blocked or redirected
+    /// to a stand-in.
+    pub lists_blocked: u64,
+    /// How many of those blocked requests were known Wall vendor scripts
+    /// (ignored on `wall_domains`, ADR 0052).
+    pub lists_blocked_wall: u64,
+    /// The `page.formats` fields ADR 0047's extraction-side removal took
+    /// elements out of during this page's reads.
+    pub removed_fields: RemovedFields,
 }
 
 impl OwnFetch<'_> {
@@ -353,6 +513,12 @@ pub trait BrowserPages: Send + Sync {
     /// the proxy by `proxy.bypass` and not through a SOCKS proxy; ADR 0053).
     fn forwarded<'a>(&'a self, _page_id: &'a PageId, _url: &'a str) -> Opening<'a, bool> {
         Box::pin(async { false })
+    }
+
+    /// Filter-list blocking counts and extraction removal fields recorded on
+    /// the browser page `page_id` so far (ADRs 0047 and 0052; issue 1637).
+    fn sample_facts<'a>(&'a self, _page_id: &'a PageId) -> Opening<'a, BrowserSampleFacts> {
+        Box::pin(std::future::ready(BrowserSampleFacts::default()))
     }
 }
 
@@ -932,6 +1098,9 @@ pub struct ServedDocument {
     /// them from these, with no read of its own. None when nothing read
     /// them ahead.
     pub formats: Option<Arc<dyn FormatsReadAhead>>,
+    /// The `page.formats` fields ADR 0047's extraction-side removal took
+    /// elements out of across this document's reads (issue 1637).
+    pub removed_fields: Arc<RemovedFieldsSlot>,
 }
 
 /// How the formats of a Run's served documents are read ahead, as
@@ -960,6 +1129,12 @@ pub trait FormatsReadAhead: Send + Sync {
     /// The Provenance entry of its read, for the page `page_id`, when its
     /// rules ran.
     fn entry(&self, page_id: &PageId) -> Option<Value>;
+
+    /// The `page.formats` fields ADR 0047's removal took elements out of
+    /// when reading these formats (issue 1637).
+    fn removed_fields(&self) -> RemovedFields {
+        RemovedFields::EMPTY
+    }
 }
 
 impl Debug for ServedDocument {

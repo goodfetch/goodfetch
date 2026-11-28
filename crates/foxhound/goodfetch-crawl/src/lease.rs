@@ -578,12 +578,6 @@ impl WorkItemLease {
         )
     }
 
-    /// What its attempt staged so far, which stays staged.
-    pub(crate) fn pushed(&self) -> SoFar {
-        let epoch = self.0.state.borrow().lease.epoch();
-        self.0.leases.staging.pushed(&self.0.request.id, epoch)
-    }
-
     /// Whether its work item declared an Effect, in this attempt or an
     /// earlier one (ADR 0106).
     pub(crate) fn declares_effect(&self) -> bool {

@@ -597,3 +597,166 @@ fn block_resources_on_a_crawls_start_holds_on_every_browser_run_of_a_sample(
         )
     );
 }
+
+/// The `tier_choices` JSON unit stored for `(label, domain_key)` in `run_id`.
+fn stored_tier_choice(env: &TestEnv, run_id: &str, label: &str, domain_key: &str) -> Value {
+    let connection = Connection::open(HomeLayout::of(env.home()).run_file(run_id)).unwrap();
+    let mut statement = connection
+        .prepare_cached("SELECT unit FROM tier_choices WHERE label = ?1 AND domain_key = ?2")
+        .unwrap();
+    let unit: String = statement
+        .query_row((label, domain_key), |row| row.get(0))
+        .unwrap();
+    serde_json::from_str(&unit).unwrap()
+}
+
+/// A page whose own content script is blocked by a Filter list (`clean-up.test/needs-script`,
+/// EasyList's `/ads.bundle.js$script`) differs between its blocking-on and blocking-off browser
+/// samples: the blocking-off browser attempt commits, and the Label learns `blocking_off: true`
+/// alongside its tier choice in the run file so subsequent requests load with blocking off on the
+/// first try (ADRs 0047 and 0103; issue 1637).
+///
+/// Covers: story:5-117, setting:fetch.tier
+#[test]
+fn a_page_that_needs_an_ad_script_keeps_blocking_off_for_its_label() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    let clean_up_host = "clean-up.test";
+    let clean_up_seeds: Vec<Value> = (1..=4)
+        .map(|n| {
+            json!({
+                "url": proving_ground.url(clean_up_host, &format!("/needs-script?{n}")),
+                "label": "article",
+            })
+        })
+        .collect();
+    let report = crawl_declaring(
+        &mut engine,
+        "sample-needs-script",
+        &clean_up_seeds,
+        &json!({ "article": {} }),
+        &settings(&proving_ground, &on_auto_from_the_browser()),
+        &mut |inside, handle| {
+            let reply = inside.call(
+                "page.formats",
+                &json!({ "page_id": handle["page_id"], "formats": { "text": true } }),
+            );
+            let text = reply["result"]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no text: {reply}"));
+            push(
+                inside,
+                handle,
+                &json!({
+                    "url": handle["crawl_request"]["url"],
+                    "text": text,
+                }),
+            );
+            json!({ "result": { "records": [] } })
+        },
+    );
+    assert!(engine.finished());
+
+    let records = committed(&env, "sample-needs-script");
+    let choice = stored_tier_choice(&env, "sample-needs-script", "article", clean_up_host);
+    let targets: Vec<String> = proving_ground
+        .received_requests()
+        .unwrap()
+        .of_the_case()
+        .filter(|request| request.host.split(':').next() == Some(clean_up_host))
+        .map(|request| request.target.clone())
+        .collect();
+    let fourth_fetches = targets
+        .iter()
+        .filter(|target| target.as_str() == "/needs-script?4")
+        .count();
+    let script_fetches = targets
+        .iter()
+        .filter(|target| target.as_str() == "/js/ads.bundle.js")
+        .count();
+
+    assert_eq!(report["result"]["lifecycle"], json!("finished"));
+    assert_eq!(records.len(), 4, "{records:?}");
+    for record in &records {
+        assert!(
+            record["text"]
+                .as_str()
+                .is_some_and(|text| text
+                    .contains("The article's text, which the site's own script renders.")),
+            "every committed Record must come from the blocking-off browser run: {record}"
+        );
+    }
+    assert_eq!(
+        (&choice["kind"], &choice["tier"], &choice["blocking_off"]),
+        (&json!("learned"), &json!("browser"), &json!(true)),
+        "{choice}"
+    );
+    assert_eq!(
+        fourth_fetches, 1,
+        "after learning blocking_off, request 4 opens once with blocking off: {targets:?}"
+    );
+    assert!(
+        script_fetches >= 4,
+        "each of the 4 committing browser runs loaded /js/ads.bundle.js: {targets:?}"
+    );
+}
+
+/// A page whose blocked ads/trackers (`clean-up.test/ads`) do not change the
+/// extracted results keeps Filter-list blocking on and commits its blocking-on
+/// browser attempt during sampling (ADR 0047; issue 1637).
+///
+/// Covers: story:5-117
+#[test]
+fn a_page_whose_blocked_ads_do_not_change_results_keeps_blocking_on() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    let clean_up_host = "clean-up.test";
+    let clean_up_seeds: Vec<Value> = (1..=4)
+        .map(|n| {
+            json!({
+                "url": proving_ground.url(clean_up_host, &format!("/ads?{n}")),
+                "label": "article",
+            })
+        })
+        .collect();
+    let report = crawl_declaring(
+        &mut engine,
+        "sample-ads-kept-on",
+        &clean_up_seeds,
+        &json!({ "article": {} }),
+        &settings(&proving_ground, &on_auto_from_the_browser()),
+        &mut |inside, handle| {
+            let reply = inside.call(
+                "page.formats",
+                &json!({ "page_id": handle["page_id"], "formats": { "text": true } }),
+            );
+            let text = reply["result"]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("no text: {reply}"));
+            push(
+                inside,
+                handle,
+                &json!({
+                    "url": handle["crawl_request"]["url"],
+                    "text": text,
+                }),
+            );
+            json!({ "result": { "records": [] } })
+        },
+    );
+    assert!(engine.finished());
+
+    let records = committed(&env, "sample-ads-kept-on");
+    let choice = stored_tier_choice(&env, "sample-ads-kept-on", "article", clean_up_host);
+    assert_eq!(report["result"]["lifecycle"], json!("finished"));
+    assert_eq!(records.len(), 4, "{records:?}");
+    assert_eq!(
+        (&choice["kind"], &choice["tier"], choice.get("blocking_off")),
+        (&json!("learned"), &json!("http"), None),
+        "{choice}"
+    );
+}

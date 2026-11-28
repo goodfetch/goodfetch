@@ -67,8 +67,9 @@ use goodfetch_page::HeaderPlaceholders;
 use goodfetch_page::blocks::Block;
 use goodfetch_page::document_request::{DocumentRequest, Unread};
 use goodfetch_page::page_value::{
-    BrowserPages, DiscoveredByClicking, HandlerPages, KeptFrom, KeptTree, Observer, OwnFetch,
-    PageValue, PooledSession, ProgramPages, Reader, ServedDocument, ServedFormatsAhead,
+    BrowserPages, BrowserSampleFacts, DiscoveredByClicking, HandlerPages, KeptFrom, KeptTree,
+    Observer, OwnFetch, PageValue, PooledSession, ProgramPages, Reader, RemovedFields,
+    RemovedFieldsSlot, ServedDocument, ServedFormatsAhead,
 };
 use goodfetch_protocol::browser_cache::PinnedBy;
 use goodfetch_protocol::catalog::{Product, Setting};
@@ -379,6 +380,9 @@ pub struct PageFacts {
     /// guess could read is escalated as it is served (ADR 0119), and a
     /// handler's call while it runs.
     pub escalated: Option<&'static str>,
+    /// The `page.formats` fields ADR 0047's extraction-side removal took
+    /// elements out of across this served page's reads (issue 1637).
+    pub removed_fields: RemovedFields,
 }
 
 /// A document a fetch answered, read as a served page holds it: its text,
@@ -685,6 +689,7 @@ impl Decoded {
                 extractor,
                 tree,
                 formats,
+                removed_fields: Arc::new(RemovedFieldsSlot::new()),
             }),
             not_document,
             encoding,
@@ -1689,6 +1694,7 @@ impl FetchTiers {
             forwarded: page.forwarded,
             use_signals: pages.use_signals.get(page_id).cloned().unwrap_or_default(),
             escalated: page.escalated,
+            removed_fields: page.document.removed_fields.load(),
         })
     }
 
@@ -2184,6 +2190,7 @@ impl FetchTiers {
             forwarded: page.forwarded,
             use_signals,
             escalated: page.escalated,
+            removed_fields: page.document.removed_fields.load(),
         })
     }
 
@@ -2266,7 +2273,29 @@ impl FetchTiers {
         request: &CrawlRequest,
         context: &CallContext,
     ) -> Result<(PageId, Navigated), CallError> {
-        self.browser_opening(hand_over, pooled, request, context, false)
+        self.browser_opening(hand_over, pooled, request, context, false, false)
+            .await
+    }
+
+    /// As [`FetchTiers::browser`], disabling Filter-list blocking for the
+    /// opened page's lifetime (ADR 0047; issue 1637). The never-block list
+    /// and `browser.block_resources` stay.
+    ///
+    /// # Errors
+    ///
+    /// As [`FetchTiers::browser`].
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`FetchTiers::browser`].
+    pub async fn browser_without_blocking(
+        &self,
+        hand_over: &Arc<HandOver>,
+        pooled: &PooledSession,
+        request: &CrawlRequest,
+        context: &CallContext,
+    ) -> Result<(PageId, Navigated), CallError> {
+        self.browser_opening(hand_over, pooled, request, context, false, true)
             .await
     }
 
@@ -2328,9 +2357,19 @@ impl FetchTiers {
         pooled: &PooledSession,
         request: &CrawlRequest,
         context: &CallContext,
+        filter_lists_off: bool,
     ) -> Result<(PageId, Navigated), CallError> {
-        self.browser_opening(hand_over, pooled, request, context, true)
+        self.browser_opening(hand_over, pooled, request, context, true, filter_lists_off)
             .await
+    }
+
+    /// Filter-list blocking counts and extraction removal fields recorded on
+    /// the browser page `page_id` so far (ADRs 0047 and 0052; issue 1637).
+    pub async fn browser_sample_facts(&self, page_id: &PageId) -> BrowserSampleFacts {
+        let Some(pages) = self.served.browser.get() else {
+            return BrowserSampleFacts::default();
+        };
+        pages.sample_facts(page_id).await
     }
 
     async fn browser_opening(
@@ -2340,6 +2379,7 @@ impl FetchTiers {
         request: &CrawlRequest,
         context: &CallContext,
         bypass_cache: bool,
+        filter_lists_off: bool,
     ) -> Result<(PageId, Navigated), CallError> {
         let Some(pages) = self.served.browser.get() else {
             return Err(CallError::protocol(
@@ -2354,6 +2394,7 @@ impl FetchTiers {
             headers: (!request.headers.is_empty()).then_some(&request.headers),
             body: request.body.as_ref().map(HttpBody::bytes),
             bypass_cache,
+            filter_lists_off,
         };
         OPENING
             .scope(

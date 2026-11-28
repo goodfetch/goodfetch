@@ -249,12 +249,28 @@ impl Learned {
         plan
     }
 
+    /// Whether `label` on `domain_key` learned to keep Filter-list blocking
+    /// off (ADR 0047; issue 1637).
+    pub(crate) fn blocking_off(&self, label: &str, domain_key: &str) -> bool {
+        self.choices.blocking_off(label, domain_key)
+    }
+
     /// Takes the sample `sampled`, as the weighing judged its runs at
-    /// `now`; answers what its Label on its domain now learned, which its
+    /// `now` and whether it needed Filter-list blocking off (`blocking_off`);
+    /// answers what its Label on its domain now learned, which its
     /// attempt's outcome writes into the run file in place of any count
     /// kept for it.
-    pub(crate) fn classify(&mut self, sampled: &Sampled, weighed: Weighed, now: u64) -> Unit {
-        let unit = self.choices.classify(sampled, weighed, now).clone();
+    pub(crate) fn classify(
+        &mut self,
+        sampled: &Sampled,
+        weighed: Weighed,
+        blocking_off: bool,
+        now: u64,
+    ) -> Unit {
+        let unit = self
+            .choices
+            .classify(sampled, weighed, blocking_off, now)
+            .clone();
         self.counted
             .0
             .remove(&(sampled.label.clone(), sampled.domain_key.clone()));
@@ -1001,9 +1017,21 @@ impl RunState {
         self.learned.counted()
     }
 
+    /// Whether `label` on `domain_key` learned to keep Filter-list blocking
+    /// off (ADR 0047; issue 1637).
+    pub(crate) fn blocking_off(&self, label: &str, domain_key: &str) -> bool {
+        self.learned.blocking_off(label, domain_key)
+    }
+
     /// Takes the sample `sampled`, as [`Learned::classify`] does.
-    pub(crate) fn classify(&mut self, sampled: &Sampled, weighed: Weighed, now: u64) -> Unit {
-        self.learned.classify(sampled, weighed, now)
+    pub(crate) fn classify(
+        &mut self,
+        sampled: &Sampled,
+        weighed: Weighed,
+        blocking_off: bool,
+        now: u64,
+    ) -> Unit {
+        self.learned.classify(sampled, weighed, blocking_off, now)
     }
 
     /// Samples `label` on `domain_key` again at once, its transport having

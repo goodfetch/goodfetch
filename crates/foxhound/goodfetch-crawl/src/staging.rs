@@ -184,6 +184,11 @@ impl SetAside {
     pub(crate) fn records(&self) -> &[PushedRecord] {
         self.0.records.records()
     }
+
+    /// The Frontier identities of the requests the attempt staged.
+    pub(crate) fn enqueues(&self) -> BTreeSet<String> {
+        enqueues_of(&self.0.staged)
+    }
 }
 
 /// What an attempt staged, taken out to commit.
@@ -353,7 +358,8 @@ impl Staging {
             .unwrap_or_default()
     }
 
-    /// What the attempt staged so far, which stays staged.
+    /// What the attempt staged so far, which stays staged (test helper).
+    #[cfg(test)]
     pub(crate) fn pushed(&self, work_item: &str, lease_epoch: u64) -> SoFar {
         self.entries()
             .get(&AttemptKey::of(work_item, lease_epoch))
@@ -367,13 +373,19 @@ impl Staging {
     /// Sets aside what `attempt` staged so far and stages anew, while a run
     /// whose staging is then discarded runs after it: a sample's
     /// `discovered_api` run, which needs the browser's run before it (ADR
-    /// 0103), or the Record stage's Hooks, which read its Records where
-    /// they are (ADR 0104). `None` once the attempt ended.
+    /// 0103), a sample's blocking-off browser run (issue 1637), or the
+    /// Record stage's Hooks, which read its Records where they are (ADR
+    /// 0104). Its robots.txt mark, which holds for its request's URL
+    /// whatever the run, is kept on the fresh staging too. `None` once the
+    /// attempt ended.
     pub(crate) fn set_aside(&self, attempt: AttemptKey<&str>) -> Option<SetAside> {
         let mut entries = self.entries();
         let entry = entries.get_mut(&attempt.owned())?;
         let request = Arc::clone(&entry.request);
-        Some(SetAside(std::mem::replace(entry, Entry::new(request))))
+        let robots_txt = entry.fetched.robots_txt;
+        let mut fresh = Entry::new(request);
+        fresh.fetched.robots_txt = robots_txt;
+        Some(SetAside(std::mem::replace(entry, fresh)))
     }
 
     /// Puts back what [`Staging::set_aside`] set aside, in place of what

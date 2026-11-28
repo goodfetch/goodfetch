@@ -125,6 +125,12 @@ async fn explain(
         });
     }
     let mut explanation = resolved.explain(&params.keys, files);
+    if let Some(live) = live {
+        explanation = context
+            .runs()
+            .fill_explanation(&live.state, explanation)
+            .await;
+    }
     if explanation
         .settings
         .iter()

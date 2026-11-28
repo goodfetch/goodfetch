@@ -29,6 +29,7 @@ mod headers;
 mod label_declaration;
 mod limits;
 mod live_seeds;
+mod open_crawl_run;
 mod outcomes;
 mod politeness;
 mod progress;
@@ -36,6 +37,7 @@ mod public_items;
 mod resume;
 mod seeds;
 mod settings;
+mod sinks;
 mod test_values;
 mod workers;
 

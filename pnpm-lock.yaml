@@ -518,6 +518,71 @@ importers:
         specifier: 5.9.3
         version: 5.9.3
 
+  integrations/foxhound/activepieces:
+    dependencies:
+      '@goodfetch/foxhound-integrations-core':
+        specifier: workspace:*
+        version: link:../core
+    devDependencies:
+      '@activepieces/pieces-framework':
+        specifier: 0.32.0
+        version: 0.32.0(supports-color@8.1.1)
+      '@goodfetch/test-support':
+        specifier: workspace:*
+        version: link:../../../test-support/typescript
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.5
+      typescript:
+        specifier: 'catalog:'
+        version: 7.0.2
+      vitest:
+        specifier: 'catalog:'
+        version: 5.0.5(@opentelemetry/api@1.10.0)(@types/node@26.6.5)(@vitest/browser-playwright@5.0.5)(@vitest/coverage-v8@5.0.5)(@vitest/ui@5.0.5)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(yaml@2.9.1))
+
+  integrations/foxhound/core:
+    dependencies:
+      '@goodfetch/collie-client':
+        specifier: workspace:*
+        version: link:../../../sdks/typescript/collie-client
+    devDependencies:
+      '@goodfetch/n8n-nodes-foxhound':
+        specifier: workspace:*
+        version: link:../n8n
+      '@goodfetch/test-support':
+        specifier: workspace:*
+        version: link:../../../test-support/typescript
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.5
+      n8n-workflow:
+        specifier: 2.49.6
+        version: 2.49.6(patch_hash=13baa0ad7678fdbb8f79fd002e49765f1772e75492ffbfb702c1c2531cc849e9)(debug@4.4.3(supports-color@8.1.1))(supports-color@8.1.1)(zod@4.6.7)
+      typescript:
+        specifier: 'catalog:'
+        version: 7.0.2
+      vitest:
+        specifier: 'catalog:'
+        version: 5.0.5(@opentelemetry/api@1.10.0)(@types/node@26.6.5)(@vitest/browser-playwright@5.0.5)(@vitest/coverage-v8@5.0.5)(@vitest/ui@5.0.5)(vite@8.3.4(@types/node@26.6.5)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(yaml@2.9.1))
+
+  integrations/foxhound/n8n:
+    devDependencies:
+      '@n8n/node-cli':
+        specifier: 0.20.0
+        version: 0.20.0(@typescript-eslint/utils@8.74.0(eslint@9.39.5(jiti@2.7.0)(supports-color@8.1.1))(supports-color@8.1.1)(typescript@5.9.3))(eslint@9.39.5(jiti@2.7.0)(supports-color@8.1.1))(supports-color@8.1.1)(typescript@5.9.3)
+      '@types/node':
+        specifier: 'catalog:'
+        version: 26.6.5
+      eslint:
+        specifier: ^9.39.0
+        version: 9.39.5(jiti@2.7.0)(supports-color@8.1.1)
+      n8n-workflow:
+        specifier: 2.49.6
+        version: 2.49.6(patch_hash=13baa0ad7678fdbb8f79fd002e49765f1772e75492ffbfb702c1c2531cc849e9)(debug@4.4.3(supports-color@8.1.1))(supports-color@8.1.1)(zod@4.6.7)
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+
   sdks/typescript/collie:
     dependencies:
       '@goodfetch/collie-client':

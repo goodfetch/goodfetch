@@ -16,7 +16,7 @@
     reason = "local loopback HTTP test receiver records deliveries in std::sync::Mutex"
 )]
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
@@ -31,6 +31,7 @@ use goodfetch_engine::webhook_signing::{
 };
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::egress::EgressRule;
+use goodfetch_protocol::foxhound::dataset::DatasetDeclaration;
 use goodfetch_protocol::foxhound::sink::WebhookPayload;
 use goodfetch_protocol::settings::SettingsLayer;
 use goodfetch_sink::{
@@ -328,7 +329,7 @@ async fn thin_payload_carries_record_range_and_fetch_url() {
         WebhookConfig {
             payload: WebhookPayload::Thin,
             max_batch_bytes: DEFAULT_MAX_BATCH_BYTES,
-            fetch_base_url: "https://api.example.test/runs".to_owned(),
+            fetch_base_url: "https://api.example.test".to_owned(),
             ..WebhookConfig::default()
         },
     )
@@ -357,14 +358,18 @@ async fn thin_payload_carries_record_range_and_fetch_url() {
     assert_eq!(deliveries.len(), 1);
     let checked = verify_delivery(&verifier, &deliveries[0], now_secs);
     assert_eq!(checked["run_epoch"], json!(2));
-    assert_eq!(checked["data"]["shape"], json!("thin"));
+    assert_eq!(checked["data"]["type"], json!("records.available"));
+    assert_eq!(checked["data"]["run_id"], json!("thin-run"));
+    assert_eq!(checked["data"]["dataset"], json!("products"));
     assert_eq!(checked["data"]["from"], json!(1));
-    assert_eq!(checked["data"]["through"], json!(3));
+    assert_eq!(checked["data"]["to"], json!(3));
     assert_eq!(checked["data"]["count"], json!(3));
     assert_eq!(
         checked["data"]["fetch_url"],
-        json!("https://api.example.test/runs/thin-run/datasets/products/records?after=0&through=3")
+        json!("https://api.example.test/v1/runs/thin-run/datasets/products/records?from=1&to=3")
     );
+    assert!(checked["data"].get("records").is_none());
+    assert!(checked["data"].get("token").is_none());
 }
 
 /// Webhook retries follow the Standard Webhooks schedule (honouring
@@ -471,9 +476,15 @@ fn webhook_without_signing_secret_is_refused_at_start_with_setting_invalid() {
         run: Values::read(SettingsLayer::Run, &missing_secret, Product::Foxhound).unwrap(),
         ..Layers::default()
     };
+    let declared = [DatasetDeclaration {
+        name: "pages".to_owned(),
+        schema: None,
+        key: Vec::new(),
+    }];
+    let own = BTreeSet::from(["hooks".to_owned()]);
     let resolved = resolve(&layers, Product::Foxhound, Product::Foxhound).unwrap();
     let refusal = Sinks::new()
-        .check(&resolved, &[])
+        .check(&resolved, &declared, &own)
         .expect_err("webhook without signing_secret must be refused");
     assert_eq!(refusal.code(), "setting_invalid");
     assert!(
@@ -503,7 +514,7 @@ fn webhook_without_signing_secret_is_refused_at_start_with_setting_invalid() {
     };
     let ok_resolved = resolve(&ok_layers, Product::Foxhound, Product::Foxhound).unwrap();
     Sinks::new()
-        .check(&ok_resolved, &[])
+        .check(&ok_resolved, &declared, &own)
         .expect("webhook with signing_secret is accepted");
 }
 

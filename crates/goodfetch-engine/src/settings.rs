@@ -50,7 +50,10 @@ pub use resolve::{
     Effective, HostDefaults, Layers, Policy, Recipe, Resolved, SettingValue, Unapplied,
     catalog_default, catalog_value, check_recipe_may_set, get_or_default, resolve, value_as,
 };
-pub use scopes::{beneath_connection, check_client_bounds, check_scope};
+pub use scopes::{
+    InheritedUnapplied, beneath_connection, beneath_connection_for_run, check_client_bounds,
+    check_scope,
+};
 pub use values::{Values, check_session_source};
 
 use crate::tasks::TaskOwner;
@@ -521,6 +524,23 @@ impl RunSettings {
         &self.resolved
     }
 
+    /// Records a setting inherited from a higher scope (such as a Connection's
+    /// `sinks` on a Collie Run) as unapplied so `config.explain` shows it
+    /// inactive (ADR 0103).
+    pub(crate) fn with_unapplied(mut self, entries: Vec<(&'static str, Value, Product)>) -> Self {
+        for (key, value, product) in entries {
+            self.resolved.add_unapplied(
+                key,
+                Unapplied {
+                    value,
+                    layer: SettingsLayer::Run,
+                    product,
+                },
+            );
+        }
+        self
+    }
+
     /// The path of the project configuration the Run opened with, when it
     /// sets `key`, nested as its file nests it.
     pub fn project_setting(&self, key: &str) -> Option<&str> {
@@ -533,6 +553,11 @@ impl RunSettings {
 /// values or a request; code that knows its key names the constant.
 pub fn setting(name: &str) -> Option<&'static goodfetch_protocol::catalog::Setting> {
     keys::find(name).map(|found| found.setting)
+}
+
+/// The smallest Product that honours the setting named `name`.
+fn setting_product(name: &str) -> Product {
+    keys::find(name).map_or(Product::Collie, |found| found.product)
 }
 
 /// The protocol version that added the setting `key`, when one has it.

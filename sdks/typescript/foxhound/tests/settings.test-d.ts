@@ -7,10 +7,12 @@ import {
   Crawl,
   Foxhound,
   type CrawlSettings,
+  type DatasetSettings,
   type FetchBackendHandler,
   type FoxhoundSettings,
-  type SinkHandler,
   type LabelSettings,
+  type SinkHandler,
+  type SinkSettings,
 } from "@goodfetch/foxhound";
 
 declare const foxhound: Foxhound;
@@ -18,14 +20,53 @@ declare const foxhound: Foxhound;
 // A crawl takes Collie's Run settings and Foxhound's, each segment in camelCase.
 export const crawlSettings: CrawlSettings = {
   timeout: { navigation: 30_000 },
-  crawl: { handler: { concurrency: 4 }, retry: { handlerFailed: true } },
+  crawl: {
+    handler: { concurrency: 4 },
+    retry: { handlerFailed: true },
+    onSinkFailure: "stop",
+    minSinkGuarantee: "fenced",
+  },
   politeness: { domain: { concurrency: 2 } },
+  sinks: {
+    hook: {
+      type: "webhook",
+      datasets: ["products"],
+      mode: "upsert",
+      key: ["sku"],
+      destination: "env:HOOK_URL",
+      webhook: { payload: "batch", signingSecret: "env:HOOK_SECRET" },
+    },
+    lake: {
+      type: "s3",
+      datasets: ["products"],
+      deliver: "files",
+      destination: "env:BUCKET_URL",
+      files: { format: "jsonl", compression: "zstd", part: { maxRecords: 1000 } },
+    },
+    inCode: {
+      datasets: ["products"],
+    },
+  },
+  datasets: {
+    products: { retention: 86_400_000 },
+  },
+};
+export const sinkSettingsEntry: SinkSettings = {
+  type: "sqlite",
+  datasets: ["products"],
+  mode: "replace",
+  destination: "env:SINK_DB",
+};
+export const datasetSettingsEntry: DatasetSettings = {
+  retention: 60_000,
 };
 // The Connection's take Foxhound's keys too, and a Run's own timeout, as
 // its Runs' default.
 export const connectionSettings: FoxhoundSettings = {
   timeout: { run: 60_000 },
-  crawl: { maxDepth: 3 },
+  crawl: { maxDepth: 3, onSinkFailure: "continue", minSinkGuarantee: null },
+  sinks: { warehouse: sinkSettingsEntry },
+  datasets: { products: datasetSettingsEntry },
 };
 // A Label takes its own tier, page check and main-content step.
 export const labelSettings: LabelSettings = {
@@ -35,6 +76,10 @@ export const labelSettings: LabelSettings = {
 
 // @ts-expect-error a Label never presses its Run's Politeness
 export const labelPoliteness: LabelSettings = { politeness: { domain: { concurrency: 2 } } };
+// @ts-expect-error a Label refuses Sinks (ADR 0103)
+export const labelSinks: LabelSettings = { sinks: { mine: sinkSettingsEntry } };
+// @ts-expect-error a Label refuses per-Dataset retention settings
+export const labelDatasets: LabelSettings = { datasets: { products: { retention: 1000 } } };
 // @ts-expect-error the tier race is the Run's alone
 export const labelRace: LabelSettings = { fetch: { tierRace: true } };
 // @ts-expect-error a Label's Sessions take their Run's proxy

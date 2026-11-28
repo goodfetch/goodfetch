@@ -124,6 +124,7 @@ pub fn contribution(request_url: RequestUrl) -> Contribution {
         Contribution::new("goodfetch-dataset")
             .with_run_state_tables(TABLES)
             .with_handler(reader::handler())
+            .with_http_records_operation(&goodfetch_protocol::foxhound::dataset::RUN_RECORDS)
             .with_handler(page::handler())
             .with_handler(erase::handler())
             .with_handler(erase::run_handler())

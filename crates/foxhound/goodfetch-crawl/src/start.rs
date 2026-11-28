@@ -104,6 +104,65 @@ use crate::serving::Crawls;
 use crate::tier_choice::{self, TierChoices};
 use crate::work_items::{self, CheckedSeed};
 
+async fn drive_resumed_crawl(
+    run: goodfetch_engine::runs::RunParts,
+    context: CallContext,
+    settings: RunSettings,
+    sinks: Sinks,
+    redeclared: Redeclared,
+    crawls: Crawls,
+    tiers: FetchTiers,
+) {
+    // A resumed copy probes its Sinks again (ADR 0026): one that no longer
+    // meets the Run's minimum ends it. Read the Run's declared Datasets so
+    // inherited Sinks that were inactive for undeclared Datasets stay inactive
+    // on resume (ADR 0103).
+    let declared_datasets: Option<BTreeSet<String>> = match run
+        .state
+        .read(goodfetch_dataset::Declarations::read)
+        .await
+    {
+        Ok(declarations) => Some(
+            declarations
+                .declarations()
+                .iter()
+                .map(|declaration| declaration.name.clone())
+                .collect(),
+        ),
+        Err(error) => {
+            tracing::warn!(%error, run_id = %run.identity.id(), "resumed crawl could not read declared Datasets before starting Sinks");
+            None
+        }
+    };
+    let empty_sinks = BTreeSet::new();
+    let run = match CrawlRun::started(
+        &run,
+        &context,
+        (sinks, settings.resolved()),
+        declared_datasets.as_ref(),
+        &empty_sinks,
+    )
+    .await
+    {
+        Ok(started) => started,
+        Err(error) => {
+            redeclared.restore_delivering(run.identity.id());
+            tracing::warn!(%error, run_id = %run.identity.id(), "the resumed crawl's Sinks were refused");
+            return;
+        }
+    };
+    let hooks = redeclared.record(run.identity.id(), &run.state).await;
+    // Boxed: the resumed delivery's future is large.
+    Box::pin(delivery::resume(
+        run,
+        context,
+        settings,
+        (crawls, tiers),
+        hooks,
+    ))
+    .await;
+}
+
 /// What Foxhound's crawl adds to the engine: `crawl.start`, `crawl.serve`,
 /// a handler's enqueue and push, the seeds added to a running crawl, the reads of
 /// its outcomes, the re-admission of its failures, the work items', Records' and outcomes' tables of every
@@ -178,31 +237,9 @@ pub fn contribution(tiers: FetchTiers, sinks: Sinks) -> Contribution {
             Arc::new(move |run, context, settings| {
                 let (redeclared, crawls, tiers) =
                     (redeclaring.clone(), resuming.clone(), tiers.clone());
-                Box::pin(async move {
-                    // A resumed copy probes its Sinks again (ADR 0026): one
-                    // that no longer meets the Run's minimum ends it.
-                    let run =
-                        match CrawlRun::started(&run, &context, (sinks, settings.resolved()))
-                            .await
-                        {
-                            Ok(started) => started,
-                            Err(error) => {
-                                redeclared.restore_delivering(run.identity.id());
-                                tracing::warn!(%error, run_id = %run.identity.id(), "the resumed crawl's Sinks were refused");
-                                return;
-                            }
-                        };
-                    let hooks = redeclared.record(run.identity.id(), &run.state).await;
-                    // Boxed: the resumed delivery's future is large.
-                    Box::pin(delivery::resume(
-                        run,
-                        context,
-                        settings,
-                        (crawls, tiers),
-                        hooks,
-                    ))
-                    .await;
-                })
+                Box::pin(drive_resumed_crawl(
+                    run, context, settings, sinks, redeclared, crawls, tiers,
+                ))
             }),
             DRIVING,
         )
@@ -309,6 +346,7 @@ async fn start(
     let limits = StartLimits::checked(given, run_id.as_ref(), &context).await?;
     let work = context.runs().metrics().counted_work().clone();
     let pages = code_free::declare(&mut params, &pages, &work, &context).await?;
+    let own_sinks = run_own_sinks(&params.settings);
     let settings = opened_settings(&mut params, &context).await?;
     check_websub_listener(settings.resolved())?;
     let label_settings = goodfetch_fetch_tier::LabelSettings::of(&params.labels)?;
@@ -320,7 +358,7 @@ async fn start(
     labels.sends_from_login_pools(settings.resolved())?;
     let datasets = pages.map_or_else(|| Datasets::declare(&params.datasets), Ok)?;
     FetchTiers::check(settings.resolved(), &labels.settings)?;
-    sinks.check(settings.resolved(), datasets.declarations())?;
+    sinks.check(settings.resolved(), datasets.declarations(), &own_sinks)?;
     let invariants = Invariants::of_settings(
         settings.resolved(),
         &params.labels,
@@ -392,7 +430,7 @@ async fn start(
         record_path,
         context,
         crawls,
-        (tiers, sinks),
+        (tiers, sinks, own_sinks),
         redeclared,
         limits,
         settings,
@@ -401,6 +439,24 @@ async fn start(
         (new_answers, existing_seeds),
     )
     .await
+}
+
+/// The Sink names explicitly set in the crawl Run's own `settings` map (either
+/// nested under `"sinks": { "<name>": ... }` or dotted `"sinks.<name>..."`).
+fn run_own_sinks(settings: &serde_json::Map<String, serde_json::Value>) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    if let Some(sinks) = settings.get("sinks").and_then(serde_json::Value::as_object) {
+        names.extend(sinks.keys().cloned());
+    }
+    for key in settings.keys() {
+        if let Some(rest) = key.strip_prefix("sinks.")
+            && let Some(name) = rest.split('.').next()
+            && !name.is_empty()
+        {
+            names.insert(name.to_owned());
+        }
+    }
+    names
 }
 
 fn parse_start_identity(
@@ -507,7 +563,7 @@ async fn finish_started(
     record_path: Option<String>,
     context: CallContext,
     crawls: Crawls,
-    (tiers, sinks): (FetchTiers, Sinks),
+    (tiers, sinks, own_sinks): (FetchTiers, Sinks, BTreeSet<String>),
     redeclared: Redeclared,
     limits: StartLimits,
     settings: RunSettings,
@@ -548,7 +604,7 @@ async fn finish_started(
             }
             start_new(
                 (run, &context),
-                (limits, settings, new_answers, sinks),
+                (limits, settings, new_answers, (sinks, own_sinks)),
                 (crawls, egress, serving, opening),
                 (tiers, labels, crawl, hooks),
             )
@@ -657,6 +713,8 @@ async fn notify_personal_data(
     }
 }
 
+type StartSinks = (Sinks, BTreeSet<String>);
+
 /// Weakened settings of a crawl: the Run's own, plus `crawl.trap_links.avoid`
 /// when a declared Label switches it off while the Run leaves it on.
 fn weakened_settings(
@@ -726,11 +784,11 @@ async fn record_label_trap_links_off(
 /// Starts delivery for a newly created crawl Run after applying its Limits.
 async fn start_new(
     (run, context): (goodfetch_engine::runs::RunParts, &CallContext),
-    (limits, settings, new_answers, sinks): (
+    (limits, settings, new_answers, (sinks, own_sinks)): (
         StartLimits,
         RunSettings,
         Arc<OnceLock<Vec<Enqueued>>>,
-        Sinks,
+        StartSinks,
     ),
     (crawls, egress, serving, opening): (Crawls, Policy, Invariants, Datasets),
     (tiers, labels, crawl, hooks): (
@@ -742,7 +800,19 @@ async fn start_new(
 ) -> Result<CrawlStarted, CallError> {
     // A Sink below the Run's `crawl.min_sink_guarantee` refuses it
     // before it does any work (ADR 0026).
-    let run = CrawlRun::started(&run, context, (sinks, settings.resolved())).await?;
+    let declared_datasets: BTreeSet<String> = opening
+        .declarations()
+        .iter()
+        .map(|declaration| declaration.name.clone())
+        .collect();
+    let run = CrawlRun::started(
+        &run,
+        context,
+        (sinks, settings.resolved()),
+        Some(&declared_datasets),
+        &own_sinks,
+    )
+    .await?;
     notify_personal_data(&run, &opening, settings.resolved(), context).await;
     record_label_trap_links_off(&run, &labels, settings.resolved(), context).await;
     let started = RunStarted {

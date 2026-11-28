@@ -52,7 +52,8 @@ use crate::politeness::PolitenessTables;
 use crate::product::Identity;
 use crate::run_state::RunStateTables;
 use crate::runs::{
-    CleanUpVersions, Driving, ProgressPart, ReportPart, RunEndObserver, RunParts, Runs, SendWindow,
+    CleanUpVersions, Driving, ExplainPart, ProgressPart, ReportPart, RunEndObserver, RunParts,
+    Runs, SendWindow,
 };
 use crate::secrets::ProviderFactory;
 use crate::settings::RunSettings;
@@ -62,7 +63,7 @@ use goodfetch_protocol::run::{RunId, RunKind};
 use goodfetch_protocol::secret_reference::Provider;
 
 pub use call_streams::{CallInput, CallStream};
-pub(crate) use call_streams::{CallNotifier, InputSender};
+pub(crate) use call_streams::{CallNotifier, InputSender, RecordsCollector};
 pub(crate) use closing::Closing;
 pub use params::Params;
 
@@ -688,6 +689,7 @@ pub struct Contribution {
     drivers: Vec<(RunKind, Driver, Driving)>,
     admission_gates: Option<Arc<dyn Gates>>,
     report_parts: Vec<Arc<dyn ReportPart>>,
+    explain_parts: Vec<Arc<dyn ExplainPart>>,
     progress_parts: Vec<Arc<dyn ProgressPart>>,
     clean_up_versions: Option<Arc<dyn CleanUpVersions>>,
     send_window: Option<Arc<dyn SendWindow>>,
@@ -699,6 +701,7 @@ pub struct Contribution {
     user_stores: Vec<&'static UserStoreKind>,
     attempt_stagings: Vec<Arc<dyn AttemptStaging>>,
     run_end_observers: Vec<RunEndObserver>,
+    http_records_operation: Option<&'static str>,
 }
 
 impl Contribution {
@@ -711,6 +714,7 @@ impl Contribution {
             watched_sessions: Vec::new(),
             attempt_stagings: Vec::new(),
             run_end_observers: Vec::new(),
+            http_records_operation: None,
             name,
             handlers: Vec::new(),
             run_state_tables: Vec::new(),
@@ -718,6 +722,7 @@ impl Contribution {
             drivers: Vec::new(),
             admission_gates: None,
             report_parts: Vec::new(),
+            explain_parts: Vec::new(),
             progress_parts: Vec::new(),
             clean_up_versions: None,
             send_window: None,
@@ -898,6 +903,22 @@ impl Contribution {
         self
     }
 
+    /// The same, adding `part` to `config.explain` for a live Run (ADR 0103).
+    #[must_use]
+    pub fn with_explain_part(mut self, part: Arc<dyn ExplainPart>) -> Self {
+        self.explain_parts.push(part);
+        self
+    }
+
+    /// The same, contributing `operation` as the handler backing the HTTP
+    /// listener's `GET /v1/runs/<run>/datasets/<dataset>/records` route
+    /// (ADRs 0027 and 0087).
+    #[must_use]
+    pub fn with_http_records_operation(mut self, operation: &'static Operation) -> Self {
+        self.http_records_operation = Some(operation.name);
+        self
+    }
+
     /// The same, adding `part` to each value of a Run's progress, read from
     /// its committed state (ADR 0102).
     #[must_use]
@@ -1038,6 +1059,22 @@ impl Composition {
             .iter()
             .flat_map(|contribution| contribution.report_parts.iter().cloned())
             .collect()
+    }
+
+    /// What every contribution adds to `config.explain` for a live Run, in order.
+    pub(crate) fn explain_parts(&self) -> Vec<Arc<dyn ExplainPart>> {
+        self.contributions
+            .iter()
+            .flat_map(|contribution| contribution.explain_parts.iter().cloned())
+            .collect()
+    }
+
+    /// The operation name contributed to back the HTTP listener's Records
+    /// route, if any Product's contribution registered one.
+    pub(crate) fn http_records_operation(&self) -> Option<&'static str> {
+        self.contributions
+            .iter()
+            .find_map(|contribution| contribution.http_records_operation)
     }
 
     /// What finds the Run a call names by a page or a Session, each

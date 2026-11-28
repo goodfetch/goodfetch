@@ -6,6 +6,7 @@
 //! the page crate's record of the same Run, which the fetch tier's
 //! interfaces take.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use goodfetch_engine::admission::{self, Admission, AdmissionError, Gates};
@@ -86,8 +87,16 @@ impl CrawlRun {
         parts: &RunParts,
         context: &CallContext,
         (sinks, settings): (Sinks, &Resolved),
+        declared_datasets: Option<&BTreeSet<String>>,
+        own_sinks: &BTreeSet<String>,
     ) -> Result<Arc<Self>, CallError> {
-        let run = Self::of(parts, context, (sinks, settings));
+        let run = Self::of(
+            parts,
+            context,
+            (sinks, settings),
+            declared_datasets,
+            own_sinks,
+        );
         let Err(error) = run.sinks.start().await else {
             goodfetch_dataset::start_retention_pruning(settings, run.state.clone(), &run.identity);
             return Ok(run);
@@ -108,12 +117,24 @@ impl CrawlRun {
         parts: &RunParts,
         context: &CallContext,
         (sinks, settings): (Sinks, &Resolved),
+        declared_datasets: Option<&BTreeSet<String>>,
+        own_sinks: &BTreeSet<String>,
     ) -> Arc<Self> {
-        let daemon = context
-            .is_daemon()
-            .then(|| Arc::clone(context.engine().owner()));
+        let host = goodfetch_sink::DeliveryHost {
+            daemon: context
+                .is_daemon()
+                .then(|| Arc::clone(context.engine().owner())),
+            http_listener_origin: context.engine().http_listener_origin().map(str::to_owned),
+        };
         Arc::new(Self {
-            sinks: sinks.deliver(parts, settings, context.runs(), daemon),
+            sinks: sinks.deliver(
+                parts,
+                settings,
+                context.runs(),
+                host,
+                declared_datasets,
+                own_sinks,
+            ),
             identity: parts.identity.clone(),
             state: parts.state.clone(),
             charging: parts.charging.clone(),

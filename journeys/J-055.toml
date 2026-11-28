@@ -1,0 +1,46 @@
+#:schema ./journey.schema.json
+id = "J-055"
+title = "Start a flow when a crawl commits"
+goal = """
+A workflow-tool user configures a Foxhound crawl with a thin-webhook Sink \
+(`webhook.payload: thin`) targeting a receiver URL, enables the Daemon's HTTP \
+listener (`http_listener.*`), and runs the crawl. Each committed range MUST \
+deliver one signed Standard Webhooks `records.available` message carrying \
+`{ type, run_id, dataset, from, to, count, fetch_url }` and NEVER any Record \
+or credential; the `new-records` trigger MUST deduplicate on \
+`(run_id, dataset, from)` so a resumed Run never fires twice; calling \
+`fetch_url` (`GET /v1/runs/<run>/datasets/<dataset>/records?from=<n>&to=<m>`) \
+with the listener's Bearer token MUST return `{ dataset, from, to, records, \
+next }` paging at most 1,000 Records per answer over Datasets larger than \
+1,000 Records while reading only through the run file's read connections \
+(`F2.writer_reads = 0`); and the route MUST enforce every refusal of the \
+Endpoint table (#375) and protocol `hello` version checks identically to \
+`POST /v1/rpc` (ADRs 0026, 0027, 0049, 0095 and 0140; spec #611, issue 1525)."""
+area = 11
+product = "foxhound"
+status = "active"
+covers = ["story:11-1140"]
+
+[surfaces]
+sdk-rust = "M4"
+
+[[steps]]
+text = "Start a Foxhound Daemon with `http_listener.enabled = true`, configure a crawl with a thin-webhook Sink (`webhook.payload: thin`), and commit Records to a Dataset"
+
+[[steps]]
+text = "Verify the signed Standard Webhooks `records.available` delivery, inspect it for zero Records and zero credentials, and replay the same `(run_id, dataset, from)` after a Run resume"
+
+[[steps]]
+text = "Fetch the committed Records through `fetch_url` (`GET /v1/runs/<run>/datasets/<dataset>/records?from=<n>&to=<m>`) and page with `next` over a Dataset larger than 1,000 Records"
+
+[[steps]]
+text = "Exercise missing/wrong/expired/query tokens (401), foreign `Host`/`Origin` (403), refused `Goodfetch-Protocol` (400), and the full Endpoint table (#375) over TLS against the Records route"
+
+[[expect]]
+text = "One signed `records.available` message is delivered per committed range with no Record or credential, and deduplication on `(run_id, dataset, from)` prevents a resumed Run from firing twice"
+
+[[expect]]
+text = "The Records route returns `{ dataset, from, to, records, next }` capped at 1,000 Records per answer, pages completely with `next`, and reads through the run file's read connections with zero writer reads"
+
+[[expect]]
+text = "Every token, `Host`, `Origin`, TLS, and `hello` version refusal on the Records route matches `POST /v1/rpc` and passes the Endpoint table (#375)"

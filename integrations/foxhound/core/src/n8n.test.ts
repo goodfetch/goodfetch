@@ -1,0 +1,512 @@
+// Unit tests for `@goodfetch/n8n-nodes-foxhound` (ADRs 0027, 0070, 0072, 0090,
+// 0095; spec #611, issue 1524): official strict `n8n-node lint`, complete
+// Foxhound catalog Error code mapping, P10 `RecipeStartParams` alignment,
+// refused token and protocol version errors, S2 fail-closed webhook trigger
+// verification + idempotent re-subscribe + single-fire dedup, and Foxhound's
+// `startCrawl`, `getRecords` and `exportDataset`.
+import { execFileSync } from "node:child_process";
+import { createHmac } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  GoodfetchFoxhound,
+  GoodfetchFoxhoundApi,
+  GoodfetchFoxhoundNewRecordsTrigger,
+  GoodfetchFoxhoundTrigger,
+  mapCatalogErrorToN8n,
+  parseRpcErrorResponse,
+  rangePageParams,
+  readFoxhoundErrorMetadata,
+  recordsAnswer,
+} from "@goodfetch/n8n-nodes-foxhound";
+import {
+  NodeOperationError,
+  type IDataObject,
+  type INode,
+  type IWebhookFunctions,
+} from "n8n-workflow";
+import { describe, expect, test } from "vitest";
+
+const REPO_ROOT = resolve(fileURLToPath(new URL("../../../..", import.meta.url)));
+const N8N_PACKAGE_ROOT = join(REPO_ROOT, "integrations", "foxhound", "n8n");
+
+const TEST_NODE: INode = {
+  id: "foxhound-1",
+  name: "Goodfetch Foxhound",
+  type: "CUSTOM.goodfetchFoxhound",
+  typeVersion: 1,
+  position: [0, 0],
+  parameters: {},
+};
+
+function readJson(path: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new TypeError(`expected JSON object at ${path}`);
+  }
+  const result: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(parsed)) {
+    result[key] = value;
+  }
+  return result;
+}
+
+function signStandardWebhookV1(
+  secret: string,
+  id: string,
+  timestamp: number,
+  body: string,
+): string {
+  const key = Buffer.from(secret.slice("whsec_".length), "base64");
+  const digest = createHmac("sha256", key).update(`${id}.${timestamp}.${body}`).digest("base64");
+  return `v1,${digest}`;
+}
+
+describe("@goodfetch/n8n-nodes-foxhound", () => {
+  test(
+    "passes official strict n8n-node lint with zero errors and zero warnings (zero runtime deps, verified-node cloud rules)",
+    { tags: ["story:11-1139"] },
+    () => {
+      // `eslint-plugin-n8n-nodes-base` mocks filenames when `NODE_ENV=test` (Vitest).
+      const lintEnv: NodeJS.ProcessEnv = { ...process.env };
+      delete lintEnv["NODE_ENV"];
+      const lintOutput = execFileSync("pnpm", ["--dir", N8N_PACKAGE_ROOT, "run", "lint"], {
+        stdio: "pipe",
+        encoding: "utf8",
+        timeout: 60_000,
+        env: lintEnv,
+      });
+      expect(lintOutput).not.toMatch(/\bwarning\b/i);
+
+      const pkg = readJson(join(N8N_PACKAGE_ROOT, "package.json"));
+      expect(pkg["dependencies"]).toBeUndefined();
+
+      const creds = new GoodfetchFoxhoundApi();
+      expect(creds.name).toBe("goodfetchFoxhoundApi");
+      expect(creds.authenticate.properties.headers?.["Goodfetch-Product"]).toBe("foxhound");
+      expect(creds.authenticate.properties.headers?.["Goodfetch-Form"]).toBe("catalog");
+
+      const node = new GoodfetchFoxhound();
+      expect(node.description.name).toBe("goodfetchFoxhound");
+      expect(node.description.usableAsTool).toBe(true);
+
+      const resourceProp = node.description.properties.find((p) => p.name === "resource");
+      const resourceValues = (resourceProp?.options ?? []).map((opt) =>
+        "value" in opt ? opt.value : undefined,
+      );
+      expect(resourceValues).toEqual(["dataset", "run"]);
+
+      const formatProp = node.description.properties.find((p) => p.name === "format");
+      const formatValues = (formatProp?.options ?? []).map((opt) =>
+        "value" in opt ? opt.value : undefined,
+      );
+      expect(formatValues).toEqual([
+        "arrow_ipc",
+        "atom",
+        "avro",
+        "csv",
+        "html_table",
+        "json",
+        "jsonl",
+        "markdown",
+        "parquet",
+        "rss",
+        "xlsx",
+        "xml",
+      ]);
+
+      const compressionProp = node.description.properties.find((p) => p.name === "compression");
+      const compressionValues = (compressionProp?.options ?? []).map((opt) =>
+        "value" in opt ? opt.value : undefined,
+      );
+      expect(compressionValues).toEqual(["gzip", "none", "zstd"]);
+
+      const trigger = new GoodfetchFoxhoundTrigger();
+      expect(trigger.description.name).toBe("goodfetchFoxhoundTrigger");
+    },
+  );
+
+  test(
+    "maps every Error code in Foxhound's catalog to a NodeOperationError with code, group, and fix",
+    { tags: ["story:11-1139"] },
+    () => {
+      const catalog = readJson(
+        join(REPO_ROOT, "crates", "goodfetch-protocol", "generated", "foxhound.json"),
+      );
+      const rawErrors = catalog["error_codes"];
+      expect(Array.isArray(rawErrors)).toBe(true);
+      if (!Array.isArray(rawErrors)) {
+        throw new Error("expected error_codes array in foxhound.json");
+      }
+      expect(rawErrors.length).toBeGreaterThan(50);
+
+      for (const raw of rawErrors) {
+        if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+          throw new TypeError("expected error code object");
+        }
+        const name = Reflect.get(raw, "name");
+        const group = Reflect.get(raw, "group");
+        const description = Reflect.get(raw, "description");
+        if (typeof name !== "string" || typeof group !== "string") {
+          throw new TypeError("missing name or group in error_codes entry");
+        }
+        const mapped = mapCatalogErrorToN8n(
+          {
+            code: name,
+            group,
+            description: typeof description === "string" ? description : undefined,
+          },
+          TEST_NODE,
+        );
+        expect(mapped).toBeInstanceOf(NodeOperationError);
+        const meta = readFoxhoundErrorMetadata(mapped);
+        expect(meta?.code).toBe(name);
+        expect(meta?.group).toBe(group);
+        expect((meta?.fix ?? "").length).toBeGreaterThan(0);
+      }
+    },
+  );
+
+  test(
+    "parses refused token, protocol version, and range paging helpers without fake HTTP listeners",
+    { tags: ["story:11-1139", "story:11-1145"] },
+    () => {
+      const tokenErr = parseRpcErrorResponse(
+        {
+          error: {
+            code: -32002,
+            message: "unauthorized",
+            data: { code: "unauthorized", group: "refused" },
+          },
+        },
+        401,
+        TEST_NODE,
+      );
+      expect(tokenErr).toBeInstanceOf(NodeOperationError);
+      const tokenMeta = readFoxhoundErrorMetadata(tokenErr);
+      expect(tokenMeta?.code).toBe("unauthorized");
+      expect(tokenMeta?.group).toBe("refused");
+      expect((tokenMeta?.fix ?? "").length).toBeGreaterThan(0);
+
+      const versionErr = parseRpcErrorResponse(
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          error: {
+            code: -32001,
+            message: "protocol version 99.0 is not supported",
+            data: { code: "protocol_version_unsupported", group: "program" },
+          },
+        },
+        400,
+        TEST_NODE,
+      );
+      expect(versionErr).toBeInstanceOf(NodeOperationError);
+      const versionMeta = readFoxhoundErrorMetadata(versionErr);
+      expect(versionMeta?.code).toBe("protocol_version_unsupported");
+      expect(versionMeta?.group).toBe("program");
+      expect((versionMeta?.fix ?? "").length).toBeGreaterThan(0);
+
+      expect(rangePageParams("r_1", "products", { from: 1001, to: 2500 }, TEST_NODE)).toEqual({
+        run_id: "r_1",
+        dataset: "products",
+        after: 1000,
+        through: 2500,
+        limit: 1000,
+      });
+
+      const capped = recordsAnswer(
+        "products",
+        { from: 1001, to: 2500 },
+        { records: [{ number: 1001 }, { number: 2000 }], through: 2500, next: 2000 },
+      );
+      expect(capped).toEqual({
+        dataset: "products",
+        from: 1001,
+        to: 2000,
+        records: [{ number: 1001 }, { number: 2000 }],
+        next: 2001,
+      });
+
+      let rangeError: unknown;
+      try {
+        rangePageParams("r_1", "products", { from: 5, to: 4 }, TEST_NODE);
+      } catch (error) {
+        rangeError = error;
+      }
+      expect(readFoxhoundErrorMetadata(rangeError)?.code).toBe("invalid_params");
+    },
+  );
+
+  test(
+    "notification trigger webhook fails closed without stored secret, verifies HMAC, and deduplicates",
+    { tags: ["story:11-1139", "integration:n8n/notification"] },
+    async () => {
+      const trigger = new GoodfetchFoxhoundTrigger();
+      const fakeSecret = `whsec_${Buffer.alloc(32, 0x42).toString("base64")}`;
+      const staticData: IDataObject = { webhookSecret: fakeSecret };
+
+      const now = Math.floor(Date.now() / 1000);
+      const eventId = "evt_01JN8NTRIGGER0000000000001";
+      const payload: IDataObject = {
+        type: "notification.run_finished",
+        timestamp: new Date(now * 1000).toISOString(),
+        format: "0.1",
+        data: {
+          event_id: eventId,
+          event: "run_finished",
+          run_id: "r_01JN8NRUN00000000000000001",
+          schedule_id: null,
+          product: "foxhound",
+          link: null,
+        },
+      };
+      const rawBody = JSON.stringify(payload);
+      const validSig = signStandardWebhookV1(fakeSecret, eventId, now, rawBody);
+
+      const makeWebhookCtx = (
+        sig: string,
+        dataStore: IDataObject = staticData,
+      ): IWebhookFunctions =>
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- partial n8n IWebhookFunctions test harness.
+        ({
+          getRequestObject: () => ({
+            rawBody,
+            body: payload,
+            headers: {
+              "webhook-id": eventId,
+              "webhook-timestamp": String(now),
+              "webhook-signature": sig,
+            },
+          }),
+          getBodyData: () => payload,
+          getHeaderData: () => ({
+            "webhook-id": eventId,
+            "webhook-timestamp": String(now),
+            "webhook-signature": sig,
+          }),
+          getNodeParameter: (name: string, fallbackValue?: unknown) =>
+            name === "events" ? ["run_finished"] : fallbackValue,
+          getWorkflowStaticData: () => dataStore,
+          getNode: () => TEST_NODE,
+          helpers: {
+            httpRequest: async () => ({}),
+            returnJsonArray: (items: IDataObject[]) => items.map((json) => ({ json })),
+          },
+        }) as unknown as IWebhookFunctions;
+
+      // S2: missing stored secret MUST fail closed (reject delivery).
+      const emptyStatic: IDataObject = {};
+      const rejectedMissingSecret = await trigger.webhook.call(
+        makeWebhookCtx(validSig, emptyStatic),
+      );
+      expect(rejectedMissingSecret.workflowData).toBeUndefined();
+
+      // Invalid signature is rejected (fires 0 times).
+      const badRes = await trigger.webhook.call(makeWebhookCtx("v1,AAAA"));
+      expect(badRes.workflowData).toBeUndefined();
+
+      // First valid delivery fires once.
+      const firstRes = await trigger.webhook.call(makeWebhookCtx(validSig));
+      expect(firstRes.workflowData?.[0]?.length).toBe(1);
+
+      // Duplicate delivery with same event_id does not fire a second time.
+      const dupRes = await trigger.webhook.call(makeWebhookCtx(validSig));
+      expect(dupRes.workflowData).toBeUndefined();
+    },
+  );
+
+  test(
+    "new-records trigger changes no engine configuration, verifies thin-webhook signatures fail-closed, and deduplicates on (run_id, dataset, from) across resumes",
+    { tags: ["story:11-1140", "integration:n8n/new-records"] },
+    async () => {
+      const trigger = new GoodfetchFoxhoundNewRecordsTrigger();
+      // Static webhook trigger: no remote subscribe/unsubscribe hook methods (changes no engine config).
+      expect("webhookMethods" in trigger).toBe(false);
+      expect(trigger.description.webhooks?.[0]?.path).toBe("new-records");
+
+      const secret = `whsec_${Buffer.alloc(32, 0x45).toString("base64")}`;
+      const now = Math.floor(Date.now() / 1000);
+      const staticData: IDataObject = {};
+      const makeDelivery = (runEpoch: number, webhookId: string, from: number, to: number) => {
+        const body: IDataObject = {
+          run_epoch: runEpoch,
+          data: {
+            type: "records.available",
+            run_id: "r_resume_1",
+            dataset: "products",
+            from,
+            to,
+            count: to - from + 1,
+            fetch_url: `http://127.0.0.1:7801/v1/runs/r_resume_1/datasets/products/records?from=${from}&to=${to}`,
+          },
+        };
+        const rawBody = JSON.stringify(body);
+        const headers = {
+          "webhook-id": webhookId,
+          "webhook-timestamp": String(now),
+          "webhook-signature": signStandardWebhookV1(secret, webhookId, now, rawBody),
+        };
+        return { body, rawBody, headers };
+      };
+      const makeCtx = (
+        delivery: ReturnType<typeof makeDelivery>,
+        params: { readonly signingSecret: string; readonly dataset?: string },
+      ): IWebhookFunctions =>
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- partial n8n IWebhookFunctions test harness.
+        ({
+          getRequestObject: () => ({
+            rawBody: delivery.rawBody,
+            body: delivery.body,
+            headers: delivery.headers,
+          }),
+          getBodyData: () => delivery.body,
+          getHeaderData: () => delivery.headers,
+          getNodeParameter: (name: string, fallbackValue?: unknown) =>
+            name === "signingSecret"
+              ? params.signingSecret
+              : name === "dataset"
+                ? (params.dataset ?? "")
+                : fallbackValue,
+          getWorkflowStaticData: () => staticData,
+          getNode: () => TEST_NODE,
+          helpers: {
+            returnJsonArray: (items: IDataObject[]) => items.map((json) => ({ json })),
+          },
+        }) as unknown as IWebhookFunctions;
+
+      const first = makeDelivery(1, "r_resume_1/hooks/products/1-10", 1, 10);
+
+      // Fail closed with missing secret, empty `whsec_`, fractional timestamp, or invalid signature.
+      expect(
+        (await trigger.webhook.call(makeCtx(first, { signingSecret: "" }))).workflowData,
+      ).toBeUndefined();
+      expect(
+        (await trigger.webhook.call(makeCtx(first, { signingSecret: "whsec_" }))).workflowData,
+      ).toBeUndefined();
+      const fractionalTs = {
+        ...first,
+        headers: { ...first.headers, "webhook-timestamp": `${now}.5` },
+      };
+      expect(
+        (await trigger.webhook.call(makeCtx(fractionalTs, { signingSecret: secret }))).workflowData,
+      ).toBeUndefined();
+      const tampered = { ...first, headers: { ...first.headers, "webhook-signature": "v1,AAAA" } };
+      expect(
+        (await trigger.webhook.call(makeCtx(tampered, { signingSecret: secret }))).workflowData,
+      ).toBeUndefined();
+
+      // Parses from verified `rawBody`, ignoring any mismatched `getBodyData()` object.
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- partial n8n IWebhookFunctions test harness.
+      const mismatchedBodyCtx = {
+        ...makeCtx(first, { signingSecret: secret, dataset: "products" }),
+        getBodyData: () => ({
+          run_epoch: 1,
+          data: {
+            type: "records.available",
+            run_id: "r_forged",
+            dataset: "products",
+            from: 999,
+            to: 999,
+            count: 1,
+            fetch_url: "http://evil.invalid/steal",
+          },
+        }),
+      } as unknown as IWebhookFunctions;
+      const verifiedFromRaw = await trigger.webhook.call(mismatchedBodyCtx);
+      expect(verifiedFromRaw.workflowData?.[0]?.[0]?.json["run_id"]).toBe("r_resume_1");
+      // Reset staticData so the rest of the lifecycle checks start fresh.
+      delete staticData["seenRecordRanges"];
+
+      // Ed25519 `v2a` (`whpk_`) verification succeeds with endpointId and fails without it.
+      const pair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+      const rawPub = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
+      const whpk = `whpk_${Buffer.from(rawPub).toString("base64")}`;
+      const endpointId = "ep_n8n_1";
+      const v2aId = "r_resume_1/hooks/products/100-105";
+      const v2aBody = JSON.stringify({
+        run_epoch: 1,
+        data: {
+          type: "records.available",
+          run_id: "r_v2a_1",
+          dataset: "products",
+          from: 100,
+          to: 105,
+          count: 6,
+          fetch_url:
+            "http://127.0.0.1:7801/v1/runs/r_v2a_1/datasets/products/records?from=100&to=105",
+        },
+      });
+      const v2aDigest = new Uint8Array(
+        await crypto.subtle.digest(
+          "SHA-256",
+          new TextEncoder().encode(`${endpointId}.${v2aId}.${now}.${v2aBody}`),
+        ),
+      );
+      const v2aSig = new Uint8Array(
+        await crypto.subtle.sign("Ed25519", pair.privateKey, v2aDigest),
+      );
+      const v2aHeaders = {
+        "webhook-id": v2aId,
+        "webhook-timestamp": String(now),
+        "webhook-signature": `v2a,${Buffer.from(v2aSig).toString("base64")}`,
+      };
+      const v2aCtx = (ep: string): IWebhookFunctions =>
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- partial n8n IWebhookFunctions test harness.
+        ({
+          getRequestObject: () => ({ rawBody: v2aBody, headers: v2aHeaders }),
+          getBodyData: () => ({}),
+          getHeaderData: () => v2aHeaders,
+          getNodeParameter: (name: string, fallbackValue?: unknown) =>
+            name === "signingSecret"
+              ? whpk
+              : name === "endpointId"
+                ? ep
+                : name === "dataset"
+                  ? "products"
+                  : fallbackValue,
+          getWorkflowStaticData: () => staticData,
+          getNode: () => TEST_NODE,
+          helpers: {
+            returnJsonArray: (items: IDataObject[]) => items.map((json) => ({ json })),
+          },
+        }) as unknown as IWebhookFunctions;
+      expect((await trigger.webhook.call(v2aCtx(""))).workflowData).toBeUndefined();
+      const v2aFired = await trigger.webhook.call(v2aCtx(endpointId));
+      expect(v2aFired.workflowData?.[0]?.[0]?.json["run_id"]).toBe("r_v2a_1");
+      delete staticData["seenRecordRanges"];
+
+      // Dataset filter ignores non-matching datasets without consuming dedup state.
+      expect(
+        (await trigger.webhook.call(makeCtx(first, { signingSecret: secret, dataset: "other" })))
+          .workflowData,
+      ).toBeUndefined();
+
+      // First valid delivery fires once.
+      const fired = await trigger.webhook.call(
+        makeCtx(first, { signingSecret: secret, dataset: "products" }),
+      );
+      expect(fired.workflowData?.[0]?.[0]?.json).toMatchObject({
+        type: "records.available",
+        run_id: "r_resume_1",
+        dataset: "products",
+        from: 1,
+        to: 10,
+        count: 10,
+      });
+
+      // Resumed Run (`run_epoch = 2`, new `webhook-id`) re-delivering same (run_id, dataset, from) never fires twice.
+      const resumedDuplicate = makeDelivery(2, "r_resume_1/hooks/products/1-12-resumed", 1, 12);
+      expect(
+        (await trigger.webhook.call(makeCtx(resumedDuplicate, { signingSecret: secret })))
+          .workflowData,
+      ).toBeUndefined();
+
+      // Next committed range (`from = 11`) fires cleanly.
+      const nextRange = makeDelivery(2, "r_resume_1/hooks/products/11-20", 11, 20);
+      const secondFire = await trigger.webhook.call(makeCtx(nextRange, { signingSecret: secret }));
+      expect(secondFire.workflowData?.[0]?.[0]?.json["from"]).toBe(11);
+    },
+  );
+});

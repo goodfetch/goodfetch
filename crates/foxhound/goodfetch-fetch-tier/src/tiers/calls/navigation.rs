@@ -224,6 +224,8 @@ fn blank(
         body: Bytes::new(),
         unaccepted: None,
         certificate_exception: None,
+        origin: None,
+        forwarded: false,
         text: None,
         pass: None,
     };

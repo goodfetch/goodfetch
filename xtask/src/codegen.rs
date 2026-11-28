@@ -41,6 +41,7 @@
 mod cdp;
 mod counted_work;
 mod deny;
+mod deploy;
 mod deprecated_settings;
 mod digest;
 mod emit;
@@ -364,6 +365,7 @@ impl Plan {
             PROTOCOL_GENERATED,
             special_purpose::OUTPUT_FOLDER,
             executables::COLLIE_FOLDER,
+            deploy::FOXHOUND_FOLDER,
             skills::FOXHOUND_FOLDER,
             cdp::FOLDER,
             rust::FOLDER,
@@ -439,6 +441,7 @@ fn plan(
         names::render(&foxhound_names).into_bytes(),
     );
     files.extend(executables.into_files());
+    files.extend(deploy::files(root)?);
     files.extend(skills::files(root, &catalog, command_lines.as_ref())?);
     let sources = features::Sources {
         root,

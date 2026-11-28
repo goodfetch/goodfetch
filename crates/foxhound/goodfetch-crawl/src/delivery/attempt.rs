@@ -133,7 +133,7 @@ use goodfetch_session_pool::{Effect, PoolKey, PoolSettings, SendsFrom};
 use serde_json::{Map, Value};
 use tokio::sync::{Mutex, oneshot};
 
-use super::document_answer;
+use super::document_answer::{self, Document};
 use super::failure::{AttemptFailure, Why};
 use super::watch::{self, Watch};
 use crate::code_free::CodeFree;
@@ -406,14 +406,22 @@ pub(super) async fn run_hand_over(
     (egress, hops): (&Arc<Policy>, Arc<dyn HopChecks>),
 ) -> Arc<RunHandOver> {
     let site_preferences = SitePreferences::of(settings);
+    let replaying = run
+        .browser
+        .engine
+        .recordings()
+        .is_replaying(run.identity.id());
     // The Run reads robots.txt from the copy its user's runs share in the
     // Politeness file (ADR 0086); a crawl whose Politeness paces nothing
-    // records no start, send or latency in it (ADR 0138).
-    let paces = goodfetch_frontier::paces(settings);
+    // records no start, send or latency in it (ADR 0138). A replaying Run
+    // takes no Politeness permit/delay/backoff and neither reads nor writes
+    // the shared robots.txt copy (ADR 0105).
+    let paces = !replaying && goodfetch_frontier::paces(settings);
     let robots_txt = RobotsTxtCopies::of(&run.identity, &run.own_robots_txt);
-    let shared = if paces
-        || site_preferences.reads_robots_txt(Request::CrawlRequest)
-        || site_preferences.reads_robots_txt(Request::Navigation)
+    let shared = if !replaying
+        && (paces
+            || site_preferences.reads_robots_txt(Request::CrawlRequest)
+            || site_preferences.reads_robots_txt(Request::Navigation))
     {
         share_robots_txt(run, &robots_txt, settings).await
     } else {
@@ -424,10 +432,14 @@ pub(super) async fn run_hand_over(
         keys: DomainKeys::of(settings),
         politeness: shared.clone().filter(|_| paces),
         crawl_delays: shared.map(goodfetch_frontier::CrawlDelays::new),
-        domain_delay: settings
-            .get::<Option<Duration>>(&POLITENESS_DOMAIN_DELAY)
-            .unwrap_or_default(),
-        adaptive_delay: settings.get(&POLITENESS_DOMAIN_ADAPTIVE_DELAY),
+        domain_delay: if replaying {
+            Duration::ZERO
+        } else {
+            settings
+                .get::<Option<Duration>>(&POLITENESS_DOMAIN_DELAY)
+                .unwrap_or_default()
+        },
+        adaptive_delay: !replaying && settings.get(&POLITENESS_DOMAIN_ADAPTIVE_DELAY),
         pace: goodfetch_frontier::Pace::of(settings),
         site_preferences,
         robots_txt,
@@ -548,7 +560,7 @@ pub(super) struct Attempt {
     /// The site's answer to its request's own document, when the engine
     /// fetched it, on any tier: its domain's Politeness reads it whatever
     /// the handler made of the page (the `backoff_classes` rule).
-    pub(super) document: Option<PageResponse>,
+    pub(super) document: Option<Document>,
     /// When its handler request last went out: the moment a handler's
     /// failure measures the time its site asked for against, so the time
     /// the handler and the engine took to report it never counts against
@@ -727,19 +739,17 @@ pub(super) async fn attempt(
 async fn note_unparsable_retry_after(
     run: &RunIdentity,
     hand_over: &HandOver,
-    document: Option<&PageResponse>,
+    document: Option<&Document>,
 ) {
-    let Some(response) = document.filter(|response| response.headers.contains_key("retry-after"))
+    let Some(document) =
+        document.filter(|document| document.response.headers.contains_key("retry-after"))
     else {
         return;
     };
-    let proxied = run
-        .settings()
-        .is_some_and(|settings| super::proxied(settings.resolved()));
-    let asked = document_answer::asked(response, proxied, run.clock().wall());
+    let asked = document_answer::asked(&document.response, document.forwarded, run.clock().wall());
     if let Some((value, RetryAfter::Unparsable)) = asked.retry_after {
         hand_over
-            .unparsable_retry_after(&response.url, response.status, value)
+            .unparsable_retry_after(&document.response.url, document.response.status, value)
             .await;
     }
 }
@@ -856,7 +866,7 @@ struct On<'a> {
     /// The site's answer to the request's own document, as the last run
     /// that fetched it met it, which its domain's Politeness reads (the
     /// `backoff_classes` rule).
-    document: &'a Mutex<Option<PageResponse>>,
+    document: &'a Mutex<Option<Document>>,
     /// When its handler request last went out ([`Attempt::handed_at`]).
     sent_at: &'a Mutex<Option<SystemTime>>,
     /// Whether a Challenge met on a tier short of the browser moved the
@@ -1051,6 +1061,11 @@ impl On<'_> {
         };
         // Its page needs a browser-page place, which it waits for before
         // its Session is drawn, so the draw may open one for it (#2178).
+        self.in_flight.lock().await.session_open_began(
+            self.run,
+            &self.leased.crawl_request.id,
+            &self.leased.waiting.key,
+        );
         let place = self.run.governor.share().admit(WorkKind::BrowserPage).await;
         // The loop answers from memory, at once: the attempt waits for it
         // whatever its lease, so the Session it draws is always settled.
@@ -1066,6 +1081,10 @@ impl On<'_> {
                 place: HeldPlace::holding(place),
             })
             .await;
+        self.in_flight
+            .lock()
+            .await
+            .session_open_ended(self.run, &self.leased.crawl_request.id);
         let Ok(drawn) = drawn else {
             return Answer::failed(AttemptFailure::named(
                 NAVIGATION_FAILED.name,
@@ -1407,7 +1426,10 @@ impl On<'_> {
         // as it drops, so the page never holds the Run's handles past the
         // Run.
         let page_id = served.page_id().clone();
-        *self.document.lock().await = facts.response.clone();
+        *self.document.lock().await = facts.response.clone().map(|response| Document {
+            response,
+            forwarded: facts.forwarded,
+        });
         // Its after-response Hooks see the response before anything judges
         // it; an attempt they end closes its page as `served` drops.
         let after = after_fetch(facts.response.is_some(), navigates);
@@ -1436,6 +1458,7 @@ impl On<'_> {
         {
             return ended;
         }
+        tiers.commit_cached(&page_id).await;
         self.learn(tiers, &page_id, how).await;
         self.in_flight
             .lock()
@@ -1492,13 +1515,32 @@ impl On<'_> {
         match self.found(tiering, page_id, facts, (choice, how)).await {
             Found::Unreadable(call) => {
                 tiers.close(page_id);
-                record_tier(&run.trace, leased, lease, recorded.clone(), None, None).await;
+                record_tier(
+                    &run.trace,
+                    leased,
+                    lease,
+                    recorded.clone(),
+                    None,
+                    None,
+                    facts.origin.clone(),
+                )
+                .await;
                 let message = "The document declares no encoding and is not UTF-8: only the browser reads it.";
                 return Some(Ok(escalated_unhandled(ATTEMPT_ENDED.name, message, call)));
             }
             Found::Blocked(cause, error) => {
                 tiers.close(page_id);
-                record_tier(&run.trace, leased, lease, recorded.clone(), None, None).await;
+                record_tier(
+                    &run.trace,
+                    leased,
+                    lease,
+                    recorded.clone(),
+                    None,
+                    None,
+                    facts.origin.clone(),
+                )
+                .await;
+                record_block(&run.trace, leased, self.session, &cause).await;
                 return Some(match self.on_block(&cause, choice, how) {
                     Action::MoveToBrowser => Ok(escalated_unhandled(
                         BLOCKED,
@@ -1517,8 +1559,15 @@ impl On<'_> {
             recorded.clone(),
             facts.encoding.clone(),
             facts.certificate_exception.clone(),
+            facts.origin.clone(),
         )
         .await;
+        if matches!(
+            facts.origin,
+            Some(goodfetch_protocol::foxhound::provenance::ResponseOrigin::ResponseCache { .. })
+        ) {
+            let _ = self.run.charging.reclassify_request_as_cache_hit().await;
+        }
         match judged(&run.identity, tiering, page_id).await {
             Some(Judged::Passed) | None => None,
             Some(Judged::Failed(error)) => {
@@ -1558,6 +1607,14 @@ impl On<'_> {
             let checks_the_browser = block.checks_the_browser();
             let cause = BlockCause::from(block.cause);
             if checks_the_browser
+                || matches!(
+                    cause,
+                    BlockCause::IpBlock
+                        | BlockCause::RateLimit
+                        | BlockCause::PaymentRequired
+                        | BlockCause::ConsentRequired
+                        | BlockCause::Decoy
+                )
                 || escalation::on_block(&cause, self.met(choice, how)) == Action::Sample
             {
                 return Found::Blocked(cause, error);
@@ -1594,6 +1651,23 @@ impl On<'_> {
             paid: false,
         };
         let tiers = &tiering.tiers;
+        if http.needs_session_open() {
+            self.in_flight.lock().await.session_open_began(
+                run,
+                &leased.crawl_request.id,
+                &leased.waiting.key,
+            );
+            let opened: Result<(), Unserved> = tokio::select! {
+                biased;
+                opened = http.open_session() => opened.map_err(|error| failed(&error).into()),
+                _ = lease.ended() => Err(Answer::LeaseEnded.into()),
+            };
+            self.in_flight
+                .lock()
+                .await
+                .session_open_ended(run, &leased.crawl_request.id);
+            opened?;
+        }
         let fetched = tokio::select! {
             biased;
             document = async {
@@ -1692,6 +1766,68 @@ impl On<'_> {
         self.browser_run(tiers, choice, how, None).await.answer
     }
 
+    /// Address and `mark_robots_txt_ignored` checks run before a browser page
+    /// opens for the attempt: the address check mirrors the HTTP tier, and
+    /// when `site_preferences.respect_robots_txt` is off and
+    /// `site_preferences.mark_robots_txt_ignored` is on, reads the origin's
+    /// robots.txt from the shared copy without obeying it so disallowed
+    /// browser-tier Records carry `robots_txt: "ignored"` (issue 1649).
+    async fn check_browser_start(&self) -> Result<(), Answer> {
+        let (run, leased, lease) = (self.run, self.leased, self.lease);
+        if let Some(http) = self.http {
+            tokio::select! {
+                biased;
+                checked = address_check(&run.identity, http, leased) => checked?,
+                _ = lease.ended() => return Err(Answer::LeaseEnded),
+            }
+        }
+        if self
+            .hand_over
+            .of_run
+            .site_preferences
+            .marks_robots_txt_ignored()
+            && let Ok(url) = goodfetch_frontier::Url::parse(&leased.crawl_request.url)
+        {
+            tokio::select! {
+                biased;
+                judged = self.site_preferences_judged(Request::CrawlRequest, &url) => {
+                    judged?;
+                }
+                _ = lease.ended() => return Err(Answer::LeaseEnded),
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens this attempt's browser Session when it has not opened yet,
+    /// reporting `session` as the domain's waiting reason until it opens
+    /// (spec #600; ADR 0102).
+    async fn ensure_browser_session_open(&self, tiers: &FetchTiers) -> Result<(), Answer> {
+        if tiers
+            .browser_session_open(self.run.identity.id(), self.in_browser)
+            .await
+        {
+            return Ok(());
+        }
+        self.in_flight.lock().await.session_open_began(
+            self.run,
+            &self.leased.crawl_request.id,
+            &self.leased.waiting.key,
+        );
+        let opened = tokio::select! {
+            biased;
+            opened = tiers.open_browser_session(self.run.identity.id(), self.in_browser, self.context) => {
+                opened.map_err(|error| failed(&error))
+            }
+            _ = self.lease.ended() => Err(Answer::LeaseEnded),
+        };
+        self.in_flight
+            .lock()
+            .await
+            .session_open_ended(self.run, &self.leased.crawl_request.id);
+        opened
+    }
+
     /// [`On::browser`], answering also the encoding the browser read the
     /// request's own document in, its `document.characterSet`; its page's
     /// JSON calls are captured into `capture`, when given.
@@ -1711,17 +1847,8 @@ impl On<'_> {
         if let Some(answer) = self.ended_in(&[CrawlHookStage::BeforeRequest]).await {
             return ended(answer);
         }
-        // The address check judges the request's URL before the browser
-        // opens anything, as on the HTTP tier (spec #565).
-        if let Some(http) = self.http {
-            let checked = tokio::select! {
-                biased;
-                checked = address_check(&run.identity, http, leased) => checked,
-                _ = lease.ended() => Err(Answer::LeaseEnded),
-            };
-            if let Err(answer) = checked {
-                return ended(answer);
-            }
+        if let Err(answer) = self.check_browser_start().await {
+            return ended(answer);
         }
         // A sample's `http` run was already sent: its browser run is
         // weighed like any other, so the request counts toward its Label's
@@ -1740,6 +1867,9 @@ impl On<'_> {
             None => Arc::clone(self.hand_over),
         };
         let handed_over = tiers.hand_over(Arc::clone(&hand_over));
+        if let Err(answer) = self.ensure_browser_session_open(tiers).await {
+            return ended(answer);
+        }
         let opened = tokio::select! {
             biased;
             opened = tiers.browser(&hand_over, self.in_browser, &leased.crawl_request, self.context) => {
@@ -1764,7 +1894,14 @@ impl On<'_> {
             forced: choice.forced.clone().filter(|_| how == Chosen::AsChosen),
         };
         let encoding = read_by_browser(tiers, &page_id, navigated.response.as_ref());
-        self.document.lock().await.clone_from(&navigated.response);
+        let forwarded = match &navigated.response {
+            Some(response) => tiers.browser_forwarded(&page_id, response).await,
+            None => false,
+        };
+        *self.document.lock().await = navigated.response.clone().map(|response| Document {
+            response,
+            forwarded,
+        });
         // A document the Session's egress relay reached under an
         // invalid-certificate exception marks its Records (ADR 0042).
         let certificate_exception = match &navigated.response {
@@ -1778,6 +1915,7 @@ impl On<'_> {
             tier_provenance(&browser, how),
             encoding.clone(),
             certificate_exception,
+            None,
         )
         .await;
         self.in_flight
@@ -1943,6 +2081,9 @@ pub(super) fn run_page_check(run: &RunIdentity) -> Option<PageCheck> {
 /// the request `skipped` with `domain_policy`, the policy's refusal and no
 /// failure (spec #565).
 async fn address_check(run: &RunIdentity, http: &HttpTier, leased: &Leased) -> Result<(), Answer> {
+    if http.replaying() {
+        return Ok(());
+    }
     let Ok(url) = goodfetch_frontier::Url::parse(&leased.crawl_request.url) else {
         return Ok(());
     };
@@ -1991,6 +2132,32 @@ fn reached_through_trap(leased: &Leased) -> Option<Answer> {
         .then(|| decoy::reached_through_trap(&leased.crawl_request.url))
 }
 
+/// Records a Block cause classified on a crawl request in the Run's
+/// Provenance log, including blocks that trigger Session retirement and
+/// proxy-tier escalation before the request succeeds on its replacement
+/// Session (ADRs 0021, 0023 and 0035; spec #600).
+async fn record_block(
+    trace: &RunTrace,
+    leased: &Leased,
+    session: &ServingSession,
+    cause: &BlockCause,
+) {
+    if !trace.logs_provenance() {
+        return;
+    }
+    let entry = serde_json::json!({
+        "action": "block",
+        "crawl_request_id": leased.crawl_request.id,
+        "url": leased.crawl_request.url,
+        "cause": cause.as_str(),
+        "session": session.id.0,
+        "proxy_tier": session.proxy_tier.as_str(),
+    });
+    if let Err(error) = trace.provenance(entry).await {
+        tracing::warn!(%error, "a block entry of the Run trace cannot be written");
+    }
+}
+
 /// Records in the Run's Provenance the `tier` of `leased`'s attempt and
 /// how it came there ([`tier_provenance`]; ADR 0023), and the
 /// `encoding` its document was read in (ADR 0119), and notes both on
@@ -2004,6 +2171,7 @@ async fn record_tier(
     tier: TierProvenance,
     encoding: Option<EncodingProvenance>,
     certificate_exception: Option<CertificateExceptionMark>,
+    origin: Option<goodfetch_protocol::foxhound::provenance::ResponseOrigin>,
 ) {
     let encoding = goodfetch_fetch_tier::record_tier(
         trace,
@@ -2011,12 +2179,14 @@ async fn record_tier(
         &leased.crawl_request.label,
         &tier,
         encoding,
+        origin.as_ref(),
     )
     .await;
     lease.fetched(Fetched {
         tier: Some(tier),
         encoding,
         certificate_exception,
+        origin,
         robots_txt: None,
     });
 }

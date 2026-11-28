@@ -73,7 +73,7 @@ use goodfetch_engine::run_state::{RunStateError, RunStateTables, SecretColumn, r
 use goodfetch_engine::runs::{self, RunError, RunKeyError};
 use goodfetch_engine::secrets::Purpose;
 use goodfetch_engine::settings::{
-    RunSettings, SettingsError, Values, check_session_source, get_or_default, setting,
+    RunSettings, SettingsError, Values, check_session_source, setting, value_as,
 };
 use goodfetch_engine::tasks::{TaskOwner, TaskStarter};
 use goodfetch_engine::{CALLER, CallContext, CallError, RunIndex, RunOfCall};
@@ -371,7 +371,29 @@ enum Opener {
     /// Run reopens none of them, the pool opening each again at its next
     /// page. Its egress relay binds the rotation position the pool gave
     /// it, when it gave one.
-    Pool { address_ordinal: Option<u64> },
+    Pool {
+        address_ordinal: Option<u64>,
+        proxy_kind: Option<goodfetch_protocol::page::proxy::ProxyKind>,
+    },
+}
+
+impl Opener {
+    fn proxy_kind(self) -> Option<goodfetch_protocol::page::proxy::ProxyKind> {
+        match self {
+            Self::Pool { proxy_kind, .. } => proxy_kind,
+            Self::Default => None,
+        }
+    }
+
+    fn address_ordinal(self, position: u32) -> u64 {
+        match self {
+            Self::Pool {
+                address_ordinal: Some(ordinal),
+                ..
+            } => ordinal,
+            Self::Default | Self::Pool { .. } => rotation_ordinal(position),
+        }
+    }
 }
 
 /// The Provenance action of a Session held to the policy by interception
@@ -508,6 +530,7 @@ pub(crate) fn interception_run(run: &BrowserRun) -> RunPowers {
         run.keys.secrets().clone(),
         run.governor.clone(),
     )
+    .with_charging(run.charging.clone())
 }
 
 /// The identity and the powers of `run` a Session's egress relay takes
@@ -728,13 +751,13 @@ impl Sessions {
         let fingerprint = fingerprint_of(&run, &settings, &identity, seed, context).await?;
         let borrowed = opened.borrowed();
         let carried = opened.carried();
-        no_local_address_on(&run, source_of(borrowed))?;
+        no_local_address_on(&run, &settings, source_of(borrowed))?;
         let signing = open_signing(&run, identity.signing.as_ref(), context).await?;
         self.reach(&run, context).await?;
         let (position, pool, human_cell) = taken(&mut *self.state.lock().await, &run)?;
         let human_input = human_input_of(&human_cell, &run, &identity, context).await;
         let owner = run.identity.owner().child();
-        let proxy = open_proxy((&run, &owner), &settings, context, position).await?;
+        let proxy = open_proxy((&run, &owner), &settings, context, position, None).await?;
         no_proxy_under(borrowed, proxy.as_deref())?;
         if let Some(saved) = opened.saved_identity() {
             let actual_proxy = proxy.as_deref().map(SessionProxy::binding);
@@ -750,6 +773,7 @@ impl Sessions {
         }
         let relay = open_relay(
             (&run, &owner),
+            &settings,
             proxy.as_ref(),
             borrowed.is_some(),
             &pool,
@@ -779,9 +803,9 @@ impl Sessions {
                 &runs.pool,
                 borrowed,
                 carried,
-                placement(&run, fingerprint.as_ref(), gpc, opened.profile()),
+                placement(&run, &settings, fingerprint.as_ref(), gpc, opened.profile()),
                 egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
-                emulation,
+                emulation.clone(),
                 TaskStarter::clone(&owner),
             );
             let session = session_id(run.identity.id(), position);
@@ -796,6 +820,7 @@ impl Sessions {
                 settings.clone(),
                 resolved_source.source_domains.clone(),
                 Some((&self.approvals, context)),
+                (proxy.as_deref(), fingerprint.as_ref(), &emulation),
             );
             let saved_state = carried.map_or_else(Arc::default, |carried| {
                 Arc::new(Mutex::new(SavedState {
@@ -953,6 +978,7 @@ impl Sessions {
         opener: Opener,
         context: &CallContext,
     ) -> Result<u32, CallError> {
+        let default_settings = Values::default();
         let source = &resolved.opened;
         let borrowed = source.borrowed();
         let carried = source.carried();
@@ -974,15 +1000,15 @@ impl Sessions {
                 emulation.timezone_id = imported.timezone_id.clone();
             }
         }
-        no_local_address_on(run, source_of(borrowed))?;
+        no_local_address_on(run, &default_settings, source_of(borrowed))?;
         let signing = open_signing(run, identity.signing.as_ref(), context).await?;
         let seed = match source.saved_identity() {
             Some(saved) => saved.identity_seed,
             None => IdentitySeed(run.entropy.fork().await.next_u64()),
         };
-        let fingerprint = fingerprint_of(run, &Values::default(), identity, seed, context).await?;
+        let fingerprint = fingerprint_of(run, &default_settings, identity, seed, context).await?;
         let gpc = GpcPlan::of(
-            &Values::default(),
+            &default_settings,
             run.identity.settings().map(RunSettings::resolved),
             None,
             borrowed.is_some(),
@@ -990,7 +1016,14 @@ impl Sessions {
         let (position, pool, human_cell) = taken(&mut *self.state.lock().await, run)?;
         let human_input = human_input_of(&human_cell, run, identity, context).await;
         let owner = run.identity.owner().child();
-        let proxy = open_proxy((run, &owner), &Values::default(), context, position).await?;
+        let proxy = open_proxy(
+            (run, &owner),
+            &default_settings,
+            context,
+            position,
+            opener.proxy_kind(),
+        )
+        .await?;
         no_proxy_under(borrowed, proxy.as_deref())?;
         if let Some(saved) = source.saved_identity() {
             let actual_proxy = proxy.as_deref().map(SessionProxy::binding);
@@ -1006,14 +1039,10 @@ impl Sessions {
         }
         // A pool Session's relay binds the position its pool gave it, which
         // its HTTP requests leave from too (ADR 0044's #682 note).
-        let address_ordinal = match opener {
-            Opener::Pool {
-                address_ordinal: Some(ordinal),
-            } => ordinal,
-            Opener::Default | Opener::Pool { .. } => rotation_ordinal(position),
-        };
+        let address_ordinal = opener.address_ordinal(position);
         let relay = open_relay(
             (run, &owner),
+            &default_settings,
             proxy.as_ref(),
             borrowed.is_some(),
             &pool,
@@ -1021,7 +1050,7 @@ impl Sessions {
             context,
         )
         .await?;
-        let http_credentials = http_credentials_of(run, &Values::default());
+        let http_credentials = http_credentials_of(run, &default_settings);
         let effective_locale = emulation.locale.clone();
         let effective_timezone = emulation
             .timezone_id
@@ -1036,9 +1065,15 @@ impl Sessions {
             &pool,
             borrowed,
             carried,
-            placement(run, fingerprint.as_ref(), gpc, source.profile()),
+            placement(
+                run,
+                &default_settings,
+                fingerprint.as_ref(),
+                gpc,
+                source.profile(),
+            ),
             egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
-            emulation,
+            emulation.clone(),
             TaskStarter::clone(&owner),
         );
         if let Opener::Default = opener {
@@ -1071,6 +1106,7 @@ impl Sessions {
             Values::default(),
             resolved.source_domains.clone(),
             Some((&self.approvals, context)),
+            (proxy.as_deref(), fingerprint.as_ref(), &emulation),
         );
         let saved_state = carried.map_or_else(Arc::default, |carried| {
             Arc::new(Mutex::new(SavedState {
@@ -1266,6 +1302,7 @@ impl Sessions {
                 settings.clone(),
                 None,
                 Some((&self.approvals, context)),
+                (None, None, &SessionEmulation::borrowed()),
             );
             let open = Arc::new(Session {
                 owner,
@@ -1703,6 +1740,21 @@ impl Sessions {
         Box::pin(self.new_page(&session, &Map::new(), &pooled.place, context)).await
     }
 
+    /// Whether the pooled Session `pooled` names in `run_id` has already
+    /// opened its browser context (spec #600; ADR 0102).
+    pub(crate) async fn is_pool_session_open(
+        &self,
+        run_id: &RunId,
+        pooled: &PooledSession,
+    ) -> bool {
+        let state = self.state.lock().await;
+        state
+            .runs
+            .get(run_id)
+            .and_then(|run| run.pooled.get(&pooled.id))
+            .is_some_and(|cell| cell.initialized())
+    }
+
     /// The Session a crawl's Session pool names `pooled` in the live Run
     /// `run_id`, opened as [`Sessions::new_pool_page`] opens it when it has
     /// no browser context yet.
@@ -1726,6 +1778,7 @@ impl Sessions {
         );
         let opener = Opener::Pool {
             address_ordinal: pooled.address_ordinal,
+            proxy_kind: pooled.proxy_kind,
         };
         let position = *cell
             .get_or_try_init(|| {
@@ -2551,6 +2604,7 @@ async fn open_proxy(
     own: &Values,
     context: &CallContext,
     position: u32,
+    proxy_kind: Option<goodfetch_protocol::page::proxy::ProxyKind>,
 ) -> Result<Option<Arc<SessionProxy>>, CallError> {
     let Some(settings) = run.identity.settings() else {
         return match own.keys().next() {
@@ -2592,6 +2646,7 @@ async fn open_proxy(
         session: &session,
         ordinal: u64::from(position),
         currencies: &currencies,
+        proxy_kind,
     };
     Ok(
         SessionProxy::open(&resolved, &proxy_run(run, tasks), &opening)
@@ -2841,26 +2896,6 @@ async fn reopened_session(
     } else {
         crate::access_mode::AccessMode::Standard
     };
-    let (seat, attributes) = match &borrowed {
-        Some(cdp_url) => (
-            pool.borrowed_seat(
-                cdp_url.clone(),
-                egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
-                TaskStarter::clone(&owner),
-            ),
-            BORROWED,
-        ),
-        None => (
-            pool.seat_with_carried(
-                placement(run, fingerprint.as_ref(), gpc, None),
-                egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
-                emulation,
-                carried,
-                TaskStarter::clone(&owner),
-            ),
-            FRESH,
-        ),
-    };
     let reopened_borrowed = borrowed.as_ref().map(|cdp_url| BorrowedTarget {
         cdp_url: cdp_url.clone(),
         running_browser_key: None,
@@ -2876,7 +2911,28 @@ async fn reopened_session(
         settings.clone(),
         None,
         None,
+        (proxy.as_deref(), fingerprint.as_ref(), &emulation),
     );
+    let (seat, attributes) = match &borrowed {
+        Some(cdp_url) => (
+            pool.borrowed_seat(
+                cdp_url.clone(),
+                egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
+                TaskStarter::clone(&owner),
+            ),
+            BORROWED,
+        ),
+        None => (
+            pool.seat_with_carried(
+                placement(run, &settings, fingerprint.as_ref(), gpc, None),
+                egress(proxy.as_ref(), relay.as_ref(), http_credentials.as_ref()),
+                emulation,
+                carried,
+                TaskStarter::clone(&owner),
+            ),
+            FRESH,
+        ),
+    };
     warn_gpc(run, &session, gpc).await;
     Ok(Session {
         owner,
@@ -3720,12 +3776,13 @@ async fn reopened_egress(
     if borrowed.is_some() {
         return (None, None, None);
     }
-    let proxy = match open_proxy((run, tasks), settings, context, position).await {
+    let proxy = match open_proxy((run, tasks), settings, context, position, None).await {
         Ok(proxy) => proxy,
         Err(error) => return (None, None, Some(error)),
     };
     match open_relay(
         (run, tasks),
+        settings,
         proxy.as_ref(),
         false,
         pool,
@@ -3856,19 +3913,25 @@ fn open_seat(
 /// Where a Session of `run` whose pages mask their fingerprint as `fingerprint`
 /// says, and whose Global Privacy Control plan is `gpc`, is placed in its
 /// Run's browser pool (ADRs 0048 and 0129), and the window its browser shows
-/// them in: a dedicated GPC or profile browser is never shared with another Session.
+/// them in: a `stealth` Session's own, and otherwise the one its
+/// `browser.headless` (own over the Run's) asks for. A dedicated GPC or
+/// profile browser is never shared with another Session.
 fn placement(
     run: &BrowserRun,
+    own: &Values,
     fingerprint: Option<&FingerprintPlan>,
     gpc: GpcPlan,
     profile: Option<&crate::profile_directory::ProfileDirectory>,
 ) -> (BrowserPlacement, Window) {
-    let window = match fingerprint {
-        Some(fingerprint) => fingerprint.window(),
-        None => Window::of(get_or_default(
-            run.identity.settings().map(RunSettings::resolved),
+    let window = if let Some(fingerprint) = fingerprint {
+        fingerprint.window()
+    } else {
+        let settings =
+            SessionSettings::new(own, run.identity.settings().map(RunSettings::resolved));
+        Window::of(value_as(
             &BROWSER_HEADLESS,
-        )),
+            settings.scoped(&BROWSER_HEADLESS).0,
+        ))
     };
     let browser_placement = if let Some(profile) = profile {
         BrowserPlacement::OwnProcess {
@@ -3988,26 +4051,53 @@ fn session_interception(
     own_settings: Values,
     source_domains: Option<Arc<SourceDomains>>,
     approvals: Option<(&Approvals, &CallContext)>,
+    (proxy, fingerprint, emulation): (
+        Option<&SessionProxy>,
+        Option<&FingerprintPlan>,
+        &SessionEmulation,
+    ),
 ) -> Arc<SessionInterception> {
-    let lookups =
-        held_browser(borrowed.map(|target| &target.cdp_url), relayed, proxied).map(|browser| {
-            Lookups::new(
-                resolve_of(run.identity.settings().map(RunSettings::resolved)),
-                browser,
-                run.identity.clock(),
-            )
-        });
+    let resolve = resolve_of(run.identity.settings().map(RunSettings::resolved));
+    let replay_script = run
+        .engine
+        .recordings()
+        .replay_init_script(run.identity.id(), &resolve);
+    let lookups = held_browser(borrowed.map(|target| &target.cdp_url), relayed, proxied)
+        .map(|browser| Lookups::new(resolve, browser, run.identity.clock()));
     // Its requests are answered from its Run's sources, as the HTTP tier's
     // are, so an entry either stored serves the other where the key
-    // matches (ADR 0046).
+    // matches (ADR 0046). The partition is built once per Session from its
+    // keeper, proxy exit country, Identity profile language (or locale
+    // override) and device class.
+    let country = proxy.and_then(SessionProxy::country);
+    let language = fingerprint
+        .and_then(FingerprintPlan::language)
+        .or(emulation.locale.as_deref());
+    let device = fingerprint
+        .and_then(FingerprintPlan::device)
+        .or_else(|| emulation.is_mobile.then_some("mobile"));
     let caching = run.identity.settings().and_then(|settings| {
         Caching::of(
-            run.engine.response_source(settings.resolved()),
+            run.engine
+                .response_source_for(run.identity.id(), settings.resolved())
+                .active_effects(run.send_window.active_bodies()),
             CALLER,
             run.identity.id().clone(),
             run.identity.clock(),
         )
-        .map(|caching| caching.of_session(session))
+        .map(|caching| {
+            caching
+                .with_masks(run.keys.secrets().mask().masks().clone())
+                .of_session_partition(
+                    goodfetch_engine::response_cache::Keeper::Session {
+                        run_id: run.identity.id().clone(),
+                        session_id: session.clone(),
+                    },
+                    country,
+                    language,
+                    device,
+                )
+        })
     });
     let approval_ctx = approvals.map(|(approvals, context)| {
         (
@@ -4026,7 +4116,8 @@ fn session_interception(
             own_settings,
         )
         .with_caching(caching)
-        .with_source_domains(source_domains, approval_ctx),
+        .with_source_domains(source_domains, approval_ctx)
+        .with_replay_script(replay_script),
     )
 }
 
@@ -4124,6 +4215,7 @@ fn egress(
 /// failing.
 async fn open_relay(
     (run, tasks): (&Arc<BrowserRun>, &TaskStarter),
+    settings: &Values,
     proxy: Option<&Arc<SessionProxy>>,
     borrowed: bool,
     pool: &Pool,
@@ -4133,7 +4225,7 @@ async fn open_relay(
     if borrowed {
         return Ok(None);
     }
-    let local = match pool.local(address_ordinal).await {
+    let local = match pool.local(settings, address_ordinal).await {
         Ok(local) => local,
         Err(LocalFailure::Unavailable(unavailable)) => return Err(unavailable.into()),
         Err(LocalFailure::Unreadable(error)) => return Err(unavailable(run, &error, context)),
@@ -4154,6 +4246,7 @@ async fn open_relay(
             None if local.is_some() => {
                 return Err(local_address_refused(
                     run,
+                    settings,
                     LocalAddressFailure::ProxyNotRelayed,
                 ));
             }
@@ -4180,34 +4273,46 @@ fn source_of(borrowed: Option<&BorrowedTarget>) -> Source {
 /// browser, a third-party CDP browser or a Browser host's, with
 /// `local_address_unavailable`: an address of this machine is never claimed
 /// for another (ADRs 0044 and 0056).
-fn no_local_address_on(run: &Arc<BrowserRun>, source: Source) -> Result<(), CallError> {
-    if source.launched_here() || local_addresses_of(run).is_none() {
+fn no_local_address_on(
+    run: &Arc<BrowserRun>,
+    own: &Values,
+    source: Source,
+) -> Result<(), CallError> {
+    if source.launched_here() || local_addresses_of(run, own).is_none() {
         return Ok(());
     }
     Err(local_address_refused(
         run,
+        own,
         LocalAddressFailure::NotLaunchedHere,
     ))
 }
 
-/// `local_address_unavailable` for `run`'s `egress.local_addresses`, for
-/// `failure`.
-fn local_address_refused(run: &Arc<BrowserRun>, failure: LocalAddressFailure) -> CallError {
+/// `local_address_unavailable` for `run`'s or `own`'s `egress.local_addresses`,
+/// for `failure`.
+fn local_address_refused(
+    run: &Arc<BrowserRun>,
+    own: &Values,
+    failure: LocalAddressFailure,
+) -> CallError {
     Unavailable {
-        entry: local_addresses_of(run).unwrap_or_default(),
+        entry: local_addresses_of(run, own).unwrap_or_default(),
         failure,
     }
     .into()
 }
 
-/// `run`'s `egress.local_addresses` as its value writes it, when it sets
-/// one: an interface or a prefix as it is, a list as JSON.
-fn local_addresses_of(run: &Arc<BrowserRun>) -> Option<String> {
-    let value = run
-        .identity
-        .settings()?
-        .resolved()
-        .value(&EGRESS_LOCAL_ADDRESSES);
+/// `own`'s `egress.local_addresses`, else `run`'s, as its value writes it,
+/// when set: an interface or a prefix as it is, a list as JSON.
+fn local_addresses_of(run: &Arc<BrowserRun>, own: &Values) -> Option<String> {
+    let value = match own.get(EGRESS_LOCAL_ADDRESSES.name) {
+        Some(value) => value,
+        None => run
+            .identity
+            .settings()?
+            .resolved()
+            .value(&EGRESS_LOCAL_ADDRESSES),
+    };
     match value {
         Value::Null => None,
         Value::String(text) => Some(text.clone()),

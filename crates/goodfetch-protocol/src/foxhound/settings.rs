@@ -9,9 +9,11 @@ use serde_json::{Value, json};
 
 use crate::catalog::{
     Authority, Entries, ProtocolVersion, Setting, SharedType, SharedTypeValue, ValueKind,
+    WeakeningDirection,
 };
 use crate::foxhound::fetch::FETCH_HTTP_FROM;
-use crate::politeness::POLITENESS_SHARING;
+use crate::foxhound::frontier::CRAWL_TRAP_LINKS_AVOID;
+pub use crate::politeness::POLITENESS_WEAKENED;
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
 
@@ -67,27 +69,17 @@ fn max_shortened(value: &Value) -> bool {
     shorter_than(value, 60_000)
 }
 
-/// More than one request in flight on a domain key, ADR 0086's built-in
-/// limit.
+/// More than one request in flight on a domain key (or `null` for unlimited),
+/// ADR 0086's built-in limit.
 fn more_than_one(value: &Value) -> bool {
-    value.as_u64().is_some_and(|concurrency| concurrency > 1)
+    value.is_null() || value.as_u64().is_some_and(|concurrency| concurrency > 1)
 }
 
-/// Less than a second between two starts on a domain key, ADR 0086's
-/// built-in delay.
+/// Less than a second between two starts on a domain key (or `null` for none),
+/// ADR 0086's built-in delay.
 fn under_a_second(value: &Value) -> bool {
-    shorter_than(value, 1_000)
+    value.is_null() || shorter_than(value, 1_000)
 }
-
-/// The Audit log kind of a Politeness or Site-preferences value that
-/// presses a site harder than its built-in default (ADR 0086), which
-/// Foxhound's composition records once per run per key.
-pub const POLITENESS_WEAKENED: SharedTypeValue = SharedTypeValue {
-    shared_type: SharedType::AuditKind,
-    name: "politeness_weakened",
-    description: "A run set a Politeness or Site-preferences value that presses a site harder than its built-in default, or a `site_preferences.robots_txt_user_agent`, once per run per key, with the key, its value, its built-in default and the layer that set it (ADR 0086).",
-    arrived_in: ARRIVED_IN,
-};
 
 /// A Politeness or Site-preferences key whose pressing-harder values
 /// Foxhound's composition records as [`POLITENESS_WEAKENED`], with the
@@ -107,16 +99,12 @@ fn one_second() -> Value {
 }
 
 /// The Politeness and Site-preferences keys whose pressing-harder values
-/// Foxhound's composition records as [`POLITENESS_WEAKENED`] (ADR 0086).
-pub const PRESSING_HARDER: [PressingHarder; 8] = [
+/// Foxhound's composition records as [`POLITENESS_WEAKENED`] (ADR 0086);
+/// `politeness.sharing` is registered by the engine for both Products.
+pub const PRESSING_HARDER: [PressingHarder; 7] = [
     PressingHarder {
         setting: &POLITENESS_DOMAIN_CONCURRENCY,
         built_in: one,
-    },
-    // Anything but `shared` presses harder (ADR 0086), against `shared`.
-    PressingHarder {
-        setting: &POLITENESS_SHARING,
-        built_in: POLITENESS_SHARING.default,
     },
     PressingHarder {
         setting: &POLITENESS_DOMAIN_DELAY,
@@ -237,11 +225,11 @@ pub const DELIVERY_REPORT_GUARANTEE_CLASS: Setting = Setting {
 /// `politeness.domain.concurrency` (ADRs 0053 and 0086).
 pub const POLITENESS_DOMAIN_CONCURRENCY: Setting = Setting {
     name: "politeness.domain.concurrency",
-    description: "How many requests may be in flight at once on one domain key, counted across every run of the user that shares Politeness: a run admits one only while that combined count is below its own value. None by default until the fetch tiers set ADR 0086's default of 1. A value above 1 is listed in the run's result as one that presses a site harder.",
+    description: "How many requests may be in flight at once on one domain key, counted across every run of the user that shares Politeness: a run admits one only while that combined count is below its own value. 1 by default (ADR 0086). A value above 1 (or `null`) is listed in the run's result as one that presses a site harder; a Client acting for a model never sets a value harder than 1 and the layers below.",
     kind: ValueKind::Count,
-    default: null,
+    default: one,
     clearable: true,
-    authority: Authority::Every,
+    authority: Authority::NotWeakenedByModel(WeakeningDirection::Higher),
     weakens: Some(more_than_one),
     fixed_for_run: false,
     unbuilt: None,
@@ -252,14 +240,29 @@ pub const POLITENESS_DOMAIN_CONCURRENCY: Setting = Setting {
 /// `politeness.domain.delay` (ADRs 0053 and 0086).
 pub const POLITENESS_DOMAIN_DELAY: Setting = Setting {
     name: "politeness.domain.delay",
-    description: "How long a run waits after the last request start on a domain key, by any run of the user that shares Politeness, before it starts another there. None by default until the fetch tiers set ADR 0086's default of 1 s. A value below 1 s is listed in the run's result as one that presses a site harder.",
+    description: "How long a run waits after the last request start on a domain key, by any run of the user that shares Politeness, before it starts another there. 1 s by default (ADR 0086); 0 means no delay. A value below 1 s (or `null`) is listed in the run's result as one that presses a site harder; a Client acting for a model never sets a value shorter than 1 s (or `null`) and shorter than the layers below.",
     kind: ValueKind::Duration,
-    default: null,
+    default: one_second,
     clearable: true,
-    authority: Authority::Every,
+    authority: Authority::NotWeakenedByModel(WeakeningDirection::Lower),
     weakens: Some(under_a_second),
     fixed_for_run: false,
     unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `politeness.ip.concurrency` (ADRs 0053 and 0086).
+pub const POLITENESS_IP_CONCURRENCY: Setting = Setting {
+    name: "politeness.ip.concurrency",
+    description: "How many crawl requests may be in flight at once to one resolved IP address, counted across every run of the user that shares Politeness: a run admits one only while that combined count is below its own value. At least 1; none by default, for no per-IP cap.",
+    kind: ValueKind::Count,
+    default: null,
+    clearable: true,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: Some("politeness_ip_concurrency"),
     deprecated: None,
     arrived_in: ARRIVED_IN,
 };
@@ -320,11 +323,11 @@ pub const POLITENESS_DOMAIN_BURST: Setting = Setting {
 /// `politeness.backoff.enabled` (ADRs 0021, 0023 and 0086).
 pub const POLITENESS_BACKOFF_ENABLED: Setting = Setting {
     name: "politeness.backoff.enabled",
-    description: "Whether a domain that answers 429, 502, 503 or 504, or does not answer in time, is backed off, and its `Retry-After` waited out, for every run of the user that shares Politeness. Off, the run ignores both, and it is listed in the run's result.",
+    description: "Whether a domain that answers 429, 502, 503 or 504, or does not answer in time, is backed off, and its `Retry-After` waited out, for every run of the user that shares Politeness. Off, the run ignores both, and it is listed in the run's result; a Client acting for a model never switches it off unless the layers below already do.",
     kind: ValueKind::Boolean,
     default: yes,
     clearable: false,
-    authority: Authority::Every,
+    authority: Authority::NotWeakenedByModel(WeakeningDirection::Equal),
     weakens: Some(switched_off),
     fixed_for_run: false,
     unbuilt: None,
@@ -335,11 +338,11 @@ pub const POLITENESS_BACKOFF_ENABLED: Setting = Setting {
 /// `politeness.backoff.initial` (ADRs 0021, 0086 and 0118).
 pub const POLITENESS_BACKOFF_INITIAL: Setting = Setting {
     name: "politeness.backoff.initial",
-    description: "The shortest wait of a domain's backoff: each wait is drawn at random between it and three times the previous wait (the first between it and three times it), never above `politeness.backoff.max`: 2 s. A shorter value is listed in the run's result.",
+    description: "The shortest wait of a domain's backoff: each wait is drawn at random between it and three times the previous wait (the first between it and three times it), never above `politeness.backoff.max`: 2 s. A shorter value is listed in the run's result; a Client acting for a model never sets a value shorter than 2 s and shorter than the layers below.",
     kind: ValueKind::Duration,
     default: two_seconds,
     clearable: false,
-    authority: Authority::Every,
+    authority: Authority::NotWeakenedByModel(WeakeningDirection::Lower),
     weakens: Some(initial_shortened),
     fixed_for_run: false,
     unbuilt: None,
@@ -350,11 +353,11 @@ pub const POLITENESS_BACKOFF_INITIAL: Setting = Setting {
 /// `politeness.backoff.max` (ADRs 0021, 0086 and 0118).
 pub const POLITENESS_BACKOFF_MAX: Setting = Setting {
     name: "politeness.backoff.max",
-    description: "The longest wait of a domain's backoff: 60 s. A `Retry-After` may hold the domain longer, up to `politeness.retry_after.max`. A shorter value is listed in the run's result.",
+    description: "The longest wait of a domain's backoff: 60 s. A `Retry-After` may hold the domain longer, up to `politeness.retry_after.max`. A shorter value is listed in the run's result; a Client acting for a model never sets a value shorter than 60 s and shorter than the layers below.",
     kind: ValueKind::Duration,
     default: a_minute,
     clearable: false,
-    authority: Authority::Every,
+    authority: Authority::NotWeakenedByModel(WeakeningDirection::Lower),
     weakens: Some(max_shortened),
     fixed_for_run: false,
     unbuilt: None,
@@ -386,11 +389,11 @@ fn set(value: &Value) -> bool {
 /// `site_preferences.robots_txt_user_agent` (ADRs 0086 and 0090).
 pub const SITE_PREFERENCES_ROBOTS_TXT_USER_AGENT: Setting = Setting {
     name: "site_preferences.robots_txt_user_agent",
-    description: "The operator's own robots.txt product token, letters, `_` and `-`: a crawl obeys the robots.txt groups naming it merged with those naming `goodfetch-foxhound`, each matched as a whole token in any case, and the `*` group only when neither has one. None by default. A value is listed in the run's result as one that presses a site harder.",
+    description: "The operator's own robots.txt product token, letters, `_` and `-`: a crawl obeys the robots.txt groups naming it merged with those naming `goodfetch-foxhound`, each matched as a whole token in any case, and the `*` group only when neither has one. None by default. A value is listed in the run's result as one that presses a site harder; a Client acting for a model never sets it.",
     kind: ValueKind::Text,
     default: null,
     clearable: true,
-    authority: Authority::Every,
+    authority: Authority::NotByModel,
     weakens: Some(set),
     fixed_for_run: false,
     unbuilt: None,
@@ -401,11 +404,11 @@ pub const SITE_PREFERENCES_ROBOTS_TXT_USER_AGENT: Setting = Setting {
 /// `site_preferences.respect_robots_txt` (ADRs 0016 and 0086).
 pub const SITE_PREFERENCES_RESPECT_ROBOTS_TXT: Setting = Setting {
     name: "site_preferences.respect_robots_txt",
-    description: "Whether every crawl request, start URLs and sitemap entries included, and every navigation a handler makes, obeys the site's robots.txt (RFC 9309): a request it disallows, or one waiting on a robots.txt that answers 429 or 5xx or no answer, with no earlier copy, until its retries ran out, ends `skipped` with `robots_txt` and its handler never runs. On by default. Off, robots.txt is neither fetched, read nor stored, and no Crawl-delay is recorded from it, unless `site_preferences.mark_robots_txt_ignored` marks the Records taken against it, the AI-use signals read its `Content-Signal` lines, or a sitemap seed names it for its `Sitemap` lines; its rules are then not applied, and it is listed in the run's result as a value that presses a site harder.",
+    description: "Whether every crawl request, start URLs and sitemap entries included, and every navigation a handler makes, obeys the site's robots.txt (RFC 9309): a request it disallows, or one waiting on a robots.txt that answers 429 or 5xx or no answer, with no earlier copy, until its retries ran out, ends `skipped` with `robots_txt` and its handler never runs. On by default. Off, robots.txt is neither fetched, read nor stored, and no Crawl-delay is recorded from it, unless `site_preferences.mark_robots_txt_ignored` marks the Records taken against it, the AI-use signals read its `Content-Signal` lines, or a sitemap seed names it for its `Sitemap` lines; its rules are then not applied, and it is listed in the run's result as a value that presses a site harder; a Client acting for a model never switches it off unless the layers below already do.",
     kind: ValueKind::Boolean,
     default: yes,
     clearable: false,
-    authority: Authority::Every,
+    authority: Authority::NotWeakenedByModel(WeakeningDirection::Equal),
     weakens: Some(switched_off),
     fixed_for_run: false,
     unbuilt: None,
@@ -494,17 +497,18 @@ pub const FETCH_BLOCK_CLASSIFICATION: Setting = Setting {
 pub const FEATURE_SWITCHED_OFF: SharedTypeValue = SharedTypeValue {
     shared_type: SharedType::AuditKind,
     name: "feature_switched_off",
-    description: "A run switched off a per-page feature that is on by default, `provenance.log`, `dataset.records`, `fetch.block_classification` or the browser-fetch of `fetch.http_from` (its value `transport`), once per run per key, with the key, its value, its built-in default and the layer that set it (ADR 0138): no page of the run does that feature's work.",
+    description: "A run switched off a per-page feature that is on by default, `provenance.log`, `dataset.records`, `fetch.block_classification`, `crawl.trap_links.avoid` or the browser-fetch of `fetch.http_from` (its value `transport`), once per run per key, with the key, its value, its built-in default and the layer that set it (ADR 0138): no page of the run does that feature's work.",
     arrived_in: ARRIVED_IN,
 };
 
 /// The per-page features [`FEATURE_SWITCHED_OFF`] records switched off
 /// (ADR 0138).
-pub const SWITCHED_OFF_FEATURES: [&Setting; 4] = [
+pub const SWITCHED_OFF_FEATURES: [&Setting; 5] = [
     &PROVENANCE_LOG,
     &DATASET_RECORDS,
     &FETCH_BLOCK_CLASSIFICATION,
     &FETCH_HTTP_FROM,
+    &CRAWL_TRAP_LINKS_AVOID,
 ];
 
 /// Every entry this module defines.
@@ -525,6 +529,7 @@ pub const ENTRIES: Entries = Entries {
         DELIVERY_REPORT_GUARANTEE_CLASS,
         POLITENESS_DOMAIN_CONCURRENCY,
         POLITENESS_DOMAIN_DELAY,
+        POLITENESS_IP_CONCURRENCY,
         POLITENESS_DOMAIN_ADAPTIVE_DELAY,
         POLITENESS_DOMAIN_RATE,
         POLITENESS_DOMAIN_BURST,
@@ -541,5 +546,5 @@ pub const ENTRIES: Entries = Entries {
         FETCH_BLOCK_CLASSIFICATION,
     ],
     hook_stages: &[],
-    shared_type_values: &[POLITENESS_WEAKENED, FEATURE_SWITCHED_OFF],
+    shared_type_values: &[FEATURE_SWITCHED_OFF],
 };

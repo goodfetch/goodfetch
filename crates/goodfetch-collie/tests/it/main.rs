@@ -26,6 +26,7 @@ fn daemon_client(
 }
 
 mod accounts;
+mod advisories;
 mod ai_work;
 mod attached;
 mod audit;
@@ -103,6 +104,7 @@ mod lending;
 mod live_view;
 mod locator;
 mod log;
+mod mcp;
 mod navigation_egress;
 mod needs_you;
 #[cfg(all(
@@ -134,6 +136,7 @@ mod recipe;
 #[cfg(unix)]
 mod recovery_ladder;
 mod relay_fingerprint;
+mod release_suite;
 #[cfg(any(target_os = "macos", windows))]
 mod renderer_sandbox;
 mod request_kinds;
@@ -154,6 +157,7 @@ mod settings_flags;
 #[cfg(unix)]
 mod shedding;
 mod signing_key;
+mod site_preferences;
 mod skill_examples;
 mod skill_install;
 #[cfg(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu"))]

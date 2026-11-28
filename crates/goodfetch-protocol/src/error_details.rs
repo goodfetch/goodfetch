@@ -101,10 +101,15 @@ impl ErrorDetails for crate::run::ReachedLimit {
     const CODES: &'static [ErrorCode] = &[ErrorCode::LIMIT_REACHED];
 }
 
+impl ErrorDetails for crate::run::UncertainEffect {
+    const CODES: &'static [ErrorCode] = &[ErrorCode::EFFECT_UNCERTAIN];
+}
+
 details! {
     also: [
         crate::run::RunDetails,
         crate::run::ReachedLimit,
+        crate::run::UncertainEffect,
         crate::foxhound::block::BlockedDetails,
     ];
     crate::browser_cache::ArtifactDownloadFailedDetails => ErrorCode::ARTIFACT_DOWNLOAD_FAILED,
@@ -137,6 +142,7 @@ details! {
     crate::egress::LocalAddressUnavailableDetails => ErrorCode::LOCAL_ADDRESS_UNAVAILABLE,
     crate::events::ListenerEventsLostDetails => ErrorCode::LISTENER_EVENTS_LOST,
     crate::executables::ExecutableBlockedBySmartAppControlDetails => ErrorCode::EXECUTABLE_BLOCKED_BY_SMART_APP_CONTROL,
+    crate::foxhound::crawl::CrawlNotImportableDetails => foxhound::CRAWL_NOT_IMPORTABLE,
     crate::foxhound::crawl::HandlerFailedDetails => foxhound::HANDLER_FAILED,
     crate::foxhound::crawl::LabelUnknownDetails => foxhound::LABEL_UNKNOWN,
     crate::foxhound::crawl::ResponseUnavailableDetails => foxhound::RESPONSE_UNAVAILABLE,
@@ -154,9 +160,11 @@ details! {
     crate::foxhound::hook::HookIneffectiveDetails => foxhound::HOOK_INEFFECTIVE,
     crate::foxhound::hook::HookUndeclaredDetails => foxhound::HOOK_UNDECLARED,
     crate::foxhound::hook::HookUnknownDetails => foxhound::HOOK_UNKNOWN,
+    crate::foxhound::sink::SinkGuaranteeUnmetDetails => foxhound::SINK_GUARANTEE_UNMET,
     crate::foxhound::sql_tab::QueryInvalidDetails => foxhound::QUERY_INVALID,
     crate::foxhound::sql_tab::QueryMemoryExceededDetails => foxhound::QUERY_MEMORY_EXCEEDED,
     crate::governor::PageMemoryExceededDetails => ErrorCode::PAGE_MEMORY_EXCEEDED,
+    crate::hook::HeaderForbiddenDetails => ErrorCode::HEADER_FORBIDDEN,
     crate::hook::HookFailedDetails => ErrorCode::HOOK_FAILED,
     crate::hostile_input::HeaderValueInvalidDetails => ErrorCode::HEADER_VALUE_INVALID,
     crate::hostile_input::PathUnsafeDetails => ErrorCode::PATH_UNSAFE,

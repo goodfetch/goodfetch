@@ -254,12 +254,12 @@ pub use proving_ground::{
     path_of, serve_arguments,
 };
 pub use proving_ground_format::{
-    ArticleAnswer, ArticleAnswers, ArticleLink, FixtureAddresses, OWN_TARGETS, Observations,
-    ObservedRequest, OracleSubmission, ProxyCredentials, ROUTES, ReceivedRequests, RequestTiming,
-    Routes, ServeLine, ToolStatus,
+    ArticleAnswer, ArticleAnswers, ArticleLink, ChainAccounts, FixtureAddresses, OWN_TARGETS,
+    Observations, ObservedRequest, OracleSubmission, ProxyCredentials, ROUTES, ReceivedRequests,
+    RequestTiming, Routes, ServeLine, ToolStatus,
 };
 pub use proxy_in_front::proxy_in_front;
-pub use pty::{Pty, PtyError, PtyOutput, PtyRun, pty};
+pub use pty::{Pty, PtyError, PtyOutput, PtyRun, pty, run_command_in_pty};
 pub use raw_calls::raw_call_lines;
 pub use recordings::{
     ExchangeName, ModelRecording, Payload, RecordedExchange, RecordedRequest, RecordedResponse,

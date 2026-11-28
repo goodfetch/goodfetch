@@ -70,6 +70,14 @@ fn file_formats() -> serde_json::Value {
         stored_format("plugin-protocol", "transcript", "lower_minor", "Message"),
         stored_format("plugin-manifest", "json", "default", "PluginManifest"),
         stored_format("notification-payload", "json", "frozen_major", "NotificationPayload"),
+        {
+            "name": "warc",
+            "version": "0.1",
+            "storage": "warc",
+            "rule": "default",
+            "hello_from": [],
+            "schema": true,
+        },
         stored_format("published-catalog", "json", "default", "PublishedCatalog"),
     ])
 }
@@ -339,6 +347,7 @@ fn the_bundle_holds_each_commands_json_output() {
             "daemon.uninstall": { "$ref": "#/$defs/DaemonUninstallOutput" },
             "doctor": { "$ref": "#/$defs/DoctorReport" },
             "init": { "$ref": "#/$defs/InitResult" },
+            "init.deploy": { "$ref": "#/$defs/InitDeployResult" },
             "recipe.digest": { "$ref": "#/$defs/RecipeDigestOutput" },
             "runs.reindex": { "$ref": "#/$defs/RunsReindexOutput" },
             "skill.install": { "$ref": "#/$defs/SkillsInstalled" },
@@ -526,7 +535,7 @@ fn every_requests_params_may_hold_its_trace_context_and_raw_mark_in_meta() {
         .keys()
         .collect();
     keys.sort();
-    assert_eq!(keys, ["raw", "traceparent", "tracestate"]);
+    assert_eq!(keys, ["form", "raw", "traceparent", "tracestate"]);
     assert_eq!(request_meta.get("required"), None);
 }
 
@@ -618,4 +627,46 @@ fn the_catalog_lists_a_crawls_parts_of_run_progress_which_only_foxhound_reaches(
         assert!(collie["$defs"].get(name).is_none(), "Collie reaches {name}");
     }
     assert_eq!(collie["kind_parts"], json!([]));
+}
+
+/// The `"x-goodfetch-personal"` keyword is accepted in JSON Schema Draft
+/// 2020-12 and by the schema bundle / codegen annotation walkers, and both
+/// Products carry `personal_data_notice` in `audit_kind` and
+/// `run_warning_code` (ADR 0016; ticket 673).
+///
+/// Covers: story:4-78
+#[test]
+fn the_bundle_and_codegen_accept_the_personal_data_keyword() {
+    let emitted = emit();
+    for product in [Product::Collie, Product::Foxhound] {
+        let projected = project(&emitted.catalog, &emitted.bundle, product).unwrap();
+        let has = |shared_type: &str, name: &str| {
+            projected["shared_type_values"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["type"] == shared_type && entry["name"] == name)
+        };
+        assert!(has("audit_kind", "personal_data_notice"));
+        assert!(has("run_warning_code", "personal_data_notice"));
+    }
+
+    let annotated = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "required": ["email"],
+        "properties": {
+            "email": {
+                "type": "string",
+                "x-goodfetch-personal": true
+            }
+        }
+    });
+    let validator = jsonschema::validator_for(&annotated).unwrap();
+    assert!(validator.is_valid(&json!({ "email": "ada@example.test" })));
+    assert!(!validator.is_valid(&json!({ "email": 42 })));
+    assert_eq!(
+        goodfetch_protocol::site_preferences::personal_fields(&annotated),
+        vec!["email"]
+    );
 }

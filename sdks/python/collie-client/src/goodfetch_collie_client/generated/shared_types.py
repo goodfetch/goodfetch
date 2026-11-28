@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Literal, TypeAlias
 
-AuditKind: TypeAlias = Literal["audit_log_anchor", "audit_log_pruned", "cdp_session_attached", "certificate_any_used", "certificate_change_accepted", "certificate_exceptions_used", "certificate_pin_forgotten", "certificate_pinned", "consent_domain_allowed", "consent_wall_accepted", "effect_reconciled", "endpoint_authentication_failed", "endpoint_refusals_folded", "exposed_daemon_set_up", "fingerprint_method_chosen", "human_pause_ended", "lent_page_attached", "login_borrowed", "login_imported", "operator_policy_written", "pressing_harder_value_set", "private_addresses_allowed", "raw_cdp_attached", "refetch_domain_removed", "run_rolled_back", "saved_identity_deleted", "saved_identity_exported", "saved_identity_reused", "saved_identity_saved", "secret_reference_used", "security_switch_turned_off", "session_exported", "session_imported", "tls_terminated_upstream", "user_configuration_written", "wall_allowance_used", "wall_domain_denied"] | str
+AuditKind: TypeAlias = Literal["audit_log_anchor", "audit_log_pruned", "cdp_session_attached", "certificate_any_used", "certificate_change_accepted", "certificate_exceptions_used", "certificate_pin_forgotten", "certificate_pinned", "consent_domain_allowed", "consent_wall_accepted", "effect_reconciled", "endpoint_authentication_failed", "endpoint_refusals_folded", "exposed_daemon_set_up", "fingerprint_method_chosen", "human_pause_ended", "lent_page_attached", "login_borrowed", "login_imported", "operator_policy_written", "personal_data_notice", "politeness_weakened", "pressing_harder_value_set", "private_addresses_allowed", "raw_cdp_attached", "refetch_domain_removed", "run_rolled_back", "saved_identity_deleted", "saved_identity_exported", "saved_identity_reused", "saved_identity_saved", "secret_reference_used", "security_switch_turned_off", "session_exported", "session_imported", "tls_terminated_upstream", "user_configuration_written", "wall_allowance_used", "wall_domain_denied"] | str
 """A `audit_kind`, a type both Products share (ADR 0095).
 
 Collie's values below; a value this package does not know is kept as
@@ -33,6 +33,8 @@ received (ADR 0079).
 - `login_borrowed`: A browser login was borrowed (`running_browser`, `cdp_url`, or `client_browser`) for a Session (ADR 0056).
 - `login_imported`: A login was imported from a Session source (`state_file`, `cookie_header`, `installed_browser`, or `profile_directory`) into a Session (ADR 0056).
 - `operator_policy_written`: A person wrote the Operator policy through `config.policy_write`, with its digest before and after and each key's values before and after.
+- `personal_data_notice`: A Run's schema marked one or more fields as personal (`"x-goodfetch-personal": true`): the advisory personal-data notice was shown once for the Run, naming the fields, without blocking it (ADR 0016).
+- `politeness_weakened`: A run set a Politeness or Site-preferences value that presses a site harder than its built-in default, or a `site_preferences.robots_txt_user_agent`, once per run per key, with the key, its value, its built-in default and the layer that set it (ADR 0086).
 - `pressing_harder_value_set`: A run set a value that presses a site harder than its default, with the setting and its value (ADR 0086).
 - `private_addresses_allowed`: A run allowed private addresses through `egress.private_ranges`, with the ranges it listed.
 - `raw_cdp_attached`: A raw CDP client attached to a Session's browser.
@@ -90,6 +92,19 @@ received (ADR 0079).
 - `token`: Every run a Connection holding a named token starts.
 """
 
+MCPProfile: TypeAlias = Literal["agent", "browser", "code", "full", "run"] | str
+"""A `mcp_profile`, a type both Products share (ADR 0095).
+
+Collie's values below; a value this package does not know is kept as
+received (ADR 0079).
+
+- `agent`: The `browser` MCP profile plus `page_agent`.
+- `browser`: Collie's default MCP profile: Run lifecycle, Session and page opening/closing, navigation and reading, locator actions, and Saved identity listing.
+- `code`: Code mode (`code_mode_run`) and product documentation resources, with no per-operation tools.
+- `full`: Every agent-surface operation of the Product, excluding person-only and granting operations.
+- `run`: Runs, Run reports, `recipe_start`, `catalog_run_start`, `schedule_*`, `usage_*`, and Run index reads, with no page tools.
+"""
+
 NeedsYouKind: TypeAlias = Literal["approval_requested", "certificate_changed", "consent_wall", "run_stopped_by_limit", "run_stopped_by_storage", "storage_level", "wall_refetch_stopped"] | str
 """A `needs_you_kind`, a type both Products share (ADR 0095).
 
@@ -131,7 +146,7 @@ received (ADR 0079).
 - `verdict_rejected`: A Run's success check rejected its result.
 """
 
-RunWarningCode: TypeAlias = Literal["baseline_unavailable", "block_resources_visible", "browser_build_firefox", "browser_build_outdated", "browser_build_plugin", "browser_build_third_party", "clean_up_rules_fallback", "clean_up_rules_stale", "cpu_throttled", "device_bound_session_excluded", "device_bound_session_probe_unavailable", "engine_panicked", "file_write_failed", "filter_vendor_flagged", "fingerprint_basic", "fingerprint_basic_fallback", "fingerprint_js_injection", "fingerprint_none", "gpc_forced", "human_input_fallback", "imported_identity_family_differs", "path_not_writable", "plugin_figures", "plugin_quantity_above_maximum", "politeness_store_degraded", "proxy_exit_may_change", "stealth_runtime_allowed", "storage_low"] | str
+RunWarningCode: TypeAlias = Literal["baseline_unavailable", "block_resources_visible", "browser_build_firefox", "browser_build_outdated", "browser_build_plugin", "browser_build_third_party", "clean_up_rules_fallback", "clean_up_rules_stale", "cpu_throttled", "device_bound_session_excluded", "device_bound_session_probe_unavailable", "engine_panicked", "file_write_failed", "filter_vendor_flagged", "fingerprint_basic", "fingerprint_basic_fallback", "fingerprint_js_injection", "fingerprint_none", "gpc_forced", "human_input_fallback", "imported_identity_family_differs", "path_not_writable", "personal_data_notice", "plugin_figures", "plugin_quantity_above_maximum", "politeness_store_degraded", "proxy_exit_may_change", "stealth_runtime_allowed", "storage_low"] | str
 """A `run_warning_code`, a type both Products share (ADR 0095).
 
 Collie's values below; a value this package does not know is kept as
@@ -159,6 +174,7 @@ received (ADR 0079).
 - `human_input_fallback`: A Session's human input fell back to plain input.
 - `imported_identity_family_differs`: The running browser is not of the family that minted the imported cookies, so the Session presents a different browser identity (ADR 0056).
 - `path_not_writable`: A file the Run writes at its end could not be written at its path.
+- `personal_data_notice`: A schema of the Run marked one or more fields as personal (`"x-goodfetch-personal": true`): the advisory personal-data notice was shown once, naming the fields, without blocking the Run (ADR 0016).
 - `plugin_figures`: Usage figures come from a Plugin.
 - `plugin_quantity_above_maximum`: A Plugin reported a quantity above its declared maximum, recorded in full.
 - `politeness_store_degraded`: The Politeness store was unreachable, and the Run took a degraded share.
@@ -167,13 +183,14 @@ received (ADR 0079).
 - `storage_low`: The Run met the `low` storage level: the folder, its free space and what was shed.
 """
 
-UsageKind: TypeAlias = Literal["browser_time", "model_calls", "model_tokens", "page_crashes", "paid_solves", "plugin_calls", "plugin_time", "proxy_bytes", "requests", "sample_echoes"] | str
+UsageKind: TypeAlias = Literal["browser_time", "cache_hits", "model_calls", "model_tokens", "page_crashes", "paid_solves", "plugin_calls", "plugin_time", "proxy_bytes", "requests", "sample_echoes"] | str
 """A `usage_kind`, a type both Products share (ADR 0095).
 
 Collie's values below; a value this package does not know is kept as
 received (ADR 0079).
 
 - `browser_time`: The time a run held a browser, in milliseconds (ADR 0101).
+- `cache_hits`: Requests answered from the Response cache, counted apart from requests (ADR 0046).
 - `model_calls`: Model calls a run made, retries and Repairs included (ADR 0101).
 - `model_tokens`: Model tokens a run used, input and output (ADR 0101).
 - `page_crashes`: Crashes of a run: one per renderer that crashed, and one per browser process that crashed, however many pages it held (ADR 0040). A crash racing the page's close does not count.

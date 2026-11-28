@@ -583,6 +583,7 @@ fn inject_meta(span: &tracing::Span, params: &mut Value) {
             traceparent,
             tracestate,
             raw,
+            form: None,
         };
         members.insert(
             META.to_owned(),

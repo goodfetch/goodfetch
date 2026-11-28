@@ -1700,6 +1700,7 @@ dependencies = [
  "serde_json",
  "serde_json_canonicalizer",
  "sha2 0.10.9",
+ "socket2",
  "sqlite-plugin",
  "subtle",
  "tempfile",
@@ -1860,6 +1861,7 @@ name = "goodfetch-saved-file"
 version = "0.0.0"
 dependencies = [
  "goodfetch-workspace-hack",
+ "icu_normalizer",
  "windows-sys 0.61.2",
 ]
 
@@ -1890,6 +1892,7 @@ dependencies = [
  "memchr",
  "minimal-lexical",
  "nom 7.1.3",
+ "once_cell",
  "percent-encoding",
  "phf_shared 0.11.3",
  "postcard",

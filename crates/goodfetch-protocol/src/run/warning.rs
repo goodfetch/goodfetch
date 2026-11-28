@@ -73,6 +73,8 @@ pub const DEVICE_BOUND_SESSION_EXCLUDED: &str = "device_bound_session_excluded";
 /// The source browser did not support `Network.enableDeviceBoundSessions`, so
 /// device-bound sessions could not be checked during import (ADR 0056).
 pub const DEVICE_BOUND_SESSION_PROBE_UNAVAILABLE: &str = "device_bound_session_probe_unavailable";
+/// A schema of the Run marked one or more fields as personal (ADR 0016).
+pub const PERSONAL_DATA_NOTICE: &str = "personal_data_notice";
 
 const fn warning(name: &'static str, description: &'static str) -> SharedTypeValue {
     SharedTypeValue {
@@ -85,7 +87,7 @@ const fn warning(name: &'static str, description: &'static str) -> SharedTypeVal
 
 /// The warning codes both Products hand over to a Run's report (ADR
 /// 0102); Foxhound adds its own.
-pub const WARNING_CODES: [SharedTypeValue; 28] = [
+pub const WARNING_CODES: [SharedTypeValue; 29] = [
     warning(FINGERPRINT_NONE, "A Session ran with no fingerprint."),
     warning(
         FINGERPRINT_JS_INJECTION,
@@ -182,5 +184,9 @@ pub const WARNING_CODES: [SharedTypeValue; 28] = [
     warning(
         DEVICE_BOUND_SESSION_PROBE_UNAVAILABLE,
         "The source browser did not support Network.enableDeviceBoundSessions, so device-bound sessions could not be checked during import (ADR 0056).",
+    ),
+    warning(
+        PERSONAL_DATA_NOTICE,
+        "A schema of the Run marked one or more fields as personal (`\"x-goodfetch-personal\": true`): the advisory personal-data notice was shown once, naming the fields, without blocking the Run (ADR 0016).",
     ),
 ];

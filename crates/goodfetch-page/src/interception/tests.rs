@@ -52,6 +52,8 @@ fn state_of(session: &SessionInterception, failure: Option<LeftFailure>) -> Page
             },
             signing: None,
             send_gpc_header: false,
+            caching: None,
+            trace: None,
         },
         pending: Arc::clone(&session.pending),
         navigation: PendingNavigation::default(),
@@ -62,10 +64,14 @@ fn state_of(session: &SessionInterception, failure: Option<LeftFailure>) -> Page
         lists_version: None,
         scriptlets: None,
         retrying: AtomicBool::new(false),
+        navigation_cache_hit: AtomicBool::new(false),
         lists_blocked: std::sync::atomic::AtomicU64::new(0),
         learned: Arc::new(Learned::default()),
         on_document: None,
+        discovery: Mutex::new(None),
         caching: None,
+        pending_cache: Mutex::new(None),
+        set_cookie_headers: Mutex::new(std::collections::BTreeMap::new()),
         blocks: Arc::new(crate::blocks::NoBlocks),
     }
 }

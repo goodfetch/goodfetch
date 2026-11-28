@@ -19,7 +19,7 @@ use super::failure::{ProviderAnswer, ProviderFailure, Unrecognized};
 use super::{Offer, ProxyProvider, Sticky, account, hosted, sticky_session};
 
 /// The adapter's name, as `proxy.provider` takes it.
-pub(crate) const NAME: &str = "bright_data";
+pub(super) const NAME: &str = "bright_data";
 
 /// Bright Data's super proxy.
 const PUBLIC: &str = "http://brd.superproxy.io:33335";
@@ -28,7 +28,7 @@ const PUBLIC: &str = "http://brd.superproxy.io:33335";
 const LONGEST: Duration = Duration::from_mins(5);
 
 /// The `bright_data` adapter of one account.
-pub(crate) struct BrightData {
+pub(super) struct BrightData {
     offer: Offer,
     customer: String,
     zones: BTreeMap<ProxyKind, String>,
@@ -40,7 +40,7 @@ impl BrightData {
     /// # Errors
     ///
     /// What is missing, for `setting_invalid`.
-    pub(crate) fn new(configuration: &ProxyProviderConfiguration) -> Result<Self, String> {
+    pub(super) fn new(configuration: &ProxyProviderConfiguration) -> Result<Self, String> {
         let customer = account(configuration, NAME, "the account's customer ID")?;
         let kinds = [
             ProxyKind::Residential,
@@ -94,7 +94,7 @@ impl ProxyProvider for BrightData {
 /// error code from `x-brd-err-code`, or else from the first field of its
 /// `Proxy-Status` member's `details` (RFC 9209), which Bright Data says
 /// replaces the `x-brd-*` headers during 2026 (the deep review's 599-9).
-pub(crate) fn failure(answer: &ProviderAnswer) -> ProviderFailure {
+pub(super) fn failure(answer: &ProviderAnswer) -> ProviderFailure {
     let code = answer
         .header("x-brd-err-code")
         .map(str::to_owned)

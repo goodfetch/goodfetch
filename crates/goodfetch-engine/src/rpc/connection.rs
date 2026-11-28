@@ -73,7 +73,7 @@ use goodfetch_protocol::events::{CREDIT, CreditParams};
 use goodfetch_protocol::foxhound_names;
 use goodfetch_protocol::jsonrpc::{ErrorObject, ProtocolFailure, RequestId, TraceContext};
 use goodfetch_protocol::live_view::ENABLED as LIVE_VIEW_ENABLED;
-use goodfetch_protocol::settings::{RunOrigin, SettingLimit};
+use goodfetch_protocol::settings::SettingLimit;
 use serde_json::{Map, Value};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{mpsc, oneshot};
@@ -775,6 +775,7 @@ async fn serve_carried(
             () = stop_logging.cancelled() => {}
         }
     });
+    let runs = runs.for_client(client.clone());
     let (connection, state) = open_context(
         &dispatch, client, runs, events, engine, daemon, &access, log,
     );
@@ -1527,7 +1528,7 @@ impl Session<'_> {
                 project: None,
                 recipe: None,
                 settings: own.clone(),
-                origin: Some(RunOrigin::Settings),
+                origin: Some(crate::run::run_origin(surface)),
                 registered: registered.clone(),
                 acting_for_model: surface.acts_for_model(),
                 exposed: self.connection.exposed,
@@ -1716,7 +1717,7 @@ impl Session<'_> {
         );
         let (outgoing, completed) = (self.outgoing.clone(), self.completed.clone());
         let closing = self.closing.clone().filter(|_| operation.cancellable);
-        let form = self.form();
+        let form = preamble.form.unwrap_or_else(|| self.form());
         // Each call keeps its own task (the audit's E1-4, kept by #1898):
         // the Connection goes on reading while a handler waits, a
         // `$/cancel` reaches the call at once, and [`MAX_IN_FLIGHT`] caps
@@ -2175,7 +2176,7 @@ async fn http_connection_context(
     };
     let connection = Arc::new(ConnectionContext {
         identity: Arc::clone(&context.dispatch.identity),
-        client,
+        client: client.clone(),
         surface: OnceLock::from(accepted.surface),
         principal: OnceLock::from(Principal::of(carriage)),
         form: OnceLock::from(form),
@@ -2184,7 +2185,7 @@ async fn http_connection_context(
         registered: OnceLock::from(Map::new()),
         drivers: Arc::clone(&context.dispatch.drivers),
         attempt_stagings: Arc::clone(&context.dispatch.attempt_stagings),
-        runs: context.runs.clone(),
+        runs: context.runs.for_client(client),
         events: context.events.clone(),
         engine: context.engine.clone(),
         daemon: Some(Arc::clone(&context.daemon)),

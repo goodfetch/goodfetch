@@ -6,21 +6,21 @@ use goodfetch_protocol::page::identity::{
     IdentityImportParams, IdentityListParams, SavedIdentityInfo,
 };
 
-use super::{Call, ClientConnection};
+use super::{BlockingRuntime, Call, ClientConnection};
 
 impl ClientConnection {
     /// The Connection's Saved identities, as
     /// [`crate::ClientConnection::identities`]'s, reached without I/O.
     #[must_use]
     pub fn identities(&self) -> Identities {
-        Identities(self.0.identities(), self.0.clone())
+        Identities(self.0.identities(), self.0.core().runtime())
     }
 }
 
 /// A Connection's Saved identities, whose calls block: the twin of
 /// [`crate::Identities`]. Cloning it is cheap.
 #[derive(Clone, Debug)]
-pub struct Identities(crate::Identities, crate::ClientConnection);
+pub struct Identities(crate::Identities, BlockingRuntime);
 
 impl Identities {
     /// Lists every non-expired Saved identity in this Product major's store,
@@ -28,7 +28,7 @@ impl Identities {
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn list(&self) -> Call<Vec<SavedIdentityInfo>, IdentityListParams> {
-        Call::new(self.0.list(), &self.1)
+        Call::new(self.0.list(), self.1.clone())
     }
 
     /// Imports cookies and storage from a Session source (`state_file`,
@@ -42,7 +42,7 @@ impl Identities {
         &self,
         params: IdentityImportParams,
     ) -> Call<SavedIdentityInfo, IdentityImportParams> {
-        Call::new(self.0.import(params), &self.1)
+        Call::new(self.0.import(params), self.1.clone())
     }
 
     /// Deletes the named Saved identity from this Product major's encrypted
@@ -51,7 +51,7 @@ impl Identities {
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     pub fn delete(&self, name: &str) -> Call<IdentityDeleted, IdentityDeleteParams> {
-        Call::new(self.0.delete(name), &self.1)
+        Call::new(self.0.delete(name), self.1.clone())
     }
 
     /// Exports the named Saved identity as an `age`-encrypted `session-export`
@@ -65,6 +65,6 @@ impl Identities {
         &self,
         params: IdentityExportParams,
     ) -> Call<IdentityExported, IdentityExportParams> {
-        Call::new(self.0.export(params), &self.1)
+        Call::new(self.0.export(params), self.1.clone())
     }
 }

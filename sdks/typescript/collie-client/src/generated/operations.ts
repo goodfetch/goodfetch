@@ -2,7 +2,7 @@
 
 import type { CallOptions, Caller } from "../caller.ts";
 import { type EntryMarkers, warnDeprecated, warnExperimental } from "../markers.ts";
-import type { Acted, AddCookiesParams, AddInitScriptParams, AuditExportParams, AuditExported, AuditVerified, AuditVerifyParams, BodyHandle, BorrowEnded, CacheClearParams, CacheCleared, CacheStats, CacheStatsParams, CacheVerified, CacheVerifyParams, CatalogRunStartParams, CdpEndpointCloseParams, CdpEndpointClosed, CdpEndpointOpened, CdpSessionAnswer, CdpSessionCloseParams, CdpSessionClosed, CdpSessionOnEnded, CdpSessionOnParams, CdpSessionOpened, CdpSessionSendParams, CertsListParams, CertsListed, Checkpoint, ClearCookiesParams, ClickParams, ConfigExplainParams, Counted, DaemonHealth, DaemonParams, DaemonState, DaemonStopping, DialogAcceptParams, DialogAnswered, DialogDismissParams, DialogsEnded, DownloadSaveAsParams, DownloadSaved, EffectCloseParams, EffectClosed, EffectOpenParams, EffectOpened, EngineInfo, EngineInfoParams, EvaluateParams, Evaluated, EventsSubscribeParams, FillParams, FormatsParams, GotoParams, HumanPauseResult, IdentityDeleteParams, IdentityDeleted, IdentityExportParams, IdentityExported, IdentityImportParams, IdentityList, IdentityListParams, IdentitySaved, InitScriptEnded, KeyValueStoreBytesValue, KeyValueStoreDeleted, KeyValueStoreKeyParams, KeyValueStoreKeysEnded, KeyValueStoreKeysParams, KeyValueStoreSet, KeyValueStoreSetBytesParams, KeyValueStoreSetParams, KeyValueStoreValue, KeyboardInsertTextParams, KeyboardKeyParams, KeyboardPressParams, KeyboardTypeParams, LimitUsage, LocatorEvaluateAllParams, LocatorScrollCollectParams, LocatorWaitForFunctionParams, LocatorWaitForParams, LogLevelSet, MouseButtonParams, MouseClickParams, MouseDblclickParams, MouseMoveParams, MouseWheelParams, Navigated, NeedsYouDismissParams, NeedsYouDismissed, NeedsYouList, NeedsYouListParams, NewPageParams, NewSessionPageParams, NewSessionParams, PageBodyParams, PageBodyRead, PageCloseParams, PageClosed, PageExchange, PageFormats, PageLendParams, PageNewCdpSessionParams, PageOnDialogParams, PageOnEnded, PageOnParams, PageOpened, PageParams, PagePauseParams, PageRead, PageReadParams, PageRequest, PageRequestParams, PageResponse, PageRouteParams, PageStorageParams, PageStorageResult, PressParams, Reached, RecipeStartParams, ResponseBodyParams, RouteAbortParams, RouteAnswered, RouteEnded, RouteFetched, RouteFulfillParams, RouteOverridesParams, RunAbortParams, RunBorrowParams, RunCheckpointParams, RunDiscarded, RunFinishParams, RunList, RunListParams, RunMigrateParams, RunParams, RunProgress, RunProgressParams, RunReport, RunResumeParams, RunSetProgressMessageParams, RunStartParams, RunStarted, RunStartedAs, RunStopParams, RunUsage, SampleEchoParams, SampleEchoResult, SaveIdentityParams, SavedIdentityInfo, ScheduleCreateParams, ScheduleCreated, ScheduleDeleted, ScheduleGetParams, ScheduleInfo, ScheduleList, ScheduleListParams, ScheduleParams, SchedulePreview, SchedulePreviewParams, ScrollCollected, SessionClosed, SessionCookiesChanged, SessionCookiesParams, SessionCookiesResult, SessionLoginEnded, SessionOnEnded, SessionOnLoginParams, SessionOnParams, SessionOpened, SessionPages, SessionParams, SessionRouteParams, SetLogLevelParams, SettingsExplanation, SigningKeyCreateParams, SigningKeyCreated, SigningKeyDirectory, SigningKeyDirectoryParams, SubscriptionEnded, TouchscreenTapParams, UsageListParams, UsageListResult, UsageSetParams, WaitForCountParams, WaitForExchangeParams, WaitForFunctionParams, WaitForLoadStateParams, WaitForRequestFinishedParams, WaitForUrlParams } from "./types.ts";
+import type { Acted, AddCookiesParams, AddInitScriptParams, AuditExportParams, AuditExported, AuditVerified, AuditVerifyParams, BodyHandle, BorrowEnded, CacheClearParams, CacheCleared, CacheStats, CacheStatsParams, CacheVerified, CacheVerifyParams, CatalogRunStartParams, CdpEndpointCloseParams, CdpEndpointClosed, CdpEndpointOpened, CdpSessionAnswer, CdpSessionCloseParams, CdpSessionClosed, CdpSessionOnEnded, CdpSessionOnParams, CdpSessionOpened, CdpSessionSendParams, CertsListParams, CertsListed, Checkpoint, CheckpointSaveAsParams, CheckpointSaved, CheckpointStreamParams, CheckpointStreamed, ClearCookiesParams, ClickParams, ConfigExplainParams, Counted, DaemonHealth, DaemonParams, DaemonState, DaemonStopping, DialogAcceptParams, DialogAnswered, DialogDismissParams, DialogsEnded, DownloadSaveAsParams, DownloadSaved, EffectCloseParams, EffectClosed, EffectOpenParams, EffectOpened, EngineInfo, EngineInfoParams, EvaluateParams, Evaluated, EventsSubscribeParams, FillParams, FormatsParams, GotoParams, HumanPauseResult, IdentityDeleteParams, IdentityDeleted, IdentityExportParams, IdentityExported, IdentityImportParams, IdentityList, IdentityListParams, IdentitySaved, InitScriptEnded, KeyValueStoreBytesValue, KeyValueStoreDeleted, KeyValueStoreKeyParams, KeyValueStoreKeysEnded, KeyValueStoreKeysParams, KeyValueStoreSet, KeyValueStoreSetBytesParams, KeyValueStoreSetParams, KeyValueStoreValue, KeyboardInsertTextParams, KeyboardKeyParams, KeyboardPressParams, KeyboardTypeParams, LimitUsage, LocatorEvaluateAllParams, LocatorScrollCollectParams, LocatorWaitForFunctionParams, LocatorWaitForParams, LogLevelSet, MouseButtonParams, MouseClickParams, MouseDblclickParams, MouseMoveParams, MouseWheelParams, Navigated, NeedsYouDismissParams, NeedsYouDismissed, NeedsYouList, NeedsYouListParams, NewPageParams, NewSessionPageParams, NewSessionParams, NotificationSubscribeParams, NotificationSubscribeResult, NotificationUnsubscribeParams, NotificationUnsubscribeResult, PageBodyParams, PageBodyRead, PageCloseParams, PageClosed, PageExchange, PageFormats, PageLendParams, PageNewCdpSessionParams, PageOnDialogParams, PageOnEnded, PageOnParams, PageOpened, PageParams, PagePauseParams, PageRead, PageReadParams, PageRequest, PageRequestParams, PageResponse, PageRouteParams, PageStorageParams, PageStorageResult, PressParams, Reached, RecipeStartParams, RecordingSaveAsParams, RecordingSaved, ResponseBodyParams, RouteAbortParams, RouteAnswered, RouteEnded, RouteFetched, RouteFulfillParams, RouteOverridesParams, RunAbortParams, RunBorrowParams, RunCheckpointParams, RunDiscarded, RunFinishParams, RunList, RunListParams, RunMigrateParams, RunParams, RunProgress, RunProgressParams, RunReport, RunResumeParams, RunSetProgressMessageParams, RunStartParams, RunStarted, RunStartedAs, RunStopParams, RunTraceResult, RunUsage, SampleEchoParams, SampleEchoResult, SaveIdentityParams, SavedIdentityInfo, ScheduleCreateParams, ScheduleCreated, ScheduleDeleted, ScheduleGetParams, ScheduleInfo, ScheduleList, ScheduleListParams, ScheduleParams, SchedulePreview, SchedulePreviewParams, ScrollCollected, SessionClosed, SessionCookiesChanged, SessionCookiesParams, SessionCookiesResult, SessionLoginEnded, SessionOnEnded, SessionOnLoginParams, SessionOnParams, SessionOpened, SessionPages, SessionParams, SessionRouteParams, SetLogLevelParams, SettingsExplanation, SigningKeyCreateParams, SigningKeyCreated, SigningKeyDirectory, SigningKeyDirectoryParams, SubscriptionEnded, TouchscreenTapParams, TraceSaveAsParams, TraceSaved, TraceStreamParams, TraceStreamed, UsageListParams, UsageListResult, UsageSetParams, WaitForCountParams, WaitForExchangeParams, WaitForFunctionParams, WaitForLoadStateParams, WaitForRequestFinishedParams, WaitForUrlParams } from "./types.ts";
 import { warnDeprecatedSettings } from "./settings.ts";
 
 export type { CallOptions, Caller, OperationTypes } from "../caller.ts";
@@ -20,6 +20,8 @@ export interface CollieOperationTypes {
   "cdp_session.on": { params: CdpSessionOnParams; result: CdpSessionOnEnded };
   "cdp_session.send": { params: CdpSessionSendParams; result: CdpSessionAnswer };
   "certs.list": { params: CertsListParams; result: CertsListed };
+  "checkpoint.save_as": { params: CheckpointSaveAsParams; result: CheckpointSaved };
+  "checkpoint.stream": { params: CheckpointStreamParams; result: CheckpointStreamed };
   "config.explain": { params: ConfigExplainParams; result: SettingsExplanation };
   "connection.set_log_level": { params: SetLogLevelParams; result: LogLevelSet };
   "daemon.health": { params: DaemonParams; result: DaemonHealth };
@@ -52,6 +54,8 @@ export interface CollieOperationTypes {
   "locator.wait_for_function": { params: LocatorWaitForFunctionParams; result: Evaluated };
   "needs_you.dismiss": { params: NeedsYouDismissParams; result: NeedsYouDismissed };
   "needs_you.list": { params: NeedsYouListParams; result: NeedsYouList };
+  "notification.subscribe": { params: NotificationSubscribeParams; result: NotificationSubscribeResult };
+  "notification.unsubscribe": { params: NotificationUnsubscribeParams; result: NotificationUnsubscribeResult };
   "page.add_init_script": { params: AddInitScriptParams; result: InitScriptEnded };
   "page.body": { params: PageBodyParams; result: PageBodyRead };
   "page.close": { params: PageCloseParams; result: PageClosed };
@@ -90,6 +94,7 @@ export interface CollieOperationTypes {
   "page.wait_for_response": { params: WaitForExchangeParams; result: PageExchange };
   "page.wait_for_url": { params: WaitForUrlParams; result: Reached };
   "recipe.start": { params: RecipeStartParams; result: RunStarted };
+  "recording.save_as": { params: RecordingSaveAsParams; result: RecordingSaved };
   "response.body": { params: ResponseBodyParams; result: BodyHandle };
   "route.abort": { params: RouteAbortParams; result: RouteAnswered };
   "route.continue": { params: RouteOverridesParams; result: RouteAnswered };
@@ -113,6 +118,7 @@ export interface CollieOperationTypes {
   "run.start": { params: RunStartParams; result: RunStarted };
   "run.started_as": { params: RunParams; result: RunStartedAs };
   "run.stop": { params: RunStopParams; result: RunReport };
+  "run.trace": { params: RunParams; result: RunTraceResult };
   "run.usage": { params: RunParams; result: RunUsage };
   "sample.echo": { params: SampleEchoParams; result: SampleEchoResult };
   "schedule.create": { params: ScheduleCreateParams; result: ScheduleCreated };
@@ -133,6 +139,8 @@ export interface CollieOperationTypes {
   "session.save_identity": { params: SaveIdentityParams; result: IdentitySaved };
   "signing_key.create": { params: SigningKeyCreateParams; result: SigningKeyCreated };
   "signing_key.directory": { params: SigningKeyDirectoryParams; result: SigningKeyDirectory };
+  "trace.save_as": { params: TraceSaveAsParams; result: TraceSaved };
+  "trace.stream": { params: TraceStreamParams; result: TraceStreamed };
   "usage.list": { params: UsageListParams; result: UsageListResult };
   "usage.set": { params: UsageSetParams; result: LimitUsage };
 }
@@ -150,6 +158,8 @@ export const collieOperations: Readonly<Record<keyof CollieOperationTypes, Entry
   "cdp_session.on": { experimental: true, deprecated: undefined },
   "cdp_session.send": { experimental: true, deprecated: undefined },
   "certs.list": { experimental: true, deprecated: undefined },
+  "checkpoint.save_as": { experimental: true, deprecated: undefined },
+  "checkpoint.stream": { experimental: true, deprecated: undefined },
   "config.explain": { experimental: false, deprecated: undefined },
   "connection.set_log_level": { experimental: true, deprecated: undefined },
   "daemon.health": { experimental: false, deprecated: undefined },
@@ -182,6 +192,8 @@ export const collieOperations: Readonly<Record<keyof CollieOperationTypes, Entry
   "locator.wait_for_function": { experimental: true, deprecated: undefined },
   "needs_you.dismiss": { experimental: true, deprecated: undefined },
   "needs_you.list": { experimental: true, deprecated: undefined },
+  "notification.subscribe": { experimental: false, deprecated: undefined },
+  "notification.unsubscribe": { experimental: false, deprecated: undefined },
   "page.add_init_script": { experimental: true, deprecated: undefined },
   "page.body": { experimental: true, deprecated: undefined },
   "page.close": { experimental: true, deprecated: undefined },
@@ -220,6 +232,7 @@ export const collieOperations: Readonly<Record<keyof CollieOperationTypes, Entry
   "page.wait_for_response": { experimental: true, deprecated: undefined },
   "page.wait_for_url": { experimental: true, deprecated: undefined },
   "recipe.start": { experimental: true, deprecated: undefined },
+  "recording.save_as": { experimental: true, deprecated: undefined },
   "response.body": { experimental: true, deprecated: undefined },
   "route.abort": { experimental: true, deprecated: undefined },
   "route.continue": { experimental: true, deprecated: undefined },
@@ -243,6 +256,7 @@ export const collieOperations: Readonly<Record<keyof CollieOperationTypes, Entry
   "run.start": { experimental: true, deprecated: undefined },
   "run.started_as": { experimental: true, deprecated: undefined },
   "run.stop": { experimental: true, deprecated: undefined },
+  "run.trace": { experimental: true, deprecated: undefined },
   "run.usage": { experimental: true, deprecated: undefined },
   "sample.echo": { experimental: true, deprecated: "Since 0.1, removed no earlier than 1.0: A sample entry, which the real catalog replaces." },
   "schedule.create": { experimental: true, deprecated: undefined },
@@ -263,6 +277,8 @@ export const collieOperations: Readonly<Record<keyof CollieOperationTypes, Entry
   "session.save_identity": { experimental: true, deprecated: undefined },
   "signing_key.create": { experimental: true, deprecated: undefined },
   "signing_key.directory": { experimental: true, deprecated: undefined },
+  "trace.save_as": { experimental: true, deprecated: undefined },
+  "trace.stream": { experimental: true, deprecated: undefined },
   "usage.list": { experimental: true, deprecated: undefined },
   "usage.set": { experimental: true, deprecated: undefined },
 };
@@ -280,6 +296,8 @@ export const collieOperationNames: Readonly<Record<keyof CollieOperationTypes, s
   "cdp_session.on": "cdpSession.on",
   "cdp_session.send": "cdpSession.send",
   "certs.list": "certs.list",
+  "checkpoint.save_as": "checkpoint.saveAs",
+  "checkpoint.stream": "checkpoint.stream",
   "config.explain": "config.explain",
   "connection.set_log_level": "connection.setLogLevel",
   "daemon.health": "daemon.health",
@@ -312,6 +330,8 @@ export const collieOperationNames: Readonly<Record<keyof CollieOperationTypes, s
   "locator.wait_for_function": "locator.waitForFunction",
   "needs_you.dismiss": "needsYou.dismiss",
   "needs_you.list": "needsYou.list",
+  "notification.subscribe": "notification.subscribe",
+  "notification.unsubscribe": "notification.unsubscribe",
   "page.add_init_script": "page.addInitScript",
   "page.body": "page.body",
   "page.close": "page.close",
@@ -350,6 +370,7 @@ export const collieOperationNames: Readonly<Record<keyof CollieOperationTypes, s
   "page.wait_for_response": "page.waitForResponse",
   "page.wait_for_url": "page.waitForURL",
   "recipe.start": "recipe.start",
+  "recording.save_as": "recording.saveAs",
   "response.body": "response.body",
   "route.abort": "route.abort",
   "route.continue": "route.continue",
@@ -373,6 +394,7 @@ export const collieOperationNames: Readonly<Record<keyof CollieOperationTypes, s
   "run.start": "run.start",
   "run.started_as": "run.startedAs",
   "run.stop": "run.stop",
+  "run.trace": "run.trace",
   "run.usage": "run.usage",
   "sample.echo": "sample.echo",
   "schedule.create": "schedule.create",
@@ -393,6 +415,8 @@ export const collieOperationNames: Readonly<Record<keyof CollieOperationTypes, s
   "session.save_identity": "session.saveIdentity",
   "signing_key.create": "signingKey.create",
   "signing_key.directory": "signingKey.directory",
+  "trace.save_as": "trace.saveAs",
+  "trace.stream": "trace.stream",
   "usage.list": "usage.list",
   "usage.set": "usage.set",
 };
@@ -410,6 +434,8 @@ export const collieOperationClasses: Readonly<Record<keyof CollieOperationTypes,
   "cdp_session.on": "read",
   "cdp_session.send": "effect",
   "certs.list": "read",
+  "checkpoint.save_as": "idempotent_write",
+  "checkpoint.stream": "read",
   "config.explain": "read",
   "connection.set_log_level": "idempotent_write",
   "daemon.health": "read",
@@ -442,6 +468,8 @@ export const collieOperationClasses: Readonly<Record<keyof CollieOperationTypes,
   "locator.wait_for_function": "effect",
   "needs_you.dismiss": "idempotent_write",
   "needs_you.list": "read",
+  "notification.subscribe": "idempotent_write",
+  "notification.unsubscribe": "idempotent_write",
   "page.add_init_script": "idempotent_write",
   "page.body": "read",
   "page.close": "idempotent_write",
@@ -480,6 +508,7 @@ export const collieOperationClasses: Readonly<Record<keyof CollieOperationTypes,
   "page.wait_for_response": "read",
   "page.wait_for_url": "read",
   "recipe.start": "idempotent_write",
+  "recording.save_as": "idempotent_write",
   "response.body": "read",
   "route.abort": "effect",
   "route.continue": "effect",
@@ -503,6 +532,7 @@ export const collieOperationClasses: Readonly<Record<keyof CollieOperationTypes,
   "run.start": "idempotent_write",
   "run.started_as": "read",
   "run.stop": "idempotent_write",
+  "run.trace": "read",
   "run.usage": "read",
   "sample.echo": "read",
   "schedule.create": "effect",
@@ -523,6 +553,8 @@ export const collieOperationClasses: Readonly<Record<keyof CollieOperationTypes,
   "session.save_identity": "effect",
   "signing_key.create": "idempotent_write",
   "signing_key.directory": "read",
+  "trace.save_as": "idempotent_write",
+  "trace.stream": "read",
   "usage.list": "read",
   "usage.set": "idempotent_write",
 };
@@ -644,6 +676,26 @@ export class CollieOperations {
   certsList(params: CertsListParams): Promise<CertsListed> {
     warnExperimental("certs.list");
     return this.#caller.call("certs.list", params, {});
+  }
+
+  /**
+   * Saves a Checkpoint's file, which the engine keeps on its machine, whole or not at all (ADRs 0102 and 0116). An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size, its SHA-256 digest and its run epoch. A path that cannot be written raises `path_not_writable`, and full or failing storage `file_write_failed`, leaving the path as it was.
+   *
+   * @experimental
+   */
+  checkpointSaveAs(params: CheckpointSaveAsParams, options: CallOptions = {}): Promise<CheckpointSaved> {
+    warnExperimental("checkpoint.save_as");
+    return this.#caller.call("checkpoint.save_as", params, options);
+  }
+
+  /**
+   * Sends a Checkpoint's bytes in order, in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, and answers its size, its SHA-256 digest and its run epoch once every byte is sent (ADRs 0102 and 0116). Nothing is written on either machine: a program that writes the bytes itself meets its own language's file errors.
+   *
+   * @experimental
+   */
+  checkpointStream(params: CheckpointStreamParams, options: CallOptions = {}): Promise<CheckpointStreamed> {
+    warnExperimental("checkpoint.stream");
+    return this.#caller.call("checkpoint.stream", params, options);
   }
 
   /**
@@ -950,6 +1002,20 @@ export class CollieOperations {
   needsYouList(params: NeedsYouListParams): Promise<NeedsYouList> {
     warnExperimental("needs_you.list");
     return this.#caller.call("needs_you.list", params, {});
+  }
+
+  /**
+   * Registers a `webhook` Notification channel named for an Integration's trigger with a thin payload and a Standard Webhooks signing secret returned once on creation. Idempotent when called again for the same channel; the destination URL passes ADR 0017's endpoint rule, so `egress.no_private_endpoints` refuses a private address. Offered on the HTTP listener and the CLI, and kept off every agent surface.
+   */
+  notificationSubscribe(params: NotificationSubscribeParams): Promise<NotificationSubscribeResult> {
+    return this.#caller.call("notification.subscribe", params, {});
+  }
+
+  /**
+   * Removes a `webhook` Notification channel registered by `notification.subscribe`. Idempotent when the channel is already absent. Offered on the HTTP listener and the CLI, and kept off every agent surface.
+   */
+  notificationUnsubscribe(params: NotificationUnsubscribeParams): Promise<NotificationUnsubscribeResult> {
+    return this.#caller.call("notification.unsubscribe", params, {});
   }
 
   /**
@@ -1334,6 +1400,16 @@ export class CollieOperations {
   }
 
   /**
+   * Saves a Run's recorded Response recording as a WARC 1.1 file, whole or not at all (ADRs 0105 and 0116). An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. A Run that recorded no responses raises `recording_invalid`. A path that cannot be written raises `path_not_writable`, and full or failing storage `file_write_failed`, leaving the path as it was.
+   *
+   * @experimental
+   */
+  recordingSaveAs(params: RecordingSaveAsParams, options: CallOptions = {}): Promise<RecordingSaved> {
+    warnExperimental("recording.save_as");
+    return this.#caller.call("recording.save_as", params, options);
+  }
+
+  /**
    * Reads the body of the response a page's request got, once the request finished, as a page body's handle: kept already for a response `page.wait_for_request_finished` answered, and otherwise read from the browser, on the session of the frame that loaded it. A body the browser no longer holds, or a redirect's, which has none, raises `body_unavailable`, whose fix names `page.wait_for_request_finished`; one that broke off raises `response_truncated`, never returned as whole. Past its `timeout`, `timeout.wait` when the call gives none, a request that has not ended fails it with `deadline_exceeded`; a page that ends under it raises what ended it, as a call on the page does.
    *
    * @experimental
@@ -1558,6 +1634,16 @@ export class CollieOperations {
   }
 
   /**
+   * Reads a Run's trace copy as recorded so far, or null when the Run keeps no trace (ADRs 0102 and 0116). Returns only once the copy is whole, with its size and SHA-256 digest; a write the engine cannot make fails with `file_write_failed`, side `engine`, and leaves no unfinished file. Takes no writer lock, so a view reads a Run no program holds without resuming it. A Run ID the Run index does not list fails with `run_not_found`.
+   *
+   * @experimental
+   */
+  runTrace(params: RunParams, options: CallOptions = {}): Promise<RunTraceResult> {
+    warnExperimental("run.trace");
+    return this.#caller.call("run.trace", params, options);
+  }
+
+  /**
    * Answers what a Run used, as the Usage ledger charged it: its model calls and tokens, browser time, proxy bytes, requests, paid solves and Paid fetches, each Limit that applies to it with what is left of it, and whether it is uncapped. An ended Run answers its report's Usage.
    *
    * @experimental
@@ -1758,6 +1844,26 @@ export class CollieOperations {
   signingKeyDirectory(params: SigningKeyDirectoryParams): Promise<SigningKeyDirectory> {
     warnExperimental("signing_key.directory");
     return this.#caller.call("signing_key.directory", params, {});
+  }
+
+  /**
+   * Saves a Run trace's file, which the engine keeps on its machine, whole or not at all (ADRs 0102 and 0116). An Attached engine given the program's path writes it through a hidden temporary file beside it, synced and renamed over it, creating missing folders and replacing a file there; any other engine writes nothing on its own machine and sends the file in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, for the SDK to write. Answers the file's size and its SHA-256 digest. A path that cannot be written raises `path_not_writable`, and full or failing storage `file_write_failed`, leaving the path as it was.
+   *
+   * @experimental
+   */
+  traceSaveAs(params: TraceSaveAsParams, options: CallOptions = {}): Promise<TraceSaved> {
+    warnExperimental("trace.save_as");
+    return this.#caller.call("trace.save_as", params, options);
+  }
+
+  /**
+   * Sends a Run trace's bytes in order, in `$/chunk` notifications of at most 64 KiB, one per credit granted with `$/credit`, and answers its size and its SHA-256 digest once every byte is sent (ADRs 0102 and 0116). Nothing is written on either machine: a program that writes the bytes itself meets its own language's file errors.
+   *
+   * @experimental
+   */
+  traceStream(params: TraceStreamParams, options: CallOptions = {}): Promise<TraceStreamed> {
+    warnExperimental("trace.stream");
+    return this.#caller.call("trace.stream", params, options);
   }
 
   /**

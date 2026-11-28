@@ -110,21 +110,23 @@ use goodfetch_protocol::foxhound::hook::CrawlHookDeclaration;
 use goodfetch_protocol::foxhound::outcomes::SkipReason;
 use goodfetch_protocol::foxhound::report::{
     BLOCK_CLASSIFICATION_OFF, LEARNING_OFF, LOCAL_ADDRESS_ROTATED_WITHIN_BLOCK, PROVENANCE_OFF,
-    RECORDS_OFF,
+    RECORDS_OFF, TRAP_LINKS_OFF,
 };
+use goodfetch_protocol::foxhound::session_pool::{ESCALATION_PROXY_KINDS, ServingSession};
 use goodfetch_protocol::foxhound::settings::{
     DATASET_RECORDS, FETCH_BLOCK_CLASSIFICATION, PROVENANCE_LOG,
 };
 use goodfetch_protocol::governor::WorkKind;
-use goodfetch_protocol::page::proxy::{PROXY_PROVIDER, PROXY_SERVER};
-use goodfetch_protocol::page::{SITE_PREFERENCES_REFUSED, SessionId};
+use goodfetch_protocol::page::SITE_PREFERENCES_REFUSED;
+use goodfetch_protocol::page::proxy::{PROXY_KIND, ProxyKind};
 use goodfetch_protocol::run::{
     EndingError, NothingDone, RUN_STATE_UNAVAILABLE, RunDetails, RunWarning, StopReason,
 };
 use goodfetch_protocol::settings::page_check::PageCheck;
 use goodfetch_protocol::usage::REQUESTS;
 use goodfetch_session_pool::{
-    Changes, Effect, LocalAddressing, PoolSettings, Rotated, SendsFrom, SessionPool,
+    Changes, Effect, Ladder, LadderRung, LocalAddressing, PoolSettings, Rotated, SendsFrom,
+    SessionPool, SettleOutcome,
 };
 use serde_json::{Map, Value};
 use tokio::sync::oneshot;
@@ -261,7 +263,7 @@ pub(crate) async fn drive(
         // choice: the Run cannot go on.
         Err(error) => {
             tracing::error!(%error, run_id = %run.identity.id(), "the crawl's HTTP tier could not be built");
-            run.end.end(failed(&run.identity, &error)).await;
+            run.end(failed(&run.identity, &error)).await;
             crawls.close(run.identity.id()).await;
             return;
         }
@@ -293,6 +295,14 @@ pub(crate) async fn drive(
         if !settings.resolved().get::<bool>(setting) {
             warn_switched_off(&run, code, message).await;
         }
+    }
+    if labels::TrapLinksAvoidance::of(settings.resolved(), &fetching.labels.settings).any_off() {
+        warn_switched_off(
+            &run,
+            TRAP_LINKS_OFF,
+            "`crawl.trap_links.avoid` is off: the Frontier did not judge or filter trap links, so hidden links may have been fetched.",
+        )
+        .await;
     }
     arrivals
         .invariants
@@ -415,8 +425,6 @@ struct Read {
     policy: CrawlPolicy,
     /// The bounds its Session pool draws and scores under.
     pool: PoolSettings,
-    /// Whether its requests go through a proxy.
-    proxied: bool,
     /// The longest wait a response may ask of its domain.
     longest_wait: Option<Duration>,
 }
@@ -427,10 +435,18 @@ impl Read {
         Self {
             policy: CrawlPolicy::of(resolved),
             pool: PoolSettings::of(resolved),
-            proxied: proxied(resolved),
             longest_wait: goodfetch_frontier::longest_wait(resolved),
         }
     }
+}
+
+/// Why the delivery loop stops admitting work and ends once nothing is in
+/// flight.
+enum Halt {
+    /// A stop requested of the Run (pause, abort, limit, timeout, drain).
+    Stop(StopReason),
+    /// A Sink failed under `crawl.on_sink_failure: stop` (ADR 0026).
+    SinkFailed(String),
 }
 
 /// What the delivery's loop does once no page is open and no settlement
@@ -439,7 +455,7 @@ enum Idled {
     /// The Run ended: the loop returns.
     Ended,
     /// The loop looks for work again, stopping for the reason it holds.
-    Again(Option<StopReason>),
+    Again(Option<Halt>),
     /// The loop waits for its next event.
     Waits,
 }
@@ -451,15 +467,22 @@ async fn idled(
     (run, resolved): (&CrawlRun, &Resolved),
     (admission, state): (&mut Admission, &mut RunState),
     (servers, arrivals, in_flight): (&mut Vec<Serving>, &mut Opened, &SharedInFlight),
-    (stop, starved): (Option<StopReason>, bool),
+    (halt, starved): (Option<Halt>, bool),
 ) -> Idled {
-    if let Some(reason) = stop {
-        end(run, admission, Ending::Stopped(reason)).await;
-        return Idled::Ended;
+    match halt {
+        Some(Halt::Stop(reason)) => {
+            end(run, admission, Ending::Stopped(reason)).await;
+            return Idled::Ended;
+        }
+        Some(Halt::SinkFailed(reason)) => {
+            end(run, admission, failed(&run.identity, &reason)).await;
+            return Idled::Ended;
+        }
+        None => {}
     }
     let again = |waited| match waited {
         Waited::Ended => Idled::Ended,
-        Waited::Stop(reason) => Idled::Again(Some(reason)),
+        Waited::Stop(reason) => Idled::Again(Some(Halt::Stop(reason))),
         Waited::Again => Idled::Again(None),
     };
     if !servers.iter_mut().any(Serving::serves) {
@@ -501,7 +524,10 @@ async fn deliver(
     if fetching.hooks.before_request() {
         admission.permit_after_hooks();
     }
-    let (in_flight, mut stop) = (&fetching.in_flight, None::<StopReason>);
+    let (in_flight, mut halt) = (
+        &fetching.in_flight,
+        run.sink_failure_reason().map(Halt::SinkFailed),
+    );
     show_counted(run, &state, in_flight, []).await;
     let run_leases = leases_of(run, arrivals, &admission);
     let mut wakes = admission.wakes();
@@ -513,7 +539,7 @@ async fn deliver(
     // (ADR 0138).
     let (resolved, read) = (settings.resolved(), Read::of(settings.resolved()));
     loop {
-        if stop.is_none()
+        if halt.is_none()
             && let Err(error) = lease_to_servers(
                 run,
                 &run_leases,
@@ -536,28 +562,28 @@ async fn deliver(
         // crawl from idling, unless it stops: then it goes back to pending
         // uncounted, as the program's own stop counts nothing (#2178).
         let undrawn = state.undrawn() > 0;
-        if pages.idle() && settling.is_empty() && (stop.is_some() || !undrawn) {
+        if pages.idle() && settling.is_empty() && (halt.is_some() || !undrawn) {
             if undrawn {
                 release(run, state.stored()).await;
             }
             let state = (&mut admission, &mut state);
             let serving = (&mut *servers, &mut *arrivals, in_flight);
-            match idled((run, resolved), state, serving, (stop.take(), starved)).await {
+            match idled((run, resolved), state, serving, (halt.take(), starved)).await {
                 Idled::Ended => return,
                 Idled::Again(reason) => {
-                    stop = reason;
+                    halt = reason;
                     continue;
                 }
                 Idled::Waits => {}
             }
         }
-        let free = stop.is_none() && has_room(servers, read.policy);
+        let free = halt.is_none() && has_room(servers, read.policy);
         let wake = (free && !starved)
             .then(|| admission.ready_at(run.identity.clock().now()))
             .flatten();
         let shown = (resolved, read.policy);
-        let room = [stop.is_some(), free, starved];
-        show(run, &mut admission, shown, servers, room);
+        let room = [halt.is_some(), free, starved];
+        show(run, &mut admission, shown, servers, room, &state, in_flight).await;
         let settles = !settling.is_empty();
         tokio::select! {
             biased;
@@ -568,9 +594,8 @@ async fn deliver(
                 release(run, state.stored()).await;
                 return;
             }
-            reason = run.identity.stopping(), if stop.is_none() => {
-                stop = Some(reason);
-            }
+            reason = run.identity.stopping(), if halt.is_none() => halt = Some(Halt::Stop(reason)),
+            reason = run.sink_failed(), if halt.is_none() => halt = Some(Halt::SinkFailed(reason)),
             Some(server) = arrivals.joined.recv() => {
                 servers.push(Serving::joined(server));
             }
@@ -615,12 +640,14 @@ fn has_room(servers: &mut [Serving], policy: CrawlPolicy) -> bool {
 /// `servers` stand, given whether it stops, whether a serving Connection
 /// has room and whether the governor starves it, with its admission's rate
 /// cap.
-fn show(
+async fn show(
     run: &CrawlRun,
     admission: &mut Admission,
     (resolved, policy): (&Resolved, CrawlPolicy),
     servers: &mut [Serving],
     [stopping, free, starved]: [bool; 3],
+    state: &RunState,
+    in_flight: &SharedInFlight,
 ) {
     let serving = servers.iter_mut().any(Serving::serves);
     let handlers = servers.iter().map(|server| server.in_flight).sum();
@@ -629,7 +656,17 @@ fn show(
     let room = progress::room(stopping || !serving, free, starved, rate);
     let concurrency = policy.handler_concurrency;
     let queued = admission.queued(now, HELD_DOMAINS);
-    progress::show(run, (&queued, now), resolved, room, (handlers, concurrency));
+    let waiting_for_session = state.undrawn_domains();
+    progress::show(
+        run,
+        (&queued, now),
+        resolved,
+        room,
+        (handlers, concurrency),
+        &waiting_for_session,
+        in_flight,
+    )
+    .await;
 }
 
 /// Sets `count`, the crawl's `goodfetch.work_item.queued`, to the
@@ -709,7 +746,7 @@ pub(crate) fn failed(run: &RunIdentity, error: &dyn std::fmt::Display) -> Ending
 /// Ends the Run as `ending` says, once its admission gave back what it held.
 async fn end(run: &CrawlRun, admission: &mut Admission, ending: Ending) {
     admission.close().await;
-    run.end.end(ending).await;
+    run.end(ending).await;
 }
 
 /// The next key of the Run that a Permit given back woke, `None` for every
@@ -772,17 +809,24 @@ pub(crate) async fn resume(
             ))
         })
         .await;
-    let left = left.map(|(left, declared, fragments, choices, declarations)| {
-        let labels = labels::Declared::of(&declared, fragments, settings.resolved()).unwrap_or_else(|error| {
-            tracing::warn!(%error, run_id = %run.identity.id(), "the resumed crawl's Labels no longer read; its requests take the Run's tier and pool");
-            labels::Declared::none(settings.resolved())
-        });
-        (left, (labels, choices, declarations))
-    });
+    let left = left.map(
+        |(left, declared, fragments, choices, (code_free, datasets, invariants))| {
+            let labels = labels::Declared::of(&declared, fragments, settings.resolved())
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, run_id = %run.identity.id(), "the resumed crawl's Labels no longer read; its requests take the Run's tier and pool");
+                    labels::Declared::none(settings.resolved())
+                });
+            let invariants = invariants.with_avoid_trap_links(labels::TrapLinksAvoidance::of(
+                settings.resolved(),
+                &labels.settings,
+            ));
+            (left, (labels, choices, (code_free, datasets, invariants)))
+        },
+    );
     let (labels, choices, (code_free, datasets, invariants)) = match left {
         Err(error) => {
             tracing::error!(%error, run_id = %run.identity.id(), "the resumed crawl's work items could not be recovered");
-            run.end.end(failed(&run.identity, &error)).await;
+            run.end(failed(&run.identity, &error)).await;
             return;
         }
         Ok((0, labels)) => {
@@ -976,7 +1020,7 @@ impl Fetching<'_> {
         &self,
         state: &RunState,
         leased: &Leased,
-        ((session, local, sends_from), chosen): ((&SessionId, Local, SendsFrom), Chosen),
+        ((session, local, sends_from), chosen): ((&ServingSession, Local, SendsFrom), Chosen),
         (transport, site_files): (Option<DrawnSession>, Option<DrawnSession>),
         (second_copies, settings, permits_after_hooks): (&SecondCopies, PoolSettings, bool),
     ) -> (Tiering, Option<HttpTier>) {
@@ -1003,12 +1047,12 @@ impl Fetching<'_> {
         };
         let http = self.session_tier(session, local);
         let transport = transport.map(|drawn| TransportSession {
-            http: self.session_tier(&drawn.session.id, drawn.local),
+            http: self.session_tier(&drawn.session, drawn.local),
             session: drawn.session,
             in_browser: drawn.in_browser,
         });
         let site_files = site_files.map(|drawn| {
-            let http = self.session_tier(&drawn.session.id, drawn.local);
+            let http = self.session_tier(&drawn.session, drawn.local);
             (drawn.session, http)
         });
         let reader = match (sends_from, &transport, &site_files) {
@@ -1019,7 +1063,7 @@ impl Fetching<'_> {
                 http.as_ref().map(|http| (&drawn.id, http))
             }
             (SendsFrom::Transport, _, _) | (SendsFrom::Browser, None, None) => {
-                http.as_ref().map(|http| (session, http))
+                http.as_ref().map(|http| (&session.id, http))
             }
         }
         .map(|(session, http)| http.keeping_cookies_of(session));
@@ -1051,7 +1095,7 @@ impl Fetching<'_> {
     /// sets one (#1640): `None`, which fails the attempt's fetch, when the
     /// Session's addresses are no longer held or its transport cannot be
     /// built, rather than sending from an address the OS chooses.
-    fn session_tier(&self, session: &SessionId, local: Local) -> Option<HttpTier> {
+    fn session_tier(&self, session: &ServingSession, local: Local) -> Option<HttpTier> {
         let http = self.http?;
         let source = match local {
             None => None,
@@ -1061,7 +1105,7 @@ impl Fetching<'_> {
                 return None;
             }
         };
-        http.of_session(session, source.as_ref())
+        http.of_session(&session.id, session.proxy_tier.kind(), source.as_ref())
             .inspect_err(|error| tracing::warn!(%error, "a Session's HTTP transport could not be built; its HTTP fetches fail"))
             .ok()
     }
@@ -1167,7 +1211,7 @@ async fn lease_to_servers(
                 site_files,
             } = drawn;
             let lease = run_leases.grant(
-                &leased.crawl_request.id,
+                crate::lease::request_ref(&leased.crawl_request),
                 leased.lease_epoch,
                 policy.lease_length(),
             );
@@ -1178,7 +1222,7 @@ async fn lease_to_servers(
             let (tiering, reader) = fetching.served(
                 pooled.state,
                 &leased,
-                ((&session.id, local, sends_from), chosen),
+                ((&session, local, sends_from), chosen),
                 (transport, site_files),
                 (&copies, pooled.settings, admission.permits_after_hooks()),
             );
@@ -1318,7 +1362,16 @@ async fn drained(
         end(run, admission, ending).await;
         return Waited::Ended;
     }
-    progress::show_waits(run, &[], resolved, run.identity.clock().now(), Room::None);
+    progress::show_waits(
+        run,
+        &[],
+        resolved,
+        run.identity.clock().now(),
+        Room::None,
+        &[],
+        in_flight,
+    )
+    .await;
     progress::show_idle(run, true);
     waited(run, (admission, state), servers, arrivals, in_flight, true).await
 }
@@ -1416,6 +1469,8 @@ struct Settling {
 struct Scored {
     changes: Changes,
     chosen: Option<(String, String, Unit)>,
+    escalate_retry: bool,
+    resample_release: bool,
 }
 
 /// The settlements whose outcomes the run state's writer has yet to
@@ -1557,13 +1612,21 @@ fn scored(
             servers[attempt.server].gone = true;
         }
         let waiting = attempt.leased.waiting.clone();
-        let domain = domain_ending(
-            &attempt.answer,
-            attempt.document.as_ref(),
-            read.proxied,
-            run.identity.clock().now(),
-            run.identity.clock().wall(),
-        );
+        let replaying = run
+            .browser
+            .engine
+            .recordings()
+            .is_replaying(run.identity.id());
+        let domain = if replaying {
+            goodfetch_engine::admission::Ended::Done
+        } else {
+            domain_ending(
+                &attempt.answer,
+                attempt.document.as_ref(),
+                run.identity.clock().now(),
+                run.identity.clock().wall(),
+            )
+        };
         if attempt.moved {
             pool.moved_to_browser(&waiting.key);
         }
@@ -1582,30 +1645,26 @@ fn scored(
         // Session of its own, whose attempt's answer is its browser run's,
         // or a race's first request sent from one, unless its answer is
         // the attempt's (#2421).
-        let (on_session, on_transport) = match &attempt.escalated {
-            Some(escalated) => {
-                pool.settle(escalated, &waiting.key, effect, &read.pool);
-                (Effect::Neutral, Effect::Neutral)
-            }
-            None if attempt.transport_answered => (Effect::Neutral, effect),
-            None => (effect, Effect::Neutral),
+        let now = run.identity.clock().wall();
+        let (changes, escalate_retry) =
+            settle_sessions(state, &attempt, &waiting, effect, &read.pool, now);
+        let resample_release = if attempt.refused {
+            state.record_transport_refusal(&waiting.id)
+        } else {
+            state.clear_transport_refusal(&waiting.id);
+            false
         };
-        pool.settle(&attempt.session, &waiting.key, on_session, &read.pool);
-        if let Some(transport) = &attempt.transport {
-            pool.settle(transport, &waiting.key, on_transport, &read.pool);
-        }
-        // The Session drawn only to read the attempt's site files: what
-        // they answer says nothing of how its client fares (#2422).
-        if let Some(reader) = &attempt.site_files {
-            pool.settle(reader, &waiting.key, Effect::Neutral, &read.pool);
-        }
-        let held = held_past_bound(
-            &attempt.answer,
-            attempt
-                .handed_at
-                .unwrap_or_else(|| run.identity.clock().wall()),
-            read.longest_wait,
-        );
+        let held = if replaying {
+            None
+        } else {
+            held_past_bound(
+                &attempt.answer,
+                attempt
+                    .handed_at
+                    .unwrap_or_else(|| run.identity.clock().wall()),
+                read.longest_wait,
+            )
+        };
         settlings.push(Settling {
             server: attempt.server,
             waiting,
@@ -1613,12 +1672,69 @@ fn scored(
             held,
         });
         scores.push(Scored {
-            changes: pool.changes(),
+            changes,
             chosen,
+            escalate_retry,
+            resample_release,
         });
         attempts.push(attempt);
     }
     (attempts, settlings, scores)
+}
+
+/// Settles every Session an attempt held and answers the pool's changes and
+/// whether the request should be re-admitted on the replacement Session
+/// without spending `crawl.retry.max` (ADR 0021; spec #600).
+fn settle_sessions(
+    state: &mut RunState,
+    attempt: &Attempt,
+    waiting: &Waiting,
+    effect: Effect,
+    pool_settings: &PoolSettings,
+    now: SystemTime,
+) -> (Changes, bool) {
+    let pool = state.pool();
+    let (escalated_outcome, on_session, on_transport) = match &attempt.escalated {
+        Some(escalated) => (
+            Some(pool.settle(escalated, &waiting.key, effect, pool_settings, now)),
+            Effect::Neutral,
+            Effect::Neutral,
+        ),
+        None if attempt.transport_answered => (None, Effect::Neutral, effect),
+        None => (None, effect, Effect::Neutral),
+    };
+    let session_outcome = pool.settle(
+        &attempt.session,
+        &waiting.key,
+        on_session,
+        pool_settings,
+        now,
+    );
+    let transport_outcome = attempt
+        .transport
+        .as_ref()
+        .map_or(SettleOutcome::Unchanged, |transport| {
+            pool.settle(transport, &waiting.key, on_transport, pool_settings, now)
+        });
+    // The Session drawn only to read the attempt's site files: what they
+    // answer says nothing of how its client fares (#2422).
+    if let Some(reader) = &attempt.site_files {
+        let _ = pool.settle(reader, &waiting.key, Effect::Neutral, pool_settings, now);
+    }
+    let changes = pool.changes();
+    let settle_outcome = match escalated_outcome {
+        Some(outcome) => outcome,
+        None if session_outcome == SettleOutcome::Unchanged => transport_outcome,
+        None => session_outcome,
+    };
+    let escalate_retry = if settle_outcome.should_re_admit(state.escalations_used(&waiting.id)) {
+        state.record_escalation(&waiting.id);
+        true
+    } else {
+        state.clear_escalations(&waiting.id);
+        false
+    };
+    (changes, escalate_retry)
 }
 
 /// Returns, in their order, each settled attempt's domain turn to
@@ -1676,7 +1792,7 @@ async fn opened(
         }
         Err(error) => {
             tracing::error!(%error, run_id = %run.identity.id(), "the crawl's admission could not open");
-            run.end.end(failed(&run.identity, &error)).await;
+            run.end(failed(&run.identity, &error)).await;
             None
         }
     }
@@ -1710,7 +1826,8 @@ async fn open(
         within,
         (admission.keys(), run.identity.clock()),
         run.identity.metrics(),
-    );
+    )
+    .with_recorder(run.browser.engine.recordings().recorder(run.identity.id()));
     stored
         .fill_memory()
         .await
@@ -1743,7 +1860,37 @@ async fn open(
         )),
         None => pool,
     };
+    let ladder = proxy_ladder(resolved)?;
+    let pool = pool.with_ladder(ladder);
     Ok((admission, (pool, opening), stored))
+}
+
+/// The Run's proxy-tier escalation ladder from its configured `proxy.provider`,
+/// `proxy.kind` and `escalation.proxy_kinds` (ADR 0021; spec #600).
+fn proxy_ladder(resolved: &Resolved) -> Result<Ladder, String> {
+    let offered =
+        goodfetch_fetch_tier::offered_proxy_kinds(resolved).map_err(|error| error.to_string())?;
+    let rungs: Vec<LadderRung> = offered
+        .into_iter()
+        .map(|entry| LadderRung {
+            kind: entry.kind,
+            rotatable: entry.rotatable,
+        })
+        .collect();
+    let initial = resolved
+        .get::<Option<&str>>(&PROXY_KIND)
+        .and_then(ProxyKind::named);
+    let narrowed: Option<Vec<ProxyKind>> =
+        resolved
+            .value(&ESCALATION_PROXY_KINDS)
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().and_then(ProxyKind::named))
+                    .collect()
+            });
+    Ok(Ladder::build(&rungs, initial, narrowed.as_deref()))
 }
 
 /// The interface `egress.local_addresses` names, if it names one.
@@ -1772,14 +1919,6 @@ fn run_source(
         .session(&System, 0)
         .map_err(|unavailable| goodfetch_engine::CallError::from(unavailable).to_string())?;
     Ok(Some(LocalSource::new(addresses, interface.cloned())))
-}
-
-/// Whether the Run sets a proxy, which forwards an `http:` URL itself on
-/// the routes that take it (ADR 0053).
-fn proxied(resolved: &Resolved) -> bool {
-    [&PROXY_SERVER, &PROXY_PROVIDER]
-        .into_iter()
-        .any(|setting| !resolved.value(setting).is_null())
 }
 
 /// Hands the Run's report the warning that `rotated` took an address within
@@ -2174,10 +2313,14 @@ async fn queue_outcome(
             match why {
                 // A refusal of the transport runs again as a sample of its
                 // Label, whose comparison may move it off the transport
-                // (#2419).
-                Why::Blocked(_) if transport_refused && policy.may_retry(tries) => {
-                    Unsuccessful::Retried(kept)
+                // (#2419), without spending `crawl.retry.max` (ADR 0093; #1145).
+                Why::Blocked(_) if transport_refused && scored.resample_release => {
+                    Unsuccessful::Released
                 }
+                // Proxy-tier escalation or rotation re-admits the request on
+                // the replacement Session without spending `crawl.retry.max`
+                // (ADR 0021; ADR 0093; spec #600).
+                Why::Blocked(_) if scored.escalate_retry => Unsuccessful::Released,
                 Why::Blocked(cause) => Unsuccessful::Blocked(cause),
                 _ if held => Unsuccessful::Failed(kept.with_fix(RETRY_AFTER_FIX)),
                 why => failure(kept, &why, retryable),

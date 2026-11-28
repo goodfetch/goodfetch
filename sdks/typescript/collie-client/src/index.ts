@@ -17,7 +17,16 @@ export type { EngineChoice, RemoteDaemon } from "./engine-choice.ts";
 export type { Limits, Money } from "./limits.ts";
 export type { PageSettings, RunSettings, SessionSettings, Settings } from "./generated/settings.ts";
 export type { Logger } from "./logger.ts";
+export type { SecretRequest, SecretResolver } from "./secrets.ts";
 export { Run } from "./run.ts";
+export {
+  Checkpoint,
+  RunTrace,
+  type CheckpointSaveOptions,
+  type CheckpointStreamOptions,
+  type RunTraceSaveOptions,
+  type RunTraceStreamOptions,
+} from "./run-copies.ts";
 export { RunView } from "./run-view.ts";
 export {
   Locator,
@@ -30,7 +39,13 @@ export {
 export type { Listener, Subscription } from "./handle.ts";
 export type { Handle, RawCallOptions, RawParams } from "./raw-call.ts";
 export type { Sequence } from "./sequence.ts";
-export { KeyValueStore, type StoredBytes, type StoredValue } from "./key-value-store.ts";
+export {
+  KeyValueStore,
+  KeyValueStoreView,
+  type KeyValueStoreKeysOptions,
+  type StoredBytes,
+  type StoredValue,
+} from "./key-value-store.ts";
 export { Identities, type IdentityCallOptions, type IdentityWriteOptions } from "./identities.ts";
 export {
   Schedule,
@@ -65,6 +80,7 @@ export type {
   BlockCause,
   CallOptions,
   CatalogTarget,
+  CheckpointSaved,
   Claim,
   Completeness,
   ConsoleMessage,
@@ -93,6 +109,7 @@ export type {
   Product,
   Recording,
   RecordingMode,
+  RecordingSaved,
   Reported,
   RunOrigin,
   RunProgress,
@@ -106,6 +123,7 @@ export type {
   StopReason,
   StoppedBy,
   ThinNotification,
+  TraceSaved,
   UnreadField,
   UnreadReason,
   Verdict,

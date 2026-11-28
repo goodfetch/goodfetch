@@ -1857,6 +1857,7 @@ fn pooled(name: &str) -> PooledSession {
         id: SessionId(name.to_owned()),
         source: Some(None),
         address_ordinal: None,
+        proxy_kind: None,
         place: HeldPlace::default(),
     }
 }
@@ -1902,7 +1903,9 @@ fn pool_pages(pages: &PoolPages) -> Contribution {
                     let own = OwnFetch {
                         url,
                         method: "GET",
+                        headers: None,
                         body: None,
+                        bypass_cache: false,
                     };
                     let pooled = pooled(params["pooled"].as_str().unwrap_or(POOLED));
                     let (page_id, _) = pages.open(&run_id, &pooled, own, &context).await?;

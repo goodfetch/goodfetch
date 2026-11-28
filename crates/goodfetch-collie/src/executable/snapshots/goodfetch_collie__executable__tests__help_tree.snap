@@ -15,8 +15,9 @@ Commands:
   identity         Lists, imports, deletes and exports Saved identities in this Product major's encrypted store
   config           Shows the settings and where each value comes from
   doctor           Checks the installation: Goodfetch home, the installed executables, the Daemon, the version it runs and the browser build a Run launches, with a fix for each finding not in order, and writes a bug-report file to attach to an issue, which it sends nowhere. Exits 0 whatever it finds
-  init             Writes a starter project this executable carries, which runs and tests itself, in TypeScript, Python or Rust, never replacing a file already there
+  init             Writes a starter project this executable carries, which runs and tests itself, in TypeScript, Python or Rust, or deployment files for a Supported target with `--deploy`, never replacing a file already there
   daemon           Starts, stops and shows the Daemon of this executable's major, which both Products share
+  mcp              Arguments for the `mcp` command
   needs-you        Lists what waits for a person, and takes them through it
   recipe           Starts a Recipe and prints the digest that names a version of one
   runs             Works on the runs of this executable's major, of both Products
@@ -26,6 +27,7 @@ Commands:
   cache            Calls the catalog's `cache` operations
   engine           Calls the catalog's `engine` operations
   events           Calls the catalog's `events` operations
+  notification     Calls the catalog's `notification` operations
   run              Calls the catalog's `run` operations
   session          Calls the catalog's `session` operations
   page             Calls the catalog's `page` operations
@@ -385,7 +387,7 @@ Options:
   -h, --help          Print help
 
 $ goodfetch-collie init --help
-Writes a starter project this executable carries, which runs and tests itself, in TypeScript, Python or Rust, never replacing a file already there
+Writes a starter project this executable carries, which runs and tests itself, in TypeScript, Python or Rust, or deployment files for a Supported target with `--deploy`, never replacing a file already there
 
 Usage: goodfetch-collie init [OPTIONS] [DIRECTORY]
 
@@ -395,6 +397,7 @@ Arguments:
 Options:
       --starter <NAME>   The starter to write, such as `browser`; asked on a terminal when not given
       --lang <LANGUAGE>  Its language; asked on a terminal when not given [possible values: typescript, python, rust]
+      --deploy <TARGET>  Adds deployment files for a Supported target, such as `compose`
       --json             Prints the result as JSON
       --color <WHEN>     When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
   -h, --help             Print help
@@ -536,6 +539,19 @@ Options:
       --color <WHEN>              When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
   -h, --help                      Print help
 
+$ goodfetch-collie mcp --help
+Arguments for the `mcp` command
+
+Usage: goodfetch-collie mcp [OPTIONS]
+
+Options:
+      --profile <NAME>    Tool profile to serve (`browser`, `agent`, `run`, `code` or `full`). Overrides `mcp.profile` (`browser` by default) [possible values: browser, agent, run, code, full]
+      --http [<ADDRESS>]  Serve MCP over Streamable HTTP instead of stdio, binding `ADDRESS` (`127.0.0.1:0` by default). Prints one `{ address, token }` JSON record on stdout before serving
+      --attached          Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon            Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>      When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help              Print help
+
 $ goodfetch-collie needs-you --help
 Lists what waits for a person, and takes them through it
 
@@ -611,21 +627,38 @@ Starts a Recipe's run, a Run with no handler in the program, and answers once it
 Usage: goodfetch-collie recipe start [OPTIONS] --recipe <RECIPE>
 
 Options:
-      --detached               Whether the Run outlives the program (ADR 0102): closing its value then frees only the value, `run.finish` waits for its end and `run.stop` stops it
-      --limit <KIND=AMOUNT>    Holds the Run to AMOUNT of the Usage kind KIND: a count, such as `requests=500`, or a price with its currency, such as `paid_fetch=0.50USD`; repeatable, and a start that names the Run again only lowers a Limit
-      --project <PROJECT>      The project configuration the Client found, layer 3 (ADR 0083)
-      --recipe <RECIPE>        The Recipe: an installed Recipe's name, or the path to its manifest
-      --recording <RECORDING>  The Response recording the Run replays or records (ADR 0105)
-      --run-id <RUN_ID>        The Run's ID, as `run.start`'s
-      --color <WHEN>           When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
-      --set <KEY=VALUE>        Sets a setting for this run, as `key=value`, the value read as JSON when it parses as JSON and as text otherwise, a duration as milliseconds or as `45s`, `2m` or `1h`; repeatable
-      --settings <FILE|->      Reads settings for this run from a JSON object, nested by key, in FILE, or from standard input for `-`; `--set` beats it
-      --tags <TAGS>            The Run's opaque tags
-      --timeout <DURATION>     How long the Run may last, in milliseconds, at least 1, as `timeout.run` for this Run: absent for the setting's value, `null` for none
-      --json                   Prints the result as JSON
-      --attached               Runs the call on an Attached engine in this process, even when a Daemon runs
-      --daemon                 Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
-  -h, --help                   Print help
+      --detached
+          Whether the Run outlives the program (ADR 0102): closing its value then frees only the value, `run.finish` waits for its end and `run.stop` stops it
+      --limit <KIND=AMOUNT>
+          Holds the Run to AMOUNT of the Usage kind KIND: a count, such as `requests=500`, or a price with its currency, such as `paid_fetch=0.50USD`; repeatable, and a start that names the Run again only lowers a Limit
+      --project <PROJECT>
+          The project configuration the Client found, layer 3 (ADR 0083)
+      --recipe <RECIPE>
+          The Recipe: an installed Recipe's name, or the path to its manifest
+      --recording <RECORDING>
+          The Response recording the Run replays or records (ADR 0105)
+      --recording-bytes <RECORDING_BYTES>
+          The Response recording's bytes in Base64, when the SDK read the file on the program's machine for `mode: "replay"` (ADR 0105); empty string for a test engine's empty replay recording
+      --color <WHEN>
+          When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --run-id <RUN_ID>
+          The Run's ID, as `run.start`'s
+      --set <KEY=VALUE>
+          Sets a setting for this run, as `key=value`, the value read as JSON when it parses as JSON and as text otherwise, a duration as milliseconds or as `45s`, `2m` or `1h`; repeatable
+      --settings <FILE|->
+          Reads settings for this run from a JSON object, nested by key, in FILE, or from standard input for `-`; `--set` beats it
+      --tags <TAGS>
+          The Run's opaque tags
+      --timeout <DURATION>
+          How long the Run may last, in milliseconds, at least 1, as `timeout.run` for this Run: absent for the setting's value, `null` for none
+      --json
+          Prints the result as JSON
+      --attached
+          Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon
+          Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+  -h, --help
+          Print help
 
 $ goodfetch-collie recipe digest --help
 Prints the digest of the Recipe whose package's root is DIRECTORY, which names that version of the Recipe on every system: SHA-256 over the files the package holds, by their paths in Unicode NFC and their bytes as they are. It starts no engine
@@ -870,6 +903,47 @@ Options:
       --color <WHEN>   When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
   -h, --help           Print help
 
+$ goodfetch-collie notification --help
+Calls the catalog's `notification` operations
+
+Usage: goodfetch-collie notification [OPTIONS] <COMMAND>
+
+Commands:
+  subscribe    Registers a `webhook` Notification channel named for an Integration's trigger with a thin payload and a Standard Webhooks signing secret returned once on creation. Idempotent when called again for the same channel; the destination URL passes ADR 0017's endpoint rule, so `egress.no_private_endpoints` refuses a private address. Offered on the HTTP listener and the CLI, and kept off every agent surface
+  unsubscribe  Removes a `webhook` Notification channel registered by `notification.subscribe`. Idempotent when the channel is already absent. Offered on the HTTP listener and the CLI, and kept off every agent surface
+
+Options:
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
+
+$ goodfetch-collie notification subscribe --help
+Registers a `webhook` Notification channel named for an Integration's trigger with a thin payload and a Standard Webhooks signing secret returned once on creation. Idempotent when called again for the same channel; the destination URL passes ADR 0017's endpoint rule, so `egress.no_private_endpoints` refuses a private address. Offered on the HTTP listener and the CLI, and kept off every agent surface
+
+Usage: goodfetch-collie notification subscribe [OPTIONS] --channel <CHANNEL> --url <URL>
+
+Options:
+      --channel <CHANNEL>  The webhook channel name (named for the Integration's trigger)
+      --events <EVENTS>    The Notification events this subscription receives; attention set when omitted
+      --url <URL>          The webhook destination URL; checked against ADR 0017's endpoint rule
+      --json               Prints the result as JSON
+      --attached           Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon             Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>       When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help               Print help
+
+$ goodfetch-collie notification unsubscribe --help
+Removes a `webhook` Notification channel registered by `notification.subscribe`. Idempotent when the channel is already absent. Offered on the HTTP listener and the CLI, and kept off every agent surface
+
+Usage: goodfetch-collie notification unsubscribe [OPTIONS] --channel <CHANNEL>
+
+Options:
+      --channel <CHANNEL>  The webhook channel name to remove
+      --json               Prints the result as JSON
+      --attached           Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon             Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+      --color <WHEN>       When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help               Print help
+
 $ goodfetch-collie run --help
 Calls the catalog's `run` operations
 
@@ -946,10 +1020,12 @@ Options:
           The project configuration the Client found, layer 3 (ADR 0083)
       --recording <RECORDING>
           The Response recording the Run replays or records (ADR 0105): an input of the Run, as `plan` is
-      --run-id <RUN_ID>
-          The Run's ID; the engine generates a lowercase ULID when it is absent. An existing ID reaches that Run when the caller and the inputs match, as `run.start` says, and fails with `run_conflict` otherwise
+      --recording-bytes <RECORDING_BYTES>
+          The Response recording's bytes in Base64, when the SDK read the file on the program's machine for `mode: "replay"` (ADR 0105); empty string for a test engine's empty replay recording
       --color <WHEN>
           When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --run-id <RUN_ID>
+          The Run's ID; the engine generates a lowercase ULID when it is absent. An existing ID reaches that Run when the caller and the inputs match, as `run.start` says, and fails with `run_conflict` otherwise
       --set <KEY=VALUE>
           Sets a setting for this run, as `key=value`, the value read as JSON when it parses as JSON and as text otherwise, a duration as milliseconds or as `45s`, `2m` or `1h`; repeatable
       --settings <FILE|->
@@ -1767,21 +1843,38 @@ Starts a code-free catalog run, a Run with no handler in the program whose verbs
 Usage: goodfetch-collie catalog-run start [OPTIONS] --target <TARGET>
 
 Options:
-      --detached               Whether the Run outlives the program (ADR 0102): closing its value then frees only the value, `run.finish` waits for its end and `run.stop` stops it
-      --limit <KIND=AMOUNT>    Holds the Run to AMOUNT of the Usage kind KIND: a count, such as `requests=500`, or a price with its currency, such as `paid_fetch=0.50USD`; repeatable, and a start that names the Run again only lowers a Limit
-      --project <PROJECT>      The project configuration the Client found, layer 3 (ADR 0083)
-      --recording <RECORDING>  The Response recording the Run replays or records (ADR 0105)
-      --run-id <RUN_ID>        The Run's ID, as `run.start`'s
-      --set <KEY=VALUE>        Sets a setting for this run, as `key=value`, the value read as JSON when it parses as JSON and as text otherwise, a duration as milliseconds or as `45s`, `2m` or `1h`; repeatable
-      --color <WHEN>           When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
-      --settings <FILE|->      Reads settings for this run from a JSON object, nested by key, in FILE, or from standard input for `-`; `--set` beats it
-      --tags <TAGS>            The Run's opaque tags
-      --target <TARGET>        What the Run does
-      --timeout <DURATION>     How long the Run may last, in milliseconds, at least 1, as `timeout.run` for this Run: absent for the setting's value, `null` for none
-      --json                   Prints the result as JSON
-      --attached               Runs the call on an Attached engine in this process, even when a Daemon runs
-      --daemon                 Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
-  -h, --help                   Print help
+      --detached
+          Whether the Run outlives the program (ADR 0102): closing its value then frees only the value, `run.finish` waits for its end and `run.stop` stops it
+      --limit <KIND=AMOUNT>
+          Holds the Run to AMOUNT of the Usage kind KIND: a count, such as `requests=500`, or a price with its currency, such as `paid_fetch=0.50USD`; repeatable, and a start that names the Run again only lowers a Limit
+      --project <PROJECT>
+          The project configuration the Client found, layer 3 (ADR 0083)
+      --recording <RECORDING>
+          The Response recording the Run replays or records (ADR 0105)
+      --recording-bytes <RECORDING_BYTES>
+          The Response recording's bytes in Base64, when the SDK read the file on the program's machine for `mode: "replay"` (ADR 0105); empty string for a test engine's empty replay recording
+      --run-id <RUN_ID>
+          The Run's ID, as `run.start`'s
+      --color <WHEN>
+          When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --set <KEY=VALUE>
+          Sets a setting for this run, as `key=value`, the value read as JSON when it parses as JSON and as text otherwise, a duration as milliseconds or as `45s`, `2m` or `1h`; repeatable
+      --settings <FILE|->
+          Reads settings for this run from a JSON object, nested by key, in FILE, or from standard input for `-`; `--set` beats it
+      --tags <TAGS>
+          The Run's opaque tags
+      --target <TARGET>
+          What the Run does
+      --timeout <DURATION>
+          How long the Run may last, in milliseconds, at least 1, as `timeout.run` for this Run: absent for the setting's value, `null` for none
+      --json
+          Prints the result as JSON
+      --attached
+          Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon
+          Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+  -h, --help
+          Print help
 
 $ goodfetch-collie key-value-store --help
 Calls the catalog's `key_value_store` operations

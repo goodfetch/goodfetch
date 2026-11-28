@@ -109,6 +109,33 @@ impl HostMapping {
             .map(|(name, addresses)| (name.as_str(), addresses.as_slice()))
     }
 
+    /// Whether the mapping holds no entries.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether `network.resolve` explicitly maps `name` to loopback addresses
+    /// alone (ADR 0105): a replaying Run reaches such hosts live once
+    /// loopback is allowlisted, while every other host is answered from the
+    /// recording before any DNS lookup.
+    pub fn maps_to_loopback(&self, name: &str) -> bool {
+        self.addresses(name).is_some_and(|addresses| {
+            !addresses.is_empty() && addresses.iter().all(IpAddr::is_loopback)
+        })
+    }
+
+    /// Every mapped host name (as [`host_name::lookup_key`] keys it) whose
+    /// addresses are all loopback.
+    pub fn loopback_hosts(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .filter(|(_, addresses)| {
+                !addresses.is_empty() && addresses.iter().all(IpAddr::is_loopback)
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     fn addresses(&self, name: &str) -> Option<&[IpAddr]> {
         self.0.get(&host_name::lookup_key(name)).map(Vec::as_slice)
     }
@@ -133,26 +160,39 @@ impl ResolverConfiguration {
     /// [`ConfigurationUnreadable`] when the system's configuration cannot be
     /// read, such as a container with no `/etc/resolv.conf`.
     pub fn system() -> Result<Self, ConfigurationUnreadable> {
-        let (config, mut options) = hickory_resolver::system_conf::read_system_conf()
+        let (mut config, mut options) = hickory_resolver::system_conf::read_system_conf()
             .map_err(|error| ConfigurationUnreadable(error.to_string()))?;
+        #[cfg(unix)]
+        {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "ResolverConfiguration::system reads /etc/resolv.conf on a blocking thread before the engine serves, beside hickory's read_system_conf"
+            )]
+            let use_vc = std::fs::read_to_string("/etc/resolv.conf")
+                .is_ok_and(|contents| resolv_conf_uses_vc(&contents));
+            if use_vc {
+                let (domain, search, mut name_servers) = config.into_parts();
+                for name_server in &mut name_servers {
+                    name_server.connections.retain(|connection| {
+                        connection.protocol == hickory_resolver::config::ProtocolConfig::Tcp
+                    });
+                }
+                config = ResolverConfig::from_parts(domain, search, name_servers);
+            }
+        }
         options.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
         Ok(Self { config, options })
     }
 
-    /// Only these name servers, over UDP and then TCP, with no search domain
-    /// and no hosts file.
+    /// Only these name servers, over TCP, with no search domain and no hosts
+    /// file.
     pub fn name_servers(addresses: impl IntoIterator<Item = SocketAddr>) -> Self {
         let name_servers = addresses
             .into_iter()
             .map(|address| {
-                let connections = [ConnectionConfig::udp(), ConnectionConfig::tcp()]
-                    .into_iter()
-                    .map(|mut connection| {
-                        connection.port = address.port();
-                        connection
-                    })
-                    .collect();
-                NameServerConfig::new(address.ip(), true, connections)
+                let mut connection = ConnectionConfig::tcp();
+                connection.port = address.port();
+                NameServerConfig::new(address.ip(), true, vec![connection])
             })
             .collect();
         let mut options = ResolverOpts::default();
@@ -163,6 +203,16 @@ impl ResolverConfiguration {
             options,
         }
     }
+}
+
+/// Whether a Unix `resolv.conf(5)` enables `options use-vc` (TCP DNS).
+#[cfg(unix)]
+fn resolv_conf_uses_vc(contents: &str) -> bool {
+    contents.lines().any(|line| {
+        let line = line.split(['#', ';']).next().unwrap_or("");
+        let mut tokens = line.split_ascii_whitespace();
+        matches!(tokens.next(), Some("options")) && tokens.any(|option| option == "use-vc")
+    })
 }
 
 /// The system's resolver configuration could not be read.

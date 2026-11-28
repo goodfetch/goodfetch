@@ -24,10 +24,13 @@
     "**/ci/release/skew-jobs.json",
     "chromium/launch-args.json",
     "packaging/helm/*/templates/**",
+    "packaging/oci/moby-default-seccomp.json",
+    "packaging/oci/seccomp-profile.json",
     ".agents/**",
     "ci/proofs/**",
     "**/*.md",
     "**/*.toml",
-    "pnpm-lock.yaml"
+    "pnpm-lock.yaml",
+    "integrations/collie/n8n/eslint.config.mjs"
   ]
 }

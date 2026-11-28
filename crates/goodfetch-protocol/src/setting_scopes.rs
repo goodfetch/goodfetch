@@ -8,15 +8,17 @@
 
 use crate::catalog::SettingScope::{Connection, Label, Page, Run, Session};
 use crate::catalog::{Authority, Setting, SettingScope};
+use crate::egress::EGRESS_LOCAL_ADDRESSES;
 use crate::foxhound::crawl::{CRAWL_CONTENT_TYPES, CRAWL_RETRY_HANDLER_FAILED};
 use crate::foxhound::fetch::{
     FETCH_ENCODING, FETCH_HTTP_FROM, FETCH_KEPT_RESPONSES_URLS, FETCH_TIER,
 };
-use crate::foxhound::frontier::CRAWL_KEEP_URL_FRAGMENT;
+use crate::foxhound::frontier::{CRAWL_KEEP_URL_FRAGMENT, CRAWL_TRAP_LINKS_AVOID};
 use crate::page::access_mode::{BROWSER_ACCESS_MODE, IDENTIFIED_ITEMS, STEALTH_ITEMS};
 use crate::page::emulation::EMULATION_SETTINGS;
 use crate::page::{
-    BROWSER_BLOCK_RESOURCES, BROWSER_SERVICE_WORKERS, CONTENT_EXTRACTOR, LIVE_VIEW_HIDING,
+    BROWSER_BLOCK_RESOURCES, BROWSER_HEADLESS, BROWSER_SERVICE_WORKERS, CONTENT_EXTRACTOR,
+    LIVE_VIEW_HIDING,
 };
 use crate::secrets::code_sources::CODE_SOURCES;
 use crate::secrets::placeholders::SECRETS_PLACEHOLDERS;
@@ -63,13 +65,14 @@ const SESSION_SETTINGS: [&Setting; 15] = [
 /// is refused every other key: the Run's proxy, Politeness and bounds
 /// always, and the rest of ADR 0093's Label settings until this engine
 /// applies them (issue 1472).
-pub const LABEL_SETTINGS: [&Setting; 15] = [
+pub const LABEL_SETTINGS: [&Setting; 16] = [
     &FETCH_TIER,
     &FETCH_HTTP_FROM,
     &FETCH_ENCODING,
     &FETCH_KEPT_RESPONSES_URLS,
     &CRAWL_CONTENT_TYPES,
     &CRAWL_KEEP_URL_FRAGMENT,
+    &CRAWL_TRAP_LINKS_AVOID,
     &CRAWL_RETRY_HANDLER_FAILED,
     &CONTENT_EXTRACTOR,
     &TIMEOUT_HOOK,
@@ -119,11 +122,14 @@ pub fn label_sets(key: &str) -> bool {
 }
 
 /// Whether the key `name` is one of what a Session keeps for its life,
-/// which only its opening sets (ADR 0021, ADR 0083; pitfall S05): its
+/// which only its opening sets (ADRs 0021, 0044 and 0083; pitfall S05): its
 /// Access mode, an item of its Identity profile, its signing key and key
-/// directory, its device emulation and network throttling, or its proxy.
+/// directory, its device emulation and network throttling, its proxy, or its
+/// local addresses (`egress.local_addresses`).
 pub fn fixed_for_the_session(name: &str) -> bool {
     name == BROWSER_ACCESS_MODE.name
+        || name == BROWSER_HEADLESS.name
+        || name == EGRESS_LOCAL_ADDRESSES.name
         || STEALTH_ITEMS.iter().any(|item| item.name == name)
         || IDENTIFIED_ITEMS.iter().any(|item| item.name == name)
         || EMULATION_SETTINGS.iter().any(|item| item.name == name)
@@ -150,7 +156,8 @@ fn set_by_code(authority: Authority) -> bool {
         | Authority::NotByModel
         | Authority::NotByModelRecipeAllowedBy(_)
         | Authority::HostsNarrowedByRecipeOrModel(_)
-        | Authority::NotWeakenedByRecipeOrModel => true,
+        | Authority::NotWeakenedByRecipeOrModel
+        | Authority::NotWeakenedByModel(_) => true,
     }
 }
 

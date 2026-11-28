@@ -21,7 +21,7 @@
 //! serializes the requests in flight once (the Quality register's
 //! `F3.in_flight_serializations`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,7 +36,7 @@ use goodfetch_protocol::foxhound::outcomes::OutcomeKind;
 use goodfetch_protocol::foxhound::progress::{
     BACKOFF, CrawlConcurrency, DOMAIN_CONCURRENCY, DOMAIN_DELAY, GOVERNOR, HANDLER_CONCURRENCY,
     HELD_DOMAINS, HeldDomain, InFlightPhase, InFlightRequest, POLITENESS_FILE, RATE_CAP,
-    RequestProgress, WaitGroup,
+    RequestProgress, SESSION, WaitGroup,
 };
 use goodfetch_protocol::foxhound::report::{CountOf, SitemapReport};
 use goodfetch_protocol::foxhound::settings::{
@@ -107,28 +107,42 @@ pub(crate) fn room(held: bool, free: bool, starved: bool, rate: Option<RateHeld>
 /// wait, `queued` in its admission at `now`, under `resolved`, with `room`
 /// for those no domain holds; its handlers running against
 /// `crawl.handler.concurrency`; and that it is not idle.
-pub(crate) fn show(
+pub(crate) async fn show(
     run: &CrawlRun,
     (queued, now): (&[QueuedGroup], Instant),
     resolved: &Resolved,
     room: Room,
     (handlers, handler_concurrency): (usize, usize),
+    waiting_for_session: &[String],
+    in_flight: &SharedInFlight,
 ) {
-    show_waits(run, queued, resolved, now, room);
-    show_concurrency(run, handlers, handler_concurrency);
+    show_waits(
+        run,
+        queued,
+        resolved,
+        now,
+        room,
+        waiting_for_session,
+        in_flight,
+    )
+    .await;
+    show_concurrency(run, resolved, handlers, handler_concurrency);
     show_idle(run, false);
 }
 
 /// Sets the crawl's `waiting` from the groups its admission queues at
 /// `now`, each with at most [`HELD_DOMAINS`] domains, under `resolved`,
-/// with `room` for the requests no domain holds: a few groups, whatever
-/// the number of domains.
-pub(crate) fn show_waits(
+/// with `room` for the requests no domain holds, plus any leased requests
+/// waiting for a Session of the pool (`SESSION`, ADR 0102): a few groups,
+/// whatever the number of domains.
+pub(crate) async fn show_waits(
     run: &CrawlRun,
     queued: &[QueuedGroup],
     resolved: &Resolved,
     now: Instant,
     room: Room,
+    waiting_for_session: &[String],
+    in_flight: &SharedInFlight,
 ) {
     let mut groups: BTreeMap<&'static str, WaitGroup> = BTreeMap::new();
     for queued in queued {
@@ -187,8 +201,35 @@ pub(crate) fn show_waits(
             },
         );
     }
-    let waiting: Vec<WaitGroup> = groups.into_values().collect();
-    run.progress.set_part(WAITING, encoded!(&waiting));
+    in_flight
+        .lock()
+        .await
+        .show_waits(run, groups, waiting_for_session.to_vec());
+}
+
+/// Builds the `session` [`WaitGroup`] for leased requests waiting for a
+/// Session of the pool to open or have room (ADR 0102; #1145).
+fn session_wait_group(waiting_for_session: &[String]) -> Option<WaitGroup> {
+    if waiting_for_session.is_empty() {
+        return None;
+    }
+    let distinct: BTreeSet<&str> = waiting_for_session.iter().map(String::as_str).collect();
+    let domains: Vec<HeldDomain> = distinct
+        .iter()
+        .take(HELD_DOMAINS)
+        .map(|domain| HeldDomain {
+            domain: (*domain).to_owned(),
+            next_admitted_at: None,
+        })
+        .collect();
+    let more = distinct.len().saturating_sub(domains.len());
+    Some(WaitGroup {
+        reason: SESSION.to_owned(),
+        count: u64::try_from(waiting_for_session.len()).unwrap_or(u64::MAX),
+        domains,
+        more_domains: u64::try_from(more).unwrap_or(u64::MAX),
+        setting: None,
+    })
 }
 
 /// The setting `key` as `resolved` gives it, with the layer that set it.
@@ -227,12 +268,21 @@ pub(crate) fn show_idle(run: &CrawlRun, idle: bool) {
 }
 
 /// Sets the crawl's `concurrency`: `handlers` running against
-/// `handler_concurrency`, and what the Resource governor last read.
-pub(crate) fn show_concurrency(run: &CrawlRun, handlers: usize, handler_concurrency: usize) {
+/// `handler_concurrency` (and the layer that set it), and what the Resource
+/// governor last read.
+pub(crate) fn show_concurrency(
+    run: &CrawlRun,
+    resolved: &Resolved,
+    handlers: usize,
+    handler_concurrency: usize,
+) {
     let info = run.governor.system_info();
     let concurrency = CrawlConcurrency {
         handlers: u64::try_from(handlers).unwrap_or(u64::MAX),
         handler_concurrency: u64::try_from(handler_concurrency).unwrap_or(u64::MAX),
+        handler_concurrency_layer: resolved
+            .effective(&CRAWL_HANDLER_CONCURRENCY)
+            .map(|effective| effective.layer),
         governor: info.as_ref().map(|info| info.level),
         open_pages: info
             .as_ref()
@@ -257,6 +307,14 @@ pub(crate) struct InFlight {
     /// How many waits for a navigation gate's permit each request's
     /// handler pages have under way.
     permit_waits: BTreeMap<String, usize>,
+    /// Domains whose attempts are currently awaiting a newly opened or
+    /// replacement Session (browser context or proxy), keyed by request ID
+    /// (ADR 0102; #1145).
+    opening_sessions: BTreeMap<String, String>,
+    /// The non-`session` wait groups last computed by the delivery loop.
+    other_waits: BTreeMap<&'static str, WaitGroup>,
+    /// The undrawn domains last computed by the delivery loop.
+    undrawn_domains: Vec<String>,
     /// The crawl's requests by state, once its Run state opened.
     counted: Option<Arc<Tally>>,
 }
@@ -307,6 +365,48 @@ impl InFlight {
         }
     }
 
+    /// Updates the delivery loop's non-`session` wait groups and undrawn
+    /// domains, merging any attempts currently awaiting a newly opened or
+    /// replacement Session into the `session` wait group (ADR 0102; #1145).
+    pub(crate) fn show_waits(
+        &mut self,
+        run: &CrawlRun,
+        other_waits: BTreeMap<&'static str, WaitGroup>,
+        undrawn_domains: Vec<String>,
+    ) {
+        self.other_waits = other_waits;
+        self.undrawn_domains = undrawn_domains;
+        self.publish_waits(run);
+    }
+
+    /// The attempt `id` for `domain_key` began waiting for a newly opened or
+    /// replacement Session to open (ADR 0102; #1145).
+    pub(crate) fn session_open_began(&mut self, run: &CrawlRun, id: &str, domain_key: &str) {
+        self.opening_sessions
+            .insert(id.to_owned(), domain_key.to_owned());
+        self.publish_waits(run);
+    }
+
+    /// The attempt `id` finished waiting for its Session to open.
+    pub(crate) fn session_open_ended(&mut self, run: &CrawlRun, id: &str) {
+        if self.opening_sessions.remove(id).is_some() {
+            self.publish_waits(run);
+        }
+    }
+
+    /// Publishes the merged `waiting` groups (`other_waits` plus `session`
+    /// from `undrawn_domains` and `opening_sessions`) to `run.progress`.
+    fn publish_waits(&self, run: &CrawlRun) {
+        let mut groups = self.other_waits.clone();
+        let mut waiting_for_session = self.undrawn_domains.clone();
+        waiting_for_session.extend(self.opening_sessions.values().cloned());
+        if let Some(group) = session_wait_group(&waiting_for_session) {
+            groups.insert(SESSION, group);
+        }
+        let waiting: Vec<WaitGroup> = groups.into_values().collect();
+        run.progress.set_part(WAITING, encoded!(&waiting));
+    }
+
     /// The requests `ended` ended, their outcomes written, and the
     /// crawl's Run state counts its requests by state as `counted`: one
     /// change of the Run's progress, so no value shows a request both in
@@ -318,9 +418,14 @@ impl InFlight {
         counted: Arc<Tally>,
     ) {
         let mut changed = false;
+        let mut cleared_session_wait = false;
         for id in ended {
             self.permit_waits.remove(id);
+            cleared_session_wait |= self.opening_sessions.remove(id).is_some();
             changed |= self.requests.remove(id).is_some();
+        }
+        if cleared_session_wait {
+            self.publish_waits(run);
         }
         let same = self
             .counted
@@ -529,5 +634,60 @@ impl ProgressPart for CrawlProgress {
         let sitemaps = goodfetch_frontier::sitemap::reports(connection)?;
         put(progress, (&in_flight, listed), requests, &sitemaps);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Leased requests waiting for a Session of the pool report the `session`
+    /// waiting reason in `run.progress()`, counting every waiting request and
+    /// capping listed domains at [`HELD_DOMAINS`] (ADR 0102; #1145).
+    ///
+    /// Covers: story:8-225
+    #[test]
+    fn session_wait_group_reports_session_reason_and_bounds_domains() {
+        assert_eq!(session_wait_group(&[]), None);
+
+        let waiting = vec![
+            "b.test".to_owned(),
+            "a.test".to_owned(),
+            "b.test".to_owned(),
+        ];
+        let group = session_wait_group(&waiting).expect("non-empty waits emit a session group");
+        assert_eq!(
+            group,
+            WaitGroup {
+                reason: SESSION.to_owned(),
+                count: 3,
+                domains: vec![
+                    HeldDomain {
+                        domain: "a.test".to_owned(),
+                        next_admitted_at: None,
+                    },
+                    HeldDomain {
+                        domain: "b.test".to_owned(),
+                        next_admitted_at: None,
+                    },
+                ],
+                more_domains: 0,
+                setting: None,
+            }
+        );
+
+        let many: Vec<String> = (0..HELD_DOMAINS + 3)
+            .map(|i| format!("d{i:02}.test"))
+            .collect();
+        let capped = session_wait_group(&many).expect("capped group");
+        assert_eq!(
+            (
+                capped.reason.as_str(),
+                capped.count,
+                capped.domains.len(),
+                capped.more_domains,
+            ),
+            (SESSION, (HELD_DOMAINS + 3) as u64, HELD_DOMAINS, 3)
+        );
     }
 }

@@ -487,6 +487,16 @@ class ConnectionCrawlScopeSettings(TypedDict):
     """
 
 
+class ConnectionCrawlTrapLinksSettings(TypedDict):
+    """The `crawl.trap_links` settings of `FoxhoundSettings`."""
+
+    avoid: NotRequired[bool]
+    """Whether the Frontier avoids links a person cannot see (ADR 0035), set for the Run or for one of its Labels, whose own value wins for its requests. On by default: on the browser tier, invisible trap links are not added, with `trap_link`, and on the HTTP tier, markup-hidden links are marked as suspected traps that a browser tier never follows (`decoy`). Off, `trap_links::judge` runs on no link of a links batch and nothing of it is written, so hidden links are added and followed like any other; Site preferences such as robots.txt and use signals are still obeyed (ADR 0086). Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, and carries the warning `trap_links_off` (ADR 0023).
+
+    `crawl.trap_links.avoid`.
+    """
+
+
 class ConnectionCrawlSettings(TypedDict):
     """The `crawl` settings of `FoxhoundSettings`."""
 
@@ -570,6 +580,18 @@ class ConnectionCrawlSettings(TypedDict):
     `crawl.max_url_length`.
     """
 
+    min_sink_guarantee: NotRequired[Literal["fenced", "record_fenced", "keyed", "at_least_once"] | None]
+    """The weakest Guarantee class a crawl's Run accepts of each of its Sinks, from the strongest: `fenced`, `record_fenced`, `keyed` or `at_least_once` (ADR 0026). Each Sink is probed at the Run's start, and a Sink whose probe proves a weaker class, or fails, refuses the start with `sink_guarantee_unmet` before the Run does any work. None by default: any class is accepted, and a Sink whose probe fails delivers nothing; `null` clears it.
+
+    `crawl.min_sink_guarantee`.
+    """
+
+    on_sink_failure: NotRequired[Literal["continue", "stop"]]
+    """Whether collection goes on when a Sink fails (`continue`, the default) or stops at the next safe point (`stop`), so a destination's outage never stops a crawl unasked (ADR 0026).
+
+    `crawl.on_sink_failure`.
+    """
+
     path_budgets: NotRequired[list[CrawlPathBudgetsItem]]
     """Budgets for sections of a site, each a table of `pattern`, a glob read as Playwright reads one and matched in the engine against a URL's path and query, such as `/shop?*`, and `max_requests`: the first entry whose pattern a request's URL matches counts it, and once that entry counted `max_requests`, a further request it matches first is not added, with `path_budget`, and a Run that refused one ends `incomplete`, its reasons naming the pattern and the count. A later entry the URL also matches does not count it. None by default.
 
@@ -587,6 +609,8 @@ class ConnectionCrawlSettings(TypedDict):
     """
 
     scope: NotRequired[ConnectionCrawlScopeSettings]
+
+    trap_links: NotRequired[ConnectionCrawlTrapLinksSettings]
 
 
 class ConnectionDatasetQuerySettings(TypedDict):
@@ -627,6 +651,15 @@ class ConnectionDatasetSettings(TypedDict):
     """
 
     search: NotRequired[ConnectionDatasetSearchSettings]
+
+
+class DatasetsEntry(TypedDict):
+    """Per-Dataset settings, as `datasets.<name>.*` (ADR 0016)."""
+
+    retention: NotRequired[int | None]
+    """How long, in milliseconds, the engine keeps committed Records of this
+    Dataset before deleting them; none by default (nothing is deleted).
+    """
 
 
 class ConnectionEffectOutputSettings(TypedDict):
@@ -677,7 +710,7 @@ class ConnectionEgressSettings(TypedDict):
     """
 
     local_addresses: NotRequired[list[str] | str | None]
-    """The addresses a Session's connections and DNS queries leave from (ADR 0044): a list of the host's IP addresses, such as `["192.0.2.10", "2001:db8::10"]`, a network interface's name, such as `eth0`, whose addresses are read when each Session starts, or an IPv6 prefix, such as `2001:db8:1::/48`. Each Session binds one address of each IP family for its life, new Sessions spread round-robin across the blocks `egress.rotation_block.ipv4` and `.ipv6` size. A prefix covers the host's addresses inside it, and on Linux any address of it once `net.ipv6.ip_nonlocal_bind` is 1 and the prefix is routed locally. A value that yields no address the host can use refuses the run with `local_address_unavailable`, and a site with no address in a family the Session holds fails with `address_family_unavailable`. None by default: the address the OS chooses. A Recipe may expose it but never sets it, since its addresses are the machine's own.
+    """The addresses a Session's connections and DNS queries leave from (ADR 0044): a list of the host's IP addresses, such as `["192.0.2.10", "2001:db8::10"]`, a network interface's name, such as `eth0`, whose addresses are read when each Session starts, or an IPv6 prefix, such as `2001:db8:1::/48`. Each Session binds one address of each IP family for its life, new Sessions spread round-robin across the blocks `egress.rotation_block.ipv4` and `.ipv6` size. Naming an interface also binds each socket to its device on Linux (`SO_BINDTODEVICE`), macOS and illumos (`IP_BOUND_IF`); Windows binds by the interface's address under its strong host model (the interface needs its own route, and an administrator can change this with `WeakHostSend`). A prefix covers the host's addresses inside it, and on Linux any address of it once `net.ipv6.ip_nonlocal_bind` is 1 and the prefix is routed locally. A value that yields no address the host can use refuses the run with `local_address_unavailable`, and a site with no address in a family the Session holds fails with `address_family_unavailable`. None by default: the address the OS chooses. A Recipe may expose it but never sets it, since its addresses are the machine's own.
 
     `egress.local_addresses`.
     """
@@ -695,6 +728,22 @@ class ConnectionEgressSettings(TypedDict):
     """
 
     rotation_block: NotRequired[ConnectionEgressRotationBlockSettings]
+
+
+class ConnectionEscalationSettings(TypedDict):
+    """The `escalation` settings of `FoxhoundSettings`."""
+
+    proxy_kinds: NotRequired[list[Literal["datacenter", "isp", "residential", "mobile"]] | None]
+    """The ordered proxy kinds (`datacenter`, `isp`, `residential`, `mobile`) a crawl's Session pool climbs on a 401, 403 or 429 without a challenge page: unset, the kinds the Run's Proxy provider configures, cheapest first, so a run with no paid pool configured spends nothing; set, it narrows that list. A Recipe may set it, as `proxy.kind` is; a Client acting for a model is refused with `setting_locked`.
+
+    `escalation.proxy_kinds`.
+    """
+
+    trial_interval: NotRequired[timedelta | None]
+    """How often an escalated domain sends one trial request through a Session at the proxy kind below, stepping back down when it succeeds and keeping the costlier kind when it is blocked: 600 s (10 minutes). Unset (`null`), no periodic trial runs.
+
+    `escalation.trial_interval`.
+    """
 
 
 class ConnectionExportCsvSettings(TypedDict):
@@ -1153,19 +1202,19 @@ class ConnectionPolitenessBackoffSettings(TypedDict):
     """The `politeness.backoff` settings of `FoxhoundSettings`."""
 
     enabled: NotRequired[bool]
-    """Whether a domain that answers 429, 502, 503 or 504, or does not answer in time, is backed off, and its `Retry-After` waited out, for every run of the user that shares Politeness. Off, the run ignores both, and it is listed in the run's result.
+    """Whether a domain that answers 429, 502, 503 or 504, or does not answer in time, is backed off, and its `Retry-After` waited out, for every run of the user that shares Politeness. Off, the run ignores both, and it is listed in the run's result; a Client acting for a model never switches it off unless the layers below already do.
 
     `politeness.backoff.enabled`.
     """
 
     initial: NotRequired[timedelta]
-    """The shortest wait of a domain's backoff: each wait is drawn at random between it and three times the previous wait (the first between it and three times it), never above `politeness.backoff.max`: 2 s. A shorter value is listed in the run's result.
+    """The shortest wait of a domain's backoff: each wait is drawn at random between it and three times the previous wait (the first between it and three times it), never above `politeness.backoff.max`: 2 s. A shorter value is listed in the run's result; a Client acting for a model never sets a value shorter than 2 s and shorter than the layers below.
 
     `politeness.backoff.initial`.
     """
 
     max: NotRequired[timedelta]
-    """The longest wait of a domain's backoff: 60 s. A `Retry-After` may hold the domain longer, up to `politeness.retry_after.max`. A shorter value is listed in the run's result.
+    """The longest wait of a domain's backoff: 60 s. A `Retry-After` may hold the domain longer, up to `politeness.retry_after.max`. A shorter value is listed in the run's result; a Client acting for a model never sets a value shorter than 60 s and shorter than the layers below.
 
     `politeness.backoff.max`.
     """
@@ -1187,13 +1236,13 @@ class ConnectionPolitenessDomainSettings(TypedDict):
     """
 
     concurrency: NotRequired[int | None]
-    """How many requests may be in flight at once on one domain key, counted across every run of the user that shares Politeness: a run admits one only while that combined count is below its own value. None by default until the fetch tiers set ADR 0086's default of 1. A value above 1 is listed in the run's result as one that presses a site harder.
+    """How many requests may be in flight at once on one domain key, counted across every run of the user that shares Politeness: a run admits one only while that combined count is below its own value. 1 by default (ADR 0086). A value above 1 (or `null`) is listed in the run's result as one that presses a site harder; a Client acting for a model never sets a value harder than 1 and the layers below.
 
     `politeness.domain.concurrency`.
     """
 
     delay: NotRequired[timedelta | None]
-    """How long a run waits after the last request start on a domain key, by any run of the user that shares Politeness, before it starts another there. None by default until the fetch tiers set ADR 0086's default of 1 s. A value below 1 s is listed in the run's result as one that presses a site harder.
+    """How long a run waits after the last request start on a domain key, by any run of the user that shares Politeness, before it starts another there. 1 s by default (ADR 0086); 0 means no delay. A value below 1 s (or `null`) is listed in the run's result as one that presses a site harder; a Client acting for a model never sets a value shorter than 1 s (or `null`) and shorter than the layers below.
 
     `politeness.domain.delay`.
     """
@@ -1202,6 +1251,16 @@ class ConnectionPolitenessDomainSettings(TypedDict):
     """How many crawl requests a minute may start on one domain key, counted across every run of the user that shares Politeness, as a token bucket of `politeness.domain.burst` tokens refilled at this rate: 30 holds a site to 30 requests a minute. Each run is held to its own value; the delay between starts still applies. None by default.
 
     `politeness.domain.rate`.
+    """
+
+
+class ConnectionPolitenessIpSettings(TypedDict):
+    """The `politeness.ip` settings of `FoxhoundSettings`."""
+
+    concurrency: NotRequired[int | None]
+    """How many crawl requests may be in flight at once to one resolved IP address, counted across every run of the user that shares Politeness: a run admits one only while that combined count is below its own value. At least 1; none by default, for no per-IP cap.
+
+    `politeness.ip.concurrency`.
     """
 
 
@@ -1243,6 +1302,8 @@ class ConnectionPolitenessSettings(TypedDict):
     """
 
     domain: NotRequired[ConnectionPolitenessDomainSettings]
+
+    ip: NotRequired[ConnectionPolitenessIpSettings]
 
     proxy: NotRequired[ConnectionPolitenessProxySettings]
 
@@ -1995,7 +2056,7 @@ class SinksEntry(TypedDict):
     """The fields a keyed mode uses: each Dataset's own key when left out."""
 
     mode: NotRequired[Literal["append", "upsert", "insert_only", "replace", "history"] | None]
-    """How it writes them: `append` when left out ([`Self::write_mode`])."""
+    """How it writes them: `append` when left out."""
 
     rate: NotRequired[SinksEntryRate | None]
     """Its token bucket: the destination's preset when left out."""
@@ -2045,7 +2106,7 @@ class ConnectionSitePreferencesSettings(TypedDict):
     """
 
     respect_robots_txt: NotRequired[bool]
-    """Whether every crawl request, start URLs and sitemap entries included, and every navigation a handler makes, obeys the site's robots.txt (RFC 9309): a request it disallows, or one waiting on a robots.txt that answers 429 or 5xx or no answer, with no earlier copy, until its retries ran out, ends `skipped` with `robots_txt` and its handler never runs. On by default. Off, robots.txt is neither fetched, read nor stored, and no Crawl-delay is recorded from it, unless `site_preferences.mark_robots_txt_ignored` marks the Records taken against it, the AI-use signals read its `Content-Signal` lines, or a sitemap seed names it for its `Sitemap` lines; its rules are then not applied, and it is listed in the run's result as a value that presses a site harder.
+    """Whether every crawl request, start URLs and sitemap entries included, and every navigation a handler makes, obeys the site's robots.txt (RFC 9309): a request it disallows, or one waiting on a robots.txt that answers 429 or 5xx or no answer, with no earlier copy, until its retries ran out, ends `skipped` with `robots_txt` and its handler never runs. On by default. Off, robots.txt is neither fetched, read nor stored, and no Crawl-delay is recorded from it, unless `site_preferences.mark_robots_txt_ignored` marks the Records taken against it, the AI-use signals read its `Content-Signal` lines, or a sitemap seed names it for its `Sitemap` lines; its rules are then not applied, and it is listed in the run's result as a value that presses a site harder; a Client acting for a model never switches it off unless the layers below already do.
 
     `site_preferences.respect_robots_txt`.
     """
@@ -2057,7 +2118,7 @@ class ConnectionSitePreferencesSettings(TypedDict):
     """
 
     robots_txt_user_agent: NotRequired[str | None]
-    """The operator's own robots.txt product token, letters, `_` and `-`: a crawl obeys the robots.txt groups naming it merged with those naming `goodfetch-foxhound`, each matched as a whole token in any case, and the `*` group only when neither has one. None by default. A value is listed in the run's result as one that presses a site harder.
+    """The operator's own robots.txt product token, letters, `_` and `-`: a crawl obeys the robots.txt groups naming it merged with those naming `goodfetch-foxhound`, each matched as a whole token in any case, and the `*` group only when neither has one. None by default. A value is listed in the run's result as one that presses a site harder; a Client acting for a model never sets it.
 
     `site_preferences.robots_txt_user_agent`.
     """
@@ -2209,7 +2270,7 @@ class ConnectionTimeoutSettings(TypedDict):
     """
 
     secret: NotRequired[timedelta]
-    """How long a Secret provider may take to answer one reference before the resolution fails with `secret_unavailable`, `failure: "timed_out"`: 30 s. A provider that answers it is briefly busy, such as a rate limit's, is asked again within it, with exponential backoff and full jitter, after its `Retry-After` when it gave one.
+    """How long a Secret provider may take to answer one reference before the resolution fails with `secret_unavailable`, `failure: "timed_out"`, or `"resolver_failed"` for the program's own `resolveSecret`, asked for a `caller:` reference: 30 s. A provider that answers it is briefly busy, such as a rate limit's, is asked again within it, with exponential backoff and full jitter, after its `Retry-After` when it gave one.
 
     `timeout.secret`.
     """
@@ -2310,9 +2371,17 @@ class FoxhoundSettings(TypedDict):
 
     dataset: NotRequired[ConnectionDatasetSettings]
 
+    datasets: NotRequired[Mapping[str, DatasetsEntry]]
+    """Per-Dataset settings, each by its Dataset's name, as `datasets.<name>.*`: `retention`, how long in milliseconds the engine keeps committed Records of that Dataset before deleting them (none by default: nothing is deleted). Applied when the Run starts and then on a timer task of the Run's tasks, never on a Record's commit or an attempt (ADRs 0016 and 0140). Empty by default. Set on a connection or a crawl's Run; a Label refuses it with `setting_not_applicable`.
+
+    `datasets`.
+    """
+
     effect: NotRequired[ConnectionEffectSettings]
 
     egress: NotRequired[ConnectionEgressSettings]
+
+    escalation: NotRequired[ConnectionEscalationSettings]
 
     export: NotRequired[ConnectionExportSettings]
 
@@ -2641,6 +2710,16 @@ class RunCrawlScopeSettings(TypedDict):
     """
 
 
+class RunCrawlTrapLinksSettings(TypedDict):
+    """The `crawl.trap_links` settings of `CrawlSettings`."""
+
+    avoid: NotRequired[bool]
+    """Whether the Frontier avoids links a person cannot see (ADR 0035), set for the Run or for one of its Labels, whose own value wins for its requests. On by default: on the browser tier, invisible trap links are not added, with `trap_link`, and on the HTTP tier, markup-hidden links are marked as suspected traps that a browser tier never follows (`decoy`). Off, `trap_links::judge` runs on no link of a links batch and nothing of it is written, so hidden links are added and followed like any other; Site preferences such as robots.txt and use signals are still obeyed (ADR 0086). Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, and carries the warning `trap_links_off` (ADR 0023).
+
+    `crawl.trap_links.avoid`.
+    """
+
+
 class RunCrawlSettings(TypedDict):
     """The `crawl` settings of `CrawlSettings`."""
 
@@ -2724,6 +2803,18 @@ class RunCrawlSettings(TypedDict):
     `crawl.max_url_length`.
     """
 
+    min_sink_guarantee: NotRequired[Literal["fenced", "record_fenced", "keyed", "at_least_once"] | None]
+    """The weakest Guarantee class a crawl's Run accepts of each of its Sinks, from the strongest: `fenced`, `record_fenced`, `keyed` or `at_least_once` (ADR 0026). Each Sink is probed at the Run's start, and a Sink whose probe proves a weaker class, or fails, refuses the start with `sink_guarantee_unmet` before the Run does any work. None by default: any class is accepted, and a Sink whose probe fails delivers nothing; `null` clears it.
+
+    `crawl.min_sink_guarantee`.
+    """
+
+    on_sink_failure: NotRequired[Literal["continue", "stop"]]
+    """Whether collection goes on when a Sink fails (`continue`, the default) or stops at the next safe point (`stop`), so a destination's outage never stops a crawl unasked (ADR 0026).
+
+    `crawl.on_sink_failure`.
+    """
+
     path_budgets: NotRequired[list[CrawlPathBudgetsItem]]
     """Budgets for sections of a site, each a table of `pattern`, a glob read as Playwright reads one and matched in the engine against a URL's path and query, such as `/shop?*`, and `max_requests`: the first entry whose pattern a request's URL matches counts it, and once that entry counted `max_requests`, a further request it matches first is not added, with `path_budget`, and a Run that refused one ends `incomplete`, its reasons naming the pattern and the count. A later entry the URL also matches does not count it. None by default.
 
@@ -2741,6 +2832,8 @@ class RunCrawlSettings(TypedDict):
     """
 
     scope: NotRequired[RunCrawlScopeSettings]
+
+    trap_links: NotRequired[RunCrawlTrapLinksSettings]
 
 
 class RunDatasetQuerySettings(TypedDict):
@@ -2831,7 +2924,7 @@ class RunEgressSettings(TypedDict):
     """
 
     local_addresses: NotRequired[list[str] | str | None]
-    """The addresses a Session's connections and DNS queries leave from (ADR 0044): a list of the host's IP addresses, such as `["192.0.2.10", "2001:db8::10"]`, a network interface's name, such as `eth0`, whose addresses are read when each Session starts, or an IPv6 prefix, such as `2001:db8:1::/48`. Each Session binds one address of each IP family for its life, new Sessions spread round-robin across the blocks `egress.rotation_block.ipv4` and `.ipv6` size. A prefix covers the host's addresses inside it, and on Linux any address of it once `net.ipv6.ip_nonlocal_bind` is 1 and the prefix is routed locally. A value that yields no address the host can use refuses the run with `local_address_unavailable`, and a site with no address in a family the Session holds fails with `address_family_unavailable`. None by default: the address the OS chooses. A Recipe may expose it but never sets it, since its addresses are the machine's own.
+    """The addresses a Session's connections and DNS queries leave from (ADR 0044): a list of the host's IP addresses, such as `["192.0.2.10", "2001:db8::10"]`, a network interface's name, such as `eth0`, whose addresses are read when each Session starts, or an IPv6 prefix, such as `2001:db8:1::/48`. Each Session binds one address of each IP family for its life, new Sessions spread round-robin across the blocks `egress.rotation_block.ipv4` and `.ipv6` size. Naming an interface also binds each socket to its device on Linux (`SO_BINDTODEVICE`), macOS and illumos (`IP_BOUND_IF`); Windows binds by the interface's address under its strong host model (the interface needs its own route, and an administrator can change this with `WeakHostSend`). A prefix covers the host's addresses inside it, and on Linux any address of it once `net.ipv6.ip_nonlocal_bind` is 1 and the prefix is routed locally. A value that yields no address the host can use refuses the run with `local_address_unavailable`, and a site with no address in a family the Session holds fails with `address_family_unavailable`. None by default: the address the OS chooses. A Recipe may expose it but never sets it, since its addresses are the machine's own.
 
     `egress.local_addresses`.
     """
@@ -2849,6 +2942,22 @@ class RunEgressSettings(TypedDict):
     """
 
     rotation_block: NotRequired[RunEgressRotationBlockSettings]
+
+
+class RunEscalationSettings(TypedDict):
+    """The `escalation` settings of `CrawlSettings`."""
+
+    proxy_kinds: NotRequired[list[Literal["datacenter", "isp", "residential", "mobile"]] | None]
+    """The ordered proxy kinds (`datacenter`, `isp`, `residential`, `mobile`) a crawl's Session pool climbs on a 401, 403 or 429 without a challenge page: unset, the kinds the Run's Proxy provider configures, cheapest first, so a run with no paid pool configured spends nothing; set, it narrows that list. A Recipe may set it, as `proxy.kind` is; a Client acting for a model is refused with `setting_locked`.
+
+    `escalation.proxy_kinds`.
+    """
+
+    trial_interval: NotRequired[timedelta | None]
+    """How often an escalated domain sends one trial request through a Session at the proxy kind below, stepping back down when it succeeds and keeping the costlier kind when it is blocked: 600 s (10 minutes). Unset (`null`), no periodic trial runs.
+
+    `escalation.trial_interval`.
+    """
 
 
 class RunExportCsvSettings(TypedDict):
@@ -3279,19 +3388,19 @@ class RunPolitenessBackoffSettings(TypedDict):
     """The `politeness.backoff` settings of `CrawlSettings`."""
 
     enabled: NotRequired[bool]
-    """Whether a domain that answers 429, 502, 503 or 504, or does not answer in time, is backed off, and its `Retry-After` waited out, for every run of the user that shares Politeness. Off, the run ignores both, and it is listed in the run's result.
+    """Whether a domain that answers 429, 502, 503 or 504, or does not answer in time, is backed off, and its `Retry-After` waited out, for every run of the user that shares Politeness. Off, the run ignores both, and it is listed in the run's result; a Client acting for a model never switches it off unless the layers below already do.
 
     `politeness.backoff.enabled`.
     """
 
     initial: NotRequired[timedelta]
-    """The shortest wait of a domain's backoff: each wait is drawn at random between it and three times the previous wait (the first between it and three times it), never above `politeness.backoff.max`: 2 s. A shorter value is listed in the run's result.
+    """The shortest wait of a domain's backoff: each wait is drawn at random between it and three times the previous wait (the first between it and three times it), never above `politeness.backoff.max`: 2 s. A shorter value is listed in the run's result; a Client acting for a model never sets a value shorter than 2 s and shorter than the layers below.
 
     `politeness.backoff.initial`.
     """
 
     max: NotRequired[timedelta]
-    """The longest wait of a domain's backoff: 60 s. A `Retry-After` may hold the domain longer, up to `politeness.retry_after.max`. A shorter value is listed in the run's result.
+    """The longest wait of a domain's backoff: 60 s. A `Retry-After` may hold the domain longer, up to `politeness.retry_after.max`. A shorter value is listed in the run's result; a Client acting for a model never sets a value shorter than 60 s and shorter than the layers below.
 
     `politeness.backoff.max`.
     """
@@ -3313,13 +3422,13 @@ class RunPolitenessDomainSettings(TypedDict):
     """
 
     concurrency: NotRequired[int | None]
-    """How many requests may be in flight at once on one domain key, counted across every run of the user that shares Politeness: a run admits one only while that combined count is below its own value. None by default until the fetch tiers set ADR 0086's default of 1. A value above 1 is listed in the run's result as one that presses a site harder.
+    """How many requests may be in flight at once on one domain key, counted across every run of the user that shares Politeness: a run admits one only while that combined count is below its own value. 1 by default (ADR 0086). A value above 1 (or `null`) is listed in the run's result as one that presses a site harder; a Client acting for a model never sets a value harder than 1 and the layers below.
 
     `politeness.domain.concurrency`.
     """
 
     delay: NotRequired[timedelta | None]
-    """How long a run waits after the last request start on a domain key, by any run of the user that shares Politeness, before it starts another there. None by default until the fetch tiers set ADR 0086's default of 1 s. A value below 1 s is listed in the run's result as one that presses a site harder.
+    """How long a run waits after the last request start on a domain key, by any run of the user that shares Politeness, before it starts another there. 1 s by default (ADR 0086); 0 means no delay. A value below 1 s (or `null`) is listed in the run's result as one that presses a site harder; a Client acting for a model never sets a value shorter than 1 s (or `null`) and shorter than the layers below.
 
     `politeness.domain.delay`.
     """
@@ -3328,6 +3437,16 @@ class RunPolitenessDomainSettings(TypedDict):
     """How many crawl requests a minute may start on one domain key, counted across every run of the user that shares Politeness, as a token bucket of `politeness.domain.burst` tokens refilled at this rate: 30 holds a site to 30 requests a minute. Each run is held to its own value; the delay between starts still applies. None by default.
 
     `politeness.domain.rate`.
+    """
+
+
+class RunPolitenessIpSettings(TypedDict):
+    """The `politeness.ip` settings of `CrawlSettings`."""
+
+    concurrency: NotRequired[int | None]
+    """How many crawl requests may be in flight at once to one resolved IP address, counted across every run of the user that shares Politeness: a run admits one only while that combined count is below its own value. At least 1; none by default, for no per-IP cap.
+
+    `politeness.ip.concurrency`.
     """
 
 
@@ -3369,6 +3488,8 @@ class RunPolitenessSettings(TypedDict):
     """
 
     domain: NotRequired[RunPolitenessDomainSettings]
+
+    ip: NotRequired[RunPolitenessIpSettings]
 
     proxy: NotRequired[RunPolitenessProxySettings]
 
@@ -3789,7 +3910,7 @@ class RunSitePreferencesSettings(TypedDict):
     """
 
     respect_robots_txt: NotRequired[bool]
-    """Whether every crawl request, start URLs and sitemap entries included, and every navigation a handler makes, obeys the site's robots.txt (RFC 9309): a request it disallows, or one waiting on a robots.txt that answers 429 or 5xx or no answer, with no earlier copy, until its retries ran out, ends `skipped` with `robots_txt` and its handler never runs. On by default. Off, robots.txt is neither fetched, read nor stored, and no Crawl-delay is recorded from it, unless `site_preferences.mark_robots_txt_ignored` marks the Records taken against it, the AI-use signals read its `Content-Signal` lines, or a sitemap seed names it for its `Sitemap` lines; its rules are then not applied, and it is listed in the run's result as a value that presses a site harder.
+    """Whether every crawl request, start URLs and sitemap entries included, and every navigation a handler makes, obeys the site's robots.txt (RFC 9309): a request it disallows, or one waiting on a robots.txt that answers 429 or 5xx or no answer, with no earlier copy, until its retries ran out, ends `skipped` with `robots_txt` and its handler never runs. On by default. Off, robots.txt is neither fetched, read nor stored, and no Crawl-delay is recorded from it, unless `site_preferences.mark_robots_txt_ignored` marks the Records taken against it, the AI-use signals read its `Content-Signal` lines, or a sitemap seed names it for its `Sitemap` lines; its rules are then not applied, and it is listed in the run's result as a value that presses a site harder; a Client acting for a model never switches it off unless the layers below already do.
 
     `site_preferences.respect_robots_txt`.
     """
@@ -3801,7 +3922,7 @@ class RunSitePreferencesSettings(TypedDict):
     """
 
     robots_txt_user_agent: NotRequired[str | None]
-    """The operator's own robots.txt product token, letters, `_` and `-`: a crawl obeys the robots.txt groups naming it merged with those naming `goodfetch-foxhound`, each matched as a whole token in any case, and the `*` group only when neither has one. None by default. A value is listed in the run's result as one that presses a site harder.
+    """The operator's own robots.txt product token, letters, `_` and `-`: a crawl obeys the robots.txt groups naming it merged with those naming `goodfetch-foxhound`, each matched as a whole token in any case, and the `*` group only when neither has one. None by default. A value is listed in the run's result as one that presses a site harder; a Client acting for a model never sets it.
 
     `site_preferences.robots_txt_user_agent`.
     """
@@ -3947,7 +4068,7 @@ class RunTimeoutSettings(TypedDict):
     """
 
     secret: NotRequired[timedelta]
-    """How long a Secret provider may take to answer one reference before the resolution fails with `secret_unavailable`, `failure: "timed_out"`: 30 s. A provider that answers it is briefly busy, such as a rate limit's, is asked again within it, with exponential backoff and full jitter, after its `Retry-After` when it gave one.
+    """How long a Secret provider may take to answer one reference before the resolution fails with `secret_unavailable`, `failure: "timed_out"`, or `"resolver_failed"` for the program's own `resolveSecret`, asked for a `caller:` reference: 30 s. A provider that answers it is briefly busy, such as a rate limit's, is asked again within it, with exponential backoff and full jitter, after its `Retry-After` when it gave one.
 
     `timeout.secret`.
     """
@@ -4036,9 +4157,17 @@ class CrawlSettings(TypedDict):
 
     dataset: NotRequired[RunDatasetSettings]
 
+    datasets: NotRequired[Mapping[str, DatasetsEntry]]
+    """Per-Dataset settings, each by its Dataset's name, as `datasets.<name>.*`: `retention`, how long in milliseconds the engine keeps committed Records of that Dataset before deleting them (none by default: nothing is deleted). Applied when the Run starts and then on a timer task of the Run's tasks, never on a Record's commit or an attempt (ADRs 0016 and 0140). Empty by default. Set on a connection or a crawl's Run; a Label refuses it with `setting_not_applicable`.
+
+    `datasets`.
+    """
+
     effect: NotRequired[RunEffectSettings]
 
     egress: NotRequired[RunEgressSettings]
+
+    escalation: NotRequired[RunEscalationSettings]
 
     export: NotRequired[RunExportSettings]
 
@@ -4117,6 +4246,16 @@ class LabelCrawlRetrySettings(TypedDict):
     """
 
 
+class LabelCrawlTrapLinksSettings(TypedDict):
+    """The `crawl.trap_links` settings of `LabelSettings`."""
+
+    avoid: NotRequired[bool]
+    """Whether the Frontier avoids links a person cannot see (ADR 0035), set for the Run or for one of its Labels, whose own value wins for its requests. On by default: on the browser tier, invisible trap links are not added, with `trap_link`, and on the HTTP tier, markup-hidden links are marked as suspected traps that a browser tier never follows (`decoy`). Off, `trap_links::judge` runs on no link of a links batch and nothing of it is written, so hidden links are added and followed like any other; Site preferences such as robots.txt and use signals are still obeyed (ADR 0086). Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, and carries the warning `trap_links_off` (ADR 0023).
+
+    `crawl.trap_links.avoid`.
+    """
+
+
 class LabelCrawlSettings(TypedDict):
     """The `crawl` settings of `LabelSettings`."""
 
@@ -4133,6 +4272,8 @@ class LabelCrawlSettings(TypedDict):
     """
 
     retry: NotRequired[LabelCrawlRetrySettings]
+
+    trap_links: NotRequired[LabelCrawlTrapLinksSettings]
 
 
 class LabelFetchKeptResponsesSettings(TypedDict):

@@ -11,14 +11,14 @@ use goodfetch_protocol::page::identity::{
 };
 
 use crate::call::Call;
-use crate::connection::ClientConnection;
+use crate::connection::{ClientConnection, Core};
 use crate::host::ConnectionHost;
 
 /// A Connection's Saved identities: `connection.identities()`. Each call acts
 /// on this Product major's encrypted Saved identity store. Cloning is cheap.
 #[derive(Clone, Debug)]
 pub struct Identities {
-    connection: ClientConnection,
+    connection: Core,
 }
 
 impl ClientConnection {
@@ -26,7 +26,7 @@ impl ClientConnection {
     #[must_use]
     pub fn identities(&self) -> Identities {
         Identities {
-            connection: self.clone(),
+            connection: self.core().clone(),
         }
     }
 }

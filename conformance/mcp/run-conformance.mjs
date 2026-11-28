@@ -14,9 +14,9 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(__dirname, "../..");
-const EXPECTED_DIR = path.join(__dirname, "expected-failures");
+const currentDir = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(currentDir, "../..");
+const EXPECTED_DIR = path.join(currentDir, "expected-failures");
 
 const REVISIONS = [
   { version: "2025-03-26", mode: "spec-version" },
@@ -36,10 +36,18 @@ function parseArgs(argv) {
   let target = "both"; // "collie" | "fixture" | "both"
   let skipStdio = false;
   let skipExtensions = false;
+  let collieBin = null;
+  let fixtureBin = null;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--target" && argv[i + 1]) {
       target = argv[i + 1];
+      i += 1;
+    } else if (arg === "--collie-bin" && argv[i + 1]) {
+      collieBin = argv[i + 1];
+      i += 1;
+    } else if (arg === "--fixture-bin" && argv[i + 1]) {
+      fixtureBin = argv[i + 1];
       i += 1;
     } else if (arg === "--skip-stdio") {
       skipStdio = true;
@@ -51,12 +59,40 @@ function parseArgs(argv) {
       throw new Error(`unknown argument: ${arg}`);
     }
   }
-  return { revision, target, skipStdio, skipExtensions };
+  return { revision, target, skipStdio, skipExtensions, collieBin, fixtureBin };
 }
 
 function binaryPath(name) {
+  const manifestPath = process.env.GOODFETCH_TEST_TOOLS;
+  if (manifestPath && fs.existsSync(manifestPath)) {
+    try {
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+      if (name === "goodfetch-collie" && typeof manifest.collie === "string") {
+        return manifest.collie;
+      }
+      if (name === "goodfetch-foxhound" && typeof manifest.foxhound === "string") {
+        return manifest.foxhound;
+      }
+      if (typeof manifest.collie === "string") {
+        const sibling = path.join(
+          path.dirname(manifest.collie),
+          `${name}${process.platform === "win32" ? ".exe" : ""}`,
+        );
+        if (fs.existsSync(sibling)) {
+          return sibling;
+        }
+      }
+    } catch {
+      // Fall back to target directory layout below.
+    }
+  }
   const targetDir = process.env.CARGO_TARGET_DIR || path.join(REPO_ROOT, "target");
   const ext = process.platform === "win32" ? ".exe" : "";
+  const profile = process.env.CI ? "ci-test" : "debug";
+  const candidate = path.join(targetDir, profile, `${name}${ext}`);
+  if (fs.existsSync(candidate)) {
+    return candidate;
+  }
   return path.join(targetDir, "debug", `${name}${ext}`);
 }
 
@@ -98,7 +134,7 @@ async function startHttpServer(bin, args) {
       try {
         resolve(JSON.parse(line));
       } catch (err) {
-        reject(new Error(`invalid startup JSON from ${bin}: ${line} (${err})`));
+        reject(new Error(`invalid startup JSON from ${bin}: ${line} (${String(err)})`));
       }
     });
     child.once("exit", (code, signal) => {
@@ -205,15 +241,21 @@ async function startAuthProxy(targetUrl, token) {
 
 /**
  * Verifies stdio framing strictly under `trace` logging: every stdout line must
- * be a valid JSON-RPC 2.0 object, with no stray text or whitespace.
+ * be a valid JSON-RPC 2.0 object, with no stray text or whitespace, including
+ * any extra lines written before or during shutdown.
  */
 async function checkStrictStdio(bin, args) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "goodfetch-mcp-stdio-"));
-  fs.mkdirSync(path.join(home, "config"), { recursive: true });
-  fs.writeFileSync(path.join(home, "config", "config.toml"), '[log]\nlevel = "trace"\n');
+  fs.mkdirSync(path.join(home, "0.0"), { recursive: true });
+  fs.writeFileSync(
+    path.join(home, "0.0", "configuration.toml"),
+    'version = "0.1"\n\n[settings.log]\nlevel = "trace"\n',
+  );
 
+  const env = cleanEnv(home);
+  env.RUST_LOG = "trace";
   const child = spawn(bin, args, {
-    env: cleanEnv(home),
+    env,
     stdio: ["pipe", "pipe", "pipe"],
   });
 
@@ -221,36 +263,6 @@ async function checkStrictStdio(bin, args) {
   child.stderr.on("data", (chunk) => {
     stderrBuf += chunk.toString("utf8");
   });
-
-  const rl = readline.createInterface({ input: child.stdout });
-  const lines = [];
-  let lineResolver = null;
-  rl.on("line", (line) => {
-    if (lineResolver) {
-      const resolve = lineResolver;
-      lineResolver = null;
-      resolve(line);
-    } else {
-      lines.push(line);
-    }
-  });
-
-  const nextLine = () =>
-    new Promise((resolve, reject) => {
-      if (lines.length > 0) {
-        resolve(lines.shift());
-        return;
-      }
-      const timer = setTimeout(() => {
-        reject(
-          new Error(`timed out waiting for stdio JSON-RPC line from ${bin}; stderr:\n${stderrBuf}`),
-        );
-      }, 15_000);
-      lineResolver = (line) => {
-        clearTimeout(timer);
-        resolve(line);
-      };
-    });
 
   const assertJsonRpcLine = (line) => {
     if (!line || line !== line.trim()) {
@@ -270,6 +282,67 @@ async function checkStrictStdio(bin, args) {
     return parsed;
   };
 
+  const rl = readline.createInterface({ input: child.stdout });
+  const parsedQueue = [];
+  let lineWaiter = null;
+  let strictViolation = null;
+  const rlClosed = new Promise((resolve) => {
+    rl.once("close", resolve);
+  });
+
+  rl.on("line", (line) => {
+    let parsed;
+    try {
+      parsed = assertJsonRpcLine(line);
+    } catch (err) {
+      const failure = err instanceof Error ? err : new Error(String(err));
+      if (!strictViolation) {
+        strictViolation = failure;
+      }
+      if (lineWaiter) {
+        const waiter = lineWaiter;
+        lineWaiter = null;
+        waiter.reject(failure);
+      }
+      return;
+    }
+    if (lineWaiter) {
+      const waiter = lineWaiter;
+      lineWaiter = null;
+      waiter.resolve(parsed);
+    } else {
+      parsedQueue.push(parsed);
+    }
+  });
+
+  const nextMessage = () =>
+    new Promise((resolve, reject) => {
+      if (strictViolation) {
+        reject(strictViolation);
+        return;
+      }
+      if (parsedQueue.length > 0) {
+        resolve(parsedQueue.shift());
+        return;
+      }
+      const timer = setTimeout(() => {
+        lineWaiter = null;
+        reject(
+          new Error(`timed out waiting for stdio JSON-RPC line from ${bin}; stderr:\n${stderrBuf}`),
+        );
+      }, 15_000);
+      lineWaiter = {
+        resolve: (msg) => {
+          clearTimeout(timer);
+          resolve(msg);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      };
+    });
+
   try {
     child.stdin.write(
       `${JSON.stringify({
@@ -283,7 +356,7 @@ async function checkStrictStdio(bin, args) {
         },
       })}\n`,
     );
-    const init = assertJsonRpcLine(await nextLine());
+    const init = await nextMessage();
     if (init.id !== 1 || !init.result) {
       throw new Error(`unexpected initialize reply from ${bin}: ${JSON.stringify(init)}`);
     }
@@ -293,26 +366,37 @@ async function checkStrictStdio(bin, args) {
     child.stdin.write(
       `${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })}\n`,
     );
-    const tools = assertJsonRpcLine(await nextLine());
+    const tools = await nextMessage();
     if (tools.id !== 2 || !Array.isArray(tools.result?.tools)) {
       throw new Error(`unexpected tools/list reply from ${bin}: ${JSON.stringify(tools)}`);
     }
     child.stdin.end();
     await new Promise((resolve, reject) => {
+      const exitTimer = setTimeout(() => {
+        child.kill("SIGKILL");
+        reject(new Error(`${bin} stdio did not exit after stdin close; stderr:\n${stderrBuf}`));
+      }, 10_000);
       child.once("exit", (code) => {
+        clearTimeout(exitTimer);
         if (code === 0) resolve();
         else reject(new Error(`${bin} stdio exited with ${code}; stderr:\n${stderrBuf}`));
       });
     });
+    await rlClosed;
+    if (strictViolation) {
+      throw strictViolation;
+    }
   } finally {
     rl.close();
-    child.kill("SIGTERM");
+    if (child.exitCode === null) {
+      child.kill("SIGTERM");
+    }
     fs.rmSync(home, { recursive: true, force: true });
   }
 }
 
 async function runConformanceCli(args) {
-  const bin = path.join(__dirname, "node_modules", ".bin", "conformance");
+  const bin = path.join(currentDir, "node_modules", ".bin", "conformance");
   return new Promise((resolve) => {
     const child = spawn(bin, args, {
       cwd: REPO_ROOT,
@@ -323,7 +407,9 @@ async function runConformanceCli(args) {
 }
 
 async function main() {
-  const { revision, target, skipStdio, skipExtensions } = parseArgs(process.argv.slice(2));
+  const { revision, target, skipStdio, skipExtensions, collieBin, fixtureBin } = parseArgs(
+    process.argv.slice(2),
+  );
   const selectedRevisions = revision ? REVISIONS.filter((r) => r.version === revision) : REVISIONS;
   if (selectedRevisions.length === 0) {
     console.error(`unknown MCP revision: ${revision}`);
@@ -400,7 +486,7 @@ async function main() {
     if (target === "collie" || target === "both") {
       await runServerTarget(
         "goodfetch-collie",
-        binaryPath("goodfetch-collie"),
+        collieBin || binaryPath("goodfetch-collie"),
         ["mcp", "--attached"],
         ["mcp", "--attached", "--http", "127.0.0.1:0"],
         (name) => path.join(EXPECTED_DIR, `${name}.yaml`),
@@ -410,7 +496,7 @@ async function main() {
     if (target === "fixture" || target === "both") {
       await runServerTarget(
         "goodfetch-mcp-fixture-server",
-        binaryPath("goodfetch-mcp-fixture-server"),
+        fixtureBin || binaryPath("goodfetch-mcp-fixture-server"),
         ["--stdio"],
         ["--http", "127.0.0.1:0"],
         () => path.join(EXPECTED_DIR, "fixture.yaml"),

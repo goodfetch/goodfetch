@@ -134,9 +134,31 @@ class _StreamTransport:
 
 
 def collie_binary_path() -> Path:
-    """Resolve the commit's `goodfetch-collie` executable path."""
+    """Resolve `goodfetch-collie` (`GOODFETCH_TEST_TOOLS` first, then target dir)."""
+    manifest_raw = os.environ.get("GOODFETCH_TEST_TOOLS")
+    if manifest_raw:
+        manifest_path = Path(manifest_raw)
+        if manifest_path.is_file():
+            try:
+                manifest = cast(
+                    "dict[str, object]",
+                    json.loads(manifest_path.read_text(encoding="utf-8")),
+                )
+            except (OSError, json.JSONDecodeError) as exc:
+                msg = (
+                    f"failed to read GOODFETCH_TEST_TOOLS manifest "
+                    f"{manifest_path}: {exc}"
+                )
+                raise RuntimeError(msg) from exc
+            collie = manifest.get("collie")
+            if isinstance(collie, str) and collie:
+                return Path(collie)
     target_dir = Path(os.environ.get("CARGO_TARGET_DIR", str(REPO_ROOT / "target")))
     suffix = ".exe" if os.name == "nt" else ""
+    profile = "ci-test" if os.environ.get("CI") else "debug"
+    candidate = target_dir / profile / f"goodfetch-collie{suffix}"
+    if candidate.is_file():
+        return candidate
     return target_dir / "debug" / f"goodfetch-collie{suffix}"
 
 
@@ -238,15 +260,16 @@ async def _strict_stdio_streams(
         ReadStream[SessionMessage | Exception],
         WriteStream[SessionMessage],
         list[StrictStdoutError],
+        list[str],
     ],
     None,
 ]:
-    """Spawn Collie over stdio with StrictStdout and optional version pinning."""
+    """Spawn Collie over stdio with StrictStdout, captured stderr, and version pin."""
     proc = await anyio.open_process(
         [str(binary), *base_args],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
         env=clean_collie_env(home),
     )
     read_send, read_recv = anyio.create_memory_object_stream[
@@ -254,6 +277,16 @@ async def _strict_stdio_streams(
     ](64)
     write_send, write_recv = anyio.create_memory_object_stream[SessionMessage](64)
     strict_errors: list[StrictStdoutError] = []
+    stderr_chunks: list[str] = []
+
+    async def pump_stderr() -> None:
+        assert proc.stderr is not None
+        with contextlib.suppress(anyio.EndOfStream):
+            while True:
+                chunk = await proc.stderr.receive()
+                if not chunk:
+                    break
+                stderr_chunks.append(chunk.decode("utf-8", errors="replace"))
 
     async def pump_stdout() -> None:
         assert proc.stdout is not None
@@ -292,10 +325,11 @@ async def _strict_stdio_streams(
                 await proc.stdin.aclose()
 
     async with proc, anyio.create_task_group() as tg:
+        tg.start_soon(pump_stderr)
         tg.start_soon(pump_stdout)
         tg.start_soon(pump_stdin)
         try:
-            yield (read_recv, write_send, strict_errors)
+            yield (read_recv, write_send, strict_errors, stderr_chunks)
         finally:
             await write_send.aclose()
             with contextlib.suppress(ProcessLookupError):
@@ -308,36 +342,71 @@ async def _start_collie_http(
     binary: Path,
     base_args: Sequence[str],
     proving_ground: ProvingGroundTarget | None = None,
-) -> AsyncGenerator[tuple[str, str], None]:
+) -> AsyncGenerator[tuple[str, str, list[str]], None]:
     """Start `goodfetch-collie mcp --attached --http 127.0.0.1:0` in a trace home."""
     home = make_trace_home("goodfetch-mcp-py-http-", proving_ground)
     proc = await anyio.open_process(
         [str(binary), *base_args, "--http", "127.0.0.1:0"],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
         env=clean_collie_env(home),
     )
+    stderr_chunks: list[str] = []
+
+    async def pump_stderr() -> None:
+        assert proc.stderr is not None
+        with contextlib.suppress(anyio.EndOfStream):
+            while True:
+                chunk = await proc.stderr.receive()
+                if not chunk:
+                    break
+                stderr_chunks.append(chunk.decode("utf-8", errors="replace"))
+
     try:
-        assert proc.stdout is not None
-        startup_line = ""
-        with anyio.fail_after(15):
-            async for line in _iter_lines(proc.stdout):
-                startup_line = line
-                break
-        if not startup_line:
-            raise RuntimeError(f"{binary} exited before writing HTTP startup JSON")
-        startup = cast("dict[str, object]", json.loads(startup_line))
-        address = str(startup["address"])
-        token = str(startup["token"])
-        yield (address, token)
+        try:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(pump_stderr)
+                try:
+                    assert proc.stdout is not None
+                    startup_line = ""
+                    with anyio.fail_after(15):
+                        async for line in _iter_lines(proc.stdout):
+                            startup_line = line
+                            break
+                    if not startup_line:
+                        stderr_text = "".join(stderr_chunks).strip()
+                        msg = f"{binary} exited before writing HTTP startup JSON"
+                        if stderr_text:
+                            msg = f"{msg}\nstderr:\n{stderr_text}"
+                        raise RuntimeError(msg)
+                    try:
+                        startup = cast("dict[str, object]", json.loads(startup_line))
+                        address = str(startup["address"])
+                        token = str(startup["token"])
+                    except (ValueError, KeyError, TypeError) as exc:
+                        stderr_text = "".join(stderr_chunks).strip()
+                        msg = (
+                            f"{binary} wrote invalid HTTP startup JSON: "
+                            f"{startup_line!r} ({exc})"
+                        )
+                        if stderr_text:
+                            msg = f"{msg}\nstderr:\n{stderr_text}"
+                        raise RuntimeError(msg) from exc
+                    yield (address, token, stderr_chunks)
+                finally:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.terminate()
+                    with anyio.move_on_after(3, shield=True):
+                        await proc.wait()
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                    tg.cancel_scope.cancel()
+        except ExceptionGroup as eg:
+            if len(eg.exceptions) == 1:
+                raise eg.exceptions[0] from None
+            raise
     finally:
-        with contextlib.suppress(ProcessLookupError):
-            proc.terminate()
-        with anyio.move_on_after(3, shield=True):
-            await proc.wait()
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
         shutil.rmtree(home, ignore_errors=True)
 
 
@@ -555,25 +624,34 @@ async def _run_stdio_cell(
             read_stream,
             write_stream,
             strict_errors,
+            stderr_chunks,
         ):
-            if cell.revision == "2026-07-28":
-                transport = _StreamTransport(read_stream, write_stream)
-                async with Client(transport, mode="2026-07-28") as client:
-                    result = await _exercise_session(
-                        cell,
-                        client.session,
-                        client.protocol_version or "",
-                        proving_ground,
-                    )
-            else:
-                async with ClientSession(read_stream, write_stream) as session:
-                    init = await session.initialize()
-                    result = await _exercise_session(
-                        cell, session, init.protocol_version, proving_ground
-                    )
-            if strict_errors:
-                raise strict_errors[0]
-            return result
+            try:
+                if cell.revision == "2026-07-28":
+                    transport = _StreamTransport(read_stream, write_stream)
+                    async with Client(transport, mode="2026-07-28") as client:
+                        result = await _exercise_session(
+                            cell,
+                            client.session,
+                            client.protocol_version or "",
+                            proving_ground,
+                        )
+                else:
+                    async with ClientSession(read_stream, write_stream) as session:
+                        init = await session.initialize()
+                        result = await _exercise_session(
+                            cell, session, init.protocol_version, proving_ground
+                        )
+                if strict_errors:
+                    raise strict_errors[0]
+                return result
+            except Exception as exc:
+                stderr_text = "".join(stderr_chunks).strip()
+                if stderr_text:
+                    raise MatrixCellError(
+                        cell, f"{exc}\nstderr:\n{stderr_text}"
+                    ) from exc
+                raise
     finally:
         shutil.rmtree(home, ignore_errors=True)
 
@@ -587,41 +665,50 @@ async def _run_http_cell(
     async with _start_collie_http(binary, base_args, proving_ground) as (
         address,
         token,
+        stderr_chunks,
     ):
         headers = {"Authorization": f"Bearer {token}"}
-        async with (
-            httpx2.AsyncClient(headers=headers, timeout=60.0) as http_client,
-            streamable_http_client(address, http_client=http_client) as (
-                read_stream,
-                write_stream,
-            ),
-        ):
-            if cell.revision == "2026-07-28":
-                transport = _StreamTransport(read_stream, write_stream)
-                async with Client(transport, mode="2026-07-28") as client:
-                    return await _exercise_session(
-                        cell,
-                        client.session,
-                        client.protocol_version or "",
-                        proving_ground,
-                    )
-            wrapped_read, wrapped_write, forward = _wrap_http_streams_with_pin(
-                read_stream, write_stream, cell.revision
-            )
-            result: MatrixCellResult | None = None
-            async with anyio.create_task_group() as tg:
-                tg.start_soon(forward)
-                try:
-                    async with ClientSession(wrapped_read, wrapped_write) as session:
-                        init = await session.initialize()
-                        result = await _exercise_session(
-                            cell, session, init.protocol_version, proving_ground
+        try:
+            async with (
+                httpx2.AsyncClient(headers=headers, timeout=60.0) as http_client,
+                streamable_http_client(address, http_client=http_client) as (
+                    read_stream,
+                    write_stream,
+                ),
+            ):
+                if cell.revision == "2026-07-28":
+                    transport = _StreamTransport(read_stream, write_stream)
+                    async with Client(transport, mode="2026-07-28") as client:
+                        return await _exercise_session(
+                            cell,
+                            client.session,
+                            client.protocol_version or "",
+                            proving_ground,
                         )
-                finally:
-                    await wrapped_write.aclose()
-                    tg.cancel_scope.cancel()
-            assert result is not None
-            return result
+                wrapped_read, wrapped_write, forward = _wrap_http_streams_with_pin(
+                    read_stream, write_stream, cell.revision
+                )
+                result: MatrixCellResult | None = None
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(forward)
+                    try:
+                        async with ClientSession(
+                            wrapped_read, wrapped_write
+                        ) as session:
+                            init = await session.initialize()
+                            result = await _exercise_session(
+                                cell, session, init.protocol_version, proving_ground
+                            )
+                    finally:
+                        await wrapped_write.aclose()
+                        tg.cancel_scope.cancel()
+                assert result is not None
+                return result
+        except Exception as exc:
+            stderr_text = "".join(stderr_chunks).strip()
+            if stderr_text:
+                raise MatrixCellError(cell, f"{exc}\nstderr:\n{stderr_text}") from exc
+            raise
 
 
 def _parse_json_or_sse(text: str) -> dict[str, object] | None:
@@ -657,7 +744,7 @@ async def run_http_negotiation_cases(
     """Verify unsupported older, unknown newer, and 2026-07-28 missing/stale `_meta`."""
     exe = binary or collie_binary_path()
     async with (
-        _start_collie_http(exe, base_args) as (address, token),
+        _start_collie_http(exe, base_args) as (address, token, _stderr_chunks),
         httpx.AsyncClient(
             headers={
                 "Content-Type": "application/json",

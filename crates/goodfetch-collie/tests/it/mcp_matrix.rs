@@ -13,7 +13,7 @@
     reason = "end-to-end matrix cell exercises handshake, tools/list, Effect + Read against Proving ground, cancel, and docs read"
 )]
 
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Read as _};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,7 +29,10 @@ use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rstest::rstest;
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader as AsyncBufReader};
+use tokio::io::{
+    AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader as AsyncBufReader,
+};
+use tokio_util::task::TaskTracker;
 
 use crate::COLLIE;
 
@@ -180,8 +183,10 @@ async fn proving_ground_start_url(pg: &ProvingGround, task_id: &str) -> String {
 }
 
 fn proving_ground_observation_count(pg: &ProvingGround) -> usize {
-    let body = pg.observations().expect("read Proving ground observations");
-    body["requests"].as_array().map_or(0, Vec::len)
+    pg.received_requests()
+        .expect("read Proving ground requests")
+        .of_the_case()
+        .count()
 }
 
 async fn exercise_rmcp_client(
@@ -357,14 +362,37 @@ async fn exercise_rmcp_client(
         })?;
     let request_id = handle.id.clone();
     tokio::time::sleep(Duration::from_millis(150)).await;
-    let _ = client
+    client
         .peer()
         .notify_cancelled(CancelledNotificationParam::new(
             Some(request_id),
             Some("matrix cancel test".to_owned()),
         ))
-        .await;
-    let _ = tokio::time::timeout(Duration::from_secs(5), handle.await_response()).await;
+        .await
+        .map_err(|err| {
+            cell_error(
+                transport,
+                revision,
+                format!("notify_cancelled failed: {err}"),
+            )
+        })?;
+    match tokio::time::timeout(Duration::from_secs(5), handle.await_response()).await {
+        Ok(Err(_)) => {}
+        Ok(Ok(reply)) => {
+            return Err(cell_error(
+                transport,
+                revision,
+                format!("run_report on a live Run unexpectedly succeeded after cancel: {reply:?}"),
+            ));
+        }
+        Err(_) => {
+            return Err(cell_error(
+                transport,
+                revision,
+                "cancelled run_report timed out after 5s instead of cancelling cleanly",
+            ));
+        }
+    }
 
     // Finish the Run to confirm session health after cancel
     let mut finish_args = Map::new();
@@ -450,20 +478,26 @@ fn run_rmcp_matrix_cell(
                 .args(base_args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null());
+                .stderr(Stdio::piped());
             let mut child = command
                 .spawn()
                 .map_err(|err| cell_error(transport, revision, format!("spawn failed: {err}")))?;
             let child_stdin = child.stdin.take().unwrap();
             let child_stdout = child.stdout.take().unwrap();
+            let mut child_stderr = child.stderr.take().unwrap();
 
             // StrictStdout framing proxy: every line emitted on child stdout
-            // must be valid JSON-RPC 2.0 before forwarding to rmcp.
+            // must be valid JSON-RPC 2.0 before forwarding to rmcp, while
+            // stderr is kept apart and attached to any failure diagnostic.
             let (client_side, mut proxy_side) = tokio::io::duplex(64 * 1024);
             let violation: Arc<tokio::sync::Mutex<Option<String>>> =
                 Arc::new(tokio::sync::Mutex::new(None));
+            let stderr_buf: Arc<tokio::sync::Mutex<String>> =
+                Arc::new(tokio::sync::Mutex::new(String::new()));
+            let tasks = TaskTracker::new();
+
             let violation_clone = Arc::clone(&violation);
-            let pump = tokio::spawn(async move {
+            tasks.spawn(async move {
                 let mut reader = AsyncBufReader::new(child_stdout).lines();
                 while let Ok(Some(line)) = reader.next_line().await {
                     if let Err(reason) = validate_jsonrpc_line(&line) {
@@ -478,6 +512,14 @@ fn run_rmcp_matrix_cell(
                 }
             });
 
+            let stderr_clone = Arc::clone(&stderr_buf);
+            tasks.spawn(async move {
+                let mut buf = Vec::new();
+                let _ = child_stderr.read_to_end(&mut buf).await;
+                *stderr_clone.lock().await = String::from_utf8_lossy(&buf).into_owned();
+            });
+            tasks.close();
+
             let handler = PinnedClient { version };
             let client = match handler
                 .serve_with_lifecycle((client_side, child_stdin), lifecycle)
@@ -485,14 +527,26 @@ fn run_rmcp_matrix_cell(
             {
                 Ok(client) => client,
                 Err(err) => {
+                    let _ = child.kill().await;
+                    tasks.wait().await;
                     let strict_msg = violation.lock().await.clone();
+                    let stderr_text = stderr_buf.lock().await.clone();
+                    let suffix = if stderr_text.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!("\nstderr:\n{stderr_text}")
+                    };
                     return Err(match strict_msg {
                         Some(reason) => cell_error(
                             transport,
                             revision,
-                            format!("StrictStdout violation: {reason}"),
+                            format!("StrictStdout violation: {reason}{suffix}"),
                         ),
-                        None => cell_error(transport, revision, format!("connect failed: {err}")),
+                        None => cell_error(
+                            transport,
+                            revision,
+                            format!("connect failed: {err}{suffix}"),
+                        ),
                     });
                 }
             };
@@ -500,15 +554,21 @@ fn run_rmcp_matrix_cell(
             let outcome = exercise_rmcp_client(&client, transport, revision, pg).await;
             let _ = client.cancel().await;
             let _ = child.kill().await;
-            let _ = pump.await;
+            tasks.wait().await;
+            let stderr_text = stderr_buf.lock().await.clone();
+            let suffix = if stderr_text.trim().is_empty() {
+                String::new()
+            } else {
+                format!("\nstderr:\n{stderr_text}")
+            };
             if let Some(reason) = violation.lock().await.clone() {
                 return Err(cell_error(
                     transport,
                     revision,
-                    format!("StrictStdout violation: {reason}"),
+                    format!("StrictStdout violation: {reason}{suffix}"),
                 ));
             }
-            outcome
+            outcome.map_err(|err| format!("{err}{suffix}"))
         }),
         TransportKind::Http => {
             let mut command = std::process::Command::new(binary);
@@ -519,56 +579,73 @@ fn run_rmcp_matrix_cell(
                 .args(["--http", "127.0.0.1:0"])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null());
+                .stderr(Stdio::piped());
             let process = env
                 .spawn(&mut command)
                 .map_err(|err| cell_error(transport, revision, format!("spawn failed: {err}")))?;
             let stdout = process.child().stdout.take().unwrap();
+            let mut stderr_pipe = process.child().stderr.take().unwrap();
+            let stderr_thread = std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stderr_pipe.read_to_end(&mut buf);
+                String::from_utf8_lossy(&buf).into_owned()
+            });
             let mut reader = BufReader::new(stdout);
             let mut line = String::new();
-            reader.read_line(&mut line).map_err(|err| {
+            let startup_result = reader.read_line(&mut line).map_err(|err| {
                 cell_error(
                     transport,
                     revision,
                     format!("read startup JSON failed: {err}"),
                 )
-            })?;
-            let record: Value = serde_json::from_str(line.trim()).map_err(|err| {
-                cell_error(
-                    transport,
-                    revision,
-                    format!("invalid startup JSON {line:?}: {err}"),
-                )
-            })?;
-            let url = record["address"]
-                .as_str()
-                .ok_or_else(|| cell_error(transport, revision, "startup JSON missing address"))?
-                .to_owned();
-            let token = record["token"]
-                .as_str()
-                .ok_or_else(|| cell_error(transport, revision, "startup JSON missing token"))?
-                .to_owned();
-
-            let outcome = rt.block_on(async {
-                let http = reqwest_client();
-                let http_transport = StreamableHttpClientTransport::with_client(
-                    http,
-                    StreamableHttpClientTransportConfig::with_uri(url).auth_header(token),
-                );
-                let handler = PinnedClient { version };
-                let client = handler
-                    .serve_with_lifecycle(http_transport, lifecycle)
-                    .await
-                    .map_err(|err| {
-                        cell_error(transport, revision, format!("HTTP connect failed: {err}"))
-                    })?;
-                let res = exercise_rmcp_client(&client, transport, revision, pg).await;
-                let _ = client.cancel().await;
-                res
             });
+            let outcome = match startup_result.and_then(|_| {
+                let record: Value = serde_json::from_str(line.trim()).map_err(|err| {
+                    cell_error(
+                        transport,
+                        revision,
+                        format!("invalid startup JSON {line:?}: {err}"),
+                    )
+                })?;
+                let url = record["address"]
+                    .as_str()
+                    .ok_or_else(|| cell_error(transport, revision, "startup JSON missing address"))?
+                    .to_owned();
+                let token = record["token"]
+                    .as_str()
+                    .ok_or_else(|| cell_error(transport, revision, "startup JSON missing token"))?
+                    .to_owned();
+                Ok((url, token))
+            }) {
+                Ok((url, token)) => rt.block_on(async {
+                    let http = reqwest_client();
+                    let http_transport = StreamableHttpClientTransport::with_client(
+                        http,
+                        StreamableHttpClientTransportConfig::with_uri(url).auth_header(token),
+                    );
+                    let handler = PinnedClient { version };
+                    let client = handler
+                        .serve_with_lifecycle(http_transport, lifecycle)
+                        .await
+                        .map_err(|err| {
+                            cell_error(transport, revision, format!("HTTP connect failed: {err}"))
+                        })?;
+                    let res = exercise_rmcp_client(&client, transport, revision, pg).await;
+                    let _ = client.cancel().await;
+                    res
+                }),
+                Err(err) => Err(err),
+            };
             let _ = process.child().kill();
             let _ = process.child().wait();
-            outcome
+            let stderr_text = stderr_thread.join().unwrap_or_default();
+            outcome.map_err(|err| {
+                if stderr_text.trim().is_empty() {
+                    err
+                } else {
+                    format!("{err}\nstderr:\n{stderr_text}")
+                }
+            })
         }
     }
 }
@@ -722,13 +799,37 @@ fn rmcp_matrix_negotiation_edge_cases() {
     let _ = process.child().wait();
 }
 
+/// Cross-platform child command that writes `bytes` to stdout and exits,
+/// avoiding Unix-only `/bin/sh` so Windows Release CI runs cleanly (ADR 0070).
+fn bad_stdout_command(env: &TestEnv, file_name: &str, bytes: &[u8]) -> (String, Vec<String>) {
+    let path = env.folder().join(file_name);
+    std::fs::write(&path, bytes).unwrap();
+    if cfg!(windows) {
+        let shell = env
+            .env()
+            .get("ComSpec")
+            .cloned()
+            .unwrap_or_else(|| "cmd.exe".to_owned());
+        (
+            shell,
+            vec!["/C".to_owned(), format!("type \"{}\"", path.display())],
+        )
+    } else {
+        (
+            "/bin/sh".to_owned(),
+            vec!["-c".to_owned(), format!("cat '{}'", path.display())],
+        )
+    }
+}
+
 #[test]
 fn rmcp_matrix_catches_non_jsonrpc_stdout_and_names_cell_on_failure() {
     // 1. StrictStdout catches non-JSON-RPC output
     let env = TestEnv::new();
-    let mut bad_cmd = std::process::Command::new("/bin/sh");
+    let (program, args) = bad_stdout_command(&env, "stray-stdout.txt", b"stray stdout line\n");
+    let mut bad_cmd = env.process_command(&program);
     bad_cmd
-        .args(["-c", "printf 'stray stdout line\\n'"])
+        .args(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let proc = env.spawn(&mut bad_cmd).unwrap();
@@ -740,11 +841,13 @@ fn rmcp_matrix_catches_non_jsonrpc_stdout_and_names_cell_on_failure() {
         "StrictStdout must reject non-JSON-RPC line"
     );
 
-    // 2. Failing matrix cell error names client, transport, and revision
+    // 2. Failing stdio matrix cell error names client, transport, and revision
     let pg = ProvingGround::start(&env, MATRIX_SEED).expect("start Proving ground");
+    let (bad_bin, bad_args) = bad_stdout_command(&env, "bad-stdio.txt", b"not jsonrpc\n");
+    let bad_arg_refs: Vec<&str> = bad_args.iter().map(String::as_str).collect();
     let err = run_rmcp_matrix_cell(
-        "/bin/sh",
-        &["-c", "printf 'not jsonrpc\\n'"],
+        &bad_bin,
+        &bad_arg_refs,
         TransportKind::Stdio,
         "2026-07-28",
         &pg,
@@ -755,5 +858,72 @@ fn rmcp_matrix_catches_non_jsonrpc_stdout_and_names_cell_on_failure() {
     assert!(
         err.contains("2026-07-28"),
         "error must name revision: {err}"
+    );
+
+    // 3. Failing HTTP matrix cell error names client, transport, and revision
+    let http_err = run_rmcp_matrix_cell(
+        &bad_bin,
+        &bad_arg_refs,
+        TransportKind::Http,
+        "2025-11-25",
+        &pg,
+    )
+    .expect_err("bad HTTP server must fail the matrix cell");
+    assert!(
+        http_err.contains("rmcp"),
+        "error must name client: {http_err}"
+    );
+    assert!(
+        http_err.contains("http"),
+        "error must name transport: {http_err}"
+    );
+    assert!(
+        http_err.contains("2025-11-25"),
+        "error must name revision: {http_err}"
+    );
+}
+
+#[test]
+fn rmcp_matrix_cases_match_matrix_toml() {
+    let manifest_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../conformance/mcp/matrix.toml");
+    let raw = std::fs::read_to_string(&manifest_path).expect("read conformance/mcp/matrix.toml");
+    let mut manifest_cells = std::collections::BTreeSet::new();
+    for block in raw.split("[[cell]]").skip(1) {
+        let mut revision = None;
+        let mut client = None;
+        let mut transport = None;
+        for line in block.lines() {
+            let trimmed = line.trim();
+            if let Some(v) = trimmed.strip_prefix("revision = ") {
+                revision = Some(v.trim_matches('"').to_owned());
+            } else if let Some(v) = trimmed.strip_prefix("client = ") {
+                client = Some(v.trim_matches('"').to_owned());
+            } else if let Some(v) = trimmed.strip_prefix("transport = ") {
+                transport = Some(v.trim_matches('"').to_owned());
+            }
+        }
+        if client.as_deref() == Some("rmcp")
+            && let (Some(rev), Some(tr)) = (revision, transport)
+        {
+            manifest_cells.insert((tr, rev));
+        }
+    }
+    let expected: std::collections::BTreeSet<(String, String)> = [
+        ("stdio", "2025-03-26"),
+        ("http", "2025-03-26"),
+        ("stdio", "2025-06-18"),
+        ("http", "2025-06-18"),
+        ("stdio", "2025-11-25"),
+        ("http", "2025-11-25"),
+        ("stdio", "2026-07-28"),
+        ("http", "2026-07-28"),
+    ]
+    .into_iter()
+    .map(|(t, r)| (t.to_owned(), r.to_owned()))
+    .collect();
+    assert_eq!(
+        manifest_cells, expected,
+        "rmcp matrix cases must stay in parity with conformance/mcp/matrix.toml"
     );
 }

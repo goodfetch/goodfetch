@@ -60,9 +60,26 @@ pub struct ResourceStore {
     docs: BTreeMap<String, EmbeddedDoc>,
     llms_txt: Option<String>,
     skills: BTreeMap<String, ServedSkill>,
+    static_resources: BTreeMap<String, (Resource, ResourceContents)>,
 }
 
 impl ResourceStore {
+    /// Adds a static resource and its exact [`ResourceContents`] to this store
+    /// (used by the conformance fixture server so it serves fixture resources
+    /// through [`crate::server::McpServer`], ADR 0070).
+    pub fn insert_static_resource(&mut self, resource: Resource, contents: ResourceContents) {
+        self.static_resources
+            .insert(resource.uri.clone(), (resource, contents));
+    }
+
+    /// Adds a pre-built [`Skill`] and its file contents to this store
+    /// (used by the conformance fixture server so it serves fixture skills
+    /// through [`crate::server::McpServer`], ADR 0070).
+    pub fn insert_skill(&mut self, skill: Skill, files: BTreeMap<String, Vec<u8>>) {
+        self.skills
+            .insert(skill.uri.clone(), ServedSkill { skill, files });
+    }
+
     /// Builds a [`ResourceStore`] from a Product's embedded docs pages and
     /// rendered skill files.
     #[must_use]
@@ -137,17 +154,21 @@ impl ResourceStore {
             docs: doc_map,
             llms_txt,
             skills,
+            static_resources: BTreeMap::new(),
         }
     }
 
-    /// Whether this store has any docs or skills to serve.
+    /// Whether this store has any docs, static resources, or skills to serve.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.docs.is_empty() && self.llms_txt.is_none() && self.skills.is_empty()
+        self.docs.is_empty()
+            && self.llms_txt.is_none()
+            && self.skills.is_empty()
+            && self.static_resources.is_empty()
     }
 
     /// Lists every documentation resource (`goodfetch://docs/llms.txt` and each
-    /// `goodfetch://docs/<page>`) plus every skill file resource.
+    /// `goodfetch://docs/<page>`), static resource, and skill file resource.
     #[must_use]
     pub fn list_resources(&self) -> Vec<Resource> {
         let mut resources = Vec::new();
@@ -167,6 +188,9 @@ impl ResourceStore {
                     .with_mime_type("text/markdown")
                     .with_size(doc.markdown.len() as u64),
             );
+        }
+        for (resource, _) in self.static_resources.values() {
+            resources.push(resource.clone());
         }
         for served in self.skills.values() {
             for (uri, bytes) in &served.files {
@@ -215,6 +239,9 @@ impl ResourceStore {
                     meta: None,
                 },
             ]));
+        }
+        if let Some((_, contents)) = self.static_resources.get(uri) {
+            return Some(ReadResourceResult::new(vec![contents.clone()]));
         }
         for served in self.skills.values() {
             if let Some(bytes) = served.files.get(uri) {

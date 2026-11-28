@@ -16,10 +16,14 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use goodfetch_mcp::revisions;
+use goodfetch_mcp::engine::{EngineConnector, EngineLink, EngineLinkError, SharedEngineConnector};
+use goodfetch_mcp::resources::ResourceStore;
+use goodfetch_mcp::server::{McpServer, ServerOptions};
 use rmcp::ErrorData as McpError;
 use rmcp::ServerHandler;
 use rmcp::model::{
@@ -56,13 +60,80 @@ const FIXTURE_SKILL_DESC: &str =
     "Fixture skill served by Goodfetch's MCP conformance fixture server.";
 const FIXTURE_SKILL_MD: &str = "---\nname: goodfetch-fixture\ndescription: Fixture skill served by Goodfetch's MCP conformance fixture server.\n---\n\n# Goodfetch Fixture Skill\n\nUsed by the MCP conformance suite.\n";
 
-/// Test-only conformance fixture server handler.
-#[derive(Clone, Default)]
-pub(crate) struct FixtureServer;
+struct NoopFixtureConnector;
+
+impl EngineConnector for NoopFixtureConnector {
+    fn connect(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<EngineLink, EngineLinkError>> + Send + '_>> {
+        Box::pin(std::future::ready(Err(EngineLinkError::Transport(
+            "fixture server does not connect to an engine".to_owned(),
+        ))))
+    }
+}
+
+/// Test-only conformance fixture server handler layered over [`McpServer`],
+/// sharing `goodfetch-mcp`'s protocol revision handling, [`ResourceStore`],
+/// skills, and fallback dispatch while adding the conformance suite's fixture
+/// tools, templates, prompts, completions, and MRTR flows (ADR 0070).
+#[derive(Clone)]
+pub(crate) struct FixtureServer {
+    inner: McpServer,
+}
 
 impl FixtureServer {
     pub(crate) fn new() -> Self {
-        Self
+        let mut store = ResourceStore::default();
+        store.insert_static_resource(
+            Resource::new("test://static-text", "Static Text Resource")
+                .with_title("Static Text Resource")
+                .with_description("A static plain text resource for conformance testing.")
+                .with_mime_type("text/plain")
+                .with_size(48),
+            ResourceContents::TextResourceContents {
+                uri: "test://static-text".to_owned(),
+                mime_type: Some("text/plain".to_owned()),
+                text: "This is the content of the static text resource.".to_owned(),
+                meta: None,
+            },
+        );
+        store.insert_static_resource(
+            Resource::new("test://static-binary", "Static Binary Resource")
+                .with_title("Static Binary Resource")
+                .with_description("A static binary PNG resource for conformance testing.")
+                .with_mime_type("image/png")
+                .with_size(67),
+            ResourceContents::BlobResourceContents {
+                uri: "test://static-binary".to_owned(),
+                mime_type: Some("image/png".to_owned()),
+                blob: TINY_PNG_B64.to_owned(),
+                meta: None,
+            },
+        );
+        store.insert_static_resource(
+            Resource::new("test://watched-resource", "Watched Resource")
+                .with_title("Watched Resource")
+                .with_description("A subscribable resource for conformance testing.")
+                .with_mime_type("text/plain")
+                .with_size(25),
+            ResourceContents::TextResourceContents {
+                uri: "test://watched-resource".to_owned(),
+                mime_type: Some("text/plain".to_owned()),
+                text: "Watched resource content.".to_owned(),
+                meta: None,
+            },
+        );
+        let mut skill_files = BTreeMap::new();
+        skill_files.insert(
+            FIXTURE_SKILL_URI.to_owned(),
+            FIXTURE_SKILL_MD.as_bytes().to_vec(),
+        );
+        store.insert_skill(fixture_skill(), skill_files);
+
+        let options = ServerOptions::for_fixture(env!("CARGO_PKG_VERSION").to_owned(), store);
+        let inner =
+            McpServer::with_connector(options, SharedEngineConnector::new(NoopFixtureConnector));
+        Self { inner }
     }
 }
 
@@ -196,31 +267,6 @@ fn fixture_skill() -> Skill {
     )
 }
 
-fn fixture_resources() -> Vec<Resource> {
-    vec![
-        Resource::new("test://static-text", "Static Text Resource")
-            .with_title("Static Text Resource")
-            .with_description("A static plain text resource for conformance testing.")
-            .with_mime_type("text/plain")
-            .with_size(48),
-        Resource::new("test://static-binary", "Static Binary Resource")
-            .with_title("Static Binary Resource")
-            .with_description("A static binary PNG resource for conformance testing.")
-            .with_mime_type("image/png")
-            .with_size(67),
-        Resource::new("test://watched-resource", "Watched Resource")
-            .with_title("Watched Resource")
-            .with_description("A subscribable resource for conformance testing.")
-            .with_mime_type("text/plain")
-            .with_size(25),
-        Resource::new(FIXTURE_SKILL_URI, FIXTURE_SKILL_NAME)
-            .with_title("Goodfetch Fixture Skill")
-            .with_description(FIXTURE_SKILL_DESC)
-            .with_mime_type("text/markdown")
-            .with_size(FIXTURE_SKILL_MD.len() as u64),
-    ]
-}
-
 fn fixture_resource_templates() -> Vec<ResourceTemplate> {
     vec![
         ResourceTemplate::new("test://template/{id}/data", "Template Resource")
@@ -324,6 +370,7 @@ async fn send_elicitation(
 
 impl ServerHandler for FixtureServer {
     fn get_info(&self) -> ServerConfig {
+        let base = self.inner.get_info();
         let capabilities = ServerCapabilities::builder()
             .enable_tools()
             .enable_resources()
@@ -334,7 +381,7 @@ impl ServerHandler for FixtureServer {
             .enable_skills()
             .build();
         ServerConfig::new(capabilities)
-            .with_protocol_version(revisions::DEFAULT_HANDSHAKE_VERSION)
+            .with_protocol_version(base.protocol_version)
             .with_server_info(Implementation::new(
                 "goodfetch-mcp-fixture-server",
                 env!("CARGO_PKG_VERSION"),
@@ -343,7 +390,7 @@ impl ServerHandler for FixtureServer {
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-        Cow::Borrowed(revisions::SUPPORTED)
+        self.inner.supported_protocol_versions()
     }
 
     fn set_level(
@@ -395,10 +442,10 @@ impl ServerHandler for FixtureServer {
 
     fn list_resources(
         &self,
-        _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<ListResourcesResult, McpError>> + Send + '_ {
-        std::future::ready(Ok(ListResourcesResult::with_all_items(fixture_resources())))
+        self.inner.list_resources(request, context)
     }
 
     fn list_resource_templates(
@@ -412,91 +459,43 @@ impl ServerHandler for FixtureServer {
         )))
     }
 
-    fn read_resource(
+    async fn read_resource(
         &self,
         request: ReadResourceRequestParams,
-        _context: RequestContext<RoleServer>,
-    ) -> impl std::future::Future<Output = Result<ReadResourceResponse, McpError>> + Send + '_ {
-        let uri = request.uri;
-        let outcome = match uri.as_str() {
-            "test://static-text" => Ok(ReadResourceResult::new(vec![
-                ResourceContents::TextResourceContents {
-                    uri,
-                    mime_type: Some("text/plain".to_owned()),
-                    text: "This is the content of the static text resource.".to_owned(),
+        context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        if let Some(rest) = request.uri.strip_prefix("test://template/")
+            && let Some(id) = rest.strip_suffix("/data")
+            && !id.is_empty()
+        {
+            let text = json!({ "id": id, "templateTest": true }).to_string();
+            return Ok(
+                ReadResourceResult::new(vec![ResourceContents::TextResourceContents {
+                    uri: request.uri,
+                    mime_type: Some("application/json".to_owned()),
+                    text,
                     meta: None,
-                },
-            ])),
-            "test://static-binary" => Ok(ReadResourceResult::new(vec![
-                ResourceContents::BlobResourceContents {
-                    uri,
-                    mime_type: Some("image/png".to_owned()),
-                    blob: TINY_PNG_B64.to_owned(),
-                    meta: None,
-                },
-            ])),
-            "test://watched-resource" => Ok(ReadResourceResult::new(vec![
-                ResourceContents::TextResourceContents {
-                    uri,
-                    mime_type: Some("text/plain".to_owned()),
-                    text: "Watched resource content.".to_owned(),
-                    meta: None,
-                },
-            ])),
-            FIXTURE_SKILL_URI => Ok(ReadResourceResult::new(vec![
-                ResourceContents::TextResourceContents {
-                    uri,
-                    mime_type: Some("text/markdown".to_owned()),
-                    text: FIXTURE_SKILL_MD.to_owned(),
-                    meta: None,
-                },
-            ])),
-            other => {
-                if let Some(rest) = other.strip_prefix("test://template/")
-                    && let Some(id) = rest.strip_suffix("/data")
-                    && !id.is_empty()
-                {
-                    Ok(ReadResourceResult::new(vec![
-                        ResourceContents::TextResourceContents {
-                            uri: other.to_owned(),
-                            mime_type: Some("application/json".to_owned()),
-                            text: json!({ "id": id, "templateTest": true }).to_string(),
-                            meta: None,
-                        },
-                    ]))
-                } else {
-                    Err(McpError::resource_not_found(
-                        format!("unknown resource `{other}`"),
-                        Some(json!({ "uri": other })),
-                    ))
-                }
-            }
-        };
-        std::future::ready(outcome.map(ReadResourceResponse::from))
+                }])
+                .into(),
+            );
+        }
+        self.inner.read_resource(request, context).await
     }
 
     fn list_skills(
         &self,
-        _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        request: Option<PaginatedRequestParams>,
+        context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<ListSkillsResult, McpError>> + Send + '_ {
-        std::future::ready(Ok(ListSkillsResult::with_all_items(vec![fixture_skill()])))
+        self.inner.list_skills(request, context)
     }
 
     fn get_skill(
         &self,
         request: GetSkillRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> impl std::future::Future<Output = Result<GetSkillResult, McpError>> + Send + '_ {
-        let outcome = if request.uri == FIXTURE_SKILL_URI {
-            Ok(GetSkillResult::new(fixture_skill()))
-        } else {
-            Err(McpError::invalid_params(
-                format!("unknown skill `{}`", request.uri),
-                None,
-            ))
-        };
-        std::future::ready(outcome)
+        self.inner.get_skill(request, context)
     }
 
     fn list_prompts(
@@ -1080,10 +1079,13 @@ impl ServerHandler for FixtureServer {
                     Ok(InputRequiredResult::from_input_requests(reqs).into())
                 }
             }
-            other => Err(McpError::invalid_params(
-                format!("unknown tool `{other}`"),
-                None,
-            )),
+            _ => {
+                let mut forward = CallToolRequestParams::new(request.name);
+                forward.arguments = Some(args);
+                forward.input_responses = responses;
+                forward.request_state = request_state;
+                self.inner.call_tool(forward, context).await
+            }
         }
     }
 }

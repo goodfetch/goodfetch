@@ -8,7 +8,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { cleanCollieEnv, makeTraceHome, startCollieHttp } from "./matrix-runner.ts";
+import {
+  type ProvingGroundTarget,
+  cleanCollieEnv,
+  makeTraceHome,
+  startCollieHttp,
+} from "./matrix-runner.ts";
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
 export const MCP_CONFORMANCE_DIR: string = path.resolve(currentDir, "..");
@@ -47,6 +52,10 @@ export interface InspectorRunOptions {
   readonly profiles?: readonly string[];
   /** Tool name to invoke during boot smoke `tools/call` (default: `"run_start"`). */
   readonly smokeToolName?: string;
+  /** Optional tool arguments passed via `--tool-arg` to `tools/call`. */
+  readonly smokeToolArgs?: Readonly<Record<string, unknown>> | undefined;
+  /** Optional local Proving ground exercised during boot smoke (ADR 0070). */
+  readonly provingGround?: ProvingGroundTarget | undefined;
   /** Whether to also run boot smoke over Streamable HTTP (default: `true`). */
   readonly includeHttp?: boolean;
 }
@@ -55,6 +64,7 @@ export interface InspectorRunReport {
   readonly label: string;
   readonly stdioToolsCount: number;
   readonly httpToolsCount: number | undefined;
+  readonly provingGroundVisited: boolean;
   readonly checkedProfiles: readonly string[];
   readonly verifiedSkillUris: readonly string[];
 }
@@ -75,12 +85,212 @@ export function inspectorBinPath(): string {
   return path.join(MCP_CONFORMANCE_DIR, "node_modules", ".bin", `mcp-inspector${ext}`);
 }
 
-/** Resolves the commit's built binary for a Product (`goodfetch-collie` or `goodfetch-foxhound`). */
+/** Resolves the commit's built binary for a Product (`GOODFETCH_TEST_TOOLS` first). */
 export function productBinaryPath(product: "collie" | "foxhound"): string {
+  const manifestPath = process.env["GOODFETCH_TEST_TOOLS"];
+  if (manifestPath && fs.existsSync(manifestPath)) {
+    const manifest = parseJsonOutput(fs.readFileSync(manifestPath, "utf8"));
+    const value = manifest?.[product];
+    if (typeof value === "string" && value.length > 0) {
+      return value;
+    }
+  }
   const targetDir = process.env["CARGO_TARGET_DIR"] ?? path.join(REPO_ROOT, "target");
   const ext = process.platform === "win32" ? ".exe" : "";
   const binName = product === "collie" ? "goodfetch-collie" : "goodfetch-foxhound";
+  const profile = process.env["CI"] ? "ci-test" : "debug";
+  const candidate = path.join(targetDir, profile, `${binName}${ext}`);
+  if (fs.existsSync(candidate)) {
+    return candidate;
+  }
   return path.join(targetDir, "debug", `${binName}${ext}`);
+}
+
+function buildToolArgFlags(args: Readonly<Record<string, unknown>> | undefined): string[] {
+  if (!args) {
+    return [];
+  }
+  const out: string[] = [];
+  for (const [key, value] of Object.entries(args)) {
+    const serialized = typeof value === "string" ? value : JSON.stringify(value);
+    out.push("--tool-arg", `${key}=${serialized}`);
+  }
+  return out;
+}
+
+function extractToolStructured(
+  result: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+  if (!result) {
+    return undefined;
+  }
+  if (isRecord(result["structuredContent"])) {
+    return result["structuredContent"];
+  }
+  const content = result["content"];
+  if (Array.isArray(content) && content.length > 0) {
+    const first: unknown = content[0];
+    if (isRecord(first) && typeof first["text"] === "string") {
+      return parseJsonOutput(first["text"]);
+    }
+  }
+  return undefined;
+}
+
+async function exerciseProvingGroundOverHttp(
+  label: string,
+  address: string,
+  token: string,
+  provingGround: ProvingGroundTarget,
+): Promise<void> {
+  let sessionId: string | undefined;
+  let nextId = 1;
+  const post = async (
+    payload: Record<string, unknown>,
+  ): Promise<Record<string, unknown> | undefined> => {
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+      authorization: `Bearer ${token}`,
+    };
+    if (sessionId) {
+      headers["mcp-session-id"] = sessionId;
+    }
+    const res = await fetch(address, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+    });
+    const returnedSession = res.headers.get("mcp-session-id");
+    if (returnedSession) {
+      sessionId = returnedSession;
+    }
+    const text = await res.text();
+    if (!res.ok) {
+      throw new InspectorCheckError(
+        label,
+        "boot-smoke-http",
+        1,
+        `Proving ground HTTP POST failed (${res.status}): ${text}`,
+      );
+    }
+    const trimmed = text.trim();
+    if (!trimmed) {
+      return undefined;
+    }
+    if (trimmed.startsWith("{")) {
+      return parseJsonOutput(trimmed);
+    }
+    const dataLine = trimmed
+      .split("\n")
+      .map((l) => l.trim())
+      .find((l) => l.startsWith("data:") && l.slice("data:".length).trim().startsWith("{"));
+    return dataLine ? parseJsonOutput(dataLine.slice("data:".length).trim()) : undefined;
+  };
+
+  const callTool = async (
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    const id = nextId;
+    nextId += 1;
+    const msg = await post({
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: { name, arguments: args },
+    });
+    const result = extractResultRecord(msg);
+    if (!result || result["isError"] === true) {
+      throw new InspectorCheckError(
+        label,
+        "boot-smoke-http",
+        1,
+        `Proving ground tool \`${name}\` failed: ${JSON.stringify(msg)}`,
+      );
+    }
+    const structured = extractToolStructured(result);
+    if (!structured) {
+      throw new InspectorCheckError(
+        label,
+        "boot-smoke-http",
+        1,
+        `Proving ground tool \`${name}\` returned no structured payload: ${JSON.stringify(result)}`,
+      );
+    }
+    return structured;
+  };
+
+  await post({
+    jsonrpc: "2.0",
+    id: nextId++,
+    method: "initialize",
+    params: {
+      protocolVersion: "2025-11-25",
+      capabilities: {},
+      clientInfo: { name: "goodfetch-mcp-inspector-pg", version: "1.0.0" },
+    },
+  });
+  await post({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+  const obsBefore = await provingGround.countObservations();
+  const started = await callTool("run_start", {
+    settings: { network: { resolve: provingGround.resolve } },
+  });
+  const runId = started["run_id"];
+  if (typeof runId !== "string" || runId.length === 0) {
+    throw new InspectorCheckError(
+      label,
+      "boot-smoke-http",
+      1,
+      `Proving ground run_start returned no run_id: ${JSON.stringify(started)}`,
+    );
+  }
+  let bodyError: unknown;
+  try {
+    const sess = await callTool("run_new_session", { run_id: runId });
+    const sessId = sess["session_id"];
+    if (typeof sessId !== "string" || sessId.length === 0) {
+      throw new InspectorCheckError(
+        label,
+        "boot-smoke-http",
+        1,
+        `Proving ground run_new_session returned no session_id: ${JSON.stringify(sess)}`,
+      );
+    }
+    const page = await callTool("session_new_page", { session_id: sessId });
+    const pageId = page["page_id"];
+    if (typeof pageId !== "string" || pageId.length === 0) {
+      throw new InspectorCheckError(
+        label,
+        "boot-smoke-http",
+        1,
+        `Proving ground session_new_page returned no page_id: ${JSON.stringify(page)}`,
+      );
+    }
+    await callTool("page_goto", { page_id: pageId, url: provingGround.url });
+    const obsAfter = await provingGround.countObservations();
+    if (obsAfter <= obsBefore) {
+      throw new InspectorCheckError(
+        label,
+        "boot-smoke-http",
+        1,
+        `Proving ground recorded no request during boot smoke (before=${obsBefore}, after=${obsAfter})`,
+      );
+    }
+  } catch (err) {
+    bodyError = err;
+    throw err;
+  } finally {
+    try {
+      await callTool("run_finish", { run_id: runId });
+    } catch (finishErr) {
+      if (bodyError === undefined) {
+        throw finishErr;
+      }
+      process.stderr.write(`warning: run_finish cleanup failed: ${String(finishErr)}\n`);
+    }
+  }
 }
 
 async function execInspector(
@@ -172,8 +382,14 @@ export async function runInspectorSuite(options: InspectorRunOptions): Promise<I
     );
   }
 
-  const traceHome = makeTraceHome("goodfetch-mcp-inspector-");
+  const traceHome = makeTraceHome("goodfetch-mcp-inspector-", options.provingGround);
   const childEnv = cleanCollieEnv(traceHome.home);
+  const smokeToolArgs: Readonly<Record<string, unknown>> | undefined =
+    options.smokeToolArgs ??
+    (options.provingGround && smokeToolName === "run_start"
+      ? { settings: { network: { resolve: options.provingGround.resolve } } }
+      : undefined);
+  const toolArgFlags = buildToolArgFlags(smokeToolArgs);
 
   try {
     // 1. Boot smoke over stdio: tools/list, tools/call, resources/list
@@ -201,7 +417,16 @@ export async function runInspectorSuite(options: InspectorRunOptions): Promise<I
     }
 
     const stdioCall = await execInspector(
-      ["--method", "tools/call", "--tool-name", smokeToolName, "--", options.binary, ...baseArgs],
+      [
+        "--method",
+        "tools/call",
+        "--tool-name",
+        smokeToolName,
+        ...toolArgFlags,
+        "--",
+        options.binary,
+        ...baseArgs,
+      ],
       childEnv,
     );
     if (stdioCall.code !== 0) {
@@ -237,8 +462,9 @@ export async function runInspectorSuite(options: InspectorRunOptions): Promise<I
 
     // 2. Boot smoke over Streamable HTTP
     let httpToolsCount: number | undefined;
+    let provingGroundVisited = false;
     if (includeHttp) {
-      const srv = await startCollieHttp(options.binary, baseArgs);
+      const srv = await startCollieHttp(options.binary, baseArgs, options.provingGround);
       try {
         const httpBase = ["--transport", "http", "--header", `Authorization: Bearer ${srv.token}`];
         const httpList = await execInspector(
@@ -266,7 +492,15 @@ export async function runInspectorSuite(options: InspectorRunOptions): Promise<I
         httpToolsCount = httpTools.length;
 
         const httpCall = await execInspector(
-          [...httpBase, "--method", "tools/call", "--tool-name", smokeToolName, srv.address],
+          [
+            ...httpBase,
+            "--method",
+            "tools/call",
+            "--tool-name",
+            smokeToolName,
+            ...toolArgFlags,
+            srv.address,
+          ],
           childEnv,
         );
         if (httpCall.code !== 0) {
@@ -275,6 +509,15 @@ export async function runInspectorSuite(options: InspectorRunOptions): Promise<I
             "boot-smoke-http",
             httpCall.code,
             `HTTP tools/call (${smokeToolName}) failed:\n${httpCall.stderr || httpCall.stdout}`,
+          );
+        }
+        const httpCallObj = extractResultRecord(parseJsonOutput(httpCall.stdout));
+        if (httpCallObj?.["isError"] === true) {
+          throw new InspectorCheckError(
+            options.label,
+            "boot-smoke-http",
+            1,
+            `HTTP tools/call (${smokeToolName}) returned isError=true: ${httpCall.stdout}`,
           );
         }
 
@@ -289,6 +532,16 @@ export async function runInspectorSuite(options: InspectorRunOptions): Promise<I
             httpResources.code,
             `HTTP resources/list failed:\n${httpResources.stderr || httpResources.stdout}`,
           );
+        }
+
+        if (options.provingGround) {
+          await exerciseProvingGroundOverHttp(
+            options.label,
+            srv.address,
+            srv.token,
+            options.provingGround,
+          );
+          provingGroundVisited = true;
         }
       } finally {
         await srv.close();
@@ -412,6 +665,7 @@ export async function runInspectorSuite(options: InspectorRunOptions): Promise<I
       label: options.label,
       stdioToolsCount: stdioTools.length,
       httpToolsCount,
+      provingGroundVisited,
       checkedProfiles,
       verifiedSkillUris,
     };

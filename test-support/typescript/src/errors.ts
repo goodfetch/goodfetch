@@ -138,7 +138,13 @@ export type TestSupportErrorCode =
   /** A pinned Integration image is not pulled locally; run `ci/integrations/fetch.sh` before the deny (ADR 0070). */
   | "container_image_missing"
   /** An Integration harness container (n8n or Activepieces) failed to start or execute (ADR 0070). */
-  | "integration_harness_failed";
+  | "integration_harness_failed"
+  /** A scripted adapter turn requested a tool not in the adapter's tool map (ADR 0070). */
+  | "adapter_tool_missing"
+  /** A scripted adapter tool loop exceeded its maximum turn count without finishing (ADR 0070). */
+  | "adapter_loop_limit"
+  /** A Daemon HTTP JSON-RPC call in an Integration Journey failed (ADR 0070). */
+  | "integration_rpc_failed";
 
 /** An error of test support, matched on its `code`. */
 export class TestSupportError extends Error {

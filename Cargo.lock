@@ -3621,7 +3621,6 @@ dependencies = [
  "clap",
  "goodfetch-dev-workspace-hack",
  "goodfetch-mcp",
- "goodfetch-protocol",
  "goodfetch-runtime",
  "goodfetch-workspace-hack",
  "rmcp",

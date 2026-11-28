@@ -12,6 +12,7 @@ import {
   startMcpHttpJourneyClient,
   startMcpStdioJourneyClient,
   test as base,
+  TestSupportError,
   toolPath,
   type JourneyRun,
   type ProcessRecord,
@@ -77,7 +78,7 @@ const test = base.extend<SurfaceJourneyFixtures>({
 });
 
 describe("Journey surface helpers (#1549) — Seam C (MCP variant)", () => {
-  test("complete mcp-stdio run is proved and accepted by the reader", async ({
+  test("complete mcp-stdio run is proved and accepted by the reader (including on-cli step)", async ({
     startRun,
     processes,
   }) => {
@@ -87,6 +88,12 @@ describe("Journey surface helpers (#1549) — Seam C (MCP variant)", () => {
       await run.step("Connect the surface runner to the Product's artifact", async () => {
         const tools = await mcp.listTools();
         expect(tools.some((t) => t.name === "run_start")).toBe(true);
+        // Exercise a step pinned `on = "cli"` through `run.command(...)` inside an MCP variant.
+        const cli = run.command(["--version"]);
+        cli.child.stdin.end();
+        cli.child.stdout.resume();
+        cli.child.stderr.resume();
+        expect((await cli.exit).code).toBe(0);
       });
       const record = await run.step("Read the product its task's start page shows", () =>
         catalogRecord(run.provingGround ?? { address: "" }, "catalog/2"),
@@ -152,6 +159,39 @@ describe("Journey surface helpers (#1549) — Seam C (MCP variant)", () => {
     expect(() => {
       finished.assertProved();
     }).toThrow(/failed|not proved/i);
+  });
+
+  test("startMcpStdioJourneyClient supports options.executable and catches mcp_strict_stdout", async ({
+    startRun,
+  }) => {
+    const run = await startRun("J-964.toml", "mcp-stdio");
+    await expect(
+      startMcpStdioJourneyClient(run, {
+        executable: process.execPath,
+        args: ["-e", "process.stdout.write('stray log line\\n')"],
+      }),
+    ).rejects.toSatisfy(
+      (err: unknown) => err instanceof TestSupportError && err.code === "mcp_strict_stdout",
+    );
+    run.finish();
+  });
+
+  test("startMcpHttpJourneyClient supports options.executable and options.args", async ({
+    startRun,
+  }) => {
+    const run = await startRun("J-964.toml", "mcp-http");
+    const mcp = await startMcpHttpJourneyClient(run, {
+      executable: run.engine,
+      args: ["mcp", "--attached", "--http", "127.0.0.1:0"],
+    });
+    try {
+      expect(mcp.serverName).toBe("goodfetch-collie");
+      const tools = await mcp.listTools();
+      expect(tools.some((t) => t.name === "run_start")).toBe(true);
+    } finally {
+      await mcp.close();
+    }
+    run.finish();
   });
 });
 
@@ -227,20 +267,43 @@ describe("Journey surface helpers (#1549) — Seam B (seed isolation & every sur
     expect(await readDocument(processes, run.testEnv, finished.path, "J-964.toml")).toBe(0);
   });
 
-  test("adapter-ai-sdk surface runner drives the Product artifact through runAdapterJourney", async ({
+  test("adapter-ai-sdk surface runner drives a scripted tool loop against the isolated Attached engine env", async ({
     startRun,
     processes,
   }) => {
     const run = await startRun("J-964.toml", "adapter-ai-sdk");
-    await runAdapterJourney(run, async ({ mcp }) => {
-      let toolCount = 0;
+    await runAdapterJourney(run, async ({ env, engine, runScriptedToolLoop }) => {
+      let observedVersion = "";
       await run.step("Connect the surface runner to the Product's artifact", async () => {
-        const tools = await mcp.listTools();
-        toolCount = tools.length;
-        expect(tools.some((t) => t.name === "run_start")).toBe(true);
+        expect(env["GOODFETCH_HOME"]).toBe(run.testEnv.home);
+        expect(engine).toBe(run.engine);
+        const turns = await runScriptedToolLoop(
+          {
+            engine_version: {
+              execute: async () => {
+                const proc = run.command(["--version"]);
+                proc.child.stdin.end();
+                proc.child.stderr.resume();
+                let out = "";
+                proc.child.stdout.setEncoding("utf8");
+                proc.child.stdout.on("data", (c: string) => {
+                  out += c;
+                });
+                const exit = await proc.exit;
+                expect(exit.code).toBe(0);
+                return out.trim();
+              },
+            },
+          },
+          (history) =>
+            history.length === 0 ? { toolName: "engine_version", input: {} } : undefined,
+        );
+        expect(turns).toHaveLength(1);
+        const firstOutput = turns[0]?.output;
+        observedVersion = typeof firstOutput === "string" ? firstOutput : "";
       });
       await run.check("The runner reports the Product's capabilities", () => {
-        expect(toolCount).toBeGreaterThan(0);
+        expect(observedVersion).toMatch(/^goodfetch-collie /);
       });
     });
 
@@ -249,20 +312,22 @@ describe("Journey surface helpers (#1549) — Seam B (seed isolation & every sur
     expect(await readDocument(processes, run.testEnv, finished.path, "J-964.toml")).toBe(0);
   });
 
-  test("integration-n8n surface runner drives the Product artifact through runIntegrationJourney", async ({
+  test("integration-n8n surface runner drives the real Daemon HTTP listener through runIntegrationJourney", async ({
     startRun,
     processes,
   }) => {
     const run = await startRun("J-964.toml", "integration-n8n");
-    await runIntegrationJourney(run, async ({ mcpHttp }) => {
-      let toolCount = 0;
+    await runIntegrationJourney(run, async ({ daemon, httpUrl, httpToken, rpc }) => {
+      let reportedProduct = "";
       await run.step("Connect the surface runner to the Product's artifact", async () => {
-        const tools = await mcpHttp.listTools();
-        toolCount = tools.length;
-        expect(tools.some((t) => t.name === "run_start")).toBe(true);
+        expect(httpUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
+        expect(httpToken).toBe(daemon.http_token);
+        const status = await rpc("daemon.status");
+        const prod = status["product"];
+        reportedProduct = typeof prod === "string" ? prod : "";
       });
       await run.check("The runner reports the Product's capabilities", () => {
-        expect(toolCount).toBeGreaterThan(0);
+        expect(reportedProduct).toBe("collie");
       });
     });
 

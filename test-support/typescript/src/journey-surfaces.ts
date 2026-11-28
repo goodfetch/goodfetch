@@ -7,14 +7,24 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import readline from "node:readline";
+import type { DaemonDescription } from "./daemon.ts";
 import { TestSupportError } from "./errors.ts";
+import {
+  runN8nWorkflow,
+  startActivepieces,
+  type ActivepiecesStartOptions,
+  type N8nWorkflowOptions,
+  type N8nWorkflowResult,
+  type StartedActivepieces,
+} from "./integrations.ts";
 import type { JourneyRun } from "./journey.ts";
 import type { RecordedProcess } from "./process-record.ts";
+import type { ProvingGroundDescription } from "./proving-ground.ts";
 
 /** One MCP tool descriptor returned by `tools/list`. */
 export interface McpJourneyTool {
   readonly name: string;
-  readonly description?: string;
+  readonly description?: string | undefined;
 }
 
 /** One MCP skill descriptor returned by `skills/list` / `skills/get`. */
@@ -130,21 +140,17 @@ export async function startMcpStdioJourneyClient(
 ): Promise<McpJourneyClient> {
   configureJourneyProvingGroundAccess(run);
   const protocolVersion = options.protocolVersion ?? "2025-11-25";
-  const args = options.args
-    ? [...options.args]
-    : ["mcp", "--attached", ...(options.profile ? ["--profile", options.profile] : [])];
+  const defaultArgs = [
+    "mcp",
+    "--attached",
+    ...(options.profile ? ["--profile", options.profile] : []),
+  ];
   const proc: RecordedProcess = options.executable
-    ? run.command([]) // unused placeholder; replaced below when spawning via run.command
-    : run.command(args);
-
-  if (options.executable) {
-    // End placeholder if custom executable was provided.
-    proc.child.kill("SIGTERM");
-    throw new TestSupportError(
-      "mcp_stdio_start",
-      "custom executable must be spawned via startMcpStdioOnProcess",
-    );
-  }
+    ? run.spawn(options.executable, options.args ?? [], {
+        env: cleanJourneyEnv(run),
+        cwd: run.testEnv.folder,
+      })
+    : run.command(options.args ?? defaultArgs);
 
   return attachStdioClient(proc, protocolVersion);
 }
@@ -225,12 +231,46 @@ export async function attachStdioClient(
     proc.child.stdin.write(`${JSON.stringify(payload)}\n`);
   };
 
-  const init = await request("initialize", {
-    protocolVersion,
-    capabilities: { extensions: { "io.modelcontextprotocol/skills": {} } },
-    clientInfo: { name: "goodfetch-journey-mcp-stdio", version: "1.0.0" },
-  });
-  notify("notifications/initialized");
+  const closeProc = async (forceTerminate: boolean): Promise<void> => {
+    rl.close();
+    proc.child.stdin.end();
+    if (forceTerminate) {
+      proc.child.kill("SIGTERM");
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        proc.exit,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            proc.child.kill(forceTerminate ? "SIGKILL" : "SIGTERM");
+            resolve();
+          }, 2_000);
+        }),
+      ]);
+      if (proc.child.exitCode === null && proc.child.signalCode === null) {
+        proc.child.kill("SIGKILL");
+        await proc.exit;
+      }
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
+  };
+
+  let init: Record<string, unknown>;
+  try {
+    init = await request("initialize", {
+      protocolVersion,
+      capabilities: { extensions: { "io.modelcontextprotocol/skills": {} } },
+      clientInfo: { name: "goodfetch-journey-mcp-stdio", version: "1.0.0" },
+    });
+    notify("notifications/initialized");
+  } catch (err) {
+    await closeProc(true);
+    throw err;
+  }
 
   const negotiated =
     typeof init["protocolVersion"] === "string" ? init["protocolVersion"] : protocolVersion;
@@ -243,17 +283,7 @@ export async function attachStdioClient(
     serverName,
     request,
     close: async () => {
-      rl.close();
-      proc.child.stdin.end();
-      await Promise.race([
-        proc.exit,
-        new Promise<void>((resolve) => {
-          setTimeout(() => {
-            proc.child.kill("SIGTERM");
-            resolve();
-          }, 2_000);
-        }),
-      ]);
+      await closeProc(false);
       if (strictFailure) {
         throw strictFailure;
       }
@@ -271,14 +301,19 @@ export async function startMcpHttpJourneyClient(
 ): Promise<McpJourneyClient> {
   configureJourneyProvingGroundAccess(run);
   const protocolVersion = options.protocolVersion ?? "2025-11-25";
-  const args = [
+  const defaultArgs = [
     "mcp",
     "--attached",
     "--http",
     "127.0.0.1:0",
     ...(options.profile ? ["--profile", options.profile] : []),
   ];
-  const proc = run.command(args);
+  const proc: RecordedProcess = options.executable
+    ? run.spawn(options.executable, options.args ?? ["--http", "127.0.0.1:0"], {
+        env: cleanJourneyEnv(run),
+        cwd: run.testEnv.folder,
+      })
+    : run.command(options.args ?? defaultArgs);
   proc.child.stdin.end();
   proc.child.stderr.resume();
 
@@ -373,12 +408,42 @@ export async function startMcpHttpJourneyClient(
     return msg["result"];
   };
 
-  const init = await request("initialize", {
-    protocolVersion,
-    capabilities: { extensions: { "io.modelcontextprotocol/skills": {} } },
-    clientInfo: { name: "goodfetch-journey-mcp-http", version: "1.0.0" },
-  });
-  await post({ jsonrpc: "2.0", method: "notifications/initialized" });
+  const closeHttpProc = async (): Promise<void> => {
+    proc.child.kill("SIGTERM");
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        proc.exit,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(() => {
+            proc.child.kill("SIGKILL");
+            resolve();
+          }, 2_000);
+        }),
+      ]);
+      if (proc.child.exitCode === null && proc.child.signalCode === null) {
+        proc.child.kill("SIGKILL");
+        await proc.exit;
+      }
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
+  };
+
+  let init: Record<string, unknown>;
+  try {
+    init = await request("initialize", {
+      protocolVersion,
+      capabilities: { extensions: { "io.modelcontextprotocol/skills": {} } },
+      clientInfo: { name: "goodfetch-journey-mcp-http", version: "1.0.0" },
+    });
+    await post({ jsonrpc: "2.0", method: "notifications/initialized" });
+  } catch (err) {
+    await closeHttpProc();
+    throw err;
+  }
 
   const negotiated =
     typeof init["protocolVersion"] === "string" ? init["protocolVersion"] : protocolVersion;
@@ -390,18 +455,7 @@ export async function startMcpHttpJourneyClient(
     protocolVersion: negotiated,
     serverName,
     request,
-    close: async () => {
-      proc.child.kill("SIGTERM");
-      await Promise.race([
-        proc.exit,
-        new Promise<void>((resolve) => {
-          setTimeout(() => {
-            proc.child.kill("SIGKILL");
-            resolve();
-          }, 2_000);
-        }),
-      ]);
-    },
+    close: closeHttpProc,
   });
 }
 
@@ -511,50 +565,188 @@ export async function readInstalledSkillsOverMcp(
   }
 }
 
-/** Context passed to a Framework adapter Journey runner (`adapter-*`). */
-export interface AdapterJourneyContext {
-  readonly run: JourneyRun;
-  readonly env: Readonly<Record<string, string>>;
-  readonly mcp: McpJourneyClient;
+/** One scripted tool call emitted by an adapter agent loop (ADR 0070, #424, #1549). */
+export interface ScriptedAdapterToolCall {
+  readonly toolName: string;
+  readonly input: Record<string, unknown>;
 }
 
+/** One recorded tool turn executed through an adapter's tool loop. */
+export interface ScriptedAdapterTurnResult {
+  readonly toolName: string;
+  readonly input: Record<string, unknown>;
+  readonly output: unknown;
+}
+
+/** Context passed to a Framework adapter Journey runner (`adapter-*`, ADR 0070). */
+export interface AdapterJourneyContext {
+  readonly run: JourneyRun;
+  /** Isolated environment carrying `GOODFETCH_HOME` and the Product's engine path for the adapter's SDK. */
+  readonly env: Readonly<Record<string, string>>;
+  /** Executable path of the Journey's Product (`run.engine`). */
+  readonly engine: string;
+  /** Live Proving ground started on the Journey's seed, when configured. */
+  readonly provingGround: ProvingGroundDescription | undefined;
+  /**
+   * Drives a scripted sequence of tool calls through a framework adapter's
+   * tool map (each entry exposing an async `execute(input)`), proving the
+   * tool-loop wiring against the Journey's real Attached engine.
+   */
+  readonly runScriptedToolLoop: (
+    tools: Readonly<
+      Record<string, { readonly execute: (input: Record<string, unknown>) => Promise<unknown> }>
+    >,
+    script: (history: readonly ScriptedAdapterTurnResult[]) => ScriptedAdapterToolCall | undefined,
+  ) => Promise<readonly ScriptedAdapterTurnResult[]>;
+}
+
+const executeScriptedToolLoop: AdapterJourneyContext["runScriptedToolLoop"] = async (
+  tools,
+  script,
+) => {
+  const history: ScriptedAdapterTurnResult[] = [];
+  for (let step = 0; step < 64; step += 1) {
+    const nextCall = script(history);
+    if (nextCall === undefined) {
+      return history;
+    }
+    const tool = tools[nextCall.toolName];
+    if (tool === undefined) {
+      throw new TestSupportError(
+        "adapter_tool_missing",
+        `scripted adapter turn requested unknown tool \`${nextCall.toolName}\``,
+      );
+    }
+    const output = await tool.execute(nextCall.input);
+    history.push({ toolName: nextCall.toolName, input: nextCall.input, output });
+  }
+  throw new TestSupportError(
+    "adapter_loop_limit",
+    "scripted adapter tool loop exceeded 64 turns without finishing",
+  );
+};
+
 /**
- * Runs a Framework adapter Journey variant (`adapter-*`) against the Journey's
- * Product executable in its isolated home with an active MCP client handle.
+ * Runs a Framework adapter Journey variant (`adapter-*`, ADR 0070) in the
+ * Journey's isolated home, configured for the Proving ground so the adapter's
+ * framework agent loop and scripted model connect to a real Attached engine.
  */
 export async function runAdapterJourney<T>(
   run: JourneyRun,
   driver: (ctx: AdapterJourneyContext) => Promise<T>,
-  options: McpJourneyOptions = {},
 ): Promise<T> {
-  const mcp = await startMcpStdioJourneyClient(run, options);
-  try {
-    return await driver({ run, env: cleanJourneyEnv(run), mcp });
-  } finally {
-    await mcp.close();
-  }
+  configureJourneyProvingGroundAccess(run);
+  const env: Record<string, string> = {
+    ...cleanJourneyEnv(run),
+    ...run.env,
+  };
+  return driver({
+    run,
+    env,
+    engine: run.engine,
+    provingGround: run.provingGround,
+    runScriptedToolLoop: executeScriptedToolLoop,
+  });
 }
 
-/** Context passed to an Integration Journey runner (`integration-*`). */
+/** Context passed to an Integration Journey runner (`integration-*`, ADR 0070, #426). */
 export interface IntegrationJourneyContext {
   readonly run: JourneyRun;
   readonly env: Readonly<Record<string, string>>;
-  readonly mcpHttp: McpJourneyClient;
+  /** The real Daemon started in the Journey's home with its HTTP JSON-RPC listener enabled. */
+  readonly daemon: DaemonDescription;
+  /** Base URL of the Daemon HTTP JSON-RPC listener (`http://127.0.0.1:<port>`). */
+  readonly httpUrl: string;
+  /** Bearer token accepted by the Daemon HTTP listener. */
+  readonly httpToken: string;
+  /** Sends one JSON-RPC 2.0 request to the Daemon HTTP listener with its Bearer token. */
+  readonly rpc: (
+    method: string,
+    params?: Record<string, unknown>,
+  ) => Promise<Record<string, unknown>>;
+  /** Imports and runs an n8n workflow in the pinned n8n image bridged to this Daemon HTTP listener. */
+  readonly runN8nWorkflow: (
+    options: Omit<N8nWorkflowOptions, "daemonHttp">,
+  ) => Promise<N8nWorkflowResult>;
+  /** Starts the pinned Activepieces container bridged to this Daemon HTTP listener. */
+  readonly startActivepieces: (
+    options?: Omit<ActivepiecesStartOptions, "daemonHttp">,
+  ) => Promise<StartedActivepieces>;
 }
 
 /**
- * Runs an Integration Journey variant (`integration-*`) against the Journey's
- * Product HTTP server in its isolated home.
+ * Runs an Integration Journey variant (`integration-*`, ADR 0070) against the
+ * Journey's real Daemon HTTP listener (`goodfetch-test-env --daemon --http-listener`),
+ * exposing typed RPC and the pinned n8n / Activepieces container runners (#426).
  */
 export async function runIntegrationJourney<T>(
   run: JourneyRun,
   driver: (ctx: IntegrationJourneyContext) => Promise<T>,
-  options: McpJourneyOptions = {},
 ): Promise<T> {
-  const mcpHttp = await startMcpHttpJourneyClient(run, options);
-  try {
-    return await driver({ run, env: cleanJourneyEnv(run), mcpHttp });
-  } finally {
-    await mcpHttp.close();
+  configureJourneyProvingGroundAccess(run);
+  const daemon = run.daemon;
+  if (daemon === undefined || daemon.http === undefined || daemon.http_token === undefined) {
+    throw new TestSupportError(
+      "daemon_not_requested",
+      `Integration Journey ${run.id}@${run.surface} requires a started Daemon with an HTTP listener`,
+    );
   }
+  const httpUrl = daemon.http;
+  const httpToken = daemon.http_token;
+  let nextId = 1;
+  const rpc = async (
+    method: string,
+    params: Record<string, unknown> = {},
+  ): Promise<Record<string, unknown>> => {
+    const id = nextId;
+    nextId += 1;
+    const res = await fetch(`${httpUrl}/v1/rpc`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "goodfetch-protocol": "0.1",
+        "goodfetch-product": run.product,
+        "goodfetch-form": "catalog",
+        authorization: `Bearer ${httpToken}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      throw new TestSupportError(
+        "integration_rpc_failed",
+        `Daemon HTTP RPC \`${method}\` failed (${res.status}): ${text}`,
+      );
+    }
+    const parsed: unknown = JSON.parse(text);
+    if (!isRecord(parsed)) {
+      throw new TestSupportError(
+        "integration_rpc_failed",
+        `Daemon HTTP RPC \`${method}\` returned non-object JSON: ${text}`,
+      );
+    }
+    if (parsed["error"] !== undefined) {
+      throw new TestSupportError(
+        "integration_rpc_failed",
+        `Daemon HTTP RPC \`${method}\` returned error: ${JSON.stringify(parsed["error"])}`,
+      );
+    }
+    if (!isRecord(parsed["result"])) {
+      throw new TestSupportError(
+        "integration_rpc_failed",
+        `Daemon HTTP RPC \`${method}\` missing result object: ${text}`,
+      );
+    }
+    return parsed["result"];
+  };
+  return driver({
+    run,
+    env: cleanJourneyEnv(run),
+    daemon,
+    httpUrl,
+    httpToken,
+    rpc,
+    runN8nWorkflow: (opts) => runN8nWorkflow({ ...opts, daemonHttp: httpUrl }),
+    startActivepieces: (opts = {}) => startActivepieces({ ...opts, daemonHttp: httpUrl }),
+  });
 }

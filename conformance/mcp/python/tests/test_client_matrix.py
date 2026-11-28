@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import sys
+import tomllib
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import anyio
 import pytest
 from goodfetch_mcp_conformance.runner import (
+    REPO_ROOT,
     MatrixCell,
     MatrixCellError,
     McpRevision,
@@ -19,22 +21,32 @@ from goodfetch_mcp_conformance.runner import (
     run_http_negotiation_cases,
     run_python_matrix_cell,
 )
+from goodfetch_test_support import Tool
 
 if TYPE_CHECKING:
-    from goodfetch_test_support import ProvingGround
+    from goodfetch_test_support import ProvingGround, TestEnv
 
 MATRIX_SEED = 416
 
-PYTHON_CELLS: list[tuple[McpTransportKind, McpRevision]] = [
-    ("stdio", "2025-03-26"),
-    ("http", "2025-03-26"),
-    ("stdio", "2025-06-18"),
-    ("http", "2025-06-18"),
-    ("stdio", "2025-11-25"),
-    ("http", "2025-11-25"),
-    ("stdio", "2026-07-28"),
-    ("http", "2026-07-28"),
-]
+
+def _read_python_cells() -> list[tuple[McpTransportKind, McpRevision]]:
+    data = tomllib.loads(
+        (REPO_ROOT / "conformance/mcp/matrix.toml").read_text(encoding="utf-8")
+    )
+    cells_raw = cast("list[dict[str, str]]", data.get("cell", []))
+    cells: list[tuple[McpTransportKind, McpRevision]] = [
+        (
+            cast("McpTransportKind", entry["transport"]),
+            cast("McpRevision", entry["revision"]),
+        )
+        for entry in cells_raw
+        if entry.get("client") == "python"
+    ]
+    assert cells, "no python cells found in conformance/mcp/matrix.toml"
+    return cells
+
+
+PYTHON_CELLS: list[tuple[McpTransportKind, McpRevision]] = _read_python_cells()
 
 
 @pytest.fixture
@@ -62,6 +74,7 @@ def _target_for(proving_ground: ProvingGround) -> ProvingGroundTarget:
 
 @pytest.mark.parametrize(("transport", "revision"), PYTHON_CELLS)
 def test_python_mcp_matrix_cell(
+    test_env: TestEnv,
     proving_ground: ProvingGround,
     transport: McpTransportKind,
     revision: McpRevision,
@@ -69,20 +82,49 @@ def test_python_mcp_matrix_cell(
     """Every Python client matrix cell passes against `goodfetch-collie mcp`."""
     cell = MatrixCell(client="python", transport=transport, revision=revision)
     target = _target_for(proving_ground)
-    result = anyio.run(run_python_matrix_cell, cell, target)
+    collie = test_env.tools.path(Tool.COLLIE)
+
+    async def run() -> object:
+        return await run_python_matrix_cell(cell, target, binary=collie)
+
+    result = anyio.run(run)
+    from goodfetch_mcp_conformance.runner import MatrixCellResult
+
+    assert isinstance(result, MatrixCellResult)
     assert result.negotiated_version == revision
     assert result.tool_count > 0
     assert result.cancelled_cleanly is True
     assert "Goodfetch Collie" in result.docs_preview
 
 
-def test_python_mcp_negotiation_edge_cases() -> None:
+def test_python_mcp_negotiation_edge_cases(test_env: TestEnv) -> None:
     """Verify unsupported older, unknown newer, and 2026-07-28 missing/stale `_meta`."""
-    report = anyio.run(run_http_negotiation_cases)
+    collie = test_env.tools.path(Tool.COLLIE)
+
+    async def run() -> object:
+        return await run_http_negotiation_cases(binary=collie)
+
+    from goodfetch_mcp_conformance.runner import NegotiationReport
+
+    report = anyio.run(run)
+    assert isinstance(report, NegotiationReport)
     assert report.unsupported_older_reply_version == "2025-11-25"
     assert report.unknown_newer_reply_version == "2025-11-25"
     assert report.missing_meta_rejected is True
     assert report.stale_meta_rejected is True
+
+
+def test_python_mcp_negotiation_fails_on_broken_server() -> None:
+    """Negotiation check fails cleanly on invalid HTTP server startup JSON."""
+
+    async def run_bad() -> None:
+        await run_http_negotiation_cases(
+            binary=Path(sys.executable),
+            base_args=("-c", "import sys; sys.stdout.write('not json\\n')"),
+        )
+
+    with pytest.raises((ValueError, RuntimeError)):
+        anyio.run(run_bad)
 
 
 def test_python_strict_stdout_catches_bad_output() -> None:
@@ -94,11 +136,13 @@ def test_python_strict_stdout_catches_bad_output() -> None:
         )
 
 
+@pytest.mark.parametrize("transport", ["stdio", "http"])
 def test_python_cell_failure_names_client_transport_and_revision(
     proving_ground: ProvingGround,
+    transport: McpTransportKind,
 ) -> None:
-    """A failing cell error names client, transport, and revision."""
-    cell = MatrixCell(client="python", transport="stdio", revision="2026-07-28")
+    """A failing cell error names client, transport, and revision for stdio and HTTP."""
+    cell = MatrixCell(client="python", transport=transport, revision="2026-07-28")
     target = _target_for(proving_ground)
 
     async def run_bad() -> None:
@@ -113,5 +157,5 @@ def test_python_cell_failure_names_client_transport_and_revision(
         anyio.run(run_bad)
     message = str(exc_info.value)
     assert "python" in message
-    assert "stdio" in message
+    assert transport in message
     assert "2026-07-28" in message

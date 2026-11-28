@@ -15,9 +15,7 @@ import {
   PROTOCOL_VERSION_META_KEY,
   StreamableHTTPClientTransport as V2HttpTransport,
 } from "@modelcontextprotocol/client";
-import { StdioClientTransport as V2StdioTransport } from "@modelcontextprotocol/client/stdio";
 import { Client as V1Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport as V1StdioTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport as V1HttpTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { Transport as V1Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import type { JSONRPCMessage as V1JsonRpcMessage } from "@modelcontextprotocol/sdk/types.js";
@@ -93,10 +91,23 @@ function parseJsonObject(raw: string): Record<string, unknown> | undefined {
   }
 }
 
-/** Resolves the commit's `goodfetch-collie` binary path. */
+/** Resolves the commit's `goodfetch-collie` binary path (`GOODFETCH_TEST_TOOLS` first). */
 export function collieBinaryPath(): string {
+  const manifestPath = process.env["GOODFETCH_TEST_TOOLS"];
+  if (manifestPath && fs.existsSync(manifestPath)) {
+    const manifest = parseJsonObject(fs.readFileSync(manifestPath, "utf8"));
+    const collie = manifest?.["collie"];
+    if (typeof collie === "string" && collie.length > 0) {
+      return collie;
+    }
+  }
   const targetDir = process.env["CARGO_TARGET_DIR"] ?? path.join(REPO_ROOT, "target");
   const ext = process.platform === "win32" ? ".exe" : "";
+  const profile = process.env["CI"] ? "ci-test" : "debug";
+  const candidate = path.join(targetDir, profile, `goodfetch-collie${ext}`);
+  if (fs.existsSync(candidate)) {
+    return candidate;
+  }
   return path.join(targetDir, "debug", `goodfetch-collie${ext}`);
 }
 
@@ -170,6 +181,7 @@ export function validateJsonRpcLine(line: string): Record<string, unknown> {
 interface StartedHttpServer {
   readonly address: string;
   readonly token: string;
+  readonly stderr: () => string;
   readonly close: () => Promise<void>;
 }
 
@@ -249,7 +261,7 @@ export async function startCollieHttp(
     cleanup();
   };
 
-  return { address, token, close };
+  return { address, token, stderr: () => stderrBuf, close };
 }
 
 /**
@@ -403,6 +415,13 @@ function wrapV1TransportWithRevision(inner: V1Transport, revision: McpRevision):
   const wrapper: V1Transport = {
     start: () => inner.start(),
     close: () => inner.close(),
+    ...(inner.setProtocolVersion
+      ? {
+          setProtocolVersion: (version: string) => {
+            inner.setProtocolVersion?.(version);
+          },
+        }
+      : {}),
     send: async (message, options) => {
       if (
         "method" in message &&
@@ -424,6 +443,13 @@ function wrapV1TransportWithRevision(inner: V1Transport, revision: McpRevision):
       await inner.send(message, options);
     },
   };
+  Object.defineProperty(wrapper, "sessionId", {
+    get: () => inner.sessionId,
+    set: (value: string | undefined) => {
+      inner.sessionId = value;
+    },
+    enumerable: true,
+  });
   Object.defineProperty(wrapper, "onmessage", {
     get: () => inner.onmessage,
     set: (fn: V1Transport["onmessage"]) => {
@@ -628,6 +654,13 @@ async function exerciseSession(
     if (err instanceof MatrixCellError) {
       throw err;
     }
+    if (!controller.signal.aborted) {
+      throw new MatrixCellError(
+        cell,
+        `run_report failed before cancel signal fired: ${err instanceof Error ? err.message : String(err)}`,
+        err,
+      );
+    }
     cancelledCleanly = true;
   } finally {
     clearTimeout(cancelTimer);
@@ -680,6 +713,10 @@ export async function runTsMatrixCell(
   }
 }
 
+function emptyStderr(): string {
+  return "";
+}
+
 async function runV1Cell(
   cell: MatrixCell,
   binary: string,
@@ -693,6 +730,7 @@ async function runV1Cell(
 
   let cleanup: (() => Promise<void>) | undefined;
   let strictStdio: StrictStdioTransport | undefined;
+  let getStderr: () => string = emptyStderr;
   let negotiatedVersion: string | undefined;
 
   if (cell.transport === "stdio") {
@@ -703,16 +741,28 @@ async function runV1Cell(
       env: cleanCollieEnv(traceHome.home),
       pinInitializeVersion: cell.revision,
     });
-    void V1StdioTransport;
+    const stdioRef = strictStdio;
+    getStderr = () => stdioRef.stderr;
     cleanup = async () => {
       await client.close();
       await strictStdio?.close();
       traceHome.cleanup();
     };
-    await client.connect(strictStdio);
+    try {
+      await client.connect(strictStdio);
+    } catch (err) {
+      await cleanup();
+      const stderrText = getStderr().trim();
+      throw new MatrixCellError(
+        cell,
+        `${err instanceof Error ? err.message : String(err)}${stderrText ? `\nstderr:\n${stderrText}` : ""}`,
+        err,
+      );
+    }
     negotiatedVersion = strictStdio.negotiatedVersion;
   } else {
     const srv = await startCollieHttp(binary, baseArgs, provingGround);
+    getStderr = srv.stderr;
     const httpTransport = new V1HttpTransport(new URL(srv.address), {
       requestInit: {
         headers: { Authorization: `Bearer ${srv.token}` },
@@ -723,13 +773,23 @@ async function runV1Cell(
       await client.close();
       await srv.close();
     };
-    await client.connect(wrapped);
+    try {
+      await client.connect(wrapped);
+    } catch (err) {
+      await cleanup();
+      const stderrText = getStderr().trim();
+      throw new MatrixCellError(
+        cell,
+        `${err instanceof Error ? err.message : String(err)}${stderrText ? `\nstderr:\n${stderrText}` : ""}`,
+        err,
+      );
+    }
     negotiatedVersion = httpTransport.protocolVersion;
   }
 
   try {
     const unified: UnifiedMcpClient = {
-      negotiatedVersion: () => negotiatedVersion ?? cell.revision,
+      negotiatedVersion: () => negotiatedVersion,
       listTools: async () => (await client.listTools()).tools,
       callTool: async (name, args, signal) =>
         client.callTool({ name, arguments: args }, undefined, signal ? { signal } : undefined),
@@ -749,6 +809,13 @@ async function runV1Cell(
     const result = await exerciseSession(cell, unified, provingGround);
     strictStdio?.assertCleanStdout();
     return result;
+  } catch (err) {
+    const stderrText = getStderr().trim();
+    if (stderrText) {
+      const baseMsg = err instanceof Error ? err.message : String(err);
+      throw new MatrixCellError(cell, `${baseMsg}\nstderr:\n${stderrText}`, err);
+    }
+    throw err;
   } finally {
     await cleanup();
   }
@@ -772,6 +839,7 @@ async function runV2Cell(
 
   let cleanup: (() => Promise<void>) | undefined;
   let strictStdio: StrictStdioTransport | undefined;
+  let getStderr: () => string = emptyStderr;
 
   if (cell.transport === "stdio") {
     const traceHome = makeTraceHome("goodfetch-mcp-v2-stdio-", provingGround);
@@ -781,15 +849,27 @@ async function runV2Cell(
       env: cleanCollieEnv(traceHome.home),
       ...(cell.revision === "2026-07-28" ? {} : { pinInitializeVersion: cell.revision }),
     });
-    void V2StdioTransport;
+    const stdioRef = strictStdio;
+    getStderr = () => stdioRef.stderr;
     cleanup = async () => {
       await client.close();
       await strictStdio?.close();
       traceHome.cleanup();
     };
-    await client.connect(strictStdio);
+    try {
+      await client.connect(strictStdio);
+    } catch (err) {
+      await cleanup();
+      const stderrText = getStderr().trim();
+      throw new MatrixCellError(
+        cell,
+        `${err instanceof Error ? err.message : String(err)}${stderrText ? `\nstderr:\n${stderrText}` : ""}`,
+        err,
+      );
+    }
   } else {
     const srv = await startCollieHttp(binary, baseArgs, provingGround);
+    getStderr = srv.stderr;
     const httpTransport = new V2HttpTransport(new URL(srv.address), {
       requestInit: {
         headers: { Authorization: `Bearer ${srv.token}` },
@@ -799,7 +879,17 @@ async function runV2Cell(
       await client.close();
       await srv.close();
     };
-    await client.connect(httpTransport);
+    try {
+      await client.connect(httpTransport);
+    } catch (err) {
+      await cleanup();
+      const stderrText = getStderr().trim();
+      throw new MatrixCellError(
+        cell,
+        `${err instanceof Error ? err.message : String(err)}${stderrText ? `\nstderr:\n${stderrText}` : ""}`,
+        err,
+      );
+    }
   }
 
   try {
@@ -824,6 +914,13 @@ async function runV2Cell(
     const result = await exerciseSession(cell, unified, provingGround);
     strictStdio?.assertCleanStdout();
     return result;
+  } catch (err) {
+    const stderrText = getStderr().trim();
+    if (stderrText) {
+      const baseMsg = err instanceof Error ? err.message : String(err);
+      throw new MatrixCellError(cell, `${baseMsg}\nstderr:\n${stderrText}`, err);
+    }
+    throw err;
   } finally {
     await cleanup();
   }

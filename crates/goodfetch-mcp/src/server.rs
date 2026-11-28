@@ -46,6 +46,20 @@ pub struct ServerOptions {
     pub resources: ResourceStore,
 }
 
+impl ServerOptions {
+    /// Builds minimal options for a test-only conformance fixture server backed
+    /// by `McpServer` (ADR 0070).
+    #[must_use]
+    pub fn for_fixture(version: String, resources: ResourceStore) -> Self {
+        Self {
+            product: Product::Collie,
+            version,
+            profile: ResolvedProfile::from_operations("fixture".to_owned(), Vec::new()),
+            resources,
+        }
+    }
+}
+
 enum SessionEngine {
     Connected(EngineLink),
     Lazy {
@@ -110,7 +124,7 @@ impl McpServer {
     /// [`EngineLink`] cell for stateless `2026-07-28` HTTP requests so Runs
     /// outlive a single HTTP POST while stateful sessions remain isolated.
     #[must_use]
-    pub fn with_connector_and_stateless_link(
+    pub(crate) fn with_connector_and_stateless_link(
         options: ServerOptions,
         connector: SharedEngineConnector,
         stateless_link: Option<Arc<OnceCell<EngineLink>>>,
@@ -309,9 +323,8 @@ impl ServerHandler for McpServer {
 
         let is_stateless = context
             .meta
-            .get("io.modelcontextprotocol/protocolVersion")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|v| v >= "2026-07-28");
+            .protocol_version()
+            .is_some_and(|v| v.as_str() >= ProtocolVersion::V_2026_07_28.as_str());
         let engine = self.engine_link(is_stateless).await?;
         let arguments = request.arguments.unwrap_or_default();
         let outcome = engine

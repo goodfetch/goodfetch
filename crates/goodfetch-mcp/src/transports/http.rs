@@ -389,6 +389,7 @@ struct HttpServingState<H: rmcp::ServerHandler + Send + Sync + 'static = McpServ
     refusals: Option<SharedRefusalRecorder>,
     cancellation: CancellationToken,
     mcp_service: StreamableHttpService<H, LocalSessionManager>,
+    stateless_link: Option<Arc<tokio::sync::OnceCell<crate::engine::EngineLink>>>,
 }
 
 impl BoundHttpServer<McpServer> {
@@ -404,13 +405,18 @@ impl BoundHttpServer<McpServer> {
         connector: SharedEngineConnector,
     ) -> Result<Self, TransportError> {
         let stateless_link = Arc::new(tokio::sync::OnceCell::new());
-        Self::bind_service(config, move || {
-            Ok(McpServer::with_connector_and_stateless_link(
-                options.clone(),
-                connector.clone(),
-                Some(Arc::clone(&stateless_link)),
-            ))
-        })
+        let factory_link = Arc::clone(&stateless_link);
+        Self::bind_service_inner(
+            config,
+            move || {
+                Ok(McpServer::with_connector_and_stateless_link(
+                    options.clone(),
+                    connector.clone(),
+                    Some(Arc::clone(&factory_link)),
+                ))
+            },
+            Some(stateless_link),
+        )
         .await
     }
 }
@@ -427,6 +433,14 @@ impl<H: rmcp::ServerHandler + Send + Sync + 'static> BoundHttpServer<H> {
     pub async fn bind_service(
         config: HttpServerConfig,
         factory: impl Fn() -> Result<H, std::io::Error> + Send + Sync + 'static,
+    ) -> Result<Self, TransportError> {
+        Self::bind_service_inner(config, factory, None).await
+    }
+
+    async fn bind_service_inner(
+        config: HttpServerConfig,
+        factory: impl Fn() -> Result<H, std::io::Error> + Send + Sync + 'static,
+        stateless_link: Option<Arc<tokio::sync::OnceCell<crate::engine::EngineLink>>>,
     ) -> Result<Self, TransportError> {
         #[expect(
             clippy::disallowed_types,
@@ -463,6 +477,7 @@ impl<H: rmcp::ServerHandler + Send + Sync + 'static> BoundHttpServer<H> {
             refusals: config.refusals,
             cancellation: config.cancellation,
             mcp_service,
+            stateless_link,
         });
         Ok(Self {
             listener,
@@ -534,6 +549,14 @@ impl<H: rmcp::ServerHandler + Send + Sync + 'static> BoundHttpServer<H> {
 
         tasks.close();
         tasks.wait().await;
+        if let Some(link) = self
+            .state
+            .stateless_link
+            .as_deref()
+            .and_then(tokio::sync::OnceCell::get)
+        {
+            link.close().await;
+        }
         Ok(())
     }
 }

@@ -842,6 +842,7 @@ dependencies = [
     { name = "anyio" },
     { name = "goodfetch-test-support" },
     { name = "httpx" },
+    { name = "httpx2" },
     { name = "mcp" },
 ]
 
@@ -850,6 +851,7 @@ requires-dist = [
     { name = "anyio", specifier = ">=4.15.1" },
     { name = "goodfetch-test-support", editable = "test-support/python" },
     { name = "httpx", specifier = ">=0.28.1" },
+    { name = "httpx2", specifier = ">=2.16.2" },
     { name = "mcp", specifier = "==2.3.0" },
 ]
 

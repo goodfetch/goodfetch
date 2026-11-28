@@ -15,8 +15,8 @@ use std::process::ExitCode;
 use clap::Parser;
 use goodfetch_mcp::transports::{
     BoundHttpServer, DEFAULT_HTTP_BIND, HttpAuth, HttpServerConfig, HttpTls, new_launch_token,
+    serve_stdio_service,
 };
-use rmcp::ServiceExt as _;
 use secrecy::SecretString;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
@@ -141,11 +141,8 @@ async fn run(cli: Cli) -> Result<(), String> {
 
         bound.serve().await.map_err(|err| err.to_string())
     } else {
-        let service = FixtureServer::new()
-            .serve(rmcp::transport::stdio())
+        serve_stdio_service(FixtureServer::new())
             .await
-            .map_err(|err| err.to_string())?;
-        let _ = service.waiting().await.map_err(|err| err.to_string())?;
-        Ok(())
+            .map_err(|err| err.to_string())
     }
 }

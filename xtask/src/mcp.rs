@@ -290,6 +290,18 @@ fn extract_inline_reasons(raw: &str) -> BTreeMap<String, String> {
     map
 }
 
+/// Known MCP client implementations covered by the client matrix (ADR 0070).
+const KNOWN_CLIENTS: &[&str] = &["typescript-v1", "typescript-v2", "python", "rmcp"];
+
+/// Clients required to cover `revision` over both `stdio` and `http` (ADR 0070).
+fn required_clients_for(revision: &str) -> &'static [&'static str] {
+    match revision {
+        "2025-03-26" | "2025-06-18" => &["typescript-v1", "python", "rmcp"],
+        "2025-11-25" => &["typescript-v1", "typescript-v2", "python", "rmcp"],
+        _ => &["typescript-v2", "python", "rmcp"],
+    }
+}
+
 fn check_matrix(root: &Path, revisions: &[String], findings: &mut Vec<Finding>) -> Result<()> {
     let path = root.join(MATRIX_FILE);
     if !path.is_file() {
@@ -314,15 +326,19 @@ fn check_matrix(root: &Path, revisions: &[String], findings: &mut Vec<Finding>) 
         }
     };
 
-    let mut transports_by_rev: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let mut transports_by_rev_client: BTreeMap<&str, BTreeMap<&str, BTreeSet<&str>>> =
+        BTreeMap::new();
     for cell in &matrix.cell {
-        if cell.client.trim().is_empty() {
+        let client = cell.client.trim();
+        if client.is_empty() || !KNOWN_CLIENTS.contains(&client) {
             findings.push(Finding::new(
                 "mcp-invalid-matrix-file",
                 MATRIX_FILE,
                 format!(
-                    "matrix cell for `{}` has an empty client name",
-                    cell.revision
+                    "matrix cell for `{}` has unknown client `{}` (expected one of: {})",
+                    cell.revision,
+                    cell.client,
+                    KNOWN_CLIENTS.join(", ")
                 ),
             ));
         }
@@ -336,24 +352,29 @@ fn check_matrix(root: &Path, revisions: &[String], findings: &mut Vec<Finding>) 
                 ),
             ));
         }
-        transports_by_rev
+        transports_by_rev_client
             .entry(cell.revision.as_str())
+            .or_default()
+            .entry(client)
             .or_default()
             .insert(cell.transport.as_str());
     }
 
     for revision in revisions {
-        let covered = transports_by_rev.get(revision.as_str());
-        let has_stdio = covered.is_some_and(|set| set.contains("stdio"));
-        let has_http = covered.is_some_and(|set| set.contains("http"));
-        if !has_stdio || !has_http {
-            findings.push(Finding::new(
-                "mcp-revision-missing-matrix-cells",
-                format!("{MATRIX_FILE}#{revision}"),
-                format!(
-                    "supported MCP revision `{revision}` must declare both `stdio` and `http` client matrix cells"
-                ),
-            ));
+        let rev_clients = transports_by_rev_client.get(revision.as_str());
+        for &required_client in required_clients_for(revision) {
+            let covered = rev_clients.and_then(|clients| clients.get(required_client));
+            let has_stdio = covered.is_some_and(|set| set.contains("stdio"));
+            let has_http = covered.is_some_and(|set| set.contains("http"));
+            if !has_stdio || !has_http {
+                findings.push(Finding::new(
+                    "mcp-revision-missing-matrix-cells",
+                    format!("{MATRIX_FILE}#{revision}/{required_client}"),
+                    format!(
+                        "supported MCP revision `{revision}` must declare both `stdio` and `http` cells for client `{required_client}`"
+                    ),
+                ));
+            }
         }
     }
 

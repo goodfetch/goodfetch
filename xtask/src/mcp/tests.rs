@@ -16,6 +16,78 @@ fn write_file(root: &Path, rel: &str, contents: &str) {
     fs::write(path, contents).unwrap();
 }
 
+const VALID_MATRIX: &str = r#"
+[[cell]]
+revision = "2025-03-26"
+client = "typescript-v1"
+transport = "stdio"
+
+[[cell]]
+revision = "2025-03-26"
+client = "typescript-v1"
+transport = "http"
+
+[[cell]]
+revision = "2025-03-26"
+client = "python"
+transport = "stdio"
+
+[[cell]]
+revision = "2025-03-26"
+client = "python"
+transport = "http"
+
+[[cell]]
+revision = "2025-03-26"
+client = "rmcp"
+transport = "stdio"
+
+[[cell]]
+revision = "2025-03-26"
+client = "rmcp"
+transport = "http"
+
+[[cell]]
+revision = "2025-11-25"
+client = "typescript-v1"
+transport = "stdio"
+
+[[cell]]
+revision = "2025-11-25"
+client = "typescript-v1"
+transport = "http"
+
+[[cell]]
+revision = "2025-11-25"
+client = "typescript-v2"
+transport = "stdio"
+
+[[cell]]
+revision = "2025-11-25"
+client = "typescript-v2"
+transport = "http"
+
+[[cell]]
+revision = "2025-11-25"
+client = "python"
+transport = "stdio"
+
+[[cell]]
+revision = "2025-11-25"
+client = "python"
+transport = "http"
+
+[[cell]]
+revision = "2025-11-25"
+client = "rmcp"
+transport = "stdio"
+
+[[cell]]
+revision = "2025-11-25"
+client = "rmcp"
+transport = "http"
+"#;
+
 fn clean_fixture() -> TempDir {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
@@ -49,31 +121,7 @@ pub const SUPPORTED: &[ProtocolVersion] = &[
         "conformance/mcp/expected-failures/fixture.yaml",
         "server: []\n",
     );
-    write_file(
-        root,
-        "conformance/mcp/matrix.toml",
-        r#"
-[[cell]]
-revision = "2025-03-26"
-client = "rmcp"
-transport = "stdio"
-
-[[cell]]
-revision = "2025-03-26"
-client = "rmcp"
-transport = "http"
-
-[[cell]]
-revision = "2025-11-25"
-client = "rmcp"
-transport = "stdio"
-
-[[cell]]
-revision = "2025-11-25"
-client = "rmcp"
-transport = "http"
-"#,
-    );
+    write_file(root, "conformance/mcp/matrix.toml", VALID_MATRIX);
     dir
 }
 
@@ -135,27 +183,106 @@ fn refuses_supported_revision_without_expected_failures_file() {
 }
 
 #[test]
-fn refuses_supported_revision_without_matrix_cells() {
+fn refuses_extensions_yaml_violations_and_missing_file() {
+    // Disallowed entry
     let fixture = clean_fixture();
     write_file(
         fixture.path(),
-        "conformance/mcp/matrix.toml",
-        r#"
-[[cell]]
-revision = "2025-03-26"
-client = "rmcp"
-transport = "stdio"
-
-[[cell]]
-revision = "2025-03-26"
-client = "rmcp"
-transport = "http"
-"#,
+        "conformance/mcp/expected-failures/extensions.yaml",
+        "server:\n  - sep-2640-skills-directory # Not allowed\n",
     );
+    let findings = check(fixture.path()).unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].kind, "mcp-expected-failure-not-fixture-only");
+
+    // Missing inline reason
+    let fixture = clean_fixture();
+    write_file(
+        fixture.path(),
+        "conformance/mcp/expected-failures/extensions.yaml",
+        "server:\n  - sep-2640-skills-enumeration:sep-2640-skill-uri-scheme\n",
+    );
+    let findings = check(fixture.path()).unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].kind, "mcp-expected-failure-missing-reason");
+
+    // Missing file
+    let fixture = clean_fixture();
+    fs::remove_file(
+        fixture
+            .path()
+            .join("conformance/mcp/expected-failures/extensions.yaml"),
+    )
+    .unwrap();
+    let findings = check(fixture.path()).unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].kind, "mcp-missing-expected-failures-file");
+    assert!(findings[0].subject.contains("extensions.yaml"));
+}
+
+#[test]
+fn refuses_supported_revision_without_required_client_matrix_cells() {
+    let fixture = clean_fixture();
+    // Drop typescript-v2 from 2025-11-25
+    let without_v2 =
+        VALID_MATRIX.replace("client = \"typescript-v2\"", "client = \"typescript-v1\"");
+    write_file(fixture.path(), "conformance/mcp/matrix.toml", &without_v2);
     let findings = check(fixture.path()).unwrap();
     assert_eq!(findings.len(), 1);
     assert_eq!(findings[0].kind, "mcp-revision-missing-matrix-cells");
     assert!(findings[0].subject.contains("2025-11-25"));
+    assert!(findings[0].subject.contains("typescript-v2"));
+}
+
+#[test]
+fn refuses_invalid_and_missing_matrix_toml() {
+    // Unknown client
+    let fixture = clean_fixture();
+    write_file(
+        fixture.path(),
+        "conformance/mcp/matrix.toml",
+        &format!(
+            "{VALID_MATRIX}\n[[cell]]\nrevision = \"2025-11-25\"\nclient = \"bogus-client\"\ntransport = \"stdio\"\n"
+        ),
+    );
+    let findings = check(fixture.path()).unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].kind, "mcp-invalid-matrix-file");
+    assert!(findings[0].message.contains("bogus-client"));
+
+    // Empty client
+    let fixture = clean_fixture();
+    write_file(
+        fixture.path(),
+        "conformance/mcp/matrix.toml",
+        &format!(
+            "{VALID_MATRIX}\n[[cell]]\nrevision = \"2025-11-25\"\nclient = \"\"\ntransport = \"stdio\"\n"
+        ),
+    );
+    let findings = check(fixture.path()).unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].kind, "mcp-invalid-matrix-file");
+
+    // Unknown transport
+    let fixture = clean_fixture();
+    write_file(
+        fixture.path(),
+        "conformance/mcp/matrix.toml",
+        &format!(
+            "{VALID_MATRIX}\n[[cell]]\nrevision = \"2025-11-25\"\nclient = \"rmcp\"\ntransport = \"websocket\"\n"
+        ),
+    );
+    let findings = check(fixture.path()).unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].kind, "mcp-invalid-matrix-file");
+    assert!(findings[0].message.contains("websocket"));
+
+    // Missing matrix.toml
+    let fixture = clean_fixture();
+    fs::remove_file(fixture.path().join("conformance/mcp/matrix.toml")).unwrap();
+    let findings = check(fixture.path()).unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0].kind, "mcp-missing-matrix-file");
 }
 
 #[test]

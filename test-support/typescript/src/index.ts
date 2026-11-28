@@ -44,6 +44,8 @@ export {
   type McpJourneyOptions,
   type McpJourneySkill,
   type McpJourneyTool,
+  type ScriptedAdapterToolCall,
+  type ScriptedAdapterTurnResult,
 } from "./journey-surfaces.ts";
 export {
   journeyDocument,

@@ -76,13 +76,9 @@ const journeyTags = readdirSync(join(import.meta.dirname, "journeys"))
   .map((name) => ({ name: name.slice(0, -".toml".length) }));
 const surfaceTags = [
   { name: "sdk-typescript" },
-  { name: "mcp-stdio" },
-  { name: "mcp-http" },
-  { name: "skills" },
   { name: "adapter-ai-sdk" },
   { name: "adapter-mastra" },
   { name: "adapter-langchain" },
-  { name: "adapter-langchain-ts" },
   { name: "integration-n8n" },
   { name: "integration-zapier" },
   { name: "integration-pipedream" },

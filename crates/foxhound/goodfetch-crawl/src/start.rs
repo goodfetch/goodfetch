@@ -288,14 +288,7 @@ async fn start(
     redeclared: Redeclared,
     pages: code_free::Pages,
 ) -> Result<CrawlStarted, CallError> {
-    let run_id = run_id(params.run_id.as_deref())?;
-    let checkpoint = params.checkpoint.take().map(PathBuf::from);
-    if checkpoint.is_some() && run_id.is_none() {
-        return Err(CallError::protocol(
-            ProtocolFailure::InvalidParams,
-            "`checkpoint` requires `run_id` to name the Run it resumes.",
-        ));
-    }
+    let (run_id, checkpoint) = parse_start_identity(&mut params)?;
     client_start(&params.tags, params.detached, in_program(&params), &context)?;
     let given = std::mem::take(&mut params.limits);
     let limits = StartLimits::checked(given, run_id.as_ref(), &context).await?;
@@ -362,12 +355,11 @@ async fn start(
     };
     let admitted = code_free::admitted(params.extraction.as_ref(), checked);
     let new_answers: Arc<OnceLock<Vec<Enqueued>>> = Arc::default();
-    let weakened = weakened_settings(settings.resolved(), &avoid_trap_links);
     let started = open_crawl_run(
         &context,
         (run_id, params.tags, inputs, params.detached),
         &settings,
-        weakened,
+        &avoid_trap_links,
         initialize(
             invariants,
             (declared.clone(), datasets, crawl.clone(), hooks.clone()),
@@ -395,6 +387,20 @@ async fn start(
     .await
 }
 
+fn parse_start_identity(
+    params: &mut CrawlStartParams,
+) -> Result<(Option<RunId>, Option<PathBuf>), CallError> {
+    let run_id = run_id(params.run_id.as_deref())?;
+    let checkpoint = params.checkpoint.take().map(PathBuf::from);
+    if checkpoint.is_some() && run_id.is_none() {
+        return Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            "`checkpoint` requires `run_id` to name the Run it resumes.",
+        ));
+    }
+    Ok((run_id, checkpoint))
+}
+
 async fn open_crawl_run(
     context: &CallContext,
     (run_id, tags, inputs, detached): (
@@ -404,9 +410,10 @@ async fn open_crawl_run(
         bool,
     ),
     settings: &RunSettings,
-    weakened: Vec<WeakenedSetting>,
+    avoid_trap_links: &labels::TrapLinksAvoidance,
     init: Initialize,
 ) -> Result<Started, CallError> {
+    let weakened = weakened_settings(settings.resolved(), avoid_trap_links);
     context
         .runs()
         .start(Start {

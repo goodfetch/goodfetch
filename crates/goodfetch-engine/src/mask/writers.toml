@@ -173,14 +173,9 @@ count = 1
 how = "holds no value: unpacks a Plugin's OCI tar bundle files into a staging folder during `plugin add` or `plugin update`, never a Run's value"
 
 [[writer]]
-path = "crates/goodfetch-engine/src/plugin_setup.rs"
-count = 1
-how = "holds no value: `plugin setup` installs the attested `goodfetch-sandbox` binary and its static AppArmor profile, no Run's value"
-
-[[writer]]
 path = "crates/goodfetch-engine/src/plugin_store.rs"
-count = 3
-how = "holds no value: writes a Plugin's pinned OCI image index digest marker beside its unpacked bundle in the Plugin store, never a Run's value"
+count = 4
+how = "holds no value: writes a Plugin's pinned OCI image index digest marker and verified signer identity marker beside its unpacked bundle in the Plugin store, never a Run's value"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/accounts/store.rs"

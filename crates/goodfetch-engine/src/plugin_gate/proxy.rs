@@ -677,7 +677,28 @@ async fn serve_http<S>(
         return;
     }
 
-    // Plain HTTP proxy request with absolute-form URL (`GET http://host:port/path HTTP/1.1`).
+    serve_plain_http(
+        shared,
+        stream,
+        fetch_target,
+        (method, target, version),
+        &forwarded_headers,
+        leftover,
+    )
+    .await;
+}
+
+/// Handles a non-`CONNECT` plain HTTP proxy request with an absolute-form URL.
+async fn serve_plain_http<S>(
+    shared: &Shared,
+    mut stream: S,
+    fetch_target: Option<&Origin>,
+    (method, target, version): (&str, &str, &str),
+    forwarded_headers: &[&str],
+    leftover: &[u8],
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
     let Ok(url) = Url::parse(target) else {
         let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
         return;

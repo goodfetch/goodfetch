@@ -197,8 +197,37 @@ fn wfp_rule_compiler_orders_blocks_first_and_forbids_metadata() {
         );
     }
 
-    // IPv4-mapped IMDS blocks carry weight 100 (above configured permit weight 80),
-    // and transition / v4-mapped private IPv6 ranges are blocked in direct mode.
+    // Filter metadata tag round-trips cleanly.
+    let tag = format_filter_tag("goodfetch.plugin.1", "inst-1", "block.outbound_v4");
+    assert_eq!(
+        parse_filter_tag(&tag),
+        Some(("goodfetch.plugin.1", "inst-1", "block.outbound_v4"))
+    );
+    assert_eq!(parse_filter_tag("other-provider:foo"), None);
+
+    // Named-pipe SDDL restricts access to SYSTEM, Administrators and installing user SID.
+    let sddl = pipe_sddl_for_user_sid("S-1-5-21-100-200-300-1001").unwrap();
+    assert_eq!(
+        sddl,
+        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;S-1-5-21-100-200-300-1001)"
+    );
+    assert!(pipe_sddl_for_user_sid("not-a-sid;WD").is_err());
+}
+
+#[test]
+fn wfp_direct_rules_block_transition_v6_and_weight_v4mapped_imds_above_permits() {
+    let direct_rules = compile_rules(
+        "goodfetch.plugin.4",
+        "inst-4",
+        NetworkLevel::Direct,
+        None,
+        &[AllowedDestination {
+            ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: Some(5432),
+        }],
+    )
+    .unwrap();
+
     for metadata_rule in [
         "block.v4mapped_link_local_v6",
         "block.v4mapped_metadata_alibaba_v6",
@@ -225,22 +254,6 @@ fn wfp_rule_compiler_orders_blocks_first_and_forbids_metadata() {
             "missing IPv6 block rule {transition_rule}"
         );
     }
-
-    // Filter metadata tag round-trips cleanly.
-    let tag = format_filter_tag("goodfetch.plugin.1", "inst-1", "block.outbound_v4");
-    assert_eq!(
-        parse_filter_tag(&tag),
-        Some(("goodfetch.plugin.1", "inst-1", "block.outbound_v4"))
-    );
-    assert_eq!(parse_filter_tag("other-provider:foo"), None);
-
-    // Named-pipe SDDL restricts access to SYSTEM, Administrators and installing user SID.
-    let sddl = pipe_sddl_for_user_sid("S-1-5-21-100-200-300-1001").unwrap();
-    assert_eq!(
-        sddl,
-        "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;S-1-5-21-100-200-300-1001)"
-    );
-    assert!(pipe_sddl_for_user_sid("not-a-sid;WD").is_err());
 }
 
 /// Every Windows Job Object limit notification maps to its

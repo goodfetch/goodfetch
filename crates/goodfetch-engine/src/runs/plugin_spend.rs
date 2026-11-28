@@ -181,48 +181,7 @@ impl SpendTicket for RunSpendTicket {
         let charging = self.charging.clone();
         let warnings = self.warnings.clone();
         Box::pin(async move {
-            if reported.any
-                && let Err(error) = warnings
-                    .warn_once(RunWarning {
-                        code: PLUGIN_FIGURES.to_owned(),
-                        message: "Usage figures come from a Plugin.".to_owned(),
-                        sessions: Vec::new(),
-                        folder: None,
-                    })
-                    .await
-            {
-                tracing::warn!(
-                    plugin = %plugin,
-                    %error,
-                    "could not record `plugin_figures` warning"
-                );
-            }
-
-            for unit in &units {
-                let quantity = reported.units.get(&unit.unit).copied().unwrap_or(0);
-                if quantity > unit.max_per_call {
-                    let message = format!(
-                        "Plugin `{}` reported {} `{}` in one call, above its declared maximum of {}.",
-                        plugin, quantity, unit.unit, unit.max_per_call
-                    );
-                    if let Err(error) = warnings
-                        .warn(RunWarning {
-                            code: PLUGIN_QUANTITY_ABOVE_MAXIMUM.to_owned(),
-                            message,
-                            sessions: Vec::new(),
-                            folder: None,
-                        })
-                        .await
-                    {
-                        tracing::warn!(
-                            plugin = %plugin,
-                            unit = %unit.unit,
-                            %error,
-                            "could not record `plugin_quantity_above_maximum` warning"
-                        );
-                    }
-                }
-            }
+            emit_spend_warnings(&warnings, &plugin, &units, &reported).await;
 
             if !answered {
                 let mut has_overrun = false;
@@ -278,6 +237,55 @@ impl SpendTicket for RunSpendTicket {
                 .await
                 .map_err(charge_error)
         })
+    }
+}
+
+async fn emit_spend_warnings(
+    warnings: &ReportWarnings,
+    plugin: &str,
+    units: &[DeclaredUnit],
+    reported: &ReportedSpend,
+) {
+    if reported.any
+        && let Err(error) = warnings
+            .warn_once(RunWarning {
+                code: PLUGIN_FIGURES.to_owned(),
+                message: "Usage figures come from a Plugin.".to_owned(),
+                sessions: Vec::new(),
+                folder: None,
+            })
+            .await
+    {
+        tracing::warn!(
+            plugin = %plugin,
+            %error,
+            "could not record `plugin_figures` warning"
+        );
+    }
+    for unit in units {
+        let quantity = reported.units.get(&unit.unit).copied().unwrap_or(0);
+        if quantity > unit.max_per_call {
+            let message = format!(
+                "Plugin `{plugin}` reported {quantity} `{}` in one call, above its declared maximum of {}.",
+                unit.unit, unit.max_per_call
+            );
+            if let Err(error) = warnings
+                .warn(RunWarning {
+                    code: PLUGIN_QUANTITY_ABOVE_MAXIMUM.to_owned(),
+                    message,
+                    sessions: Vec::new(),
+                    folder: None,
+                })
+                .await
+            {
+                tracing::warn!(
+                    plugin = %plugin,
+                    unit = %unit.unit,
+                    %error,
+                    "could not record `plugin_quantity_above_maximum` warning"
+                );
+            }
+        }
     }
 }
 

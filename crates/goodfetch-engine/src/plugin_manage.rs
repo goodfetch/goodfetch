@@ -10,10 +10,6 @@
 //!   using the Plugin; otherwise deletes it from the Plugin store, removes its
 //!   entry from the Plugin lockfile, and clears its Operator policy approvals
 //!   (audited as `plugin_removed`).
-#![expect(
-    clippy::disallowed_methods,
-    reason = "store and lockfile IO run on the tasks module's blocking policy, never on an async worker"
-)]
 
 use std::path::{Path, PathBuf};
 

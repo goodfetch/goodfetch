@@ -649,32 +649,7 @@ fn resume_without_recorded_sdk_handler_is_refused_before_work_and_resumes_when_r
         );
     }
     assert_eq!(run_epoch_of(env.home(), "sdk-res-1"), 1);
-
-    // Reconnect with `inline-extract` registered under a DIFFERENT kind (`notification`) ->
-    // still refused before any work because the Run recorded it under `extract` (D31).
-    let wrong_kind_refused = attached_on(&engine, &env, |mut client| async move {
-        client
-            .send(&[hello_with_handlers(
-                "rust",
-                &json!({ "notification": ["inline-extract"] }),
-                &json!({}),
-            )])
-            .await;
-        let greeted = client.next().await.unwrap();
-        assert!(greeted.get("result").is_some(), "hello: {greeted}");
-        call(
-            &mut client,
-            1,
-            "run.start",
-            json!({ "run_id": "sdk-res-1" }),
-        )
-        .await
-    });
-    assert_eq!(
-        wrong_kind_refused["error"]["data"]["code"], "setting_invalid",
-        "{wrong_kind_refused}"
-    );
-    assert_eq!(run_epoch_of(env.home(), "sdk-res-1"), 1);
+    assert_sdk_handler_wrong_kind_refused(&engine, &env, "sdk-res-1", "inline-extract");
 
     // Reconnect WITH `inline-extract` registered -> resumes cleanly!
     let (resumed, finished) = attached_on(&engine, &env, |mut client| async move {
@@ -705,4 +680,37 @@ fn resume_without_recorded_sdk_handler_is_refused_before_work_and_resumes_when_r
     });
     assert_eq!(resumed["result"]["started_as"], "resumed", "{resumed}");
     assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
+}
+
+fn assert_sdk_handler_wrong_kind_refused(
+    engine: &crate::Engine,
+    env: &TestEnv,
+    run_id: &str,
+    handler: &str,
+) {
+    let run_id_owned = run_id.to_owned();
+    let handler_owned = handler.to_owned();
+    let refused = attached_on(engine, env, |mut client| async move {
+        client
+            .send(&[hello_with_handlers(
+                "rust",
+                &json!({ "notification": [handler_owned] }),
+                &json!({}),
+            )])
+            .await;
+        let greeted = client.next().await.unwrap();
+        assert!(greeted.get("result").is_some(), "hello: {greeted}");
+        call(
+            &mut client,
+            1,
+            "run.start",
+            json!({ "run_id": run_id_owned }),
+        )
+        .await
+    });
+    assert_eq!(
+        refused["error"]["data"]["code"], "setting_invalid",
+        "{refused}"
+    );
+    assert_eq!(run_epoch_of(env.home(), run_id), 1);
 }

@@ -323,11 +323,13 @@ pub enum Listener {
     EgressRelay,
     /// A Session's upstream proxy relay.
     ProxyRelay,
+    /// A Lent page's scoped WebSocket CDP listener (ADR 0089).
+    LentPage,
 }
 
 impl Listener {
     /// Every value, in declaration order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Stdio,
         Self::DaemonSocket,
         Self::ExposedDaemon,
@@ -339,6 +341,7 @@ impl Listener {
         Self::McpHttp,
         Self::EgressRelay,
         Self::ProxyRelay,
+        Self::LentPage,
     ];
 
     /// Its name on the wire.

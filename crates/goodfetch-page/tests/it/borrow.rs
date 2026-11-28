@@ -15,7 +15,7 @@
 //! - Secret placeholders raise `secret_input_refused`, results are marked
 //!   `unguarded`, and `session.save_identity` raises `session_not_savable`.
 //!
-//! Covers: story:5-70, error:borrow_requires_cdp, error:secret_input_refused, error:session_not_savable
+//! Covers: story:5-70, operation:run.borrow, error:borrow_requires_cdp, error:secret_input_refused, error:session_not_savable
 #![expect(
     clippy::disallowed_methods,
     reason = "the engine runs on the paused Clock, the Clock's test version (ADR 0059; TESTING.md, Time)"
@@ -518,16 +518,34 @@ fn run_borrow_maps_contexts_to_sessions_acts_on_page_unguarded_and_refuses_secre
                 "expected session_not_savable on borrowed session: {save}"
             );
 
-            // Cancel borrows cleanly; closing the Run never sends Browser.close.
+            // Cancelling the first borrow in a shared context must NOT break the
+            // sibling borrow in that same context (D36).
             client.cancel(borrow_a1).await;
-            client.cancel(borrow_a2).await;
-            client.cancel(incognito_borrow).await;
             let ended_a1 = client.wait_reply(borrow_a1).await;
             assert!(
                 ended_a1["error"]["data"]["code"] == json!("call_cancelled")
                     || ended_a1["result"]["reason"] == json!("cancelled"),
                 "expected $/cancel to end run.borrow cleanly: {ended_a1}"
             );
+
+            let page_a2 = ready_a2["page_id"].as_str().unwrap().to_owned();
+            let formats_a2 = client
+                .call(
+                    "page.formats",
+                    json!({
+                        "page_id": page_a2,
+                        "formats": { "html": true },
+                    }),
+                )
+                .await;
+            assert!(
+                formats_a2.get("result").is_some(),
+                "sibling borrowed page must remain usable after first borrow stops: {formats_a2}"
+            );
+
+            // Cancel remaining borrows cleanly; closing the Run never sends Browser.close.
+            client.cancel(borrow_a2).await;
+            client.cancel(incognito_borrow).await;
 
             let finished = client.call("run.finish", json!({ "run_id": RUN })).await;
             assert!(

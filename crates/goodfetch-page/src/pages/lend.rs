@@ -9,23 +9,19 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::{Arc, PoisonError};
 
-use goodfetch_engine::audit::Origin;
 use goodfetch_engine::governor::PageHold;
+use goodfetch_engine::runs::ExternalDriverGuard;
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
-use goodfetch_protocol::audit::{Actor, LENT_PAGE_ATTACHED};
+use goodfetch_protocol::audit::LENT_PAGE_ATTACHED;
 use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::page::lend::{
     CDP_ENDPOINT_CLOSE, CdpEndpointCloseParams, CdpEndpointClosed, CdpEndpointId,
     CdpEndpointOpened, PAGE_LEND, PageLendParams,
 };
-use goodfetch_protocol::settings::{
-    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SettingsLayer,
-};
-use jiff::Timestamp;
 use serde_json::json;
 
-use super::{Pages, in_call};
-use crate::access_mode::BrowserFamily;
+use super::{Pages, check_chromium_family, in_call};
+use crate::approvals::record_login_audit;
 use crate::cdp::driver::OtherCodeGuard;
 use crate::lending::{self, LendEndpoint, LendStart};
 use crate::pool::Hold;
@@ -58,6 +54,10 @@ struct OpenLend {
     _other_code: OtherCodeGuard,
     /// Holds the page's browser for area 3's pool while lent.
     _pool_hold: Hold,
+    /// Keeps the Run's Effect window aware that external code may drive the
+    /// browser so both already-open and newly-opened Effects count as sent
+    /// while lent (ADRs 0089, 0106).
+    _external_driver: ExternalDriverGuard,
 }
 
 impl ActiveLends {
@@ -86,9 +86,8 @@ pub(super) fn with_lend_handlers(contribution: Contribution, pages: &Pages) -> C
             &PAGE_LEND,
             move |params: PageLendParams, context: CallContext| {
                 let pages = lending.clone();
-                let exposed = context.exposed();
                 in_call((PAGE_LEND.name, context.form()), async move {
-                    pages.lend_page(params, exposed).await
+                    pages.lend_page(params, &context).await
                 })
             },
         ))
@@ -108,13 +107,24 @@ impl Pages {
     async fn lend_page(
         &self,
         params: PageLendParams,
-        exposed: bool,
+        context: &CallContext,
     ) -> Result<CdpEndpointOpened, CallError> {
+        let exposed = context.exposed();
         let page = self.sessions.page(&params.page_id).await?;
-        check_lend_chromium(&page)?;
+        check_chromium_family(
+            &page,
+            PAGE_LEND.name,
+            "lending a page (`page.lend()`) is only available on Chromium, not Firefox or WebKit (ADR 0089)",
+            "use a Chromium browser to lend a page",
+        )?;
 
-        // Effect window counts bodies as sent from the start of page.lend (ADR 0106, #749).
-        page.sending(PAGE_LEND.name).await?;
+        // Effect window counts bodies as sent from the start of page.lend and
+        // for any Effect opened while lent (ADR 0106, #749).
+        let external_driver = page
+            .run
+            .send_window
+            .begin_external_driver(PAGE_LEND.name)
+            .await?;
 
         // Transition Session Open -> Lent (checks stealth.allow_runtime and
         // refuses second lend with `session_reserved`).
@@ -140,24 +150,40 @@ impl Pages {
             });
         });
 
+        let target_closed_sessions = self.sessions.clone();
+        let target_closed_page_id = params.page_id.clone();
+        let on_lent_target_closed: Arc<
+            dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync,
+        > = Arc::new(move || {
+            let sessions = target_closed_sessions.clone();
+            let page_id = target_closed_page_id.clone();
+            Box::pin(async move {
+                sessions.mark_lent_page_closed(&page_id).await;
+            })
+        });
+
         let endpoint = match lending::start(LendStart {
             endpoint_id: cdp_endpoint_id.0.clone(),
             page_id: params.page_id.clone(),
             page: page.clone(),
             shared_host,
             on_end,
+            on_lent_target_closed,
         })
         .await
         {
             Ok(endpoint) => endpoint,
             Err(error) => {
-                self.sessions.end_lend(&page.session, &page.driver).await;
+                self.sessions
+                    .end_lend(&page.session, &params.page_id, &page.driver)
+                    .await;
                 return Err(error);
             }
         };
 
         let url = endpoint.url.clone();
         let headers = endpoint.headers.clone();
+        let lend_shutdown = endpoint.cancelled();
         let open = Arc::new(OpenLend {
             id: cdp_endpoint_id.clone(),
             page_id: params.page_id.clone(),
@@ -165,10 +191,11 @@ impl Pages {
             endpoint,
             _other_code: page.driver.attach_other_code(),
             _pool_hold: page.hold(PageHold::Held),
+            _external_driver: external_driver,
         });
         self.lends.insert(Arc::clone(&open));
 
-        record_lend_audit(&page, &params.page_id, &cdp_endpoint_id).await;
+        record_lend_audit(context, &page, &params.page_id, &cdp_endpoint_id).await;
         trace::provenance(
             &page.run.trace,
             json!({
@@ -181,20 +208,41 @@ impl Pages {
         )
         .await;
 
-        // End the lend automatically if its page closes or detaches.
-        let watch_pages = self.clone();
-        let watch_id = cdp_endpoint_id.clone();
-        let mut events = page.driver.events();
-        page.owner.tasks().spawn(async move {
-            while events.next().await.is_some() {}
-            watch_pages.close_lend(&watch_id, "page_closed").await;
-        });
+        // End the lend automatically if its page closes or detaches, exiting
+        // promptly when the lend ends first so no watcher task leaks.
+        self.spawn_lend_watcher(&page, cdp_endpoint_id.clone(), lend_shutdown);
 
         Ok(CdpEndpointOpened {
             cdp_endpoint_id,
             url,
             headers,
         })
+    }
+
+    fn spawn_lend_watcher(
+        &self,
+        page: &OpenPage,
+        cdp_endpoint_id: CdpEndpointId,
+        lend_shutdown: tokio_util::sync::CancellationToken,
+    ) {
+        let watch_pages = self.clone();
+        let mut events = page.driver.events();
+        page.owner.tasks().spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = lend_shutdown.cancelled() => return,
+                    next = events.next() => {
+                        if next.is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+            watch_pages
+                .close_lend(&cdp_endpoint_id, "page_closed")
+                .await;
+        });
     }
 
     /// Ends an active lend, revokes its token, re-applies Session state,
@@ -205,7 +253,7 @@ impl Pages {
         };
         open.endpoint.shutdown();
         self.sessions
-            .end_lend(&open.page.session, &open.page.driver)
+            .end_lend(&open.page.session, &open.page_id, &open.page.driver)
             .await;
         trace::provenance(
             &open.page.run.trace,
@@ -223,52 +271,23 @@ impl Pages {
     }
 }
 
-fn check_lend_chromium(page: &OpenPage) -> Result<(), CallError> {
-    let product_non_chromium = page.driver.browser_product().is_some_and(|product| {
-        let lower = product.to_ascii_lowercase();
-        lower.contains("firefox") || lower.contains("webkit") || lower.contains("safari")
-    });
-    if page.browser_family != BrowserFamily::Chromium || product_non_chromium {
-        let kind = match page.browser_family {
-            BrowserFamily::Firefox => "firefox",
-            BrowserFamily::WebKit => "webkit",
-            BrowserFamily::Chromium => "non_chromium",
-        };
-        return Err(CallError::new(
-            &CAPABILITY_UNAVAILABLE,
-            "lending a page (`page.lend()`) is only available on Chromium, not Firefox or WebKit (ADR 0089)",
-            &CapabilityUnavailableDetails {
-                key: PAGE_LEND.name.to_owned(),
-                layer: SettingsLayer::Run,
-                kind: kind.to_owned(),
-                fix: "use a Chromium browser to lend a page".to_owned(),
-            },
-        ));
-    }
-    Ok(())
-}
-
-async fn record_lend_audit(page: &OpenPage, page_id: &PageId, cdp_endpoint_id: &CdpEndpointId) {
-    let origin = Origin {
-        actor: Actor::Engine,
-        surface: None,
-        layer: None,
-        run_id: Some(page.run.identity.id().clone()),
-    };
-    let now =
-        Timestamp::try_from(page.run.identity.point_in_time()).unwrap_or(Timestamp::UNIX_EPOCH);
+async fn record_lend_audit(
+    context: &CallContext,
+    page: &OpenPage,
+    page_id: &PageId,
+    cdp_endpoint_id: &CdpEndpointId,
+) {
     let details = json!({
         "page_id": page_id,
         "session_id": page.session,
         "cdp_endpoint_id": cdp_endpoint_id,
     });
-    if let Err(error) = page
-        .run
-        .engine
-        .audit()
-        .record(&origin, &LENT_PAGE_ATTACHED, details, now)
-        .await
-    {
-        tracing::warn!(%error, page_id = %page_id.0, "could not record Lent page attach in Audit log");
-    }
+    record_login_audit(
+        context,
+        Some(page.run.identity.id().clone()),
+        None,
+        &LENT_PAGE_ATTACHED,
+        details,
+    )
+    .await;
 }

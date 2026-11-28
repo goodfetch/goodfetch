@@ -17,10 +17,14 @@
     reason = "end-to-end lending proof exercises command classes, interception, secrets, trace, and re-apply together"
 )]
 
-use std::net::TcpStream;
-use std::time::Duration;
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
 
-use goodfetch_test_support::{ProvingGround, TestEnv, browser_cache};
+use goodfetch_protocol::home::RUN_TRACE_PROVENANCE;
+use goodfetch_test_client::HomeLayout;
+use goodfetch_test_support::{
+    Endpoint, EndpointRunner, Listener, ListenerKind, ProvingGround, TestEnv, browser_cache,
+};
 use serde_json::{Map, Value, json};
 use tungstenite::client::IntoClientRequest as _;
 use tungstenite::http::HeaderValue;
@@ -29,6 +33,17 @@ use tungstenite::{Message, WebSocket};
 use crate::page::{opened, started_with};
 
 const SEED: u64 = 750;
+
+fn read_provenance(home: &std::path::Path, run_id: &str) -> Vec<Value> {
+    let path = HomeLayout::of(home).run_trace(run_id, RUN_TRACE_PROVENANCE);
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
 
 fn connect_lend(url: &str, auth_header: &str) -> Result<WebSocket<TcpStream>, String> {
     let mut request = url.into_client_request().map_err(|e| e.to_string())?;
@@ -252,9 +267,81 @@ fn lent_page_command_table_interception_cleanup_and_provenance() {
     );
     assert_eq!(
         info["result"]["targetInfo"]["browserContextId"],
-        Value::String(lent_ctx),
+        Value::String(lent_ctx.clone()),
         "created target must be rescoped to lent Session's context: {info}"
     );
+
+    // D3: Library-created tab (`created_tid`) must ALSO remain under the
+    // Session's Fetch interception and domain policy.
+    let created_attached = cdp_call(
+        &mut ws,
+        81,
+        None,
+        "Target.attachToTarget",
+        &json!({ "targetId": created_tid, "flatten": true }),
+    );
+    assert!(
+        created_attached["error"].is_null(),
+        "attachToTarget(created_tid) failed: {created_attached}"
+    );
+    let created_session = created_attached["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let allowed_created_url = proving_ground.url("scope.test", "/storage?mark=created");
+    let _ = cdp_call(
+        &mut ws,
+        82,
+        Some(&created_session),
+        "Page.navigate",
+        &json!({ "url": allowed_created_url }),
+    );
+    let blocked_url_created = proving_ground.url("other.test", "/rendered/2");
+    let _ = cdp_call(
+        &mut ws,
+        83,
+        Some(&created_session),
+        "Page.navigate",
+        &json!({ "url": blocked_url_created }),
+    );
+    let created_other_hits = proving_ground
+        .received_requests()
+        .unwrap()
+        .of_the_case()
+        .filter(|req| req.host == "other.test")
+        .count();
+    assert_eq!(
+        created_other_hits, 0,
+        "D3: library-created Target.createTarget tab must NOT bypass domain policy interception"
+    );
+
+    // D37: Browser.grantPermissions is rescoped to the lent context and refuses another context.
+    let grant_ok = cdp_call(
+        &mut ws,
+        84,
+        None,
+        "Browser.grantPermissions",
+        &json!({ "permissions": ["geolocation"] }),
+    );
+    assert!(
+        grant_ok["error"].is_null(),
+        "rescoped Browser.grantPermissions should succeed: {grant_ok}"
+    );
+    let grant_other = cdp_call(
+        &mut ws,
+        85,
+        None,
+        "Browser.grantPermissions",
+        &json!({ "permissions": ["geolocation"], "browserContextId": "other-ctx" }),
+    );
+    assert!(
+        grant_other["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cdp_command_refused"),
+        "foreign-context Browser.grantPermissions must be refused: {grant_other}"
+    );
+    let _ = lent_ctx;
 
     // Attach to the lent page itself, toggle Fetch.enable/Fetch.disable on the
     // library's own CDP session (must NOT disable engine interception), and
@@ -324,8 +411,42 @@ fn lent_page_command_table_interception_cleanup_and_provenance() {
     );
     drop(ws);
 
-    // Give the engine's end-of-attach cleanup task a moment to complete.
-    std::thread::sleep(Duration::from_millis(300));
+    // Wait deterministically (no fixed sleep, D47) for the attach teardown to
+    // record `lent_page_ended` in Provenance and revoke the token.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if read_provenance(env.home(), "lend-run")
+            .iter()
+            .any(|e| e.get("action").and_then(Value::as_str) == Some("lent_page_ended"))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for lent_page_ended in provenance.jsonl"
+        );
+        std::thread::yield_now();
+    }
+
+    // D37: Verify Provenance recorded attach, refused command, and unguarded page.formats.
+    let prov = read_provenance(env.home(), "lend-run");
+    assert!(
+        prov.iter().any(|e| {
+            e.get("action").and_then(Value::as_str) == Some("lent_page_attached")
+                && e.get("unguarded").and_then(Value::as_bool) == Some(true)
+        }),
+        "expected unguarded lent_page_attached in provenance: {prov:?}"
+    );
+    assert!(
+        prov.iter()
+            .any(|e| e.get("action").and_then(Value::as_str) == Some("lent_command_refused")),
+        "expected lent_command_refused in provenance: {prov:?}"
+    );
+    assert!(
+        prov.iter()
+            .any(|e| e.get("unguarded").and_then(Value::as_bool) == Some(true)),
+        "expected unguarded page.formats entry in provenance: {prov:?}"
+    );
 
     // Token is revoked: reconnecting with the old token must fail.
     assert!(
@@ -388,22 +509,74 @@ fn lent_page_command_table_interception_cleanup_and_provenance() {
         "closing lent target failed: {closed_target}"
     );
     drop(ws2);
-    std::thread::sleep(Duration::from_millis(300));
 
+    // D37 / D47: Closing the lent target transitions PageLife to Closed
+    // synchronously before Target.closeTarget replies, so the next call raises
+    // `closed` (never `call_cancelled`) with no fixed sleep.
     let after_close = engine.ask(
         10,
         "page.evaluate",
         &json!({ "page_id": page.page_id, "function": "() => 1 + 1" }),
     );
     assert_eq!(
-        (
-            &after_close["error"]["data"]["code"],
-            &after_close["error"]["data"]["closed"],
-        ),
-        (&json!("call_cancelled"), &json!("page")),
-        "closing lent page must make program Page report closed: {after_close}"
+        after_close["error"]["data"]["code"],
+        json!("closed"),
+        "closing lent page must make program Page report closed (D37): {after_close}"
     );
 
     let _ = engine.ask(11, "run.finish", &json!({ "run_id": "lend-run" }));
+    engine.finish();
+}
+
+/// Covers: story:5-104, operation:page.lend
+#[test]
+fn lent_page_listener_passes_endpoint_table() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED + 1).unwrap();
+    let cache = browser_cache(&env).unwrap();
+
+    let mut engine = started_with(
+        &env,
+        &cache,
+        &proving_ground,
+        "lend-endpoint-run",
+        &Map::new(),
+        |_| {},
+    );
+    let page = opened(&engine.ask(1, "run.new_page", &json!({ "run_id": "lend-endpoint-run" })));
+    let lent = engine.ask(2, "page.lend", &json!({ "page_id": page.page_id }));
+    assert!(lent["error"].is_null(), "page.lend failed: {lent}");
+    let url = lent["result"]["url"].as_str().unwrap().to_owned();
+    let auth = lent["result"]["headers"]["Authorization"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let token = auth
+        .strip_prefix("Bearer ")
+        .expect("Authorization header carries Bearer token")
+        .to_owned();
+    let parsed = url::Url::parse(&url).unwrap();
+    let address = SocketAddr::new(
+        parsed.host_str().unwrap().parse().unwrap(),
+        parsed.port().unwrap(),
+    );
+    let path = parsed.path().to_owned();
+
+    let listener = Listener::new(
+        ListenerKind::LentPage,
+        Endpoint::LentWebSocket { address, path },
+        token,
+    )
+    .with_other_listener_token("other-listener-token-0123456789abcdef");
+
+    let ran =
+        EndpointRunner::new(crate::endpoint::audit_verifier(&env, "lent_page")).run(&listener);
+    assert_eq!(
+        ran,
+        Ok(()),
+        "EndpointRunner failed on lent_page listener: {ran:?}"
+    );
+
+    let _ = engine.ask(3, "run.finish", &json!({ "run_id": "lend-endpoint-run" }));
     engine.finish();
 }

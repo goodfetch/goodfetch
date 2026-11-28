@@ -1400,21 +1400,27 @@ fn unreachable_error(message: impl Into<String>) -> CallError {
 }
 
 /// Guard for a Browser host when `--allow-raw-cdp` is not set: refuses
-/// `page.lend` with `capability_unavailable` (ADRs 0022 and 0089; issue 754).
+/// `page.lend` and `page.new_cdp_session` with `capability_unavailable`
+/// (ADRs 0022, 0085 and 0089; issue 754).
 pub(crate) fn raw_cdp_disabled_guard() -> Guard {
     Arc::new(move |operation, _params, _read, _context| {
-        if operation.name != goodfetch_protocol::page::lend::PAGE_LEND.name {
+        let name = operation.name;
+        if name != goodfetch_protocol::page::lend::PAGE_LEND.name
+            && name != goodfetch_protocol::page::cdp_session::PAGE_NEW_CDP_SESSION.name
+        {
             return None;
         }
-        Some(Box::pin(async {
+        Some(Box::pin(async move {
             Err(CallError::new(
                 &CAPABILITY_UNAVAILABLE,
-                "lending a hosted page (`page.lend()`) requires starting `browser-host` with `--allow-raw-cdp` (ADRs 0022 and 0089)",
+                format!(
+                    "raw CDP access (`{name}`) on a hosted page requires starting `browser-host` with `--allow-raw-cdp` (ADRs 0022, 0085 and 0089)"
+                ),
                 &CapabilityUnavailableDetails {
-                    key: goodfetch_protocol::page::lend::PAGE_LEND.name.to_owned(),
+                    key: name.to_owned(),
                     layer: SettingsLayer::Run,
                     kind: "raw_cdp_disabled".to_owned(),
-                    fix: "start `browser-host` with `--allow-raw-cdp` to enable raw CDP lending"
+                    fix: "start `browser-host` with `--allow-raw-cdp` to enable raw CDP access"
                         .to_owned(),
                 },
             ))

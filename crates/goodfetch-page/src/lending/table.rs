@@ -80,49 +80,39 @@ impl CommandTable {
             RuleClass::NoOp => CommandDecision::NoOp,
             RuleClass::Refuse => CommandDecision::Refuse(refusal_reason(method, &entry.note)),
             RuleClass::RescopeContext => {
-                if let Some(named) = params.get("browserContextId").and_then(Value::as_str)
-                    && named != browser_context_id
+                if let Some(raw) = params.get("browserContextId")
+                    && raw.as_str() != Some(browser_context_id)
                 {
                     return CommandDecision::Refuse("command names another browser context");
                 }
                 CommandDecision::RescopeContext
             }
             RuleClass::HandleTargets => {
-                if method == "Target.createTarget"
-                    && let Some(named) = params.get("browserContextId").and_then(Value::as_str)
-                    && named != browser_context_id
-                {
-                    return CommandDecision::Refuse(
-                        "Target.createTarget names another browser context",
-                    );
-                }
-                CommandDecision::HandleTargets
-            }
-            RuleClass::PassBrowser => CommandDecision::Pass,
-            RuleClass::SharedHostRestricted => {
-                if shared_host {
-                    if method == "DOM.setFileInputFiles" {
-                        let has_files = params
-                            .get("files")
-                            .and_then(Value::as_array)
-                            .is_none_or(|files| !files.is_empty());
-                        if has_files {
-                            return CommandDecision::Refuse(
-                                "uploading files by engine path is refused under shared_host",
-                            );
-                        }
-                    } else if method == "Page.navigate"
+                if method == "Target.createTarget" {
+                    if let Some(raw) = params.get("browserContextId")
+                        && raw.as_str() != Some(browser_context_id)
+                    {
+                        return CommandDecision::Refuse(
+                            "Target.createTarget names another browser context",
+                        );
+                    }
+                    if shared_host
                         && params
                             .get("url")
                             .and_then(Value::as_str)
-                            .is_some_and(|url| {
-                                url.trim_start().to_ascii_lowercase().starts_with("file:")
-                            })
+                            .is_some_and(is_file_url)
                     {
                         return CommandDecision::Refuse(
                             "file: navigation is refused under shared_host",
                         );
                     }
+                }
+                CommandDecision::HandleTargets
+            }
+            RuleClass::PassBrowser => CommandDecision::Pass,
+            RuleClass::SharedHostRestricted => {
+                if shared_host && let Some(reason) = shared_host_refusal(method, params) {
+                    return CommandDecision::Refuse(reason);
                 }
                 if session_id.is_none() {
                     CommandDecision::Refuse(
@@ -145,6 +135,33 @@ impl CommandTable {
     }
 }
 
+fn is_file_url(url: &str) -> bool {
+    url.trim_start().to_ascii_lowercase().starts_with("file:")
+}
+
+fn shared_host_refusal(method: &str, params: &Value) -> Option<&'static str> {
+    match method {
+        "DOM.setFileInputFiles" => {
+            let has_files = params
+                .get("files")
+                .and_then(Value::as_array)
+                .is_none_or(|files| !files.is_empty());
+            has_files.then_some("uploading files by engine path is refused under shared_host")
+        }
+        "DOM.getFileInfo" => Some("reading local file metadata is refused under shared_host"),
+        "PWA.launchFilesInApp" => Some("launching local files is refused under shared_host"),
+        "Page.navigate"
+            if params
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(is_file_url) =>
+        {
+            Some("file: navigation is refused under shared_host")
+        }
+        _ => None,
+    }
+}
+
 fn refusal_reason(method: &str, _note: &str) -> &'static str {
     if method.starts_with("Extensions.") {
         return "the Extensions domain is refused on a Lent page";
@@ -159,8 +176,15 @@ fn refusal_reason(method: &str, _note: &str) -> &'static str {
         "Target.exposeDevToolsProtocol" => {
             "Target.exposeDevToolsProtocol is refused on a Lent page"
         }
+        "Target.sendMessageToTarget" => {
+            "Target.sendMessageToTarget is refused on a Lent page; use flattened sessions"
+        }
         "Browser.crash" | "Browser.crashGpuProcess" => {
             "crashing the browser is refused on a Lent page"
+        }
+        "Browser.setDockTile" => "changing the browser dock tile is refused on a Lent page",
+        "Network.clearBrowserCache" | "Network.clearBrowserCookies" | "Network.getAllCookies" => {
+            "browser-wide Network cache/cookie commands are refused on a Lent page"
         }
         "Security.setIgnoreCertificateErrors"
         | "Security.handleCertificateError"

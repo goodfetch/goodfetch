@@ -4,6 +4,8 @@
 //! stepped moves, delayed presses and clicks, typed ASCII + non-ASCII
 //! text, invalid parameter refusals before the browser, and Provenance's
 //! `unguarded_input` entries for every operation.
+//!
+//! Covers: command:page.keyboard.down, command:page.keyboard.insert-text, command:page.keyboard.press, command:page.keyboard.type, command:page.keyboard.up, command:page.mouse.click, command:page.mouse.dblclick, command:page.mouse.down, command:page.mouse.move, command:page.mouse.up, command:page.mouse.wheel, command:page.touchscreen.tap
 #![expect(
     clippy::disallowed_methods,
     reason = "the engine runs on the paused Clock, the Clock's test version (ADR 0059; TESTING.md, Time)"

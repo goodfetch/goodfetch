@@ -383,6 +383,9 @@ struct Session {
     machine_binding: Option<String>,
     /// Whether this Session was ever lent via `page.lend()` (ADR 0089).
     was_lent: std::sync::OnceLock<()>,
+    /// Keeps the Run's Effect window aware when this Session runs on a shared
+    /// Borrowed browser (`running_browser` or non-exclusive `cdp_url`; ADR 0106).
+    external_driver: std::sync::OnceLock<goodfetch_engine::runs::ExternalDriverGuard>,
     /// Domains on which a consent wall was accepted during this Session
     /// (ADR 0048; #2380): dropped on `save_identity` if outside the saving
     /// Run's `consent.domains`.
@@ -940,6 +943,7 @@ impl Sessions {
                 effective_timezone,
                 machine_binding,
                 was_lent: std::sync::OnceLock::new(),
+                external_driver: std::sync::OnceLock::new(),
                 accepted_consent_domains: Arc::new(Mutex::new(BTreeSet::new())),
                 saved_state,
             });
@@ -950,6 +954,13 @@ impl Sessions {
             self.watch_session(session.clone(), &open);
             (session, life, open)
         };
+        if borrowed.is_some_and(|target| !target.exclusive) {
+            let guard = run
+                .send_window
+                .begin_external_driver("borrowed_browser")
+                .await?;
+            let _ = open.external_driver.set(guard);
+        }
         self.seat_and_record(
             (&run, &open),
             (&session, &life),
@@ -1243,6 +1254,15 @@ impl Sessions {
                 last: carried.clone(),
             }))
         });
+        let borrowed_external_driver = if borrowed.is_some_and(|target| !target.exclusive) {
+            Some(
+                run.send_window
+                    .begin_external_driver("borrowed_browser")
+                    .await?,
+            )
+        } else {
+            None
+        };
         let borrowed_browser_key = {
             let mut state = self.state.lock().await;
             reached(&mut state, &run.identity)?;
@@ -1283,6 +1303,13 @@ impl Sessions {
             effective_timezone,
             machine_binding,
             was_lent: std::sync::OnceLock::new(),
+            external_driver: {
+                let lock = std::sync::OnceLock::new();
+                if let Some(guard) = borrowed_external_driver {
+                    let _ = lock.set(guard);
+                }
+                lock
+            },
             accepted_consent_domains: Arc::new(Mutex::new(BTreeSet::new())),
             saved_state,
         });
@@ -1410,6 +1437,7 @@ impl Sessions {
             && let Some(open) = self.index.session(&session_id)
             && !open.seat.is_borrowed_stopped()
         {
+            open.seat.add_relayed_browser(browser);
             return Ok(session_id);
         }
 
@@ -1423,6 +1451,7 @@ impl Sessions {
                 if let Some(open) = self.index.session(&id)
                     && !open.seat.is_borrowed_stopped()
                 {
+                    open.seat.add_relayed_browser(browser);
                     return Ok(id);
                 }
             }
@@ -1481,6 +1510,7 @@ impl Sessions {
                 effective_timezone: None,
                 machine_binding: None,
                 was_lent: std::sync::OnceLock::new(),
+                external_driver: std::sync::OnceLock::new(),
                 accepted_consent_domains: Arc::new(Mutex::new(BTreeSet::new())),
                 saved_state: Arc::default(),
             });
@@ -1502,10 +1532,23 @@ impl Sessions {
         Ok(session)
     }
 
+    /// Unregisters one `run.borrow()` relayed browser from `session` when that
+    /// borrow call ends so sibling borrows keep driving the Session.
+    pub(crate) fn release_relayed_browser(
+        &self,
+        session: &SessionId,
+        browser: &Arc<crate::cdp::driver::BorrowedBrowser>,
+    ) {
+        if let Some(open) = self.index.session(session) {
+            open.seat.release_relayed_browser(browser);
+        }
+    }
+
     /// Attaches an existing page target in a borrowed Session (`run.borrow(page)`).
     pub(crate) async fn attach_relayed_page(
         &self,
         session: &SessionId,
+        browser: Arc<crate::cdp::driver::BorrowedBrowser>,
         target_id: String,
         context: &CallContext,
     ) -> Result<PageId, CallError> {
@@ -1516,7 +1559,8 @@ impl Sessions {
         let value = self.handler_pages.value(run.identity.id(), session);
         lease_holds(&value)?;
         let admission = run.governor.share().admit(WorkKind::BrowserPage).await;
-        let (driver, in_browser) = match open.seat.attach_existing_page(target_id).await {
+        let (driver, in_browser) = match open.seat.attach_existing_page_on(browser, target_id).await
+        {
             Ok(opened) => opened,
             Err(error) => return Err(open.life.settled(error).await),
         };
@@ -2352,9 +2396,10 @@ impl Sessions {
         Ok(())
     }
 
-    /// Re-applies `session`'s state to `page` and transitions `session` back
-    /// from `Lent` to `Open` when its attach ends (ADR 0089).
-    pub(crate) async fn end_lend(&self, session: &SessionId, page: &PageDriver) {
+    /// Re-applies `session`'s state (emulation, permissions, identity locale,
+    /// and stealth fingerprint overrides) to `page` and transitions `session`
+    /// back from `Lent` to `Open` when its attach ends (ADR 0089).
+    pub(crate) async fn end_lend(&self, session: &SessionId, page_id: &PageId, page: &PageDriver) {
         let Some(open) = self.index.session(session) else {
             return;
         };
@@ -2364,6 +2409,19 @@ impl Sessions {
                 session_id = %session.0,
                 "could not re-apply Session state after lend ended"
             );
+        }
+        if let Some(fingerprint) = &open.fingerprint {
+            let cdp_page = crate::cdp::CdpPage::of(page);
+            if let Err(error) = fingerprint
+                .mask(&cdp_page, (&open.run, session, page_id), &open.injections)
+                .await
+            {
+                tracing::debug!(
+                    %error,
+                    session_id = %session.0,
+                    "could not re-apply fingerprint overrides after lend ended"
+                );
+            }
         }
         let _ = open.life.apply(SessionEvent::AttachEnded, None);
     }
@@ -2996,6 +3054,7 @@ fn recorded_source(
             },
             running_browser_key: recorded.running_browser_key.map(std::path::PathBuf::from),
             source_kind,
+            exclusive: false,
         }
     });
     let presented_browser = recorded.presented_browser.as_deref().map_or(
@@ -3281,6 +3340,7 @@ async fn reopened_session(
         effective_timezone,
         machine_binding: reopened_source.machine_binding,
         was_lent: std::sync::OnceLock::new(),
+        external_driver: std::sync::OnceLock::new(),
         accepted_consent_domains: Arc::new(Mutex::new(BTreeSet::new())),
         saved_state,
     })
@@ -3510,6 +3570,8 @@ struct BorrowedTarget {
     running_browser_key: Option<std::path::PathBuf>,
     /// The `session.source` kind (`"cdp_url"` or `"running_browser"`).
     source_kind: &'static str,
+    /// Whether `cdp_url` declared `exclusive: true` (sole owner; no external driver).
+    exclusive: bool,
 }
 
 enum OpenedSource {
@@ -3752,7 +3814,10 @@ async fn open_validated_source(
             Ok(OpenedSource::SavedIdentity(Box::new(loaded)))
         }
         SessionSource::CdpUrl {
-            url, headers: None, ..
+            url,
+            headers: None,
+            exclusive,
+            ..
         } => Ok(OpenedSource::Borrowed(BorrowedTarget {
             cdp_url: CdpUrl {
                 url,
@@ -3763,6 +3828,7 @@ async fn open_validated_source(
             },
             running_browser_key: None,
             source_kind: "cdp_url",
+            exclusive: exclusive.unwrap_or(false),
         })),
         SessionSource::RunningBrowser { browser, path, .. } => {
             open_running_browser(run, browser, path, layer, acting_for_model).await
@@ -3869,6 +3935,7 @@ async fn open_running_browser(
         cdp_url: discovered.cdp_url,
         running_browser_key: Some(discovered.data_dir),
         source_kind: "running_browser",
+        exclusive: false,
     }))
 }
 

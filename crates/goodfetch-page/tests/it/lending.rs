@@ -232,10 +232,11 @@ impl RpcClient {
     }
 }
 
-async fn ws_connect(
+async fn ws_connect_with_host(
     url: &str,
     auth_header: Option<&str>,
     origin_header: Option<&str>,
+    host_override: Option<&str>,
 ) -> Result<tokio_tungstenite::WebSocketStream<TcpStream>, String> {
     let parsed = url::Url::parse(url).map_err(|e| e.to_string())?;
     let host = parsed.host_str().unwrap_or("127.0.0.1");
@@ -244,6 +245,10 @@ async fn ws_connect(
         .await
         .map_err(|e| e.to_string())?;
     let mut req = url.into_client_request().map_err(|e| e.to_string())?;
+    if let Some(host_val) = host_override {
+        req.headers_mut()
+            .insert("Host", HeaderValue::from_str(host_val).unwrap());
+    }
     if let Some(auth) = auth_header {
         req.headers_mut()
             .insert("Authorization", HeaderValue::from_str(auth).unwrap());
@@ -256,6 +261,14 @@ async fn ws_connect(
         .await
         .map_err(|e| e.to_string())?;
     Ok(ws)
+}
+
+async fn ws_connect(
+    url: &str,
+    auth_header: Option<&str>,
+    origin_header: Option<&str>,
+) -> Result<tokio_tungstenite::WebSocketStream<TcpStream>, String> {
+    ws_connect_with_host(url, auth_header, origin_header, None).await
 }
 
 async fn ws_send_and_recv(
@@ -386,6 +399,14 @@ fn page_lend_scopes_targets_validates_handshake_and_restores_state() {
                 "connection with foreign Origin must be refused"
             );
 
+            // Handshake with foreign Host over TCP is refused (403) and audited (D34, D37).
+            assert!(
+                ws_connect_with_host(&url, Some(&auth_header), None, Some("evil.example"))
+                    .await
+                    .is_err(),
+                "connection with foreign Host must be refused"
+            );
+
             // Connect with valid Host + Authorization Bearer token.
             let mut ws = ws_connect(&url, Some(&auth_header), None)
                 .await
@@ -468,11 +489,47 @@ fn page_lend_scopes_targets_validates_handshake_and_restores_state() {
                 "cross-context Storage.getCookies must be refused: {bad_cookies}"
             );
 
+            // Firewall bypass attempts (D1, D37) are refused.
+            for (req_id, method, params) in [
+                (
+                    106,
+                    "Storage.getCookies",
+                    json!({ "browserContextId": null }),
+                ),
+                (
+                    107,
+                    "Target.createTarget",
+                    json!({ "url": "about:blank", "browserContextId": null }),
+                ),
+                (
+                    108,
+                    "Target.detachFromTarget",
+                    json!({ "targetId": lent_tid }),
+                ),
+                (
+                    109,
+                    "Browser.getWindowBounds",
+                    json!({ "windowId": 99999 }),
+                ),
+            ] {
+                let (resp, _) = ws_send_and_recv(&mut ws, req_id, method, None, params).await;
+                assert!(
+                    resp["error"]["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("cdp_command_refused"),
+                    "{method} bypass attempt must be refused: {resp}"
+                );
+            }
+
             // Dangerous commands are refused and never reach the browser.
             for (idx, method) in [
                 "Target.createBrowserContext",
+                "Target.sendMessageToTarget",
                 "Extensions.loadUnpacked",
                 "Browser.crash",
+                "Browser.setDockTile",
+                "Network.clearBrowserCookies",
                 "Security.setIgnoreCertificateErrors",
             ]
             .into_iter()
@@ -567,11 +624,15 @@ fn page_lend_scopes_targets_validates_handshake_and_restores_state() {
                 .await;
             assert!(closed_ep2.get("result").is_some());
 
-            // Audit log recorded `lent_page_attached`.
+            // Audit log recorded `lent_page_attached` and refused handshakes (`endpoint_refused`).
             let audit_kinds = read_audit_kinds(home.path());
             assert!(
                 audit_kinds.iter().any(|k| k == "lent_page_attached"),
                 "Audit log must record lent_page_attached: {audit_kinds:?}"
+            );
+            assert!(
+                audit_kinds.iter().any(|k| k == "endpoint_refused"),
+                "Audit log must record endpoint_refused for bad lending handshakes (D34): {audit_kinds:?}"
             );
 
             // Close Effect and finish Run cleanly.
@@ -600,29 +661,89 @@ fn page_lend_scopes_targets_validates_handshake_and_restores_state() {
 /// Covers: story:5-104
 #[test]
 fn page_lend_on_firefox_raises_capability_unavailable() {
+    for product in ["Firefox/130.0", "WebKit/619.1"] {
+        let home = tempfile::tempdir().unwrap();
+        let (launcher, browsers) = Launcher::scripted(None);
+        let eng = engine(Metrics::none(), launcher);
+        let seen: SeenCommands = Arc::new(Mutex::new(Vec::new()));
+        let browser_seen = Arc::clone(&seen);
+
+        runtime().block_on(async {
+            let (network, dialer) = transport::in_memory();
+            let driver = async {
+                let mut rpc = RpcClient::connect(&dialer).await;
+                let started = rpc.call("run.start", json!({ "run_id": RUN })).await;
+                assert!(started.get("result").is_some());
+                let p1 = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
+                let page1_id = p1["result"]["page_id"].as_str().unwrap().to_owned();
+
+                let lent = rpc.call("page.lend", json!({ "page_id": page1_id })).await;
+                assert_eq!(
+                    lent["error"]["data"]["code"],
+                    json!("capability_unavailable"),
+                    "page.lend on {product} must raise capability_unavailable: {lent}"
+                );
+
+                let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+                rpc.close().await;
+            };
+            let deps = Dependencies {
+                clock: Clock::paused(SystemTime::UNIX_EPOCH),
+                ..dependencies(home.path())
+            };
+            let (ended, (), ()) = tokio::join!(
+                eng.run_attached(Network::InMemory(network), deps),
+                driver,
+                scripted_browser(browsers, product, browser_seen),
+            );
+            assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+        });
+    }
+}
+
+/// Covers: story:5-104
+#[test]
+fn lend_effect_window_marks_pre_and_mid_lend_effects_uncertain() {
     let home = tempfile::tempdir().unwrap();
     let (launcher, browsers) = Launcher::scripted(None);
     let eng = engine(Metrics::none(), launcher);
     let seen: SeenCommands = Arc::new(Mutex::new(Vec::new()));
-    let browser_seen = Arc::clone(&seen);
 
     runtime().block_on(async {
         let (network, dialer) = transport::in_memory();
         let driver = async {
             let mut rpc = RpcClient::connect(&dialer).await;
             let started = rpc.call("run.start", json!({ "run_id": RUN })).await;
-            assert!(started.get("result").is_some());
+            assert!(started.get("result").is_some(), "run.start: {started}");
             let p1 = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
             let page1_id = p1["result"]["page_id"].as_str().unwrap().to_owned();
 
-            let lent = rpc.call("page.lend", json!({ "page_id": page1_id })).await;
-            assert_eq!(
-                lent["error"]["data"]["code"],
-                json!("capability_unavailable"),
-                "page.lend on Firefox must raise capability_unavailable: {lent}"
-            );
+            // Effect opened BEFORE page.lend.
+            let pre = rpc
+                .call("effect.open", json!({ "run_id": RUN, "key": "pre-lend" }))
+                .await;
+            assert!(pre.get("result").is_some(), "pre effect.open: {pre}");
 
-            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            // Lend page.
+            let lent = rpc.call("page.lend", json!({ "page_id": page1_id })).await;
+            assert!(lent.get("result").is_some(), "page.lend: {lent}");
+            let ep_id = lent["result"]["cdp_endpoint_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            // Effect opened DURING active page.lend must also be marked sent from its start (D35).
+            let mid = rpc
+                .call("effect.open", json!({ "run_id": RUN, "key": "mid-lend" }))
+                .await;
+            assert!(mid.get("result").is_some(), "mid effect.open: {mid}");
+
+            let _ = rpc
+                .call("cdp_endpoint.close", json!({ "cdp_endpoint_id": ep_id }))
+                .await;
+
+            // Abort the Run without closing either Effect -> both must become uncertain.
+            let _ = rpc.call("run.abort", json!({ "run_id": RUN })).await;
             rpc.close().await;
         };
         let deps = Dependencies {
@@ -632,8 +753,44 @@ fn page_lend_on_firefox_raises_capability_unavailable() {
         let (ended, (), ()) = tokio::join!(
             eng.run_attached(Network::InMemory(network), deps),
             driver,
-            scripted_browser(browsers, "Firefox/130.0", browser_seen),
+            scripted_browser(browsers, "HeadlessChrome/131.0.6778.85", seen),
         );
         assert!(ended.is_ok(), "engine ended with error: {ended:?}");
+    });
+
+    // Resume the Run and re-declare both keys -> both must raise effect_uncertain.
+    let (launcher2, browsers2) = Launcher::scripted(None);
+    let eng2 = engine(Metrics::none(), launcher2);
+    let seen2: SeenCommands = Arc::new(Mutex::new(Vec::new()));
+    runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let resumed = rpc.call("run.resume", json!({ "run_id": RUN })).await;
+            assert!(resumed.get("result").is_some(), "run.resume: {resumed}");
+
+            for key in ["pre-lend", "mid-lend"] {
+                let re = rpc
+                    .call("effect.open", json!({ "run_id": RUN, "key": key }))
+                    .await;
+                assert_eq!(
+                    re["error"]["data"]["code"],
+                    json!("effect_uncertain"),
+                    "effect `{key}` must be marked sent and become uncertain on abort: {re}"
+                );
+            }
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::paused(SystemTime::UNIX_EPOCH),
+            ..dependencies(home.path())
+        };
+        let (ended, (), ()) = tokio::join!(
+            eng2.run_attached(Network::InMemory(network), deps),
+            driver,
+            scripted_browser(browsers2, "HeadlessChrome/131.0.6778.85", seen2),
+        );
+        assert!(ended.is_ok(), "engine2 ended with error: {ended:?}");
     });
 }

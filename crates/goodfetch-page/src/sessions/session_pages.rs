@@ -241,7 +241,16 @@ impl PopupHandler for SessionPopups {
         opener: TargetId,
     ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
         let (sessions, session) = (self.sessions.clone(), self.session.clone());
-        Box::pin(async move { sessions.popup(&session, driver, &opener).await })
+        Box::pin(async move { sessions.popup(&session, driver, &opener, true).await })
+    }
+
+    fn take_in_lent(
+        &self,
+        driver: PageDriver,
+        lent_page: TargetId,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send>> {
+        let (sessions, session) = (self.sessions.clone(), self.session.clone());
+        Box::pin(async move { sessions.popup(&session, driver, &lent_page, false).await })
     }
 }
 
@@ -540,11 +549,19 @@ impl Sessions {
         driver.follow_popups(popups);
     }
 
-    /// Takes in `driver`'s popup, which the page whose target is `opener`
+    /// Takes in `driver`'s popup (or library-created tab on a Lent page when
+    /// `announce_popup` is false), which the page whose target is `opener`
     /// opened in the Session `session`, as a page of the Session, and
-    /// announces it on its opener: whether it did. A popup of a page the
-    /// engine no longer holds, or of a Session gone, is not taken in.
-    async fn popup(&self, session: &SessionId, driver: PageDriver, opener: &TargetId) -> bool {
+    /// announces it on its opener when `announce_popup` is true: whether it
+    /// did. A popup of a page the engine no longer holds, or of a Session
+    /// gone, is not taken in.
+    async fn popup(
+        &self,
+        session: &SessionId,
+        driver: PageDriver,
+        opener: &TargetId,
+        announce_popup: bool,
+    ) -> bool {
         let Some(open) = self.index.session(session) else {
             return false;
         };
@@ -593,17 +610,19 @@ impl Sessions {
                     }
                     return true;
                 }
-                opener_events.publish(
-                    PageEventName::Popup,
-                    &PAGE_POPUP,
-                    &PagePopup {
-                        page_id: opener_id,
-                        popup: PageOpened {
-                            page_id: popup,
-                            session_id: session.clone(),
+                if announce_popup {
+                    opener_events.publish(
+                        PageEventName::Popup,
+                        &PAGE_POPUP,
+                        &PagePopup {
+                            page_id: opener_id,
+                            popup: PageOpened {
+                                page_id: popup,
+                                session_id: session.clone(),
+                            },
                         },
-                    },
-                );
+                    );
+                }
                 true
             }
             Err(error) => {
@@ -712,6 +731,18 @@ impl Sessions {
             } else {
                 self.page_ended(&page.run, &page.life, effect).await;
             }
+        }
+    }
+
+    /// Marks a Lent page closed immediately after the lent library closed its
+    /// target via `Target.closeTarget`, without waiting for `ending::QUIT_WINDOW`
+    /// so subsequent calls raise `closed` promptly (ADR 0089, spec #594 P9).
+    pub(crate) async fn mark_lent_page_closed(&self, page_id: &PageId) {
+        let Ok(page) = self.page(page_id).await else {
+            return;
+        };
+        if let Ok(effect) = page.life.destroyed() {
+            self.page_ended(&page.run, &page.life, effect).await;
         }
     }
 

@@ -48,6 +48,16 @@ pub(crate) trait PopupHandler: Send + Sync {
         driver: PageDriver,
         opener: TargetId,
     ) -> Pin<Box<dyn Future<Output = bool> + Send>>;
+
+    /// Takes a library-created tab (`Target.createTarget` on a Lent page)
+    /// into the Session under its `Fetch` interception, domain policy, Filter
+    /// lists, and `NavigationGate` before letting it run, without publishing a
+    /// `page.popup` event (ADR 0089).
+    fn take_in_lent(
+        &self,
+        driver: PageDriver,
+        lent_page: TargetId,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send>>;
 }
 
 /// A browser context's handler of its popups.
@@ -59,6 +69,44 @@ pub(crate) type OnPopup = Arc<dyn PopupHandler>;
 pub(super) struct Popups {
     contexts: Mutex<BTreeMap<browser::BrowserContextID, OnPopup>>,
     own: Mutex<Own>,
+    /// Active Lent page per browser context: tabs created via
+    /// `Target.createTarget` (with `opener_id == None`) while lent are taken
+    /// into the Session's interception before running (ADR 0089).
+    lent: Mutex<BTreeMap<browser::BrowserContextID, TargetId>>,
+    /// Per-context count of in-flight engine-initiated `Target.createTarget`
+    /// calls so engine `new_page` calls are never misclassified as lent tabs.
+    engine_creating: Mutex<BTreeMap<browser::BrowserContextID, usize>>,
+}
+
+/// Drops an active Lent context registration when the lend ends.
+pub(crate) struct LentTargetsGuard {
+    state: Arc<super::BrowserState>,
+    context: browser::BrowserContextID,
+}
+
+impl Drop for LentTargetsGuard {
+    fn drop(&mut self) {
+        lock(&self.state.popups.lent).remove(&self.context);
+    }
+}
+
+/// Guards an engine-initiated `Target.createTarget` so `popups::attach` knows
+/// the engine itself will attach and prepare the new page.
+pub(super) struct EngineCreatingGuard {
+    state: Arc<super::BrowserState>,
+    context: browser::BrowserContextID,
+}
+
+impl Drop for EngineCreatingGuard {
+    fn drop(&mut self) {
+        let mut map = lock(&self.state.popups.engine_creating);
+        if let Some(count) = map.get_mut(&self.context) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.context);
+            }
+        }
+    }
 }
 
 /// The page targets the engine is attaching to itself, and the sessions it
@@ -124,9 +172,35 @@ impl Browser {
         }
         attached.map(|attached| TargetSession(attached.session_id))
     }
+    /// Marks `context` as creating a page target initiated by the engine so
+    /// `attach` lets `SessionDriver::new_page_in` prepare it.
+    pub(super) fn creating_own_target(
+        &self,
+        context: &browser::BrowserContextID,
+    ) -> EngineCreatingGuard {
+        *lock(&self.state.popups.engine_creating)
+            .entry(context.clone())
+            .or_default() += 1;
+        EngineCreatingGuard {
+            state: Arc::clone(&self.state),
+            context: context.clone(),
+        }
+    }
 }
 
 impl PageDriver {
+    /// Registers this Lent page's context so any tab the library creates via
+    /// `Target.createTarget` is taken under the Session's `Fetch` interception
+    /// and `NavigationGate` before it runs (ADR 0089).
+    pub(crate) fn begin_lent_targets(&self) -> LentTargetsGuard {
+        lock(&self.browser.state.popups.lent)
+            .insert(self.context.clone(), TargetId(self.frame.clone()));
+        LentTargetsGuard {
+            state: Arc::clone(&self.browser.state),
+            context: self.context.clone(),
+        }
+    }
+
     /// Hands the popups of the page's browser context to `handler`, once for
     /// the context: a later handler for the same context changes nothing.
     pub(crate) fn follow_popups(&self, handler: OnPopup) {
@@ -192,22 +266,45 @@ pub(super) async fn attach(browser: Browser, attached: target::AttachedToTargetE
         .browser_context_id
         .as_ref()
         .and_then(|context| lock(&browser.state.popups.contexts).get(context).cloned());
-    let popup = match (info.opener_id, handler, info.browser_context_id) {
-        (Some(opener), Some(handler), Some(context)) => Some((TargetId(opener), handler, context)),
-        _ => None,
-    };
-    let Some((opener, handler, context)) = popup else {
-        let_go(&browser, &session, waiting).await;
-        return;
-    };
-    if !handler.holds(opener.clone()).await {
+    let (opener, handler, context, is_lent_created) =
+        match (info.opener_id, handler, info.browser_context_id) {
+            (Some(opener), Some(handler), Some(context)) => {
+                (TargetId(opener), handler, context, false)
+            }
+            (None, Some(handler), Some(context)) => {
+                let engine_creating = lock(&browser.state.popups.engine_creating)
+                    .get(&context)
+                    .copied()
+                    .unwrap_or(0)
+                    > 0;
+                let lent_opener = (!engine_creating)
+                    .then(|| lock(&browser.state.popups.lent).get(&context).cloned())
+                    .flatten();
+                let Some(lent_opener) = lent_opener else {
+                    let_go(&browser, &session, waiting).await;
+                    return;
+                };
+                (lent_opener, handler, context, true)
+            }
+            _ => {
+                let_go(&browser, &session, waiting).await;
+                return;
+            }
+        };
+    if !is_lent_created && !handler.holds(opener.clone()).await {
         let_go(&browser, &session, waiting).await;
         return;
     }
     let target = info.target_id.clone();
     let taken =
         match PageDriver::popup(browser.clone(), session.clone(), context, info.target_id).await {
-            Ok(driver) => handler.take_in(driver, opener).await,
+            Ok(driver) => {
+                if is_lent_created {
+                    handler.take_in_lent(driver, opener).await
+                } else {
+                    handler.take_in(driver, opener).await
+                }
+            }
             Err(error) => {
                 tracing::debug!(%error, "a popup went before it was prepared");
                 false

@@ -78,6 +78,7 @@ fn listener_name(kind: ListenerKind) -> &'static str {
         ListenerKind::ProxyRelay => "proxy_relay",
         ListenerKind::LiveView => "live_view",
         ListenerKind::McpHttp => "mcp_http",
+        ListenerKind::LentPage => "lent_page",
     }
 }
 

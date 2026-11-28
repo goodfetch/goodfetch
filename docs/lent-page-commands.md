@@ -13,17 +13,22 @@ Every CDP command of the pinned Chromium revision (59 domains, 674 methods) is c
 | `Browser.crash` | Refused (`cdp_command_refused`) | Crashing the browser is refused on a Lent page. |
 | `Browser.crashGpuProcess` | Refused (`cdp_command_refused`) | Crashing the GPU process is refused on a Lent page. |
 | `Browser.getVersion` | Passed (browser level) | Read-only browser version query needed during library connect. |
-| `Browser.getWindowBounds` | Passed (browser level) | Window bounds read. |
-| `Browser.getWindowForTarget` | Passed (browser level) | Window lookup for a visible target. |
+| `Browser.getWindowBounds` | Handled against visible target tree | Window bounds read restricted to windows of visible targets. |
+| `Browser.getWindowForTarget` | Handled against visible target tree | Window lookup restricted to visible targets; records windowId for scoped bounds calls. |
 | `Browser.grantPermissions` | Rescoped to Session context | Injects the lent Session's browserContextId; refuses another context. |
 | `Browser.resetPermissions` | Rescoped to Session context | Injects the lent Session's browserContextId; refuses another context. |
-| `Browser.setDockTile` | Passed (browser level) | Dock tile label. |
+| `Browser.setDockTile` | Refused (`cdp_command_refused`) | Browser-wide dock tile affects all Sessions and is refused (ADR 0089). |
 | `Browser.setDownloadBehavior` | Answered without effect | Answered without effect; downloads stay the Run's. |
 | `Browser.setPermission` | Rescoped to Session context | Injects the lent Session's browserContextId; refuses another context. |
-| `Browser.setWindowBounds` | Passed (browser level) | Window bounds adjustment. |
+| `Browser.setWindowBounds` | Handled against visible target tree | Window bounds adjustment restricted to windows of visible targets. |
+| `DOM.getFileInfo` | Passed locally; refused on shared hosts | Reading local file metadata is refused on a Daemon with accounts, an Exposed Daemon, a Daemon group, or Goodfetch Cloud. |
 | `DOM.setFileInputFiles` | Passed locally; refused on shared hosts | Refused with a path on a Daemon with accounts, an Exposed Daemon, a Daemon group, or Goodfetch Cloud. |
 | `IO.close` | Passed (browser level) | Closes a CDP stream handle. |
 | `IO.read` | Passed (browser level) | Reads a CDP stream handle (e.g. PDF or screenshot stream). |
+| `Network.clearBrowserCache` | Refused (`cdp_command_refused`) | Browser-wide cache clearing affects other Sessions in the same browser and is refused (ADR 0089). |
+| `Network.clearBrowserCookies` | Refused (`cdp_command_refused`) | Browser-wide cookie clearing affects other Sessions; use Storage.clearCookies instead (ADR 0089). |
+| `Network.getAllCookies` | Refused (`cdp_command_refused`) | Browser-wide cookie reads cross Sessions; use Storage.getCookies instead (ADR 0089). |
+| `PWA.launchFilesInApp` | Passed locally; refused on shared hosts | Launching local files is refused on a Daemon with accounts, an Exposed Daemon, a Daemon group, or Goodfetch Cloud. |
 | `Page.navigate` | Passed locally; refused on shared hosts | file: navigations are refused on a Daemon with accounts, an Exposed Daemon, a Daemon group, or Goodfetch Cloud. |
 | `Page.setDownloadBehavior` | Answered without effect | Answered without effect; downloads stay the Run's. |
 | `Security.handleCertificateError` | Refused (`cdp_command_refused`) | Overriding certificate errors is refused on a Lent page. |
@@ -45,7 +50,7 @@ Every CDP command of the pinned Chromium revision (59 domains, 674 methods) is c
 | `Target.getBrowserContexts` | Handled against visible target tree | Returns only the lent Session's browserContextId. |
 | `Target.getTargetInfo` | Handled against visible target tree | Returns info only for visible targets. |
 | `Target.getTargets` | Handled against visible target tree | Filtered to the lent page, library-created pages, and their descendants. |
-| `Target.sendMessageToTarget` | Handled against visible target tree | Forwards only to sessions belonging to this attach. |
+| `Target.sendMessageToTarget` | Refused (`cdp_command_refused`) | Legacy message tunneling is refused; use flattened sessions with top-level sessionId (ADR 0089). |
 | `Target.setAutoAttach` | Handled against visible target tree | Auto-attaches only to visible targets. |
 | `Target.setDiscoverTargets` | Handled against visible target tree | Emits Target.* discovery events only for visible targets. |
 

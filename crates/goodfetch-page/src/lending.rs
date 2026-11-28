@@ -22,11 +22,14 @@
 //! classifier, and its target-tree filter.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::pin::Pin;
+use std::sync::{Arc, PoisonError};
+use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use goodfetch_engine::CallError;
 use goodfetch_engine::endpoint::{self, Authorities};
+use goodfetch_protocol::audit::{Listener, RefusalReason};
 use goodfetch_protocol::page::PageId;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
@@ -44,6 +47,10 @@ use crate::trace;
 /// The maximum WebSocket frame / message size for a lent CDP connection
 /// (matching Chromium's large snapshots and screenshots).
 const MAX_MESSAGE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Maximum time allowed for a single incoming TCP connection to complete the
+/// WebSocket upgrade handshake before the listener drops it (ADR 0067).
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Standard CDP JSON-RPC server error code for refused commands.
 const CDP_REFUSED_CODE: i64 = -32000;
@@ -77,30 +84,51 @@ pub(crate) fn validate_handshake(
     authorization: Option<&str>,
     authorities: &Authorities,
     expected_token: &str,
-) -> Result<(), (StatusCode, &'static str)> {
+) -> Result<(), (StatusCode, &'static str, RefusalReason)> {
     let Some(host) = host else {
-        return Err((StatusCode::FORBIDDEN, "Host header is required"));
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Host header is required",
+            RefusalReason::HostForeign,
+        ));
     };
     if !authorities.admits_host(host) {
-        return Err((StatusCode::FORBIDDEN, "Host header is not allowed"));
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Host header is not allowed",
+            RefusalReason::HostForeign,
+        ));
     }
     if let Some(origin) = origin
         && !authorities.admits_origin(origin)
     {
-        return Err((StatusCode::FORBIDDEN, "Origin header is not allowed"));
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Origin header is not allowed",
+            RefusalReason::OriginForeign,
+        ));
     }
     let Some(auth) = authorization else {
-        return Err((StatusCode::UNAUTHORIZED, "Authorization token is required"));
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Authorization token is required",
+            RefusalReason::TokenMissing,
+        ));
     };
     let Some((scheme, token)) = auth.split_once(' ') else {
         return Err((
             StatusCode::UNAUTHORIZED,
             "Authorization header must use Bearer",
+            RefusalReason::TokenWrong,
         ));
     };
     if !scheme.eq_ignore_ascii_case("bearer") || !endpoint::same_token(token.trim(), expected_token)
     {
-        return Err((StatusCode::UNAUTHORIZED, "Authorization token is invalid"));
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            "Authorization token is invalid",
+            RefusalReason::TokenWrong,
+        ));
     }
     Ok(())
 }
@@ -159,6 +187,11 @@ impl LendEndpoint {
     pub(crate) fn shutdown(&self) {
         self.shutdown.cancel();
     }
+
+    /// Token cancelled when this lend ends.
+    pub(crate) fn cancelled(&self) -> CancellationToken {
+        self.shutdown.clone()
+    }
 }
 
 /// Parameters for starting a lending endpoint.
@@ -171,6 +204,11 @@ pub(crate) struct LendStart {
     /// (with the reason string, e.g. `"browser_close"`, `"client_disconnected"`,
     /// `"attach_ended"`).
     pub(crate) on_end: Arc<dyn Fn(&'static str) + Send + Sync>,
+    /// Callback awaited immediately after the library closes the lent page
+    /// target itself via `Target.closeTarget` so the program's `Page` reports
+    /// `closed` before the WebSocket reply returns (ADR 0089, spec #594 P9).
+    pub(crate) on_lent_target_closed:
+        Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>,
 }
 
 /// Opens a loopback WebSocket lending listener bound to port 0 (ADRs 0059,
@@ -219,6 +257,7 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
     let page_id = params.page_id.clone();
     let shared_host = params.shared_host;
     let on_end = Arc::clone(&params.on_end);
+    let on_lent_target_closed = Arc::clone(&params.on_lent_target_closed);
 
     let owner = page.owner.clone();
     owner.tasks().spawn(async move {
@@ -238,6 +277,13 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
             let auth_check = authorities.clone();
             let expected = token.clone();
             #[expect(
+                clippy::disallowed_types,
+                reason = "single-threaded handshake callback records one RefusalReason with no contention"
+            )]
+            let refusal_reason: Arc<std::sync::Mutex<Option<RefusalReason>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let callback_reason = Arc::clone(&refusal_reason);
+            #[expect(
                 clippy::result_large_err,
                 reason = "tokio-tungstenite accept_hdr callback requires ErrorResponse"
             )]
@@ -254,9 +300,12 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
                     .headers()
                     .get("authorization")
                     .and_then(|v| v.to_str().ok());
-                if let Err((status, message)) =
+                if let Err((status, message, reason)) =
                     validate_handshake(host, origin, auth, &auth_check, &expected)
                 {
+                    *callback_reason
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(reason);
                     let mut reply = ErrorResponse::new(Some(message.to_owned()));
                     *reply.status_mut() = status;
                     reply
@@ -271,15 +320,34 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
             config.max_message_size = Some(MAX_MESSAGE_BYTES);
             config.max_frame_size = Some(MAX_MESSAGE_BYTES);
 
-            let ws = match tokio_tungstenite::accept_hdr_async_with_config(
-                stream,
-                callback,
-                Some(config),
-            )
-            .await
-            {
+            let upgraded = tokio::select! {
+                biased;
+                () = task_shutdown.cancelled() => break,
+                () = page.clock.sleep(HANDSHAKE_TIMEOUT) => {
+                    tracing::debug!(page_id = %page_id.0, "lending WebSocket handshake timed out");
+                    continue;
+                }
+                result = tokio_tungstenite::accept_hdr_async_with_config(
+                    stream,
+                    callback,
+                    Some(config),
+                ) => result,
+            };
+
+            let ws = match upgraded {
                 Ok(ws) => ws,
                 Err(error) => {
+                    let recorded = refusal_reason
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .take();
+                    if let Some(reason) = recorded {
+                        page.run
+                            .engine
+                            .refusals()
+                            .refused(Listener::LentPage, reason)
+                            .await;
+                    }
                     tracing::debug!(%error, page_id = %page_id.0, "lending WebSocket handshake refused or failed");
                     continue;
                 }
@@ -292,6 +360,7 @@ pub(crate) async fn start(params: LendStart) -> Result<LendEndpoint, CallError> 
                 &page_id,
                 shared_host,
                 task_shutdown.clone(),
+                Arc::clone(&on_lent_target_closed),
             )
             .await;
             // Once the library's connection ends (Browser.close, disconnect,
@@ -332,18 +401,23 @@ async fn serve_connection<S>(
     page_id: &PageId,
     shared_host: bool,
     shutdown: CancellationToken,
+    on_lent_target_closed: Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>,
 ) -> &'static str
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let (mut ws_tx, mut ws_rx) = ws.split();
     let driver = &page.driver;
+    // Register this Lent page's context so any tab created via Target.createTarget
+    // is taken under the Session's Fetch interception and NavigationGate before running.
+    let _lent_targets_guard = driver.begin_lent_targets();
     let ctx_id = driver.access_info().browser_context_id.to_owned();
     let lent_target_id = driver.main_frame().clone();
 
     let mut visible_targets: BTreeSet<String> = BTreeSet::new();
     visible_targets.insert(lent_target_id.clone());
     let mut created_targets: BTreeSet<String> = BTreeSet::new();
+    let mut visible_windows: BTreeSet<i64> = BTreeSet::new();
     let mut client_sessions: BTreeMap<String, String> = BTreeMap::new();
     let mut runtime_enabled: BTreeSet<String> = BTreeSet::new();
     let mut discover_targets = false;
@@ -514,7 +588,6 @@ where
                                 let mut rescoped = params;
                                 if !ctx_id.is_empty()
                                     && let Some(obj) = rescoped.as_object_mut()
-                                    && !obj.contains_key("browserContextId")
                                 {
                                     obj.insert("browserContextId".to_owned(), Value::String(ctx_id.clone()));
                                 }
@@ -528,14 +601,17 @@ where
                             CommandDecision::HandleTargets => {
                                 let mut state = TargetHandlerState {
                                     ctx_id: &ctx_id,
+                                    lent_target_id: &lent_target_id,
                                     visible_targets: &mut visible_targets,
                                     created_targets: &mut created_targets,
+                                    visible_windows: &mut visible_windows,
                                     client_sessions: &mut client_sessions,
                                     runtime_enabled: &mut runtime_enabled,
                                     discover_targets: &mut discover_targets,
                                     auto_attach_browser: &mut auto_attach_browser,
                                     event_tx: &event_tx,
                                     connection_stop: &connection_stop,
+                                    on_lent_target_closed: &on_lent_target_closed,
                                 };
                                 if handle_target_command(
                                     driver,
@@ -626,14 +702,18 @@ where
 
 struct TargetHandlerState<'a> {
     ctx_id: &'a str,
+    lent_target_id: &'a str,
     visible_targets: &'a mut BTreeSet<String>,
     created_targets: &'a mut BTreeSet<String>,
+    visible_windows: &'a mut BTreeSet<i64>,
     client_sessions: &'a mut BTreeMap<String, String>,
     runtime_enabled: &'a mut BTreeSet<String>,
     discover_targets: &'a mut bool,
     auto_attach_browser: &'a mut bool,
     event_tx: &'a mpsc::Sender<SessionEventMsg>,
     connection_stop: &'a CancellationToken,
+    on_lent_target_closed:
+        &'a Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>,
 }
 
 #[expect(
@@ -693,22 +773,53 @@ where
             }
         }
         "Target.getTargetInfo" => {
-            let requested = params.get("targetId").and_then(Value::as_str);
-            if let Some(tid) = requested
-                && !state.visible_targets.contains(tid)
-            {
+            let requested = match params.get("targetId") {
+                Some(raw) => {
+                    if let Some(tid) = raw.as_str() {
+                        Some(tid)
+                    } else {
+                        record_refused(page, page_id, method, "targetId must be a string").await;
+                        return send_ws_error(
+                            ws_tx,
+                            id,
+                            session_id,
+                            "cdp_command_refused: targetId must be a string",
+                        )
+                        .await;
+                    }
+                }
+                None => None,
+            };
+            if let Some(tid) = requested {
+                if !state.visible_targets.contains(tid) {
+                    record_refused(
+                        page,
+                        page_id,
+                        method,
+                        "target is outside the Lent page's scope",
+                    )
+                    .await;
+                    return send_ws_error(
+                        ws_tx,
+                        id,
+                        session_id,
+                        "cdp_command_refused: target is outside the Lent page's scope",
+                    )
+                    .await;
+                }
+            } else if session_id.is_none() {
                 record_refused(
                     page,
                     page_id,
                     method,
-                    "target is outside the Lent page's scope",
+                    "Target.getTargetInfo at browser level requires a visible targetId",
                 )
                 .await;
                 return send_ws_error(
                     ws_tx,
                     id,
                     session_id,
-                    "cdp_command_refused: target is outside the Lent page's scope",
+                    "cdp_command_refused: Target.getTargetInfo at browser level requires a visible targetId",
                 )
                 .await;
             }
@@ -718,7 +829,6 @@ where
             let mut create_params = params;
             if !state.ctx_id.is_empty()
                 && let Some(obj) = create_params.as_object_mut()
-                && !obj.contains_key("browserContextId")
             {
                 obj.insert(
                     "browserContextId".to_owned(),
@@ -798,26 +908,50 @@ where
             }
         }
         "Target.detachFromTarget" => {
-            if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
-                if !state.client_sessions.contains_key(sid) {
-                    record_refused(
-                        page,
-                        page_id,
-                        method,
-                        "cannot detach session outside Lent page",
-                    )
-                    .await;
-                    return send_ws_error(
-                        ws_tx,
-                        id,
-                        session_id,
-                        "cdp_command_refused: cannot detach session outside Lent page",
-                    )
-                    .await;
-                }
-                state.client_sessions.remove(sid);
-                state.runtime_enabled.remove(sid);
+            if params.get("targetId").is_some() {
+                record_refused(
+                    page,
+                    page_id,
+                    method,
+                    "Target.detachFromTarget by targetId is refused; pass a lent sessionId",
+                )
+                .await;
+                return send_ws_error(
+                    ws_tx,
+                    id,
+                    session_id,
+                    "cdp_command_refused: Target.detachFromTarget by targetId is refused; pass a lent sessionId",
+                )
+                .await;
             }
+            let Some(sid) = params.get("sessionId").and_then(Value::as_str) else {
+                record_refused(page, page_id, method, "sessionId required").await;
+                return send_ws_error(
+                    ws_tx,
+                    id,
+                    session_id,
+                    "cdp_command_refused: sessionId required for Target.detachFromTarget",
+                )
+                .await;
+            };
+            if !state.client_sessions.contains_key(sid) {
+                record_refused(
+                    page,
+                    page_id,
+                    method,
+                    "cannot detach session outside Lent page",
+                )
+                .await;
+                return send_ws_error(
+                    ws_tx,
+                    id,
+                    session_id,
+                    "cdp_command_refused: cannot detach session outside Lent page",
+                )
+                .await;
+            }
+            state.client_sessions.remove(sid);
+            state.runtime_enabled.remove(sid);
             forward_raw(driver, ws_tx, id, session_id, method, params).await
         }
         "Target.closeTarget" | "Target.activateTarget" => {
@@ -846,11 +980,24 @@ where
                 )
                 .await;
             }
+            let closing_lent = method == "Target.closeTarget" && tid == state.lent_target_id;
             if method == "Target.closeTarget" {
                 state.visible_targets.remove(tid);
                 state.created_targets.remove(tid);
             }
-            forward_raw(driver, ws_tx, id, session_id, method, params).await
+            let target = session_id.map_or(RawCdpTarget::Browser, RawCdpTarget::Session);
+            match driver
+                .send_raw_cdp(target, method.to_owned(), params, &call)
+                .await
+            {
+                Ok(result) => {
+                    if closing_lent {
+                        (state.on_lent_target_closed)().await;
+                    }
+                    send_ws_result(ws_tx, id, session_id, result).await
+                }
+                Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await,
+            }
         }
         "Target.setDiscoverTargets" => {
             let discover = params
@@ -920,22 +1067,94 @@ where
             }
             send_ws_result(ws_tx, id, session_id, json!({})).await
         }
-        "Target.sendMessageToTarget" => {
-            if let Some(sid) = params.get("sessionId").and_then(Value::as_str)
-                && !state.client_sessions.contains_key(sid)
-            {
+        "Browser.getWindowForTarget" => {
+            let requested = match params.get("targetId") {
+                Some(raw) => {
+                    if let Some(tid) = raw.as_str() {
+                        Some(tid.to_owned())
+                    } else {
+                        record_refused(page, page_id, method, "targetId must be a string").await;
+                        return send_ws_error(
+                            ws_tx,
+                            id,
+                            session_id,
+                            "cdp_command_refused: targetId must be a string",
+                        )
+                        .await;
+                    }
+                }
+                None => session_id.and_then(|sid| state.client_sessions.get(sid).cloned()),
+            };
+            let Some(tid) = requested else {
                 record_refused(
                     page,
                     page_id,
                     method,
-                    "sessionId is outside the Lent page's scope",
+                    "Browser.getWindowForTarget requires a visible targetId",
                 )
                 .await;
                 return send_ws_error(
                     ws_tx,
                     id,
                     session_id,
-                    "cdp_command_refused: sessionId is outside the Lent page's scope",
+                    "cdp_command_refused: Browser.getWindowForTarget requires a visible targetId",
+                )
+                .await;
+            };
+            if !state.visible_targets.contains(&tid) {
+                record_refused(
+                    page,
+                    page_id,
+                    method,
+                    "target is outside the Lent page's scope",
+                )
+                .await;
+                return send_ws_error(
+                    ws_tx,
+                    id,
+                    session_id,
+                    "cdp_command_refused: target is outside the Lent page's scope",
+                )
+                .await;
+            }
+            let target = session_id.map_or(RawCdpTarget::Browser, RawCdpTarget::Session);
+            match driver
+                .send_raw_cdp(target, method.to_owned(), params, &call)
+                .await
+            {
+                Ok(result) => {
+                    if let Some(wid) = result.get("windowId").and_then(Value::as_i64) {
+                        state.visible_windows.insert(wid);
+                    }
+                    send_ws_result(ws_tx, id, session_id, result).await
+                }
+                Err(error) => send_ws_error(ws_tx, id, session_id, &error.to_string()).await,
+            }
+        }
+        "Browser.getWindowBounds" | "Browser.setWindowBounds" => {
+            let Some(wid) = params.get("windowId").and_then(Value::as_i64) else {
+                record_refused(page, page_id, method, "windowId required").await;
+                return send_ws_error(
+                    ws_tx,
+                    id,
+                    session_id,
+                    "cdp_command_refused: windowId required",
+                )
+                .await;
+            };
+            if !state.visible_windows.contains(&wid) {
+                record_refused(
+                    page,
+                    page_id,
+                    method,
+                    "windowId is outside the Lent page's scope",
+                )
+                .await;
+                return send_ws_error(
+                    ws_tx,
+                    id,
+                    session_id,
+                    "cdp_command_refused: windowId is outside the Lent page's scope",
                 )
                 .await;
             }

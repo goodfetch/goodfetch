@@ -64,6 +64,12 @@ impl Pages {
 
         let run = self.sessions.live_run(&params.run_id, &context).await?;
         self.approve_borrow(&run, &context).await?;
+        // Effect window counts bodies as sent from the start of run.borrow and
+        // for any Effect opened while borrowed (ADR 0106, D35).
+        let _external_driver = run
+            .send_window
+            .begin_external_driver(RUN_BORROW.name)
+            .await?;
         let browser_owner = run.identity.owner().child();
         let on = run.identity.starting_on(&browser_owner);
         let (connection, outgoing, incoming) =
@@ -133,7 +139,7 @@ impl Pages {
                 BORROW_READY,
                 &BorrowReady {
                     id: call_id,
-                    session_id,
+                    session_id: session_id.clone(),
                     page_id: page_id.clone(),
                     browser_context_id,
                 },
@@ -156,6 +162,8 @@ impl Pages {
         {
             self.sessions.mark_borrowed_page_closed(pid).await;
         }
+        self.sessions
+            .release_relayed_browser(&session_id, &borrowed_browser);
         borrowed_browser.stop().await;
         Ok(BorrowEnded {
             reason: reason.to_owned(),
@@ -227,7 +235,12 @@ impl Pages {
         let page_id = match &params.target_id {
             Some(target_id) => Some(
                 self.sessions
-                    .attach_relayed_page(&session_id, target_id.clone(), context)
+                    .attach_relayed_page(
+                        &session_id,
+                        Arc::clone(borrowed_browser),
+                        target_id.clone(),
+                        context,
+                    )
                     .await?,
             ),
             None => None,

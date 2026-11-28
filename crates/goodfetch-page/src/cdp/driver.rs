@@ -1445,6 +1445,7 @@ impl<B: Connect> SessionDriver<B> {
     ) -> Result<PageDriver, CallError> {
         let opening = browser.opening();
         let context = self.context_in(&browser).await?;
+        let _creating_own = browser.creating_own_target(&context);
         let created = browser
             .send(
                 None,

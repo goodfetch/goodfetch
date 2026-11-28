@@ -213,6 +213,7 @@ fn read_provenance(home: &Path, run_id: &str) -> Vec<Value> {
 /// Covers: operation:cdp_session.send
 /// Covers: operation:cdp_session.close
 /// Covers: operation:cdp_session.on
+/// Covers: event:cdp_session.event
 #[test]
 fn cdp_session_relays_raw_commands_refuses_escape_audits_marks_unguarded_and_blocks_secrets() {
     let home = tempfile::tempdir().unwrap();
@@ -286,12 +287,32 @@ fn cdp_session_relays_raw_commands_refuses_escape_audits_marks_unguarded_and_blo
                 .await;
             assert_eq!(eval["result"]["result"]["result"]["value"], json!(2));
 
-            // Commands that attach or close targets or close the browser are refused.
+            // Enable Runtime so we can verify cdp_session.close sends Runtime.disable (D2).
+            let rt_en = rpc
+                .call(
+                    "cdp_session.send",
+                    json!({
+                        "cdp_session_id": cdp_session_id,
+                        "method": "Runtime.enable",
+                        "params": {}
+                    }),
+                )
+                .await;
+            assert!(rt_en.get("result").is_some(), "Runtime.enable failed: {rt_en}");
+
+            // Commands that attach or close targets, weaken TLS/downloads, or close the browser are refused.
             for forbidden in [
                 "Target.attachToTarget",
+                "Target.sendMessageToTarget",
+                "Target.autoAttachRelated",
+                "Target.getTargets",
                 "Target.closeTarget",
                 "Page.close",
                 "Browser.close",
+                "Security.setIgnoreCertificateErrors",
+                "Page.setDownloadBehavior",
+                "Extensions.loadUnpacked",
+                "Network.clearBrowserCookies",
             ] {
                 let refused = rpc
                     .call(
@@ -370,7 +391,7 @@ fn cdp_session_relays_raw_commands_refuses_escape_audits_marks_unguarded_and_blo
                 .await;
             assert_eq!(after_close["error"]["data"]["code"], json!("closed"));
 
-            // Verify forbidden commands never reached the browser.
+            // Verify forbidden commands never reached the browser and Runtime.disable was sent on close.
             let sent_methods: Vec<String> =
                 seen.lock().await.iter().map(|(m, _)| m.clone()).collect();
             assert!(
@@ -378,8 +399,14 @@ fn cdp_session_relays_raw_commands_refuses_escape_audits_marks_unguarded_and_blo
                     .iter()
                     .any(|m| m == "Emulation.setCPUThrottlingRate")
             );
+            assert!(
+                sent_methods.iter().any(|m| m == "Runtime.disable"),
+                "expected Runtime.disable when closing a CDP session that enabled Runtime: {sent_methods:?}"
+            );
             assert!(!sent_methods.iter().any(|m| m == "Target.closeTarget"));
             assert!(!sent_methods.iter().any(|m| m == "Page.close"));
+            assert!(!sent_methods.iter().any(|m| m == "Target.sendMessageToTarget"));
+            assert!(!sent_methods.iter().any(|m| m == "Security.setIgnoreCertificateErrors"));
 
             let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
             rpc.close().await;
@@ -572,6 +599,12 @@ fn cdp_session_frames_are_bound_to_lease_check() {
                 ended["error"]["data"]["details"]["reason"],
                 json!("attach_ended")
             );
+            assert!(
+                ended["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("withheld `cdp_session.send`")),
+                "expected lease.withheld error message, got: {ended}"
+            );
             assert_eq!(
                 seen.lock().await.len(),
                 count_before,
@@ -589,6 +622,206 @@ fn cdp_session_frames_are_bound_to_lease_check() {
             eng.run_attached(Network::InMemory(network), deps),
             driver,
             scripted_browser(browsers, "HeadlessChrome/131.0.0.0", browser_seen),
+        );
+        ended.expect("the engine got its Connection");
+    });
+}
+
+/// Covers: story:5-106, operation:cdp_session.on, event:cdp_session.event
+#[test]
+fn cdp_session_on_streams_events_and_effect_window_marks_mid_session_effect_uncertain() {
+    let home = tempfile::tempdir().unwrap();
+    let (launcher, mut browsers) = Launcher::scripted(None);
+    let eng = engine(Metrics::none(), launcher);
+
+    runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let _ = rpc
+                .call("run.start", json!({ "run_id": RUN, "settings": {} }))
+                .await;
+            let opened = rpc.call("run.new_page", json!({ "run_id": RUN })).await;
+            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+
+            let cdp = rpc
+                .call("page.new_cdp_session", json!({ "page_id": page_id }))
+                .await;
+            let cdp_session_id = cdp["result"]["cdp_session_id"].as_str().unwrap().to_owned();
+
+            // Effect opened while a raw CDP session is open must be marked sent from its start (D35).
+            let mid = rpc
+                .call("effect.open", json!({ "run_id": RUN, "key": "mid-cdp" }))
+                .await;
+            assert!(mid.get("result").is_some(), "mid effect.open: {mid}");
+
+            // Subscribe to a raw CDP event via cdp_session.on and grant credits.
+            let sub_id = rpc.next_id;
+            rpc.next_id += 1;
+            let line = serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "id": sub_id,
+                "method": "cdp_session.on",
+                "params": { "cdp_session_id": cdp_session_id, "event": "Page.frameNavigated" },
+            }))
+            .unwrap();
+            rpc.writer
+                .write_all(format!("{line}\n").as_bytes())
+                .await
+                .unwrap();
+            let credit = serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "method": "$/credit",
+                "params": { "id": sub_id, "credits": 8 },
+            }))
+            .unwrap();
+            rpc.writer
+                .write_all(format!("{credit}\n").as_bytes())
+                .await
+                .unwrap();
+
+            // Trigger an event by sending a custom command the scripted browser answers with a Page.frameNavigated event.
+            let trigger_id = rpc.next_id;
+            rpc.next_id += 1;
+            let trigger = serde_json::to_string(&json!({
+                "jsonrpc": "2.0",
+                "id": trigger_id,
+                "method": "cdp_session.send",
+                "params": {
+                    "cdp_session_id": cdp_session_id,
+                    "method": "Emulation.setCPUThrottlingRate",
+                    "params": { "rate": 7 }
+                }
+            }))
+            .unwrap();
+            rpc.writer
+                .write_all(format!("{trigger}\n").as_bytes())
+                .await
+                .unwrap();
+
+            let mut saw_event = false;
+            let mut saw_trigger_reply = false;
+            let mut buf = String::new();
+            while !(saw_event && saw_trigger_reply) {
+                buf.clear();
+                let n = rpc.reader.read_line(&mut buf).await.unwrap();
+                assert!(n > 0, "connection closed before cdp_session.event arrived");
+                let msg: Value = serde_json::from_str(&buf).unwrap();
+                if msg.get("id").and_then(Value::as_u64) == Some(trigger_id) {
+                    saw_trigger_reply = true;
+                } else if msg.get("method").and_then(Value::as_str) == Some("$/events")
+                    && let Some(batch) = msg["params"]["events"].as_array()
+                {
+                    for env in batch {
+                        if env["event"] == json!("cdp_session.event")
+                            && env["data"]["method"] == json!("Page.frameNavigated")
+                        {
+                            saw_event = true;
+                        }
+                    }
+                }
+            }
+            assert!(saw_event, "expected cdp_session.event via cdp_session.on");
+
+            let _ = rpc
+                .call(
+                    "cdp_session.close",
+                    json!({ "cdp_session_id": cdp_session_id }),
+                )
+                .await;
+            let _ = rpc.call("run.abort", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let browser = async {
+            let Some(pipe) = browsers.next().await else {
+                return;
+            };
+            let mut wire = Wire::pipe(pipe);
+            let mut page = Page::blank();
+            while let Some(text) = wire.next().await {
+                let command: Value = serde_json::from_str(&text).unwrap();
+                let method = command["method"].as_str().unwrap();
+                let session = command.get("sessionId").cloned();
+                let mut answer = if method == "Browser.getVersion" {
+                    json!({
+                        "result": {
+                            "protocolVersion": "1.3",
+                            "product": "HeadlessChrome/131.0.0.0",
+                            "revision": "0",
+                            "userAgent": "HeadlessChrome/131.0.0.0",
+                            "jsVersion": "0",
+                        }
+                    })
+                } else if method == "Emulation.setCPUThrottlingRate" {
+                    if let Some(sid) = &session {
+                        let evt = json!({
+                            "sessionId": sid,
+                            "method": "Page.frameNavigated",
+                            "params": {
+                                "frame": {
+                                    "id": "frame-1",
+                                    "url": "https://example.test/from-cdp"
+                                }
+                            }
+                        });
+                        let _ = wire.send(evt.to_string()).await;
+                    }
+                    json!({ "result": {} })
+                } else {
+                    match answered(method, &command["params"], &mut page) {
+                        Ok((result, _)) => json!({ "result": result }),
+                        Err(error) => json!({ "error": error }),
+                    }
+                };
+                answer["id"] = command["id"].clone();
+                if let Some(sid) = session {
+                    answer["sessionId"] = sid;
+                }
+                if !wire.send(answer.to_string()).await || method == "Browser.close" {
+                    return;
+                }
+            }
+        };
+        let deps = Dependencies {
+            clock: Clock::paused(SystemTime::UNIX_EPOCH),
+            ..dependencies(home.path())
+        };
+        let (ended, (), ()) = tokio::join!(
+            eng.run_attached(Network::InMemory(network), deps),
+            driver,
+            browser,
+        );
+        ended.expect("the engine got its Connection");
+    });
+
+    // Resume and verify mid-cdp Effect became effect_uncertain.
+    let (launcher2, browsers2) = Launcher::scripted(None);
+    let eng2 = engine(Metrics::none(), launcher2);
+    let seen2: SeenCommands = Arc::new(Mutex::new(Vec::new()));
+    runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut rpc = RpcClient::connect(&dialer).await;
+            let _ = rpc.call("run.resume", json!({ "run_id": RUN })).await;
+            let re = rpc
+                .call("effect.open", json!({ "run_id": RUN, "key": "mid-cdp" }))
+                .await;
+            assert_eq!(
+                re["error"]["data"]["code"],
+                json!("effect_uncertain"),
+                "mid-cdp Effect must be uncertain after abort: {re}"
+            );
+            let _ = rpc.call("run.finish", json!({ "run_id": RUN })).await;
+            rpc.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::paused(SystemTime::UNIX_EPOCH),
+            ..dependencies(home.path())
+        };
+        let (ended, (), ()) = tokio::join!(
+            eng2.run_attached(Network::InMemory(network), deps),
+            driver,
+            scripted_browser(browsers2, "HeadlessChrome/131.0.0.0", seen2),
         );
         ended.expect("the engine got its Connection");
     });

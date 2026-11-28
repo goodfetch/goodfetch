@@ -57,11 +57,15 @@ pub enum ListenerKind {
     /// 0070): loopback by default, checked for `Host`, `Origin` and a
     /// per-launch bearer token.
     McpHttp,
+    /// A Lent page's scoped WebSocket CDP listener (ADRs 0017, 0067 and 0089):
+    /// loopback only, checked for `Host`, `Origin` and a per-attach bearer
+    /// token on the WebSocket upgrade handshake.
+    LentPage,
 }
 
 impl ListenerKind {
     /// Every listener, each of which must have a row.
-    pub(super) const ALL: [Self; 9] = [
+    pub(super) const ALL: [Self; 10] = [
         Self::DaemonSocket,
         Self::PrivateEndpoint,
         Self::OpsListener,
@@ -71,6 +75,7 @@ impl ListenerKind {
         Self::ProxyRelay,
         Self::LiveView,
         Self::McpHttp,
+        Self::LentPage,
     ];
 
     /// How the runner reaches this listener.
@@ -87,6 +92,7 @@ impl ListenerKind {
             Self::ProxyRelay => Transport::HttpProxy,
             Self::LiveView => Transport::LiveViewChannel,
             Self::McpHttp => Transport::McpHttp { path: "/mcp" },
+            Self::LentPage => Transport::LentWebSocket,
         }
     }
 }
@@ -115,6 +121,10 @@ pub(super) enum Transport {
     /// A Live view channel: a WebSocket that opens with an `open`
     /// carrying the token once its handshake is accepted (ADR 0031).
     LiveViewChannel,
+    /// A Lent page's WebSocket CDP listener: validates `Host`, `Origin`, and
+    /// `Authorization: Bearer <token>` on the WebSocket upgrade handshake
+    /// (ADRs 0017, 0067 and 0089).
+    LentWebSocket,
 }
 
 impl Transport {
@@ -190,6 +200,7 @@ impl Rule {
             Transport::HttpRpc { .. } | Transport::McpHttp { .. }
         );
         let websocket = transport.is_websocket();
+        let lent_ws = transport == Transport::LentWebSocket;
         let proxy = transport == Transport::HttpProxy;
         match self {
             Self::TokenMissing
@@ -201,11 +212,11 @@ impl Rule {
             Self::TokenInQueryString
             | Self::OriginMissing
             | Self::HostForeign
-            | Self::OriginForeign => http || websocket,
+            | Self::OriginForeign => http || websocket || lent_ws,
             Self::OriginMissingWithoutHeaderToken => http,
             Self::ProbesAnswerStatusOnly => matches!(transport, Transport::Http { .. }),
-            Self::HelloNotFirst => !http && !proxy,
-            Self::PlainWhereTlsConfigured => (!http || http_rpc) && !proxy,
+            Self::HelloNotFirst => !http && !proxy && !lent_ws,
+            Self::PlainWhereTlsConfigured => (!http || http_rpc) && !proxy && !lent_ws,
         }
     }
 
@@ -273,6 +284,7 @@ impl Expected {
             Transport::HttpRpc { .. } | Transport::McpHttp { .. }
         );
         let websocket = transport.is_websocket();
+        let lent_ws = transport == Transport::LentWebSocket;
         let at_the_handshake = rule.at_the_handshake();
         rule.tried_over(transport)
             && match self {
@@ -282,7 +294,7 @@ impl Expected {
                         || (http_rpc && rule == Rule::PlainWhereTlsConfigured)
                 }
                 Self::Status { status } => {
-                    (http || (websocket && at_the_handshake))
+                    (http || lent_ws || (websocket && at_the_handshake))
                         && (400..=499).contains(&status)
                         && rule != Rule::ProbesAnswerStatusOnly
                 }
@@ -296,6 +308,7 @@ impl Expected {
                         Transport::Http { .. }
                             | Transport::HttpRpc { .. }
                             | Transport::McpHttp { .. }
+                            | Transport::LentWebSocket
                     ) && rule == Rule::OriginMissing
                 }
                 Self::Challenge => transport == Transport::HttpProxy && rule == Rule::TokenMissing,

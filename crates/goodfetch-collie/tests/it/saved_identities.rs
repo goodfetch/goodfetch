@@ -31,7 +31,7 @@ const FAKE_PASSPHRASE: &str = "gf-fake-cli-export-passphrase-0001";
 /// the Saved identity headless in a new Run and confirm the Proving ground
 /// observes the identical UA, Accept-Language, and login cookie.
 ///
-/// Covers: story:5-63, operation:session.save_identity, operation:identity.list
+/// Covers: story:5-63, operation:session.save_identity, command:session.save-identity, operation:identity.list
 #[cfg(unix)]
 #[test]
 fn real_browser_save_and_reuse_preserves_login_cookie_ua_and_language_with_zero_disk_leaks() {

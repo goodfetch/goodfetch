@@ -62,7 +62,9 @@ use crate::mask::Scope;
 use crate::run::{run_error, state_unavailable, unwritten};
 use crate::run_identity::RunIdentity;
 use crate::run_state::{RunState, RunStateError, Syncing};
-use crate::runs::{ActiveEffects, RunError, RunParts, SendWindow};
+use crate::runs::{
+    ActiveEffects, ExternalDriverGuard, ExternalDrivers, RunError, RunParts, SendWindow,
+};
 use crate::settings::{RunSettings, get_or_default};
 use crate::staging::{AttemptWrites, Unstaged};
 use crate::sync::AtomicU64;
@@ -88,6 +90,7 @@ pub struct Effects {
 struct Shelf {
     book: Mutex<Book>,
     judged: Notify,
+    external_drivers: ExternalDrivers,
 }
 
 impl Shelf {
@@ -95,6 +98,7 @@ impl Shelf {
         Self {
             book: Mutex::new(Book::new(active)),
             judged: Notify::new(),
+            external_drivers: ExternalDrivers::default(),
         }
     }
 }
@@ -184,6 +188,15 @@ impl Book {
                 body.owner.declares_through(attempt)
                     && matches!(apply(body.state(), EffectEvent::Send), Ok(Next::To(_)))
             })
+            .map(|(at, body)| (at, body.entry))
+            .collect()
+    }
+
+    fn unsent_all(&self) -> Vec<(usize, i64)> {
+        self.bodies
+            .iter()
+            .enumerate()
+            .filter(|(_, body)| matches!(apply(body.state(), EffectEvent::Send), Ok(Next::To(_))))
             .map(|(at, body)| (at, body.entry))
             .collect()
     }
@@ -387,7 +400,9 @@ impl Effects {
     async fn shelf(&self, run_id: &RunId) -> Arc<Shelf> {
         let mut shelves = self.shelves.lock().await;
         shelves.retain(|kept, shelf| {
-            kept == run_id || !shelf.book.try_lock().is_ok_and(|book| book.idle())
+            kept == run_id
+                || shelf.external_drivers.active_command().is_some()
+                || !shelf.book.try_lock().is_ok_and(|book| book.idle())
         });
         Arc::clone(
             shelves
@@ -469,12 +484,30 @@ impl Effects {
         let answer = match declared(declaring, request.as_ref(), &key, repeatable, context).await {
             Ok(Declared::Perform { entry, secret }) => {
                 let idempotency_key = idempotency_key(&secret, &namespace, &key);
+                let sent = if let Some(command) = run_shelf.external_drivers.active_command() {
+                    let since = identity.point_in_time();
+                    let first_command = command.to_owned();
+                    let entries = vec![entry];
+                    if let Err(error) = run
+                        .state
+                        .write_with(Syncing::Sent, move |connection| {
+                            mark_sent(connection, &entries, &first_command, since)
+                        })
+                        .await
+                    {
+                        owner.end_effect();
+                        return Err(unwritten(identity, &error, context));
+                    }
+                    Some((command.to_owned(), since))
+                } else {
+                    None
+                };
                 book.push_body(Body {
                     entry,
                     request,
                     key,
                     repeatable,
-                    sent: None,
+                    sent,
                     owner,
                     judging: false,
                 });
@@ -763,6 +796,37 @@ impl SendWindow for Effects {
 
     fn active_bodies(&self, run: &RunId) -> ActiveEffects {
         self.active_counter(run)
+    }
+
+    fn begin_external_driver<'a>(
+        &'a self,
+        run: &'a RunIdentity,
+        state: &'a RunState,
+        command: &'static str,
+    ) -> Pin<Box<dyn Future<Output = Result<ExternalDriverGuard, CallError>> + Send + 'a>> {
+        Box::pin(async move {
+            let run_shelf = self.shelf(run.id()).await;
+            let guard = run_shelf.external_drivers.push(command);
+            let mut book = run_shelf.book.lock().await;
+            let unsent = book.unsent_all();
+            if !unsent.is_empty() {
+                let since = run.point_in_time();
+                let indices: Vec<usize> = unsent.iter().map(|&(at, _)| at).collect();
+                let entries: Vec<i64> = unsent.iter().map(|&(_, entry)| entry).collect();
+                let first_command = command.to_owned();
+                state
+                    .write_with(Syncing::Sent, move |connection| {
+                        mark_sent(connection, &entries, &first_command, since)
+                    })
+                    .await
+                    .map_err(|error| {
+                        tracing::warn!(%error, run_id = %run.id(), command, "a declared Effect's sent mark was not written: external driver refused");
+                        state_unavailable(run.id().clone(), run.folder(), &error.to_string())
+                    })?;
+                book.mark_sent_at(&indices, command, since);
+            }
+            Ok(guard)
+        })
     }
 }
 

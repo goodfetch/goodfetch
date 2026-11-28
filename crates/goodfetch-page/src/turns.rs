@@ -15,7 +15,6 @@
 //! On a page only the engine drives, [`TurnWatch`] stays inactive and never
 //! reports a navigation. Nothing holds or queues a borrowed or lent page.
 
-use futures_util::FutureExt as _;
 use goodfetch_engine::CallError;
 use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_protocol::page::ai_work::{
@@ -23,8 +22,12 @@ use goodfetch_protocol::page::ai_work::{
 };
 use serde_json::{Value, json};
 
-use crate::cdp::driver::{PageDriver, RawCdpSubscription};
 use crate::trace;
+
+/// Non-blocking source of raw `(method, params)` CDP events for [`TurnWatch`].
+pub(crate) trait NavigationEvents: Send {
+    fn try_next(&mut self) -> Option<(String, Value)>;
+}
 
 /// A cross-document main-frame navigation committed while a watched call ran
 /// (ADR 0114).
@@ -51,25 +54,22 @@ pub struct TurnWatch {
     main_frame_id: String,
     active: bool,
     disarmed: bool,
-    subscription: Option<RawCdpSubscription>,
+    subscription: Option<Box<dyn NavigationEvents>>,
     detected: Option<NavigatedDuringCall>,
 }
 
 impl TurnWatch {
-    /// Starts a main-frame watch on `driver` if other code may read/drive the
-    /// page (`driver.other_code_may_read()`); returns an inactive watch on a
-    /// page only the engine drives.
-    #[expect(
-        dead_code,
-        reason = "called by area 9's AI verbs and page.agent steps on OpenPage drivers (ADR 0114)"
-    )]
-    pub(crate) fn start(driver: &PageDriver, initial_url: impl Into<String>) -> Self {
-        let active = driver.access_info().other_code_may_read;
-        let subscription =
-            active.then(|| driver.subscribe_raw_cdp(crate::cdp::driver::RawCdpTarget::Page));
+    /// Starts a main-frame watch backed by a live page event source when
+    /// `active` is true; returns an inactive watch on an engine-only page.
+    pub(crate) fn start(
+        initial_url: impl Into<String>,
+        main_frame_id: impl Into<String>,
+        active: bool,
+        subscription: Option<Box<dyn NavigationEvents>>,
+    ) -> Self {
         Self {
             initial_url: initial_url.into(),
-            main_frame_id: driver.main_frame().clone(),
+            main_frame_id: main_frame_id.into(),
             active,
             disarmed: false,
             subscription,
@@ -131,9 +131,9 @@ impl TurnWatch {
         let Some(sub) = self.subscription.as_mut() else {
             return;
         };
-        while let Some(Some(event)) = sub.next().now_or_never() {
+        while let Some((method, params)) = sub.try_next() {
             if let Some(FrameNavigation::CrossDocument(navigated_to)) =
-                parse_main_frame_navigation(&self.main_frame_id, &event.method, &event.raw_params())
+                parse_main_frame_navigation(&self.main_frame_id, &method, &params)
             {
                 self.detected = Some(NavigatedDuringCall {
                     url: self.initial_url.clone(),
@@ -154,6 +154,12 @@ impl TurnWatch {
     /// Checks whether a cross-document navigation replaced the document; if so,
     /// records it in the Run trace beside `operation` and returns the typed
     /// `page_navigated_during_call` error (ADR 0114).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future after a navigation was taken may skip recording the
+    /// Provenance entry in the Run trace; the navigation itself has already
+    /// been drained from the watch.
     pub async fn check(&mut self, run_trace: &RunTrace, operation: &str) -> Result<(), CallError> {
         let Some(nav) = self.take_navigation() else {
             return Ok(());
@@ -165,6 +171,12 @@ impl TurnWatch {
     /// Evaluates a `page.agent` step outcome: returns `Ok(Some(nav))` when the
     /// agent's live loop should observe the new page, or `Err(CallError)` when
     /// `plan_frozen_or_no_model` is true (ADR 0100, ADR 0114).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future after a navigation was taken may skip recording the
+    /// Provenance entry in the Run trace; the navigation itself has already
+    /// been drained from the watch.
     pub async fn check_agent_step(
         &mut self,
         run_trace: &RunTrace,

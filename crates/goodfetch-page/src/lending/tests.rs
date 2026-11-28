@@ -131,25 +131,87 @@ fn command_classification_enforces_adr_0089_table() {
         CommandDecision::NoOp
     );
 
-    // Refused dangerous commands.
+    // Target.sendMessageToTarget, browser-wide Network.*, and Browser.setDockTile are refused.
     for method in [
         "Target.createBrowserContext",
         "Target.disposeBrowserContext",
         "Target.attachToBrowserTarget",
         "Target.exposeDevToolsProtocol",
+        "Target.sendMessageToTarget",
         "Extensions.loadUnpacked",
         "Browser.crash",
         "Browser.crashGpuProcess",
+        "Browser.setDockTile",
+        "Network.clearBrowserCache",
+        "Network.clearBrowserCookies",
+        "Network.getAllCookies",
         "Security.setIgnoreCertificateErrors",
     ] {
         assert!(
             matches!(
-                classify_command(method, None, &json!({}), ctx, false),
+                classify_command(method, Some("s1"), &json!({}), ctx, false),
                 CommandDecision::Refuse(_)
             ),
             "expected {method} to be refused"
         );
     }
+
+    // Window commands are target-scoped via HandleTargets, not unscoped PassBrowser.
+    for method in [
+        "Browser.getWindowForTarget",
+        "Browser.getWindowBounds",
+        "Browser.setWindowBounds",
+    ] {
+        assert_eq!(
+            classify_command(method, None, &json!({}), ctx, false),
+            CommandDecision::HandleTargets,
+            "expected {method} to be HandleTargets"
+        );
+    }
+
+    // Context rescoping: null or non-string browserContextId is refused (D1).
+    assert!(matches!(
+        classify_command(
+            "Storage.getCookies",
+            None,
+            &json!({ "browserContextId": null }),
+            ctx,
+            false
+        ),
+        CommandDecision::Refuse(_)
+    ));
+    assert!(matches!(
+        classify_command(
+            "Target.createTarget",
+            None,
+            &json!({ "url": "about:blank", "browserContextId": null }),
+            ctx,
+            false
+        ),
+        CommandDecision::Refuse(_)
+    ));
+
+    // Target.createTarget with file: URL is refused under shared_host (D1).
+    assert!(matches!(
+        classify_command(
+            "Target.createTarget",
+            None,
+            &json!({ "url": "file:///etc/passwd" }),
+            ctx,
+            true
+        ),
+        CommandDecision::Refuse(_)
+    ));
+
+    // DOM.getFileInfo and PWA.launchFilesInApp are refused under shared_host (D37).
+    assert!(matches!(
+        classify_command("DOM.getFileInfo", Some("s1"), &json!({}), ctx, true),
+        CommandDecision::Refuse(_)
+    ));
+    assert!(matches!(
+        classify_command("PWA.launchFilesInApp", Some("s1"), &json!({}), ctx, true),
+        CommandDecision::Refuse(_)
+    ));
 
     // Context rescoping: omitted or matching ctx -> RescopeContext; another ctx -> Refuse.
     assert_eq!(

@@ -15,6 +15,8 @@
 //! - closing the paused page's target or quitting the browser ends the pause
 //!   at once with `call_cancelled` (`by: "browser"`, `closed: "page"` or
 //!   `"browser"`), never `human_pause_declined`.
+//!
+//! Covers: command:page.pause
 #![expect(
     clippy::disallowed_methods,
     reason = "the engine runs on the paused Clock, the Clock's test version (ADR 0059; TESTING.md, Time)"

@@ -251,20 +251,41 @@
       "note": "Returns info only for visible targets."
     },
     "Target.sendMessageToTarget": {
-      "class": "handle_targets",
-      "note": "Forwards only to sessions belonging to this attach."
+      "class": "refuse",
+      "note": "Legacy message tunneling is refused; use flattened sessions with top-level sessionId (ADR 0089)."
+    },
+    "Network.clearBrowserCache": {
+      "class": "refuse",
+      "note": "Browser-wide cache clearing affects other Sessions in the same browser and is refused (ADR 0089)."
+    },
+    "Network.clearBrowserCookies": {
+      "class": "refuse",
+      "note": "Browser-wide cookie clearing affects other Sessions; use Storage.clearCookies instead (ADR 0089)."
+    },
+    "Network.getAllCookies": {
+      "class": "refuse",
+      "note": "Browser-wide cookie reads cross Sessions; use Storage.getCookies instead (ADR 0089)."
     },
     "Browser.getVersion": {
       "class": "pass_browser",
       "note": "Read-only browser version query needed during library connect."
     },
     "Browser.getWindowForTarget": {
-      "class": "pass_browser",
-      "note": "Window lookup for a visible target."
+      "class": "handle_targets",
+      "note": "Window lookup restricted to visible targets; records windowId for scoped bounds calls."
     },
-    "Browser.getWindowBounds": { "class": "pass_browser", "note": "Window bounds read." },
-    "Browser.setWindowBounds": { "class": "pass_browser", "note": "Window bounds adjustment." },
-    "Browser.setDockTile": { "class": "pass_browser", "note": "Dock tile label." },
+    "Browser.getWindowBounds": {
+      "class": "handle_targets",
+      "note": "Window bounds read restricted to windows of visible targets."
+    },
+    "Browser.setWindowBounds": {
+      "class": "handle_targets",
+      "note": "Window bounds adjustment restricted to windows of visible targets."
+    },
+    "Browser.setDockTile": {
+      "class": "refuse",
+      "note": "Browser-wide dock tile affects all Sessions and is refused (ADR 0089)."
+    },
     "SystemInfo.getInfo": { "class": "pass_browser", "note": "Read-only system info query." },
     "IO.read": {
       "class": "pass_browser",
@@ -274,6 +295,14 @@
     "DOM.setFileInputFiles": {
       "class": "shared_host_restricted",
       "note": "Refused with a path on a Daemon with accounts, an Exposed Daemon, a Daemon group, or Goodfetch Cloud."
+    },
+    "DOM.getFileInfo": {
+      "class": "shared_host_restricted",
+      "note": "Reading local file metadata is refused on a Daemon with accounts, an Exposed Daemon, a Daemon group, or Goodfetch Cloud."
+    },
+    "PWA.launchFilesInApp": {
+      "class": "shared_host_restricted",
+      "note": "Launching local files is refused on a Daemon with accounts, an Exposed Daemon, a Daemon group, or Goodfetch Cloud."
     },
     "Page.navigate": {
       "class": "shared_host_restricted",

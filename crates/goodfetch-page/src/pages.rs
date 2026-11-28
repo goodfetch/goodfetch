@@ -190,6 +190,51 @@ pub fn browser_host_contribution(
     }
 }
 
+/// Adapts a live `PageDriver` raw CDP subscription for [`crate::turns::TurnWatch`].
+struct DriverNavigationEvents(crate::cdp::driver::RawCdpSubscription);
+
+impl crate::turns::NavigationEvents for DriverNavigationEvents {
+    fn try_next(&mut self) -> Option<(String, Value)> {
+        use futures_util::FutureExt as _;
+        match self.0.next().now_or_never() {
+            Some(Some(event)) => Some((event.method.clone(), event.raw_params())),
+            _ => None,
+        }
+    }
+}
+
+/// Ensures `page` runs on a Chromium-family browser before exposing CDP
+/// (`page.new_cdp_session` and `page.lend`; ADRs 0085 and 0089).
+pub(super) fn check_chromium_family(
+    page: &OpenPage,
+    operation: &str,
+    message: &str,
+    fix: &str,
+) -> Result<(), CallError> {
+    let product_non_chromium = page.driver.browser_product().is_some_and(|product| {
+        let lower = product.to_ascii_lowercase();
+        lower.contains("firefox") || lower.contains("webkit") || lower.contains("safari")
+    });
+    if page.browser_family != crate::access_mode::BrowserFamily::Chromium || product_non_chromium {
+        let kind = match page.browser_family {
+            crate::access_mode::BrowserFamily::Firefox => "firefox",
+            crate::access_mode::BrowserFamily::WebKit => "webkit",
+            crate::access_mode::BrowserFamily::Chromium => "non_chromium",
+        };
+        return Err(CallError::new(
+            &goodfetch_protocol::settings::CAPABILITY_UNAVAILABLE,
+            message,
+            &goodfetch_protocol::settings::CapabilityUnavailableDetails {
+                key: operation.to_owned(),
+                layer: SettingsLayer::Run,
+                kind: kind.to_owned(),
+                fix: fix.to_owned(),
+            },
+        ));
+    }
+    Ok(())
+}
+
 /// Finds the Run of a local or Browser-host page/Session for `RunOfCall`.
 struct PageRuns {
     sessions: Sessions,
@@ -1282,6 +1327,30 @@ impl BrowserPages for Opener {
         run: &'a RunIdentity,
     ) -> Opening<'a, Result<Option<DocumentRequest>, Unread>> {
         Box::pin(self.pages.sessions.document_request(run))
+    }
+
+    fn start_turn_watch<'a>(
+        &'a self,
+        page_id: &'a PageId,
+        initial_url: &'a str,
+    ) -> Opening<'a, Result<crate::turns::TurnWatch, CallError>> {
+        let initial_url = initial_url.to_owned();
+        Box::pin(async move {
+            let page = self.pages.sessions.page(page_id).await?;
+            let active = page.driver.access_info().other_code_may_read;
+            let subscription: Option<Box<dyn crate::turns::NavigationEvents>> = active.then(|| {
+                Box::new(DriverNavigationEvents(
+                    page.driver
+                        .subscribe_raw_cdp(crate::cdp::driver::RawCdpTarget::Page),
+                )) as Box<dyn crate::turns::NavigationEvents>
+            });
+            Ok(crate::turns::TurnWatch::start(
+                initial_url,
+                page.driver.main_frame().clone(),
+                active,
+                subscription,
+            ))
+        })
     }
 
     fn retire<'a>(

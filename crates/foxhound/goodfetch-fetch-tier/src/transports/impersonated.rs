@@ -514,6 +514,16 @@ impl Wreq {
                 .await;
             let reused = reuse == Reuse::Allowed && !connected;
             let response = response.map_err(|error| match failure_of(&error, &hop.url) {
+                // Every connection a proxied transport opens goes to its
+                // proxy, so one that could not open is the proxy's, never
+                // the site's: a tunnel's says so itself, an `http:` hop's
+                // does not.
+                TransportFailure::ConnectionRefused | TransportFailure::ConnectionTimedOut
+                    if self.builder.proxy.is_some()
+                        && (error.is_connect() || error.is_proxy_connect()) =>
+                {
+                    undecided(TransportFailure::ProxyUnreachable)
+                }
                 TransportFailure::ConnectionClosed | TransportFailure::ConnectionReset
                     if reused =>
                 {

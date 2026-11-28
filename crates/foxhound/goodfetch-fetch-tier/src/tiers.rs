@@ -131,7 +131,7 @@ use crate::use_signals::UseSignals;
 pub(crate) mod calls;
 mod reading;
 mod sitemap;
-pub use sitemap::{SourceHeaders, SyndicationFetched};
+pub use sitemap::{SourceHeaders, SyndicationFetched, WebSubSubscribeError};
 #[cfg(test)]
 mod tests;
 
@@ -2426,6 +2426,11 @@ impl FetchTiers {
     /// Continuous crawl revisit (ADR 0139): reads the rendered document HTML
     /// via [`BrowserPages::read`] and hashes it on `run`'s analysis pool.
     /// Returns `None` if the page is closed or cannot be read.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future cancels the read or discards the computed signature
+    /// without mutating page or tier state.
     pub async fn browser_signature(
         &self,
         run: &RunIdentity,

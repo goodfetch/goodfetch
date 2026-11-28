@@ -83,6 +83,23 @@ pub const CONTINUOUS_NO_SINK: &str = "continuous_no_sink";
 /// generated at build time (ADR 0139, spec #1836).
 pub const LASTMOD_GENERATED: &str = "lastmod_generated";
 
+/// The warning that `crawl.syndication.websub.mode: auto` started without a
+/// configured `http_listener.public_url`, so `WebSub` subscriptions were
+/// disabled and the crawl polls feeds normally (ADR 0139, issue 1880).
+pub const WEBSUB_LISTENER_UNAVAILABLE: &str = "websub_listener_unavailable";
+
+/// The warning that a syndication feed advertised a `WebSub` hub on a private
+/// address, which was refused (ADR 0139, issue 1880).
+pub const WEBSUB_PRIVATE_HUB: &str = "websub_private_hub";
+
+/// The warning that a `WebSub` delivery arrived with an invalid
+/// `X-Hub-Signature` and was ignored (ADR 0139, issue 1880).
+pub const WEBSUB_BAD_SIGNATURE: &str = "websub_bad_signature";
+
+/// The warning that a verified `WebSub` lease expired before renewal was
+/// verified, restoring normal syndication polling (ADR 0139, issue 1880).
+pub const WEBSUB_LEASE_LAPSED: &str = "websub_lease_lapsed";
+
 /// The Completeness reason of the URLs learned traps refused (ADR 0005).
 pub const TRAP_PATH: &str = "trap_path";
 /// The Completeness reason of listings paged only by an offset (ADR 0005).
@@ -793,6 +810,54 @@ pub const ENTRIES: Entries = Entries {
             shared_type: SharedType::RunWarningCode,
             name: BROWSER_VERSION_UNREAD,
             description: "The installed browser's version could not be read, so a `standard` Session's own HTTP transport presented no browser identity.",
+            arrived_in: ARRIVED_IN,
+        },
+        SharedTypeValue {
+            shared_type: SharedType::RunWarningCode,
+            name: REVISIT_BROWSER_SIGNATURE,
+            description: "A Continuous crawl revisited a URL last served by a browser tier using `signature` instead of the configured `revisit.change_check`.",
+            arrived_in: ARRIVED_IN,
+        },
+        SharedTypeValue {
+            shared_type: SharedType::RunWarningCode,
+            name: REVISIT_DOMAIN_BEHIND,
+            description: "A domain in a Continuous crawl fell behind its revisit schedule because Politeness limits hold its requests.",
+            arrived_in: ARRIVED_IN,
+        },
+        SharedTypeValue {
+            shared_type: SharedType::RunWarningCode,
+            name: CONTINUOUS_NO_SINK,
+            description: "A Continuous crawl has no Sink configured, so committed Records remain in its run file and the file will keep growing.",
+            arrived_in: ARRIVED_IN,
+        },
+        SharedTypeValue {
+            shared_type: SharedType::RunWarningCode,
+            name: LASTMOD_GENERATED,
+            description: "A sitemap file of at least 10 entries carried the same `<lastmod>` on at least 90 % of its entries, so its dates were ignored as generated at build time.",
+            arrived_in: ARRIVED_IN,
+        },
+        SharedTypeValue {
+            shared_type: SharedType::RunWarningCode,
+            name: WEBSUB_LISTENER_UNAVAILABLE,
+            description: "`crawl.syndication.websub.mode: auto` started without `http_listener.public_url`, so WebSub subscriptions are disabled and syndication feeds poll normally.",
+            arrived_in: ARRIVED_IN,
+        },
+        SharedTypeValue {
+            shared_type: SharedType::RunWarningCode,
+            name: WEBSUB_PRIVATE_HUB,
+            description: "A syndication feed advertised a WebSub hub on a private address, which was refused.",
+            arrived_in: ARRIVED_IN,
+        },
+        SharedTypeValue {
+            shared_type: SharedType::RunWarningCode,
+            name: WEBSUB_BAD_SIGNATURE,
+            description: "A WebSub push delivery arrived with an invalid `X-Hub-Signature` and was ignored.",
+            arrived_in: ARRIVED_IN,
+        },
+        SharedTypeValue {
+            shared_type: SharedType::RunWarningCode,
+            name: WEBSUB_LEASE_LAPSED,
+            description: "A verified WebSub lease expired before renewal was verified, restoring normal syndication polling.",
             arrived_in: ARRIVED_IN,
         },
         reason(

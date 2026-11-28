@@ -840,6 +840,8 @@ fn freshness_aggregates_overdue_lags_outcomes_overall_and_per_domain() {
 
     // b.example: 1 overdue (lag 9000ms => median 9000ms, max 9000ms).
     insert("b1", "b.example", Some(now_ms - 9_000), 2, 2, "succeeded"); // 0 unchanged, 1 changed
+    // Initial standing source read with 0 changes: visits = 1, changes = 0 -> 0 revisits (0 unchanged, 0 changed).
+    insert("b2", "b.example", Some(now_ms + 5_000), 1, 0, "succeeded");
 
     let report = super::freshness(&conn, now_ms).unwrap();
     // Overall lags: [1000, 3000, 9000] => median 3000ms, largest 9000ms.

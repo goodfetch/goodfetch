@@ -1082,6 +1082,8 @@ fn one_request_per_domain_key_in_flight_gives_the_same_order_either_way() {
 /// under the first matching rule (`no_rule` and `out_of_scope` counted), and
 /// reports unreadable feeds in `sources` with their URL and why while the
 /// others go on (ADR 0139, issue 1851).
+///
+/// Covers: row:CO-101
 #[test]
 fn syndication_seeds_read_all_three_formats_and_report_unreadable_sources() {
     let env = TestEnv::new();

@@ -147,6 +147,12 @@ impl CleanUpRefresher {
 
     /// Checks for a newly published Clean-up rules version and adopts it at
     /// this Safe point when one is available.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancellation drops the in-progress refresh check before adopting any new
+    /// version; the Run stays on its previous Clean-up rules version and the
+    /// next Safe point retries.
     pub async fn refresh(&self) -> Option<Switched> {
         (self.refresh_fn)().await
     }

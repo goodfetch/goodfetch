@@ -62,6 +62,45 @@ impl SourceHeaders {
     }
 }
 
+/// Failure sending a `WebSub` `POST` subscription or lease-renewal request
+/// (W3C `WebSub` §5.1, ADR 0139).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WebSubSubscribeError {
+    /// The HTTP transport failed before receiving a response from `hub_origin`.
+    Transport {
+        /// Origin (`scheme://host[:port]`) of the `WebSub` hub, never the full URL.
+        hub_origin: String,
+        /// Machine error code from the transport failure.
+        code: String,
+    },
+    /// The hub answered a non-2xx HTTP status code.
+    UnexpectedStatus {
+        /// Origin (`scheme://host[:port]`) of the `WebSub` hub, never the full URL.
+        hub_origin: String,
+        /// Non-2xx HTTP status code returned by the hub.
+        status: u16,
+    },
+}
+
+impl std::fmt::Display for WebSubSubscribeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport { hub_origin, code } => {
+                write!(
+                    f,
+                    "WebSub subscribe request to `{hub_origin}` failed ({code})"
+                )
+            }
+            Self::UnexpectedStatus { hub_origin, status } => write!(
+                f,
+                "WebSub hub `{hub_origin}` answered HTTP {status} to subscription request"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for WebSubSubscribeError {}
+
 /// Outcome of fetching a syndication feed with optional conditional validators
 /// (ADR 0139).
 #[derive(Clone, Debug)]
@@ -138,16 +177,24 @@ impl HttpTier {
     /// `application/x-www-form-urlencoded` `form_body` (W3C `WebSub` §5.1,
     /// ADR 0139, issue 1880).
     ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future cancels the outbound HTTP `POST` without mutating
+    /// tier state. The hub may still have received the request and attempt a
+    /// `hub.challenge` callback, which the engine's `WebSub` registry ignores
+    /// if the subscription is no longer registered.
+    ///
     /// # Errors
     ///
-    /// Returns a reason string when the transport fails or the hub answers a
-    /// non-2xx status.
+    /// Returns [`WebSubSubscribeError`] when the transport fails or the hub
+    /// answers a non-2xx status.
     pub async fn websub_subscribe(
         &self,
         hub: &Url,
         form_body: Vec<u8>,
         clock: &goodfetch_engine::clock::Clock,
-    ) -> Result<(), String> {
+    ) -> Result<(), WebSubSubscribeError> {
+        let hub_origin = hub.origin().ascii_serialization();
         let hop = Hop {
             url: hub.clone(),
             method: http::Method::POST,
@@ -160,14 +207,17 @@ impl HttpTier {
         };
         let answer = fetch(self.transport.as_ref(), &hop, &self.bounds, clock)
             .await
-            .map_err(|error| format!("WebSub subscribe request to `{hub}` failed: {error:?}"))?;
+            .map_err(|error| WebSubSubscribeError::Transport {
+                hub_origin: hub_origin.clone(),
+                code: error.error().code().to_owned(),
+            })?;
         if (200..300).contains(&answer.status) {
             Ok(())
         } else {
-            Err(format!(
-                "WebSub hub `{hub}` answered HTTP {} to subscription request",
-                answer.status
-            ))
+            Err(WebSubSubscribeError::UnexpectedStatus {
+                hub_origin,
+                status: answer.status,
+            })
         }
     }
 

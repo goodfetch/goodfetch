@@ -103,6 +103,11 @@ const FILE_LIMIT: usize = 64 * 1024 * 1024;
 /// part a fallback holds beside a fetched version.
 const KEPT_VERSIONS: usize = 2;
 
+/// Minimum elapsed clock time between Safe-point `clean_up.follow_latest`
+/// disk/upstream refresh checks for the same Run, preventing blocking disk I/O
+/// on every idle turn (ADR 0139).
+const REFRESH_CHECK_INTERVAL: jiff::SignedDuration = jiff::SignedDuration::from_secs(60);
+
 /// The file a version's sources keep their state in, in the per-major
 /// folder of Goodfetch home: the newest version fetched from the lists'
 /// authors, and the URLs it came from.
@@ -149,6 +154,7 @@ struct Held {
     live: CancellationToken,
     digest: String,
     artifact: Option<Arc<HeldArtifact>>,
+    last_refresh_check: Option<jiff::Timestamp>,
 }
 
 /// Locks `mutex`, whose holders never panic while they hold it.
@@ -717,14 +723,34 @@ impl Versions {
         if asked.version.is_some() || asked.update != Update::Upstream {
             return None;
         }
-        let current = lock(&self.holding)
-            .get(run.identity.id())
-            .map(|held| held.digest.clone());
+        let now = now_of(context.clock);
+        let current = {
+            let mut holding = lock(&self.holding);
+            if let Some(held) = holding.get_mut(run.identity.id()) {
+                if held
+                    .last_refresh_check
+                    .is_some_and(|at| now.duration_since(at) < REFRESH_CHECK_INTERVAL)
+                {
+                    return None;
+                }
+                held.last_refresh_check = Some(now);
+                Some(held.digest.clone())
+            } else {
+                None
+            }
+        };
         let current = match current {
             Some(digest) => digest,
-            None => recorded_digest(run).await?,
+            None => {
+                let digest = recorded_digest(run).await?;
+                let mut holding = lock(&self.holding);
+                held_by(&mut holding, &run.identity, &digest, None);
+                if let Some(held) = holding.get_mut(run.identity.id()) {
+                    held.last_refresh_check = Some(now);
+                }
+                digest
+            }
         };
-        let now = now_of(context.clock);
         let sources = Sources::of(&context).await;
         let newest = self
             .upstream
@@ -740,6 +766,9 @@ impl Versions {
             .await
             .map(|(_, held)| held);
         self.hold(run, &newest.digest, artifact);
+        if let Some(held) = lock(&self.holding).get_mut(run.identity.id()) {
+            held.last_refresh_check = Some(now);
+        }
         if let Some(on_switch) = &self.on_switch {
             on_switch(run.identity.id());
         }
@@ -1008,6 +1037,7 @@ fn held_by(
             live: run.owner().child_token(),
             digest: digest.to_owned(),
             artifact: artifact.map(Arc::new),
+            last_refresh_check: None,
         },
     );
 }

@@ -152,8 +152,9 @@ pub const fn is_claim_later(date: SitemapDate, last_fetched_at_ms: u64, now_ms: 
 
 /// Computes the brought-forward due timestamp for a trusted claim (spec #1836):
 /// the latest of `now_ms`, any site `floor_at_ms`, and
-/// `last_fetched_at_ms + policy.min`. Returns `None` for `RevisitPolicy::Never`
-/// (a `never` URL stays never).
+/// `last_fetched_at_ms + policy.min` (`Every` has no `min` floor, so it is
+/// brought forward to `max(now_ms, floor_at_ms)`). Returns `None` for
+/// `RevisitPolicy::Never` (a `never` URL stays never).
 #[must_use]
 pub fn brought_forward_due(
     now_ms: u64,
@@ -163,7 +164,7 @@ pub fn brought_forward_due(
 ) -> Option<u64> {
     let min_ms = match *policy {
         RevisitPolicy::Never => return None,
-        RevisitPolicy::Every { interval } => interval,
+        RevisitPolicy::Every { .. } => 0,
         RevisitPolicy::Adaptive { min, .. }
         | RevisitPolicy::Estimated { min, .. }
         | RevisitPolicy::EntryRate { min, .. } => min,

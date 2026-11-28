@@ -723,7 +723,7 @@ pub const CRAWL_CONTINUOUS: Setting = Setting {
 /// `revisit.policy` (ADR 0139).
 pub const REVISIT_POLICY: Setting = Setting {
     name: "revisit.policy",
-    description: "How a Continuous crawl schedules revisits of each URL, set for the Run or for one of its Labels: `never` for pages read once, `every` for a fixed interval, `adaptive` (the default for pages: initial 1 day, min 1 hour, max 30 days, both rates 0.5) for multiplicative adjustment, or `estimated` (Cho and Garcia-Molina's estimator targeting `target_freshness`). Accepted on a batch crawl, where `config explain` marks it inactive (`yields_to` `crawl.continuous`).",
+    description: "How a Continuous crawl schedules revisits of each URL, set for the Run or for one of its Labels: `never` for pages read once, `every` for a fixed interval, `adaptive` (the default for pages: initial 1 day, min 1 hour, max 30 days, both rates 0.5) for multiplicative adjustment, or `estimated` (Cho and Garcia-Molina's estimator targeting `target_freshness`). Accepted on a batch crawl, where `config explain` marks it inactive (`yields_to` `crawl.continuous.enabled`).",
     kind: ValueKind::Shape(&REVISIT_POLICY_SHAPE),
     default: adaptive_default_policy,
     clearable: false,
@@ -1414,7 +1414,7 @@ pub const CRAWL_SITEMAP_LASTMOD_TRUST_MIN_PRECISION: Setting = Setting {
 pub const CRAWL_SITEMAP_LASTMOD_TRUST_WINDOW: Setting = Setting {
     name: "crawl.sitemap.lastmod_trust.window",
     description: "Rolling window size of recent judged `<lastmod>` claims over which a host's precision is measured in a Continuous crawl: `20` by default. Accepted on a batch crawl, where `config explain` marks it inactive.",
-    kind: ValueKind::Count,
+    kind: ValueKind::CountFromOne,
     default: default_lastmod_window,
     clearable: false,
     authority: Authority::Every,

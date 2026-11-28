@@ -516,7 +516,6 @@ impl SitemapReadConfig {
             .value(&CRAWL_SITEMAP_LASTMOD_TRUST_WINDOW)
             .as_u64()
             .and_then(|v| usize::try_from(v).ok())
-            .filter(|&v| v >= 1)
             .unwrap_or(usize::try_from(LASTMOD_TRUST_DEFAULT_WINDOW).unwrap_or(20));
         Self {
             read_lastmod: resolved.get(&CRAWL_SITEMAP_READ_LASTMOD),
@@ -1309,8 +1308,11 @@ pub(crate) async fn resume(
             let fragments = labels::Fragments::read(connection)?;
             let invariants = Invariants::read(connection, fragments.clone())?;
             invariants.configure_continuous(&resolved);
+            let has_scheduled_revisits = resolved.get::<bool>(&CRAWL_CONTINUOUS)
+                && goodfetch_frontier::revisit::earliest_due(connection)?.is_some();
             Ok((
                 work_items::left(connection)?,
+                has_scheduled_revisits,
                 labels::read(connection)?,
                 fragments,
                 tier_choice::read(connection)?,
@@ -1322,12 +1324,12 @@ pub(crate) async fn resume(
             ))
         })
         .await;
-    let left = left.map(|(left, declared, fragments, choices, declarations)| {
+    let left = left.map(|(left, has_scheduled_revisits, declared, fragments, choices, declarations)| {
         let labels = labels::Declared::of(&declared, fragments, settings.resolved()).unwrap_or_else(|error| {
             tracing::warn!(%error, run_id = %run.identity.id(), "the resumed crawl's Labels no longer read; its requests take the Run's tier and pool");
             labels::Declared::none(settings.resolved())
         });
-        (left, (labels, choices, declarations))
+        (left, has_scheduled_revisits, (labels, choices, declarations))
     });
     let (labels, choices, (code_free, datasets, invariants)) = match left {
         Err(error) => {
@@ -1335,13 +1337,13 @@ pub(crate) async fn resume(
             run.end(failed(&run.identity, &error)).await;
             return;
         }
-        Ok((0, labels)) => {
+        Ok((0, false, labels)) => {
             if let Err(error) = run.warnings.nothing_done(NothingDone::NothingPending).await {
                 tracing::warn!(%error, run_id = %run.identity.id(), "the resumed crawl's `nothingDone` was not kept");
             }
             labels
         }
-        Ok((_, labels)) => labels,
+        Ok((_, _, labels)) => labels,
     };
     let egress = resumed_domain_policy(settings.resolved(), run.identity.id());
     let opened = crawls.open(&run, egress, invariants, datasets).await;
@@ -2447,7 +2449,9 @@ fn planned_claim_judgement(
     }
     let row = revisit_row?;
     let changed = match &attempt.answer {
-        Answer::Handled(handled) if handled.skipped.is_none() => true,
+        Answer::Handled(handled) if handled.skipped.is_none() => {
+            !attempt.revisit_meta.as_ref().is_some_and(|m| m.unchanged)
+        }
         Answer::Unchanged => false,
         _ => return None,
     };

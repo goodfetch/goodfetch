@@ -121,6 +121,19 @@ fn brought_forward_respects_now_floors_min_and_never() {
         brought_forward_due(9_000_000, 1_000, Some(5_000_000), &adaptive),
         Some(9_000_000)
     );
+    // RevisitPolicy::Every has no min floor: brought forward to max(now, floor),
+    // never blocked by the fixed interval (ADR 0139, issue 1855).
+    let every = RevisitPolicy::Every {
+        interval: 86_400_000,
+    };
+    assert_eq!(
+        brought_forward_due(10_000, 1_000, None, &every),
+        Some(10_000)
+    );
+    assert_eq!(
+        brought_forward_due(10_000, 1_000, Some(50_000), &every),
+        Some(50_000)
+    );
 }
 
 #[expect(

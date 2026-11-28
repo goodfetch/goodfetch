@@ -21,6 +21,9 @@ use goodfetch_protocol::foxhound::continuous::{
     CRAWL_SYNDICATION_WEBSUB_MODE, CRAWL_SYNDICATION_WEBSUB_POLL_FACTOR,
     WEBSUB_DEFAULT_POLL_FACTOR, WebSubMode,
 };
+use goodfetch_protocol::foxhound::report::{
+    WEBSUB_BAD_SIGNATURE, WEBSUB_LEASE_LAPSED, WEBSUB_LISTENER_UNAVAILABLE, WEBSUB_PRIVATE_HUB,
+};
 use goodfetch_protocol::http_listener::{PUBLIC_URL as HTTP_LISTENER_PUBLIC_URL, WEBSUB_PATH};
 use goodfetch_protocol::run::RunWarning;
 use tokio::sync::mpsc;
@@ -36,20 +39,6 @@ const MIN_RENEWAL_LEAD_MS: u64 = 60_000;
 /// Minimum wait before retrying a failed or unverified `WebSub` subscribe or
 /// lease-renewal `POST` (60 seconds).
 const SUBSCRIBE_RETRY_BACKOFF_MS: u64 = 60_000;
-
-/// Warning code emitted when `crawl.syndication.websub.mode: auto` starts
-/// without a configured `http_listener.public_url`.
-pub(crate) const WEBSUB_LISTENER_UNAVAILABLE: &str = "websub_listener_unavailable";
-
-/// Warning code emitted when a feed advertises a `WebSub` hub on a private
-/// address.
-pub(crate) const WEBSUB_PRIVATE_HUB: &str = "websub_private_hub";
-
-/// Warning code emitted when a `WebSub` delivery carries a bad `X-Hub-Signature`.
-pub(crate) const WEBSUB_BAD_SIGNATURE: &str = "websub_bad_signature";
-
-/// Warning code emitted when a verified `WebSub` lease expires without renewal.
-pub(crate) const WEBSUB_LEASE_LAPSED: &str = "websub_lease_lapsed";
 
 struct ActiveSubscription {
     work_item: String,

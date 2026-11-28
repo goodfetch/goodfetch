@@ -90,7 +90,7 @@ pub struct CrawlRunProgress {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub sources: Option<Vec<SourceReport>>,
-    /// Whether `crawl.keep_alive` or `crawl.continuous` holds it `running`
+    /// Whether `crawl.keep_alive` or `crawl.continuous.enabled` holds it `running`
     /// with an empty Frontier and nothing in flight, until new work or a due
     /// revisit arrives.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -761,8 +761,9 @@ pub fn freshness(connection: &Connection, now_ms: u64) -> rusqlite::Result<Fresh
             domain.overdue += 1;
             domain.lags.push(lag);
         }
-        let revisit_unchanged = visits.saturating_sub(changes);
-        let revisit_changes = changes.saturating_sub(1);
+        let revisits = visits.saturating_sub(1);
+        let revisit_changes = changes.saturating_sub(1).min(revisits);
+        let revisit_unchanged = revisits.saturating_sub(revisit_changes);
         overall.unchanged = overall.unchanged.saturating_add(revisit_unchanged);
         overall.changed = overall.changed.saturating_add(revisit_changes);
         domain.unchanged = domain.unchanged.saturating_add(revisit_unchanged);

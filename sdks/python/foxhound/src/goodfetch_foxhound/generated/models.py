@@ -3148,7 +3148,7 @@ class CrawlRunProgress(RunProgress):
     """Its run epoch (ADR 0003), which a resume or a migration advances."""
     idle: bool | None = None
     """
-    Whether `crawl.keep_alive` or `crawl.continuous` holds it `running`
+    Whether `crawl.keep_alive` or `crawl.continuous.enabled` holds it `running`
     with an empty Frontier and nothing in flight, until new work or a due
     revisit arrives.
     """

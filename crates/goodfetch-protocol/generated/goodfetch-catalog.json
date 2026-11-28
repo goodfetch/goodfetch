@@ -3975,7 +3975,7 @@
         },
         "idle": {
           "arrived_in": "0.1",
-          "description": "Whether `crawl.keep_alive` or `crawl.continuous` holds it `running`\nwith an empty Frontier and nothing in flight, until new work or a due\nrevisit arrives.",
+          "description": "Whether `crawl.keep_alive` or `crawl.continuous.enabled` holds it `running`\nwith an empty Frontier and nothing in flight, until new work or a due\nrevisit arrives.",
           "type": [
             "boolean",
             "null"
@@ -32218,7 +32218,7 @@
         "clearable": true,
         "default": null,
         "deprecated": null,
-        "description": "Whether a Run adopts a newly published Clean-up rules version at its next Safe point instead of keeping the version it started with pinned for its whole life. Unset (`null`, the default) is on in a Continuous crawl (`crawl.continuous: true`) and off elsewhere; `false` keeps the rules pinned even in a Continuous crawl. A `clean_up.version` digest still pins the exact version.",
+        "description": "Whether a Run adopts a newly published Clean-up rules version at its next Safe point instead of keeping the version it started with pinned for its whole life. Unset (`null`, the default) is on in a Continuous crawl (`crawl.continuous.enabled: true`) and off elsewhere; `false` keeps the rules pinned even in a Continuous crawl. A `clean_up.version` digest still pins the exact version.",
         "fixed_for_run": false,
         "name": "clean_up.follow_latest",
         "product": "collie",
@@ -33425,7 +33425,7 @@
           "run"
         ],
         "value": {
-          "minimum": 0,
+          "minimum": 1,
           "type": "integer"
         },
         "weakening": null,
@@ -38342,7 +38342,7 @@
           "rate_unchanged": 0.5
         },
         "deprecated": null,
-        "description": "How a Continuous crawl schedules revisits of each URL, set for the Run or for one of its Labels: `never` for pages read once, `every` for a fixed interval, `adaptive` (the default for pages: initial 1 day, min 1 hour, max 30 days, both rates 0.5) for multiplicative adjustment, or `estimated` (Cho and Garcia-Molina's estimator targeting `target_freshness`). Accepted on a batch crawl, where `config explain` marks it inactive (`yields_to` `crawl.continuous`).",
+        "description": "How a Continuous crawl schedules revisits of each URL, set for the Run or for one of its Labels: `never` for pages read once, `every` for a fixed interval, `adaptive` (the default for pages: initial 1 day, min 1 hour, max 30 days, both rates 0.5) for multiplicative adjustment, or `estimated` (Cho and Garcia-Molina's estimator targeting `target_freshness`). Accepted on a batch crawl, where `config explain` marks it inactive (`yields_to` `crawl.continuous.enabled`).",
         "fixed_for_run": false,
         "name": "revisit.policy",
         "product": "foxhound",
@@ -43163,6 +43163,13 @@
       },
       {
         "arrived_in": "0.1",
+        "description": "A Continuous crawl has no Sink configured, so committed Records remain in its run file and the file will keep growing.",
+        "name": "continuous_no_sink",
+        "product": "foxhound",
+        "type": "run_warning_code"
+      },
+      {
+        "arrived_in": "0.1",
         "description": "The host throttled the engine's CPU.",
         "name": "cpu_throttled",
         "product": "collie",
@@ -43405,6 +43412,13 @@
         "name": "ip_block",
         "product": "collie",
         "type": "block_cause"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "A sitemap file of at least 10 entries carried the same `<lastmod>` on at least 90 % of its entries, so its dates were ignored as generated at build time.",
+        "name": "lastmod_generated",
+        "product": "foxhound",
+        "type": "run_warning_code"
       },
       {
         "arrived_in": "0.1",
@@ -43695,6 +43709,20 @@
       },
       {
         "arrived_in": "0.1",
+        "description": "A Continuous crawl revisited a URL last served by a browser tier using `signature` instead of the configured `revisit.change_check`.",
+        "name": "revisit_browser_signature",
+        "product": "foxhound",
+        "type": "run_warning_code"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "A domain in a Continuous crawl fell behind its revisit schedule because Politeness limits hold its requests.",
+        "name": "revisit_domain_behind",
+        "product": "foxhound",
+        "type": "run_warning_code"
+      },
+      {
+        "arrived_in": "0.1",
         "description": "Runs, Run reports, `recipe_start`, `catalog_run_start`, `schedule_*`, `usage_*`, and Run index reads, with no page tools.",
         "name": "run",
         "product": "collie",
@@ -43951,6 +43979,34 @@
         "name": "wall_refetch_stopped",
         "product": "collie",
         "type": "needs_you_kind"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "A WebSub push delivery arrived with an invalid `X-Hub-Signature` and was ignored.",
+        "name": "websub_bad_signature",
+        "product": "foxhound",
+        "type": "run_warning_code"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "A verified WebSub lease expired before renewal was verified, restoring normal syndication polling.",
+        "name": "websub_lease_lapsed",
+        "product": "foxhound",
+        "type": "run_warning_code"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "`crawl.syndication.websub.mode: auto` started without `http_listener.public_url`, so WebSub subscriptions are disabled and syndication feeds poll normally.",
+        "name": "websub_listener_unavailable",
+        "product": "foxhound",
+        "type": "run_warning_code"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "A syndication feed advertised a WebSub hub on a private address, which was refused.",
+        "name": "websub_private_hub",
+        "product": "foxhound",
+        "type": "run_warning_code"
       }
     ]
   },

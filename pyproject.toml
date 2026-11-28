@@ -25,6 +25,7 @@ dev = [
   "goodfetch-collie",
   "goodfetch-collie-client",
   "goodfetch-foxhound",
+  "goodfetch-mcp-conformance",
   "goodfetch-test-support",
   "griffelib==2.4.1",
   "hypothesis>=6.170.15",
@@ -68,6 +69,7 @@ default-groups = ["dev", "langchain"]
 [tool.uv.workspace]
 members = [
   "adapters/collie/langchain",
+  "conformance/mcp/python",
   "sdks/python/collie",
   "sdks/python/collie-client",
   # The library Collie's tests use (story 11-180), a member so that uv
@@ -83,6 +85,7 @@ goodfetch-collie = { workspace = true }
 goodfetch-collie-client = { workspace = true }
 goodfetch-collie-langchain = { workspace = true }
 goodfetch-foxhound = { workspace = true }
+goodfetch-mcp-conformance = { workspace = true }
 goodfetch-test-support = { workspace = true }
 
 [tool.pytest]

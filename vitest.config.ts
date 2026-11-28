@@ -74,7 +74,17 @@ const orderSeed =
 const journeyTags = readdirSync(join(import.meta.dirname, "journeys"))
   .filter((name) => /^J-\d{3,9}\.toml$/.test(name))
   .map((name) => ({ name: name.slice(0, -".toml".length) }));
-const surfaceTags = [{ name: "sdk-typescript" }];
+const surfaceTags = [
+  { name: "sdk-typescript" },
+  { name: "adapter-ai-sdk" },
+  { name: "adapter-mastra" },
+  { name: "adapter-langchain" },
+  { name: "integration-n8n" },
+  { name: "integration-zapier" },
+  { name: "integration-pipedream" },
+  { name: "integration-activepieces" },
+  { name: "integration-power-automate" },
+];
 // A test declares a Feature with a tag of its ID (ADR 0072), one per Feature
 // of the inventory, validated against its schema. Vitest takes the IDs as
 // they are: its tag names accept `:` and `.` (checked on Vitest 5.0.5).

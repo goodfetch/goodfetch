@@ -4,16 +4,19 @@
 //! variants, and different flags intersect; an excluded variant is never
 //! chosen. A retired Journey has no variant to choose.
 //!
-//! Each surface's runner (ADR 0063) gets one filter that matches exactly the
-//! chosen variants, as its tests carry them (see `listings`):
-//! - nextest (`cli`, `foxhound-cli`, `sdk-rust`, `http-listener`): a
-//!   filterset on test paths, `test(/(^|::)journeys::j001::cli$/) | …`;
-//! - Vitest (`sdk-typescript`): a tag filter, `(J-003 && sdk-typescript) || …`;
-//! - pytest (`sdk-python`): `-m` on the `journey` marker's keywords.
+//! Each surface's runner (ADRs 0063 and 0070) gets one filter that matches
+//! exactly the chosen variants, as its tests carry them (see `listings`):
+//! - nextest (`cli`, `foxhound-cli`, `sdk-rust`, `http-listener`, `mcp-stdio`,
+//!   `mcp-http`, `skills`): a filterset on test paths,
+//!   `test(/(^|::)journeys::j001::cli$/) | …`;
+//! - Vitest (`sdk-typescript`, TypeScript `adapter-*`, TypeScript
+//!   `integration-*`): a tag filter, `(J-003 && sdk-typescript) || …`;
+//! - pytest (`sdk-python`, Python `adapter-langchain-python` /
+//!   `adapter-llamaindex`, `integration-airbyte`): `-m` on the `journey`
+//!   marker's keywords.
 //!
-//! The runners of `mcp-*`, `skills`, `adapter-*` and `integration-*` are
-//! their own tickets' choice, so their variants are named on stderr and left
-//! out until then.
+//! `integration-make` runs only in Make's cloud and has no automated variant
+//! (ADR 0070), so it is reported as skipped.
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::journey::{FOXHOUND_CLI, JourneyId, Milestone};
@@ -59,12 +62,20 @@ pub(super) fn chosen<'a>(variants: Vec<Variant<'a>>, choice: &Choice) -> Vec<Var
         .collect()
 }
 
-/// The runner that runs a surface's variants, when one is chosen yet.
+/// The runner that runs a surface's variants (ADRs 0063 and 0070, #1549).
 fn runner(surface: &str) -> Option<Runner> {
     match surface {
-        "cli" | FOXHOUND_CLI | "sdk-rust" | "http-listener" => Some(Runner::Nextest),
+        "cli" | FOXHOUND_CLI | "sdk-rust" | "http-listener" | "mcp-stdio" | "mcp-http"
+        | "skills" => Some(Runner::Nextest),
         "sdk-typescript" => Some(Runner::Vitest),
-        "sdk-python" => Some(Runner::Pytest),
+        "sdk-python"
+        | "adapter-langchain-python"
+        | "adapter-llamaindex"
+        | "integration-airbyte" => Some(Runner::Pytest),
+        "integration-make" => None,
+        other if other.starts_with("adapter-") || other.starts_with("integration-") => {
+            Some(Runner::Vitest)
+        }
         _ => None,
     }
 }
@@ -128,4 +139,27 @@ fn pytest(variant: &Variant<'_>) -> String {
         "journey(id=\"{}\", surface=\"{}\")",
         variant.journey.id, variant.surface
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::runner;
+    use crate::runners::Runner;
+
+    #[test]
+    fn maps_mcp_skills_adapter_and_integration_surfaces_to_their_runners() {
+        let name = |surface| runner(surface).map(Runner::name);
+        assert_eq!(name("mcp-stdio"), Some("nextest"));
+        assert_eq!(name("mcp-http"), Some("nextest"));
+        assert_eq!(name("skills"), Some("nextest"));
+        assert_eq!(name("adapter-ai-sdk"), Some("vitest"));
+        assert_eq!(name("adapter-mastra"), Some("vitest"));
+        assert_eq!(name("adapter-langchain"), Some("vitest"));
+        assert_eq!(name("adapter-langchain-python"), Some("pytest"));
+        assert_eq!(name("adapter-llamaindex"), Some("pytest"));
+        assert_eq!(name("integration-n8n"), Some("vitest"));
+        assert_eq!(name("integration-zapier"), Some("vitest"));
+        assert_eq!(name("integration-airbyte"), Some("pytest"));
+        assert_eq!(name("integration-make"), None);
+    }
 }

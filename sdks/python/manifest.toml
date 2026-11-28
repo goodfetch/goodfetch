@@ -3716,10 +3716,6 @@ entries = ["download.save_as"]
 reason = "Issue 3288 adds `save_as` to a download kept with the Run."
 
 [[unreached]]
-entries = ["effect.open", "effect.close"]
-reason = "Issue 1287 adds `run.effect`, which declares an Effect through them."
-
-[[unreached]]
 entries = ["page.body"]
 reason = "A Client that cannot read a page body's file streams it through `page.body`; no member streams it yet (issue 1404)."
 
@@ -4326,3 +4322,117 @@ reason = "Each `$/log` event of the engine, at its level (`trace` at 5), with `t
 [[unreached]]
 entries = ["notification.subscribe", "notification.unsubscribe"]
 reason = "Offered on the HTTP listener and the CLI for Integration triggers, not as an SDK method (ADR 0027; issue 1403)."
+
+[[member]]
+package = "goodfetch_collie_client.run"
+receiver = "AsyncRun"
+member = "effect"
+entry = ["effect.open", "effect.close"]
+words = ["effect"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_collie_client.run"
+receiver = "Run"
+member = "effect"
+entry = ["effect.open", "effect.close"]
+words = ["effect"]
+form = "round_trip"
+
+[[member]]
+package = "goodfetch_collie_client.effect"
+receiver = "(module)"
+member = "Effect"
+entry = "none"
+reason = "Context passed to a declared Effect's body, carrying its key and deterministic idempotency key (ADR 0106)."
+words = ["effect"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie_client.effect"
+receiver = "(module)"
+member = "EffectDone"
+entry = "none"
+reason = "An Effect that ran now (`performed`) or answered from the `journal` (ADR 0106)."
+only = "Python dataclass arm of EffectResult (ADR 0106); TypeScript uses a discriminated union and Rust an enum."
+words = ["effect", "done"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie_client.effect"
+receiver = "(module)"
+member = "EffectReconciled"
+entry = "none"
+reason = "An Effect a person reconciled as 'it happened' (ADRs 0029, 0106)."
+only = "Python dataclass arm of EffectResult (ADR 0106); TypeScript uses a discriminated union and Rust an enum."
+words = ["effect", "reconciled"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie_client.effect"
+receiver = "(module)"
+member = "EffectResult"
+entry = "none"
+reason = "What a declared Effect answered: `EffectDone[T] | EffectReconciled | EffectSourceUnknown` (ADR 0106)."
+words = ["effect", "result"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie_client.effect"
+receiver = "(module)"
+member = "EffectSourceUnknown"
+entry = "none"
+reason = "A source a newer engine sent that this SDK does not know (ADRs 0079, 0106)."
+only = "Python dataclass arm of EffectResult (ADR 0106); TypeScript uses a discriminated union and Rust an enum."
+words = ["effect", "source", "unknown"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "(module)"
+member = "Effect"
+entry = "none"
+reason = "Context passed to a declared Effect's body (ADR 0106)."
+only = "A re-export, which Python lists where its package's `__all__` names it, and TypeScript and Rust in the package that declares it."
+words = ["effect"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "(module)"
+member = "EffectDone"
+entry = "none"
+reason = "An Effect that ran now or answered from the journal (ADR 0106)."
+only = "A re-export, which Python lists where its package's `__all__` names it, and TypeScript and Rust in the package that declares it."
+words = ["effect", "done"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "(module)"
+member = "EffectReconciled"
+entry = "none"
+reason = "An Effect a person reconciled as 'it happened' (ADR 0106)."
+only = "A re-export, which Python lists where its package's `__all__` names it, and TypeScript and Rust in the package that declares it."
+words = ["effect", "reconciled"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "(module)"
+member = "EffectResult"
+entry = "none"
+reason = "What a declared Effect answered (ADR 0106)."
+only = "A re-export, which Python lists where its package's `__all__` names it, and TypeScript and Rust in the package that declares it."
+words = ["effect", "result"]
+form = "type"
+
+[[member]]
+package = "goodfetch_collie"
+receiver = "(module)"
+member = "EffectSourceUnknown"
+entry = "none"
+reason = "A source a newer engine sent that this SDK does not know (ADR 0106)."
+only = "A re-export, which Python lists where its package's `__all__` names it, and TypeScript and Rust in the package that declares it."
+words = ["effect", "source", "unknown"]
+form = "type"

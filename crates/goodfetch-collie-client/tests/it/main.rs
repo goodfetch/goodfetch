@@ -20,6 +20,7 @@ mod complete_error_details;
 mod connection;
 #[cfg(unix)]
 mod daemon;
+mod effects;
 mod ending_a_run;
 mod errors_and_outcomes;
 mod events;

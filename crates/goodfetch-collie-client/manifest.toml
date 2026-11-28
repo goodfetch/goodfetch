@@ -3225,10 +3225,6 @@ entries = ["download.save_as"]
 reason = "Issue 3288 adds `save_as` to a download kept with the Run."
 
 [[unreached]]
-entries = ["effect.open", "effect.close"]
-reason = "Issue 1287 adds `run.effect`, which declares an Effect through them."
-
-[[unreached]]
 entries = ["page.body"]
 reason = "A Client that cannot read a page body's file streams it through `page.body`; no member streams it yet (issue 1404)."
 
@@ -3799,4 +3795,118 @@ receiver = "blocking::RunView"
 member = "save_recording"
 entry = "recording.save_as"
 words = ["save", "recording"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Run"
+member = "effect"
+entry = ["effect.open", "effect.close"]
+words = ["effect"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Run"
+member = "effect"
+entry = ["effect.open", "effect.close"]
+words = ["effect"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "(crate)"
+member = "Effect"
+entry = "none"
+reason = "Context passed to a declared Effect's body, carrying its key and deterministic idempotency key (ADR 0106)."
+words = ["effect"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Effect"
+member = "key"
+entry = "none"
+reason = "The Effect key the program chose (ADR 0106)."
+only = "TypeScript and Python expose key as a field; Rust exposes an accessor method."
+words = ["key"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Effect"
+member = "idempotency_key"
+entry = "none"
+reason = "The deterministic idempotency key for the Effect's body (ADR 0106)."
+only = "TypeScript and Python expose idempotencyKey/idempotency_key as a field; Rust exposes an accessor method."
+words = ["idempotency", "key"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "(crate)"
+member = "EffectResult"
+entry = "none"
+reason = "What a declared Effect answered: Performed, Journal, Reconciled, or Unknown (ADR 0106)."
+words = ["effect", "result"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "EffectResult"
+member = "output"
+entry = "none"
+reason = "Returns the body's output when Performed or Journal, or None when Reconciled or Unknown (ADR 0106)."
+only = "TypeScript and Python narrow EffectResult's union directly; Rust provides output() on the enum (ADR 0106)."
+words = ["output"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "(crate)"
+member = "DeclareEffect"
+entry = "none"
+reason = "The IntoFuture builder for `run.effect` (ADRs 0080, 0106)."
+only = "Rust's IntoFuture builder for run.effect; TypeScript and Python pass options directly."
+words = ["declare", "effect"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "DeclareEffect"
+member = "repeatable"
+entry = "none"
+reason = "Declares the Effect body safe to run again (ADR 0106)."
+only = "Rust's IntoFuture builder option for run.effect; TypeScript and Python take repeatable as an option."
+words = ["repeatable"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking"
+member = "DeclareEffect"
+entry = "none"
+reason = "The blocking builder for `blocking::Run::effect` (ADRs 0081, 0106)."
+only = "Rust's blocking builder for blocking::Run::effect."
+words = ["declare", "effect"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::DeclareEffect"
+member = "repeatable"
+entry = "none"
+reason = "Declares the Effect body safe to run again (ADR 0106)."
+only = "Rust's blocking builder option for blocking::Run::effect."
+words = ["repeatable"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::DeclareEffect"
+member = "send"
+entry = "none"
+reason = "Declares the Effect and blocks the calling thread until it settles (ADRs 0081, 0106)."
+only = "Rust's blocking builder terminal method (ADR 0081)."
+words = ["send"]
 form = "round_trip"

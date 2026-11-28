@@ -26,7 +26,7 @@
 
 [suite]
 name = "clients"
-version = "73"
+version = "74"
 
 [[capability]]
 name = "lifecycle"
@@ -1154,6 +1154,35 @@ covers = [
   "story:11-161",
   "story:11-162",
   "operation:recording.save_as",
+]
+surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
+modes = { sdk-rust = ["daemon"] }
+
+# Declared Effects (ADRs 0106 and 0112; issue 1287): `run.effect(key, body,
+# options)` runs the body once (`performed`), returns `journal` on restart
+# under the same Run ID without running the body, raises `effect_uncertain`
+# when a body fails after a send and stays uncertain until reconciled
+# (`reconciled`), re-runs `repeatable` bodies with the same `idempotencyKey`,
+# raises `effect_key_invalid`, `effect_key_reused` and `effect_output_invalid`,
+# and propagates a cancelled body's original error unchanged. Played by the
+# Scripted engine in TypeScript and Python (asyncio, Trio and sync), attached
+# and as a Daemon, and as the Daemon Rust's client crate reaches.
+[[capability]]
+name = "effects"
+
+[[capability.case]]
+id = "effects-declared-and-journalled"
+covers = [
+  "story:11-134",
+  "story:11-135",
+  "story:11-136",
+  "story:11-137",
+  "operation:effect.open",
+  "operation:effect.close",
+  "error:effect_key_invalid",
+  "error:effect_key_reused",
+  "error:effect_output_invalid",
+  "error:effect_uncertain",
 ]
 surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
 modes = { sdk-rust = ["daemon"] }

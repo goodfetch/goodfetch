@@ -23,6 +23,7 @@ use crate::answer::Answer;
 use crate::connection::BlockingRuntime;
 use crate::error::Error;
 use crate::field_values::FieldValues;
+pub use effect::DeclareEffect;
 pub use key_value_store::{KeyValueStore, KeyValueStoreView};
 pub use run_copies::{Checkpoint, RunTrace};
 pub use run_view::RunView;
@@ -30,6 +31,7 @@ pub use schedules::{CreatedSchedule, Schedules};
 pub use start::{HandlerlessStart, Start};
 pub use twins::{Locator, Page, Run, Schedule, Session, WebSocket};
 
+mod effect;
 mod key_value_store;
 mod run_copies;
 mod run_view;
@@ -849,6 +851,39 @@ impl Run {
     /// cancels its read in flight.
     pub fn progress(&self) -> EventIter<Answer<RunProgress>> {
         EventIter::new(self.inner.progress(), self.inner.host.runtime())
+    }
+
+    /// Undeclared calls run again whenever the code runs again (ADR 0003). Name
+    /// the Run with a fixed Run ID when declaring Effects so a restart finds
+    /// them in the Effect journal.
+    ///
+    /// Declares an Effect (ADR 0106): writes its entry in the Run's Effect
+    /// journal before its body starts and answers `perform` with the entry and
+    /// an `idempotency_key`, or the journal's answer, `journal` with the output
+    /// an earlier attempt or start returned or `reconciled` after a person's
+    /// "it happened", when the body must not run. An uncertain Effect raises
+    /// `effect_uncertain`; a key declared again in one attempt while its body
+    /// runs or after its answer raises `effect_key_reused`; across attempts of
+    /// one namespace, the call waits until a body still running under its key
+    /// is judged. Called by the SDKs' `run.effect` only.
+    ///
+    /// Records how an Effect's body ended (ADR 0106), judged by whether the
+    /// engine sent anything for it: a body that returned a value the Effect
+    /// journal keeps is `done` and never runs again; one that did not, with
+    /// nothing sent or repeatable, is `dropped`, and runs at its next
+    /// declaration; one that sent something and is not repeatable is
+    /// `uncertain` until a person reconciles it. A returned value larger than
+    /// `effect.output.max_size` with nothing sent raises
+    /// `effect_output_invalid`. Called by the SDKs' `run.effect` only.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn effect<F, T, E>(&self, key: impl Into<String>, body: F) -> DeclareEffect<'_, F, T, E>
+    where
+        F: FnOnce(crate::Effect) -> Result<T, E>,
+        T: Serialize + DeserializeOwned + Send + 'static,
+        E: From<Error> + Into<crate::BoxError> + 'static,
+    {
+        DeclareEffect::new(&self.inner, key.into(), body)
     }
 
     /// Leaving the scope or `close()` stops the Run with a Checkpoint.

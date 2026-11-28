@@ -19,6 +19,7 @@ use goodfetch_protocol::connection::{
     Form, INTERNAL, WaitedFor,
 };
 use goodfetch_protocol::daemon::DAEMON_UNREACHABLE;
+use goodfetch_protocol::effect::{EFFECT_OUTPUT_INVALID, EFFECT_UNCERTAIN};
 use goodfetch_protocol::entries;
 use goodfetch_protocol::error_code::{ErrorCode, ErrorDetails};
 use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject, META, ProtocolFailure};
@@ -26,6 +27,7 @@ use goodfetch_protocol::naming;
 use goodfetch_protocol::page::RESPONSE_NOT_JSON;
 use goodfetch_protocol::page::ai_work::{NOT_VERIFIED, NotVerifiedDetails};
 use goodfetch_protocol::page::events::BODY_UNAVAILABLE;
+use goodfetch_protocol::run::UncertainEffect;
 use goodfetch_protocol::settings::{
     RunOrigin, SETTING_INVALID, SETTING_UNKNOWN, SettingInvalidDetails, SettingLimit,
     SettingUnknownDetails, SettingsLayer,
@@ -701,6 +703,42 @@ impl Error {
             self = self.caused_by(cause);
         }
         self
+    }
+
+    /// An Effect's body did not return a value the Effect journal keeps after
+    /// something was sent, and is not repeatable (ADR 0106):
+    /// `effect_uncertain`, with `effect` as its details and `cause` as its
+    /// `source()`.
+    pub(crate) fn effect_uncertain(effect: &UncertainEffect, cause: Option<BoxError>) -> Self {
+        let message = format!(
+            "The Effect {:?} may or may not have happened ({}): it is never run again until a person reconciles it.",
+            effect.key.as_deref().unwrap_or_default(),
+            effect.reason
+        );
+        let error = Self::of(&EFFECT_UNCERTAIN, message).with_details(effect);
+        match cause {
+            Some(source) => error.caused_by(source),
+            None => error,
+        }
+    }
+
+    /// An Effect's body returned a value that is not JSON or is larger than
+    /// `effect.output.max_size` (ADR 0106): `effect_output_invalid`, naming
+    /// `key` and `problem` in its details.
+    pub(crate) fn effect_output_invalid(key: &str, problem: &str, size: Option<u64>) -> Self {
+        let mut details = Map::new();
+        details.insert("key".to_owned(), Value::String(key.to_owned()));
+        details.insert("problem".to_owned(), Value::String(problem.to_owned()));
+        if let Some(size) = size {
+            details.insert("size".to_owned(), Value::from(size));
+        }
+        Self::of(
+            &EFFECT_OUTPUT_INVALID,
+            format!(
+                "The body of the Effect {key:?} returned a value the Effect journal cannot keep: {problem}"
+            ),
+        )
+        .with_details(&Value::Object(details))
     }
 
     /// A failure the runtime raises itself, of the code `defined`, in ADR

@@ -121,6 +121,27 @@ fn an_operation_is_a_command_by_its_kind_and_reach(
     assert_eq!(offer(&operation), offered);
 }
 
+/// `effect.open` and `effect.close` are SDK-only (ADR 0106) and must never
+/// appear as CLI commands on Collie or Foxhound.
+/// Covers: story:11-137
+#[test]
+fn effect_open_and_close_never_appear_as_cli_commands() {
+    use goodfetch_protocol::effect::{EFFECT_CLOSE, EFFECT_OPEN};
+
+    assert!(offer(&EFFECT_OPEN).is_none());
+    assert!(offer(&EFFECT_CLOSE).is_none());
+    for product in [Product::Collie, Product::Foxhound] {
+        assert!(
+            asked(product, &["effect", "open"]).is_err(),
+            "`effect.open` leaked into {product:?} CLI commands"
+        );
+        assert!(
+            asked(product, &["effect", "close"]).is_err(),
+            "`effect.close` leaked into {product:?} CLI commands"
+        );
+    }
+}
+
 /// The command line of `product`'s executable, with no hand-written
 /// command, and the generated commands it carries.
 fn command_line(product: Product) -> (Command, Generated) {

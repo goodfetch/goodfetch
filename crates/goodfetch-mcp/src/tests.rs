@@ -1364,6 +1364,30 @@ fn every_profile_projection_is_a_snapshot_and_identical_in_foxhound() {
     });
 }
 
+/// `effect.open` and `effect.close` are SDK-only (ADR 0106) and must never
+/// appear on any MCP profile (including `code` mode).
+/// Covers: story:11-137
+#[test]
+fn effect_open_and_close_never_appear_on_any_mcp_profile() {
+    for product in [Product::Collie, Product::Foxhound] {
+        for profile_name in ProfileName::ALL {
+            let resolved = ResolvedProfile::for_product(product, profile_name);
+            for tool in resolved.list_tools() {
+                let projected = resolved
+                    .get(tool.name.as_ref())
+                    .expect("listed tool exists");
+                assert!(
+                    projected.operation != "effect.open" && projected.operation != "effect.close",
+                    "`{}` leaked into {:?} `{}` MCP profile",
+                    projected.operation,
+                    product,
+                    profile_name.as_str()
+                );
+            }
+        }
+    }
+}
+
 /// Covers: story:11-225, story:11-230, story:11-235
 #[test]
 fn no_kept_off_or_foxhound_operation_appears_and_classes_match_catalog() {

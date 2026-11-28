@@ -19,6 +19,7 @@ export type { PageSettings, RunSettings, SessionSettings, Settings } from "./gen
 export type { Logger } from "./logger.ts";
 export type { SecretRequest, SecretResolver } from "./secrets.ts";
 export { Run } from "./run.ts";
+export type { Effect, EffectOptions, EffectResult } from "./effect.ts";
 export {
   Checkpoint,
   RunTrace,
@@ -118,6 +119,7 @@ export type {
   StoppedBy,
   ThinNotification,
   TraceSaved,
+  UncertainEffect,
   UnreadField,
   UnreadReason,
   Verdict,

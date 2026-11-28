@@ -45,6 +45,13 @@ from goodfetch_collie_client.ai_work import (
 )
 from goodfetch_collie_client.connection import EngineFallback, EngineInfo
 from goodfetch_collie_client.connection_type import AsyncConnection, Connection
+from goodfetch_collie_client.effect import (
+    Effect,
+    EffectDone,
+    EffectReconciled,
+    EffectResult,
+    EffectSourceUnknown,
+)
 from goodfetch_collie_client.engine_choice import EngineChoice, RemoteDaemon
 from goodfetch_collie_client.generated.errors import (
     AddressFamilyUnavailableError,
@@ -319,9 +326,14 @@ __all__ = [
     "DetachUnsupportedError",
     "DialogAlreadyHandledError",
     "EdgeHandlersUnsupportedError",
+    "Effect",
+    "EffectDone",
     "EffectKeyInvalidError",
     "EffectKeyReusedError",
     "EffectOutputInvalidError",
+    "EffectReconciled",
+    "EffectResult",
+    "EffectSourceUnknown",
     "EffectUncertainError",
     "EgressRefusedError",
     "Ended",

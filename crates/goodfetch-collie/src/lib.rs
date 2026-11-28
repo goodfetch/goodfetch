@@ -65,12 +65,12 @@ pub use composition::{composition, composition_with};
 pub use engine_choice::{EngineChoice, EngineFallback, EngineInfo, EngineKind, RemoteDaemon};
 pub use goodfetch_collie_client::{
     AiWorkResult, Answer, BoxError, Call, Checkpoint, CheckpointSaved, Connection, CreatedSchedule,
-    Ended, Error, ErrorCode, ErrorDetails, EventStream, Exchange, FieldValues, HandlerlessStart,
-    KeyValueStore, KeyValueStoreView, Limits, Locator, Money, MoneyError, Page, PartialOutput,
-    Query, RawCall, RecordingSaved, Response, Run, RunTrace, RunView, SaveFile, Schedule,
-    Schedules, Schema, SchemaError, SecretRequest, Session, Start, StoredBytes, TraceSaved,
-    UsageKind, VerifyWebhookOptions, events, schemars, settings, verify_webhook,
-    verify_webhook_with,
+    DeclareEffect, Effect, EffectResult, Ended, Error, ErrorCode, ErrorDetails, EventStream,
+    Exchange, FieldValues, HandlerlessStart, KeyValueStore, KeyValueStoreView, Limits, Locator,
+    Money, MoneyError, Page, PartialOutput, Query, RawCall, RecordingSaved, Response, Run,
+    RunTrace, RunView, SaveFile, Schedule, Schedules, Schema, SchemaError, SecretRequest, Session,
+    Start, StoredBytes, TraceSaved, UsageKind, VerifyWebhookOptions, events, schemars, settings,
+    verify_webhook, verify_webhook_with,
 };
 pub use goodfetch_protocol::notifications::{
     FullNotification, NotificationData, NotificationEvent, NotificationPayload, ThinNotification,
@@ -84,7 +84,7 @@ pub use goodfetch_protocol::page::read::{
 };
 pub use goodfetch_protocol::run::{
     AxisReason, CatalogTarget, Recording, RecordingMode, RunId, RunReport, StartedAs, StopReason,
-    Tags, Verdict,
+    Tags, UncertainEffect, Verdict,
 };
 pub use goodfetch_protocol::schedule::{
     CronTrigger, EveryTrigger, PreviewOccurrence, RecipeTarget, RunTarget,

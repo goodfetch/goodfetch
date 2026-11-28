@@ -9,9 +9,9 @@ use goodfetch_protocol::run::{CatalogTarget, RunId};
 use goodfetch_protocol::settings::{ConfigExplainParams, SettingsExplanation};
 
 pub use goodfetch_collie_client::blocking::{
-    Call, Checkpoint, Connection, CreatedSchedule, EventIter, Exchange, HandlerlessStart,
-    KeyValueStore, KeyValueStoreView, Locator, Page, Query, RawCall, Response, Run, RunTrace,
-    RunView, SaveFile, Schedule, Schedules, Session, Start,
+    Call, Checkpoint, Connection, CreatedSchedule, DeclareEffect, EventIter, Exchange,
+    HandlerlessStart, KeyValueStore, KeyValueStoreView, Locator, Page, Query, RawCall, Response,
+    Run, RunTrace, RunView, SaveFile, Schedule, Schedules, Session, Start,
 };
 
 use crate::linked::{Composed, ConnectOptions, ProductConnection};

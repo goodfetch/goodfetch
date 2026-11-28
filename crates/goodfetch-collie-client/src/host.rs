@@ -83,6 +83,12 @@ impl<Id> Host<Id> {
         self.run.wait(future)
     }
 
+    /// Sends `method` with `params` without waiting for its reply, for
+    /// best-effort cleanup on drop (such as a cancelled Effect's `cut_short`).
+    pub(crate) fn send_and_forget(&self, method: &'static str, params: &impl Serialize) {
+        self.run.connection.send_and_forget(method, params);
+    }
+
     /// Saves a file from `method` with `params` to `path`.
     pub(crate) fn save_file<T>(
         &self,

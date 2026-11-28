@@ -3704,10 +3704,6 @@ entries = ["download.save_as"]
 reason = "Issue 3288 adds `saveAs` to a download kept with the Run."
 
 [[unreached]]
-entries = ["effect.open", "effect.close"]
-reason = "Issue 1287 adds `run.effect`, which declares an Effect through them."
-
-[[unreached]]
 entries = ["page.body"]
 reason = "A Client that cannot read a page body's file streams it through `page.body`; no member streams it yet (issue 1404)."
 
@@ -4123,3 +4119,39 @@ member = "saveRecording"
 entry = "recording.save_as"
 words = ["save", "recording"]
 form = "round_trip"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "Run"
+member = "effect"
+entry = ["effect.open", "effect.close"]
+words = ["effect"]
+form = "round_trip"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "(module)"
+member = "Effect"
+entry = "none"
+reason = "Context passed to a declared Effect's body, carrying its key and deterministic idempotency key (ADR 0106)."
+words = ["effect"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "(module)"
+member = "EffectOptions"
+entry = "none"
+reason = "Options for `run.effect(key, body, options)` (ADR 0106)."
+only = "TypeScript options object for run.effect; Python uses a keyword parameter and Rust a builder."
+words = ["effect", "options"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-client"
+receiver = "(module)"
+member = "EffectResult"
+entry = "none"
+reason = "What a declared Effect answered, narrowed on `source`: performed, journal, reconciled, or unknown (ADR 0106)."
+words = ["effect", "result"]
+form = "type"

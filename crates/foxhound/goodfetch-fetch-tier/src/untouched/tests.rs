@@ -138,7 +138,8 @@ fn one_tree_reads_what_each_reader_read_of_its_own_parse(#[case] html: &str) {
         ),
         judge(check, URL, html, &headers, &alone)
     );
-    let canonical = crate::canonical::canonical(html, &[], &url, &url, &alone);
+    let canonical =
+        crate::canonical::canonical(html, &crate::headers::Headers::new(), &url, &url, &alone);
     assert_eq!(read.signed(), Some(([7; 32], canonical.as_ref())));
 }
 

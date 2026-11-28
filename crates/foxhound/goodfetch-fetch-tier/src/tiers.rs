@@ -209,7 +209,7 @@ struct Pages {
     open: BTreeMap<PageId, Arc<ServedPage>>,
     /// The `Link` header fields of each open page that had any, where
     /// its `rel=canonical` may be.
-    links: BTreeMap<PageId, Vec<(String, String)>>,
+    links: BTreeMap<PageId, crate::headers::Headers>,
     /// The AI-use signals each open page's response carried.
     use_signals: BTreeMap<PageId, UseSignals>,
     /// The encoding each open page's document was decoded in.
@@ -391,7 +391,7 @@ struct Opened {
     /// guess could read the document, its text then read as UTF-8 and
     /// never served.
     read: Option<Read>,
-    links: Vec<(String, String)>,
+    links: crate::headers::Headers,
     use_signals: UseSignals,
     /// What the readers of the untouched page read of a crawl request's
     /// own document; nothing of a handler's own navigation's.
@@ -479,11 +479,7 @@ impl Decoding {
         (forced, readers, passed): (Option<&'static Encoding>, &UntouchedReaders, Option<Passed>),
     ) -> Self {
         let url = fetched.url.as_str();
-        let header = fetched
-            .headers
-            .iter()
-            .find(|(name, _)| name == "content-type")
-            .map(|(_, value)| value.as_str());
+        let header = fetched.headers.get("content-type");
         let (essence, charset) = typed(header, &fetched.body, fetched.url.path());
         let not_document = (!is_document(&essence)).then_some(essence.clone());
         // The fetch read the text of a document its `Content-Type` typed as
@@ -674,9 +670,8 @@ impl Decoded {
         });
         let links = fetched
             .headers
-            .iter()
-            .filter(|(name, _)| name == "link")
-            .cloned()
+            .all("link")
+            .map(|value| ("link", value))
             .collect();
         Opened {
             document: Arc::new(ServedDocument {
@@ -1615,18 +1610,15 @@ impl FetchTiers {
         }
         // The document is the one its scripts left, serialized as UTF-8:
         // Lightpanda decoded what the site sent.
-        let mut headers: Vec<(String, String)> = rendered
+        let mut headers: crate::headers::Headers = rendered
             .headers
             .into_iter()
-            .filter(|(name, _)| name != "content-type")
+            .filter(|(name, _)| !name.eq_ignore_ascii_case("content-type"))
             .collect();
         if is_document(&essence) {
-            headers.push((
-                "content-type".to_owned(),
-                format!("{essence}; charset=utf-8"),
-            ));
+            headers.push("content-type", format!("{essence}; charset=utf-8"));
         } else if let Some(header) = header {
-            headers.push(("content-type".to_owned(), header));
+            headers.push("content-type", header);
         }
         let fetched = crate::driver::Fetched {
             url: rendered.url,
@@ -3163,9 +3155,8 @@ impl HttpTier {
                 .then(|| {
                     fetched
                         .headers
-                        .iter()
-                        .find(|(name, _)| name == "location")
-                        .and_then(|(_, to)| url.join(to).ok())
+                        .get("location")
+                        .and_then(|to| url.join(to).ok())
                 })
                 .flatten();
             match next {
@@ -3483,9 +3474,11 @@ async fn fetch_secret_hop(
     own: OwnDocument<'_>,
 ) -> Result<Fetched, FetchFailure> {
     placeholders.admit(hop.url.as_str())?;
+    let mut pairs: Vec<(String, String)> = std::mem::take(&mut hop.headers).into_iter().collect();
     placeholders
-        .apply_to_headers(hop.url.as_str(), &mut hop.headers)
+        .apply_to_headers(hop.url.as_str(), &mut pairs)
         .await?;
+    hop.headers = pairs.into_iter().collect();
     fetch_accepting(transport, hop, bounds, clock, Some(own)).await
 }
 

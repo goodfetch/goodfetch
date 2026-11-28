@@ -68,8 +68,8 @@ impl Transport for BrowserFetch {
                 headers: hop
                     .headers
                     .iter()
-                    .filter(|(name, _)| !name.eq_ignore_ascii_case("accept-encoding"))
-                    .cloned()
+                    .filter(|(name, _)| *name != "accept-encoding")
+                    .map(|(name, value)| (name.to_owned(), value.to_owned()))
                     .collect(),
                 body: hop.body.clone(),
             };
@@ -86,7 +86,7 @@ impl Transport for BrowserFetch {
                 .map_err(|error| TransportFailure::Browser(BrowserFailure(error)))?;
             Ok(Sent {
                 status: fetched.status,
-                headers: fetched.headers,
+                headers: fetched.headers.into_iter().collect(),
                 body: Box::new(Handed(Some(fetched.body))),
                 reused: false,
                 decoded: true,

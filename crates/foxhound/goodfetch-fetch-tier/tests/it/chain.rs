@@ -324,9 +324,8 @@ fn each_hops_latency_is_told_to_the_gate_once_its_answer_arrived() {
     let held = Duration::from_millis(
         fetched
             .headers
-            .iter()
-            .find(|(name, _)| name == "server-timing")
-            .and_then(|(_, value)| value.strip_prefix("hold;dur=")?.parse().ok())
+            .get("server-timing")
+            .and_then(|value| value.strip_prefix("hold;dur=")?.parse().ok())
             .expect("a Server-Timing hold"),
     );
     let answered = gate.answered.lock().unwrap().clone();
@@ -355,10 +354,9 @@ fn the_site_gets_each_redirects_method_and_body_as_fetch_sends_them(
     let mut first = hop(&proving_ground, path);
     first.method = http::Method::from_bytes(method.as_bytes()).unwrap();
     first.body = Some(Bytes::from_static(b"q=1"));
-    first.headers.push((
-        "content-type".to_owned(),
-        "application/x-www-form-urlencoded".to_owned(),
-    ));
+    first
+        .headers
+        .push("content-type", "application/x-www-form-urlencoded");
 
     let fetched = followed(&transport, first, &defaults(), &Recording::default()).unwrap();
 
@@ -391,9 +389,7 @@ fn authorization_is_absent_once_the_chain_reaches_another_origin(
     let transport = reqwest(&proving_ground, None);
     let port = proving_ground.address().port();
     let mut first = Hop::get(Url::parse(&format!("https://{HOST}:{port}{path}")).unwrap());
-    first
-        .headers
-        .push(("authorization".to_owned(), "Bearer test-token".to_owned()));
+    first.headers.push("authorization", "Bearer test-token");
 
     let fetched = followed(&transport, first, &defaults(), &Recording::default()).unwrap();
 

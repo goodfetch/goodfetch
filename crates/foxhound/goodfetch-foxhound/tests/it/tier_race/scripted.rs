@@ -325,13 +325,12 @@ impl Transport for Plain {
             tokio::time::sleep(after).await;
             Ok(Sent {
                 status,
-                headers: vec![
-                    (
-                        "content-type".to_owned(),
-                        "text/html; charset=utf-8".to_owned(),
-                    ),
-                    ("content-length".to_owned(), html.len().to_string()),
-                ],
+                headers: [
+                    ("content-type", "text/html; charset=utf-8".to_owned()),
+                    ("content-length", html.len().to_string()),
+                ]
+                .into_iter()
+                .collect(),
                 body: Box::new(Whole::new(html)),
                 reused: false,
                 decoded: false,

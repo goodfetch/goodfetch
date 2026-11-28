@@ -97,6 +97,8 @@ impl Purpose {
     }
 }
 
+use crate::headers::Headers;
+
 /// The AI-use signals of one response: its headers and, read with
 /// [`UseSignals::with_markup_read`], its document's markup.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -115,14 +117,14 @@ pub struct UseSignals {
 
 impl UseSignals {
     /// The signals `headers` carry; a value it cannot read says nothing.
-    pub fn of(headers: &[(String, String)]) -> Self {
+    pub fn of(headers: &Headers) -> Self {
         let mut signals = Self::default();
         for (name, value) in headers {
-            if name.eq_ignore_ascii_case("tdm-reservation") {
+            if name == "tdm-reservation" {
                 if value.trim() == "1" {
                     signals.reserved = Some("TDMRep's `tdm-reservation: 1` header");
                 }
-            } else if name.eq_ignore_ascii_case("content-usage") {
+            } else if name == "content-usage" {
                 signals.usage.extend(value.split(',').filter_map(|member| {
                     let (category, preference) = member.split_once('=')?;
                     let allowed = match preference.trim() {
@@ -132,7 +134,7 @@ impl UseSignals {
                     };
                     Some((category.trim().to_ascii_lowercase(), allowed))
                 }));
-            } else if name.eq_ignore_ascii_case("link") && signals.license_header.is_none() {
+            } else if name == "link" && signals.license_header.is_none() {
                 signals.license_header = rsl_link(value).map(str::to_owned);
             }
         }

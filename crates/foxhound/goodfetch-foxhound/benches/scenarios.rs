@@ -238,18 +238,17 @@ fn frontier_page(path: &str) -> Option<Page> {
 
 /// The page [`BESIDE_HOST`] answers every path with.
 fn beside_page() -> Sent {
-    let headers = vec![
-        (
-            "content-type".to_owned(),
-            "text/html; charset=utf-8".to_owned(),
-        ),
-        ("content-length".to_owned(), BESIDE_PAGE.len().to_string()),
-    ];
+    let headers: goodfetch_fetch_tier::Headers = [
+        ("content-type", "text/html; charset=utf-8".to_owned()),
+        ("content-length", BESIDE_PAGE.len().to_string()),
+    ]
+    .into_iter()
+    .collect();
     plain(200, headers, BESIDE_PAGE.to_owned())
 }
 
 /// One answer of no paragraphs: a redirect, or a sitemap.
-fn plain(status: u16, headers: Vec<(String, String)>, body: String) -> Sent {
+fn plain(status: u16, headers: goodfetch_fetch_tier::Headers, body: String) -> Sent {
     Sent {
         status,
         headers,
@@ -289,13 +288,12 @@ fn sent_page(page: Option<Page>, sent: Arc<AtomicU64>) -> Sent {
     match page {
         Some(page) => Sent {
             status: 200,
-            headers: vec![
-                (
-                    "content-type".to_owned(),
-                    "text/html; charset=utf-8".to_owned(),
-                ),
-                ("content-length".to_owned(), page.len().to_string()),
-            ],
+            headers: [
+                ("content-type", "text/html; charset=utf-8".to_owned()),
+                ("content-length", page.len().to_string()),
+            ]
+            .into_iter()
+            .collect(),
             body: Box::new(Chunks {
                 head: Some(Bytes::from(page.head)),
                 left: page.paragraphs * PARAGRAPH,
@@ -312,7 +310,7 @@ fn sent_page(page: Option<Page>, sent: Arc<AtomicU64>) -> Sent {
         // robots.txt and anything else: no such page.
         None => Sent {
             status: 404,
-            headers: vec![("content-length".to_owned(), "0".to_owned())],
+            headers: [("content-length", "0")].into_iter().collect(),
             body: Box::new(Chunks {
                 head: None,
                 left: 0,
@@ -334,10 +332,12 @@ impl Transport for Site {
         let path = hop.url.path();
         self.requests.fetch_add(1, Ordering::Relaxed);
         if self.robots_txt && path == "/robots.txt" {
-            let headers = vec![
-                ("content-type".to_owned(), "text/plain".to_owned()),
-                ("content-length".to_owned(), ROBOTS_TXT.len().to_string()),
-            ];
+            let headers: goodfetch_fetch_tier::Headers = [
+                ("content-type", "text/plain".to_owned()),
+                ("content-length", ROBOTS_TXT.len().to_string()),
+            ]
+            .into_iter()
+            .collect();
             return Box::pin(std::future::ready(Ok(plain(
                 200,
                 headers,
@@ -350,22 +350,23 @@ impl Transport for Site {
         }
         if let Some(to) = self.moved(path) {
             self.hops.fetch_add(1, Ordering::Relaxed);
-            let location = ("location".to_owned(), to.to_owned());
-            return Box::pin(std::future::ready(Ok(plain(
-                302,
-                vec![location, ("content-length".to_owned(), "0".to_owned())],
-                String::new(),
-            ))));
+            let headers: goodfetch_fetch_tier::Headers =
+                [("location", to), ("content-length", "0")]
+                    .into_iter()
+                    .collect();
+            return Box::pin(std::future::ready(Ok(plain(302, headers, String::new()))));
         }
         if self.frontier.is_some() && path == SITEMAP {
             self.sitemaps.fetch_add(1, Ordering::Relaxed);
             let body = format!(
                 "<?xml version=\"1.0\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"><url><loc>http://{HOST}{FROM_SITEMAP}</loc></url></urlset>"
             );
-            let headers = vec![
-                ("content-type".to_owned(), "application/xml".to_owned()),
-                ("content-length".to_owned(), body.len().to_string()),
-            ];
+            let headers: goodfetch_fetch_tier::Headers = [
+                ("content-type", "application/xml".to_owned()),
+                ("content-length", body.len().to_string()),
+            ]
+            .into_iter()
+            .collect();
             return Box::pin(std::future::ready(Ok(plain(200, headers, body))));
         }
         if path == "/page-0"
@@ -376,13 +377,12 @@ impl Transport for Site {
         {
             self.attempts.fetch_add(1, Ordering::Relaxed);
             let body = "Forbidden".to_owned();
-            let headers = vec![
-                (
-                    "content-type".to_owned(),
-                    "text/html; charset=utf-8".to_owned(),
-                ),
-                ("content-length".to_owned(), body.len().to_string()),
-            ];
+            let headers: goodfetch_fetch_tier::Headers = [
+                ("content-type", "text/html; charset=utf-8".to_owned()),
+                ("content-length", body.len().to_string()),
+            ]
+            .into_iter()
+            .collect();
             return Box::pin(std::future::ready(Ok(plain(403, headers, body))));
         }
         // [`body_bytes`] holds the site's own pages, not [`Frontier`]'s.

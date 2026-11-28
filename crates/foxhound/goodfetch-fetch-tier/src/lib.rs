@@ -34,6 +34,7 @@ mod document;
 mod driver;
 mod expected_page;
 mod gate;
+mod headers;
 mod hedging;
 mod http_profile;
 mod light_browser;
@@ -76,6 +77,7 @@ pub use goodfetch_page::BrowserRun;
 pub use goodfetch_page::page_value::DiscoveredByClicking;
 pub use goodfetch_page::page_value::{HeldPlace, PooledSession};
 pub use goodfetch_page::{OfferedProxyKind, offered_proxy_kinds};
+pub use headers::Headers;
 pub use http_profile::HttpProfile;
 pub use light_browser::{
     LIGHTPANDA, Prepared as LightBrowserBuild, pins as light_browser_pins,

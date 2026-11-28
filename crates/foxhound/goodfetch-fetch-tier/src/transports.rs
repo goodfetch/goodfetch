@@ -109,6 +109,7 @@ use url::Url;
 use crate::driver::{
     Body, CallFailure, Hop, Reuse, Sending, Sent, Transport, TransportFailure, judged,
 };
+use crate::headers::Headers;
 
 mod connect;
 mod impersonated;
@@ -612,10 +613,16 @@ impl Transport for Reqwest {
         self.proxy.as_ref().and_then(proxy_named)
     }
 
-    fn presents(&self, url: &Url) -> Vec<(String, String)> {
+    fn presents(&self, url: &Url) -> Headers {
         self.document_request
             .as_ref()
-            .map(|request| request.headers(url).to_vec())
+            .map(|request| {
+                request
+                    .headers(url)
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str()))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 

@@ -137,7 +137,7 @@ pub(super) async fn navigate(
         .judge_document(&DocumentResponse {
             url: fetched.url.as_str(),
             status: fetched.status,
-            headers: &fetched.headers,
+            headers: fetched.headers.as_pairs(),
             body: &fetched.body,
         })
         .await
@@ -217,10 +217,9 @@ fn blank(
     let empty = Fetched {
         url: url.clone(),
         status: 200,
-        headers: vec![(
-            "content-type".to_owned(),
-            "text/html; charset=utf-8".to_owned(),
-        )],
+        headers: [("content-type", "text/html; charset=utf-8")]
+            .into_iter()
+            .collect(),
         body: Bytes::new(),
         unaccepted: None,
         certificate_exception: None,

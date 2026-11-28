@@ -482,7 +482,7 @@ async fn next_hop<R: Reading>(
     if following.handled.contains(&fetched.status) || fetched.unaccepted.is_some() {
         return Ok(Step::End(None));
     }
-    let location = header(&fetched.headers, "location");
+    let location = fetched.headers.get("location");
     match redirects::next(hop, fetched.status, location) {
         Next::Follow(next) => return Ok(Step::Next(next)),
         Next::NotOk(reason) => return Err(Stop::failed(not_ok(fetched, &reason))),
@@ -491,15 +491,18 @@ async fn next_hop<R: Reading>(
     if !following.refresh {
         return Ok(Step::End(None));
     }
-    let html = header(&fetched.headers, "content-type").is_none_or(|content_type| {
-        let essence = content_type
-            .split(';')
-            .next()
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        essence == "text/html" || essence == "application/xhtml+xml"
-    });
+    let html = fetched
+        .headers
+        .get("content-type")
+        .is_none_or(|content_type| {
+            let essence = content_type
+                .split(';')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            essence == "text/html" || essence == "application/xhtml+xml"
+        });
     let max_delay = following.refresh_max_delay;
     let refresh = match refresh::in_header(&fetched.url, &fetched.headers) {
         Some(refresh) => refresh,
@@ -551,14 +554,6 @@ fn follows(refresh: &Refresh, max_delay: Option<Duration>, url: &Url) -> bool {
     within && fetchable && !refresh.reloads(url)
 }
 
-/// The value of the header `name` (lower-cased) among `headers`, if any.
-fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
-    headers
-        .iter()
-        .find(|(header, _)| header == name)
-        .map(|(_, value)| value.as_str())
-}
-
 /// What a redirect's `Retry-After` asks of its next hop.
 enum Asked<'f> {
     /// No wait: none was sent, it asks for none, or the crawl waits for
@@ -583,13 +578,13 @@ fn retry_after<'f>(
     clock: &Clock,
 ) -> Result<Asked<'f>, Stop> {
     let (Some(value), Some(bound)) = (
-        header(&fetched.headers, "retry-after"),
+        fetched.headers.get("retry-after"),
         following.retry_after_max,
     ) else {
         return Ok(Asked::Nothing);
     };
     let now = clock.wall();
-    let until = match retry_after::read(value, header(&fetched.headers, "date"), now) {
+    let until = match retry_after::read(value, fetched.headers.get("date"), now) {
         RetryAfter::Until(until) => until,
         RetryAfter::NoWait => return Ok(Asked::Nothing),
         RetryAfter::Unparsable => return Ok(Asked::Unparsable(value)),

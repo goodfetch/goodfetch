@@ -56,6 +56,7 @@ use url::{Host, Url};
 use crate::charset::Streamed;
 use crate::content_types::{Accepts, declared, typed};
 use crate::decoding;
+use crate::headers::Headers;
 use crate::sniffing::MAX_BYTES_TO_SNIFF;
 use crate::untouched::{Passed, UntouchedReaders};
 
@@ -75,7 +76,7 @@ pub struct Hop {
     /// Its method.
     pub method: http::Method,
     /// Its headers, in order.
-    pub headers: Vec<(String, String)>,
+    pub headers: Headers,
     /// Its body, if any.
     pub body: Option<Bytes>,
     /// Whether it only reads, so a site that may have seen it is sent it
@@ -91,7 +92,7 @@ impl Hop {
         Self {
             url,
             method: http::Method::GET,
-            headers: Vec::new(),
+            headers: Headers::new(),
             body: None,
             read: true,
         }
@@ -130,7 +131,7 @@ pub struct Sent {
     /// Its status.
     pub status: u16,
     /// Its headers, their names lower-cased, in order.
-    pub headers: Vec<(String, String)>,
+    pub headers: Headers,
     /// Its body, exactly as it arrives: no content coding decoded.
     pub body: Box<dyn Body>,
     /// Whether it came on an idle connection an earlier hop left, whose
@@ -198,9 +199,9 @@ pub trait Transport: Send + Sync {
     /// they leave in: a `standard` Session's own transport presents its
     /// browser's document request. None by default, for a transport whose
     /// client presents its own, as the browser does on browser-fetch.
-    fn presents(&self, url: &Url) -> Vec<(String, String)> {
+    fn presents(&self, url: &Url) -> Headers {
         let _ = url;
-        Vec::new()
+        Headers::new()
     }
 
     /// The proxy its hops leave through, when it has one: what a failure
@@ -364,13 +365,10 @@ impl std::fmt::Debug for BrowserFailure {
 /// #579): its answer's status and `Proxy-Status`, the proxy having
 /// forwarded the hop itself when `forwarded` (an `http:` URL sent to an
 /// HTTP proxy), so that only then can the field name the proxy's own error.
-pub fn met(status: u16, headers: &[(String, String)], forwarded: bool) -> Met<'_> {
+pub fn met(status: u16, headers: &Headers, forwarded: bool) -> Met<'_> {
     Met::Response {
         status,
-        proxy_status: headers
-            .iter()
-            .find(|(name, _)| name == "proxy-status")
-            .map(|(_, value)| value.as_str()),
+        proxy_status: headers.get("proxy-status"),
         forwarded,
     }
 }
@@ -513,7 +511,7 @@ pub struct Fetched {
     /// Its status.
     pub status: u16,
     /// Its headers, their names lower-cased, in order.
-    pub headers: Vec<(String, String)>,
+    pub headers: Headers,
     /// Its body, decoded as its `Content-Encoding` lists; empty when it
     /// was dropped for its type.
     pub body: Bytes,
@@ -689,39 +687,24 @@ pub(crate) async fn fetch_anew(
 /// hop's other headers, and the codings Chrome asks for when neither names
 /// any.
 fn asked(transport: &dyn Transport, hop: &Hop) -> Hop {
-    fn own<'a>(hop: &'a Hop, name: &'a str) -> impl Iterator<Item = &'a (String, String)> {
-        hop.headers
-            .iter()
-            .filter(move |(header, _)| header.eq_ignore_ascii_case(name))
-    }
     let presented = transport.presents(&hop.url);
-    let others: Vec<&(String, String)> = hop
-        .headers
-        .iter()
-        .filter(|(header, _)| {
-            !presented
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case(header))
-        })
-        .collect();
-    let mut headers: Vec<(String, String)> =
-        Vec::with_capacity(presented.len() + hop.headers.len() + 1);
-    for (name, value) in presented {
-        if own(hop, &name).next().is_none() {
-            headers.push((name, value));
-        } else if !headers
-            .iter()
-            .any(|(sent, _)| sent.eq_ignore_ascii_case(&name))
-        {
-            headers.extend(own(hop, &name).cloned());
+    let mut headers = Headers::with_capacity(presented.len() + hop.headers.len() + 1);
+    for (name, value) in &presented {
+        if !hop.headers.contains(name) {
+            headers.push(name, value);
+        } else if !headers.contains(name) {
+            for own_value in hop.headers.all(name) {
+                headers.push(name, own_value);
+            }
         }
     }
-    headers.extend(others.into_iter().cloned());
-    if !headers
-        .iter()
-        .any(|(name, _)| name.eq_ignore_ascii_case("accept-encoding"))
-    {
-        headers.push(("accept-encoding".to_owned(), ACCEPT_ENCODING.to_owned()));
+    for (name, value) in &hop.headers {
+        if !presented.contains(name) {
+            headers.push(name, value);
+        }
+    }
+    if !headers.contains("accept-encoding") {
+        headers.push("accept-encoding", ACCEPT_ENCODING);
     }
     Hop {
         headers,
@@ -768,13 +751,7 @@ async fn fetch_on(
             .await?
             .map_err(|failure| FetchFailure::of(failure, url, transport.proxy().as_ref()))?;
         // A type that names none counts as none, so the body is sniffed.
-        let declared = declared(
-            sent.headers
-                .iter()
-                .find(|(name, _)| name == "content-type")
-                .map(|(_, value)| value.as_str()),
-        )
-        .map(str::to_owned);
+        let declared = declared(sent.headers.get("content-type")).map(str::to_owned);
         // A type the head names is judged before any byte of the body is
         // read: the body is dropped unread, its connection with it.
         if let (Some(accepts), Some(declared)) = (accepts, &declared)
@@ -782,12 +759,11 @@ async fn fetch_on(
         {
             return Ok(unaccepted_fetched(hop.url.clone(), sent, refused));
         }
-        let codings: Vec<&str> = sent
-            .headers
-            .iter()
-            .filter(|(name, _)| name == "content-encoding" && !sent.decoded)
-            .map(|(_, value)| value.as_str())
-            .collect();
+        let codings: Vec<&str> = if sent.decoded {
+            Vec::new()
+        } else {
+            sent.headers.all("content-encoding").collect()
+        };
         let expected = content_length(&sent.headers);
         let sniffed = match (accepts, &declared) {
             (Some(accepts), None) => Some(accepts),
@@ -943,11 +919,10 @@ async fn read_body(
 }
 
 /// The length an answer's `Content-Length` declares, if it declares one.
-fn content_length(headers: &[(String, String)]) -> Option<u64> {
+fn content_length(headers: &Headers) -> Option<u64> {
     headers
-        .iter()
-        .find(|(name, _)| name == "content-length")
-        .and_then(|(_, value)| value.trim().parse().ok())
+        .get("content-length")
+        .and_then(|value| value.trim().parse().ok())
 }
 
 /// `response_truncated` for the body of `url`, which broke off after

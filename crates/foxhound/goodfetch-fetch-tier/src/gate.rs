@@ -116,6 +116,7 @@ use crate::chain::{Gating, HopGate, Skip, Stop};
 use crate::content_types::ContentTypes;
 use crate::discovered_api::Capture;
 use crate::driver::{Hop, judged};
+use crate::headers::Headers;
 use crate::site_preferences::{
     self, AfterRobotsTxt, Reading, RefusedBy, Request, RobotsTxtCopies, SitePreferences,
 };
@@ -710,7 +711,12 @@ impl NavigationGate for Gate {
             if !of_run.site_preferences.honours_use_signals() {
                 return Ok(());
             }
-            let signals = UseSignals::of(response.headers);
+            let headers: Headers = response
+                .headers
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect();
+            let signals = UseSignals::of(&headers);
             let signals = match Url::parse(response.url) {
                 Ok(url) => {
                     // The markup's signals are ASCII: a document in another

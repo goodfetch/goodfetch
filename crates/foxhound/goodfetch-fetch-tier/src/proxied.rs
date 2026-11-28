@@ -33,6 +33,7 @@ use tokio::sync::OnceCell;
 use url::Url;
 
 use crate::driver::{Body, CallFailure, Hop, Reuse, Sending, Sent, Transport, TransportFailure};
+use crate::headers::Headers;
 use crate::transports::{LocalSource, Reqwest, TransportConfig};
 
 /// The proxies of a Run's Sessions on its HTTP tier, by Session, each
@@ -239,11 +240,7 @@ impl Transport for Proxied {
             let permit = opened.proxy.permit().await;
             match opened.transport.send(hop, reuse).await {
                 Ok(sent) => {
-                    let proxy_status = sent
-                        .headers
-                        .iter()
-                        .find(|(name, _)| name == "proxy-status")
-                        .map(|(_, value)| value.as_str());
+                    let proxy_status = sent.headers.get("proxy-status");
                     if let Some(error) = opened.proxy.answered(url, sent.status, proxy_status) {
                         if let Some(permit) = permit
                             && opened
@@ -281,7 +278,7 @@ impl Transport for Proxied {
         })
     }
 
-    fn presents(&self, url: &Url) -> Vec<(String, String)> {
+    fn presents(&self, url: &Url) -> Headers {
         // Its transport through the proxy presents what the direct one
         // does: its Sessions' browser's document request.
         self.direct.presents(url)

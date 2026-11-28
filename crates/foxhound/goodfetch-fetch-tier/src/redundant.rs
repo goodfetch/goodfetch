@@ -46,6 +46,7 @@ use crate::content_types::Accepts;
 use crate::driver::{
     FetchBounds, FetchFailure, Fetched, Hop, OwnDocument, Transport, fetch_accepting, fetch_anew,
 };
+use crate::headers::Headers;
 use crate::hedging::{Budget, Latencies, repeatable};
 
 /// Provenance's action for a response a request shared with an identical
@@ -115,7 +116,7 @@ struct Identity {
     session: SessionId,
     method: String,
     url: String,
-    headers: Vec<(String, String)>,
+    headers: Headers,
     body: Option<Bytes>,
     /// The types its handler takes: requests that take others never share
     /// an answer.
@@ -128,11 +129,7 @@ impl Identity {
             session: session.clone(),
             method: hop.method.as_str().to_owned(),
             url: hop.url.as_str().to_owned(),
-            headers: hop
-                .headers
-                .iter()
-                .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
-                .collect(),
+            headers: hop.headers.clone(),
             body: hop.body.clone(),
             accepts: accepts.cloned(),
         }

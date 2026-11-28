@@ -635,7 +635,7 @@ async fn sent(page: &ServedPage, params: &PageRequestParams) -> Result<Fetched, 
         gate.judge_document(&DocumentResponse {
             url: fetched.url.as_str(),
             status: fetched.status,
-            headers: &fetched.headers,
+            headers: fetched.headers.as_pairs(),
             body: &fetched.body,
         })
         .await
@@ -664,7 +664,7 @@ pub(super) fn leased(hand_over: &HandOver, operation: &str) -> Result<(), CallEr
 struct Asked {
     url: Url,
     method: http::Method,
-    headers: Vec<(String, String)>,
+    headers: crate::headers::Headers,
     body: Option<Bytes>,
 }
 
@@ -696,7 +696,7 @@ fn asked(params: &PageRequestParams) -> Result<Asked, CallError> {
         .headers
         .iter()
         .flatten()
-        .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+        .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
     let body = params
         .post_data
@@ -720,9 +720,8 @@ fn location(fetched: &Fetched) -> Option<Url> {
     }
     fetched
         .headers
-        .iter()
-        .find(|(name, _)| name == "location")
-        .and_then(|(_, to)| fetched.url.join(to).ok())
+        .get("location")
+        .and_then(|to| fetched.url.join(to).ok())
         .filter(|to| matches!(to.scheme(), "http" | "https"))
 }
 
@@ -755,7 +754,7 @@ async fn answered(
 pub(in crate::tiers) fn page_response(
     url: &Url,
     status: u16,
-    received: Vec<(String, String)>,
+    received: crate::headers::Headers,
     request_id: String,
 ) -> PageResponse {
     let mut headers = BTreeMap::<String, String>::new();

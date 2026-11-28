@@ -6,12 +6,13 @@
 use url::Url;
 
 use crate::driver::{Hop, Reuse, Sending, Sent, Transport, asked};
+use crate::headers::Headers;
 
 /// A transport that presents `0` on every request and sends none.
 struct Presenting(&'static [(&'static str, &'static str)]);
 
 impl Transport for Presenting {
-    fn presents(&self, _url: &Url) -> Vec<(String, String)> {
+    fn presents(&self, _url: &Url) -> Headers {
         owned(self.0)
     }
 
@@ -21,16 +22,13 @@ impl Transport for Presenting {
 }
 
 /// `headers`, owned.
-fn owned(headers: &[(&str, &str)]) -> Vec<(String, String)> {
-    headers
-        .iter()
-        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
-        .collect()
+fn owned(headers: &[(&str, &str)]) -> Headers {
+    headers.iter().copied().collect()
 }
 
 /// The headers a `GET` setting `own` leaves with on a transport presenting
 /// `presented`.
-fn leaves_with(presented: &'static [(&str, &str)], own: &[(&str, &str)]) -> Vec<(String, String)> {
+fn leaves_with(presented: &'static [(&str, &str)], own: &[(&str, &str)]) -> Headers {
     let hop = Hop {
         headers: owned(own),
         ..Hop::get(Url::parse("http://site.test/").unwrap())
@@ -53,7 +51,7 @@ fn a_hops_own_header_takes_the_sessions_place_and_its_others_follow() {
         headers,
         owned(&[
             ("user-agent", "Session"),
-            ("Accept", "application/json"),
+            ("accept", "application/json"),
             ("accept-encoding", "gzip, deflate"),
             ("x-own", "1"),
         ])
@@ -72,15 +70,16 @@ fn a_hop_keeps_every_value_of_a_header_it_repeats() {
         ],
     );
 
+    let first_five: Vec<(&str, &str)> = headers.iter().take(5).collect();
     assert_eq!(
-        headers[..5],
-        owned(&[
+        first_five,
+        vec![
             ("user-agent", "Session"),
             ("accept", "application/json"),
-            ("Accept", "text/csv"),
+            ("accept", "text/csv"),
             ("x-own", "1"),
             ("x-own", "2"),
-        ])
+        ]
     );
 }
 

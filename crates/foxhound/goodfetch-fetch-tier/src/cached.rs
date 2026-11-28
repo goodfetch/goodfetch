@@ -34,6 +34,7 @@ use goodfetch_protocol::foxhound::provenance::ResponseOrigin;
 use url::Url;
 
 use crate::driver::{Body, CallFailure, Hop, Reuse, Sending, Sent, Transport, TransportFailure};
+use crate::headers::Headers;
 
 /// One completed HTTP response held in memory until Block classification and
 /// Page check pass (ADRs 0006 and 0046, issue 795).
@@ -127,7 +128,7 @@ fn kept(
 ) -> Sent {
     let head = ResponseHead {
         status: sent.status,
-        headers: sent.headers.clone(),
+        headers: sent.headers.as_pairs().to_vec(),
     };
     let kept_out = in_effect.then_some(KeptOut::Effect).or_else(|| {
         (sent.certificate_exception.is_some() || sent.custom_tls)
@@ -171,7 +172,7 @@ impl Transport for Cached {
         self.transport.proxy()
     }
 
-    fn presents(&self, url: &Url) -> Vec<(String, String)> {
+    fn presents(&self, url: &Url) -> Headers {
         self.transport.presents(url)
     }
 
@@ -182,7 +183,7 @@ impl Transport for Cached {
             let request = CacheRequest::new(
                 hop.method.as_str(),
                 &hop.url,
-                &hop.headers,
+                hop.headers.as_pairs(),
                 hop.body.clone().unwrap_or_default(),
             );
             let stale = match caching
@@ -231,7 +232,7 @@ impl Transport for Cached {
                 Source::Stale(stale) => stale,
             };
             let mut conditional = hop.clone();
-            conditional.headers.retain(|(name, _)| {
+            conditional.headers.retain(|name, _| {
                 !stale
                     .conditions
                     .iter()
@@ -250,7 +251,7 @@ impl Transport for Cached {
             }
             let head = ResponseHead {
                 status: sent.status,
-                headers: sent.headers.clone(),
+                headers: sent.headers.as_pairs().to_vec(),
             };
             if let Some(hit) = caching.revalidated(stale, &request, &head).await {
                 return Ok(Sent {
@@ -284,7 +285,7 @@ impl Transport for Cached {
 fn whole(head: ResponseHead, body: Bytes, origin: Option<ResponseOrigin>) -> Sent {
     Sent {
         status: head.status,
-        headers: head.headers,
+        headers: head.headers.into_iter().collect(),
         body: Box::new(Whole(Some(body).filter(|body| !body.is_empty()))),
         reused: false,
         decoded: false,
@@ -301,7 +302,7 @@ fn whole(head: ResponseHead, body: Bytes, origin: Option<ResponseOrigin>) -> Sen
 fn cut_body(head: ResponseHead, body: Bytes) -> Sent {
     Sent {
         status: head.status,
-        headers: head.headers,
+        headers: head.headers.into_iter().collect(),
         body: Box::new(Cut(Some(body).filter(|body| !body.is_empty()))),
         reused: false,
         decoded: false,

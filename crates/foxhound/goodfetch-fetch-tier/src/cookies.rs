@@ -27,6 +27,7 @@ use goodfetch_protocol::page::SessionId;
 use url::Url;
 
 use crate::driver::{Hop, Reuse, Sending, Sent, Transport};
+use crate::headers::Headers;
 
 /// The longest `Set-Cookie` value kept, in bytes: RFC 6265bis's limit on a
 /// cookie's name and value, which browsers apply.
@@ -83,19 +84,15 @@ impl Jar {
         (!pairs.is_empty()).then(|| pairs.join("; "))
     }
 
-    /// Keeps the cookies the answer from `url` sets in `headers`, names
-    /// in lowercase: one a browser would refuse is dropped.
-    pub(crate) fn keep(&self, url: &Url, headers: &[(String, String)]) {
-        let set = headers
-            .iter()
-            .filter(|(name, _)| name == "set-cookie")
-            .map(|(_, value)| value);
+    /// Keeps the cookies the answer from `url` sets in `headers`: one a
+    /// browser would refuse is dropped.
+    pub(crate) fn keep(&self, url: &Url, headers: &Headers) {
         let mut jar = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        for value in set {
+        for value in headers.all("set-cookie") {
             if value.len() > MAX_SIZE {
                 continue;
             }
-            let Ok(mut cookie) = RawCookie::parse(value.as_str()) else {
+            let Ok(mut cookie) = RawCookie::parse(value) else {
                 continue;
             };
             if let Some(domain) = cookie.domain().map(|domain| {
@@ -205,10 +202,10 @@ impl Transport for WithJar {
         })
     }
 
-    fn presents(&self, url: &Url) -> Vec<(String, String)> {
+    fn presents(&self, url: &Url) -> Headers {
         let mut headers = self.transport.presents(url);
         if let Some(cookie) = self.jar.cookie(url) {
-            headers.push(("cookie".to_owned(), cookie));
+            headers.push("cookie", cookie);
         }
         headers
     }

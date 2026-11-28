@@ -2,13 +2,14 @@ use rstest::rstest;
 use url::Url;
 
 use super::{Jar, MAX_COOKIES, MAX_SIZE};
+use crate::headers::Headers;
 
 /// A jar that kept what the answer from `from` set with `set_cookies`.
 fn kept(from: &str, set_cookies: &[&str]) -> Jar {
     let jar = Jar::default();
-    let headers: Vec<(String, String)> = set_cookies
+    let headers: Headers = set_cookies
         .iter()
-        .map(|value| ("set-cookie".to_owned(), (*value).to_owned()))
+        .map(|value| ("set-cookie", *value))
         .collect();
     jar.keep(&Url::parse(from).unwrap(), &headers);
     jar
@@ -91,9 +92,11 @@ fn a_later_answer_replaces_and_removes_a_cookie() {
     jar.keep(
         &Url::parse("https://example.com/").unwrap(),
         &[
-            ("set-cookie".to_owned(), "a=2; Path=/".to_owned()),
-            ("set-cookie".to_owned(), "b=; Path=/; Max-Age=0".to_owned()),
-        ],
+            ("set-cookie", "a=2; Path=/"),
+            ("set-cookie", "b=; Path=/; Max-Age=0"),
+        ]
+        .into_iter()
+        .collect(),
     );
 
     assert_eq!(sent(&jar, "https://example.com/").as_deref(), Some("a=2"));
@@ -110,10 +113,10 @@ fn a_set_cookie_past_the_size_a_browser_keeps_is_dropped() {
 #[test]
 fn a_full_jar_still_updates_what_it_holds_and_makes_room_from_what_expired() {
     let url = Url::parse("https://example.com/").unwrap();
-    let set = |cookies: Vec<String>| -> Vec<(String, String)> {
+    let set = |cookies: Vec<String>| -> Headers {
         cookies
             .into_iter()
-            .map(|cookie| ("set-cookie".to_owned(), cookie))
+            .map(|cookie| ("set-cookie", cookie))
             .collect()
     };
     let jar = Jar::default();

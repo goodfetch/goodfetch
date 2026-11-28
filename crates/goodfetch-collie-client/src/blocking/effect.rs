@@ -15,7 +15,6 @@ use crate::effect::{
     is_cut_short, settle_error, settle_non_json,
 };
 use crate::error::{BoxError, Error};
-use crate::host::Host;
 
 /// A declared Effect on a blocking [`super::Run`], which [`Self::send`] runs.
 #[must_use = "an Effect is declared only when send() is called"]
@@ -64,9 +63,8 @@ where
     /// and is not repeatable; or any SDK/engine error (`effect_key_invalid`,
     /// `effect_key_reused`, `effect_output_invalid`, `closed`).
     pub fn send(self) -> Result<EffectResult<T>, E> {
-        let host = self.run.host.clone();
-        let run_id = host.id().clone();
-        let opened = open_blocking(&host, run_id.clone(), self.key.clone(), self.repeatable)
+        let run_id = self.run.host.id().clone();
+        let opened = open_blocking(self.run, run_id.clone(), self.key.clone(), self.repeatable)
             .map_err(E::from)?;
         let (entry, idempotency_key) = match decode_opened(opened).map_err(E::from)? {
             OpenedAction::Perform {
@@ -76,18 +74,18 @@ where
             OpenedAction::Done(result) => return Ok(result),
         };
         let body_result = (self.body)(Effect::new(self.key.clone(), idempotency_key));
-        settle_blocking(&host, run_id, &self.key, entry, body_result)
+        settle_blocking(self.run, run_id, &self.key, entry, body_result)
     }
 }
 
 fn open_blocking(
-    host: &Host<RunId>,
+    run: &crate::Run,
     run_id: RunId,
     key: String,
     repeatable: bool,
 ) -> Result<Value, Error> {
-    let call_host = host.clone();
-    host.wait(async move {
+    let call_host = run.host.clone();
+    run.host.wait(async move {
         crate::markers::warn_operation(EFFECT_OPEN.name);
         crate::markers::warn_operation(EFFECT_CLOSE.name);
         call_host
@@ -105,13 +103,13 @@ fn open_blocking(
 }
 
 fn close_blocking(
-    host: &Host<RunId>,
+    run: &crate::Run,
     run_id: RunId,
     entry: String,
     outcome: EffectOutcome,
 ) -> Result<EffectClosed, Error> {
-    let call_host = host.clone();
-    host.wait(async move {
+    let call_host = run.host.clone();
+    run.host.wait(async move {
         call_host
             .call(
                 EFFECT_CLOSE.name,
@@ -126,7 +124,7 @@ fn close_blocking(
 }
 
 fn settle_blocking<T, E>(
-    host: &Host<RunId>,
+    run: &crate::Run,
     run_id: RunId,
     key: &str,
     entry: String,
@@ -140,7 +138,7 @@ where
         Ok(value) => match serde_json::to_value(&value) {
             Ok(json_output) => {
                 let closed = close_blocking(
-                    host,
+                    run,
                     run_id,
                     entry,
                     EffectOutcome::Returned {
@@ -154,14 +152,14 @@ where
                 let output_error =
                     Error::effect_output_invalid(key, &serde_error.to_string(), None);
                 let closed =
-                    close_blocking(host, run_id, entry, EffectOutcome::Threw).map_err(E::from)?;
+                    close_blocking(run, run_id, entry, EffectOutcome::Threw).map_err(E::from)?;
                 settle_non_json(output_error, closed)
             }
         },
         Err(error) => {
             let cut_short = is_cut_short(&error);
             let close_result =
-                close_blocking(host, run_id, entry, close_outcome_for_error(cut_short));
+                close_blocking(run, run_id, entry, close_outcome_for_error(cut_short));
             settle_error(error, cut_short, close_result)
         }
     }

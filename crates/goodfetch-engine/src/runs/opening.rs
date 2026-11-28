@@ -812,6 +812,7 @@ impl Registry {
             .expect("invariant: a Run goes live with its writer");
         super::watch_safe_points(&run, timeout, live.ended_by);
         self.setup.metrics.run_live(live.kind);
+        self.watch_panics(&live, &run);
         self.live.insert(live.id.clone(), live);
         if let Some(interval) = interval {
             run.identity

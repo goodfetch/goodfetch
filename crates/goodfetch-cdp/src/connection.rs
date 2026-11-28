@@ -545,17 +545,28 @@ where
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future closes the client's end: the commands in flight,
-    /// and any queued as it drops, get no answer while a handle lives.
+    /// Dropping or unwinding the future runs its clean-up: every command in
+    /// flight and every already-queued command fails with
+    /// [`Failure::Disconnected`], every subscription ends with
+    /// [`SubscriptionEnd::Disconnected`], and the connection marks itself
+    /// closed.
     pub async fn run(mut self) -> Ended {
         let mut framer = Framer::with_limit(self.frame_limit);
-        let mut pending: BTreeMap<u64, Pending> = BTreeMap::new();
-        let mut readers = Readers::new(self.event_bytes);
+        let mut cleanup = DriverCleanup {
+            pending: BTreeMap::new(),
+            readers: Readers::new(self.event_bytes),
+            joining: self.joining,
+            closed: self.closed,
+            requests: self.requests,
+            left: self.left,
+            work: self.work,
+            cleaned: false,
+        };
         let mut next_id: u64 = 1;
         let mut buffer = vec![0; READ];
         let ended = loop {
             tokio::select! {
-                request = self.requests.recv() => {
+                request = cleanup.requests.recv() => {
                     let Some(Request { method, session, params, answer }) = request else {
                         break Ended::Dropped;
                     };
@@ -566,10 +577,10 @@ where
                         message["sessionId"] = Value::String(session.0.clone());
                     }
                     tracing::trace!(target: "goodfetch::cdp::command", method, id, "sending");
-                    self.work.count(Row::CdpEncodes);
+                    cleanup.work.count(Row::CdpEncodes);
                     let bytes = frame(&message);
-                    self.work.count(Row::CdpSends);
-                    count_interception(&self.work, method);
+                    cleanup.work.count(Row::CdpSends);
+                    count_interception(&cleanup.work, method);
                     if let Err(error) = self.writer.write_all(&bytes).await {
                         let _ = answer.send(Err(Failure::Disconnected));
                         break Ended::Broken(error.kind());
@@ -577,10 +588,10 @@ where
                     // A caller that left before its command was written was
                     // already looked for: its command does not wait.
                     if !answer.is_closed() {
-                        pending.insert(id, Pending { method, session, answer });
+                        cleanup.pending.insert(id, Pending { method, session, answer });
                     }
                 }
-                Some(()) = self.left.recv() => forget(&mut pending),
+                Some(()) = cleanup.left.recv() => forget(&mut cleanup.pending),
                 read = self.reader.read(&mut buffer) => {
                     match read {
                         Ok(0) => break Ended::Closed,
@@ -590,40 +601,91 @@ where
                     loop {
                         match framer.next_frame() {
                             Ok(Some(bytes)) => {
-                                dispatch(bytes, &mut pending, &mut readers, &self.joining, &self.work);
+                                dispatch(
+                                    bytes,
+                                    &mut cleanup.pending,
+                                    &mut cleanup.readers,
+                                    &cleanup.joining,
+                                    &cleanup.work,
+                                );
                             }
                             Ok(None) => break,
                             Err(FramingError::TooLarge { answering }) => {
-                                dropped(answering, &mut pending);
+                                dropped(answering, &mut cleanup.pending);
                             }
                         }
                     }
                 }
             }
         };
+        cleanup.finish().await;
+        ended
+    }
+}
+
+/// Clean-up guard for [`Driver::run`]: runs on normal exit and on unwind or
+/// drop so pending commands are answered and every subscription ends even if
+/// the driver panics (ADR 0148).
+struct DriverCleanup {
+    pending: BTreeMap<u64, Pending>,
+    readers: Readers,
+    joining: Shared,
+    closed: watch::Sender<bool>,
+    requests: mpsc::Receiver<Request>,
+    left: mpsc::Receiver<()>,
+    work: CountedWork,
+    cleaned: bool,
+}
+
+impl DriverCleanup {
+    /// Answers every pending command, ends every subscription (including those
+    /// still waiting to join), marks the connection closed, and closes the
+    /// request queue.
+    fn clean_sync(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        self.cleaned = true;
         // A caller that left before the end told the driver before its
         // handle went: its word is taken first, so its command is no orphan.
         if self.left.try_recv().is_ok() {
-            forget(&mut pending);
+            forget(&mut self.pending);
         }
-        for (_, Pending { answer, .. }) in pending {
+        for (_, Pending { answer, .. }) in std::mem::take(&mut self.pending) {
             if answer.is_closed() {
                 self.work.count(Row::CdpPendingOrphans);
             }
             let _ = answer.send(Err(Failure::Disconnected));
         }
-        readers.end(SubscriptionEnd::Disconnected, &self.joining);
+        self.readers
+            .end(SubscriptionEnd::Disconnected, &self.joining);
         self.closed.send_replace(true);
+        self.requests.close();
+    }
+
+    /// Normal end: cleans up synchronously, then waits for any in-flight
+    /// request queue permits to flush and fails each (#2525).
+    async fn finish(mut self) {
+        self.clean_sync();
         // A send takes its place in the queue, then queues its request: a
         // request queued after the receiver dropped is never dropped while a
         // handle lives, so its command would wait for good, and every one
         // queued behind it (#2525). After `close`, `recv` waits for each
         // place taken to be filled and then answers `None`.
-        self.requests.close();
         while let Some(Request { answer, .. }) = self.requests.recv().await {
             let _ = answer.send(Err(Failure::Disconnected));
         }
-        ended
+    }
+}
+
+impl Drop for DriverCleanup {
+    fn drop(&mut self) {
+        if !self.cleaned {
+            self.clean_sync();
+            while let Ok(Request { answer, .. }) = self.requests.try_recv() {
+                let _ = answer.send(Err(Failure::Disconnected));
+            }
+        }
     }
 }
 

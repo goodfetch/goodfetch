@@ -78,7 +78,9 @@ use goodfetch_protocol::checkpoint::{
     RUN_ABORTING, RUN_CHECKPOINTING, RUN_MIGRATING, RUN_STOPPING, RunAborting, RunBinding,
     RunCheckpointing, RunMigrating, RunStatePosition, RunStopping,
 };
-use goodfetch_protocol::connection::{ProductVersion, StoppedBy, Surface};
+use goodfetch_protocol::connection::{
+    ENGINE_PANICKED, EnginePanickedDetails, PanicEnded, ProductVersion, StoppedBy, Surface,
+};
 use goodfetch_protocol::formats::Compatibility;
 use goodfetch_protocol::governor::RUN_SHARE;
 use goodfetch_protocol::jsonrpc::ErrorObject;
@@ -1212,6 +1214,9 @@ enum End {
     Finished(Vec<CompletenessReason>),
     Failed(EndingError),
     Stopped(StopReason),
+    /// Its run file's writer panicked (ADR 0148): its end cannot be written,
+    /// so it stops its tasks, drops its lock, and is left interrupted.
+    WriterPanicked,
 }
 
 impl End {
@@ -1219,7 +1224,7 @@ impl End {
     fn event(&self) -> RunEvent {
         match self {
             Self::Finished(_) => RunEvent::Finish,
-            Self::Failed(_) => RunEvent::Fail,
+            Self::Failed(_) | Self::WriterPanicked => RunEvent::Fail,
             Self::Stopped(reason) => match reason {
                 StopReason::Abort { .. } => RunEvent::Abort,
                 StopReason::Pause => RunEvent::Pause,
@@ -1288,6 +1293,8 @@ enum Command {
         oneshot::Sender<Result<Waiting, RunError>>,
     ),
     End(RunId, End),
+    /// One of the Run's own tasks or its run file's writer panicked (ADR 0148).
+    Panicked(RunId),
     Uses(RunId, Product),
     Ended(RunId, Box<Ended>),
     StopAll(Cause, oneshot::Sender<Vec<watch::Receiver<Option<Ended>>>>),
@@ -1366,6 +1373,7 @@ impl Command {
             | Self::ProgressMessage(run_id, ..)
             | Self::Abort(run_id, ..)
             | Self::End(run_id, _)
+            | Self::Panicked(run_id)
             | Self::Uses(run_id, _)
             | Self::Live(run_id, _)
             | Self::Checkpoint(run_id, ..)
@@ -3236,11 +3244,12 @@ async fn wait_for(mut report: watch::Receiver<Option<Ended>>) -> Result<RunRepor
     match ended.clone().expect("invariant: the wait ends on an end") {
         Ended::Report(report) | Ended::Unwritten(report) => Ok(*report),
         Ended::Unrecorded(exhausted) => Err(RunError::ResourcesExhausted(exhausted)),
+        Ended::Interrupted(run_id) => Err(RunError::Interrupted(run_id)),
     }
 }
 
-/// How a Run's end went: its report, or a stop its run file could not
-/// record, which leaves it interrupted (ADR 0122).
+/// How a Run's end went: its report, a stop its run file could not record
+/// (ADR 0122), or a writer panic that left the Run interrupted (ADR 0148).
 #[derive(Clone, Debug)]
 enum Ended {
     /// Its end and its report are in its run file.
@@ -3251,14 +3260,17 @@ enum Ended {
     Unwritten(Box<RunReport>),
     /// The commit recording its stop met a full disk or an I/O error.
     Unrecorded(Box<StorageExhausted>),
+    /// Its run file's writer panicked, so its end could not be written and it
+    /// is left interrupted with no live writer (ADR 0148).
+    Interrupted(RunId),
 }
 
 impl Ended {
-    /// Its report, unless its stop went unrecorded.
+    /// Its report, unless its end went unrecorded or interrupted.
     fn report(&self) -> Option<&RunReport> {
         match self {
             Self::Report(report) | Self::Unwritten(report) => Some(report),
-            Self::Unrecorded(_) => None,
+            Self::Unrecorded(_) | Self::Interrupted(_) => None,
         }
     }
 }
@@ -3713,6 +3725,7 @@ impl Registry {
             }
             // An ended Run's report is read for no one.
             Command::End(run_id, end) => _ = self.end_or_report(&run_id, end).await,
+            Command::Panicked(run_id) => self.panicked(&run_id).await,
             Command::Uses(run_id, product) => self.uses(&run_id, product),
             Command::Ended(run_id, ended) => self.ended(run_id, *ended),
             Command::StopAll(cause, answer) => {
@@ -4153,7 +4166,64 @@ impl Registry {
             Ended::Unrecorded(exhausted) => {
                 self.unrecorded.insert(run_id, exhausted);
             }
+            Ended::Interrupted(_) => {}
         }
+    }
+
+    /// Watches `run`'s task owner and `live`'s run-file writer owner, telling
+    /// the registry once either panics so the registry ends the Run from
+    /// outside (ADR 0148). Exits once the Run ends or the registry stops.
+    fn watch_panics(&self, live: &Live, run: &LiveRun) {
+        let run_id = live.id.clone();
+        let registry = self.runs.clone();
+        let run_panicked = run.owner.panicked();
+        let writer_panicked = live.writer.panicked();
+        let mut ended = live.report.subscribe();
+        let stopping = self.for_one_run.token().clone();
+        self.for_one_run.spawn(async move {
+            let panicked = tokio::select! {
+                biased;
+                () = writer_panicked => true,
+                () = run_panicked => true,
+                _ = ended.wait_for(Option::is_some) => false,
+                () = stopping.cancelled() => false,
+            };
+            if panicked && let Some(registry) = registry.upgrade() {
+                let _ = registry.send(Command::Panicked(run_id)).await;
+            }
+        });
+    }
+
+    /// Ends the live Run `run_id` when one of its own tasks or its run file's
+    /// writer panicked (ADR 0148): `failed` with `engine_panicked` (`ended:
+    /// run`) for a task of the Run, or left interrupted when its writer
+    /// panicked. A Run whose end was already decided is left to that end.
+    async fn panicked(&mut self, run_id: &RunId) {
+        let Some(live) = self.live.get(run_id) else {
+            return;
+        };
+        if live.lifecycle != Lifecycle::Running {
+            return;
+        }
+        let writer_panicked = live.writer.has_panicked();
+        let crash_report = if writer_panicked {
+            None
+        } else {
+            let Some(run) = live.run.as_ref() else {
+                return;
+            };
+            if !run.owner.has_panicked() {
+                return;
+            }
+            run.owner.panicked_crash_report().map(str::to_owned)
+        };
+        self.setup.metrics.panicked(PanicEnded::Run);
+        let end = if writer_panicked {
+            End::WriterPanicked
+        } else {
+            End::Failed(run_panicked_error(run_id, crash_report))
+        };
+        let _ = self.end_or_report(run_id, end).await;
     }
 
     /// The live Runs that stop as the Daemon's Connection `connection`
@@ -4826,8 +4896,10 @@ impl Registry {
         };
         let stopping = match &end {
             End::Stopped(cause) => Some(cause.clone()),
-            End::Finished(_) | End::Failed(_) => None,
+            End::Finished(_) | End::Failed(_) | End::WriterPanicked => None,
         };
+        let panic_counted = matches!(&end, End::WriterPanicked)
+            || matches!(&end, End::Failed(error) if error.code == ENGINE_PANICKED.name);
         if let Some(cause) = &stopping {
             announce_stop(&events, run_id, cause).await;
         }
@@ -4872,6 +4944,8 @@ impl Registry {
             run_end_observers: self.setup.run_end_observers.clone(),
             engine: self.setup.engine.clone(),
             product: self.setup.product,
+            metrics: self.setup.metrics.clone(),
+            panic_counted,
         };
         let recording = Recording {
             index: self.setup.engine.run_index().clone(),
@@ -5561,6 +5635,15 @@ impl Recording {
         let run_id = closing.run.identity.id().clone();
         let ended = closing.end().await;
         let Some(report) = ended.report() else {
+            if matches!(ended, Ended::Interrupted(_)) {
+                let row = RunIndexRow {
+                    owner: None,
+                    ..self.row
+                };
+                if let Err(error) = self.index.write(row).await {
+                    tracing::warn!(%error, "the Run index row was not updated; `runs reindex` restores it");
+                }
+            }
             if let Some(registry) = self.registry.upgrade() {
                 let _ = registry.send(Command::Ended(run_id, Box::new(ended))).await;
             }
@@ -5643,6 +5726,53 @@ struct Closing {
     engine: EngineContext,
     /// Product running this engine.
     product: Product,
+    /// The engine's metrics, for counting a writer panic that happens during
+    /// the Run's end.
+    metrics: Metrics,
+    /// Whether this Run's panic was already counted on `metrics`.
+    panic_counted: bool,
+}
+
+/// The `engine_panicked` error that fails a Run whose own task panicked
+/// (ADR 0148): names the Run and the crash report, never the panic's own text.
+fn run_panicked_error(run_id: &RunId, crash_report: Option<String>) -> EndingError {
+    let details = EnginePanickedDetails {
+        ended: PanicEnded::Run,
+        id: Some(run_id.to_string()),
+        crash_report,
+    };
+    let Value::Object(details) =
+        serde_json::to_value(details).expect("invariant: `EnginePanickedDetails` serializes")
+    else {
+        unreachable!("invariant: `EnginePanickedDetails` serializes as a JSON object");
+    };
+    EndingError {
+        code: ENGINE_PANICKED.name.to_owned(),
+        message: format!(
+            "The engine hit a bug in Goodfetch while it served the Run `{run_id}`, which ended the Run; resume it with its Run ID"
+        ),
+        details,
+    }
+}
+
+/// Finishes teardown for a Run whose run-file writer panicked: counts the
+/// panic once if not yet counted, stops the writer's owner, drops its lock,
+/// and leaves the Run interrupted (ADR 0148).
+async fn finish_writer_panicked(
+    run_id: RunId,
+    state: RunState,
+    writer: Arc<TaskOwner>,
+    lock: Arc<File>,
+    metrics: &Metrics,
+    panic_counted: bool,
+) -> Ended {
+    if !panic_counted {
+        metrics.panicked(PanicEnded::Run);
+    }
+    drop(state);
+    writer.stop().await;
+    drop(lock);
+    Ended::Interrupted(run_id)
 }
 
 impl Closing {
@@ -5651,7 +5781,8 @@ impl Closing {
     /// run state with its report, assembled there (ADR 0102), as its
     /// writer's last write, a stop's Checkpoint after it, waits for its
     /// writer and frees its lock. An end whose commit meets a full disk or
-    /// an I/O error is unrecorded (ADR 0122).
+    /// an I/O error is unrecorded (ADR 0122); one whose run-file writer
+    /// panicked leaves the Run interrupted (ADR 0148).
     ///
     /// The end waits for the Run's tasks and for the writes queued before
     /// its record, never for the handles on the Run left anywhere else: its
@@ -5659,71 +5790,85 @@ impl Closing {
     /// writes as `Closed`, so none can keep the Run from ending or reach
     /// the run file after its end (#1763, #1736).
     async fn end(self) -> Ended {
-        let Self {
-            run,
-            writer,
-            lock,
-            started_at,
-            policy_version,
-            weakened,
-            clock,
-            end,
-            lifecycle,
-            checkpoint_to,
-            last_checkpoint,
-            parts,
-            governor,
-            run_end_observers,
-            engine,
-            product,
-        } = self;
-        if let End::Stopped(reason) = &end {
+        if let End::Stopped(reason) = &self.end {
             // Kept, unless one was asked before, as what a call in flight
             // reads once the Run's tasks are cancelled (ADR 0113), waking
             // nothing that waits for a safe point: the Run ends now.
-            run.shared.stop.at_once(reason.clone());
+            self.run.shared.stop.at_once(reason.clone());
         }
-        run.owner.stop().await;
+        self.run.owner.stop().await;
+        if matches!(self.end, End::WriterPanicked) || self.writer.has_panicked() {
+            tracing::warn!(
+                run_id = %self.run.identity.id(),
+                "the Run's run-file writer panicked; its end cannot be written and it is left interrupted"
+            );
+            let _ = self.run.shared.charging.give_back(&self.writer).await;
+            let (run_id, state) = (self.run.identity.id().clone(), self.run.state.clone());
+            drop(self.run);
+            return finish_writer_panicked(
+                run_id,
+                state,
+                self.writer,
+                self.lock,
+                &self.metrics,
+                self.panic_counted,
+            )
+            .await;
+        }
+        self.record_and_finish().await
+    }
+
+    /// Settles effects, gives back charging, writes the Run's end and report,
+    /// notifies observers, takes any stop Checkpoint, and releases the lock.
+    async fn record_and_finish(self) -> Ended {
         // Each declared Effect's body still running is cut short now, its
         // judgement in the report (ADR 0106).
-        run.shared.send_window.settle(Some(clock.now())).await;
-        let (stop_reason, error, finished) = match end {
+        self.run
+            .shared
+            .send_window
+            .settle(Some(self.clock.now()))
+            .await;
+        let (stop_reason, error, finished) = match self.end {
             End::Finished(reasons) => (None, None, reasons),
             End::Failed(error) => (None, Some(error), Vec::new()),
             End::Stopped(reason) => (Some(reason), None, Vec::new()),
+            End::WriterPanicked => unreachable!("invariant: handled in `end`"),
         };
-        let limits = run.shared.charging.give_back(&writer).await;
-        exceptions_used(&run, clock).await;
+        let limits = self.run.shared.charging.give_back(&self.writer).await;
+        exceptions_used(&self.run, self.clock).await;
         let facts = EndFacts {
-            run_id: run.identity.id().clone(),
-            lifecycle,
+            run_id: self.run.identity.id().clone(),
+            lifecycle: self.lifecycle,
             stop_reason,
-            started_at,
-            ended_at: clock.point_in_time(),
-            policy_version,
-            weakened,
-            settings: kept_settings(&run),
+            started_at: self.started_at,
+            ended_at: self.clock.point_in_time(),
+            policy_version: self.policy_version,
+            weakened: self.weakened,
+            settings: kept_settings(&self.run),
             checkpoint: None,
             limits,
             error,
             finished,
-            cache_mode: replay_cache_mode(&run.identity),
+            cache_mode: replay_cache_mode(&self.run.identity),
         };
-        let state = run.state.clone();
-        let (run_id, folder) = (run.identity.id().clone(), run.identity.folder().to_owned());
+        let state = self.run.state.clone();
+        let (run_id, folder) = (
+            self.run.identity.id().clone(),
+            self.run.identity.folder().to_owned(),
+        );
         // The Run's values stay in the engine's masks until its report,
         // which its error and warnings may hold, is masked and kept.
-        let mask = run.shared.keys.secrets().mask().clone();
-        drop(run);
+        let mask = self.run.shared.keys.secrets().mask().clone();
+        drop(self.run);
         let bare = report::masked(facts.bare(), mask.masks());
         let ended = write_end_and_notify(
             &state,
             facts,
-            parts,
+            self.parts,
             mask,
-            &run_end_observers,
-            &engine,
-            product,
+            &self.run_end_observers,
+            &self.engine,
+            self.product,
             &run_id,
         )
         .await;
@@ -5731,12 +5876,28 @@ impl Closing {
         // A report its run file holds, or the bare one, the only one there is.
         let (mut report, kept): (_, fn(Box<RunReport>) -> Ended) = match ended {
             Ok(report) => (report, Ended::Report),
+            Err(error) if self.writer.has_panicked() => {
+                tracing::warn!(
+                    %error,
+                    run_id = %run_id,
+                    "the Run's run-file writer panicked while recording its end; it is left interrupted"
+                );
+                return finish_writer_panicked(
+                    run_id,
+                    state,
+                    self.writer,
+                    self.lock,
+                    &self.metrics,
+                    self.panic_counted,
+                )
+                .await;
+            }
             Err(RunStateError::Storage { message, .. }) => {
                 tracing::warn!(%message, run_id = %run_id, "the Run's stop was not recorded: its run file met a full disk or an I/O error, and it is left interrupted");
                 drop(state);
-                let exhausted = unrecorded(run_id, folder, &governor, &writer).await;
-                writer.wait().await;
-                drop(lock);
+                let exhausted = unrecorded(run_id, folder, &self.governor, &self.writer).await;
+                self.writer.wait().await;
+                drop(self.lock);
                 return Ended::Unrecorded(exhausted);
             }
             Err(error) => {
@@ -5744,8 +5905,8 @@ impl Closing {
                 (bare, Ended::Unwritten)
             }
         };
-        report.checkpoint = last_checkpoint;
-        if let Some(to) = checkpoint_to
+        report.checkpoint = self.last_checkpoint;
+        if let Some(to) = self.checkpoint_to
             && written
         {
             maybe_take_end_checkpoint(
@@ -5753,15 +5914,15 @@ impl Closing {
                 to,
                 run_id,
                 folder,
-                clock,
-                &writer,
+                self.clock,
+                &self.writer,
                 state.epoch(),
             )
             .await;
         }
         drop(state);
-        writer.wait().await;
-        drop(lock);
+        self.writer.wait().await;
+        drop(self.lock);
         kept(Box::new(report))
     }
 }

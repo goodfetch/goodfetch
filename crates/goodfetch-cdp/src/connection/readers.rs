@@ -392,7 +392,7 @@ impl Readers {
 
     /// Ends every reader, saying `why`, and the joining list `joining`, so a
     /// subscription that joins after ends at once.
-    pub(super) fn end(self, why: SubscriptionEnd, joining: &Shared) {
+    pub(super) fn end(&mut self, why: SubscriptionEnd, joining: &Shared) {
         let joined = {
             let mut joining = lock(joining);
             joining.ended = Some(why);
@@ -400,7 +400,7 @@ impl Readers {
         };
         for reader in joined
             .into_iter()
-            .chain(self.by_session.into_values().flatten())
+            .chain(std::mem::take(&mut self.by_session).into_values().flatten())
         {
             reader.end(why);
         }
@@ -435,6 +435,9 @@ impl Handout {
 pub struct Handing {
     readers: Readers,
     joining: Shared,
+    /// Whether [`Handing::end`] already ran, so dropping it does not overwrite
+    /// the reason it gave.
+    ended: bool,
 }
 
 impl Handing {
@@ -450,6 +453,7 @@ impl Handing {
             Self {
                 readers: Readers::new(EVENT_BYTES),
                 joining,
+                ended: false,
             },
         )
     }
@@ -470,7 +474,17 @@ impl Handing {
 
     /// Ends every subscription it hands to, saying `why`, as the reader
     /// ended; one that subscribes after ends at once, saying the same.
-    pub fn end(self, why: SubscriptionEnd) {
+    pub fn end(mut self, why: SubscriptionEnd) {
+        self.ended = true;
         self.readers.end(why, &self.joining);
+    }
+}
+
+impl Drop for Handing {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.readers
+                .end(SubscriptionEnd::Disconnected, &self.joining);
+        }
     }
 }

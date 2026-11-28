@@ -22,10 +22,12 @@ use goodfetch_protocol::catalog::{
     Operation, OperationClass, OperationKind, PROTOCOL_VERSION, Product, Reach, Stability,
     schema_of,
 };
+use goodfetch_protocol::run::{Lifecycle, RunId, RunKind, Tags};
 use goodfetch_test_support::TestEnv;
+use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, BufReader};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -40,11 +42,16 @@ use super::{
     owed, records_of, request,
 };
 use crate::call_error::CallError;
-use crate::composition::{CallContext, Contribution, Handler};
+use crate::composition::{CallContext, Contribution, Driver, Handler};
 use crate::crash_report::record_panics;
 use crate::engine::{Engine, serve_private_endpoint};
 use crate::mask::Masks;
-use crate::run_state::MAILBOX;
+use crate::run_state::{MAILBOX, RunStateTables};
+use crate::runs::{
+    Driving, EndedBy, Ending, Resume, Resumed, RunEndHandler, RunEndObserver, RunEndedContext,
+    RunParts, Start, Started,
+};
+use crate::settings::RunSettings;
 use crate::tasks::{BlockingPolicy, OwnerKind, TaskOwner};
 use crate::transport::{self, Connection, Network};
 
@@ -871,5 +878,501 @@ fn a_daemon_whose_registry_never_finishes_the_drain_ends_at_its_drain_grace() {
             true,
         ),
         "{records:#?}"
+    );
+}
+
+/// Starts or resumes a crawl whose registered driver panics on its first
+/// epoch after committing state, and finishes cleanly once resumed.
+const PANICKING_CRAWL: Operation = Operation {
+    name: "test.panicking_crawl",
+    description: "Starts or resumes a crawl whose driver panics on its first epoch.",
+    class: OperationClass::Effect,
+    ..PANIC
+};
+
+/// Signals the panicking crawl driver to panic.
+const TRIGGER_DRIVER_PANIC: Operation = Operation {
+    name: "test.trigger_driver_panic",
+    description: "Triggers the registered crawl driver to panic.",
+    class: OperationClass::Effect,
+    ..PANIC
+};
+
+/// Starts a Run, commits state, and panics inside its run file's writer actor.
+const PANIC_RUN_WRITER: Operation = Operation {
+    name: "test.panic_run_writer",
+    description: "Panics inside a Run's run-state writer actor.",
+    class: OperationClass::Effect,
+    ..PANIC
+};
+
+const DRIVER_NOTES_TABLES: RunStateTables = RunStateTables {
+    name: "test_driver_notes",
+    statements: &["CREATE TABLE IF NOT EXISTS driver_notes (note TEXT NOT NULL)"],
+};
+
+/// Records each Run end observed by the notification seam (`RunEndObserver`).
+struct ObservedEnds(Arc<tokio::sync::Mutex<Vec<(String, Lifecycle)>>>);
+
+impl RunEndHandler for ObservedEnds {
+    fn has_work(&self) -> std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { true })
+    }
+
+    fn on_run_end<'a>(
+        &'a self,
+        context: &'a RunEndedContext<'a>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        let recorded = Arc::clone(&self.0);
+        let run_id = context.report.run_id.to_string();
+        let lifecycle = context.report.lifecycle;
+        Box::pin(async move {
+            recorded.lock().await.push((run_id, lifecycle));
+        })
+    }
+}
+
+async fn start_or_resume_panicking_crawl(
+    params: Value,
+    context: CallContext,
+    trigger: Arc<Notify>,
+) -> Result<Value, CallError> {
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let started = context
+        .runs()
+        .start(Start {
+            run_id: Some(run_id),
+            tags: Tags::default(),
+            kind: RunKind::Crawl,
+            needs: Product::Collie,
+            inputs: BTreeMap::new(),
+            ended_by: EndedBy::Driver,
+            initialize: None,
+            policy_version: None,
+            weakened: Vec::new(),
+            binding: None,
+            clean_up_digest: None,
+            checkpoint_interval: None,
+            timeout: None,
+            settings: None,
+            detached: false,
+        })
+        .await
+        .unwrap();
+    match started {
+        Started::New(run) => {
+            run.state
+                .write(|connection| {
+                    connection
+                        .prepare_cached("INSERT INTO driver_notes (note) VALUES (?1)")?
+                        .execute(["committed-before-panic"])
+                        .map(drop)
+                })
+                .await
+                .unwrap();
+            run.identity.spawn(async move {
+                trigger.notified().await;
+                panic!("{PANIC_TEXT}");
+            });
+            Ok(json!({
+                "run_id": run.identity.id().to_string(),
+                "started_as": "new",
+            }))
+        }
+        Started::Interrupted(id) => {
+            let resumed = context
+                .runs()
+                .resume(Resume {
+                    run_id: id,
+                    checkpoint: None,
+                    checkpoint_interval: None,
+                    timeout: None,
+                    settings: None,
+                    retry_failed: false,
+                    redeclared: true,
+                })
+                .await
+                .unwrap();
+            let Resumed::New { run, .. } = resumed else {
+                panic!("expected resumed Run");
+            };
+            let notes: Vec<String> = run
+                .state
+                .read(|connection| {
+                    let mut stmt = connection.prepare_cached("SELECT note FROM driver_notes")?;
+                    let rows = stmt
+                        .query_map([], |row| row.get(0))?
+                        .collect::<Result<Vec<String>, _>>()?;
+                    Ok(rows)
+                })
+                .await
+                .unwrap();
+            let end = run.end.clone();
+            run.identity.spawn(async move {
+                end.end(Ending::Finished(Vec::new())).await;
+            });
+            Ok(json!({
+                "run_id": run.identity.id().to_string(),
+                "started_as": "resumed",
+                "notes": notes,
+            }))
+        }
+        Started::Ended(_) => panic!("Run should not be finished yet"),
+    }
+}
+
+fn panicking_crawl_contribution(
+    trigger: Arc<Notify>,
+    observed: Arc<tokio::sync::Mutex<Vec<(String, Lifecycle)>>>,
+) -> Contribution {
+    let trigger_for_start = Arc::clone(&trigger);
+    let resume_driver: Driver = Arc::new(|run: RunParts, _: CallContext, _: RunSettings| {
+        Box::pin(async move {
+            run.end.end(Ending::Finished(Vec::new())).await;
+        })
+    });
+    Contribution::new("test_panicking_crawl")
+        .with_driver(
+            RunKind::Crawl,
+            resume_driver,
+            Driving {
+                ended_by: EndedBy::Driver,
+                ..Driving::default()
+            },
+        )
+        .with_run_state_tables(DRIVER_NOTES_TABLES)
+        .with_run_end_observer(RunEndObserver::new(ObservedEnds(observed)))
+        .with_handler(Handler::new(
+            &PANICKING_CRAWL,
+            move |params: Value, context: CallContext| {
+                start_or_resume_panicking_crawl(params, context, Arc::clone(&trigger_for_start))
+            },
+        ))
+        .with_handler(Handler::new(
+            &TRIGGER_DRIVER_PANIC,
+            move |_: Value, _: CallContext| {
+                let trigger = Arc::clone(&trigger);
+                async move {
+                    trigger.notify_one();
+                    Ok::<Value, CallError>(json!({}))
+                }
+            },
+        ))
+}
+
+struct CrawlPanicOutcome {
+    finished: Value,
+    stopped: Value,
+    report: Value,
+    resumed: Value,
+    resumed_finished: Value,
+    other_finished: Value,
+}
+
+async fn drive_crawl_panic_session(mut client: Client) -> CrawlPanicOutcome {
+    opened(&mut client).await;
+    call(&mut client, 1, "run.start", json!({ "run_id": "other" })).await;
+    call(
+        &mut client,
+        2,
+        "test.panicking_crawl",
+        json!({ "run_id": "crawling" }),
+    )
+    .await;
+    call(&mut client, 3, "test.trigger_driver_panic", json!({})).await;
+    client
+        .send(&[json!({
+            "jsonrpc": "2.0", "id": 4, "method": "run.finish",
+            "params": { "run_id": "crawling" },
+        })])
+        .await;
+    let finished = tokio::time::timeout(OWED, reply(&mut client, 4))
+        .await
+        .expect("`run.finish` should return once the driver panics");
+    let stopped = call(&mut client, 5, "run.stop", json!({ "run_id": "crawling" })).await;
+    let report = call(
+        &mut client,
+        6,
+        "run.report",
+        json!({ "run_id": "crawling" }),
+    )
+    .await;
+    let resumed = call(
+        &mut client,
+        7,
+        "test.panicking_crawl",
+        json!({ "run_id": "crawling" }),
+    )
+    .await;
+    let resumed_finished = call(
+        &mut client,
+        8,
+        "run.finish",
+        json!({ "run_id": "crawling" }),
+    )
+    .await;
+    let other_finished = call(&mut client, 9, "run.finish", json!({ "run_id": "other" })).await;
+    CrawlPanicOutcome {
+        finished,
+        stopped,
+        report,
+        resumed,
+        resumed_finished,
+        other_finished,
+    }
+}
+
+fn read_crash_reports(folder: &Path) -> BTreeMap<String, String> {
+    std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (
+                entry.file_name().into_string().unwrap(),
+                std::fs::read_to_string(entry.path()).unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// A crawl whose registered driver panics ends `failed` with
+/// `engine_panicked` (`ended: run`), naming the crash report and never the
+/// panic's text; `run.finish` and `run.stop` raise it; the "Run failed"
+/// notification observer runs; a start with its Run ID resumes it from its
+/// committed state; another live Run on the same engine finishes normally;
+/// and the ops counter reads 1 for `run` (ADR 0148, #2429).
+#[test]
+fn a_crawl_whose_driver_panics_ends_failed_is_resumable_and_other_runs_go_on() {
+    let env = TestEnv::new();
+    let folder = env.home().join("crashes");
+    let (metrics, registry, _provider) = metering();
+    let trigger = Arc::new(Notify::new());
+    let observed = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let engine = engine_with(
+        Product::Collie,
+        Some(panicking_crawl_contribution(trigger, Arc::clone(&observed))),
+    )
+    .with_metrics(metrics);
+    let writing = folder.clone();
+    let outcome = attached_with(
+        &engine,
+        || {
+            let dependencies = dependencies(&env);
+            record_panics(
+                writing,
+                "goodfetch-collie 0.1.0".to_owned(),
+                dependencies.clock,
+                Masks::new(),
+            );
+            dependencies
+        },
+        drive_crawl_panic_session,
+    );
+    let _ = std::panic::take_hook();
+    let reports = read_crash_reports(&folder);
+
+    let finish_data = &outcome.finished["error"]["data"];
+    let report_name = finish_data["crash_report"].as_str().unwrap();
+    let report_text = reports.get(report_name).cloned().unwrap_or_default();
+    let ends = observed.try_lock().unwrap().clone();
+    assert_eq!(
+        (
+            &finish_data["code"],
+            &finish_data["ended"],
+            &finish_data["id"],
+            outcome.finished.to_string().contains(PANIC_TEXT),
+            report_text.contains(PANIC_TEXT),
+            &outcome.stopped["error"]["data"]["code"],
+            &outcome.stopped["error"]["data"]["ended"],
+            &outcome.report["result"]["lifecycle"],
+            &outcome.report["result"]["error"]["code"],
+            &outcome.report["result"]["error"]["details"]["ended"],
+            &outcome.report["result"]["error"]["details"]["id"],
+            outcome.report.to_string().contains(PANIC_TEXT),
+        ),
+        (
+            &json!("engine_panicked"),
+            &json!("run"),
+            &json!("crawling"),
+            false,
+            true,
+            &json!("engine_panicked"),
+            &json!("run"),
+            &json!("failed"),
+            &json!("engine_panicked"),
+            &json!("run"),
+            &json!("crawling"),
+            false,
+        ),
+        "finish={}\nstop={}\nreport={}",
+        outcome.finished,
+        outcome.stopped,
+        outcome.report
+    );
+    assert_eq!(
+        (
+            ends.contains(&("crawling".to_owned(), Lifecycle::Failed)),
+            &outcome.resumed["result"]["started_as"],
+            &outcome.resumed["result"]["notes"],
+            &outcome.resumed_finished["result"]["lifecycle"],
+            &outcome.other_finished["result"]["lifecycle"],
+            series(&registry).contains(r#"goodfetch_engine_panics_total{ended="run"} 1"#),
+        ),
+        (
+            true,
+            &json!("resumed"),
+            &json!(["committed-before-panic"]),
+            &json!("finished"),
+            &json!("finished"),
+            true,
+        ),
+        "resumed={}\nresumed_finished={}\nother={}\nends={ends:?}",
+        outcome.resumed,
+        outcome.resumed_finished,
+        outcome.other_finished
+    );
+}
+
+fn panicking_writer_contribution() -> Contribution {
+    Contribution::new("test_panicking_writer").with_handler(Handler::new(
+        &PANIC_RUN_WRITER,
+        |params: Value, context: CallContext| async move {
+            let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+            let started = context
+                .runs()
+                .start(Start {
+                    run_id: Some(run_id),
+                    tags: Tags::default(),
+                    kind: RunKind::Collie,
+                    needs: Product::Collie,
+                    inputs: BTreeMap::new(),
+                    ended_by: EndedBy::Finish,
+                    initialize: None,
+                    policy_version: None,
+                    weakened: Vec::new(),
+                    binding: None,
+                    clean_up_digest: None,
+                    checkpoint_interval: None,
+                    timeout: None,
+                    settings: None,
+                    detached: false,
+                })
+                .await
+                .unwrap();
+            let Started::New(run) = started else {
+                panic!("expected new Run");
+            };
+            // The closure runs on the `run-state-writer` actor; panicking here
+            // ends the writer actor, so the write returns `Closed`.
+            let _ = run.state.write::<(), _>(|_| panic!("{PANIC_TEXT}")).await;
+            Ok::<Value, CallError>(json!({ "run_id": run.identity.id().to_string() }))
+        },
+    ))
+}
+
+/// When a Run's run-file writer panics, its end cannot be written: the Run
+/// is left interrupted (with no live writer), read as interrupted by the Run
+/// index, `run.report` raises `run_interrupted`, a start with its Run ID
+/// resumes it, and the ops counter reads 1 for `run` (ADR 0148, #2429).
+#[rstest]
+#[case::inline(BlockingPolicy::Inline)]
+#[case::threads(BlockingPolicy::Threads)]
+fn a_run_whose_run_file_writer_panics_is_interrupted_and_resumable(#[case] policy: BlockingPolicy) {
+    let env = TestEnv::new();
+    let (metrics, registry, _provider) = metering();
+    let engine =
+        engine_with(Product::Collie, Some(panicking_writer_contribution())).with_metrics(metrics);
+    let env_ref = &env;
+
+    let (report, listed_before_resume, resumed, finished) = attached_with(
+        &engine,
+        || {
+            let mut deps = dependencies(&env);
+            deps.blocking = policy;
+            deps
+        },
+        |mut client: Client| async move {
+            opened(&mut client).await;
+            call(
+                &mut client,
+                1,
+                "test.panic_run_writer",
+                json!({ "run_id": "writer-panicked" }),
+            )
+            .await;
+            let report = if policy == BlockingPolicy::Inline {
+                client
+                    .send(&[json!({
+                        "jsonrpc": "2.0", "id": 2, "method": "run.report",
+                        "params": { "run_id": "writer-panicked" },
+                    })])
+                    .await;
+                tokio::time::timeout(OWED, reply(&mut client, 2)).await.ok()
+            } else {
+                Some(
+                    call(
+                        &mut client,
+                        2,
+                        "run.report",
+                        json!({ "run_id": "writer-panicked" }),
+                    )
+                    .await,
+                )
+            };
+            let listed_before_resume = index_row(env_ref, "writer-panicked");
+            let resumed = if report.is_some() {
+                Some(
+                    call(
+                        &mut client,
+                        3,
+                        "run.start",
+                        json!({ "run_id": "writer-panicked" }),
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
+            let finished = if resumed.is_some() {
+                Some(
+                    call(
+                        &mut client,
+                        4,
+                        "run.finish",
+                        json!({ "run_id": "writer-panicked" }),
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
+            (report, listed_before_resume, resumed, finished)
+        },
+    );
+
+    let report = report.expect("`run.report` should not hang after the writer panics");
+    let resumed = resumed.unwrap();
+    let finished = finished.unwrap();
+    assert_eq!(
+        (
+            &report["error"]["data"]["code"],
+            &listed_before_resume["lifecycle"],
+            &listed_before_resume["verdict"],
+            &listed_before_resume["completeness"],
+            &resumed["result"]["started_as"],
+            &finished["result"]["lifecycle"],
+            series(&registry).contains(r#"goodfetch_engine_panics_total{ended="run"} 1"#),
+        ),
+        (
+            &json!("run_interrupted"),
+            &json!("running"),
+            &json!(null),
+            &json!(null),
+            &json!("resumed"),
+            &json!("finished"),
+            true,
+        ),
+        "report={report}\nindex={listed_before_resume}\nresumed={resumed}\nfinished={finished}"
     );
 }

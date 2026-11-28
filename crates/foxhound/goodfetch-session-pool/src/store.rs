@@ -182,48 +182,20 @@ pub(crate) fn read(connection: &Connection) -> rusqlite::Result<Stored> {
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let keeps_state = connection
-        .prepare_cached(
-            "SELECT count(*) FROM pragma_table_info('pool_tiers') WHERE name = 'state'",
-        )?
-        .query_row([], |row| row.get::<_, i64>(0))?
-        > 0;
-    let tiers = if keeps_state {
-        connection
-            .prepare_cached("SELECT domain_key, proxy_tier, browser, state FROM pool_tiers")?
-            .query_map([], |row| {
-                let state = escalation_state(&row.get::<_, String>(3)?)?.from_checkpoint();
-                Ok((
-                    row.get::<_, String>(0)?,
-                    StoredTier {
-                        proxy_tier: tier(&row.get::<_, String>(1)?)?,
-                        browser: row.get(2)?,
-                        state,
-                    },
-                ))
-            })?
-            .collect::<rusqlite::Result<_>>()?
-    } else {
-        connection
-            .prepare_cached("SELECT domain_key, proxy_tier, browser FROM pool_tiers")?
-            .query_map([], |row| {
-                let proxy_tier = tier(&row.get::<_, String>(1)?)?;
-                let state = if proxy_tier == ProxyTier::None {
-                    State::Base
-                } else {
-                    State::Escalated
-                };
-                Ok((
-                    row.get::<_, String>(0)?,
-                    StoredTier {
-                        proxy_tier,
-                        browser: row.get(2)?,
-                        state,
-                    },
-                ))
-            })?
-            .collect::<rusqlite::Result<_>>()?
-    };
+    let tiers = connection
+        .prepare_cached("SELECT domain_key, proxy_tier, browser, state FROM pool_tiers")?
+        .query_map([], |row| {
+            let state = escalation_state(&row.get::<_, String>(3)?)?.from_checkpoint();
+            Ok((
+                row.get::<_, String>(0)?,
+                StoredTier {
+                    proxy_tier: tier(&row.get::<_, String>(1)?)?,
+                    browser: row.get(2)?,
+                    state,
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
     let next_ordinal = connection
         .prepare_cached("SELECT max(address_ordinal) + 1 FROM pool_sessions")
         .and_then(|mut cached| cached.query_row([], |row| row.get::<_, Option<i64>>(0)))?;

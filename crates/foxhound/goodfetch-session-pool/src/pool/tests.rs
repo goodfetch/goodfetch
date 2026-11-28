@@ -1414,7 +1414,7 @@ fn a_run_file_whose_pool_table_predates_the_sessions_client_is_not_resumed() {
 /// next trial; `escalation.trial_interval: null` (`None`) runs no trial
 /// (#1141).
 ///
-/// Covers: story:8-222, setting:escalation.trial_interval
+/// Covers: story:8-220, setting:escalation.trial_interval
 #[expect(
     clippy::doc_markdown,
     reason = "Covers: line follows ADR 0072 syntax without backticks"
@@ -1530,7 +1530,7 @@ fn periodic_trial_steps_down_on_success_stays_up_on_block_and_none_runs_no_trial
 /// With `escalation.trial_interval: null` (`None`), no periodic trial ever
 /// runs (#1141).
 ///
-/// Covers: story:8-222
+/// Covers: story:8-220
 #[test]
 fn trial_interval_none_runs_no_trial() {
     let ladder = Ladder::from_kinds(vec![
@@ -1576,7 +1576,7 @@ fn trial_interval_none_runs_no_trial() {
 /// fresh Session on the next draw; once the budget is spent, `should_re_admit`
 /// returns `false` (#1141).
 ///
-/// Covers: story:8-220
+/// Covers: story:8-222
 #[test]
 fn rotation_within_a_provider_retires_and_opens_a_fresh_session_until_budget_is_spent() {
     let ladder = Ladder::build(

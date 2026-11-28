@@ -24,7 +24,7 @@ use goodfetch_test_support::{JourneyRun, cli as command_line};
 use serde_json::{Value, json};
 
 use crate::crawl_commands::short_idle;
-use crate::fetch_tiers::settings;
+use crate::fetch_tiers::{provenance, settings};
 
 const FOXHOUND: &str = env!("CARGO_BIN_EXE_goodfetch-foxhound");
 
@@ -168,7 +168,7 @@ fn assert_monotonic_escalation(proving_ground: &goodfetch_test_support::ProvingG
     );
 }
 
-/// Covers: story:8-218, story:8-219, row:SA-22, row:ST-08, row:ST-09, row:CO-12, setting:escalation.proxy_kinds
+/// Covers: story:8-218, story:8-219, story:8-224, row:SA-22, row:ST-08, row:ST-09, row:CO-12, setting:escalation.proxy_kinds
 #[test]
 fn cli() {
     let mut run = JourneyRun::start("J-008", "cli", Path::new(FOXHOUND), ResultDocument::journey)
@@ -178,6 +178,8 @@ fn cli() {
     let mut password = String::new();
     let mut items: Vec<Value> = Vec::new();
     let mut outcomes: Vec<Value> = Vec::new();
+    let mut usage = Value::Null;
+    let mut report = Value::Null;
     short_idle(run.env());
 
     run.step(
@@ -214,22 +216,35 @@ fn cli() {
         let start = proving_ground.start_url("limits/2").unwrap();
         outcomes = crawl_list(run, &start, &fields_path, &settings_path, &password);
         items = item_records(run, &password);
+        let usage_out = command_line(run.env(), run.engine())
+            .env(PASSWORD_VARIABLE, &password)
+            .args(["run", "usage", RUN_ID, "--json"])
+            .run()
+            .unwrap();
+        assert_eq!(usage_out.exit, Some(0), "{usage_out}");
+        usage = serde_json::from_str(&usage_out.stdout).expect("CLI printed JSON RunUsage");
+        let report_out = command_line(run.env(), run.engine())
+            .env(PASSWORD_VARIABLE, &password)
+            .args(["run", "report", RUN_ID, "--json"])
+            .run()
+            .unwrap();
+        assert_eq!(report_out.exit, Some(0), "{report_out}");
+        report = serde_json::from_str(&report_out.stdout).expect("CLI printed JSON RunReport");
     });
 
     run.check(
         "The run reports the Block cause of each address the site flagged",
         |run| {
-            let proving_ground = run.proving_ground().expect("J-008 has a Proving ground");
-            let blocked_on_server = proving_ground
-                .received_requests()
-                .unwrap()
-                .of_the_case()
-                .filter(|request| request.host == "2.limits.test" && request.status == Some(403))
-                .count();
-            assert!(
-                blocked_on_server >= 2,
-                "expected at least 2 flagged-address 403s on 2.limits.test, saw {blocked_on_server}; items={}, outcomes={outcomes:?}",
-                items.len()
+            let blocks = provenance(run.env(), RUN_ID, "block");
+            let ip_block_tiers: BTreeSet<&str> = blocks
+                .iter()
+                .filter(|entry| entry["cause"] == json!("ip_block"))
+                .filter_map(|entry| entry["proxy_tier"].as_str())
+                .collect();
+            assert_eq!(
+                ip_block_tiers,
+                BTreeSet::from(["datacenter", "isp"]),
+                "expected Run trace to report ip_block on datacenter and isp, saw {blocks:?}; outcomes={outcomes:?}"
             );
         },
     );
@@ -238,6 +253,39 @@ fn cli() {
         |run| {
             let proving_ground = run.proving_ground().expect("J-008 has a Proving ground");
             assert_monotonic_escalation(proving_ground);
+        },
+    );
+    run.check(
+        "Usage reports proxy_bytes_by_kind for datacenter, isp, and residential and the Run report summarizes the crawl",
+        |_run| {
+            let expected = BTreeSet::from(["datacenter", "isp", "residential"]);
+            let usage_kinds: BTreeSet<&str> = usage["proxy_bytes_by_kind"]
+                .as_array()
+                .expect("run usage proxy_bytes_by_kind")
+                .iter()
+                .filter(|entry| entry["bytes"].as_u64().unwrap_or(0) > 0)
+                .filter_map(|entry| entry["kind"].as_str())
+                .collect();
+            assert_eq!(
+                usage_kinds, expected,
+                "expected proxy_bytes_by_kind for datacenter, isp, residential in run usage: {usage}"
+            );
+            assert_eq!(report["lifecycle"], json!("finished"), "{report}");
+            let report_kinds: BTreeSet<&str> = report["usage"]["proxy_bytes_by_kind"]
+                .as_array()
+                .expect("run report usage.proxy_bytes_by_kind")
+                .iter()
+                .filter(|entry| entry["bytes"].as_u64().unwrap_or(0) > 0)
+                .filter_map(|entry| entry["kind"].as_str())
+                .collect();
+            assert_eq!(
+                report_kinds, expected,
+                "expected proxy_bytes_by_kind in run report: {report}"
+            );
+            assert!(
+                report["requests"]["succeeded"].as_u64().unwrap_or(0) >= 25,
+                "expected at least 25 succeeded requests in run report: {report}"
+            );
         },
     );
     run.expect_task(

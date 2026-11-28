@@ -726,9 +726,38 @@ fn varying_parameter() -> Cell {
 }
 
 /// A glob in the Scope, which is what a Frontier's reads of it compile.
+/// Preserves any other subkeys already set under `"crawl"`.
 fn scoped(mut settings: Value) -> Value {
-    settings["crawl"] = json!({ "scope": { "exclude": ["http://pages.test/never/**"] } });
+    let crawl = settings
+        .as_object_mut()
+        .expect("invariant: a cell's settings are an object")
+        .entry("crawl")
+        .or_insert_with(|| json!({}));
+    crawl["scope"] = json!({ "exclude": ["http://pages.test/never/**"] });
     settings
+}
+
+/// The cell whose site answers `/page-0` with a 403 once so the domain climbs
+/// from `datacenter` to `isp` and commits its tier change in the attempt's
+/// outcome transaction (issue 1137).
+const ESCALATING_403_CELL: &str = "escalating_403";
+
+/// The cell [`ESCALATING_403_CELL`]: B1's fixture with a 403 that escalates
+/// across two configured `list` proxy kinds (`datacenter` -> `isp`) so
+/// `F2.transactions`, `F2.writer_reads` and `F2.prepares` are held across a
+/// proxy-tier climb (issue 1137).
+fn escalating_403() -> Cell {
+    Cell {
+        name: ESCALATING_403_CELL,
+        settings: scoped(json!({
+            "proxy": { "provider": "list" },
+        })),
+        frontier: FRONTIER,
+        removes: &[],
+        removes_syncs: false,
+        handler: false,
+        limit: false,
+    }
 }
 
 /// The cell `name` of the Durability level `level`, on the fixture's own
@@ -1108,7 +1137,11 @@ fn cells() -> Vec<Cell> {
         two_origins(),
     ];
     cells.extend(undelegated());
-    cells.extend(switched_off().into_iter().chain([varying_parameter()]));
+    cells.extend(
+        switched_off()
+            .into_iter()
+            .chain([varying_parameter(), escalating_403()]),
+    );
     cells
 }
 
@@ -1278,6 +1311,7 @@ fn crawl(
             } else {
                 Origins::One
             },
+            escalating_403: cell.name == ESCALATING_403_CELL,
         },
     );
     Crawl {

@@ -174,6 +174,21 @@ struct Opened {
 }
 
 impl Proxied {
+    /// Whether this Session's proxy has already finished opening.
+    pub(crate) fn is_open(&self) -> bool {
+        self.opened.initialized()
+    }
+
+    /// Opens the Session's proxy now if it has not opened yet, so a crawl
+    /// can report waiting reason `session` while a replacement Session's
+    /// proxy opens (spec #600; ADR 0102).
+    pub(crate) async fn ensure_open(&self) -> Result<(), TransportFailure> {
+        self.opened
+            .get_or_try_init(|| self.open())
+            .await
+            .map(|_| ())
+    }
+
     /// Opens the Session's proxy and the transport through it.
     async fn open(&self) -> Result<Option<Opened>, TransportFailure> {
         let opened = TransportProxy::open(

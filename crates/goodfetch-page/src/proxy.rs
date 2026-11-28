@@ -71,14 +71,9 @@ pub(crate) use self::party::{PROXY_STATUS, proxy_error, refusal};
 use self::relay::{Credentials, Mode, Relay, basic};
 use crate::egress_relay::serve::{Met, Upstream};
 use crate::egress_relay::{Chain, Outcomes};
-use crate::proxy_provider::failure::{ProviderAnswer, ProviderFailure};
 use crate::proxy_provider::{
-    Chosen, ProxyDriver, ProxyUsage, Refusal, Wanted, apify, bright_data, list, oxylabs, priced,
+    Chosen, OpenError, ProxyDriver, ProxyUsage, Refusal, TranslatedFailure, Wanted, priced,
 };
-
-/// A hosted provider adapter's translation point (ADR 0127): its reading of
-/// its provider's own failed answer.
-type Translation = fn(&ProviderAnswer) -> ProviderFailure;
 
 /// The rule that sends loopback through the proxy too, as Playwright does,
 /// so a Session's every request takes its proxy.
@@ -126,10 +121,9 @@ pub(crate) struct SessionProxy {
 
 /// The proxy a Proxy provider gave a Session, for its life.
 struct Provided {
-    /// The provider's name, as `proxy.provider` gave it.
-    provider: String,
-    /// Its adapter's reading of its failures, for a hosted provider.
-    translation: Option<Translation>,
+    /// Its provider's driver, which holds the provider name and hosted
+    /// failure translation.
+    driver: ProxyDriver,
     chosen: Chosen,
     /// What its bytes are charged to.
     usage: Arc<ProxyUsage>,
@@ -181,17 +175,10 @@ pub fn offered_proxy_kinds(settings: &Resolved) -> Result<Vec<OfferedProxyKind>,
     let Some(name) = settings.get::<Option<&str>>(&PROXY_PROVIDER) else {
         return Ok(Vec::new());
     };
-    let configuration = settings
-        .value(&PROXY_PROVIDERS)
-        .get(name)
-        .map(ProxyProviderConfiguration::read)
-        .transpose()
-        .expect("invariant: `proxy.providers`' entries were checked against their kind")
-        .unwrap_or_default();
-    let (driver, translation) = adapter(settings, name, &configuration)?;
-    let hosted = translation.is_some();
+    let (_, driver) = configured_driver(settings, name)?;
+    let country = wanted(settings).country;
     Ok(driver
-        .offered_kinds(hosted)
+        .offered_kinds(country.as_ref())
         .into_iter()
         .map(|(kind, rotatable)| OfferedProxyKind { kind, rotatable })
         .collect())
@@ -336,52 +323,43 @@ fn wanted(settings: &Resolved) -> Wanted {
     }
 }
 
-/// The driver of the built-in Proxy provider `name` of `configuration`, and
-/// its adapter's reading of its failures for a hosted provider.
+/// Reads `proxy.providers.<name>` from `settings` and opens its built-in
+/// [`ProxyDriver`].
 ///
 /// # Errors
 ///
 /// `setting_invalid` for a name no built-in provider has, an account its
 /// adapter cannot build on, or `zones` beside a provider other than
 /// `bright_data`, which names no zone.
-fn adapter(
+fn configured_driver(
     settings: &Resolved,
     name: &str,
-    configuration: &ProxyProviderConfiguration,
-) -> Result<(ProxyDriver, Option<Translation>), CallError> {
-    let account = |reason: String| invalid(settings, &PROXY_PROVIDERS, reason);
-    if name != bright_data::NAME && !configuration.zones.is_empty() {
-        return Err(account(format!(
-            "`proxy.providers.{name}.zones` names zones, which only `bright_data` has: leave it out"
-        )));
-    }
-    Ok(match name {
-        list::NAME => (ProxyDriver::new(name, list::List::new(configuration)), None),
-        bright_data::NAME => (
-            ProxyDriver::new(
-                name,
-                bright_data::BrightData::new(configuration).map_err(account)?,
+) -> Result<(ProxyProviderConfiguration, ProxyDriver), CallError> {
+    let configuration = settings
+        .value(&PROXY_PROVIDERS)
+        .get(name)
+        .map(ProxyProviderConfiguration::read)
+        .transpose()
+        .expect("invariant: `proxy.providers`' entries were checked against their kind")
+        .unwrap_or_default();
+    let driver = ProxyDriver::open(name, &configuration).map_err(|error| match error {
+        OpenError::ZonesNotSupported => invalid(
+            settings,
+            &PROXY_PROVIDERS,
+            format!(
+                "`proxy.providers.{name}.zones` names zones, which only `bright_data` has: leave it out"
             ),
-            Some(bright_data::failure),
         ),
-        oxylabs::NAME => (
-            ProxyDriver::new(name, oxylabs::Oxylabs::new(configuration).map_err(account)?),
-            Some(oxylabs::failure),
+        OpenError::Account(reason) => invalid(settings, &PROXY_PROVIDERS, reason),
+        OpenError::UnknownProvider => invalid(
+            settings,
+            &PROXY_PROVIDER,
+            format!(
+                "no Proxy provider is named `{name}`: the built-in ones are `bright_data`, `oxylabs`, `apify` and `list`"
+            ),
         ),
-        apify::NAME => (
-            ProxyDriver::new(name, apify::Apify::new(configuration)),
-            Some(apify::failure),
-        ),
-        _ => {
-            return Err(invalid(
-                settings,
-                &PROXY_PROVIDER,
-                format!(
-                    "no Proxy provider is named `{name}`: the built-in ones are `bright_data`, `oxylabs`, `apify` and `list`"
-                ),
-            ));
-        }
-    })
+    })?;
+    Ok((configuration, driver))
 }
 
 /// How the relay reaches the proxy a Proxy provider chose: SOCKS5 or HTTP,
@@ -555,14 +533,8 @@ impl SessionProxy {
         opening: &Opening<'_>,
         name: &str,
     ) -> Result<Self, CallError> {
-        let configuration = settings
-            .value(&PROXY_PROVIDERS)
-            .get(name)
-            .map(ProxyProviderConfiguration::read)
-            .transpose()
-            .expect("invariant: `proxy.providers`' entries were checked against their kind")
-            .unwrap_or_default();
-        let (driver, translation) = adapter(settings, name, &configuration)?;
+        let (configuration, driver) = configured_driver(settings, name)?;
+        let hosted = driver.is_hosted();
         let mut ask = wanted(settings);
         if let Some(kind) = opening.proxy_kind {
             ask.kind = Some(kind);
@@ -605,27 +577,22 @@ impl SessionProxy {
             chosen.kind,
             price,
         ));
-        let relay = Relay::open(
-            run,
-            addresses,
-            mode,
-            Some(Arc::clone(&usage)),
-            translation.is_some(),
-        )
-        .await
-        .map_err(|error| relay_unavailable(&chosen.server, &error))?;
+        let relay = Relay::open(run, addresses, mode, Some(Arc::clone(&usage)), hosted)
+            .await
+            .map_err(|error| relay_unavailable(&chosen.server, &error))?;
         // A hosted provider's sticky username names the Session, so its
         // limits are its account's: the provider and the configured
         // username, which every Session of the account shares (ADR 0088).
-        let account = match translation {
-            Some(_) => Account::Provider {
+        let account = if hosted {
+            Account::Provider {
                 name,
                 username: configuration.username.as_deref(),
-            },
-            None => Account::Proxy {
+            }
+        } else {
+            Account::Proxy {
                 server: &chosen.server,
                 username: chosen.username.as_deref(),
-            },
+            }
         };
         let limits = ProxyLimits::open(settings, run, account)
             .await
@@ -640,8 +607,7 @@ impl SessionProxy {
             password,
             relay: Some(relay),
             provided: Some(Provided {
-                provider: name.to_owned(),
-                translation,
+                driver,
                 chosen,
                 usage,
                 opened: run.identity.clock().now(),
@@ -767,13 +733,13 @@ impl SessionProxy {
             None => "asked for credentials the Session does not have".to_owned(),
         };
         let fix = match &self.provided {
-            Some(provided) if provided.provider == bright_data::NAME => format!(
+            Some(provided) if provided.driver.supports_zones() => format!(
                 "set `proxy.providers.{0}.username` and `proxy.providers.{0}.password`, and `proxy.providers.{0}.zones` for a zone its customer named otherwise than its proxy kind",
-                provided.provider
+                provided.driver.name()
             ),
             Some(provided) => format!(
                 "set `proxy.providers.{0}.username` and `proxy.providers.{0}.password`",
-                provided.provider
+                provided.driver.name()
             ),
             None => "set `proxy.username` and `proxy.password`".to_owned(),
         };
@@ -804,11 +770,10 @@ impl SessionProxy {
             return None;
         }
         if let Some(failure) = self.provider_failure(url) {
-            return Some(
-                failure
-                    .unavailable(&self.provider_name(), &self.server, Some(url))
-                    .unwrap_or_else(|| self.auth_failed(url)),
-            );
+            return Some(match failure {
+                TranslatedFailure::Unavailable(error) => error,
+                TranslatedFailure::BadCredentials => self.auth_failed(url),
+            });
         }
         Some(if self.refused_credentials(url) {
             self.auth_failed(url)
@@ -819,18 +784,10 @@ impl SessionProxy {
 
     /// The hosted provider's failure in its proxy's answer to the latest
     /// `CONNECT` for `url` it refused, as its adapter reads it (ADR 0127).
-    fn provider_failure(&self, url: &str) -> Option<ProviderFailure> {
-        let translation = self.provided.as_ref()?.translation?;
+    fn provider_failure(&self, url: &str) -> Option<TranslatedFailure> {
+        let driver = &self.provided.as_ref()?.driver;
         let answer = self.relay.as_ref()?.latest_refusal(url)?;
-        Some(translation(&answer))
-    }
-
-    /// The name of the Proxy provider that gave the proxy, if one did.
-    fn provider_name(&self) -> String {
-        self.provided
-            .as_ref()
-            .map(|provided| provided.provider.clone())
-            .unwrap_or_default()
+        driver.translate_failure(&answer, &self.server, Some(url))
     }
 
     /// Whether a request to `url` goes around the proxy, as its

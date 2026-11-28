@@ -282,8 +282,7 @@ impl TrapLinksAvoidance {
         self.labels.get(label).copied().unwrap_or(self.run)
     }
 
-    /// Whether the Run itself leaves trap-link avoidance on, while at least
-    /// one declared Label switches it off.
+    /// Whether at least one declared Label switches trap-link avoidance off.
     pub(crate) fn any_label_off(&self) -> bool {
         self.labels.values().any(|avoids| !*avoids)
     }

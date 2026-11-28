@@ -86,7 +86,8 @@ pub enum Effect {
     /// Its page failed its Page check.
     PageCheckFailed,
     /// A Wall allowance refetch was refused by the site (ADR 0052): never
-    /// scores down, retires, rotates, or escalates the Session.
+    /// scores down, retires, rotates, or escalates the Session. Wired once
+    /// Wall allowance refetch lands (issue 757).
     WallRefetchRefused,
     /// Its ending says nothing of the Session, such as a handler's own
     /// failure or skip.

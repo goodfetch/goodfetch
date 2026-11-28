@@ -987,6 +987,21 @@ impl Sessions {
         Box::pin(self.new_page(&session, &Map::new(), &pooled.place, context)).await
     }
 
+    /// Whether the pooled Session `pooled` names in `run_id` has already
+    /// opened its browser context (spec #600; ADR 0102).
+    pub(crate) async fn is_pool_session_open(
+        &self,
+        run_id: &RunId,
+        pooled: &PooledSession,
+    ) -> bool {
+        let state = self.state.lock().await;
+        state
+            .runs
+            .get(run_id)
+            .and_then(|run| run.pooled.get(&pooled.id))
+            .is_some_and(|cell| cell.initialized())
+    }
+
     /// The Session a crawl's Session pool names `pooled` in the live Run
     /// `run_id`, opened as [`Sessions::new_pool_page`] opens it when it has
     /// no browser context yet.

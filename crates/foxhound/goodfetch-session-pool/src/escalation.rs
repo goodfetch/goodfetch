@@ -23,8 +23,10 @@
 //! block ends the request `blocked`; the pool's `settle` then retires its
 //! Session as the cause says. Until Collie's Challenge ladder is wired
 //! into a Session pool, a Challenge on the browser ends `blocked` too.
-//! The per-domain record and the proxy-tier climb arrive with the next
-//! tickets of the spec.
+//! Each domain's proxy-tier record is driven by the state table in
+//! [`state`] (`apply`), climbing [`Ladder`] on blocks without a challenge,
+//! rotating within a rotatable provider when no higher kind is left, and
+//! running periodic trials on the cheaper kind when `trial_interval` is set.
 
 use std::time::{Duration, SystemTime};
 
@@ -393,25 +395,31 @@ fn decide_trial_settle(
         }
         SettleCause::StoppingCause => {
             let _ = apply(State::Trialing, Event::StoppingCause, position);
+            let transition = apply(State::Trialing, Event::TrialBlocked, position)
+                .expect("invariant: TrialBlocked is valid in Trialing");
             SettleDecision {
                 next: DomainEscalation {
                     tier: current,
-                    state: State::Escalated,
+                    state: transition.next,
                     next_trial_at: next_due(),
                 },
                 outcome: SettleOutcome::Unchanged,
                 retire_session: false,
             }
         }
-        SettleCause::Challenge | SettleCause::Other => SettleDecision {
-            next: DomainEscalation {
-                tier: current,
-                state: State::Escalated,
-                next_trial_at: next_due(),
-            },
-            outcome: SettleOutcome::Unchanged,
-            retire_session: false,
-        },
+        SettleCause::Challenge | SettleCause::Other => {
+            let transition = apply(State::Trialing, Event::TrialBlocked, position)
+                .expect("invariant: TrialBlocked is valid in Trialing");
+            SettleDecision {
+                next: DomainEscalation {
+                    tier: current,
+                    state: transition.next,
+                    next_trial_at: next_due(),
+                },
+                outcome: SettleOutcome::Unchanged,
+                retire_session: false,
+            }
+        }
     }
 }
 

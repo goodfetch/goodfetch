@@ -157,6 +157,33 @@ pub trait BrowserPages: Send + Sync {
         context: &'a CallContext,
     ) -> Opening<'a, Result<(PageId, Navigated), CallError>>;
 
+    /// Whether the Session `pooled` names in `run_id` has already opened its
+    /// browser context (spec #600; ADR 0102).
+    fn is_session_open<'a>(
+        &'a self,
+        _run_id: &'a RunId,
+        _pooled: &'a PooledSession,
+    ) -> Opening<'a, bool> {
+        Box::pin(std::future::ready(true))
+    }
+
+    /// Opens the browser context of the Session `pooled` names in `run_id`
+    /// without opening a page yet, so a crawl can report waiting reason
+    /// `session` while a new or replacement Session opens (spec #600;
+    /// ADR 0102).
+    ///
+    /// # Errors
+    ///
+    /// Those of `run.new_session`.
+    fn open_session<'a>(
+        &'a self,
+        _run_id: &'a RunId,
+        _pooled: &'a PooledSession,
+        _context: &'a CallContext,
+    ) -> Opening<'a, Result<(), CallError>> {
+        Box::pin(std::future::ready(Ok(())))
+    }
+
     /// Closes the page `page_id`, unless it is closed already.
     fn close<'a>(&'a self, page_id: &'a PageId) -> Opening<'a, ()>;
 

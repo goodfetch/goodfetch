@@ -667,7 +667,7 @@ fn exits_to(proving_ground: &ProvingGround, marker: &str) -> Vec<String> {
 /// rotated exit succeeds; against `/corpus/ip-block`, once the escalation
 /// budget (1 retirement per kind) is spent, the request ends `blocked` (#1141).
 ///
-/// Covers: story:8-220
+/// Covers: story:8-222
 #[cfg(unix)]
 #[test]
 fn rotation_within_a_provider_uses_fresh_sticky_exits_and_ends_blocked_when_budget_is_spent() {
@@ -825,7 +825,7 @@ fn run_trial_case(
 /// it up after it is blocked again; `escalation.trial_interval: null` runs no
 /// trial (#1141).
 ///
-/// Covers: story:8-222, setting:escalation.trial_interval
+/// Covers: story:8-220, setting:escalation.trial_interval
 #[cfg(unix)]
 #[test]
 fn periodic_trial_steps_down_on_success_stays_up_on_block_and_null_runs_no_trial() {
@@ -1293,5 +1293,309 @@ fn usage_tracks_proxy_bytes_per_kind_and_money_limit_stops_escalation_with_limit
             &json!([{ "count": 1, "name": "limit_reached" }]),
         ),
         "{report}"
+    );
+}
+
+/// A mid-attempt transport->browser escalation that hits `ip_block` on the
+/// escalated browser Session settles that escalated Session and re-admits the
+/// request on the replacement Session at the next proxy kind (`datacenter` ->
+/// `isp`) instead of terminating as `blocked`, without spending
+/// `crawl.retry.max` (spec #600).
+///
+/// Covers: story:8-218, story:8-217
+#[cfg(unix)]
+#[test]
+fn mid_attempt_transport_to_browser_escalation_re_admits_on_ip_block() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let fixtures = &proving_ground.description().fixtures;
+    let server = |name: &str, kind: &str| {
+        format!(
+            "{{ server = \"http://{}\", kind = \"{kind}\" }}",
+            fixtures.proxies[name]
+        )
+    };
+    env.user_configuration(&format!(
+        "[settings.proxy.providers.list]\nusername = \"{}\"\npassword = \"env:{PASSWORD_VARIABLE}\"\nservers = [{}, {}]\n",
+        fixtures.proxy_credentials.username,
+        server("datacenter", "datacenter"),
+        server("isp", "isp"),
+    ));
+    let password = fixtures.proxy_credentials.password.clone();
+    let cache = browser_cache(&env).expect("Playwright's Chrome for Testing is installed");
+    let mut engine = attached_with(&env, Some(Duration::from_secs(60)), |command| {
+        command.env(BROWSERS_PATH_VARIABLE, &cache);
+        command.env(PASSWORD_VARIABLE, &password);
+    });
+    let run_settings = settings(
+        &proving_ground,
+        &json!({
+            "fetch": { "tier": "auto", "http_from": "transport", "sample": { "count": 1 } },
+            "politeness": { "domain": { "concurrency": 1, "delay": 0 } },
+            "session": { "pool": { "max_size": 1 } },
+            "proxy": { "provider": "list" },
+            "escalation": { "proxy_kinds": ["datacenter", "isp"] },
+            "crawl": { "retry": { "max": 0 } },
+        }),
+    );
+
+    let mut esc_calls: Vec<(String, String)> = Vec::new();
+    let finished = crawl_declaring(
+        &mut engine,
+        "mid-attempt-escalate-ip-block",
+        &[
+            json!({
+                "url": proving_ground.url("scope.test", "/storage?mark=sample"),
+                "label": "page"
+            }),
+            json!({
+                "url": proving_ground.url("scope.test", "/storage?mark=esc"),
+                "label": "page"
+            }),
+        ],
+        &json!({ "page": {} }),
+        &run_settings,
+        &mut |_, handle| {
+            let url = handle["crawl_request"]["url"].as_str().unwrap_or_default();
+            if !url.contains("mark=esc") {
+                return json!({ "result": { "records": [] } });
+            }
+            let tier = handle["tier"].as_str().unwrap_or_default().to_owned();
+            let proxy_tier = handle["session"]["proxy_tier"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            esc_calls.push((tier.clone(), proxy_tier.clone()));
+            match (tier.as_str(), proxy_tier.as_str()) {
+                // 1) Transport HTTP run meets a Challenge -> mid-attempt escalation to browser.
+                ("http", "datacenter") => json!({
+                    "error": {
+                        "code": -32003,
+                        "message": "challenge",
+                        "data": { "code": "blocked", "retryable": false, "cause": "challenge" }
+                    }
+                }),
+                // 2) Escalated browser Session at datacenter meets ip_block -> must escalate to isp and re-admit.
+                ("browser", "datacenter") => json!({
+                    "error": {
+                        "code": -32003,
+                        "message": "ip block",
+                        "data": { "code": "blocked", "retryable": false, "cause": "ip_block" }
+                    }
+                }),
+                // 3) Replacement Session at isp succeeds.
+                _ => json!({ "result": { "records": [] } }),
+            }
+        },
+    );
+    assert_eq!(finished["result"]["lifecycle"], "finished");
+    let outcomes = engine.call(
+        "outcomes",
+        "run.outcomes",
+        &json!({ "run_id": "mid-attempt-escalate-ip-block" }),
+        &mut |_| None,
+    );
+    assert!(engine.finished());
+
+    let esc_outcome = outcomes["result"]["outcomes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| {
+            o["request"]["url"]
+                .as_str()
+                .is_some_and(|u| u.contains("mark=esc"))
+        })
+        .expect("outcome for mark=esc");
+    assert_eq!(
+        esc_outcome["kind"],
+        json!("succeeded"),
+        "mid-attempt transport->browser escalation hitting ip_block must re-admit on isp, not end blocked; calls={esc_calls:?}, outcomes={outcomes}"
+    );
+    assert_eq!(
+        esc_calls,
+        vec![
+            ("http".to_owned(), "datacenter".to_owned()),
+            ("browser".to_owned(), "datacenter".to_owned()),
+            ("browser".to_owned(), "isp".to_owned()),
+        ],
+        "expected transport challenge -> browser datacenter ip_block -> browser isp re-admission"
+    );
+    assert_eq!(
+        proxies_to(&proving_ground, "mark=esc"),
+        BTreeSet::from(["datacenter".to_owned(), "isp".to_owned()]),
+    );
+}
+
+/// A transport refusal (`ip_block` on `fetch.http_from: transport`) releases
+/// the request to re-sample the Label without spending `crawl.retry.max`, so
+/// a subsequent retryable failure still has the full retry budget (ADR 0093;
+/// #1145).
+///
+/// Covers: story:8-217
+#[cfg(unix)]
+#[test]
+fn transport_refusal_resample_release_preserves_crawl_retry_max() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let cache = browser_cache(&env).expect("Playwright's Chrome for Testing is installed");
+    let mut engine = attached_with(&env, Some(Duration::from_secs(60)), |command| {
+        command.env(BROWSERS_PATH_VARIABLE, &cache);
+    });
+    let run_settings = settings(
+        &proving_ground,
+        &json!({
+            "fetch": { "tier": "auto", "http_from": "transport", "sample": { "count": 1 } },
+            "politeness": { "domain": { "concurrency": 1, "delay": 0 } },
+            "crawl": { "retry": { "max": 1 } },
+        }),
+    );
+
+    let mut refused_once = false;
+    let mut failed_retryable_once = false;
+    let finished = crawl_declaring(
+        &mut engine,
+        "resample-preserves-retry",
+        &[
+            json!({
+                "url": proving_ground.url("scope.test", "/storage?mark=learn"),
+                "label": "page"
+            }),
+            json!({
+                "url": proving_ground.url("scope.test", "/storage?mark=resample"),
+                "label": "page"
+            }),
+        ],
+        &json!({ "page": {} }),
+        &run_settings,
+        &mut |_, handle| {
+            let url = handle["crawl_request"]["url"].as_str().unwrap_or_default();
+            if !url.contains("mark=resample") {
+                return json!({ "result": { "records": [] } });
+            }
+            let tier = handle["tier"].as_str().unwrap_or_default();
+            if tier == "http" && !refused_once {
+                refused_once = true;
+                return json!({
+                    "error": {
+                        "code": -32003,
+                        "message": "ip block on transport",
+                        "data": { "code": "blocked", "retryable": false, "cause": "ip_block" }
+                    }
+                });
+            }
+            if tier == "browser" && !failed_retryable_once {
+                failed_retryable_once = true;
+                return json!({
+                    "error": {
+                        "code": -32003,
+                        "message": "transient failure",
+                        "data": { "code": "navigation_failed", "retryable": true }
+                    }
+                });
+            }
+            json!({ "result": { "records": [] } })
+        },
+    );
+    assert_eq!(finished["result"]["lifecycle"], "finished");
+    let outcomes = engine.call(
+        "outcomes",
+        "run.outcomes",
+        &json!({ "run_id": "resample-preserves-retry" }),
+        &mut |_| None,
+    );
+    assert!(engine.finished());
+    assert!(refused_once && failed_retryable_once);
+    let resample_outcome = outcomes["result"]["outcomes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| {
+            o["request"]["url"]
+                .as_str()
+                .is_some_and(|u| u.contains("mark=resample"))
+        })
+        .expect("outcome for mark=resample");
+    assert_eq!(
+        resample_outcome["kind"],
+        json!("succeeded"),
+        "resample_release must not consume crawl.retry.max (1), leaving it for the subsequent retryable failure: {outcomes}"
+    );
+}
+
+/// Typed proxy/transport failures (such as a down proxy translated to
+/// `proxy_unavailable`) never trigger proxy-tier escalation, whereas a typed
+/// site block (`BlockCause::IpBlock`) climbs the configured ladder (ADR 0127;
+/// #1137).
+///
+/// Covers: story:8-241
+#[cfg(unix)]
+#[test]
+fn typed_transport_and_proxy_failures_never_trigger_escalation() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let fixtures = &proving_ground.description().fixtures;
+    let server = |name: &str, kind: &str| {
+        format!(
+            "{{ server = \"http://{}\", kind = \"{kind}\" }}",
+            fixtures.proxies[name]
+        )
+    };
+    env.user_configuration(&format!(
+        "[settings.proxy.providers.list]\nusername = \"{}\"\npassword = \"env:{PASSWORD_VARIABLE}\"\nservers = [{}, {}]\n",
+        fixtures.proxy_credentials.username,
+        server("down", "datacenter"),
+        server("isp", "isp"),
+    ));
+    let password = fixtures.proxy_credentials.password.clone();
+    let mut engine = attached_with(&env, Some(Duration::from_secs(60)), |command| {
+        command.env(PASSWORD_VARIABLE, &password);
+    });
+    let run_settings = settings(
+        &proving_ground,
+        &json!({
+            "fetch": { "tier": "http" },
+            "politeness": { "domain": { "concurrency": 1, "delay": 0 } },
+            "session": { "pool": { "max_size": 1 } },
+            "proxy": { "provider": "list" },
+            "escalation": { "proxy_kinds": ["datacenter", "isp"] },
+            "crawl": { "retry": { "max": 0 } },
+            "site_preferences": { "respect_robots_txt": false },
+        }),
+    );
+
+    let finished = crawl_declaring(
+        &mut engine,
+        "down-proxy-no-escalate",
+        &[json!({
+            "url": proving_ground.url("scope.test", "/storage?mark=down-proxy"),
+            "label": "page"
+        })],
+        &json!({ "page": {} }),
+        &run_settings,
+        &mut |_, _| json!({ "result": { "records": [] } }),
+    );
+    assert_eq!(finished["result"]["lifecycle"], "finished");
+    let outcomes = engine.call(
+        "outcomes",
+        "run.outcomes",
+        &json!({ "run_id": "down-proxy-no-escalate" }),
+        &mut |_| None,
+    );
+    assert!(engine.finished());
+
+    assert_eq!(
+        outcomes["result"]["outcomes"][0]["kind"],
+        json!("failed"),
+        "down proxy failure must end failed, not blocked or escalated: {outcomes}"
+    );
+    assert_eq!(
+        outcomes["result"]["outcomes"][0]["errors"][0]["code"],
+        json!("proxy_unavailable"),
+        "{outcomes}"
+    );
+    assert!(
+        proxies_to(&proving_ground, "mark=down-proxy").is_empty(),
+        "proxy failure must not escalate onto the isp proxy"
     );
 }

@@ -1063,6 +1063,11 @@ impl On<'_> {
         };
         // Its page needs a browser-page place, which it waits for before
         // its Session is drawn, so the draw may open one for it (#2178).
+        self.in_flight.lock().await.session_open_began(
+            self.run,
+            &self.leased.crawl_request.id,
+            &self.leased.waiting.key,
+        );
         let place = self.run.governor.share().admit(WorkKind::BrowserPage).await;
         // The loop answers from memory, at once: the attempt waits for it
         // whatever its lease, so the Session it draws is always settled.
@@ -1078,6 +1083,10 @@ impl On<'_> {
                 place: HeldPlace::holding(place),
             })
             .await;
+        self.in_flight
+            .lock()
+            .await
+            .session_open_ended(self.run, &self.leased.crawl_request.id);
         let Ok(drawn) = drawn else {
             return Answer::failed(AttemptFailure::named(
                 NAVIGATION_FAILED.name,
@@ -1530,6 +1539,7 @@ impl On<'_> {
                     facts.origin.clone(),
                 )
                 .await;
+                record_block(&run.trace, leased, self.session, &cause).await;
                 return Some(match self.on_block(&cause, choice, how) {
                     Action::MoveToBrowser => Ok(escalated_unhandled(
                         BLOCKED,
@@ -1640,6 +1650,23 @@ impl On<'_> {
             paid: false,
         };
         let tiers = &tiering.tiers;
+        if http.needs_session_open() {
+            self.in_flight.lock().await.session_open_began(
+                run,
+                &leased.crawl_request.id,
+                &leased.waiting.key,
+            );
+            let opened: Result<(), Unserved> = tokio::select! {
+                biased;
+                opened = http.open_session() => opened.map_err(|error| failed(&error).into()),
+                _ = lease.ended() => Err(Answer::LeaseEnded.into()),
+            };
+            self.in_flight
+                .lock()
+                .await
+                .session_open_ended(run, &leased.crawl_request.id);
+            opened?;
+        }
         let fetched = tokio::select! {
             biased;
             document = async {
@@ -1786,6 +1813,30 @@ impl On<'_> {
             None => Arc::clone(self.hand_over),
         };
         let handed_over = tiers.hand_over(Arc::clone(&hand_over));
+        if !tiers
+            .browser_session_open(run.identity.id(), self.in_browser)
+            .await
+        {
+            self.in_flight.lock().await.session_open_began(
+                run,
+                &leased.crawl_request.id,
+                &leased.waiting.key,
+            );
+            let opened_session = tokio::select! {
+                biased;
+                opened = tiers.open_browser_session(run.identity.id(), self.in_browser, self.context) => {
+                    opened.map_err(|error| failed(&error))
+                }
+                _ = lease.ended() => Err(Answer::LeaseEnded),
+            };
+            self.in_flight
+                .lock()
+                .await
+                .session_open_ended(run, &leased.crawl_request.id);
+            if let Err(answer) = opened_session {
+                return ended(answer);
+            }
+        }
         let opened = tokio::select! {
             biased;
             opened = tiers.browser(&hand_over, self.in_browser, &leased.crawl_request, self.context) => {
@@ -2039,6 +2090,32 @@ fn reached_through_trap(leased: &Leased) -> Option<Answer> {
     leased
         .trap_link_suspected
         .then(|| decoy::reached_through_trap(&leased.crawl_request.url))
+}
+
+/// Records a Block cause classified on a crawl request in the Run's
+/// Provenance log, including blocks that trigger Session retirement and
+/// proxy-tier escalation before the request succeeds on its replacement
+/// Session (ADRs 0021, 0023 and 0035; spec #600).
+async fn record_block(
+    trace: &RunTrace,
+    leased: &Leased,
+    session: &ServingSession,
+    cause: &BlockCause,
+) {
+    if !trace.logs_provenance() {
+        return;
+    }
+    let entry = serde_json::json!({
+        "action": "block",
+        "crawl_request_id": leased.crawl_request.id,
+        "url": leased.crawl_request.url,
+        "cause": cause.as_str(),
+        "session": session.id.0,
+        "proxy_tier": session.proxy_tier.as_str(),
+    });
+    if let Err(error) = trace.provenance(entry).await {
+        tracing::warn!(%error, "a block entry of the Run trace cannot be written");
+    }
 }
 
 /// Records in the Run's Provenance the `tier` of `leased`'s attempt and

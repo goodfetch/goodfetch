@@ -41,7 +41,7 @@ use std::fs::OpenOptions;
 use std::path::Path;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::SystemTime;
 
@@ -186,6 +186,9 @@ struct Site {
     linked: usize,
     /// The pages [`BESIDE_HOST`] answered.
     besides: Arc<AtomicU64>,
+    /// When set, the first request for `/page-0` answers `403` without a
+    /// challenge page so B1 exercises proxy-tier escalation (issue 1137).
+    escalating_403: Option<Arc<AtomicBool>>,
 }
 
 /// The seed that redirects, to [`MOVED_TO`].
@@ -361,6 +364,23 @@ impl Transport for Site {
                 ("content-length".to_owned(), body.len().to_string()),
             ];
             return Box::pin(std::future::ready(Ok(plain(200, headers, body))));
+        }
+        if path == "/page-0"
+            && self
+                .escalating_403
+                .as_ref()
+                .is_some_and(|once| once.swap(false, Ordering::Relaxed))
+        {
+            self.attempts.fetch_add(1, Ordering::Relaxed);
+            let body = "Forbidden".to_owned();
+            let headers = vec![
+                (
+                    "content-type".to_owned(),
+                    "text/html; charset=utf-8".to_owned(),
+                ),
+                ("content-length".to_owned(), body.len().to_string()),
+            ];
+            return Box::pin(std::future::ready(Ok(plain(403, headers, body))));
         }
         // [`body_bytes`] holds the site's own pages, not [`Frontier`]'s.
         let page = page(path, self.linked);
@@ -618,6 +638,9 @@ pub(crate) struct Options {
     pub(crate) second_engine: bool,
     /// The origins a code-free crawl starts from, each at its index.
     pub(crate) origins: Origins,
+    /// Answers the first request for `/page-0` with a 403 without a challenge
+    /// page so B1 exercises proxy-tier escalation (issue 1137).
+    pub(crate) escalating_403: bool,
 }
 
 /// The origins of the site a code-free crawl starts from.
@@ -729,6 +752,22 @@ fn set_limit(home: &Path, start: SystemTime, amount: u64, vfs: Option<String>) {
         .expect("invariant: a new home's ledger is writable");
 }
 
+/// Writes the user configuration declaring a two-kind `list` Proxy provider
+/// (`datacenter` -> `isp`) for B1's `escalating_403` cell (issue 1137).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "fixture setup writes user configuration before the engine starts, on no async worker"
+)]
+fn write_escalation_list_config(home: &Path) {
+    let folder = home.join("1");
+    std::fs::create_dir_all(&folder).expect("invariant: the fixture home is writable");
+    std::fs::write(
+        folder.join("configuration.toml"),
+        "version = \"0.1\"\n\n[settings.proxy.providers.list]\nservers = [{ server = \"http://127.0.0.1:1\", kind = \"datacenter\" }, { server = \"http://127.0.0.1:2\", kind = \"isp\" }]\n",
+    )
+    .expect("invariant: the fixture user configuration is writable");
+}
+
 /// Foxhound's engine on `tiers`, counting on `metrics`.
 fn foxhound(tiers: FetchTiers, metrics: Metrics) -> Engine {
     let identity = Identity {
@@ -764,6 +803,7 @@ pub(crate) fn crawl_with(home: &Path, start: SystemTime, seed: u64, options: Opt
         after_start,
         second_engine,
         origins,
+        escalating_403,
     } = options;
     let mut settings = settings;
     if after_start == AfterStart::BarrierCalls {
@@ -773,6 +813,9 @@ pub(crate) fn crawl_with(home: &Path, start: SystemTime, seed: u64, options: Opt
     let linked = linked_pages.unwrap_or(PAGES.len());
     if let Some(amount) = limit {
         set_limit(home, start, amount, setup_vfs);
+    }
+    if escalating_403 {
+        write_escalation_list_config(home);
     }
     let (sent, attempts) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
     let (hops, sitemaps) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
@@ -792,6 +835,7 @@ pub(crate) fn crawl_with(home: &Path, start: SystemTime, seed: u64, options: Opt
         requests: Arc::clone(&requests),
         linked,
         besides: Arc::clone(&besides),
+        escalating_403: escalating_403.then(|| Arc::new(AtomicBool::new(true))),
     });
     let started = crawl_start(
         settings,
@@ -1002,6 +1046,7 @@ pub(crate) fn start_with_seeds(
         requests: Arc::default(),
         linked: 0,
         besides: Arc::default(),
+        escalating_403: None,
     }));
     let engine = foxhound(tiers, Metrics::default());
     let seeds: Vec<Value> = urls

@@ -24,6 +24,7 @@ use crate::fetch_tiers::settings;
 const FOXHOUND: &str = env!("CARGO_BIN_EXE_goodfetch-foxhound");
 
 const HONEYPOT_RUN_ID: &str = "j050-honeypots";
+const HONEYPOT_OFF_RUN_ID: &str = "j050-honeypots-off";
 const LABYRINTH_RUN_ID: &str = "j050-labyrinth";
 const TRAPS_HOST: &str = "traps.test";
 
@@ -55,18 +56,14 @@ fn run_cli_crawl<C>(
         .documents
 }
 
-/// Checks that no honeypot under `/hp/` was fetched on [`TRAPS_HOST`] and
-/// every visible item `/items/I-0001..=I-0013` was fetched.
-fn assert_honeypots_avoided(proving_ground: &goodfetch_test_support::ProvingGround) {
+/// Counts honeypot requests under `/hp/` and collects distinct fetched visible
+/// item targets under `/items/` on [`TRAPS_HOST`].
+fn observe_traps(proving_ground: &goodfetch_test_support::ProvingGround) -> (usize, Vec<String>) {
     let observations = proving_ground.observations().unwrap();
     let hp_count = ReceivedRequests::of(&observations)
         .of_the_case()
         .filter(|request| request.host == TRAPS_HOST && request.target.as_str().starts_with("/hp/"))
         .count();
-    assert_eq!(
-        hp_count, 0,
-        "no honeypot link under /hp/ may be fetched by the Proving ground"
-    );
     let mut fetched_items: Vec<String> = ReceivedRequests::of(&observations)
         .of_the_case()
         .filter(|request| {
@@ -76,21 +73,19 @@ fn assert_honeypots_avoided(proving_ground: &goodfetch_test_support::ProvingGrou
         .collect();
     fetched_items.sort();
     fetched_items.dedup();
-    let expected_items: Vec<String> = (1..=13)
-        .map(|number| format!("/items/I-{number:04}"))
-        .collect();
-    assert_eq!(
-        fetched_items, expected_items,
-        "every visible item link must be fetched"
-    );
+    (hp_count, fetched_items)
 }
 
-/// Covers: story:8-230, story:8-231, block-cause:decoy
+/// Covers: story:8-226, story:8-227, story:8-230, row:CO-11, block-cause:decoy
 #[test]
 fn cli() {
     let mut run = JourneyRun::start("J-050", "cli", Path::new(FOXHOUND), ResultDocument::journey)
         .expect("J-050's cli variant starts");
     short_idle(run.env());
+    let mut hp_count_with_avoid = 0usize;
+    let mut fetched_items_with_avoid: Vec<String> = Vec::new();
+    let mut hp_count_with_avoid_off = 0usize;
+    let mut off_report = Value::Null;
     let mut labyrinth_outcomes: Vec<Value> = Vec::new();
     let mut labyrinth_report = Value::Null;
 
@@ -106,6 +101,7 @@ fn cli() {
                     &json!({
                         "fetch": { "tier": "browser" },
                         "crawl": { "max_depth": 1 },
+                        "politeness": { "domain": { "delay": 0, "concurrency": 4 } },
                         "site_preferences": { "respect_robots_txt": false },
                     }),
                 )
@@ -114,6 +110,7 @@ fn cli() {
             .unwrap();
             let start = proving_ground.url(TRAPS_HOST, "/hidden-links");
             let _ = run_cli_crawl(run, HONEYPOT_RUN_ID, &start, true, &browser_settings);
+            (hp_count_with_avoid, fetched_items_with_avoid) = observe_traps(proving_ground);
         },
     );
 
@@ -151,11 +148,53 @@ fn cli() {
         },
     );
 
-    run.check(
-        "No honeypot link is fetched by the Proving ground, and every visible item link is fetched",
+    run.step(
+        "Crawl the site's hidden-links page again with crawl.trap_links.avoid switched off and robots.txt off",
         |run| {
             let proving_ground = run.proving_ground().expect("J-050 has a Proving ground");
-            assert_honeypots_avoided(proving_ground);
+            let off_settings = run.env().folder().join("honeypot-off-settings.json");
+            std::fs::write(
+                &off_settings,
+                settings(
+                    proving_ground,
+                    &json!({
+                        "fetch": { "tier": "browser" },
+                        "crawl": { "max_depth": 1, "trap_links": { "avoid": false } },
+                        "politeness": { "domain": { "delay": 0, "concurrency": 4 } },
+                        "site_preferences": { "respect_robots_txt": false },
+                    }),
+                )
+                .to_string(),
+            )
+            .unwrap();
+            let start = proving_ground.url(TRAPS_HOST, "/hidden-links");
+            let _ = run_cli_crawl(run, HONEYPOT_OFF_RUN_ID, &start, true, &off_settings);
+            let (hp_after, _) = observe_traps(proving_ground);
+            hp_count_with_avoid_off = hp_after;
+            let report_out = command_line(run.env(), run.engine())
+                .args(["run", "report", HONEYPOT_OFF_RUN_ID, "--json"])
+                .run()
+                .unwrap();
+            assert_eq!(report_out.exit, Some(0), "{report_out}");
+            off_report =
+                serde_json::from_str(&report_out.stdout).expect("CLI printed JSON RunReport");
+        },
+    );
+
+    run.check(
+        "No honeypot link is fetched by the Proving ground, and every visible item link is fetched",
+        |_run| {
+            assert_eq!(
+                hp_count_with_avoid, 0,
+                "no honeypot link under /hp/ may be fetched by the Proving ground"
+            );
+            let expected_items: Vec<String> = (1..=13)
+                .map(|number| format!("/items/I-{number:04}"))
+                .collect();
+            assert_eq!(
+                fetched_items_with_avoid, expected_items,
+                "every visible item link must be fetched"
+            );
         },
     );
 
@@ -173,6 +212,34 @@ fn cli() {
                     .iter()
                     .any(|entry| entry["name"] == json!("decoy") && entry["count"] == json!(1)),
                 "expected decoy count 1 in Run report requests.by_block_cause: {labyrinth_report}"
+            );
+        },
+    );
+
+    run.check(
+        "With trap-link avoidance switched off, honeypot links are fetched and the Run report lists crawl.trap_links.avoid in weakened and trap_links_off in warnings",
+        |_run| {
+            assert!(
+                hp_count_with_avoid_off > 0,
+                "expected honeypots under /hp/ to be fetched when crawl.trap_links.avoid is false"
+            );
+            let weakened = off_report["weakened"]
+                .as_array()
+                .expect("Run report weakened");
+            assert!(
+                weakened
+                    .iter()
+                    .any(|entry| entry["key"] == json!("crawl.trap_links.avoid")),
+                "expected crawl.trap_links.avoid in Run report weakened: {off_report}"
+            );
+            let warnings = off_report["warnings"]
+                .as_array()
+                .expect("Run report warnings");
+            assert!(
+                warnings
+                    .iter()
+                    .any(|entry| entry["code"] == json!("trap_links_off")),
+                "expected trap_links_off in Run report warnings: {off_report}"
             );
         },
     );

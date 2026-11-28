@@ -586,7 +586,7 @@ async fn deliver(
             .flatten();
         let shown = (resolved, read.policy);
         let room = [halt.is_some(), free, starved];
-        show(run, &mut admission, shown, servers, room, &state);
+        show(run, &mut admission, shown, servers, room, &state, in_flight).await;
         let settles = !settling.is_empty();
         tokio::select! {
             biased;
@@ -643,13 +643,14 @@ fn has_room(servers: &mut [Serving], policy: CrawlPolicy) -> bool {
 /// `servers` stand, given whether it stops, whether a serving Connection
 /// has room and whether the governor starves it, with its admission's rate
 /// cap.
-fn show(
+async fn show(
     run: &CrawlRun,
     admission: &mut Admission,
     (resolved, policy): (&Resolved, CrawlPolicy),
     servers: &mut [Serving],
     [stopping, free, starved]: [bool; 3],
     state: &RunState,
+    in_flight: &SharedInFlight,
 ) {
     let serving = servers.iter_mut().any(Serving::serves);
     let handlers = servers.iter().map(|server| server.in_flight).sum();
@@ -666,7 +667,9 @@ fn show(
         room,
         (handlers, concurrency),
         &waiting_for_session,
-    );
+        in_flight,
+    )
+    .await;
 }
 
 /// Sets `count`, the crawl's `goodfetch.work_item.queued`, to the
@@ -1369,7 +1372,9 @@ async fn drained(
         run.identity.clock().now(),
         Room::None,
         &[],
-    );
+        in_flight,
+    )
+    .await;
     progress::show_idle(run, true);
     waited(run, (admission, state), servers, arrivals, in_flight, true).await
 }
@@ -1693,13 +1698,14 @@ fn settle_sessions(
     now: SystemTime,
 ) -> (Changes, bool) {
     let pool = state.pool();
-    let (on_session, on_transport) = match &attempt.escalated {
-        Some(escalated) => {
-            let _ = pool.settle(escalated, &waiting.key, effect, pool_settings, now);
-            (Effect::Neutral, Effect::Neutral)
-        }
-        None if attempt.transport_answered => (Effect::Neutral, effect),
-        None => (effect, Effect::Neutral),
+    let (escalated_outcome, on_session, on_transport) = match &attempt.escalated {
+        Some(escalated) => (
+            Some(pool.settle(escalated, &waiting.key, effect, pool_settings, now)),
+            Effect::Neutral,
+            Effect::Neutral,
+        ),
+        None if attempt.transport_answered => (None, Effect::Neutral, effect),
+        None => (None, effect, Effect::Neutral),
     };
     let session_outcome = pool.settle(
         &attempt.session,
@@ -1720,10 +1726,10 @@ fn settle_sessions(
         let _ = pool.settle(reader, &waiting.key, Effect::Neutral, pool_settings, now);
     }
     let changes = pool.changes();
-    let settle_outcome = if session_outcome == SettleOutcome::Unchanged {
-        transport_outcome
-    } else {
-        session_outcome
+    let settle_outcome = match escalated_outcome {
+        Some(outcome) => outcome,
+        None if session_outcome == SettleOutcome::Unchanged => transport_outcome,
+        None => session_outcome,
     };
     let escalate_retry = if settle_outcome.should_re_admit(state.escalations_used(&waiting.id)) {
         state.record_escalation(&waiting.id);

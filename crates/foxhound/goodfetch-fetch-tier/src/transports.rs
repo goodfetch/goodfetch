@@ -94,6 +94,7 @@ use goodfetch_engine::dns::{
 use goodfetch_engine::egress::{Gate, Policy, Refused, RequestKind};
 use goodfetch_engine::happy_eyeballs::Delays;
 use goodfetch_engine::local_addresses::SessionAddresses;
+use goodfetch_engine::request_signing::{RequestSigner, SignedHeaders};
 use goodfetch_engine::run::secret_error;
 use goodfetch_engine::tls::{
     CertificateExceptions, ClientCertificateFailure, ClientCertificates, Decision, SharedTrust,
@@ -240,6 +241,23 @@ pub enum TransportUnavailable {
     Resolver(#[from] ConfigurationUnreadable),
 }
 
+/// What identity a Session's own HTTP transport presents on each hop
+/// (ADRs 0021, 0045 and 0090; issues 2315 and 2497).
+#[derive(Clone, Debug)]
+pub enum TransportIdentity {
+    /// A `standard` Session's browser document request.
+    Browser(DocumentRequest),
+    /// An `identified` Session's product `User-Agent` and its Web Bot Auth
+    /// signer.
+    Identified {
+        /// `goodfetch-foxhound/<version>` with an optional ` (+<contact>)`.
+        user_agent: String,
+        /// Signs each request with `Signature-Agent`, `Signature-Input` and
+        /// `Signature`.
+        signer: Option<Arc<RequestSigner>>,
+    },
+}
+
 /// reqwest, the transport of `standard` and `identified` Sessions.
 #[derive(Clone, Debug)]
 pub struct Reqwest {
@@ -255,9 +273,9 @@ pub struct Reqwest {
     trust: SharedTrust,
     client_certificates: Option<ClientCertificates>,
     proxy: Option<ProxyRoute>,
-    /// The document request of its Session's browser, which each hop
-    /// presents; none for a transport that presents none.
-    document_request: Option<DocumentRequest>,
+    /// The identity its Session presents on each hop; none for a transport
+    /// that presents none.
+    identity: Option<TransportIdentity>,
 }
 
 /// The clients of one client-certificate scope: those offering HTTP/2 and
@@ -328,7 +346,7 @@ impl Reqwest {
             config.clock,
         );
         let transport = Self {
-            document_request: None,
+            identity: None,
             scopes: Scopes::default(),
             http1_origins: Http1Origins::default(),
             resolver,
@@ -345,12 +363,13 @@ impl Reqwest {
         Ok(transport)
     }
 
-    /// The transport presenting `request`, the document request of its
-    /// Session's browser, on every hop (ADR 0021): a `standard` Session's
-    /// own transport; with none, a hop leaves with its own headers alone.
+    /// The transport presenting `identity` on every hop (ADR 0021): a
+    /// `standard` Session's browser document request, or an `identified`
+    /// Session's product user agent and Web Bot Auth signer; with none, a
+    /// hop leaves with its own headers alone.
     #[must_use]
-    pub fn presenting(mut self, request: Option<DocumentRequest>) -> Self {
-        self.document_request = request;
+    pub fn presenting(mut self, identity: Option<TransportIdentity>) -> Self {
+        self.identity = identity;
         self
     }
 
@@ -614,16 +633,29 @@ impl Transport for Reqwest {
     }
 
     fn presents(&self, url: &Url) -> Headers {
-        self.document_request
-            .as_ref()
-            .map(|request| {
-                request
-                    .headers(url)
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_str()))
-                    .collect()
-            })
-            .unwrap_or_default()
+        match self.identity.as_ref() {
+            Some(TransportIdentity::Browser(request)) => request
+                .headers(url)
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect(),
+            Some(TransportIdentity::Identified { user_agent, .. }) => {
+                let mut headers = Headers::with_capacity(1);
+                headers.push("user-agent", user_agent.as_str());
+                headers
+            }
+            None => Headers::new(),
+        }
+    }
+
+    fn sign(&self, url: &Url) -> Option<SignedHeaders> {
+        match self.identity.as_ref() {
+            Some(TransportIdentity::Identified {
+                signer: Some(signer),
+                ..
+            }) => signer.sign(url),
+            _ => None,
+        }
     }
 
     fn send<'a>(&'a self, hop: &'a Hop, reuse: Reuse) -> Sending<'a, Sent> {

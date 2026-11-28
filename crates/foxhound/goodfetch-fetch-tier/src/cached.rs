@@ -176,6 +176,10 @@ impl Transport for Cached {
         self.transport.presents(url)
     }
 
+    fn sign(&self, url: &Url) -> Option<goodfetch_engine::request_signing::SignedHeaders> {
+        self.transport.sign(url)
+    }
+
     fn send<'a>(&'a self, hop: &'a Hop, reuse: Reuse) -> Sending<'a, Sent> {
         Box::pin(async move {
             let caching = &self.caching;

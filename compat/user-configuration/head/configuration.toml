@@ -211,6 +211,7 @@ brand = ["example"]
 [settings.identified]
 signing_key = "env:EXAMPLE"
 signature_agent = "https://bot.example"
+contact = "https://bot.example/contact"
 
 [settings.run_state]
 location = "example"

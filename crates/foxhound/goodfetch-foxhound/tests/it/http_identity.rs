@@ -10,10 +10,18 @@
 //! the pinned build without launching it: a new pin whose browser sends
 //! another document request fails it.
 
-use goodfetch_test_support::{ProvingGround, TestEnv, skipped_without_gui_session};
+use std::time::Duration;
+
+use data_encoding::BASE64;
+use goodfetch_engine::request_signing::{new_key, public_key};
+use goodfetch_test_support::{
+    ObservedRequest, ProvingGround, TestEnv, skipped_without_gui_session,
+};
 use rstest::rstest;
+use secrecy::ExposeSecret as _;
 use serde_json::{Value, json};
 
+use crate::attached_with;
 use crate::fetch_tiers::{engine, settings};
 use crate::frontier::{Inside, crawl_declaring, crawl_with};
 
@@ -294,4 +302,139 @@ fn a_page_request_on_the_http_tier_matches_one_from_a_browser_page(#[case] host:
         }
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// Each observed request `host` received for `target`, in order.
+fn observed(proving_ground: &ProvingGround, host: &str, target: &str) -> Vec<ObservedRequest> {
+    proving_ground
+        .received_requests()
+        .unwrap()
+        .every()
+        .filter(|request| request.host.split(':').next() == Some(host) && request.target == target)
+        .cloned()
+        .collect()
+}
+
+/// An `identified` Session's own HTTP transport (`fetch.tier: http`) sends
+/// the product user agent (`goodfetch-foxhound/<version>`, with an optional
+/// ` (+<contact>)` from `identified.contact`), none of the browser document
+/// headers claiming a browser (`Sec-CH-UA*`), and a verified Web Bot Auth
+/// signature on its document, its redirect hops and its robots.txt read
+/// (ADRs 0021, 0045 and 0090; issue 2497).
+///
+/// Covers: setting:identified.contact, setting:identified.signing_key, setting:identified.signature_agent, story:5-121
+#[rstest]
+#[case::without_contact(None)]
+#[case::with_contact(Some("https://bot.example/contact"))]
+fn an_identified_sessions_http_tier_sends_the_product_user_agent_and_signature(
+    #[case] contact: Option<&str>,
+) {
+    const REDIRECT_HOST: &str = "fetch-edge.test";
+    const SECURE_HOST: &str = "access.localhost";
+    const KEY_ENV: &str = "BOT_TEST_IDENTIFIED_HTTP_KEY";
+
+    let key = new_key().expect("a fresh Ed25519 key");
+    let public = public_key(&key).expect("the key's public half");
+    let directory = format!(
+        "data:application/http-message-signatures-directory;base64,{}",
+        BASE64.encode(json!({ "keys": [public] }).to_string().as_bytes())
+    );
+
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = attached_with(&env, Some(Duration::from_secs(60)), |command| {
+        command.env(KEY_ENV, key.expose_secret());
+    });
+
+    let mut identified = json!({
+        "signing_key": format!("env:{KEY_ENV}"),
+        "signature_agent": directory,
+    });
+    if let Some(address) = contact {
+        identified["contact"] = json!(address);
+    }
+
+    let finished = crawl_with(
+        &mut engine,
+        "http-identity-identified",
+        &[
+            json!({ "url": proving_ground.url(REDIRECT_HOST, "/redirect/301"), "label": "page" }),
+            json!({ "url": proving_ground.url(SECURE_HOST, "/identity"), "label": "page" }),
+        ],
+        &settings(
+            &proving_ground,
+            &json!({
+                "fetch": { "tier": "http" },
+                "browser": { "access_mode": "identified" },
+                "identified": identified,
+            }),
+        ),
+        &mut reads_nothing(),
+    );
+    assert!(engine.finished());
+    assert_eq!(finished["result"]["requests"]["succeeded"], 2, "{finished}");
+
+    let version = env!("CARGO_PKG_VERSION");
+    let expected_ua = match contact {
+        Some(address) => format!("goodfetch-foxhound/{version} (+{address})"),
+        None => format!("goodfetch-foxhound/{version}"),
+    };
+
+    for (host, target, verifies_inline) in [
+        (REDIRECT_HOST, "/robots.txt", true),
+        (REDIRECT_HOST, "/redirect/301", true),
+        (REDIRECT_HOST, "/target", true),
+        (SECURE_HOST, "/robots.txt", false),
+        (SECURE_HOST, "/identity", false),
+    ] {
+        let requests = observed(&proving_ground, host, target);
+        assert_eq!(requests.len(), 1, "{host}{target}: {requests:?}");
+        let request = &requests[0];
+        let headers: Headers = request
+            .headers
+            .iter()
+            .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+            .collect();
+        assert_eq!(
+            header(&headers, "user-agent"),
+            Some(expected_ua.as_str()),
+            "{host}{target}: {headers:?}"
+        );
+        let browser_headers: Vec<&str> = headers
+            .iter()
+            .filter(|(name, _)| {
+                name.starts_with("sec-ch-ua")
+                    || name.starts_with("sec-fetch-")
+                    || name == "upgrade-insecure-requests"
+            })
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert!(
+            browser_headers.is_empty(),
+            "{host}{target} carried browser headers: {browser_headers:?}"
+        );
+        let signature = request
+            .message_signature
+            .as_ref()
+            .unwrap_or_else(|| panic!("{host}{target} carried no Web Bot Auth signature"));
+        assert_eq!(
+            signature["signature_agent"],
+            json!(format!("\"{directory}\"")),
+            "{host}{target}: {signature}"
+        );
+        assert!(
+            signature["signature"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("sig1=:")),
+            "{host}{target}: {signature}"
+        );
+        if verifies_inline {
+            let verification = &signature["verification"];
+            assert_eq!(
+                (&verification["verified"], &verification["key_id"]),
+                (&json!(true), &json!(public.kid)),
+                "{host}{target}: {signature}"
+            );
+        }
+    }
 }

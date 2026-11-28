@@ -26,6 +26,10 @@
 //! more on a new connection, inside the same fetch: no attempt, retry or
 //! Politeness start counts it. The resend's own failure or answer is the
 //! fetch's, never sent again.
+//!
+//! Size: one hop's fetch pipeline — transport trait, failure enum, header
+//! composition/signing, resend loop and bounded body decoding — each stage
+//! sharing the hop's private state and types.
 
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -39,6 +43,7 @@ use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
 use goodfetch_engine::egress::{Gate, Policy, Refused, RequestKind};
 use goodfetch_engine::happy_eyeballs::FamilyUnavailable;
+use goodfetch_engine::request_signing::SignedHeaders;
 use goodfetch_engine::response_limits::{BodyFailure, Decoding, Limits};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::tls::{CertificateChanged, CertificateInvalid, ExceptionUsed};
@@ -202,6 +207,15 @@ pub trait Transport: Send + Sync {
     fn presents(&self, url: &Url) -> Headers {
         let _ = url;
         Headers::new()
+    }
+
+    /// The Web Bot Auth signature headers an `identified` Session's own
+    /// HTTP transport adds to a request to `url` (ADRs 0021 and 0045;
+    /// issues 1551 and 2497). None for `standard` and `stealth` Sessions,
+    /// and for browser-fetch, whose browser signs at its own interception.
+    fn sign(&self, url: &Url) -> Option<SignedHeaders> {
+        let _ = url;
+        None
     }
 
     /// The proxy its hops leave through, when it has one: what a failure
@@ -732,6 +746,16 @@ fn asked(transport: &dyn Transport, hop: &Hop) -> Hop {
     push_presented(&pairs[tail..], &mut headers);
     if !headers.contains("accept-encoding") {
         headers.push("accept-encoding", ACCEPT_ENCODING);
+    }
+    if let Some(signed) = transport.sign(&hop.url) {
+        headers.retain(|name, _| {
+            !SignedHeaders::NAMES
+                .iter()
+                .any(|signed_name| signed_name.eq_ignore_ascii_case(name))
+        });
+        for (name, value) in signed.into_entries() {
+            headers.push(name, value);
+        }
     }
     Hop {
         headers,

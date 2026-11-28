@@ -24,8 +24,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use bytes::Bytes;
+use goodfetch_engine::request_signing::SignedHeaders;
 use goodfetch_engine::settings::Resolved;
-use goodfetch_page::document_request::DocumentRequest;
 use goodfetch_page::{BrowserRun, TransportPermit, TransportProxy};
 use goodfetch_protocol::page::SessionId;
 use goodfetch_protocol::page::proxy::ProxyKind;
@@ -34,7 +34,7 @@ use url::Url;
 
 use crate::driver::{Body, CallFailure, Hop, Reuse, Sending, Sent, Transport, TransportFailure};
 use crate::headers::Headers;
-use crate::transports::{LocalSource, Reqwest, TransportConfig};
+use crate::transports::{LocalSource, Reqwest, TransportConfig, TransportIdentity};
 
 /// The proxies of a Run's Sessions on its HTTP tier, by Session, each
 /// opened on its Session's first hop; a retired Session's leaves with it.
@@ -44,8 +44,9 @@ pub(crate) struct SessionProxies {
     /// The Run's transport configuration, which each Session's proxied
     /// transport takes with its own local addresses and proxy.
     config: TransportConfig,
-    /// The document request each presents: its Sessions' browser's.
-    presents: Option<DocumentRequest>,
+    /// The identity each presents: its Sessions' browser document request
+    /// or `identified` user agent and signer.
+    presents: Option<TransportIdentity>,
     /// The Run's own transport, sending directly: a Session's hops around
     /// the proxy go on it, unless the Session holds addresses of its own.
     direct: Arc<dyn Transport>,
@@ -62,7 +63,7 @@ impl SessionProxies {
         run: &Arc<BrowserRun>,
         settings: &Resolved,
         config: TransportConfig,
-        presents: Option<DocumentRequest>,
+        presents: Option<TransportIdentity>,
         direct: Arc<dyn Transport>,
     ) -> Self {
         Self {
@@ -160,7 +161,7 @@ pub(crate) struct Proxied {
     ordinal: u64,
     /// Its transport's configuration, without the proxy.
     config: TransportConfig,
-    presents: Option<DocumentRequest>,
+    presents: Option<TransportIdentity>,
     /// Its transport around the proxy, for the hops `proxy.bypass` names.
     direct: Arc<dyn Transport>,
     /// Its proxy and the transport through it, once opened; none when the
@@ -280,8 +281,12 @@ impl Transport for Proxied {
 
     fn presents(&self, url: &Url) -> Headers {
         // Its transport through the proxy presents what the direct one
-        // does: its Sessions' browser's document request.
+        // does: its Sessions' browser's document request or declared identity.
         self.direct.presents(url)
+    }
+
+    fn sign(&self, url: &Url) -> Option<SignedHeaders> {
+        self.direct.sign(url)
     }
 }
 

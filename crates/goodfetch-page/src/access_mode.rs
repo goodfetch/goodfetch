@@ -31,10 +31,10 @@ use goodfetch_identity_profile::{
 };
 use goodfetch_protocol::catalog::Setting;
 use goodfetch_protocol::page::access_mode::{
-    BROWSER_ACCESS_MODE, IDENTIFIED_ITEMS, IDENTIFIED_SIGNATURE_AGENT, IDENTIFIED_SIGNING_KEY,
-    STEALTH_ALLOW_RUNTIME, STEALTH_CHROMIUM_BUILD, STEALTH_FINGERPRINT_METHOD,
-    STEALTH_GENERATED_IDENTITY, STEALTH_HUMAN_INPUT, STEALTH_IDENTITY_BRAND,
-    STEALTH_IDENTITY_DEVICE, STEALTH_IDENTITY_OS, STEALTH_ITEMS, masks,
+    BROWSER_ACCESS_MODE, IDENTIFIED_CONTACT, IDENTIFIED_ITEMS, IDENTIFIED_SIGNATURE_AGENT,
+    IDENTIFIED_SIGNING_KEY, STEALTH_ALLOW_RUNTIME, STEALTH_CHROMIUM_BUILD,
+    STEALTH_FINGERPRINT_METHOD, STEALTH_GENERATED_IDENTITY, STEALTH_HUMAN_INPUT,
+    STEALTH_IDENTITY_BRAND, STEALTH_IDENTITY_DEVICE, STEALTH_IDENTITY_OS, STEALTH_ITEMS, masks,
 };
 use goodfetch_protocol::page::{BROWSER_HEADLESS, BROWSER_HEADLESS_SHELL};
 use goodfetch_protocol::secret_reference::SecretReference;
@@ -462,10 +462,17 @@ impl Refusal {
             Self::SigningNotIdentified { key, mode } => SettingsError::NotApplicable {
                 key: key.to_owned(),
                 layer: SettingsLayer::Run,
-                fix: format!(
-                    "only an `identified` Session signs its requests, and this one opens `{}`: open it with `{access_mode}: identified`, or leave `{key}` out",
-                    mode.as_str()
-                ),
+                fix: if key == IDENTIFIED_CONTACT.name {
+                    format!(
+                        "only an `identified` Session declares a contact address, and this one opens `{}`: open it with `{access_mode}: identified`, or leave `{key}` out",
+                        mode.as_str()
+                    )
+                } else {
+                    format!(
+                        "only an `identified` Session signs its requests, and this one opens `{}`: open it with `{access_mode}: identified`, or leave `{key}` out",
+                        mode.as_str()
+                    )
+                },
             },
             Self::UnsignedIdentified { key, layer } => SettingsError::Invalid {
                 key: key.to_owned(),

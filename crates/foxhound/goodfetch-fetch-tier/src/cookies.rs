@@ -284,6 +284,10 @@ impl Transport for WithJar {
         }
         headers
     }
+
+    fn sign(&self, url: &Url) -> Option<goodfetch_engine::request_signing::SignedHeaders> {
+        self.transport.sign(url)
+    }
 }
 
 #[cfg(test)]

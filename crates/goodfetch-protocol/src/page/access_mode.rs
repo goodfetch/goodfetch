@@ -282,9 +282,71 @@ pub const IDENTIFIED_SIGNATURE_AGENT: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
-/// What an `identified` Session signs its requests with, which a Session in
-/// another mode never does.
-pub const IDENTIFIED_ITEMS: [&Setting; 2] = [&IDENTIFIED_SIGNING_KEY, &IDENTIFIED_SIGNATURE_AGENT];
+/// The longest `identified.contact` value, enough for a URL or email
+/// address placed in a `User-Agent` comment.
+const CONTACT_LIMIT: usize = 512;
+
+/// `identified.contact`'s values: a contact URL or email address appended
+/// to an `identified` Session's product `User-Agent` as ` (+<address>)`,
+/// so printable non-whitespace ASCII without `(`, `)` or `\`.
+pub const CONTACT_SHAPE: ValueShape = ValueShape {
+    name: "IdentifiedContact",
+    check: |value| {
+        let Some(text) = value.as_str() else {
+            return Err(format!("a contact URL or email address, found `{value}`"));
+        };
+        if text.is_empty() {
+            return Err("a non-empty contact URL or email address".to_owned());
+        }
+        if text.len() > CONTACT_LIMIT {
+            return Err(format!(
+                "at most {CONTACT_LIMIT} bytes, found {}",
+                text.len()
+            ));
+        }
+        match text.chars().find(|character| {
+            !matches!(character, '!'..='~') || matches!(character, '(' | ')' | '\\')
+        }) {
+            Some(character) => Err(format!(
+                "printable ASCII without spaces, `(`, `)` or `\\`, found {character:?}"
+            )),
+            None => Ok(()),
+        }
+    },
+    schema: || {
+        json!({
+            "type": "string",
+            "minLength": 1,
+            "maxLength": CONTACT_LIMIT,
+            "pattern": "^[!-'*-\\[\\]-~]+$",
+            "description": "A contact URL or email address appended to an `identified` Session's product `User-Agent` as ` (+<address>)`.",
+        })
+    },
+    examples: || vec![json!("https://bot.example/contact")],
+};
+
+/// `identified.contact` (ADRs 0021 and 0090; #2497).
+pub const IDENTIFIED_CONTACT: Setting = Setting {
+    name: "identified.contact",
+    description: "The contact address an `identified` Session appends to its product `User-Agent`, as `goodfetch-foxhound/<version> (+<address>)`, such as `https://bot.example/contact` or `ops@bot.example`. None by default, in which case the header ends at the version. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.",
+    kind: ValueKind::Shape(&CONTACT_SHAPE),
+    default: none,
+    clearable: true,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// What an `identified` Session sends as its declared identity, which a
+/// Session in another mode never does.
+pub const IDENTIFIED_ITEMS: [&Setting; 3] = [
+    &IDENTIFIED_SIGNING_KEY,
+    &IDENTIFIED_SIGNATURE_AGENT,
+    &IDENTIFIED_CONTACT,
+];
 
 /// The items of a Session's Identity profile, which a `stealth` Session
 /// runs with and a Session in another mode never does.
@@ -366,9 +428,17 @@ const fn yields_to_identified(item: &'static Setting) -> Yielding {
 
 /// Each item of [`IDENTIFIED_ITEMS`] yields to an Access mode that is not
 /// `identified`.
-pub const SIGNING_YIELDS_TO_THE_ACCESS_MODE: [Yielding; 2] = [
+pub const SIGNING_YIELDS_TO_THE_ACCESS_MODE: [Yielding; 3] = [
     yields_to_identified(&IDENTIFIED_SIGNING_KEY),
     yields_to_identified(&IDENTIFIED_SIGNATURE_AGENT),
+    Yielding {
+        key: &IDENTIFIED_CONTACT,
+        when: set,
+        to: &BROWSER_ACCESS_MODE,
+        to_values: not_identified,
+        unless: None,
+        reason: "only an `identified` Session declares a contact address",
+    },
 ];
 
 /// The Access mode's entries: its settings.
@@ -393,6 +463,7 @@ pub const ENTRIES: Entries = Entries {
         STEALTH_ALLOWED_BUILDS,
         IDENTIFIED_SIGNING_KEY,
         IDENTIFIED_SIGNATURE_AGENT,
+        IDENTIFIED_CONTACT,
     ],
     hook_stages: &[],
     shared_type_values: &[],

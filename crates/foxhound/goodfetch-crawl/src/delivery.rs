@@ -250,9 +250,13 @@ pub(crate) async fn drive(
     let interface = local_interface(settings.resolved());
     let built = match run_source(settings.resolved(), interface.as_ref()) {
         Ok(local) => {
-            let engine = servers[0].context.engine();
             tiers
-                .built(&run.browser, engine, settings.resolved(), local)
+                .built(
+                    &run.browser,
+                    &servers[0].context,
+                    settings.resolved(),
+                    local,
+                )
                 .await
         }
         Err(error) => Err(error),

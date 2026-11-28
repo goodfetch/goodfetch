@@ -45,12 +45,14 @@ use goodfetch_engine::egress::Policy;
 use goodfetch_engine::happy_eyeballs::Delays;
 use goodfetch_engine::home::Home;
 use goodfetch_engine::known_certificates::ExceptionKind;
+use goodfetch_engine::request_signing::RequestSigner;
 use goodfetch_engine::retry_after::{self, RetryAfter};
 use goodfetch_engine::robots_txt::{Answer, MAX_SIZE};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_trace::RunTrace;
 use goodfetch_engine::runs::{ReportWarnings, RunKeys};
-use goodfetch_engine::settings::{Effective, Resolved, RunSettings, get_or_default};
+use goodfetch_engine::secrets::Purpose;
+use goodfetch_engine::settings::{Effective, Resolved, RunSettings, get_or_default, value_as};
 use goodfetch_engine::tls::{
     CertificateExceptions, ClientCertificates, ExceptionUsed, PinBook, Trust,
 };
@@ -65,13 +67,13 @@ use goodfetch_extractor::BuiltIn;
 use goodfetch_extractor::fields::Found;
 use goodfetch_page::HeaderPlaceholders;
 use goodfetch_page::blocks::Block;
-use goodfetch_page::document_request::{DocumentRequest, Unread};
+use goodfetch_page::document_request::Unread;
 use goodfetch_page::page_value::{
     BrowserPages, DiscoveredByClicking, HandlerPages, KeptFrom, KeptTree, Observer, OwnFetch,
     PageValue, PooledSession, ProgramPages, Reader, ServedDocument, ServedFormatsAhead,
 };
 use goodfetch_protocol::browser_cache::PinnedBy;
-use goodfetch_protocol::catalog::Setting;
+use goodfetch_protocol::catalog::{Product, Setting};
 use goodfetch_protocol::connection::CLOSED;
 use goodfetch_protocol::foxhound::crawl::{
     CRAWL_CONTENT_TYPES, CRAWL_HANDLE_STATUSES, CRAWL_START, CrawlRequest,
@@ -91,6 +93,10 @@ use goodfetch_protocol::foxhound::provenance::{
 use goodfetch_protocol::foxhound::report::BROWSER_VERSION_UNREAD;
 use goodfetch_protocol::foxhound::settings::FETCH_BLOCK_CLASSIFICATION;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use goodfetch_protocol::page::access_mode::{
+    BROWSER_ACCESS_MODE, IDENTIFIED_CONTACT, IDENTIFIED_SIGNATURE_AGENT, IDENTIFIED_SIGNING_KEY,
+    STEALTH_FINGERPRINT_METHOD, masks,
+};
 use goodfetch_protocol::page::proxy::{PROXY_COUNTRY, PROXY_KIND, PROXY_PROVIDER, PROXY_SERVER};
 use goodfetch_protocol::page::read::PageField;
 use goodfetch_protocol::page::{
@@ -98,6 +104,7 @@ use goodfetch_protocol::page::{
     PageResponse, SessionId,
 };
 use goodfetch_protocol::run::{RunId, RunWarning};
+use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::settings::page_check::PageCheck;
 use goodfetch_protocol::settings::{
     CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SETTING_INVALID, SettingInvalidDetails,
@@ -127,7 +134,9 @@ use crate::gate::{Admitted, ChainGate, Gate, HandOver, Lease, RobotsTxtFetch};
 use crate::light_browser::LightBrowser;
 use crate::proxied::SessionProxies;
 use crate::redundant::{OfRun, Redundant, Requester};
-use crate::transports::{AddressCheck, BrowserFetch, LocalSource, Reqwest, TransportConfig};
+use crate::transports::{
+    AddressCheck, BrowserFetch, LocalSource, Reqwest, TransportConfig, TransportIdentity,
+};
 use crate::untouched::{self, Passed, UntouchedReaders};
 use crate::use_signals::UseSignals;
 
@@ -1116,10 +1125,11 @@ impl FetchTiers {
     pub async fn built(
         &self,
         run: &Arc<BrowserRun>,
-        engine: &EngineContext,
+        context: &CallContext,
         settings: &Resolved,
         local: Option<LocalSource>,
     ) -> Result<HttpTier, String> {
+        let engine = context.engine();
         let identity = &run.identity;
         let egress = Policy::of(settings).map_err(|error| error.to_string())?;
         let trust = Trust::of(settings, identity.owner()).await;
@@ -1144,18 +1154,17 @@ impl FetchTiers {
             local,
             delays: Delays::of(settings),
         };
-        // Every Session of the Run launches one build, so the document
-        // request its own transport presents is read once, here.
-        let presents = match self.served.browser.get() {
-            Some(pages) => match pages.document_request(&run.identity).await {
-                Ok(request) => request,
-                Err(unread) => {
-                    warn_version_unread((identity, &run.warnings), &unread).await;
-                    None
-                }
-            },
-            None => None,
-        };
+        // Every Session of the Run shares one transport identity: for an
+        // `identified` Run its product User-Agent and Web Bot Auth signer
+        // (ADRs 0021, 0045 and 0090; issue 2497), otherwise the document
+        // request of the browser build its Sessions would launch.
+        let presents = transport_identity(
+            self.served.browser.get(),
+            run,
+            &context.identity().product_version,
+            settings,
+        )
+        .await?;
         let reqwest = Reqwest::new(config.clone())
             .map_err(|error| error.to_string())?
             .presenting(presents.clone());
@@ -2768,8 +2777,9 @@ pub struct HttpTier {
 struct SessionTransports {
     /// The Run's transport configuration, its `local` replaced for each.
     config: TransportConfig,
-    /// The document request each presents: its Sessions' browser's.
-    presents: Option<DocumentRequest>,
+    /// The identity each presents: its Sessions' browser document request or
+    /// `identified` user agent and signer.
+    presents: Option<TransportIdentity>,
     built: Mutex<Built>,
 }
 
@@ -2790,7 +2800,7 @@ struct Built {
 }
 
 impl SessionTransports {
-    fn new(config: TransportConfig, presents: Option<DocumentRequest>) -> Self {
+    fn new(config: TransportConfig, presents: Option<TransportIdentity>) -> Self {
         Self {
             config,
             presents,
@@ -2896,6 +2906,97 @@ impl SessionTransports {
         }
         remove
     }
+}
+
+/// Whether `settings` resolves the Run's Access mode to `identified`.
+fn is_identified(settings: &Resolved) -> bool {
+    let mode: &str = settings.get(&BROWSER_ACCESS_MODE);
+    if mode != "identified" {
+        return false;
+    }
+    let method = settings.value(&STEALTH_FINGERPRINT_METHOD);
+    if !masks(method) {
+        return true;
+    }
+    let mode_layer = settings
+        .effective(&BROWSER_ACCESS_MODE)
+        .map_or(SettingsLayer::Default, |effective| effective.layer);
+    let method_layer = settings
+        .effective(&STEALTH_FINGERPRINT_METHOD)
+        .map_or(SettingsLayer::Default, |effective| effective.layer);
+    mode_layer >= method_layer
+}
+
+/// The identity `run`'s HTTP transport presents on each hop (ADRs 0021, 0045
+/// and 0090; issues 2315 and 2497).
+async fn transport_identity(
+    browser: Option<&Arc<dyn BrowserPages>>,
+    run: &Arc<BrowserRun>,
+    version: &goodfetch_protocol::connection::ProductVersion,
+    settings: &Resolved,
+) -> Result<Option<TransportIdentity>, String> {
+    if is_identified(settings) {
+        let product = Product::Foxhound.executable_name();
+        let user_agent = match settings.value(&IDENTIFIED_CONTACT).as_str() {
+            Some(contact) => format!("{product}/{version} (+{contact})"),
+            None => format!("{product}/{version}"),
+        };
+        let key_ref: Option<SecretReference> = value_as(
+            &IDENTIFIED_SIGNING_KEY,
+            settings.value(&IDENTIFIED_SIGNING_KEY),
+        );
+        let key_ref = key_ref.ok_or_else(|| {
+            format!(
+                "an `identified` Session signs each request, with `{}` and `{}`: set `{}`, or open the Session `standard`",
+                IDENTIFIED_SIGNING_KEY.name,
+                IDENTIFIED_SIGNATURE_AGENT.name,
+                IDENTIFIED_SIGNING_KEY.name
+            )
+        })?;
+        let agent = settings
+            .value(&IDENTIFIED_SIGNATURE_AGENT)
+            .as_str()
+            .ok_or_else(|| {
+                format!(
+                    "an `identified` Session signs each request, with `{}` and `{}`: set `{}`, or open the Session `standard`",
+                    IDENTIFIED_SIGNING_KEY.name,
+                    IDENTIFIED_SIGNATURE_AGENT.name,
+                    IDENTIFIED_SIGNATURE_AGENT.name
+                )
+            })?;
+        let purpose = Purpose {
+            placeholder: IDENTIFIED_SIGNING_KEY.name,
+            domain: None,
+            domains: &[],
+            layer: settings
+                .effective(&IDENTIFIED_SIGNING_KEY)
+                .map(|effective| effective.layer),
+            run_id: Some(run.identity.id()),
+        };
+        let key = run
+            .keys
+            .secrets()
+            .resolve(&key_ref, &purpose)
+            .await
+            .map_err(|error| error.to_string())?;
+        let signer = RequestSigner::new(&key, agent, run.entropy.fork().await)
+            .map_err(|error| error.to_string())?;
+        return Ok(Some(TransportIdentity::Identified {
+            user_agent,
+            signer: Some(Arc::new(signer)),
+        }));
+    }
+    let request = match browser {
+        Some(pages) => match pages.document_request(&run.identity).await {
+            Ok(request) => request,
+            Err(unread) => {
+                warn_version_unread((&run.identity, &run.warnings), &unread).await;
+                None
+            }
+        },
+        None => None,
+    };
+    Ok(request.map(TransportIdentity::Browser))
 }
 
 /// `transport` answering from `caching` first, when the Run does not only

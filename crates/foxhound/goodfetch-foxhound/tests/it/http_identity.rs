@@ -110,6 +110,172 @@ fn a_standard_sessions_http_tier_sends_its_browsers_document_request(#[case] hos
     assert_eq!(over_http, navigated);
 }
 
+/// Over TLS on a host that answers HTTP/2 (`fetch-edge.test`), trusted
+/// through `tls.trusted_cas` with robots.txt disabled so the document is
+/// the Session's first request to the origin: the document a Label forced
+/// onto `http` fetches arrives over `h2` with the same headers, values and
+/// order as the one a Label forced onto `browser` navigates to, `priority`
+/// included (ADR 0021; issue 2534).
+///
+/// Covers: story:5-121
+#[test]
+fn a_standard_sessions_http_tier_sends_its_browsers_document_request_over_tls_http2() {
+    const HOST: &str = "fetch-edge.test";
+    if skipped_without_gui_session(
+        "the `http` tier sends the full build's identity, where the headless shell shows `HeadlessChrome`",
+    ) {
+        return;
+    }
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    env.user_configuration(&format!(
+        "tls.trusted_cas.\"{HOST}\" = ['{}']\n",
+        proving_ground.description().ca.display()
+    ));
+    let mut engine = engine(&env);
+    let secure = |path: &str| format!("https://{HOST}:{}{path}", proving_ground.address().port());
+
+    let finished = crawl_declaring(
+        &mut engine,
+        "http-identity-tls-h2",
+        &[
+            json!({ "url": secure("/target?tier=http"), "label": "http" }),
+            json!({ "url": secure("/target?tier=browser"), "label": "browser" }),
+        ],
+        &json!({
+            "http": { "settings": { "fetch": { "tier": "http" } } },
+            "browser": { "settings": { "fetch": { "tier": "browser" } } },
+        }),
+        &settings(
+            &proving_ground,
+            &json!({ "site_preferences": { "respect_robots_txt": false } }),
+        ),
+        &mut reads_nothing(),
+    );
+    assert!(engine.finished());
+    assert_eq!(finished["result"]["requests"]["succeeded"], 2, "{finished}");
+
+    let over_http = observed(&proving_ground, HOST, "/target?tier=http");
+    let navigated = observed(&proving_ground, HOST, "/target?tier=browser");
+    assert_eq!((over_http.len(), navigated.len()), (1, 1));
+    assert_eq!(
+        (
+            over_http[0].protocol.as_str(),
+            navigated[0].protocol.as_str()
+        ),
+        ("h2", "h2"),
+        "raw http={:?}\nraw browser={:?}",
+        over_http[0].headers,
+        navigated[0].headers
+    );
+    let over_http_headers = received(&proving_ground, HOST, "/target?tier=http");
+    let navigated_headers = received(&proving_ground, HOST, "/target?tier=browser");
+    assert_eq!(over_http_headers, navigated_headers);
+    assert_eq!(
+        header(&over_http_headers[0], "priority"),
+        Some("u=0, i"),
+        "{over_http_headers:?}"
+    );
+}
+
+/// Over TLS HTTP/2, the robots.txt read, the first hop and each redirect
+/// hop carry `priority: u=0, i` while a request setting its own `priority`
+/// keeps it; over HTTP/1.1 (plain or over TLS), no `priority` is added
+/// (ADR 0021; issue 2534).
+///
+/// Covers: story:5-121, story:5-124
+#[test]
+fn http2_priority_follows_protocol_hops_and_caller_override() {
+    const H2_HOST: &str = "fetch-edge.test";
+    const H1_TLS_HOST: &str = "h1.fetch-edge.test";
+    const PLAIN_HOST: &str = "access.test";
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    env.user_configuration(&format!(
+        "tls.trusted_cas.\"{H2_HOST}\" = ['{}']\n",
+        proving_ground.description().ca.display()
+    ));
+    let mut engine = engine(&env);
+    let port = proving_ground.address().port();
+    let h2_redirect = format!("https://{H2_HOST}:{port}/redirect/301");
+    let h2_custom = format!("https://{H2_HOST}:{port}/target?custom-priority");
+    let h1_tls_redirect = format!("https://{H1_TLS_HOST}:{port}/redirect/301");
+    let plain_url = proving_ground.url(PLAIN_HOST, "/identity");
+
+    let finished = crawl_with(
+        &mut engine,
+        "http-identity-priority",
+        &[
+            json!({ "url": h2_redirect, "label": "page" }),
+            json!({ "url": h1_tls_redirect, "label": "page" }),
+            json!({ "url": plain_url, "label": "page" }),
+        ],
+        &settings(&proving_ground, &json!({ "fetch": { "tier": "http" } })),
+        &mut |inside: &mut Inside<'_>, handle: &Value| {
+            if handle["crawl_request"]["url"]
+                .as_str()
+                .is_some_and(|url| url.starts_with(&format!("https://{H2_HOST}:")))
+            {
+                let answer = inside.call(
+                    "page.request",
+                    &json!({
+                        "page_id": handle["page_id"],
+                        "url": h2_custom,
+                        "headers": { "Priority": "u=3" },
+                    }),
+                );
+                assert_eq!(answer["result"]["status"], 200, "{answer}");
+            }
+            json!({ "result": { "records": [] } })
+        },
+    );
+    assert!(engine.finished());
+    assert_eq!(finished["result"]["requests"]["succeeded"], 3, "{finished}");
+
+    for target in ["/robots.txt", "/redirect/301", "/target"] {
+        let h2_requests = observed(&proving_ground, H2_HOST, target);
+        assert_eq!(h2_requests.len(), 1, "h2 {target}: {h2_requests:?}");
+        assert_eq!(h2_requests[0].protocol, "h2");
+        let h2_headers = received(&proving_ground, H2_HOST, target);
+        assert_eq!(
+            h2_headers[0].last(),
+            Some(&("priority".to_owned(), "u=0, i".to_owned())),
+            "h2 {target}: {h2_headers:?}"
+        );
+
+        let h1_requests = observed(&proving_ground, H1_TLS_HOST, target);
+        assert_eq!(h1_requests.len(), 1, "h1-tls {target}: {h1_requests:?}");
+        assert_eq!(h1_requests[0].protocol, "http/1.1");
+        let h1_headers = received(&proving_ground, H1_TLS_HOST, target);
+        assert_eq!(
+            header(&h1_headers[0], "priority"),
+            None,
+            "h1-tls {target}: {h1_headers:?}"
+        );
+    }
+
+    let custom = observed(&proving_ground, H2_HOST, "/target?custom-priority");
+    assert_eq!(custom.len(), 1, "{custom:?}");
+    assert_eq!(custom[0].protocol, "h2");
+    let custom_headers = received(&proving_ground, H2_HOST, "/target?custom-priority");
+    let priorities: Vec<&str> = custom_headers[0]
+        .iter()
+        .filter(|(name, _)| name == "priority")
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert_eq!(priorities, vec!["u=3"], "{custom_headers:?}");
+
+    let plain = observed(&proving_ground, PLAIN_HOST, "/identity");
+    assert_eq!(plain.len(), 1, "{plain:?}");
+    assert_eq!(plain[0].protocol, "http/1.1");
+    let plain_headers = received(&proving_ground, PLAIN_HOST, "/identity");
+    assert_eq!(
+        header(&plain_headers[0], "priority"),
+        None,
+        "plain: {plain_headers:?}"
+    );
+}
+
 /// A crawl request forced onto `http` whose URL redirects: the robots.txt
 /// read before it, its first hop and the hop its redirect leads to each
 /// carry the Session's `User-Agent` and one header set.

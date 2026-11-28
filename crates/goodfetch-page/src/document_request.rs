@@ -58,6 +58,10 @@ const ACCEPT: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,imag
 /// What Chrome sends under its default locale.
 const ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
 
+/// What Chrome sends in `priority` for a document over HTTP/2 (RFC 9218;
+/// ADR 0021; issue 2534).
+const HTTP2_PRIORITY: &str = "u=0, i";
+
 /// The characters Chromium draws the made-up brand's two separators from.
 const BRAND_SEPARATORS: [&str; 11] = [" ", "(", ":", "-", ".", "/", ")", ";", "=", "?", "_"];
 
@@ -254,6 +258,14 @@ impl DocumentRequest {
         } else {
             &self.elsewhere
         }
+    }
+
+    /// The `priority` header value Chrome sends for a document over HTTP/2
+    /// (RFC 9218; ADR 0021; issue 2534), derived without launching a browser
+    /// and guarded by Foxhound's browser comparison test.
+    #[must_use]
+    pub fn http2_priority(&self) -> &'static str {
+        HTTP2_PRIORITY
     }
 
     /// A copy of this document request whose `accept-language` header is set

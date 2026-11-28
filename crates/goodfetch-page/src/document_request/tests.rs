@@ -57,9 +57,10 @@ fn the_user_agent_is_the_reduced_one_of_the_builds_platform(
     assert_eq!(
         (
             header(&request, "http://example.com/", "user-agent").as_deref(),
-            header(&request, "https://example.com/", "sec-ch-ua-platform").as_deref()
+            header(&request, "https://example.com/", "sec-ch-ua-platform").as_deref(),
+            request.http2_priority(),
         ),
-        (Some(user_agent), Some(hint))
+        (Some(user_agent), Some(hint), "u=0, i")
     );
 }
 

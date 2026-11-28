@@ -266,6 +266,10 @@ pub struct Reqwest {
     /// presenting none. Clones share them.
     scopes: Scopes,
     http1_origins: Http1Origins,
+    /// Origins whose TLS ALPN negotiated `http/1.1` on `clients.any`, so
+    /// later hops skip the HTTP/2 `priority` attempt and reuse the pooled
+    /// HTTP/1.1 connection directly (ADR 0021; issue 2534).
+    http1_alpn_origins: Http1Origins,
     /// The resolver of its address check and its connections.
     resolver: Arc<Resolver>,
     /// The connector its clients open their TCP connections through.
@@ -349,6 +353,7 @@ impl Reqwest {
             identity: None,
             scopes: Scopes::default(),
             http1_origins: Http1Origins::default(),
+            http1_alpn_origins: Http1Origins::default(),
             resolver,
             connect,
             trust,
@@ -472,6 +477,45 @@ impl Reqwest {
         }
     }
 
+    /// The `priority` header value this transport's Session presents on an
+    /// HTTP/2 hop (ADR 0021; issue 2534): `None` when the Session is not a
+    /// `standard` one presenting a browser document request.
+    fn http2_priority(&self) -> Option<&'static str> {
+        match self.identity.as_ref() {
+            Some(TransportIdentity::Browser(request)) => Some(request.http2_priority()),
+            _ => None,
+        }
+    }
+
+    /// Dispatches `hop` once on `client`, optionally requiring HTTP/2 and
+    /// appending `priority` at the end of its headers. Returns the reqwest
+    /// result and whether the attempt opened a new connection.
+    async fn send_once(
+        client: &reqwest::Client,
+        hop: &Hop,
+        http2_priority: Option<&str>,
+    ) -> (Result<reqwest::Response, reqwest::Error>, bool) {
+        let mut request = client.request(hop.method.clone(), hop.url.clone());
+        if http2_priority.is_some() {
+            request = request.version(http::Version::HTTP_2);
+        }
+        for (name, value) in &hop.headers {
+            request = request.header(name, value);
+        }
+        if let Some(priority) = http2_priority {
+            request = request.header("priority", priority);
+        }
+        if let Some(body) = &hop.body {
+            request = request.body(body.clone());
+        }
+        CONNECTED
+            .scope(Cell::new(false), async {
+                let response = request.send().await;
+                (response, CONNECTED.with(Cell::get))
+            })
+            .await
+    }
+
     /// Sends `hop` once on `clients`: its answer, or its failure with the
     /// TLS error its handshake ended with, if one did.
     async fn send_on(
@@ -480,21 +524,32 @@ impl Reqwest {
         hop: &Hop,
         reuse: Reuse,
     ) -> Result<Sent, (TransportFailure, Option<Box<rustls::Error>>)> {
-        let mut request = self
-            .client(clients, hop, reuse)
-            .request(hop.method.clone(), hop.url.clone());
-        for (name, value) in &hop.headers {
-            request = request.header(name, value);
+        let client = self.client(clients, hop, reuse);
+        // Over HTTPS on an origin not known to be HTTP/1.1-only, require HTTP/2
+        // when attaching the browser's `priority` header (issue 2534). If ALPN
+        // negotiates `http/1.1`, hyper-util rejects `Version::HTTP_2` before
+        // writing any HTTP bytes and returns the open HTTP/1.1 connection to
+        // the pool, so the immediate retry reuses it without `priority`.
+        let try_http2_priority = if hop.url.scheme() == "https"
+            && !self.http1_origins.contains(&hop.url)
+            && !self.http1_alpn_origins.contains(&hop.url)
+            && !hop.headers.contains("priority")
+        {
+            self.http2_priority()
+        } else {
+            None
+        };
+        let (mut response, mut connected) = Self::send_once(client, hop, try_http2_priority).await;
+        if try_http2_priority.is_some()
+            && response
+                .as_ref()
+                .is_err_and(|error| is_http2_unsupported(error))
+        {
+            self.http1_alpn_origins.insert(&hop.url);
+            let (retry_response, retry_connected) = Self::send_once(client, hop, None).await;
+            response = retry_response;
+            connected |= retry_connected;
         }
-        if let Some(body) = &hop.body {
-            request = request.body(body.clone());
-        }
-        let (response, connected) = CONNECTED
-            .scope(Cell::new(false), async {
-                let response = request.send().await;
-                (response, CONNECTED.with(Cell::get))
-            })
-            .await;
         let reused = reuse == Reuse::Allowed && !connected;
         let response = response.map_err(|error| {
             let failure = match failure_of(&error, &hop.url) {
@@ -600,6 +655,20 @@ fn client_certificate_failure(failure: &ClientCertificateFailure) -> TransportFa
     error.map_or(TransportFailure::Tls, |error| {
         TransportFailure::ClientCertificate(CallFailure(error))
     })
+}
+
+/// Whether `error` is hyper-util's `UserUnsupportedVersion`, returned before
+/// any request byte is written when a `Version::HTTP_2` request lands on a
+/// connection whose ALPN negotiated HTTP/1.1 (issue 2534).
+fn is_http2_unsupported(error: &(dyn Error + 'static)) -> bool {
+    let mut next = Some(error);
+    while let Some(source) = next {
+        if source.to_string() == "client error (UserUnsupportedVersion)" {
+            return true;
+        }
+        next = source.source();
+    }
+    false
 }
 
 /// The TLS error down `error`'s chain of sources, if its handshake ended

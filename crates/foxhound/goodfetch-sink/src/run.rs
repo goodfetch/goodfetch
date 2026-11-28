@@ -8,6 +8,7 @@
 //! writes the last batch and waits for a last delivery. [`contribution`]
 //! answers `sink.probe`, a probe of one Sink outside any Run.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
@@ -23,12 +24,11 @@ use goodfetch_protocol::foxhound::dataset::DatasetDeclaration;
 use goodfetch_protocol::foxhound::report::SinkStatus;
 use goodfetch_protocol::foxhound::sink::{
     CRAWL_MIN_SINK_GUARANTEE, CRAWL_ON_SINK_FAILURE, DeliveredAs, OnSinkFailure, SINK_DELIVER,
-    SINK_LIST, SINK_PROBE, SINKS, SinkSettings, SinkType, WriteMode,
+    SINK_LIST, SINK_PROBE, SINKS, SinkSettings, SinkType,
 };
 use goodfetch_protocol::run::{Lifecycle, Presence, RunKind, RunListParams};
 use goodfetch_protocol::settings::{
-    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SETTING_INVALID, SettingInvalidDetails,
-    SettingsLayer, TIMEOUT_SINK_WRITE,
+    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SettingsLayer, TIMEOUT_SINK_WRITE,
 };
 use rusqlite::Connection;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, watch};
@@ -37,11 +37,12 @@ use crate::contract::{Failure, GuaranteeClass, RunCopy};
 use crate::dead_letters;
 use crate::driver::{Driver, RetryOutcome, Status};
 use crate::guarantee;
-use crate::report::{self, SinkReportPart, SinkStateRow};
+use crate::report::{self, SinkExplainPart, SinkReportPart, SinkStateRow};
 use crate::sync::Mutex;
 use crate::throughput::DEFAULT_WRITE_TIMEOUT;
 
 mod built_in;
+mod check;
 mod deliver;
 mod ops;
 
@@ -78,12 +79,25 @@ impl Sinks {
         self,
         settings: &Resolved,
         declarations: &[DatasetDeclaration],
+        own_sinks: &BTreeSet<String>,
     ) -> Result<(), CallError> {
         let layer = layer(settings);
+        let declared_names: BTreeSet<&str> = declarations.iter().map(|d| d.name.as_str()).collect();
         entries(settings).try_for_each(|(name, sink)| {
+            if own_sinks.contains(&name) {
+                check::declared_datasets(&name, &sink, layer, &declared_names)?;
+            } else if !sink
+                .datasets
+                .iter()
+                .any(|dataset| declared_names.contains(dataset.as_str()))
+            {
+                // An inherited Sink naming none of this crawl's Datasets is
+                // inactive and delivers nothing (ADR 0103).
+                return Ok(());
+            }
             deliverable(&name, &sink, layer)?;
-            webhook_checked(&name, &sink, layer)?;
-            keyed(&name, &sink, layer, declarations)
+            check::webhook(&name, &sink, layer)?;
+            check::keyed(&name, &sink, layer, declarations)
         })
     }
 
@@ -101,6 +115,8 @@ impl Sinks {
         settings: &Resolved,
         runs: &Runs,
         daemon: Option<Arc<TaskOwner>>,
+        declared_datasets: Option<&BTreeSet<String>>,
+        own_sinks: &BTreeSet<String>,
     ) -> Delivery {
         let layer = layer(settings);
         let on_failure = on_sink_failure(settings);
@@ -112,7 +128,22 @@ impl Sinks {
         );
         let stop_requested = Arc::new(watch::Sender::new(None));
         let sinks = entries(settings)
-            .map(|(name, settings)| {
+            .map(|(name, mut settings)| {
+                let mut inactive_undeclared = Vec::new();
+                if let Some(declared) = declared_datasets
+                    && !own_sinks.contains(&name)
+                {
+                    let (matched, undeclared): (Vec<String>, Vec<String>) = settings
+                        .datasets
+                        .iter()
+                        .cloned()
+                        .partition(|dataset| declared.contains(dataset));
+                    if matched.is_empty() {
+                        inactive_undeclared = undeclared;
+                    } else {
+                        settings.datasets = matched;
+                    }
+                }
                 Arc::new(Sink {
                     name,
                     settings,
@@ -129,6 +160,7 @@ impl Sinks {
                     stopped: watch::Sender::new(false),
                     on_failure,
                     stop_requested: Arc::clone(&stop_requested),
+                    inactive_undeclared,
                 })
             })
             .collect();
@@ -193,6 +225,23 @@ impl Delivery {
     /// its blocking thread runs to its end.
     pub async fn start(&self) -> Result<(), CallError> {
         for sink in &self.sinks {
+            if !sink.inactive_undeclared.is_empty() {
+                sink.persist_state(
+                    SinkStateRow {
+                        sink: sink.name.clone(),
+                        guarantee_class: GuaranteeClass::AtLeastOnce,
+                        status: SinkStatus::Inactive,
+                        paused_reason: None,
+                        outside_dedup_window: 0,
+                        undeclared_datasets: sink.inactive_undeclared.clone(),
+                    },
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .await;
+                sink.stopped.send_replace(true);
+                continue;
+            }
             let probed = sink.probe().await;
             if let Err(cause) = &probed {
                 tracing::warn!(sink = %sink.name, %cause, "a Sink's probe at the Run's start failed");
@@ -285,6 +334,7 @@ pub fn contribution() -> Contribution {
         .with_run_state_tables(dead_letters::TABLES)
         .with_run_state_tables(report::TABLES)
         .with_report_part(Arc::new(SinkReportPart))
+        .with_explain_part(Arc::new(SinkExplainPart))
         .with_handler(Handler::new(&SINK_PROBE, ops::probe))
         .with_handler(Handler::new(&SINK_LIST, ops::list))
         .with_handler(Handler::new(&SINK_DELIVER, deliver::deliver_op))
@@ -321,6 +371,9 @@ struct Sink {
     on_failure: OnSinkFailure,
     /// Shared signal telling the crawl loop to stop when `on_failure == Stop`.
     stop_requested: Arc<watch::Sender<Option<String>>>,
+    /// Non-empty when this inherited Sink names none of the crawl's Datasets
+    /// and is therefore inactive for the Run (ADR 0103).
+    inactive_undeclared: Vec<String>,
 }
 
 /// What a Sink's delivery does after an attempt.
@@ -748,114 +801,6 @@ fn deliverable(name: &str, sink: &SinkSettings, layer: SettingsLayer) -> Result<
             layer,
             kind,
             fix: "use a built-in Sink type with its supported `deliver` mode".to_owned(),
-        },
-    ))
-}
-
-/// Refuses the Sink `name`, of entry `sink` set in `layer`, when its keyed
-/// write mode has no key for a Dataset it receives among `declarations`,
-/// or its own key names a field a schema of one of them does not require
-/// (ADR 0103).
-///
-/// # Errors
-///
-/// `setting_invalid` naming the entry's `key`.
-fn keyed(
-    name: &str,
-    sink: &SinkSettings,
-    layer: SettingsLayer,
-    declarations: &[DatasetDeclaration],
-) -> Result<(), CallError> {
-    if sink.mode.unwrap_or_default() == WriteMode::Append {
-        return Ok(());
-    }
-    let mut received = declarations
-        .iter()
-        .filter(|declaration| sink.datasets.contains(&declaration.name));
-    let own = sink.key.as_deref().filter(|own| !own.is_empty());
-    let refused = match own {
-        None => received
-            .find(|declaration| declaration.key.is_empty())
-            .map(|declaration| {
-                (
-                    format!(
-                        "its mode is keyed and it names no `key`, while the Dataset `{}` it receives declares none",
-                        declaration.name
-                    ),
-                    format!(
-                        "give the Sink a `key` of fields every Dataset it receives requires, declare a `key` on `{}`, or set `mode: append`",
-                        declaration.name
-                    ),
-                )
-            }),
-        Some(own) => received
-            .find_map(|declaration| {
-                let required = goodfetch_dataset::required_fields(declaration.schema.as_ref()?);
-                let field = own.iter().find(|field| !required.contains(&field.as_str()))?;
-                Some((
-                    format!(
-                        "its `key` names `{field}`, which the schema of the Dataset `{}` it receives does not require",
-                        declaration.name
-                    ),
-                    format!(
-                        "key the Sink on fields the schema of `{}` requires, or require `{field}` there",
-                        declaration.name
-                    ),
-                ))
-            }),
-    };
-    let Some((reason, fix)) = refused else {
-        return Ok(());
-    };
-    let key = format!("{}.{name}.key", SINKS.name);
-    Err(CallError::new(
-        &SETTING_INVALID,
-        format!(
-            "`{}` is invalid: {reason}; {fix}.",
-            named::setting_in(&key, layer)
-        ),
-        &SettingInvalidDetails {
-            key,
-            layer: Some(layer),
-            reason,
-            limit: None,
-            fix: Some(fix),
-        },
-    ))
-}
-
-/// Refuses a webhook Sink with no `webhook.signing_secret` at start with
-/// `setting_invalid` (ADRs 0008 and 0026; issue 1166).
-fn webhook_checked(name: &str, sink: &SinkSettings, layer: SettingsLayer) -> Result<(), CallError> {
-    if sink.sink_type != Some(SinkType::Webhook) {
-        return Ok(());
-    }
-    let has_secret = sink
-        .webhook
-        .as_ref()
-        .and_then(|w| w.signing_secret.as_deref())
-        .is_some_and(|s| !s.trim().is_empty());
-    if has_secret {
-        return Ok(());
-    }
-    let key = format!("{}.{name}.webhook.signing_secret", SINKS.name);
-    let reason =
-        "a webhook Sink requires `webhook.signing_secret` to sign Standard Webhooks deliveries"
-            .to_owned();
-    let fix =
-        format!("set `{key}` to a Secret reference holding a `whsec_` or `whsk_` signing key");
-    Err(CallError::new(
-        &SETTING_INVALID,
-        format!(
-            "`{}` is invalid: {reason}; {fix}.",
-            named::setting_in(&key, layer)
-        ),
-        &SettingInvalidDetails {
-            key,
-            layer: Some(layer),
-            reason,
-            limit: None,
-            fix: Some(fix),
         },
     ))
 }

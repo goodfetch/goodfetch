@@ -16,8 +16,8 @@ use goodfetch_protocol::settings::SettingsLayer;
 use serde_json::{Map, Value};
 
 use super::error::SettingsError;
-use super::setting;
 use super::values::{Values, over};
+use super::{setting, setting_product};
 
 /// The settings a Client applies to its own transport, of
 /// `Authority::ConnectionAlone`, which the engine takes only from a Client
@@ -150,4 +150,50 @@ pub fn beneath_connection(
         layer.insert(key.to_owned(), value);
     }
     Ok(layer)
+}
+
+/// Settings inherited from a Connection that do not apply to a Run's Product
+/// (e.g., `sinks` inherited onto a Collie Run), kept so `config.explain` lists
+/// them as unapplied / inactive (ADR 0103).
+pub type InheritedUnapplied = Vec<(&'static str, Value, Product)>;
+
+/// Like [`beneath_connection`], for a Run of `run_product` on an engine of
+/// `engine`: any key set only on `connection` (not `own`) whose Product
+/// `run_product` does not honour (such as `sinks` inherited from a Foxhound
+/// Connection into a Collie Run) is returned separately as unapplied rather
+/// than placed in the Run's own layer, so the Run starts and `config.explain`
+/// shows it inactive (ADR 0103).
+///
+/// # Errors
+///
+/// As [`Values::read`], for either.
+pub fn beneath_connection_for_run(
+    connection: &Map<String, Value>,
+    own: &Map<String, Value>,
+    engine: Product,
+    run_product: Product,
+) -> Result<(Map<String, Value>, InheritedUnapplied), SettingsError> {
+    if connection.is_empty() {
+        return Ok((own.clone(), Vec::new()));
+    }
+    let connection = Values::read(SettingsLayer::Run, connection, engine)?;
+    let own = Values::read(SettingsLayer::Run, own, engine)?;
+    let mut layer = Map::new();
+    let mut inherited_unapplied = Vec::new();
+    for (key, value) in connection.into_applied() {
+        let product = setting_product(key);
+        if !run_product.contains(product) && own.get(key).is_none() {
+            inherited_unapplied.push((key, value, product));
+        } else {
+            layer.insert(key.to_owned(), value);
+        }
+    }
+    for (key, value) in own.into_applied() {
+        let value = match (layer.get(key), setting(key)) {
+            (Some(below), Some(setting)) => over(setting, below, &value),
+            _ => value,
+        };
+        layer.insert(key.to_owned(), value);
+    }
+    Ok((layer, inherited_unapplied))
 }

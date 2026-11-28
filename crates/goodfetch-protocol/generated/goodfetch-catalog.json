@@ -6902,6 +6902,14 @@
           "description": "Whether it is fixed for a Run's life: a resume that changes it is\nrefused with `setting_not_applicable`, and only a new Run takes\nanother value (ADRs 0102 and 0120).",
           "type": "boolean"
         },
+        "inactive": {
+          "arrived_in": "0.1",
+          "description": "For `sinks`, the names of inherited Sinks that are inactive for this\nRun because none of their Datasets are declared by the crawl (or the\nRun is a Collie Run), in name order (ADR 0103).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "key": {
           "arrived_in": "0.1",
           "description": "Its key.",
@@ -32370,6 +32378,46 @@
         ],
         "value": {
           "type": "boolean"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "every",
+        "clearable": false,
+        "default": {},
+        "deprecated": null,
+        "description": "Per-Dataset settings, each by its Dataset's name, as `datasets.<name>.*`: `retention`, how long in milliseconds the Dataset's Records are kept before retention prunes them (unset by default). None by default. Set on a connection or a crawl's Run, from code, the project file, the CLI or a Recipe; a Label refuses it with `setting_not_applicable`.",
+        "fixed_for_run": false,
+        "name": "datasets",
+        "product": "foxhound",
+        "products": [
+          "foxhound"
+        ],
+        "scopes": [
+          "connection",
+          "run"
+        ],
+        "value": {
+          "additionalProperties": {
+            "additionalProperties": false,
+            "description": "One Dataset's settings, the entry of its name in `datasets` (ADR 0016).",
+            "properties": {
+              "retention": {
+                "arrived_in": "0.1",
+                "description": "How long, in milliseconds, the Dataset's Records are kept before\nretention prunes them; unset by default.",
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "type": "object"
         },
         "weakening": null,
         "weakens": false

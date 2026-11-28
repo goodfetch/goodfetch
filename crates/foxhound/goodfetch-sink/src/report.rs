@@ -5,9 +5,10 @@
 use goodfetch_engine::clock;
 use goodfetch_engine::mask::{Masks, Scope};
 use goodfetch_engine::run_state::{RunStateTables, run_row};
-use goodfetch_engine::runs::ReportPart;
+use goodfetch_engine::runs::{ExplainPart, ReportPart};
 use goodfetch_protocol::foxhound::report::{SinkReport, SinkStatus};
 use goodfetch_protocol::run::{RunKind, RunReport};
+use goodfetch_protocol::settings::SettingsExplanation;
 use rusqlite::{Connection, OptionalExtension as _};
 
 use crate::contract::GuaranteeClass;
@@ -205,6 +206,41 @@ impl ReportPart for SinkReportPart {
                 "sinks".to_owned(),
                 serde_json::to_value(sinks).expect("invariant: Sink reports encode"),
             );
+        }
+        Ok(())
+    }
+}
+
+/// `goodfetch-sink`'s [`ExplainPart`] (ADR 0103): marks inherited Sinks that
+/// are inactive for a live crawl Run in `config.explain`'s `sinks` entry.
+pub struct SinkExplainPart;
+
+impl ExplainPart for SinkExplainPart {
+    fn fill(
+        &self,
+        connection: &Connection,
+        explanation: &mut SettingsExplanation,
+    ) -> rusqlite::Result<()> {
+        if !run_row::is_of_kind(connection, RunKind::Crawl)?
+            || !has_table(connection, "sink_state")?
+        {
+            return Ok(());
+        }
+        let mut query = connection.prepare_cached(
+            "SELECT sink FROM sink_state WHERE status = 'inactive' ORDER BY sink",
+        )?;
+        let inactive: Vec<String> = query
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if inactive.is_empty() {
+            return Ok(());
+        }
+        if let Some(entry) = explanation
+            .settings
+            .iter_mut()
+            .find(|setting| setting.key == "sinks")
+        {
+            entry.inactive = inactive;
         }
         Ok(())
     }

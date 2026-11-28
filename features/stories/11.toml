@@ -2789,6 +2789,24 @@ journey = true
 status = "active"
 
 [[story]]
+id = 1065
+title = "As a developer, I want Sinks as `sinks.<name>.*` settings on a connection or a crawl's Run, `SinkSettings` typed (`type`, `datasets`, `mode`, `key`, destination as a Secret reference), a Label refusing them with `setting_not_applicable` and a Sink naming an undeclared Dataset failing the start with `setting_invalid` naming the closest, so that delivery is configured, not coded (ADRs 0026, 0103; CO-29)."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1066
+title = "As a developer, I want a keyed-mode Sink with no key where a received Dataset has none to fail the start with `setting_invalid` naming `sinks.<name>.key`, and an inherited Sink naming an undeclared Dataset to show inactive in `explainSettings()` and the report, so that a delivery mistake is caught before the first Record (ADR 0103; G3)."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
 id = 1143
 title = "As a developer whose program is written for Collie and meets a Foxhound engine, I want Foxhound's Notification events, Usage kinds and Limit scopes kept as unknown strings and a Foxhound error code arriving as its group's class, so that a program written for Collie keeps working when the engine is Foxhound (ADRs 0079, 0095; G3)."
 milestone = "M2 Client surfaces"

@@ -9773,6 +9773,12 @@ class ExplainedSetting(BaseModel):
     refused with `setting_not_applicable`, and only a new Run takes
     another value (ADRs 0102 and 0120).
     """
+    inactive: list[str] | None = None
+    """
+    For `sinks`, the names of inherited Sinks that are inactive for this
+    Run because none of their Datasets are declared by the crawl (or the
+    Run is a Collie Run), in name order (ADR 0103).
+    """
     key: str
     """Its key."""
     layer: SettingsLayer

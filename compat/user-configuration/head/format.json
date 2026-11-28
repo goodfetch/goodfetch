@@ -794,6 +794,27 @@
             },
             "type": "object"
           },
+          "datasets": {
+            "additionalProperties": {
+              "additionalProperties": false,
+              "description": "One Dataset's settings, the entry of its name in `datasets` (ADR 0016).",
+              "properties": {
+                "retention": {
+                  "arrived_in": "0.1",
+                  "description": "How long, in milliseconds, the Dataset's Records are kept before\nretention prunes them; unset by default.",
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                }
+              },
+              "type": "object"
+            },
+            "description": "Per-Dataset settings, each by its Dataset's name, as `datasets.<name>.*`: `retention`, how long in milliseconds the Dataset's Records are kept before retention prunes them (unset by default). None by default. Set on a connection or a crawl's Run, from code, the project file, the CLI or a Recipe; a Label refuses it with `setting_not_applicable`.",
+            "type": "object"
+          },
           "delivery": {
             "additionalProperties": false,
             "properties": {

@@ -480,6 +480,15 @@ class ConnectionDatasetSettings(TypedDict):
     search: NotRequired[ConnectionDatasetSearchSettings]
 
 
+class DatasetsEntry(TypedDict):
+    """One Dataset's settings, the entry of its name in `datasets` (ADR 0016)."""
+
+    retention: NotRequired[int | None]
+    """How long, in milliseconds, the Dataset's Records are kept before
+    retention prunes them; unset by default.
+    """
+
+
 class ConnectionEffectOutputSettings(TypedDict):
     """The `effect.output` settings of `FoxhoundSettings`."""
 
@@ -2088,6 +2097,12 @@ class FoxhoundSettings(TypedDict):
     crawl: NotRequired[ConnectionCrawlSettings]
 
     dataset: NotRequired[ConnectionDatasetSettings]
+
+    datasets: NotRequired[Mapping[str, DatasetsEntry]]
+    """Per-Dataset settings, each by its Dataset's name, as `datasets.<name>.*`: `retention`, how long in milliseconds the Dataset's Records are kept before retention prunes them (unset by default). None by default. Set on a connection or a crawl's Run, from code, the project file, the CLI or a Recipe; a Label refuses it with `setting_not_applicable`.
+
+    `datasets`.
+    """
 
     effect: NotRequired[ConnectionEffectSettings]
 
@@ -3785,6 +3800,12 @@ class CrawlSettings(TypedDict):
 
     dataset: NotRequired[RunDatasetSettings]
 
+    datasets: NotRequired[Mapping[str, DatasetsEntry]]
+    """Per-Dataset settings, each by its Dataset's name, as `datasets.<name>.*`: `retention`, how long in milliseconds the Dataset's Records are kept before retention prunes them (unset by default). None by default. Set on a connection or a crawl's Run, from code, the project file, the CLI or a Recipe; a Label refuses it with `setting_not_applicable`.
+
+    `datasets`.
+    """
+
     effect: NotRequired[RunEffectSettings]
 
     egress: NotRequired[RunEgressSettings]
@@ -3966,3 +3987,11 @@ DEPRECATED_SETTINGS: Final[Mapping[str, str]] = {
     "sample.echo_repeats": "Since 0.1, removed no earlier than 1.0: A sample setting, which the real catalog replaces.",
 }
 """Each deprecated setting, by its dotted wire key, with its deprecation's one text."""
+
+
+SinkSettings = SinksEntry
+"""One Sink's entry in `sinks.<name>.*` (ADRs 0026 and 0103)."""
+
+
+DatasetSettings = DatasetsEntry
+"""One Dataset's entry in `datasets.<name>.*` (ADR 0016)."""

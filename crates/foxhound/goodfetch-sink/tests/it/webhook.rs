@@ -12,7 +12,7 @@
     reason = "local loopback HTTP test receiver records deliveries in std::sync::Mutex"
 )]
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
@@ -26,6 +26,7 @@ use goodfetch_engine::webhook_signing::{
     VerifyingKey,
 };
 use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::foxhound::dataset::DatasetDeclaration;
 use goodfetch_protocol::foxhound::sink::WebhookPayload;
 use goodfetch_protocol::settings::SettingsLayer;
 use goodfetch_sink::{
@@ -455,9 +456,15 @@ fn webhook_without_signing_secret_is_refused_at_start_with_setting_invalid() {
         run: Values::read(SettingsLayer::Run, &missing_secret, Product::Foxhound).unwrap(),
         ..Layers::default()
     };
+    let declared = [DatasetDeclaration {
+        name: "pages".to_owned(),
+        schema: None,
+        key: Vec::new(),
+    }];
+    let own = BTreeSet::from(["hooks".to_owned()]);
     let resolved = resolve(&layers, Product::Foxhound, Product::Foxhound).unwrap();
     let refusal = Sinks::new()
-        .check(&resolved, &[])
+        .check(&resolved, &declared, &own)
         .expect_err("webhook without signing_secret must be refused");
     assert_eq!(refusal.code(), "setting_invalid");
     assert!(
@@ -487,6 +494,6 @@ fn webhook_without_signing_secret_is_refused_at_start_with_setting_invalid() {
     };
     let ok_resolved = resolve(&ok_layers, Product::Foxhound, Product::Foxhound).unwrap();
     Sinks::new()
-        .check(&ok_resolved, &[])
+        .check(&ok_resolved, &declared, &own)
         .expect("webhook with signing_secret is accepted");
 }

@@ -37,6 +37,7 @@ mod public_items;
 mod resume;
 mod seeds;
 mod settings;
+mod sinks;
 mod test_values;
 mod workers;
 

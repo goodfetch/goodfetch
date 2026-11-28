@@ -51,6 +51,24 @@ pub trait ReportPart: Send + Sync {
     fn fill(&self, connection: &Connection, report: &mut RunReport) -> rusqlite::Result<()>;
 }
 
+/// What an area adds to `config.explain` for a live Run (ADR 0103), such
+/// as marking inherited Sinks that are inactive for the Run: given through
+/// its composition value, it reads the Run's committed state on
+/// `connection` and updates `explanation`.
+pub trait ExplainPart: Send + Sync {
+    /// Updates `explanation` from the live Run's `connection`.
+    ///
+    /// # Errors
+    ///
+    /// When the Run's state cannot be read: the explanation then goes
+    /// without this part, and the failure is logged.
+    fn fill(
+        &self,
+        connection: &Connection,
+        explanation: &mut goodfetch_protocol::settings::SettingsExplanation,
+    ) -> rusqlite::Result<()>;
+}
+
 /// What the engine knows of a Run's end beside its state.
 pub(super) struct EndFacts {
     pub(super) run_id: RunId,

@@ -70,6 +70,7 @@ pub use goodfetch_collie_client::{
     verify_webhook_with,
 };
 pub use goodfetch_protocol::foxhound::crawl::CrawlExtraction;
+pub use goodfetch_protocol::foxhound::dataset::DatasetSettings;
 pub use goodfetch_protocol::foxhound::declaration::CrawlDeclaration;
 /// Foxhound's Error codes, each a value of [`ErrorCode`] (ADR 0099):
 /// `error_code::HANDLER_FAILED` equals the code of an error read from the
@@ -88,7 +89,12 @@ pub use goodfetch_protocol::foxhound::outcomes::{
 pub use goodfetch_protocol::foxhound::progress::{CrawlRunProgress, RequestProgress};
 pub use goodfetch_protocol::foxhound::provenance::RecordProvenance;
 pub use goodfetch_protocol::foxhound::rejections::RejectedRecord;
-pub use goodfetch_protocol::foxhound::report::{CrawlRunReport, RequestCounts};
+pub use goodfetch_protocol::foxhound::report::{CrawlRunReport, RequestCounts, SinkReport};
+pub use goodfetch_protocol::foxhound::sink::{
+    DeliveredAs, GuaranteeClass, OnSinkFailure, SchemaContract, SinkBatch, SinkEmbedding,
+    SinkFilePart, SinkFiles, SinkRate, SinkSchema, SinkSettings, SinkStatus, SinkType, SinkWebhook,
+    WebhookPayload, WriteMode,
+};
 pub use goodfetch_protocol::notifications::{
     FullNotification, NotificationData, NotificationEvent, NotificationPayload, ThinNotification,
     WebhookInvalidDetails, WebhookInvalidReason,

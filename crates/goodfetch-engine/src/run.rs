@@ -84,7 +84,8 @@ use crate::runs::{
 };
 use crate::secrets::SecretError;
 use crate::settings::{
-    self, Opening, Resolved, RunSettings, SettingsError, beneath_connection, check_scope,
+    self, Opening, Resolved, RunSettings, SettingsError, beneath_connection,
+    beneath_connection_for_run, check_scope,
 };
 
 pub mod accounts;
@@ -1141,6 +1142,16 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
     let recording_bytes = params.recording_bytes;
     let inputs = start_inputs(params.plan, params.recording);
     let limits = StartLimits::checked(params.limits, run_id.as_ref(), &context).await?;
+    let engine = context.identity().product;
+    let refused = |error: SettingsError| settings_error(&error, &context);
+    check_scope(&params.settings, SettingScope::Run, engine).map_err(refused)?;
+    let (collie_settings, inherited_unapplied) = beneath_connection_for_run(
+        context.connection_settings(),
+        &params.settings,
+        engine,
+        Product::Collie,
+    )
+    .map_err(refused)?;
     let (settings, _) = context
         .engine()
         .settings()
@@ -1148,7 +1159,7 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
             run: Some(Product::Collie),
             project: params.project,
             recipe: None,
-            settings: run_layer(&params.settings, &context)?,
+            settings: collie_settings,
             origin: Some(run_origin(context.surface())),
             registered: context.registered_settings().clone(),
             acting_for_model: context.surface().acts_for_model(),
@@ -1156,6 +1167,7 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
         })
         .await
         .map_err(|error| settings_error(&error, &context))?;
+    let settings = settings.with_unapplied(inherited_unapplied);
     let prepared = prepare_recording(
         recording_mode,
         recording_bytes,

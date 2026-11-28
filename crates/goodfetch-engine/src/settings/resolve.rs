@@ -248,6 +248,13 @@ impl Resolved {
         self.settings.get(setting.name)
     }
 
+    /// Records a setting inherited from a higher scope (such as a Connection's
+    /// `sinks` on a Collie Run) that does not apply to this Run, so
+    /// `config.explain` lists it as unapplied / inactive (ADR 0103).
+    pub(crate) fn add_unapplied(&mut self, key: &'static str, unapplied: Unapplied) {
+        self.unapplied.insert(key, unapplied);
+    }
+
     /// Each `timeout.*` Duration setting the Product honours that resolves a
     /// timeout, with its value and the layer that set it, in the catalog's
     /// order: what `hello`'s result reports, so a Client bounds a call it
@@ -477,26 +484,37 @@ impl Resolved {
                 user_settable: effective.locked_by.is_none() && user_settable(key),
                 fixed_for_run: keys::fixed_for_run(key),
                 yields_to: self.yields_to(key, effective),
+                inactive: Vec::new(),
             })
-            .chain(
-                self.unapplied
-                    .iter()
-                    .map(|(key, unapplied)| ExplainedSetting {
-                        key: (*key).to_owned(),
-                        products: honouring(unapplied.product),
-                        applied: false,
-                        value: unapplied.value.clone(),
-                        layer: unapplied.layer,
-                        origin: None,
-                        preset: None,
-                        locked_by: None,
-                        cap: None,
-                        weakens: false,
-                        user_settable: false,
-                        fixed_for_run: keys::fixed_for_run(key),
-                        yields_to: None,
-                    }),
-            )
+            .chain(self.unapplied.iter().map(|(key, unapplied)| {
+                let inactive = if *key == "sinks" {
+                    let mut names: Vec<String> = unapplied
+                        .value
+                        .as_object()
+                        .map(|map| map.keys().cloned().collect())
+                        .unwrap_or_default();
+                    names.sort();
+                    names
+                } else {
+                    Vec::new()
+                };
+                ExplainedSetting {
+                    key: (*key).to_owned(),
+                    products: honouring(unapplied.product),
+                    applied: false,
+                    value: unapplied.value.clone(),
+                    layer: unapplied.layer,
+                    origin: None,
+                    preset: None,
+                    locked_by: None,
+                    cap: None,
+                    weakens: false,
+                    user_settable: false,
+                    fixed_for_run: keys::fixed_for_run(key),
+                    yields_to: None,
+                    inactive,
+                }
+            }))
             .filter(|setting| wanted(&setting.key))
             .collect();
         settings.sort_by(|left, right| left.key.cmp(&right.key));
@@ -776,7 +794,7 @@ pub fn resolve(layers: &Layers, engine: Product, run: Product) -> Result<Resolve
     refuse_unbounded_memory(&settings)?;
     Ok(Resolved {
         settings,
-        unapplied: unapplied(layers),
+        unapplied: unapplied(layers, run),
         policy_version: layers.operator_policy.version.clone(),
         recipe_run: layers.recipe.is_some(),
         exposed: false,
@@ -832,7 +850,7 @@ fn explicit_layers(layers: &Layers) -> Vec<(SettingsLayer, &Values)> {
     explicit
 }
 
-fn unapplied(layers: &Layers) -> BTreeMap<&'static str, Unapplied> {
+fn unapplied(layers: &Layers, run: Product) -> BTreeMap<&'static str, Unapplied> {
     let policy = &layers.operator_policy;
     let mut unapplied = BTreeMap::new();
     for (layer, values) in [
@@ -853,6 +871,20 @@ fn unapplied(layers: &Layers) -> BTreeMap<&'static str, Unapplied> {
                     product: aside.product,
                 },
             );
+        }
+        for (name, value) in &values.applied {
+            if let Some(key) = keys::find(name)
+                && !run.contains(key.product)
+            {
+                unapplied.insert(
+                    name,
+                    Unapplied {
+                        value: value.clone(),
+                        layer,
+                        product: key.product,
+                    },
+                );
+            }
         }
     }
     unapplied

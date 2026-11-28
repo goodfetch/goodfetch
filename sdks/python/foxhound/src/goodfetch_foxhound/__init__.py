@@ -60,6 +60,7 @@ from goodfetch_foxhound.generated.models import (
     OutcomeRequest,
 )
 from goodfetch_foxhound.generated.open_values import OutcomeKind, SkipReason
+from goodfetch_foxhound.generated.settings import DatasetSettings, SinkSettings
 from goodfetch_foxhound.handlers import (
     AsyncFetchBackendHandler,
     AsyncSinkHandler,
@@ -96,6 +97,7 @@ __all__ = [
     "CrawlRunView",
     "Dataset",
     "DatasetRecord",
+    "DatasetSettings",
     "ExperimentalWarning",
     "Export",
     "ExportCompression",
@@ -110,6 +112,7 @@ __all__ = [
     "OutcomeRequest",
     "SinkDelivery",
     "SinkHandler",
+    "SinkSettings",
     "SkipReason",
     "seed",
     "sitemap",

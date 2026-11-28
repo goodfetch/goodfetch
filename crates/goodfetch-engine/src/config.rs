@@ -119,7 +119,32 @@ async fn explain(
             found,
         });
     }
-    Ok(resolved.explain(&params.keys, files))
+    let mut explanation = resolved.explain(&params.keys, files);
+    if let Some(live) = live {
+        let parts = context.runs().explain_parts().to_vec();
+        if !parts.is_empty() {
+            let fallback = explanation.clone();
+            explanation = match live
+                .state
+                .read(move |connection| {
+                    for part in &parts {
+                        if let Err(error) = part.fill(connection, &mut explanation) {
+                            tracing::warn!(%error, "an area's settings explanation part failed");
+                        }
+                    }
+                    Ok(explanation)
+                })
+                .await
+            {
+                Ok(updated) => updated,
+                Err(error) => {
+                    tracing::warn!(%error, "reading live Run state for settings explanation failed");
+                    fallback
+                }
+            };
+        }
+    }
+    Ok(explanation)
 }
 
 /// Why a person's entry failed: each but `Unrecorded` wrote nothing.

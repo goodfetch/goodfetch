@@ -1346,6 +1346,11 @@ prefix = "sinks"
 [[area]]
 number = 6
 kind = "setting"
+prefix = "datasets"
+
+[[area]]
+number = 6
+kind = "setting"
 prefix = "crawl.min_sink_guarantee"
 
 [[area]]

@@ -404,6 +404,12 @@ export interface FoxhoundSettings {
       readonly index?: boolean;
     };
   };
+  /**
+   * Per-Dataset settings, each by its Dataset's name, as `datasets.<name>.*`: `retention`, how long in milliseconds the Dataset's Records are kept before retention prunes them (unset by default). None by default. Set on a connection or a crawl's Run, from code, the project file, the CLI or a Recipe; a Label refuses it with `setting_not_applicable`.
+   *
+   * `datasets`.
+   */
+  readonly datasets?: { readonly [key: string]: { readonly retention?: number | null } };
   readonly effect?: {
     readonly output?: {
       /**
@@ -1836,6 +1842,12 @@ export interface CrawlSettings {
       readonly index?: boolean;
     };
   };
+  /**
+   * Per-Dataset settings, each by its Dataset's name, as `datasets.<name>.*`: `retention`, how long in milliseconds the Dataset's Records are kept before retention prunes them (unset by default). None by default. Set on a connection or a crawl's Run, from code, the project file, the CLI or a Recipe; a Label refuses it with `setting_not_applicable`.
+   *
+   * `datasets`.
+   */
+  readonly datasets?: { readonly [key: string]: { readonly retention?: number | null } };
   readonly effect?: {
     readonly output?: {
       /**
@@ -3099,6 +3111,7 @@ const SPELLING: Spelling = {
       index: "index",
     }],
   }],
+  datasets: "datasets",
   delivery: ["delivery", {
     reportGuaranteeClass: "report_guarantee_class",
     writeIdsAndEpochs: "write_ids_and_epochs",
@@ -3495,3 +3508,9 @@ export function settingsOnWire(settings: FoxhoundSettings | undefined): Settings
 export function warnDeprecatedSettings(settings: SettingsOnWire | undefined): void {
   warnDeprecatedOnWire(settings, DEPRECATED_SETTINGS);
 }
+
+/** One Sink's entry in `sinks.<name>.*` (ADRs 0026 and 0103). */
+export type SinkSettings = NonNullable<FoxhoundSettings["sinks"]>[string];
+
+/** One Dataset's entry in `datasets.<name>.*` (ADR 0016). */
+export type DatasetSettings = NonNullable<FoxhoundSettings["datasets"]>[string];

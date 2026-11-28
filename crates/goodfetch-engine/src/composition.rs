@@ -52,7 +52,8 @@ use crate::politeness::PolitenessTables;
 use crate::product::Identity;
 use crate::run_state::RunStateTables;
 use crate::runs::{
-    CleanUpVersions, Driving, ProgressPart, ReportPart, RunEndObserver, RunParts, Runs, SendWindow,
+    CleanUpVersions, Driving, ExplainPart, ProgressPart, ReportPart, RunEndObserver, RunParts,
+    Runs, SendWindow,
 };
 use crate::secrets::ProviderFactory;
 use crate::settings::RunSettings;
@@ -671,6 +672,7 @@ pub struct Contribution {
     drivers: Vec<(RunKind, Driver, Driving)>,
     admission_gates: Option<Arc<dyn Gates>>,
     report_parts: Vec<Arc<dyn ReportPart>>,
+    explain_parts: Vec<Arc<dyn ExplainPart>>,
     progress_parts: Vec<Arc<dyn ProgressPart>>,
     clean_up_versions: Option<Arc<dyn CleanUpVersions>>,
     send_window: Option<Arc<dyn SendWindow>>,
@@ -701,6 +703,7 @@ impl Contribution {
             drivers: Vec::new(),
             admission_gates: None,
             report_parts: Vec::new(),
+            explain_parts: Vec::new(),
             progress_parts: Vec::new(),
             clean_up_versions: None,
             send_window: None,
@@ -881,6 +884,13 @@ impl Contribution {
         self
     }
 
+    /// The same, adding `part` to `config.explain` for a live Run (ADR 0103).
+    #[must_use]
+    pub fn with_explain_part(mut self, part: Arc<dyn ExplainPart>) -> Self {
+        self.explain_parts.push(part);
+        self
+    }
+
     /// The same, adding `part` to each value of a Run's progress, read from
     /// its committed state (ADR 0102).
     #[must_use]
@@ -1020,6 +1030,14 @@ impl Composition {
         self.contributions
             .iter()
             .flat_map(|contribution| contribution.report_parts.iter().cloned())
+            .collect()
+    }
+
+    /// What every contribution adds to `config.explain` for a live Run, in order.
+    pub(crate) fn explain_parts(&self) -> Vec<Arc<dyn ExplainPart>> {
+        self.contributions
+            .iter()
+            .flat_map(|contribution| contribution.explain_parts.iter().cloned())
             .collect()
     }
 

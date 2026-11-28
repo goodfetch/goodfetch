@@ -31,10 +31,12 @@ if TYPE_CHECKING:
         ConnectionPolitenessSettings,
         ConnectionSitePreferencesSettings,
         CrawlSettings,
+        DatasetSettings,
         FoxhoundSettings,
         LabelSettings,
         RunPolitenessSettings,
         RunSitePreferencesSettings,
+        SinkSettings,
     )
 
 SECOND = timedelta(seconds=1)
@@ -42,12 +44,42 @@ SECOND = timedelta(seconds=1)
 
 def sets_a_crawl_and_its_labels() -> None:
     """A crawl takes Collie's and Foxhound's Run keys, a Label its own."""
+    sink_entry: SinkSettings = {
+        "type": "webhook",
+        "datasets": ["products"],
+        "mode": "upsert",
+        "key": ["sku"],
+        "destination": "env:HOOK_URL",
+        "webhook": {"payload": "batch", "signing_secret": "env:HOOK_SECRET"},
+    }
+    dataset_entry: DatasetSettings = {"retention": 86_400_000}
     crawl: CrawlSettings = {
         "fetch": {"tier": "auto", "http_from": "learned"},
         "politeness": {"domain": {"concurrency": 2}},
-        "crawl": {"max_depth": 3, "keep_url_fragment": True},
+        "crawl": {
+            "max_depth": 3,
+            "keep_url_fragment": True,
+            "on_sink_failure": "stop",
+            "min_sink_guarantee": "fenced",
+        },
         "timeout": {"navigation": timedelta(seconds=30), "handler": SECOND},
         "content": {"extractor": "trafilatura"},
+        "sinks": {
+            "hook": sink_entry,
+            "lake": {
+                "type": "s3",
+                "datasets": ["products"],
+                "deliver": "files",
+                "destination": "env:BUCKET_URL",
+                "files": {
+                    "format": "jsonl",
+                    "compression": "zstd",
+                    "part": {"max_records": 1000},
+                },
+            },
+            "in_code": {"datasets": ["products"]},
+        },
+        "datasets": {"products": dataset_entry},
     }
     label: LabelSettings = {
         "fetch": {"tier": "browser", "encoding": None},
@@ -55,8 +87,13 @@ def sets_a_crawl_and_its_labels() -> None:
         "timeout": {"hook": SECOND},
         "session": {"source": None},
     }
-    connection: FoxhoundSettings = {"fetch": {"tier": "http"}}
-    del crawl, label, connection
+    connection: FoxhoundSettings = {
+        "fetch": {"tier": "http"},
+        "crawl": {"on_sink_failure": "continue", "min_sink_guarantee": None},
+        "sinks": {"hook": sink_entry},
+        "datasets": {"products": dataset_entry},
+    }
+    del crawl, label, connection, sink_entry, dataset_entry
 
 
 def refuses_what_a_label_cannot_set() -> None:
@@ -71,7 +108,9 @@ def refuses_what_a_label_cannot_set() -> None:
     h: CrawlSettings = {"fetch": {"tier": None}}  # type: ignore[typeddict-item]
     i: CrawlSettings = {"politeness": {"degraded_max": SECOND}}  # type: ignore[typeddict-unknown-key]
     j: FoxhoundSettings = {"politeness": {"degraded_max": SECOND}}  # type: ignore[typeddict-unknown-key]
-    del a, b, c, d, e, f, g, h, i, j
+    k: LabelSettings = {"sinks": {"mine": {"datasets": ["products"]}}}  # type: ignore[typeddict-unknown-key]
+    m: LabelSettings = {"datasets": {"products": {"retention": 1000}}}  # type: ignore[typeddict-unknown-key]
+    del a, b, c, d, e, f, g, h, i, j, k, m
 
 
 def politeness_extends_collie(

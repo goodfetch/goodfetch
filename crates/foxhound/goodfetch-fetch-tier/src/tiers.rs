@@ -1202,7 +1202,7 @@ impl FetchTiers {
             redundant: Arc::new(Redundant::of(settings)),
             following: Following::of(settings),
             sessions: Arc::new(SessionTransports::new(config, presents)),
-            jars: Arc::default(),
+            jars: Arc::new(Jars::new(identity.clock())),
         })
     }
 

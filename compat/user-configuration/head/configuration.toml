@@ -420,6 +420,9 @@ exclude = ["example"]
 [settings.crawl.payload]
 max_size = 4
 
+[settings.crawl.trap_links]
+avoid = true
+
 [settings.fetch]
 tier = "auto"
 tier_race = true
@@ -472,6 +475,10 @@ title = "example"
 link = "example"
 published = "example"
 summary = "example"
+
+[settings.escalation]
+proxy_kinds = ["datacenter"]
+trial_interval = 30000
 
 [settings.paid_fetch]
 domains = ["example"]

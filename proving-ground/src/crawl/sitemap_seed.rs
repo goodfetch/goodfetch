@@ -53,8 +53,24 @@ const PARTNER: &str = "sitemap-partner.test";
 /// The host a crawl's domain policy can refuse.
 const BLOCKED: &str = "sitemap-blocked.test";
 
+/// A host whose sitemap `<lastmod>` dates honestly match content changes (ADR 0139, spec #1836).
+pub(super) const LASTMOD_HONEST: &str = "lastmod-honest.test";
+
+/// A host whose sitemap `<lastmod>` dates are right only half the time (ADR 0139, spec #1836).
+pub(super) const LASTMOD_HALF: &str = "lastmod-half.test";
+
+/// A host whose sitemap stamps all 10 entries with one generation date (ADR 0139, spec #1836).
+pub(super) const LASTMOD_STAMPED: &str = "lastmod-stamped.test";
+
 /// Every host name of the family.
-pub(super) const HOSTS: [&str; 3] = [HOST, PARTNER, BLOCKED];
+pub(super) const HOSTS: [&str; 6] = [
+    HOST,
+    PARTNER,
+    BLOCKED,
+    LASTMOD_HONEST,
+    LASTMOD_HALF,
+    LASTMOD_STAMPED,
+];
 
 /// The generator place of the family's values.
 const FAMILY_PLACE: u64 = 34;
@@ -125,12 +141,31 @@ pub(super) fn respond(visit: &Visit<'_>) -> Page {
         (HOST, "/sitemaps/broken.xml") => {
             xml("<?xml version=\"1.0\"?>\n<urlset><url><loc>/books/16</loc></url>\n".to_owned())
         }
-        (HOST, "/sitemaps/error.xml") => Page {
+        (HOST, "/sitemaps/error.xml" | "/feeds/error.xml") => Page {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             ..xml("<error/>\n".to_owned())
         },
+        (HOST, "/feeds/rss2.xml") => rss2(&[
+            on(HOST, "/books/1"),
+            on(HOST, "/books/2"),
+            on(HOST, "/about"),
+            on(PARTNER, "/books/9"),
+        ]),
+        (HOST, "/feeds/rss1.xml") => rss1(&[on(HOST, "/books/3"), on(HOST, "/authors/1")]),
+        (HOST, "/feeds/atom.xml") => atom1(&[
+            on(HOST, "/books/4"),
+            on(HOST, "/authors/2"),
+            on(HOST, "/about"),
+        ]),
+        (HOST, "/feeds/broken.xml") => Page::text(
+            "application/rss+xml; charset=utf-8",
+            "<?xml version=\"1.0\"?>\n<rss version=\"2.0\"><channel><item><link>/books/16</link></item>\n".to_owned(),
+        ),
         (PARTNER, "/cross.xml") => urlset(&[on(HOST, "/books/4"), on(PARTNER, "/books/5")]),
         (BLOCKED, "/sitemap.xml") => urlset(&[on(HOST, "/books/7")]),
+        (LASTMOD_HONEST | LASTMOD_HALF | LASTMOD_STAMPED, path) => {
+            respond_lastmod(request.host, &port, visit.seed, path)
+        }
         (_, path) => page(visit.seed, path),
     }
 }
@@ -213,4 +248,100 @@ fn urlset_text(entries: &[String]) -> Vec<u8> {
     }
     text.push_str("</urlset>\n");
     text.into_bytes()
+}
+
+/// An RSS 2.0 feed of `entries`, written as given (ADR 0139).
+fn rss2(entries: &[String]) -> Page {
+    let mut text = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\"><channel><title>Books</title>\n",
+    );
+    for entry in entries {
+        writeln!(text, "<item><link>{entry}</link></item>")
+            .expect("invariant: writing to a String succeeds");
+    }
+    text.push_str("</channel></rss>\n");
+    Page::text("application/rss+xml; charset=utf-8", text)
+}
+
+/// An RSS 1.0 (RDF) feed of `entries`, written as given (ADR 0139).
+fn rss1(entries: &[String]) -> Page {
+    let mut text = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns=\"http://purl.org/rss/1.0/\">\n",
+    );
+    for entry in entries {
+        writeln!(
+            text,
+            "<item rdf:about=\"{entry}\"><link>{entry}</link></item>"
+        )
+        .expect("invariant: writing to a String succeeds");
+    }
+    text.push_str("</rdf:RDF>\n");
+    Page::text("application/rdf+xml; charset=utf-8", text)
+}
+
+/// An Atom 1.0 feed of `entries`, written as given (ADR 0139).
+fn atom1(entries: &[String]) -> Page {
+    let mut text = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<feed xmlns=\"http://www.w3.org/2005/Atom\"><title>Books</title>\n",
+    );
+    for entry in entries {
+        writeln!(
+            text,
+            "<entry><link rel=\"alternate\" href=\"{entry}\"/></entry>"
+        )
+        .expect("invariant: writing to a String succeeds");
+    }
+    text.push_str("</feed>\n");
+    Page::text("application/atom+xml; charset=utf-8", text)
+}
+
+/// Responds to requests on the `lastmod-*` Proving ground hosts (spec #1836).
+fn respond_lastmod(host: &str, port: &str, seed: u64, path: &str) -> Page {
+    if path == "/sitemap.xml" {
+        return lastmod_urlset(
+            host,
+            port,
+            &["2026-01-05T10:00:00Z"; 10],
+            host == LASTMOD_STAMPED,
+        );
+    }
+    lastmod_page(host, seed, path)
+}
+
+/// A sitemap of 10 `/items/<n>` entries with `<lastmod>` dates (spec #1836).
+/// When `stamped` is true all 10 share one timestamp; otherwise each entry gets
+/// a distinct offset so it is not flagged `lastmod_generated`.
+fn lastmod_urlset(host: &str, port: &str, dates: &[&str; 10], stamped: bool) -> Page {
+    let mut text = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",
+    );
+    for (i, base_date) in dates.iter().enumerate() {
+        let n = i + 1;
+        let lastmod = if stamped {
+            (*base_date).to_owned()
+        } else {
+            format!("2026-01-05T10:{i:02}:00Z")
+        };
+        writeln!(
+            text,
+            "<url><loc>http://{host}{port}/items/{n}</loc><lastmod>{lastmod}</lastmod></url>"
+        )
+        .expect("invariant: writing to a String succeeds");
+    }
+    text.push_str("</urlset>\n");
+    xml(text)
+}
+
+/// An item page for the `lastmod-*` Proving ground hosts (`/items/<n>`, else 404).
+fn lastmod_page(host: &str, seed: u64, path: &str) -> Page {
+    let Some(number) = path.strip_prefix("/items/").and_then(canonical_number) else {
+        return Page::not_found();
+    };
+    let title = name(seed, &[FAMILY_PLACE, 100 + number]);
+    Page::ok(document(
+        &title,
+        &format!(
+            "<main>\n<article class=\"entry\" data-host=\"{host}\" data-id=\"LM-{number}\">\n<h1 class=\"title\">{title}</h1>\n</article>\n</main>\n"
+        ),
+    ))
 }

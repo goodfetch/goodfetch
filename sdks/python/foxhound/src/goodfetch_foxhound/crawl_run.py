@@ -108,6 +108,7 @@ from goodfetch_foxhound.generated.models import (
     RunFailedRequestsParams,
     RunOutcomesParams,
     RunRejectedRecordsParams,
+    RunReportSoFar,
     RunRetryFailedParams,
     SeedAttempt,
 )
@@ -142,7 +143,11 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.sequence import AsyncSequence
 
     from goodfetch_foxhound.crawl import AsyncCrawl, Dataset
-    from goodfetch_foxhound.generated.models import RequestSeed, SitemapSeed
+    from goodfetch_foxhound.generated.models import (
+        RequestSeed,
+        SitemapSeed,
+        SyndicationSeed,
+    )
     from goodfetch_foxhound.generated.open_values import OutcomeKind
     from goodfetch_foxhound.generated.settings import CrawlSettings
 
@@ -261,7 +266,9 @@ class AsyncCrawlRun(AsyncRun):
         return list(self._seeds)
 
     @overload
-    async def add_seed(self, seed_or_url: RequestSeed | SitemapSeed) -> Enqueued: ...
+    async def add_seed(
+        self, seed_or_url: RequestSeed | SitemapSeed | SyndicationSeed
+    ) -> Enqueued: ...
     @overload
     async def add_seed(
         self,
@@ -305,7 +312,7 @@ class AsyncCrawlRun(AsyncRun):
     ) -> Enqueued: ...
     async def add_seed(
         self,
-        seed_or_url: RequestSeed | SitemapSeed | str,
+        seed_or_url: RequestSeed | SitemapSeed | SyndicationSeed | str,
         label: Label[Any] | str | None = None,
         payload: object = None,
         *,
@@ -348,8 +355,8 @@ class AsyncCrawlRun(AsyncRun):
 
     def add_seeds(
         self,
-        seeds: Iterable[RequestSeed | SitemapSeed]
-        | AsyncIterable[RequestSeed | SitemapSeed],
+        seeds: Iterable[RequestSeed | SitemapSeed | SyndicationSeed]
+        | AsyncIterable[RequestSeed | SitemapSeed | SyndicationSeed],
     ) -> AsyncSequence[Enqueued]:
         """Streams seeds to the running crawl (`run.add_seeds`, ADRs 0024 and 0102).
 
@@ -372,7 +379,10 @@ class AsyncCrawlRun(AsyncRun):
         return self._add_seeds(seeds, attempt=None)
 
     async def _add_seed(
-        self, candidate: RequestSeed | SitemapSeed, *, attempt: SeedAttempt | None
+        self,
+        candidate: RequestSeed | SitemapSeed | SyndicationSeed,
+        *,
+        attempt: SeedAttempt | None,
     ) -> Enqueued:
         warn_entry("run.add_seed", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         fields: dict[str, object] = {"run_id": self._host.id, "seed": _wire(candidate)}
@@ -384,8 +394,8 @@ class AsyncCrawlRun(AsyncRun):
 
     def _add_seeds(
         self,
-        seeds: Iterable[RequestSeed | SitemapSeed]
-        | AsyncIterable[RequestSeed | SitemapSeed],
+        seeds: Iterable[RequestSeed | SitemapSeed | SyndicationSeed]
+        | AsyncIterable[RequestSeed | SitemapSeed | SyndicationSeed],
         *,
         attempt: SeedAttempt | None,
     ) -> AsyncSequence[Enqueued]:
@@ -873,6 +883,25 @@ class AsyncCrawlRun(AsyncRun):
         params = RunParams(run_id=self._host.id)
         return result_of(CrawlRunReport, await self._host.call("run.report", params))
 
+    async def report_so_far(self) -> RunReportSoFar:
+        """Reads a Continuous crawl's report while it runs.
+
+        Reads a Continuous crawl's report while it runs: its Lifecycle, Usage,
+        Learned rules, Sinks, warnings and Freshness, built from the same parts as
+        the Run report, with no Verdict and no Completeness. A Run another engine
+        works is read through that engine, and one no engine works from its
+        committed state, never taking its writer lock. On a Run that is not a
+        Continuous crawl, fails with `run_not_continuous`; on a Run ID the Run
+        index does not list, fails with `run_not_found`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_entry("run.report_so_far", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
+        params = RunParams(run_id=self._host.id)
+        return result_of(
+            RunReportSoFar, await self._host.call("run.report_so_far", params)
+        )
+
     def progress(self) -> AsyncSequence[CrawlRunProgress]:
         """Follows the crawl's progress, a crawl's (ADR 0120), read with `async for`.
 
@@ -1089,7 +1118,9 @@ class CrawlRun(Run):
         return self._crawl_run.seeds()
 
     @overload
-    def add_seed(self, seed_or_url: RequestSeed | SitemapSeed) -> Enqueued: ...
+    def add_seed(
+        self, seed_or_url: RequestSeed | SitemapSeed | SyndicationSeed
+    ) -> Enqueued: ...
     @overload
     def add_seed(
         self,
@@ -1133,7 +1164,7 @@ class CrawlRun(Run):
     ) -> Enqueued: ...
     def add_seed(
         self,
-        seed_or_url: RequestSeed | SitemapSeed | str,
+        seed_or_url: RequestSeed | SitemapSeed | SyndicationSeed | str,
         label: Label[Any] | str | None = None,
         payload: object = None,
         *,
@@ -1179,7 +1210,7 @@ class CrawlRun(Run):
             raise closed_error("run.add_seed") from None
 
     def add_seeds(
-        self, seeds: Iterable[RequestSeed | SitemapSeed]
+        self, seeds: Iterable[RequestSeed | SitemapSeed | SyndicationSeed]
     ) -> Sequence[Enqueued]:
         """Streams seeds to the running crawl (`run.add_seeds`), as the async Run's.
 
@@ -1525,6 +1556,23 @@ class CrawlRun(Run):
         params = RunParams(run_id=self._host.id)
         return result_of(CrawlRunReport, self._host.call("run.report", params))
 
+    def report_so_far(self) -> RunReportSoFar:
+        """Reads a Continuous crawl's report while it runs, as the async Run's.
+
+        Reads a Continuous crawl's report while it runs: its Lifecycle, Usage,
+        Learned rules, Sinks, warnings and Freshness, built from the same parts as
+        the Run report, with no Verdict and no Completeness. A Run another engine
+        works is read through that engine, and one no engine works from its
+        committed state, never taking its writer lock. On a Run that is not a
+        Continuous crawl, fails with `run_not_continuous`; on a Run ID the Run
+        index does not list, fails with `run_not_found`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_entry("run.report_so_far", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
+        params = RunParams(run_id=self._host.id)
+        return result_of(RunReportSoFar, self._host.call("run.report_so_far", params))
+
     def progress(self) -> Sequence[CrawlRunProgress]:
         """Follows the crawl's progress, read with `for`, as the async Run's.
 
@@ -1592,21 +1640,23 @@ class _AttemptReads:
         """The rejected Records of `dataset` committed when it is sent, past `after`."""
         return self._run._rejected(dataset, after, committed=True)  # pyright: ignore[reportPrivateUsage]
 
-    async def add_seed(self, candidate: RequestSeed | SitemapSeed) -> Enqueued:
+    async def add_seed(
+        self, candidate: RequestSeed | SitemapSeed | SyndicationSeed
+    ) -> Enqueued:
         """Adds one seed staged with this attempt."""
         return await self._run._add_seed(candidate, attempt=self._attempt)  # pyright: ignore[reportPrivateUsage]
 
     def add_seeds(
         self,
-        seeds: Iterable[RequestSeed | SitemapSeed]
-        | AsyncIterable[RequestSeed | SitemapSeed],
+        seeds: Iterable[RequestSeed | SitemapSeed | SyndicationSeed]
+        | AsyncIterable[RequestSeed | SitemapSeed | SyndicationSeed],
     ) -> AsyncSequence[Enqueued]:
         """Streams seeds staged with this attempt."""
         return self._run._add_seeds(seeds, attempt=self._attempt)  # pyright: ignore[reportPrivateUsage]
 
     def build_seed(
         self,
-        seed_or_url: RequestSeed | SitemapSeed | str,
+        seed_or_url: RequestSeed | SitemapSeed | SyndicationSeed | str,
         label: Label[Any] | str | None,
         payload: object,
         method: str | None,
@@ -1615,7 +1665,7 @@ class _AttemptReads:
         priority: int | None,
         forefront: bool | None,
         key: str | None,
-    ) -> RequestSeed | SitemapSeed:
+    ) -> RequestSeed | SitemapSeed | SyndicationSeed:
         """Builds and validates one seed against the Run's crawl."""
         return build_seed_for_crawl(
             self._run._crawl,  # pyright: ignore[reportPrivateUsage]
@@ -1662,7 +1712,9 @@ class _ThreadedReads:
 
         return _on_thread(self._loop, "run.rejected_records", reading)
 
-    def add_seed(self, candidate: RequestSeed | SitemapSeed) -> Enqueued:
+    def add_seed(
+        self, candidate: RequestSeed | SitemapSeed | SyndicationSeed
+    ) -> Enqueued:
         """Adds one seed staged with this attempt, on the loop."""
         reads = self._reads
         try:
@@ -1671,7 +1723,7 @@ class _ThreadedReads:
             raise closed_error("run.add_seed") from None
 
     def add_seeds(
-        self, seeds: Iterable[RequestSeed | SitemapSeed]
+        self, seeds: Iterable[RequestSeed | SitemapSeed | SyndicationSeed]
     ) -> Sequence[Enqueued]:
         """Streams seeds staged with this attempt, on the loop."""
         reads = self._reads
@@ -1683,7 +1735,7 @@ class _ThreadedReads:
 
     def build_seed(
         self,
-        seed_or_url: RequestSeed | SitemapSeed | str,
+        seed_or_url: RequestSeed | SitemapSeed | SyndicationSeed | str,
         label: Label[Any] | str | None,
         payload: object,
         method: str | None,
@@ -1692,7 +1744,7 @@ class _ThreadedReads:
         priority: int | None,
         forefront: bool | None,
         key: str | None,
-    ) -> RequestSeed | SitemapSeed:
+    ) -> RequestSeed | SitemapSeed | SyndicationSeed:
         """Builds and validates one seed against the Run's crawl."""
         return self._reads.build_seed(
             seed_or_url,
@@ -1782,7 +1834,7 @@ class CrawlRuns:
         self,
         crawl: AsyncCrawl | CodeFreeCrawl,
         *,
-        seeds: Iterable[RequestSeed | SitemapSeed],
+        seeds: Iterable[RequestSeed | SitemapSeed | SyndicationSeed],
         run_id: str | None,
         checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None,
@@ -1821,7 +1873,7 @@ class CrawlRuns:
         loop: PrivateLoop,
         crawl: Crawl | CodeFreeCrawl,
         *,
-        seeds: Iterable[RequestSeed | SitemapSeed],
+        seeds: Iterable[RequestSeed | SitemapSeed | SyndicationSeed],
         run_id: str | None,
         checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None,
@@ -1868,7 +1920,7 @@ class CrawlRuns:
         crawl: AsyncCrawl | Crawl | CodeFreeCrawl,
         opened: Callable[[RunStarted, list[Enqueued]], AsyncCrawlRun],
         *,
-        seeds: Iterable[RequestSeed | SitemapSeed],
+        seeds: Iterable[RequestSeed | SitemapSeed | SyndicationSeed],
         run_id: str | None,
         checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None,
@@ -2099,7 +2151,7 @@ def _record_of(method: str, params: object) -> DatasetRecord[Any] | None:
 
 def _crawl_shape(
     crawl: AsyncCrawl | Crawl | CodeFreeCrawl,
-    seeds: list[RequestSeed | SitemapSeed],
+    seeds: list[RequestSeed | SitemapSeed | SyndicationSeed],
 ) -> dict[str, object]:
     """What `crawl.start` takes for `crawl`: its Labels and Datasets, or itself.
 

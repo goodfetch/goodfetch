@@ -77,6 +77,7 @@ upstream = true
 enabled = true
 address = "example"
 port = 4
+public_url = "example"
 
 [settings.accounts]
 enabled = true
@@ -324,6 +325,7 @@ version = "example"
 channel = "example"
 lists = { "example.test" = "example" }
 fetch_timeout = 30000
+follow_latest = true
 
 [settings.session]
 source = { kind = "saved_identity", name = "example" }
@@ -409,6 +411,36 @@ keep_url_fragment = true
 min_sink_guarantee = "fenced"
 on_sink_failure = "continue"
 
+[settings.crawl.continuous]
+enabled = true
+preset = "custom"
+max_entry_age = 30000
+retention = 30000
+merged_kept = 4
+forget_after = 30000
+
+[settings.crawl.sitemap]
+read_lastmod = true
+news_revisit = { kind = "never" }
+revisit = { kind = "never" }
+
+[settings.crawl.sitemap.lastmod_trust]
+min_claims = 4
+min_precision = 0.9
+window = 4
+
+[settings.crawl.syndication]
+revisit = { kind = "never" }
+discover = true
+
+[settings.crawl.syndication.websub]
+mode = "off"
+poll_factor = 4
+
+[settings.crawl.revisit]
+order = ["sources", "first_visits", "revisits"]
+domain_share = 0.5
+
 [settings.crawl.retry]
 max = 4
 handler_failed = true
@@ -427,6 +459,30 @@ max_size = 4
 
 [settings.crawl.trap_links]
 avoid = true
+
+[settings.revisit]
+policy = { kind = "never" }
+change_check = "conditional+signature"
+on_unchanged = "skip"
+on_error = 30000
+gone_after = 4
+
+[settings.revisit.site_hints]
+cache_control = true
+expires = true
+retry_after = true
+changefreq = true
+priority = true
+lastmod = "learned"
+ttl = true
+sy_update_period = true
+
+[settings.sink]
+reprobe_interval = 30000
+
+[settings.sink.files]
+rotate_size = 4
+rotate_after = 30000
 
 [settings.fetch]
 tier = "auto"
@@ -584,6 +640,7 @@ upstream = true
 enabled = true
 address = "example"
 port = 4
+public_url = "example"
 
 [lock.accounts]
 enabled = true
@@ -831,6 +888,7 @@ version = "example"
 channel = "example"
 lists = { "example.test" = "example" }
 fetch_timeout = 30000
+follow_latest = true
 
 [lock.session]
 source = { kind = "saved_identity", name = "example" }
@@ -916,6 +974,36 @@ keep_url_fragment = true
 min_sink_guarantee = "fenced"
 on_sink_failure = "continue"
 
+[lock.crawl.continuous]
+enabled = true
+preset = "custom"
+max_entry_age = 30000
+retention = 30000
+merged_kept = 4
+forget_after = 30000
+
+[lock.crawl.sitemap]
+read_lastmod = true
+news_revisit = { kind = "never" }
+revisit = { kind = "never" }
+
+[lock.crawl.sitemap.lastmod_trust]
+min_claims = 4
+min_precision = 0.9
+window = 4
+
+[lock.crawl.syndication]
+revisit = { kind = "never" }
+discover = true
+
+[lock.crawl.syndication.websub]
+mode = "off"
+poll_factor = 4
+
+[lock.crawl.revisit]
+order = ["sources", "first_visits", "revisits"]
+domain_share = 0.5
+
 [lock.crawl.retry]
 max = 4
 handler_failed = true
@@ -934,6 +1022,30 @@ max_size = 4
 
 [lock.crawl.trap_links]
 avoid = true
+
+[lock.revisit]
+policy = { kind = "never" }
+change_check = "conditional+signature"
+on_unchanged = "skip"
+on_error = 30000
+gone_after = 4
+
+[lock.revisit.site_hints]
+cache_control = true
+expires = true
+retry_after = true
+changefreq = true
+priority = true
+lastmod = "learned"
+ttl = true
+sy_update_period = true
+
+[lock.sink]
+reprobe_interval = 30000
+
+[lock.sink.files]
+rotate_size = 4
+rotate_after = 30000
 
 [lock.fetch]
 tier = "auto"
@@ -1178,6 +1290,15 @@ max_path_segments = 4
 max_segment_repeats = 4
 max_sitemap_nesting = 4
 
+[cap.crawl.continuous]
+max_entry_age = 30000
+retention = 30000
+merged_kept = 4
+forget_after = 30000
+
+[cap.crawl.sitemap.lastmod_trust]
+min_claims = 4
+
 [cap.crawl.retry]
 max = 4
 
@@ -1186,6 +1307,15 @@ concurrency = 4
 
 [cap.crawl.payload]
 max_size = 4
+
+[cap.revisit]
+on_error = 30000
+
+[cap.sink]
+reprobe_interval = 30000
+
+[cap.sink.files]
+rotate_after = 30000
 
 [cap.fetch.sample]
 count = 4

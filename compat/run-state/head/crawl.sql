@@ -46,6 +46,13 @@ CREATE TABLE bounds_refusals (
             count INTEGER NOT NULL
         ) STRICT, WITHOUT ROWID;
 INSERT INTO "bounds_refusals" VALUES('crawl.max_segment_repeats',1);
+CREATE TABLE clean_up_switches (
+        position INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+        from_version TEXT NOT NULL,
+        to_version TEXT NOT NULL,
+        published_at TEXT NOT NULL,
+        switched_at TEXT NOT NULL
+    ) STRICT;
 CREATE TABLE code_free_declaration (
             id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
             declaration TEXT NOT NULL
@@ -78,6 +85,17 @@ CREATE TABLE effect_journal (entry INTEGER PRIMARY KEY AUTOINCREMENT, namespace 
 CREATE TABLE effect_secret (id INTEGER PRIMARY KEY CHECK (id = 1), secret BLOB NOT NULL) STRICT;
 CREATE TABLE format (name TEXT NOT NULL PRIMARY KEY, version TEXT NOT NULL) STRICT;
 INSERT INTO "format" VALUES('run-state','0.1');
+CREATE TABLE host_lastmod_trust (
+            host TEXT NOT NULL PRIMARY KEY,
+            domain_key TEXT NOT NULL,
+            trusted INTEGER NOT NULL DEFAULT 0,
+            claims_judged INTEGER NOT NULL DEFAULT 0,
+            confirmed INTEGER NOT NULL DEFAULT 0,
+            false_claims INTEGER NOT NULL DEFAULT 0,
+            misses INTEGER NOT NULL DEFAULT 0,
+            news_false_claims INTEGER NOT NULL DEFAULT 0,
+            window_outcomes TEXT NOT NULL DEFAULT ''
+        ) STRICT, WITHOUT ROWID;
 CREATE TABLE key_values (key TEXT NOT NULL PRIMARY KEY, value TEXT, content BLOB, content_type TEXT, file INTEGER, CHECK ((value IS NULL) <> (content_type IS NULL)), CHECK (content_type IS NULL OR ((content IS NULL) <> (file IS NULL)))) STRICT;
 CREATE TABLE labels (
             name TEXT NOT NULL PRIMARY KEY,
@@ -95,6 +113,12 @@ CREATE TABLE learned_identities (
 INSERT INTO "learned_identities" VALUES('GET https://list.test/items?n=1',1,'6');
 INSERT INTO "learned_identities" VALUES('GET https://list.test/items?n=2',1,'8');
 INSERT INTO "learned_identities" VALUES('GET https://list.test/items?n=3',1,'10');
+CREATE TABLE learned_merge_counts (
+            rule INTEGER NOT NULL PRIMARY KEY REFERENCES learned_rules (id),
+            total INTEGER NOT NULL DEFAULT 0
+        ) STRICT, WITHOUT ROWID;
+INSERT INTO "learned_merge_counts" VALUES(1,7);
+INSERT INTO "learned_merge_counts" VALUES(2,2);
 CREATE TABLE learned_merges (
             rule INTEGER NOT NULL REFERENCES learned_rules (id),
             url TEXT NOT NULL,
@@ -134,6 +158,13 @@ CREATE TABLE notification_deliveries (
         failure TEXT,
         PRIMARY KEY (event_id, channel)
     ) STRICT;
+CREATE TABLE open_lastmod_claims (
+            work_item TEXT NOT NULL PRIMARY KEY,
+            host TEXT NOT NULL,
+            domain_key TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            claimed_at_ms INTEGER NOT NULL
+        ) STRICT, WITHOUT ROWID;
 CREATE TABLE outcomes (
             position INTEGER NOT NULL PRIMARY KEY,
             work_item TEXT NOT NULL,
@@ -147,7 +178,7 @@ INSERT INTO "outcomes" VALUES(2,'4','blocked','guarded',1,'{"position":2,"reques
 INSERT INTO "outcomes" VALUES(3,'5','failed','listed',1,'{"position":3,"request":{"id":"5","url":"https://list.test/items?n=1","label":"listed","depth":0},"attempts":1,"errors":[{"attempt":1,"code":"deadline_exceeded","message":"no first byte","details":{"elapsed":30000,"limit":{"key":"timeout.first_byte","layer":"default","value":30000},"waited_for":"first_byte"}}],"ended_at":"2026-01-05T09:00:03Z","kind":"failed","error":{"attempt":1,"code":"deadline_exceeded","message":"no first byte","details":{"elapsed":30000,"limit":{"key":"timeout.first_byte","layer":"default","value":30000},"waited_for":"first_byte"}}}');
 INSERT INTO "outcomes" VALUES(4,'1','succeeded','home',1,'{"position":4,"request":{"id":"1","url":"https://shop.test/","label":"home","depth":0},"attempts":1,"errors":[],"ended_at":"2026-01-05T09:00:03Z","kind":"succeeded","records":[{"dataset":"pages","committed":1,"dropped":0,"rejected":1},{"dataset":"links","committed":1,"dropped":0,"rejected":0}]}');
 INSERT INTO "outcomes" VALUES(5,'2','failed','product',1,'{"position":5,"request":{"id":"2","url":"https://shop.test/broken","label":"product","depth":0},"attempts":1,"errors":[{"attempt":1,"code":"deadline_exceeded","message":"no first byte","details":{"elapsed":30000,"limit":{"key":"timeout.first_byte","layer":"default","value":30000},"waited_for":"first_byte"}}],"ended_at":"2026-01-05T09:00:04Z","kind":"failed","error":{"attempt":1,"code":"deadline_exceeded","message":"no first byte","details":{"elapsed":30000,"limit":{"key":"timeout.first_byte","layer":"default","value":30000},"waited_for":"first_byte"}}}');
-INSERT INTO "outcomes" VALUES(6,'23','succeeded','home',1,'{"position":6,"request":{"id":"23","url":"https://outlet.test/sale","label":"home","depth":1},"attempts":1,"errors":[],"ended_at":"2026-01-05T09:00:06Z","kind":"succeeded","records":[{"dataset":"pages","committed":1,"dropped":0,"rejected":0},{"dataset":"links","committed":1,"dropped":0,"rejected":0}]}');
+INSERT INTO "outcomes" VALUES(6,'25','succeeded','home',1,'{"position":6,"request":{"id":"25","url":"https://outlet.test/sale","label":"home","depth":1},"attempts":1,"errors":[],"ended_at":"2026-01-05T09:00:06Z","kind":"succeeded","records":[{"dataset":"pages","committed":1,"dropped":0,"rejected":0},{"dataset":"links","committed":1,"dropped":0,"rejected":0}]}');
 INSERT INTO "outcomes" VALUES(7,'14','succeeded','home',1,'{"position":7,"request":{"id":"14","url":"https://shop.test/pages/1","label":"home","depth":0},"attempts":1,"errors":[],"ended_at":"2026-01-05T09:00:08.77Z","kind":"succeeded","records":[{"dataset":"pages","committed":1,"dropped":0,"rejected":0},{"dataset":"links","committed":1,"dropped":0,"rejected":0}]}');
 INSERT INTO "outcomes" VALUES(8,'11','failed','listed',1,'{"position":8,"request":{"id":"11","url":"https://list.test/rows?offset=0","label":"listed","depth":0},"attempts":1,"errors":[{"attempt":1,"code":"deadline_exceeded","message":"no first byte","details":{"elapsed":30000,"limit":{"key":"timeout.first_byte","layer":"default","value":30000},"waited_for":"first_byte"}}],"ended_at":"2026-01-05T09:00:15.974Z","kind":"failed","error":{"attempt":1,"code":"deadline_exceeded","message":"no first byte","details":{"elapsed":30000,"limit":{"key":"timeout.first_byte","layer":"default","value":30000},"waited_for":"first_byte"}}}');
 INSERT INTO "outcomes" VALUES(9,'12','failed','listed',1,'{"position":9,"request":{"id":"12","url":"https://list.test/rows?offset=20","label":"listed","depth":0},"attempts":1,"errors":[{"attempt":1,"code":"deadline_exceeded","message":"no first byte","details":{"elapsed":30000,"limit":{"key":"timeout.first_byte","layer":"default","value":30000},"waited_for":"first_byte"}}],"ended_at":"2026-01-05T09:00:21.504Z","kind":"failed","error":{"attempt":1,"code":"deadline_exceeded","message":"no first byte","details":{"elapsed":30000,"limit":{"key":"timeout.first_byte","layer":"default","value":30000},"waited_for":"first_byte"}}}');
@@ -290,8 +321,8 @@ INSERT INTO "records" VALUES('pages',1,'3','https://api.test/search','2026-01-05
 INSERT INTO "records" VALUES('links',1,'3','https://api.test/search','2026-01-05T09:00:03Z','{"href":"https://shop.test/broken"}',NULL,'{"clean_up_rules":"sha256:3c421046adfa879cb53dcf6f36eefe65204f24f04758122788a21c10537dc6b9","encoding":{"encoding":"UTF-8","source":"header"},"request_id":"3","tier":{"chosen":"forced","forced_by":"run","tier":"http"},"value_transforms":[]}');
 INSERT INTO "records" VALUES('pages',2,'1','https://shop.test/','2026-01-05T09:00:03Z','{"title":"Shop","url":"https://shop.test/"}','0cc5066123c66c6b05b623ef251d6f0ecc72c6335a787255f2d42c7dfb19f1a4','{"clean_up_rules":"sha256:3c421046adfa879cb53dcf6f36eefe65204f24f04758122788a21c10537dc6b9","encoding":{"encoding":"UTF-8","source":"header"},"request_id":"1","tier":{"chosen":"forced","forced_by":"run","tier":"http"},"value_transforms":[]}');
 INSERT INTO "records" VALUES('links',2,'1','https://shop.test/','2026-01-05T09:00:03Z','{"href":"https://shop.test/broken"}',NULL,'{"clean_up_rules":"sha256:3c421046adfa879cb53dcf6f36eefe65204f24f04758122788a21c10537dc6b9","encoding":{"encoding":"UTF-8","source":"header"},"request_id":"1","tier":{"chosen":"forced","forced_by":"run","tier":"http"},"value_transforms":[]}');
-INSERT INTO "records" VALUES('pages',3,'23','https://outlet.test/sale','2026-01-05T09:00:06Z','{"title":"Shop","url":"https://shop.test/"}','0cc5066123c66c6b05b623ef251d6f0ecc72c6335a787255f2d42c7dfb19f1a4','{"clean_up_rules":"sha256:3c421046adfa879cb53dcf6f36eefe65204f24f04758122788a21c10537dc6b9","encoding":{"encoding":"UTF-8","source":"header"},"request_id":"23","tier":{"chosen":"forced","forced_by":"run","tier":"http"},"value_transforms":[]}');
-INSERT INTO "records" VALUES('links',3,'23','https://outlet.test/sale','2026-01-05T09:00:06Z','{"href":"https://shop.test/broken"}',NULL,'{"clean_up_rules":"sha256:3c421046adfa879cb53dcf6f36eefe65204f24f04758122788a21c10537dc6b9","encoding":{"encoding":"UTF-8","source":"header"},"request_id":"23","tier":{"chosen":"forced","forced_by":"run","tier":"http"},"value_transforms":[]}');
+INSERT INTO "records" VALUES('pages',3,'25','https://outlet.test/sale','2026-01-05T09:00:06Z','{"title":"Shop","url":"https://shop.test/"}','0cc5066123c66c6b05b623ef251d6f0ecc72c6335a787255f2d42c7dfb19f1a4','{"clean_up_rules":"sha256:3c421046adfa879cb53dcf6f36eefe65204f24f04758122788a21c10537dc6b9","encoding":{"encoding":"UTF-8","source":"header"},"request_id":"25","tier":{"chosen":"forced","forced_by":"run","tier":"http"},"value_transforms":[]}');
+INSERT INTO "records" VALUES('links',3,'25','https://outlet.test/sale','2026-01-05T09:00:06Z','{"href":"https://shop.test/broken"}',NULL,'{"clean_up_rules":"sha256:3c421046adfa879cb53dcf6f36eefe65204f24f04758122788a21c10537dc6b9","encoding":{"encoding":"UTF-8","source":"header"},"request_id":"25","tier":{"chosen":"forced","forced_by":"run","tier":"http"},"value_transforms":[]}');
 INSERT INTO "records" VALUES('pages',4,'14','https://shop.test/pages/1','2026-01-05T09:00:08.77Z','{"title":"Shop","url":"https://shop.test/"}','0cc5066123c66c6b05b623ef251d6f0ecc72c6335a787255f2d42c7dfb19f1a4','{"clean_up_rules":"sha256:3c421046adfa879cb53dcf6f36eefe65204f24f04758122788a21c10537dc6b9","encoding":{"encoding":"UTF-8","source":"header"},"request_id":"14","tier":{"chosen":"forced","forced_by":"run","tier":"http"},"value_transforms":[]}');
 INSERT INTO "records" VALUES('links',4,'14','https://shop.test/pages/1','2026-01-05T09:00:08.77Z','{"href":"https://shop.test/broken"}',NULL,'{"clean_up_rules":"sha256:3c421046adfa879cb53dcf6f36eefe65204f24f04758122788a21c10537dc6b9","encoding":{"encoding":"UTF-8","source":"header"},"request_id":"14","tier":{"chosen":"forced","forced_by":"run","tier":"http"},"value_transforms":[]}');
 CREATE TABLE rejected_records (
@@ -312,6 +343,24 @@ CREATE TABLE request_counts (
 INSERT INTO "request_counts" VALUES('succeeded','',4);
 INSERT INTO "request_counts" VALUES('blocked','challenge',1);
 INSERT INTO "request_counts" VALUES('failed','deadline_exceeded',5);
+CREATE TABLE revisits (
+            work_item TEXT NOT NULL PRIMARY KEY,
+            identity TEXT NOT NULL,
+            domain_key TEXT NOT NULL,
+            next_visit_at INTEGER,
+            interval_ms INTEGER,
+            last_fetched_at INTEGER,
+            last_changed_at INTEGER,
+            signature TEXT,
+            etag TEXT,
+            last_modified TEXT,
+            visits INTEGER NOT NULL,
+            changes INTEGER NOT NULL,
+            consecutive_gone INTEGER NOT NULL DEFAULT 0,
+            last_tier TEXT,
+            at_min_floor INTEGER NOT NULL DEFAULT 0,
+            floor_at_ms INTEGER
+        ) STRICT;
 CREATE TABLE robots_txt_copies (location TEXT NOT NULL PRIMARY KEY, status INTEGER, body BLOB, unreachable TEXT, CHECK ((status IS NULL) = (body IS NULL)), CHECK ((status IS NULL) <> (unreachable IS NULL))) STRICT;
 CREATE TABLE rules_canonicals (
             host TEXT NOT NULL,
@@ -392,7 +441,7 @@ INSERT INTO "rules_pages" VALUES('14','shop.test','/pages/1','','https://shop.te
 INSERT INTO "rules_pages" VALUES('15','list.test','/guide','','https://list.test/guide',X'6767676767676767676767676767676767676767676767676767676767676767');
 INSERT INTO "rules_pages" VALUES('16','list.test','/guide/','','https://list.test/guide/',X'6868686868686868686868686868686868686868686868686868686868686868');
 INSERT INTO "rules_pages" VALUES('2','shop.test','/broken','','https://shop.test/broken',X'4BFF38ABCDC6277E34168C3B3C0C5DD0B2B4E82EB9449D0DB143004BFCBAAAFD');
-INSERT INTO "rules_pages" VALUES('23','outlet.test','/sale','','https://outlet.test/sale',X'12AFC63172B9490AD94BAD409108B6621E3F366FAC138B4617C6A18139BD5D0F');
+INSERT INTO "rules_pages" VALUES('25','outlet.test','/sale','','https://outlet.test/sale',X'12AFC63172B9490AD94BAD409108B6621E3F366FAC138B4617C6A18139BD5D0F');
 INSERT INTO "rules_pages" VALUES('4','guarded.test','/','','https://guarded.test/',X'0DB7F1157A3804BAAABB5F555AD30FF56B33C2863FE35359A8A869DA600F938F');
 INSERT INTO "rules_pages" VALUES('5','list.test','/items','n=1','https://list.test/items?n=1',X'3131313131313131313131313131313131313131313131313131313131313131');
 INSERT INTO "rules_pages" VALUES('6','list.test','/items','n=1&ref=a','https://list.test/items?n=1&ref=a',X'3131313131313131313131313131313131313131313131313131313131313131');
@@ -484,6 +533,7 @@ CREATE TABLE run (
         journal_position INTEGER NOT NULL DEFAULT 0,
         binding TEXT,
         clean_up_digest TEXT,
+        clean_up_published_at TEXT,
         fixed_settings TEXT NOT NULL DEFAULT '{}',
         setting_digests TEXT NOT NULL DEFAULT '{}',
         uncapped INTEGER NOT NULL DEFAULT 0,
@@ -492,7 +542,7 @@ CREATE TABLE run (
         report TEXT,
         charges TEXT NOT NULL DEFAULT 'synced' CHECK (charges IN ('synced', 'deferred', 'unsynced'))
     ) STRICT;
-INSERT INTO "run" VALUES('crawl','crawl','foxhound','os_user',1,'{"seeds":[{"label":"home","payload":{"depth":0},"url":"https://shop.test/"},{"label":"product","url":"https://shop.test/broken"},{"label":"home","url":"https://SHOP.test:443/"},{"body":"eyJwYWdlIjoxfQ==","headers":{"X-Compat":"1"},"key":"search-1","label":"home","method":"POST","url":"https://api.test/search"},{"label":"guarded","url":"https://guarded.test/"},{"label":"home","url":"https://shop.test/more/more/more/"},{"label":"listed","url":"https://list.test/items?n=1"},{"label":"listed","url":"https://list.test/items?n=1&ref=a"},{"label":"listed","url":"https://list.test/items?n=2"},{"label":"listed","url":"https://list.test/items?n=2&ref=b"},{"label":"listed","url":"https://list.test/items?n=3"},{"label":"listed","url":"https://list.test/items?n=3&ref=c"},{"label":"listed","url":"https://list.test/rows?offset=0"},{"label":"listed","url":"https://list.test/rows?offset=20"},{"label":"listed","url":"https://list.test/rows?offset=40"},{"label":"home","url":"https://shop.test/pages/1"},{"label":"home","url":"https://shop.test/pages/2"},{"label":"listed","url":"https://list.test/guide"},{"label":"listed","url":"https://list.test/guide/"}]}','finished',NULL,'verified','incomplete','2026-01-05T09:00:00Z','2026-01-05T09:00:51.361Z','sha256:0227dc879fda140d','[]',20,NULL,'sha256:3c421046adfa879cb53dcf6f36eefe65204f24f04758122788a21c10537dc6b9','{"crawl.keep_url_fragment":false,"crawl.scope.exclude":["**/admin/**"],"crawl.scope.include":["**/sale"],"crawl.scope.strategy":"all","plugins":{}}','{"crawl.max_depth":"4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce","crawl.max_requests":"ad57366865126e55649ecb23ae1d48887544976efea46a48eb5d85a6eeb4d306","crawl.path_budgets":"90dd86e243149e6b5a6fb9acc3ba81ec5ba400e7ac6a3efb33c8059375a41be7","egress.local_addresses":"b309a0134773b80571c2f1bc7e563fdcbd3786fa27e00f66ee7aff1ccd6a8a9e","fetch.tier":"a321f717224d7f734e098a468af88534a4b8e212f49fd254a9a8475dc3b248f3","network.resolve":"06f5be6d842aa7e34b596c0656c8cde06f867f0c378f182baf86022b7c584946"}',0,NULL,NULL,'{"run_id":"crawl","lifecycle":"finished","verdict":"verified","completeness":"incomplete","completeness_reasons":[{"code":"crawl.max_segment_repeats","message":"`crawl.max_segment_repeats` refused 1 URL the crawl would otherwise have admitted.","count":1},{"code":"crawl.path_budgets","message":"`crawl.path_budgets`''s entry `/pages/*` refused 1 URL past its 1 request the crawl would otherwise have admitted.","count":1},{"code":"failed_requests","message":"5 requests in the crawl''s scope ended `failed` (`deadline_exceeded`: 5), so the pages only they link were never reached; `failedRequests()` lists them and `retryFailed()` re-admits them.","count":5},{"code":"learned_rule_stopped","message":"A contradicting pair stopped the learned rule about a trailing slash on list.test, which had merged 2 URLs the crawl did not get back.","count":2}],"started_at":"2026-01-05T09:00:00Z","ended_at":"2026-01-05T09:00:51.361Z","usage":{"model":{"calls":0,"tokens":0,"input_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":0,"reasoning_tokens":0,"price":null},"browser_time":0,"proxy_bytes":0,"requests":17,"limits":[{"scope":{"kind":"install","id":""},"usage_kind":"requests","amount":1000,"left":983,"set_by":"client"}]},"policy_version":"sha256:0227dc879fda140d","learned_rules":[{"evidence":"3 pairs of URLs differing only by `ref` served pages of matching signatures, and no pair pages of differing ones: https://list.test/items?n=1 and https://list.test/items?n=1&ref=a; https://list.test/items?n=2 and https://list.test/items?n=2&ref=b; https://list.test/items?n=3 and https://list.test/items?n=3&ref=c.","host":"list.test","kind":"no_effect_parameter","merged":["https://list.test/items?n=1&ref=a","https://list.test/items?n=2","https://list.test/items?n=2&ref=b","https://list.test/items?n=3&ref=c","https://list.test/items?n=3&ref=d","https://list.test/items?n=3","https://list.test/items?n=1&ref=z"],"parameter":"ref"},{"contradiction":"https://list.test/guide and https://list.test/guide/, both fetched and neither redirected, served pages of differing signatures.","evidence":"https://list.test/guide redirected to https://list.test/guide/, which differs from it only by a trailing slash.","form":"trailing_slash","host":"list.test","kind":"equivalent_form","merged":["https://list.test/guide","https://list.test/guide/"]},{"evidence":"`offset` steps by 20 on https://list.test/rows (https://list.test/rows?offset=0, https://list.test/rows?offset=20, https://list.test/rows?offset=40), and three of its pages each link one value of `after` of their own: https://list.test/rows?offset=0 links https://list.test/rows?after=r20/sale, https://list.test/rows?offset=20 links https://list.test/rows?after=r40/sale, and https://list.test/rows?offset=40 links https://list.test/rows?after=r60/sale.","host":"list.test","kind":"cursor_pagination","merged":[],"parameter":"offset","path":"/rows"}],"records":[{"committed":4,"dataset":"links","dropped":0,"rejected":0},{"committed":4,"dataset":"pages","dropped":0,"rejected":1}],"requests":{"blocked":1,"by_block_cause":[{"count":1,"name":"challenge"}],"by_error_code":[{"count":5,"name":"deadline_exceeded"}],"failed":5,"pending":0,"skipped":0,"succeeded":4},"sinks":[{"dead_letters":1,"guarantee_class":"fenced","name":"warehouse","outside_dedup_window":0,"status":"complete_with_rejections"}],"sitemaps":[{"added":0,"failed":0,"failures":[],"not_added":2,"not_added_by_reason":[{"count":1,"name":"no_rule"},{"count":1,"name":"out_of_scope"}],"read":1,"seed":"https://maps.test/sitemap.xml"},{"added":0,"failed":1,"failures":[{"code":"response_not_ok","message":"The sitemap https://maps.test/missing.xml answered 404, not a sitemap.","status":404,"url":"https://maps.test/missing.xml"}],"not_added":0,"not_added_by_reason":[],"read":0,"seed":"https://maps.test/missing.xml"}]}','unsynced');
+INSERT INTO "run" VALUES('crawl','crawl','foxhound','os_user',1,'{"seeds":[{"label":"home","payload":{"depth":0},"url":"https://shop.test/"},{"label":"product","url":"https://shop.test/broken"},{"label":"home","url":"https://SHOP.test:443/"},{"body":"eyJwYWdlIjoxfQ==","headers":{"X-Compat":"1"},"key":"search-1","label":"home","method":"POST","url":"https://api.test/search"},{"label":"guarded","url":"https://guarded.test/"},{"label":"home","url":"https://shop.test/more/more/more/"},{"label":"listed","url":"https://list.test/items?n=1"},{"label":"listed","url":"https://list.test/items?n=1&ref=a"},{"label":"listed","url":"https://list.test/items?n=2"},{"label":"listed","url":"https://list.test/items?n=2&ref=b"},{"label":"listed","url":"https://list.test/items?n=3"},{"label":"listed","url":"https://list.test/items?n=3&ref=c"},{"label":"listed","url":"https://list.test/rows?offset=0"},{"label":"listed","url":"https://list.test/rows?offset=20"},{"label":"listed","url":"https://list.test/rows?offset=40"},{"label":"home","url":"https://shop.test/pages/1"},{"label":"home","url":"https://shop.test/pages/2"},{"label":"listed","url":"https://list.test/guide"},{"label":"listed","url":"https://list.test/guide/"}]}','finished',NULL,'verified','incomplete','2026-01-05T09:00:00Z','2026-01-05T09:00:51.361Z','sha256:0227dc879fda140d','[]',21,NULL,'sha256:3c421046adfa879cb53dcf6f36eefe65204f24f04758122788a21c10537dc6b9','2026-10-22T23:42:37Z','{"crawl.continuous.enabled":false,"crawl.keep_url_fragment":false,"crawl.scope.exclude":["**/admin/**"],"crawl.scope.include":["**/sale"],"crawl.scope.strategy":"all","plugins":{}}','{"crawl.max_depth":"4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce","crawl.max_requests":"ad57366865126e55649ecb23ae1d48887544976efea46a48eb5d85a6eeb4d306","crawl.path_budgets":"90dd86e243149e6b5a6fb9acc3ba81ec5ba400e7ac6a3efb33c8059375a41be7","egress.local_addresses":"b309a0134773b80571c2f1bc7e563fdcbd3786fa27e00f66ee7aff1ccd6a8a9e","fetch.tier":"a321f717224d7f734e098a468af88534a4b8e212f49fd254a9a8475dc3b248f3","network.resolve":"06f5be6d842aa7e34b596c0656c8cde06f867f0c378f182baf86022b7c584946"}',0,NULL,NULL,'{"run_id":"crawl","lifecycle":"finished","verdict":"verified","completeness":"incomplete","completeness_reasons":[{"code":"crawl.max_segment_repeats","message":"`crawl.max_segment_repeats` refused 1 URL the crawl would otherwise have admitted.","count":1},{"code":"crawl.path_budgets","message":"`crawl.path_budgets`''s entry `/pages/*` refused 1 URL past its 1 request the crawl would otherwise have admitted.","count":1},{"code":"failed_requests","message":"5 requests in the crawl''s scope ended `failed` (`deadline_exceeded`: 5), so the pages only they link were never reached; `failedRequests()` lists them and `retryFailed()` re-admits them.","count":5},{"code":"learned_rule_stopped","message":"A contradicting pair stopped the learned rule about a trailing slash on list.test, which had merged 2 URLs the crawl did not get back.","count":2}],"started_at":"2026-01-05T09:00:00Z","ended_at":"2026-01-05T09:00:51.361Z","usage":{"model":{"calls":0,"tokens":0,"input_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"output_tokens":0,"reasoning_tokens":0,"price":null},"browser_time":0,"proxy_bytes":0,"requests":17,"limits":[{"scope":{"kind":"install","id":""},"usage_kind":"requests","amount":1000,"left":983,"set_by":"client"}]},"policy_version":"sha256:0227dc879fda140d","clean_up_rules":{"version":"sha256:3c421046adfa879cb53dcf6f36eefe65204f24f04758122788a21c10537dc6b9","published_at":"2026-10-22T23:42:37Z"},"learned_rules":[{"evidence":"3 pairs of URLs differing only by `ref` served pages of matching signatures, and no pair pages of differing ones: https://list.test/items?n=1 and https://list.test/items?n=1&ref=a; https://list.test/items?n=2 and https://list.test/items?n=2&ref=b; https://list.test/items?n=3 and https://list.test/items?n=3&ref=c.","host":"list.test","kind":"no_effect_parameter","merged":["https://list.test/items?n=1&ref=a","https://list.test/items?n=2","https://list.test/items?n=2&ref=b","https://list.test/items?n=3&ref=c","https://list.test/items?n=3&ref=d","https://list.test/items?n=3","https://list.test/items?n=1&ref=z"],"parameter":"ref"},{"contradiction":"https://list.test/guide and https://list.test/guide/, both fetched and neither redirected, served pages of differing signatures.","evidence":"https://list.test/guide redirected to https://list.test/guide/, which differs from it only by a trailing slash.","form":"trailing_slash","host":"list.test","kind":"equivalent_form","merged":["https://list.test/guide","https://list.test/guide/"]},{"evidence":"`offset` steps by 20 on https://list.test/rows (https://list.test/rows?offset=0, https://list.test/rows?offset=20, https://list.test/rows?offset=40), and three of its pages each link one value of `after` of their own: https://list.test/rows?offset=0 links https://list.test/rows?after=r20/sale, https://list.test/rows?offset=20 links https://list.test/rows?after=r40/sale, and https://list.test/rows?offset=40 links https://list.test/rows?after=r60/sale.","host":"list.test","kind":"cursor_pagination","merged":[],"parameter":"offset","path":"/rows"}],"records":[{"committed":4,"dataset":"links","dropped":0,"rejected":0},{"committed":4,"dataset":"pages","dropped":0,"rejected":1}],"requests":{"blocked":1,"by_block_cause":[{"count":1,"name":"challenge"}],"by_error_code":[{"count":5,"name":"deadline_exceeded"}],"failed":5,"pending":0,"skipped":0,"succeeded":4},"sinks":[{"dead_letters":1,"guarantee_class":"fenced","name":"warehouse","outside_dedup_window":0,"status":"complete_with_rejections"}],"sitemaps":[{"added":0,"failed":0,"failures":[],"not_added":2,"not_added_by_reason":[{"count":1,"name":"no_rule"},{"count":1,"name":"out_of_scope"}],"read":1,"seed":"https://maps.test/sitemap.xml"},{"added":0,"failed":1,"failures":[{"code":"response_not_ok","message":"The sitemap https://maps.test/missing.xml answered 404, not a sitemap.","status":404,"url":"https://maps.test/missing.xml"}],"not_added":0,"not_added_by_reason":[],"read":0,"seed":"https://maps.test/missing.xml"}],"sources":[{"added":0,"failed":0,"not_added":1,"not_added_by_reason":[{"count":1,"name":"no_rule"}],"read":1,"url":"https://feeds.test/atom.xml"},{"added":0,"failed":1,"failure":{"code":"response_not_ok","message":"The syndication feed https://feeds.test/missing.xml answered 404.","status":404,"url":"https://feeds.test/missing.xml"},"not_added":0,"not_added_by_reason":[],"read":0,"url":"https://feeds.test/missing.xml"}]}','unsynced');
 CREATE TABLE run_file_chunks (sha256 TEXT NOT NULL, offset INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (sha256, offset)) STRICT;
 CREATE TABLE run_files (position INTEGER NOT NULL PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL) STRICT;
 CREATE TABLE run_key (
@@ -525,6 +575,7 @@ CREATE TABLE scope_seeds (
             PRIMARY KEY (host, port, scheme)
         ) STRICT, WITHOUT ROWID;
 INSERT INTO "scope_seeds" VALUES('api.test',0,'https','api.test');
+INSERT INTO "scope_seeds" VALUES('feeds.test',0,'https','feeds.test');
 INSERT INTO "scope_seeds" VALUES('guarded.test',0,'https','guarded.test');
 INSERT INTO "scope_seeds" VALUES('list.test',0,'https','list.test');
 INSERT INTO "scope_seeds" VALUES('maps.test',0,'https','maps.test');
@@ -552,6 +603,13 @@ INSERT INTO "seeds" VALUES(16,'{"kind":"added","id":"14","url":"https://shop.tes
 INSERT INTO "seeds" VALUES(17,'{"kind":"not_added","reason":"path_budget","url":"https://shop.test/pages/2"}');
 INSERT INTO "seeds" VALUES(18,'{"kind":"added","id":"15","url":"https://list.test/guide"}');
 INSERT INTO "seeds" VALUES(19,'{"kind":"added","id":"16","url":"https://list.test/guide/"}');
+CREATE TABLE sink_acknowledgements (
+            dataset TEXT NOT NULL,
+            sink TEXT NOT NULL,
+            acknowledged_number INTEGER NOT NULL,
+            PRIMARY KEY (dataset, sink)
+        ) STRICT, WITHOUT ROWID;
+INSERT INTO "sink_acknowledgements" VALUES('books','warehouse',1);
 CREATE TABLE sink_dead_letters (
             sink TEXT NOT NULL,
             delivery_id TEXT NOT NULL,
@@ -605,10 +663,35 @@ CREATE TABLE sitemaps (
             seed TEXT NOT NULL,
             rules TEXT NOT NULL,
             read INTEGER NOT NULL,
-            nesting INTEGER NOT NULL
+            nesting INTEGER NOT NULL,
+            is_news INTEGER NOT NULL DEFAULT 0
         ) STRICT;
-INSERT INTO "sitemaps" VALUES('21','https://maps.test/sitemap.xml','21','[{"pattern":"**/books/*","label":"home"}]',1,0);
-INSERT INTO "sitemaps" VALUES('22','https://maps.test/missing.xml','22','[{"pattern":"**/books/*","label":"home"}]',0,0);
+INSERT INTO "sitemaps" VALUES('21','https://maps.test/sitemap.xml','21','[{"pattern":"**/books/*","label":"home"}]',1,0,1);
+INSERT INTO "sitemaps" VALUES('22','https://maps.test/missing.xml','22','[{"pattern":"**/books/*","label":"home"}]',0,0,0);
+CREATE TABLE syndication_entries (
+            work_item TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            count INTEGER NOT NULL,
+            PRIMARY KEY (work_item, reason)
+        ) STRICT, WITHOUT ROWID;
+INSERT INTO "syndication_entries" VALUES('23','no_rule',1);
+CREATE TABLE syndication_failures (
+            work_item TEXT NOT NULL PRIMARY KEY,
+            url TEXT NOT NULL,
+            code TEXT NOT NULL,
+            status INTEGER,
+            message TEXT NOT NULL
+        ) STRICT;
+INSERT INTO "syndication_failures" VALUES('24','https://feeds.test/missing.xml','response_not_ok',404,'The syndication feed https://feeds.test/missing.xml answered 404.');
+CREATE TABLE syndication_sources (
+            work_item TEXT NOT NULL PRIMARY KEY,
+            url TEXT NOT NULL UNIQUE,
+            rules TEXT NOT NULL,
+            reads INTEGER NOT NULL,
+            failures INTEGER NOT NULL
+        ) STRICT;
+INSERT INTO "syndication_sources" VALUES('23','https://feeds.test/atom.xml','[{"pattern":"**/articles/*","label":"home"}]',1,0);
+INSERT INTO "syndication_sources" VALUES('24','https://feeds.test/missing.xml','[{"pattern":"**/articles/*","label":"home"}]',0,1);
 CREATE TABLE tags (position INTEGER NOT NULL PRIMARY KEY, tag TEXT NOT NULL) STRICT;
 INSERT INTO "tags" VALUES(0,'schedule:nightly');
 CREATE TABLE tier_choices (
@@ -650,29 +733,30 @@ CREATE TABLE usage_totals (
 INSERT INTO "usage_totals" VALUES('requests','',17);
 CREATE TABLE visited (
             identity TEXT NOT NULL PRIMARY KEY,
-            crawl_request TEXT NOT NULL
+            crawl_request TEXT NOT NULL,
+            last_seen_at INTEGER
         ) STRICT, WITHOUT ROWID;
-INSERT INTO "visited" VALUES('GET https://guarded.test/','4');
-INSERT INTO "visited" VALUES('GET https://list.test/guide','15');
-INSERT INTO "visited" VALUES('GET https://list.test/guide/','16');
-INSERT INTO "visited" VALUES('GET https://list.test/items?n=1','5');
-INSERT INTO "visited" VALUES('GET https://list.test/items?n=1&ref=a','6');
-INSERT INTO "visited" VALUES('GET https://list.test/items?n=2','7');
-INSERT INTO "visited" VALUES('GET https://list.test/items?n=2&ref=b','8');
-INSERT INTO "visited" VALUES('GET https://list.test/items?n=3','9');
-INSERT INTO "visited" VALUES('GET https://list.test/items?n=3&ref=c','10');
-INSERT INTO "visited" VALUES('GET https://list.test/items?n=3&ref=d','17');
-INSERT INTO "visited" VALUES('GET https://list.test/rows?after=r20/sale','18');
-INSERT INTO "visited" VALUES('GET https://list.test/rows?after=r40/sale','19');
-INSERT INTO "visited" VALUES('GET https://list.test/rows?after=r60/sale','20');
-INSERT INTO "visited" VALUES('GET https://list.test/rows?offset=0','11');
-INSERT INTO "visited" VALUES('GET https://list.test/rows?offset=20','12');
-INSERT INTO "visited" VALUES('GET https://list.test/rows?offset=40','13');
-INSERT INTO "visited" VALUES('GET https://outlet.test/sale','23');
-INSERT INTO "visited" VALUES('GET https://shop.test/','1');
-INSERT INTO "visited" VALUES('GET https://shop.test/broken','2');
-INSERT INTO "visited" VALUES('GET https://shop.test/pages/1','14');
-INSERT INTO "visited" VALUES('key:search-1','3');
+INSERT INTO "visited" VALUES('GET https://guarded.test/','4',1767603600000);
+INSERT INTO "visited" VALUES('GET https://list.test/guide','15',1767603600000);
+INSERT INTO "visited" VALUES('GET https://list.test/guide/','16',1767603600000);
+INSERT INTO "visited" VALUES('GET https://list.test/items?n=1','5',1767603600000);
+INSERT INTO "visited" VALUES('GET https://list.test/items?n=1&ref=a','6',1767603600000);
+INSERT INTO "visited" VALUES('GET https://list.test/items?n=2','7',1767603600000);
+INSERT INTO "visited" VALUES('GET https://list.test/items?n=2&ref=b','8',1767603600000);
+INSERT INTO "visited" VALUES('GET https://list.test/items?n=3','9',1767603600000);
+INSERT INTO "visited" VALUES('GET https://list.test/items?n=3&ref=c','10',1767603600000);
+INSERT INTO "visited" VALUES('GET https://list.test/items?n=3&ref=d','17',1767603600000);
+INSERT INTO "visited" VALUES('GET https://list.test/rows?after=r20/sale','18',1767603600000);
+INSERT INTO "visited" VALUES('GET https://list.test/rows?after=r40/sale','19',1767603600000);
+INSERT INTO "visited" VALUES('GET https://list.test/rows?after=r60/sale','20',1767603600000);
+INSERT INTO "visited" VALUES('GET https://list.test/rows?offset=0','11',1767603600000);
+INSERT INTO "visited" VALUES('GET https://list.test/rows?offset=20','12',1767603600000);
+INSERT INTO "visited" VALUES('GET https://list.test/rows?offset=40','13',1767603600000);
+INSERT INTO "visited" VALUES('GET https://outlet.test/sale','25',NULL);
+INSERT INTO "visited" VALUES('GET https://shop.test/','1',1767603600000);
+INSERT INTO "visited" VALUES('GET https://shop.test/broken','2',1767603600000);
+INSERT INTO "visited" VALUES('GET https://shop.test/pages/1','14',1767603600000);
+INSERT INTO "visited" VALUES('key:search-1','3',1767603600000);
 CREATE TABLE warnings (
         position INTEGER NOT NULL PRIMARY KEY,
         code TEXT NOT NULL,
@@ -684,7 +768,7 @@ CREATE TABLE work_item_positions (
             id INTEGER NOT NULL PRIMARY KEY CHECK (id = 1),
             reserved INTEGER NOT NULL
         ) STRICT;
-INSERT INTO "work_item_positions" VALUES(1,23);
+INSERT INTO "work_item_positions" VALUES(1,25);
 CREATE TABLE work_items (
             id TEXT NOT NULL PRIMARY KEY,
             position INTEGER NOT NULL UNIQUE,
@@ -701,40 +785,53 @@ CREATE TABLE work_items (
             error_code TEXT,
             domain_key TEXT,
             priority INTEGER NOT NULL,
-            forefront INTEGER
+            forefront INTEGER,
+            initial_interval_ms INTEGER
         ) STRICT;
-INSERT INTO "work_items" VALUES('1',1,'https://shop.test/','GET',NULL,NULL,'home',0,'succeeded',1,0,1,NULL,'shop.test',0,NULL);
-INSERT INTO "work_items" VALUES('2',2,'https://shop.test/broken','GET',NULL,NULL,'product',0,'failed',1,0,1,'deadline_exceeded','shop.test',0,NULL);
-INSERT INTO "work_items" VALUES('3',3,'https://api.test/search','POST','{"X-Compat":"1"}',X'7B2270616765223A317D','home',0,'succeeded',1,0,1,NULL,'api.test',0,NULL);
-INSERT INTO "work_items" VALUES('4',4,'https://guarded.test/','GET',NULL,NULL,'guarded',0,'blocked',1,0,1,NULL,'guarded.test',0,NULL);
-INSERT INTO "work_items" VALUES('5',5,'https://list.test/items?n=1','GET',NULL,NULL,'listed',0,'failed',1,0,1,'deadline_exceeded','list.test',0,NULL);
-INSERT INTO "work_items" VALUES('6',6,'https://list.test/items?n=1&ref=a','GET',NULL,NULL,'listed',0,'skipped',0,0,0,NULL,'list.test',0,NULL);
-INSERT INTO "work_items" VALUES('7',7,'https://list.test/items?n=2','GET',NULL,NULL,'listed',0,'skipped',0,0,0,NULL,'list.test',0,NULL);
-INSERT INTO "work_items" VALUES('8',8,'https://list.test/items?n=2&ref=b','GET',NULL,NULL,'listed',0,'skipped',0,0,0,NULL,'list.test',0,NULL);
-INSERT INTO "work_items" VALUES('9',9,'https://list.test/items?n=3','GET',NULL,NULL,'listed',0,'skipped',0,0,0,NULL,'list.test',0,NULL);
-INSERT INTO "work_items" VALUES('10',10,'https://list.test/items?n=3&ref=c','GET',NULL,NULL,'listed',0,'skipped',0,0,0,NULL,'list.test',0,NULL);
-INSERT INTO "work_items" VALUES('11',11,'https://list.test/rows?offset=0','GET',NULL,NULL,'listed',0,'failed',1,0,1,'deadline_exceeded','list.test',0,NULL);
-INSERT INTO "work_items" VALUES('12',12,'https://list.test/rows?offset=20','GET',NULL,NULL,'listed',0,'failed',1,0,1,'deadline_exceeded','list.test',0,NULL);
-INSERT INTO "work_items" VALUES('13',13,'https://list.test/rows?offset=40','GET',NULL,NULL,'listed',0,'failed',1,0,1,'deadline_exceeded','list.test',0,NULL);
-INSERT INTO "work_items" VALUES('14',14,'https://shop.test/pages/1','GET',NULL,NULL,'home',0,'succeeded',1,0,1,NULL,'shop.test',0,NULL);
-INSERT INTO "work_items" VALUES('15',15,'https://list.test/guide','GET',NULL,NULL,'listed',0,'skipped',0,0,0,NULL,'list.test',0,NULL);
-INSERT INTO "work_items" VALUES('16',16,'https://list.test/guide/','GET',NULL,NULL,'listed',0,'skipped',0,0,0,NULL,'list.test',0,NULL);
-INSERT INTO "work_items" VALUES('17',17,'https://list.test/items?n=3&ref=d','GET',NULL,NULL,'',0,'skipped',1,0,1,NULL,'list.test',0,NULL);
-INSERT INTO "work_items" VALUES('18',18,'https://list.test/rows?after=r20/sale','GET',NULL,NULL,'',0,'succeeded',1,0,1,NULL,'list.test',0,NULL);
-INSERT INTO "work_items" VALUES('19',19,'https://list.test/rows?after=r40/sale','GET',NULL,NULL,'',0,'succeeded',1,0,1,NULL,'list.test',0,NULL);
-INSERT INTO "work_items" VALUES('20',20,'https://list.test/rows?after=r60/sale','GET',NULL,NULL,'',0,'succeeded',1,0,1,NULL,'list.test',0,NULL);
-INSERT INTO "work_items" VALUES('21',21,'https://maps.test/sitemap.xml','GET',NULL,NULL,'',0,'succeeded',1,0,1,NULL,'maps.test',0,NULL);
-INSERT INTO "work_items" VALUES('22',22,'https://maps.test/missing.xml','GET',NULL,NULL,'',0,'failed',1,0,1,NULL,'maps.test',0,NULL);
-INSERT INTO "work_items" VALUES('23',23,'https://outlet.test/sale','GET',NULL,NULL,'home',1,'succeeded',1,0,1,NULL,'outlet.test',0,23);
+INSERT INTO "work_items" VALUES('1',1,'https://shop.test/','GET',NULL,NULL,'home',0,'succeeded',1,0,1,NULL,'shop.test',0,NULL,NULL);
+INSERT INTO "work_items" VALUES('2',2,'https://shop.test/broken','GET',NULL,NULL,'product',0,'failed',1,0,1,'deadline_exceeded','shop.test',0,NULL,NULL);
+INSERT INTO "work_items" VALUES('3',3,'https://api.test/search','POST','{"X-Compat":"1"}',X'7B2270616765223A317D','home',0,'succeeded',1,0,1,NULL,'api.test',0,NULL,NULL);
+INSERT INTO "work_items" VALUES('4',4,'https://guarded.test/','GET',NULL,NULL,'guarded',0,'blocked',1,0,1,NULL,'guarded.test',0,NULL,NULL);
+INSERT INTO "work_items" VALUES('5',5,'https://list.test/items?n=1','GET',NULL,NULL,'listed',0,'failed',1,0,1,'deadline_exceeded','list.test',0,NULL,NULL);
+INSERT INTO "work_items" VALUES('6',6,'https://list.test/items?n=1&ref=a','GET',NULL,NULL,'listed',0,'skipped',0,0,0,NULL,'list.test',0,NULL,NULL);
+INSERT INTO "work_items" VALUES('7',7,'https://list.test/items?n=2','GET',NULL,NULL,'listed',0,'skipped',0,0,0,NULL,'list.test',0,NULL,NULL);
+INSERT INTO "work_items" VALUES('8',8,'https://list.test/items?n=2&ref=b','GET',NULL,NULL,'listed',0,'skipped',0,0,0,NULL,'list.test',0,NULL,NULL);
+INSERT INTO "work_items" VALUES('9',9,'https://list.test/items?n=3','GET',NULL,NULL,'listed',0,'skipped',0,0,0,NULL,'list.test',0,NULL,NULL);
+INSERT INTO "work_items" VALUES('10',10,'https://list.test/items?n=3&ref=c','GET',NULL,NULL,'listed',0,'skipped',0,0,0,NULL,'list.test',0,NULL,NULL);
+INSERT INTO "work_items" VALUES('11',11,'https://list.test/rows?offset=0','GET',NULL,NULL,'listed',0,'failed',1,0,1,'deadline_exceeded','list.test',0,NULL,NULL);
+INSERT INTO "work_items" VALUES('12',12,'https://list.test/rows?offset=20','GET',NULL,NULL,'listed',0,'failed',1,0,1,'deadline_exceeded','list.test',0,NULL,NULL);
+INSERT INTO "work_items" VALUES('13',13,'https://list.test/rows?offset=40','GET',NULL,NULL,'listed',0,'failed',1,0,1,'deadline_exceeded','list.test',0,NULL,NULL);
+INSERT INTO "work_items" VALUES('14',14,'https://shop.test/pages/1','GET',NULL,NULL,'home',0,'succeeded',1,0,1,NULL,'shop.test',0,NULL,NULL);
+INSERT INTO "work_items" VALUES('15',15,'https://list.test/guide','GET',NULL,NULL,'listed',0,'skipped',0,0,0,NULL,'list.test',0,NULL,NULL);
+INSERT INTO "work_items" VALUES('16',16,'https://list.test/guide/','GET',NULL,NULL,'listed',0,'skipped',0,0,0,NULL,'list.test',0,NULL,NULL);
+INSERT INTO "work_items" VALUES('17',17,'https://list.test/items?n=3&ref=d','GET',NULL,NULL,'',0,'skipped',1,0,1,NULL,'list.test',0,NULL,NULL);
+INSERT INTO "work_items" VALUES('18',18,'https://list.test/rows?after=r20/sale','GET',NULL,NULL,'',0,'succeeded',1,0,1,NULL,'list.test',0,NULL,NULL);
+INSERT INTO "work_items" VALUES('19',19,'https://list.test/rows?after=r40/sale','GET',NULL,NULL,'',0,'succeeded',1,0,1,NULL,'list.test',0,NULL,NULL);
+INSERT INTO "work_items" VALUES('20',20,'https://list.test/rows?after=r60/sale','GET',NULL,NULL,'',0,'succeeded',1,0,1,NULL,'list.test',0,NULL,NULL);
+INSERT INTO "work_items" VALUES('21',21,'https://maps.test/sitemap.xml','GET',NULL,NULL,'',0,'succeeded',1,0,1,NULL,'maps.test',0,NULL,3600000);
+INSERT INTO "work_items" VALUES('22',22,'https://maps.test/missing.xml','GET',NULL,NULL,'',0,'failed',1,0,1,NULL,'maps.test',0,NULL,NULL);
+INSERT INTO "work_items" VALUES('23',23,'https://feeds.test/atom.xml','GET',NULL,NULL,'',0,'succeeded',1,0,1,NULL,'feeds.test',0,NULL,NULL);
+INSERT INTO "work_items" VALUES('24',24,'https://feeds.test/missing.xml','GET',NULL,NULL,'',0,'failed',1,0,1,NULL,'feeds.test',0,NULL,NULL);
+INSERT INTO "work_items" VALUES('25',25,'https://outlet.test/sale','GET',NULL,NULL,'home',1,'succeeded',1,0,1,NULL,'outlet.test',0,25,NULL);
 CREATE INDEX outcomes_by_work_item ON outcomes (work_item, position);
 CREATE INDEX pool_sessions_open ON pool_sessions (pool, position)
             WHERE retired_because IS NULL;
+CREATE INDEX revisits_by_identity
+            ON revisits (identity);
+CREATE INDEX revisits_due
+            ON revisits (domain_key, next_visit_at, work_item)
+            WHERE next_visit_at IS NOT NULL;
+CREATE INDEX revisits_next_due
+            ON revisits (next_visit_at, domain_key, work_item)
+            WHERE next_visit_at IS NOT NULL;
 CREATE INDEX rules_ended_by_rule ON rules_ended (rule);
 CREATE INDEX rules_pages_by_query ON rules_pages (host, path, query);
 CREATE INDEX rules_pages_by_url ON rules_pages (url);
 CREATE INDEX rules_residues_by_residue
             ON rules_residues (host, path, residue, parameter);
 CREATE INDEX scope_seeds_by_domain ON scope_seeds (domain);
+CREATE INDEX visited_by_last_seen
+            ON visited (last_seen_at) WHERE last_seen_at IS NOT NULL;
 CREATE INDEX work_items_by_domain
             ON work_items (status, domain_key, forefront DESC, priority DESC, position);
 CREATE INDEX work_items_by_status ON work_items (status, position);

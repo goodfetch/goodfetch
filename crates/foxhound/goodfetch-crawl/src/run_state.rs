@@ -39,6 +39,11 @@
 //! the run file as the crawl opens, then counted from what each job
 //! answers that it changed, so a live crawl's progress is built from this
 //! state and reads no count from the run file (#2167).
+//!
+//! Size: one concern, the single actor owning ADR 0140's F3 Run state
+//! (pending leases, admission, attempt outcomes, tally and Continuous
+//! revisit scheduling) with its sub-structures already split into sibling
+//! modules (`asks`, `kept`, `revisits`, `stored`, `tally`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::pin::Pin;
@@ -67,12 +72,15 @@ use crate::hooks::Hooks;
 use crate::labels;
 use crate::tier_choice::{AttemptPlan, Sampled, TierChoices, Unit, Weighed};
 use crate::tier_race::Latencies;
-use crate::work_items::{Again, Changed, Leased};
+use crate::work_items::{Again, Changed, Claiming, Leased};
+use goodfetch_frontier::revisit::{PreviousState, RevisitRow};
 use kept::{Kept, Leasing};
+use revisits::RevisitTracker;
 
 pub(crate) mod admission;
 mod asks;
 mod kept;
+mod revisits;
 mod stored;
 mod tally;
 pub(crate) mod teacher;
@@ -321,6 +329,8 @@ pub(crate) struct RunState {
     /// yet, and every one whole while they fit within the Run's memory
     /// budget (#2169).
     kept: Kept,
+    /// Continuous crawl revisit schedule (disabled on batch crawls, ADR 0139).
+    revisits: RevisitTracker,
     /// The claims queued with the run-state writer whose answers the crawl
     /// has not heard yet: no page waits for one (#2168). Only `&mut self`
     /// reaches them, so their lock is never contended: it only lets a
@@ -351,7 +361,7 @@ impl RunState {
     pub(crate) fn new(
         pool: SessionPool,
         choices: TierChoices,
-        (tally, whole): Opening,
+        (tally, whole, revisits): Opening,
         stored: Stored,
     ) -> Self {
         Self {
@@ -361,6 +371,7 @@ impl RunState {
             tally: Arc::new(tally),
             stored,
             kept: Kept::new(whole),
+            revisits: RevisitTracker::from_opened(revisits),
             claims: crate::sync::AsyncMutex::new(FuturesUnordered::new()),
             undrawn: VecDeque::new(),
             escalations: BTreeMap::new(),
@@ -371,7 +382,7 @@ impl RunState {
     pub(crate) fn owned(
         pool: SessionPool,
         choices: TierChoices,
-        (tally, whole): Opening,
+        (tally, whole, revisits): Opening,
         stored: Stored,
         owner: goodfetch_engine::sync::StateOwner,
     ) -> Self {
@@ -382,6 +393,7 @@ impl RunState {
             tally: Arc::new(tally),
             stored,
             kept: Kept::new(whole),
+            revisits: RevisitTracker::from_opened(revisits),
             claims: crate::sync::AsyncMutex::owned(FuturesUnordered::new(), owner),
             undrawn: VecDeque::new(),
             escalations: BTreeMap::new(),
@@ -492,7 +504,128 @@ impl RunState {
     pub(crate) async fn seal(&mut self) -> Result<(), StateError> {
         self.stored.seal().await?;
         self.kept.sealed();
+        self.revisits.sealed();
         self.heard()
+    }
+
+    /// Previous [`RevisitRow`] for `id` held in memory, if any.
+    pub(crate) fn revisit_row(&self, id: &str) -> Option<&RevisitRow> {
+        self.revisits.previous_row(id)
+    }
+
+    /// Previous revisit schedule state for `id` held in memory, if any.
+    pub(crate) fn revisit_previous(&self, id: &str) -> Option<PreviousState> {
+        self.revisits.previous_state(id)
+    }
+
+    /// Records a committed (or unchanged/failed/gone) attempt's revisit row in
+    /// memory (ADR 0139).
+    pub(crate) fn record_revisit(
+        &mut self,
+        leased: Leased,
+        row: RevisitRow,
+        outcome: crate::work_items::CountedAs,
+        committed: u64,
+    ) {
+        self.revisits
+            .record_committed(leased, row, outcome, committed, || {
+                self.stored.frontier_bytes()
+            });
+    }
+
+    /// Marks an unsuccessful revisit attempt as no longer active.
+    pub(crate) fn revisit_unsuccessful(&mut self, id: &str) {
+        self.revisits.settled_unsuccessful(id);
+    }
+
+    /// Pulls up to `limit` due revisit entries (at `now_ms`), marks them queued
+    /// for admission, and returns their `Waiting` items. Reads memory when
+    /// within budget (0 SQL reads) or reads a bounded window through a reader
+    /// when spilled (`F3.revisits_due_window_reads`).
+    pub(crate) async fn due_revisits(
+        &mut self,
+        domain_key: Option<&str>,
+        now_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<Waiting>, StateError> {
+        if !self.revisits.enabled() {
+            return Ok(Vec::new());
+        }
+        self.revisits.seen(self.stored.commits());
+        let entries = if self.revisits.holds_whole(|| self.stored.frontier_bytes()) {
+            self.revisits
+                .due_window_in_memory(domain_key, now_ms, limit)
+        } else {
+            let from_disk = self
+                .stored
+                .revisit_due_window(domain_key.map(str::to_owned), now_ms, limit)
+                .await?;
+            self.revisits
+                .merge_due_window(from_disk, domain_key, now_ms, limit)
+        };
+        Ok(entries
+            .iter()
+            .map(|entry| self.revisits.queue_due(entry))
+            .collect())
+    }
+
+    /// Returns the earliest `next_visit_at` across all unqueued revisits (ms
+    /// since Unix epoch), reading memory when within budget or the index when
+    /// spilled.
+    pub(crate) async fn next_revisit_due_at(&mut self) -> Result<Option<u64>, StateError> {
+        if !self.revisits.enabled() {
+            return Ok(None);
+        }
+        self.revisits.seen(self.stored.commits());
+        if self.revisits.holds_whole(|| self.stored.frontier_bytes()) {
+            Ok(self.revisits.earliest_due_in_memory())
+        } else {
+            let from_disk = self.stored.revisit_earliest_due().await?;
+            Ok(self.revisits.merge_earliest_due(from_disk))
+        }
+    }
+
+    /// O(1) in-memory earliest `next_visit_at`, or `None` if disabled/spilled.
+    pub(crate) fn next_revisit_due_in_memory(&self) -> Option<u64> {
+        if !self.revisits.enabled() {
+            return None;
+        }
+        self.revisits.earliest_due_in_memory()
+    }
+
+    /// Cancels queued-but-unleased revisits when `run.finish` is called.
+    pub(crate) fn drop_unleased_revisits(&mut self) {
+        self.revisits.drop_unleased();
+    }
+
+    /// Updates an already-tracked revisit row in memory when a trusted
+    /// `<lastmod>` or `news:publication_date` claim brings its due time forward
+    /// (ADR 0139, spec #1836).
+    pub(crate) fn bring_revisit_forward(&mut self, row: RevisitRow, committed: u64) {
+        self.revisits
+            .bring_forward(row, committed, || self.stored.frontier_bytes());
+    }
+
+    /// Removes forgotten work items from the in-memory revisit schedule
+    /// (`crawl.continuous.forget_after`, ADR 0139).
+    pub(crate) fn forget_revisits(&mut self, work_items: &[String]) {
+        self.revisits.forget(work_items);
+    }
+
+    /// Whether any due revisit is queued waiting in `admission`.
+    pub(crate) fn has_queued_revisits(&self) -> bool {
+        self.revisits.has_queued()
+    }
+
+    /// Whether `domain_key` has a due revisit queued waiting in `admission`.
+    pub(crate) fn has_queued_revisit_for(&self, domain_key: &str) -> bool {
+        self.revisits.has_queued_for(domain_key)
+    }
+
+    /// Records that `domain_key` fell behind under Politeness, returning `true`
+    /// only the first time for that domain.
+    pub(crate) fn mark_revisit_domain_behind(&mut self, domain_key: &str) -> bool {
+        self.revisits.mark_behind(domain_key)
     }
 
     /// Lets the crawl's pending work items go from memory for good: some
@@ -746,7 +879,22 @@ impl RunState {
         self.kept.seen(self.stored.commits());
         let mut kept = HashMap::new();
         let mut unread = Vec::new();
+        let mut unread_revisits = Vec::new();
+        let mut reopened = Vec::new();
         for (id, _) in &asked {
+            if self.revisits.is_active(id) {
+                if let Some((cached, prev)) = self.revisits.begin_lease(id) {
+                    if let Some(prev) = prev {
+                        reopened.push(prev);
+                    }
+                    if let Some(leased) = cached {
+                        kept.insert(id.clone(), leased);
+                    } else {
+                        unread_revisits.push(id.clone());
+                    }
+                }
+                continue;
+            }
             match self.kept.leasing(id) {
                 Leasing::Kept(leased) => {
                     kept.insert(id.clone(), *leased);
@@ -768,6 +916,20 @@ impl RunState {
                 .map(|leased| (leased.crawl_request.id.clone(), leased))
                 .collect()
         };
+        if !unread_revisits.is_empty() {
+            for mut leased in self.stored.leasable_revisits(unread_revisits).await? {
+                if let Some(prev) = leased.revisit_previous_outcome.take() {
+                    reopened.push(prev);
+                }
+                read.insert(leased.crawl_request.id.clone(), leased);
+            }
+        }
+        if !reopened.is_empty() {
+            self.changed(Changed {
+                reopened,
+                ..Changed::default()
+            });
+        }
         Ok(asked
             .into_iter()
             .filter_map(|(id, key)| {
@@ -792,7 +954,10 @@ impl RunState {
     ) -> impl FnOnce(&Connection) -> rusqlite::Result<Vec<String>> + Send + 'static {
         let claims = leased
             .iter()
-            .map(|leased| leased.attempt_key().owned())
+            .map(|leased| Claiming {
+                key: leased.attempt_key().owned(),
+                revisit: leased.is_revisit,
+            })
             .collect();
         Stored::claim(claims, (self.pool.changes(), self.learned.counted()))
     }
@@ -828,14 +993,14 @@ impl RunState {
         let labels = drawing.labels;
         let key = labels.pools.pool(&request.label);
         let to_browser = self.pool.browser(&leased.waiting.key);
-        // A sitemap's fetch runs no handler and takes no tier choice: its
-        // attempt fetches it on the Run's HTTP tier.
+        // A sitemap or syndication feed's fetch runs no handler and takes no
+        // tier choice: its attempt fetches it on the Run's HTTP tier.
         let choosing =
-            (!leased.sitemap).then(|| labels.settings.choose(&request.label, drawing.run_tier));
+            (!leased.is_source()).then(|| labels.settings.choose(&request.label, drawing.run_tier));
         // A request keeping its URL's fragment is served only by a tier
         // that runs the page's scripts, which the engine's choice is then
         // (ADR 0120); the start refused it on any forced tier but those.
-        let keeps_fragment = !leased.sitemap && labels.fragments.keeps(&request.label);
+        let keeps_fragment = !leased.is_source() && labels.fragments.keeps(&request.label);
         let browser = AttemptPlan::On(TierChoice {
             tier: FetchTier::Browser,
             forced: None,
@@ -856,7 +1021,10 @@ impl RunState {
             )
         };
         let chosen = match choosing {
-            None => Chosen::Planned(AttemptPlan::Sitemap),
+            None => Chosen::Planned(match leased.source {
+                Some(crate::work_items::SourceKind::Syndication) => AttemptPlan::Syndication,
+                _ => AttemptPlan::Sitemap,
+            }),
             Some(Choosing::Engine) if keeps_fragment => Chosen::Planned(browser),
             Some(Choosing::Engine)
                 if drawing.races && !to_browser && drawing.hooks.lets_race(&request.label) =>

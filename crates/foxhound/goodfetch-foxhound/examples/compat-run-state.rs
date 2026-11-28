@@ -527,6 +527,7 @@ async fn learned(params: Value, context: CallContext) -> Result<Value, CallError
             );
             link_cursors(connection, &invariants, &policy)?;
             read_sitemap(connection)?;
+            read_syndication(connection)?;
             record_dead_letter(connection)
         })
         .await
@@ -703,10 +704,23 @@ fn read_sitemap(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
         &invariants,
         &policy,
         &id,
-        &sitemap::Document::Entries(vec!["/about".to_owned(), "/books/1".to_owned()]),
+        &sitemap::Document::Entries {
+            entries: vec![
+                sitemap::SitemapEntry::loc("/about"),
+                sitemap::SitemapEntry::loc("/books/1"),
+            ],
+            is_news: true,
+        },
+        sitemap::ReadOptions::default(),
         &goodfetch_counted_work::CountedWork::default(),
         |_, _| Err(rusqlite::Error::InvalidQuery),
     )?;
+    connection.execute(
+        "UPDATE work_items SET initial_interval_ms = 3600000 WHERE id = ?1",
+        [&id],
+    )?;
+    goodfetch_dataset::acknowledge_sink(connection, "books", "warehouse", 1)?;
+    goodfetch_frontier::stamp_unseen_visited(connection, 1_767_603_600_000)?;
     let missing = SitemapSeed {
         sitemap: "https://maps.test/missing.xml".to_owned(),
         rules: seed.rules.clone(),
@@ -726,6 +740,76 @@ fn read_sitemap(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
                     "The sitemap {} answered 404, not a sitemap.",
                     missing.sitemap
                 ),
+                details,
+            },
+        },
+    )
+}
+
+/// Admits one readable and one missing syndication seed so `syndication_sources`,
+/// `syndication_entries` and `syndication_failures` carry scenario values.
+fn read_syndication(connection: &rusqlite::Connection) -> rusqlite::Result<()> {
+    use goodfetch_frontier::syndication::{self, FeedDocument};
+    use goodfetch_protocol::foxhound::crawl::{SitemapRule, SyndicationSeed};
+    use goodfetch_protocol::foxhound::frontier::Enqueued;
+    use goodfetch_protocol::foxhound::outcomes::{AttemptError, Ending};
+
+    let policy = goodfetch_engine::egress::Policy::new(&["*"], &[] as &[&str])
+        .expect("every host is a policy");
+    let invariants = goodfetch_frontier::Invariants::read(connection)?;
+    let rules = vec![SitemapRule {
+        pattern: "**/articles/*".to_owned(),
+        label: "home".to_owned(),
+    }];
+    let good = SyndicationSeed {
+        syndication: "https://feeds.test/atom.xml".to_owned(),
+        rules: rules.clone(),
+    };
+    let Enqueued::Added { id: good_id, .. } =
+        syndication::admit_seed(connection, &invariants, &policy, &good, |url| {
+            work_item(connection, url, "succeeded")
+        })?
+    else {
+        panic!("syndication seed must be admitted");
+    };
+    syndication::read(
+        connection,
+        &invariants,
+        &policy,
+        &good_id,
+        (
+            &FeedDocument {
+                entries: vec![syndication::FeedEntry::link("/about")],
+                ..FeedDocument::default()
+            },
+            goodfetch_frontier::sitemap::ReadOptions::default(),
+        ),
+        &goodfetch_counted_work::CountedWork::default(),
+        |_, _| Err(rusqlite::Error::InvalidQuery),
+    )?;
+    let bad = SyndicationSeed {
+        syndication: "https://feeds.test/missing.xml".to_owned(),
+        rules,
+    };
+    let Enqueued::Added { id: bad_id, .. } =
+        syndication::admit_seed(connection, &invariants, &policy, &bad, |url| {
+            work_item(connection, url, "failed")
+        })?
+    else {
+        panic!("missing syndication seed must be admitted");
+    };
+    let details = serde_json::Map::from_iter([
+        ("url".to_owned(), json!(bad.syndication)),
+        ("status".to_owned(), json!(404)),
+    ]);
+    syndication::ended(
+        connection,
+        &bad_id,
+        &Ending::Failed {
+            error: AttemptError {
+                attempt: 1,
+                code: "response_not_ok".to_owned(),
+                message: format!("The syndication feed {} answered 404.", bad.syndication),
                 details,
             },
         },
@@ -838,11 +922,43 @@ fn seed_paused_rows(
         None,
         "2",
         goodfetch_frontier::trap_links::Mark::Hidden,
+    )?;
+    // A scheduled revisit row for a Continuous crawl (#1839), plus sample
+    // `<lastmod>` trust and open-claim rows (#1855).
+    goodfetch_frontier::revisit::upsert(connection, &sample_revisit())?;
+    goodfetch_frontier::lastmod_trust::open_claim(
+        connection,
+        "1",
+        "shop.test",
+        "shop.test",
+        goodfetch_frontier::lastmod_trust::ClaimKind::Lastmod,
+        1_790_000_010_000,
+    )?;
+    goodfetch_frontier::lastmod_trust::judge_visit(
+        connection,
+        "1",
+        "shop.test",
+        "shop.test",
+        true,
+        true,
+        goodfetch_frontier::lastmod_trust::TrustThresholds::default(),
+    )?;
+    goodfetch_frontier::lastmod_trust::open_claim(
+        connection,
+        "2",
+        "shop.test",
+        "shop.test",
+        goodfetch_frontier::lastmod_trust::ClaimKind::Lastmod,
+        1_790_000_020_000,
     )
 }
 
 /// Starts the Run `paused` as [`BOUND`] says, with what its owners and its
 /// program left in it.
+#[expect(
+    clippy::too_many_lines,
+    reason = "fixture builder populating every table of the paused run-state corpus"
+)]
 async fn bind(_: Value, context: CallContext) -> Result<Value, CallError> {
     let started = context
         .runs()
@@ -884,6 +1000,27 @@ async fn bind(_: Value, context: CallContext) -> Result<Value, CallError> {
             .charge_part("proxy_bytes", "datacenter", 4_096, None)
             .await
             .expect("the proxy bytes are counted");
+        let switched_at = std::time::SystemTime::from(context.engine().clock().timestamp());
+        let published_at = switched_at - Duration::from_hours(1);
+        run.state
+            .write(move |connection| {
+                let switch = goodfetch_protocol::clean_up_rules::CleanUpRulesSwitch {
+                    from_version:
+                        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                            .to_owned(),
+                    to_version: CLEAN_UP_DIGEST.to_owned(),
+                    published_at,
+                    switched_at,
+                };
+                goodfetch_engine::run_state::run_row::set_clean_up_version(
+                    connection,
+                    &switch.to_version,
+                    switch.published_at,
+                )?;
+                goodfetch_engine::run_state::run_row::record_clean_up_switch(connection, &switch)
+            })
+            .await
+            .expect("the clean-up rules switch is kept");
         // Its program's own navigation read two origins' robots.txt
         // into the Run's own copies (ADR 0098): one the site
         // answered, one it never did.
@@ -929,9 +1066,32 @@ async fn bind(_: Value, context: CallContext) -> Result<Value, CallError> {
         run.state
             .write(move |connection| seed_paused_rows(connection, &sealed_source))
             .await
-            .expect("the Sessions, a tier choice and a suspected trap link are kept");
+            .expect(
+                "the Sessions, a tier choice, a suspected trap link and a revisit row are kept",
+            );
     }
     Ok(json!({ "run_id": "paused" }))
+}
+
+fn sample_revisit() -> goodfetch_frontier::revisit::RevisitRow {
+    goodfetch_frontier::revisit::RevisitRow {
+        work_item: "1".to_owned(),
+        identity: "https://shop.test/".to_owned(),
+        domain_key: "shop.test".to_owned(),
+        next_visit_at: Some(1_790_000_060_000),
+        interval_ms: Some(60_000),
+        last_fetched_at: Some(1_790_000_000_000),
+        last_changed_at: Some(1_790_000_000_000),
+        signature: Some("sha256:0000".to_owned()),
+        etag: Some("\"v1\"".to_owned()),
+        last_modified: Some("Mon, 05 Jan 2026 09:00:00 GMT".to_owned()),
+        visits: 1,
+        changes: 1,
+        consecutive_gone: 0,
+        last_tier: Some("http".to_owned()),
+        at_min_floor: false,
+        floor_at_ms: Some(1_790_000_030_000),
+    }
 }
 
 /// The handler's enqueue, from the home page's attempt, of a request that

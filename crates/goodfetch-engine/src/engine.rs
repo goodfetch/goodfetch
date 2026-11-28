@@ -101,6 +101,7 @@ pub struct Engine {
     driver_slot: DriverSlot,
     drain_grace: Duration,
     daemon_reach: Option<Arc<dyn DaemonReach>>,
+    websub: Arc<crate::websub::WebSubRegistry>,
     plugin_index_trust_root: TrustRoot,
     plugin_attestation_trust_root: AttestationTrustRoot,
     plugin_shim: PluginShim,
@@ -168,10 +169,17 @@ impl Engine {
             driver_slot: DriverSlot::default(),
             drain_grace: get_or_default(None, &DRAIN_GRACE),
             daemon_reach: None,
+            websub: Arc::new(crate::websub::WebSubRegistry::new()),
             plugin_index_trust_root: TrustRoot::bundled(),
             plugin_attestation_trust_root: AttestationTrustRoot::bundled(),
             plugin_shim: PluginShim::CurrentExecutable,
         })
+    }
+
+    /// The engine's `WebSub` callback registry shared with the HTTP listener
+    /// (`/v1/websub/<id>`, ADR 0139, issue 1880).
+    pub fn websub(&self) -> &Arc<crate::websub::WebSubRegistry> {
+        &self.websub
     }
 
     /// The same, resolving `plugin-shim` via `shim` (used by linked Rust
@@ -626,6 +634,7 @@ impl Engine {
                 entropy: dependencies.entropy.stream(HANDLERS_STREAM),
                 places: places(&dependencies.home, &dependencies.environment),
                 daemon,
+                websub: Arc::clone(&self.websub),
                 plugin_index_trust_root: self.plugin_index_trust_root.clone(),
                 plugin_attestation_trust_root: self.plugin_attestation_trust_root.clone(),
                 plugin_shim: self

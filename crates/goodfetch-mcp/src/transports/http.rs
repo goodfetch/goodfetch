@@ -403,10 +403,12 @@ impl BoundHttpServer<McpServer> {
         options: ServerOptions,
         connector: SharedEngineConnector,
     ) -> Result<Self, TransportError> {
+        let stateless_link = Arc::new(tokio::sync::OnceCell::new());
         Self::bind_service(config, move || {
-            Ok(McpServer::with_connector(
+            Ok(McpServer::with_connector_and_stateless_link(
                 options.clone(),
                 connector.clone(),
+                Some(Arc::clone(&stateless_link)),
             ))
         })
         .await

@@ -95,6 +95,7 @@ mod live_view;
 mod locator;
 mod log;
 mod mcp;
+mod mcp_matrix;
 mod navigation_egress;
 mod needs_you;
 #[cfg(all(

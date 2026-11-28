@@ -2597,6 +2597,18 @@ mcp-conformance revision="":
     cargo build --quiet -p goodfetch-mcp-fixture-server
     node conformance/mcp/run-conformance.mjs {{ revision }}
 
+# Runs the MCP client matrix across TypeScript v1/v2, Python `mcp`, and Rust
+# `rmcp` over stdio (StrictStdout) and Streamable HTTP against Collie's
+# executable and the local Proving ground (ADR 0070, ticket #416).
+mcp-matrix:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ just_executable() }} _test-tools
+    export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
+    pnpm exec vitest run --project integration conformance/mcp/tests/client-matrix.test.ts
+    uv run pytest conformance/mcp/python/tests/test_client_matrix.py
+    cargo nextest run --ignore-default-filter -P quick -p goodfetch-collie --test it mcp_matrix
+
 # Runs the benchmark release-gate decision in patch correctness-only mode
 # (ADRs 0025, 0030, 0032, 0094; issue 176). Exits 0 on pass, 1 on block,
 # 75 on inconclusive (e.g. host-gate refusal).

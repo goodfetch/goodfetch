@@ -114,6 +114,16 @@ transport = "http"
 
 [[cell]]
 revision = "2026-07-28"
+client = "python"
+transport = "stdio"
+
+[[cell]]
+revision = "2026-07-28"
+client = "python"
+transport = "http"
+
+[[cell]]
+revision = "2026-07-28"
 client = "rmcp"
 transport = "stdio"
 

@@ -2609,6 +2609,27 @@ mcp-matrix:
     uv run pytest conformance/mcp/python/tests/test_client_matrix.py
     cargo nextest run --ignore-default-filter -P quick -p goodfetch-collie --test it mcp_matrix
 
+# Runs the pinned MCP Inspector CLI (`--format json --stored-auth-only`) for
+# boot smoke (stdio + Streamable HTTP), `--strict` on every profile, and
+# `--verify --require-digests` on skills for `artifact` (`all`, `collie`,
+# `foxhound`, or a binary path; ADR 0070, ticket #418).
+mcp-inspector artifact="all":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{ artifact }}" in
+      all)
+        cargo build --quiet -p goodfetch-collie --bin goodfetch-collie --features executable
+        cargo build --quiet -p goodfetch-foxhound --bin goodfetch-foxhound --features executable
+        ;;
+      collie)
+        cargo build --quiet -p goodfetch-collie --bin goodfetch-collie --features executable
+        ;;
+      foxhound)
+        cargo build --quiet -p goodfetch-foxhound --bin goodfetch-foxhound --features executable
+        ;;
+    esac
+    node --experimental-strip-types conformance/mcp/run-inspector.mjs "{{ artifact }}"
+
 # Runs the benchmark release-gate decision in patch correctness-only mode
 # (ADRs 0025, 0030, 0032, 0094; issue 176). Exits 0 on pass, 1 on block,
 # 75 on inconclusive (e.g. host-gate refusal).

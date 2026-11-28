@@ -3187,6 +3187,7 @@ dependencies = [
  "potential_utf",
  "primeorder",
  "proc-macro2",
+ "proptest",
  "psl",
  "quick-xml 0.41.0",
  "quote",

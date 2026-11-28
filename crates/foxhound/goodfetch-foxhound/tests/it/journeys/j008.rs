@@ -208,7 +208,11 @@ fn assert_proxy_usage_and_report(usage: &Value, report: &Value) {
         "expected proxy_bytes_by_kind in run report: {report}"
     );
     assert!(
-        report["requests"]["succeeded"].as_u64().unwrap_or(0) >= 25,
+        report
+            .pointer("/requests/succeeded")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            >= 25,
         "expected at least 25 succeeded requests in run report: {report}"
     );
 }

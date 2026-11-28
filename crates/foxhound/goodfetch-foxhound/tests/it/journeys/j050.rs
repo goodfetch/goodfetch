@@ -96,8 +96,9 @@ fn assert_labyrinth_decoy(outcomes: &[Value], report: &Value) {
     assert_eq!(outcomes.len(), 1, "{outcomes:?}");
     assert_eq!(outcomes[0]["kind"], json!("blocked"));
     assert_eq!(outcomes[0]["cause"], json!("decoy"));
-    let by_cause = report["requests"]["by_block_cause"]
-        .as_array()
+    let by_cause = report
+        .pointer("/requests/by_block_cause")
+        .and_then(Value::as_array)
         .expect("Run report requests.by_block_cause");
     assert!(
         by_cause

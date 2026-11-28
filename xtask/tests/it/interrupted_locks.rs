@@ -51,18 +51,53 @@ fn poison_recovery_even_inside_sync_module_fails() {
 }
 
 #[rstest]
-#[case::std_mutex("use std::sync::Mutex;\n")]
-#[case::std_grouped("use std::sync::{Arc, RwLock};\n")]
-#[case::tokio_mutex("use tokio::sync::Mutex;\n")]
-#[case::tokio_grouped("use tokio::sync::{RwLock, Notify};\n")]
-fn raw_locks_outside_sync_module_fail(#[case] source: &str) {
+#[case::method_call_closure(
+    "fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {\n    m.lock().unwrap_or_else(|e| e.into_inner())\n}\n",
+    2
+)]
+#[case::method_call_match(
+    "fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {\n    match m.lock() {\n        Ok(g) => g,\n        Err(e) => e.into_inner(),\n    }\n}\n",
+    4
+)]
+#[case::poison_error_type("fn check<T>(_e: std::sync::PoisonError<T>) {}\n", 1)]
+fn method_call_poison_recovery_and_poison_error_inside_sync_fail(
+    #[case] source: &str,
+    #[case] line: usize,
+) {
+    let workspace = workspace(&[(SYNC, source)]);
+
+    let outcome = workspace.xtask(&["interrupted-locks"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "interrupted-lock-poison-recovery",
+            &format!("{SYNC}:{line}")
+        )]
+    );
+    assert_eq!(outcome.code, 1);
+}
+
+#[rstest]
+#[case::std_mutex("use std::sync::Mutex;\n", 1)]
+#[case::std_grouped("use std::sync::{Arc, RwLock};\n", 1)]
+#[case::std_multiline_grouped("use std::sync::{\n    Arc,\n    Mutex,\n};\n", 3)]
+#[case::std_rwlock_write_guard("use std::sync::RwLockWriteGuard;\n", 1)]
+#[case::tokio_mutex("use tokio::sync::Mutex;\n", 1)]
+#[case::tokio_grouped("use tokio::sync::{RwLock, Notify};\n", 1)]
+#[case::tokio_multiline_grouped("use tokio::sync::{\n    Notify,\n    OwnedMutexGuard,\n};\n", 3)]
+#[case::tokio_mapped_guard("use tokio::sync::MappedMutexGuard;\n", 1)]
+#[case::tokio_owned_rwlock_guards("use tokio::sync::OwnedRwLockWriteGuard;\n", 1)]
+#[case::parking_lot_mutex("use parking_lot::Mutex;\n", 1)]
+#[case::parking_lot_grouped("use parking_lot::{\n    RwLock,\n};\n", 2)]
+fn raw_locks_outside_sync_module_fail(#[case] source: &str, #[case] line: usize) {
     let workspace = workspace(&[(PROD, source)]);
 
     let outcome = workspace.xtask(&["interrupted-locks"]);
 
     assert_eq!(
         outcome.findings(),
-        vec![finding("interrupted-lock-raw", &format!("{PROD}:1"))]
+        vec![finding("interrupted-lock-raw", &format!("{PROD}:{line}"))]
     );
     assert_eq!(outcome.code, 1);
 }

@@ -43,6 +43,13 @@ struct Entries {
 }
 
 impl Index {
+    /// An empty index whose lock notifies `owner` on panic (ADR 0148).
+    pub(super) fn owned(owner: goodfetch_engine::sync::StateOwner) -> Self {
+        Self {
+            entries: Arc::new(crate::sync::Mutex::owned(Entries::default(), owner)),
+            watched: WatchedTabs::default(),
+        }
+    }
     /// The entries, for one operation.
     fn entries(&self) -> crate::sync::MutexGuard<'_, Entries> {
         self.entries.lock()
@@ -223,6 +230,12 @@ struct Held {
 }
 
 impl HeldPages {
+    /// An empty table of a Session's pages whose lock notifies `owner` on
+    /// panic (ADR 0148).
+    pub(super) fn owned(owner: goodfetch_engine::sync::StateOwner) -> Self {
+        Self(crate::sync::Mutex::owned(Held::default(), owner))
+    }
+
     /// The pages, for one operation.
     fn held(&self) -> crate::sync::MutexGuard<'_, Held> {
         self.0.lock()

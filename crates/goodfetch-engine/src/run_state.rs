@@ -817,6 +817,7 @@ pub struct RunState {
     memory_budget: u64,
     watching: Watching,
     ending: batch_end::Ending,
+    owner: crate::sync::StateOwner,
 }
 
 /// What a writer's watchers follow: its acknowledged commits and its first
@@ -866,10 +867,12 @@ impl RunState {
         let (failed, failures) = watch::channel(None);
         let watching = Watching::default();
         let ending = batch_end::Ending::default();
+        let state_owner = owner.state_owner();
         let readers = std::sync::Arc::new(RunStateReaders::new(
             path.clone(),
             options.vfs.clone(),
             owner.blocking_threads(),
+            state_owner.clone(),
         ));
         let mut writer = Writer {
             connection: WriterConnection {
@@ -918,7 +921,14 @@ impl RunState {
             memory_budget: options.memory_budget,
             watching,
             ending,
+            owner: state_owner,
         })
+    }
+
+    /// The owner notified if a panic interrupts lock-guarded state tied to
+    /// this Run's run state (ADR 0148).
+    pub fn state_owner(&self) -> crate::sync::StateOwner {
+        self.owner.clone()
     }
 
     /// Whether each attempt's claim and outcome is a batch of its own

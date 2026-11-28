@@ -199,6 +199,22 @@ impl Waiting {
             waker.wake();
         }
     }
+
+    /// As [`Self::wake_named`], safe inside `Drop`: skips interrupted state
+    /// without double-panicking when unwinding (ADR 0148).
+    fn wake_named_on_drop(&self, running: u64, woken: &Woken) {
+        let Some(mut waiting) = self.0.lock_on_drop() else {
+            return;
+        };
+        let (now, later): (Vec<_>, Vec<_>) = waiting
+            .drain(..)
+            .partition(|(waiter, _)| *waiter != running && woken.names(*waiter));
+        *waiting = later;
+        drop(waiting);
+        for (_, waker) in now {
+            waker.wake();
+        }
+    }
 }
 
 /// The streams a read of the call has something new for.
@@ -290,7 +306,9 @@ impl<F: CallFlow> Drop for Opening<F> {
     /// Cancels the call: each value's stream hands what it holds, then
     /// ends.
     fn drop(&mut self) {
-        let mut call = lock(&self.shared.call);
+        let Some(mut call) = self.shared.call.lock_on_drop() else {
+            return;
+        };
         call.flow.end();
         call.state = State::Ended;
         let unread: Vec<u64> = call.opened.drain(..).map(|(_, key)| key).collect();
@@ -300,7 +318,7 @@ impl<F: CallFlow> Drop for Opening<F> {
             keys: Vec::new(),
             all: true,
         };
-        self.shared.waiting.wake_named(OWN, &all);
+        self.shared.waiting.wake_named_on_drop(OWN, &all);
     }
 }
 
@@ -330,7 +348,9 @@ impl<F: CallFlow> Opened<F> {
 impl<F: CallFlow> Drop for Opened<F> {
     /// Its value takes nothing more: the events it held are settled.
     fn drop(&mut self) {
-        let mut call = lock(&self.shared.call);
+        let Some(mut call) = self.shared.call.lock_on_drop() else {
+            return;
+        };
         let Some(index) = call.values.iter().position(|held| held.key == self.key) else {
             return;
         };
@@ -433,7 +453,7 @@ impl<F: CallFlow> Call<F> {
     }
 }
 
-/// Takes `mutex`, whose holders never panic while they hold it.
+/// Takes `mutex`, panicking if an earlier panic interrupted its state (ADR 0148).
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock()
 }

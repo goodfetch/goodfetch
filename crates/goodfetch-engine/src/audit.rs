@@ -256,6 +256,7 @@ impl AuditLog {
     /// The Audit log of `home`, opened through the SQLite VFS named `vfs`
     /// (none in production, ADR 0060), written by an actor of `owner`.
     pub fn of(home: &Home, vfs: Option<String>, owner: Arc<TaskOwner>) -> Self {
+        let unchained = Arc::new(Mutex::owned(BTreeSet::new(), owner.state_owner()));
         Self {
             store: Arc::new(Store {
                 path: home.audit_log(),
@@ -266,7 +267,7 @@ impl AuditLog {
                 work: CountedWork::default(),
             }),
             writer: Arc::new(StateActor::of(WRITER, owner)),
-            unchained: Arc::default(),
+            unchained,
         }
     }
 

@@ -347,6 +347,7 @@ impl RunState {
     /// counts its requests on from `tally`, what is still the run file's
     /// read and written through `stored`, holding its pending work items
     /// `whole` when they fit within the Run's memory budget.
+    #[cfg(test)]
     pub(crate) fn new(
         pool: SessionPool,
         choices: TierChoices,
@@ -361,6 +362,27 @@ impl RunState {
             stored,
             kept: Kept::new(whole),
             claims: crate::sync::AsyncMutex::new(FuturesUnordered::new()),
+            undrawn: VecDeque::new(),
+            escalations: BTreeMap::new(),
+            transport_refusals: BTreeSet::new(),
+        }
+    }
+
+    pub(crate) fn owned(
+        pool: SessionPool,
+        choices: TierChoices,
+        (tally, whole): Opening,
+        stored: Stored,
+        owner: goodfetch_engine::sync::StateOwner,
+    ) -> Self {
+        Self {
+            pool,
+            learned: Learned::from(choices),
+            latencies: Latencies::default(),
+            tally: Arc::new(tally),
+            stored,
+            kept: Kept::new(whole),
+            claims: crate::sync::AsyncMutex::owned(FuturesUnordered::new(), owner),
             undrawn: VecDeque::new(),
             escalations: BTreeMap::new(),
             transport_refusals: BTreeSet::new(),

@@ -113,6 +113,27 @@ impl Shares {
         }
     }
 
+    /// As [`Self::new`], binding the governor's shares and browser table to
+    /// `owner` (ADR 0148).
+    pub(crate) fn owned(targets: [u32; 3], owner: crate::sync::StateOwner) -> Self {
+        let kinds = targets.map(|target| Kind {
+            target,
+            ..Kind::default()
+        });
+        Self {
+            state: Arc::new(Mutex::owned(
+                State {
+                    kinds,
+                    runs: BTreeMap::new(),
+                    next_run: 0,
+                },
+                owner.clone(),
+            )),
+            browsers: Browsers::owned(owner),
+            level: Arc::new(watch::Sender::new(GovernorLevel::Normal)),
+        }
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock()
     }
@@ -364,7 +385,9 @@ impl RunShare {
 
 impl Drop for RunShare {
     fn drop(&mut self) {
-        self.shares.state().leave(self.run);
+        if let Some(mut state) = self.shares.state.lock_on_drop() {
+            state.leave(self.run);
+        }
     }
 }
 
@@ -377,7 +400,9 @@ impl Permit {
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.shares.state().give_back(self.run, index(self.kind));
+        if let Some(mut state) = self.shares.state.lock_on_drop() {
+            state.give_back(self.run, index(self.kind));
+        }
     }
 }
 

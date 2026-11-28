@@ -433,7 +433,15 @@ pub(crate) async fn launch(
     if let Some(display) = &display {
         command.env("DISPLAY", display.variable());
     }
-    let started = start(command, run.identity.metrics().counted_work().clone(), log).await;
+    let owner = on.owner().state_owner();
+    let hook: goodfetch_cdp::OwnerHook = std::sync::Arc::new(move || owner.interrupted());
+    let started = start(
+        command,
+        run.identity.metrics().counted_work().clone(),
+        log,
+        hook,
+    )
+    .await;
     let (connection, driver, mut child) = match started {
         Ok(started) => started,
         Err(error) => {
@@ -508,11 +516,14 @@ async fn launch_scripted(
         .map_err(|_| launch_failed(executable, None, "no one plays the scripted browser"))?;
     let (reader, writer) = tokio::io::split(engine);
     let log = command_log(run, executable).await?;
-    let (connection, driver) = Connection::new(
+    let owner = on.owner().state_owner();
+    let hook: goodfetch_cdp::OwnerHook = std::sync::Arc::new(move || owner.interrupted());
+    let (connection, driver) = Connection::new_owned(
         reader,
         writer,
         run.identity.metrics().counted_work().clone(),
         log,
+        hook,
     );
     let (exits, exit) = watch::channel(None);
     let released = CancellationToken::new();
@@ -777,6 +788,7 @@ async fn start(
     mut command: Command,
     work: CountedWork,
     log: Option<CommandLog>,
+    on_interrupted: goodfetch_cdp::OwnerHook,
 ) -> std::io::Result<(Connection, Driving, Process)> {
     let (engine, browser) = pipe::attach(&mut command)?;
     let mut group = Children::new()?;
@@ -784,7 +796,8 @@ async fn start(
     // The parent's copies of the browser's ends close now, so its end of the
     // pipe closes when it exits.
     drop(browser);
-    let (connection, driver) = Connection::new(engine.reader, engine.writer, work, log);
+    let (connection, driver) =
+        Connection::new_owned(engine.reader, engine.writer, work, log, on_interrupted);
     Ok((
         connection,
         Box::pin(driver.run()),
@@ -803,12 +816,14 @@ async fn start(
     mut command: Command,
     work: CountedWork,
     log: Option<CommandLog>,
+    on_interrupted: goodfetch_cdp::OwnerHook,
 ) -> std::io::Result<(Connection, Driving, Process)> {
     let pipe = named_pipes::debugging_pipe().await?;
     command.arg(pipe.browser.switch()?);
     let mut group = Children::new()?;
     let child = group.spawn_inheriting(command, pipe.browser.into_handles().into())?;
-    let (connection, driver) = Connection::new(pipe.reader, pipe.writer, work, log);
+    let (connection, driver) =
+        Connection::new_owned(pipe.reader, pipe.writer, work, log, on_interrupted);
     Ok((
         connection,
         Box::pin(driver.run()),

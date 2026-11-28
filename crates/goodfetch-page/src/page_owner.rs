@@ -137,6 +137,14 @@ impl RequestPart {
 #[derive(Clone, Default)]
 pub(crate) struct PageOwners(Arc<crate::sync::Mutex<BTreeMap<PageId, PageOwner>>>);
 
+impl PageOwners {
+    /// An empty table of open Pages' owners whose lock notifies `owner` on
+    /// panic (ADR 0148).
+    pub(crate) fn owned(owner: goodfetch_engine::sync::StateOwner) -> Self {
+        Self(Arc::new(crate::sync::Mutex::owned(BTreeMap::new(), owner)))
+    }
+}
+
 /// One thing asked of a Page's owner, with where its answer goes.
 enum Ask {
     /// A Gesture's turn.

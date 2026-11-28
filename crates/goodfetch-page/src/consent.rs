@@ -182,6 +182,7 @@ impl Consent {
         let cdp = CdpPage::of(driver);
         let session = driver.session().clone();
         let events = cdp.consent_events(&session);
+        let state_owner = run.identity.owner().state_owner();
         let shared = Arc::new(Shared {
             driver: driver.clone(),
             cdp,
@@ -191,10 +192,10 @@ impl Consent {
             trace: run.trace,
             run_index: run.run_index,
             runner: Arc::clone(runner),
-            frames: Mutex::new(Frames::new(
-                driver.session().clone(),
-                driver.main_frame().clone(),
-            )),
+            frames: Mutex::owned(
+                Frames::new(driver.session().clone(), driver.main_frame().clone()),
+                state_owner,
+            ),
             sheets: Arc::clone(sheets),
             page_id: page_id.clone(),
             answering,

@@ -191,12 +191,21 @@ impl CertificateExceptions {
                 .insert(domain, entry)
                 .map_err(|host_name::NoHost(domain)| InvalidDomain { domain })?;
         }
+        let run = match reached.state_owner() {
+            Some(owner) => Arc::new(Mutex::owned(RunState::default(), owner)),
+            None => Arc::default(),
+        };
         Ok(Self {
             listed,
             book: Some(book),
             reached,
-            run: Arc::default(),
+            run,
         })
+    }
+
+    /// The owner bound to this Run's certificate exceptions, if any.
+    pub(crate) fn state_owner(&self) -> Option<crate::sync::StateOwner> {
+        self.reached.state_owner()
     }
 
     /// The entry of `host`'s most specific listed domain.

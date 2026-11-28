@@ -212,7 +212,7 @@ impl Stores {
                 work,
             )
             .watching(governor.sample(cache_folder), governor.storage()),
-            recordings: Recordings::default(),
+            recordings: Recordings::owned(owner.state_owner()),
             run_index: RunIndex::of(home.run_index(version), version, vfs.clone(), connections),
             ledger: Ledger::at(home.usage_ledger(), vfs),
             owner,
@@ -307,6 +307,7 @@ impl EngineContext {
             daemon,
             masks,
         } = host;
+        let engine_owner = stores.owner.state_owner();
         Self {
             stores: Arc::new(stores),
             home,
@@ -320,7 +321,7 @@ impl EngineContext {
                 person,
                 zone,
                 display,
-                entropy: Mutex::new(entropy),
+                entropy: Mutex::owned(entropy, engine_owner),
                 places: places.map(Arc::new),
                 daemon,
                 masks,

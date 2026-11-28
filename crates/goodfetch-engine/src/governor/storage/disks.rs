@@ -224,6 +224,10 @@ fn os_read(_folder: &Path) -> Option<FilesystemReading> {
 pub(crate) struct Folders(Arc<Mutex<BTreeMap<PathBuf, usize>>>);
 
 impl Folders {
+    pub(crate) fn owned(owner: crate::sync::StateOwner) -> Self {
+        Self(Arc::new(Mutex::owned(BTreeMap::new(), owner)))
+    }
+
     /// Samples `folder` until the answer drops.
     pub(crate) fn hold(&self, folder: PathBuf) -> Held {
         self.hold_together([folder])
@@ -269,7 +273,9 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        let mut folders = lock(&self.folders.0);
+        let Some(mut folders) = self.folders.0.lock_on_drop() else {
+            return;
+        };
         if let Some(count) = folders.get_mut(&self.folder) {
             *count -= 1;
             if *count == 0 {

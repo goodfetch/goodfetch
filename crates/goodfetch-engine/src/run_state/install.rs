@@ -248,7 +248,9 @@ impl InstallDatabase {
 
 impl Drop for InstallDatabase {
     fn drop(&mut self) {
-        let mut installs = installs().lock();
+        let Some(mut installs) = installs().lock_if_live() else {
+            return;
+        };
         if installs
             .get(&self.runs)
             .is_some_and(|install| Arc::ptr_eq(install, &self.install))

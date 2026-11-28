@@ -607,29 +607,31 @@ impl UnwrittenVisits {
     /// has acknowledged `committed` commits as it is called, measured on
     /// `metrics`. Until it reads the file's seeds and visits
     /// ([`Self::read`]), a miss reads the file.
-    pub(crate) fn new(
+    pub(crate) fn owned(
         budget: SharedBudget,
         committed: impl Fn() -> u64 + Send + Sync + 'static,
         metrics: &Metrics,
+        owner: goodfetch_engine::sync::StateOwner,
     ) -> Self {
+        let state = Held {
+            entries: Entries::new(),
+            counts: None,
+            rules: None,
+            rules_changed: rules::unchanged(),
+            journal: Journal::default(),
+            budget,
+            widened: None,
+            every_visit: Whole::default(),
+            every_seed: Whole::default(),
+            every_learned: Whole::default(),
+            learned_read: false,
+            marks: Marks::default(),
+            lookups: Lookups::default(),
+            reported: metrics.level(&RUN_STATE_MEMORY),
+        };
         Self {
             committed: Box::new(committed),
-            held: Arc::new(Mutex::new(Held {
-                entries: Entries::new(),
-                counts: None,
-                rules: None,
-                rules_changed: rules::unchanged(),
-                journal: Journal::default(),
-                budget,
-                widened: None,
-                every_visit: Whole::default(),
-                every_seed: Whole::default(),
-                every_learned: Whole::default(),
-                learned_read: false,
-                marks: Marks::default(),
-                lookups: Lookups::default(),
-                reported: metrics.level(&RUN_STATE_MEMORY),
-            })),
+            held: Arc::new(Mutex::owned(state, owner)),
             spilled_lookups: metrics.occurrences(&RUN_STATE_SPILLED_LOOKUPS),
             work: metrics.counted_work().clone(),
         }

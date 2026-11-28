@@ -7,12 +7,9 @@
 //! `std::sync` and `tokio::sync` locks. Under `--cfg goodfetch_loom`, `Mutex`,
 //! `Condvar`, `Arc` and `AtomicU64` map to loom's so the CPU pool's loom tests
 //! explore every interleaving of its threads (#2200).
-#![cfg_attr(
-    not(all(test, goodfetch_loom)),
-    expect(
-        clippy::disallowed_types,
-        reason = "the crate's sync module, the one place its locks and atomics are named (ADRs 0060 and 0148)"
-    )
+#![expect(
+    clippy::disallowed_types,
+    reason = "the crate's sync module, the one place its locks and atomics are named (ADRs 0060 and 0148)"
 )]
 
 use std::fmt;
@@ -50,6 +47,11 @@ type InnerMutexGuard<'a, T> = std::sync::MutexGuard<'a, T>;
 type InnerCondvar = loom::sync::Condvar;
 #[cfg(not(all(test, goodfetch_loom)))]
 type InnerCondvar = std::sync::Condvar;
+
+#[cfg(all(test, goodfetch_loom))]
+type InnerWaitTimeoutResult = loom::sync::WaitTimeoutResult;
+#[cfg(not(all(test, goodfetch_loom)))]
+type InnerWaitTimeoutResult = std::sync::WaitTimeoutResult;
 
 const INTERRUPTED: &str = "state interrupted by an earlier panic";
 
@@ -156,7 +158,6 @@ impl<T> Mutex<T> {
 
     /// Takes the lock without waiting: `None` if another holder currently
     /// holds it; panics and tells the owner if an earlier panic interrupted it.
-    #[cfg(not(all(test, goodfetch_loom)))]
     pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
         match self.inner.try_lock() {
             Ok(guard) => Some(MutexGuard {
@@ -196,33 +197,6 @@ impl<T> Mutex<T> {
             self.lock_if_live()
         } else {
             Some(self.lock())
-        }
-    }
-
-    /// Mutable access when uniquely borrowed; panics if interrupted.
-    #[cfg(not(all(test, goodfetch_loom)))]
-    pub fn get_mut(&mut self) -> &mut T {
-        let owner = &self.owner;
-        if let Ok(value) = self.inner.get_mut() {
-            value
-        } else {
-            if let Some(owner) = owner {
-                owner.interrupted();
-            }
-            panic!("{INTERRUPTED}")
-        }
-    }
-
-    /// Consumes the lock and returns the guarded value; panics if interrupted.
-    #[cfg(not(all(test, goodfetch_loom)))]
-    pub fn into_inner(self) -> T {
-        if let Ok(value) = self.inner.into_inner() {
-            value
-        } else {
-            if let Some(owner) = &self.owner {
-                owner.interrupted();
-            }
-            panic!("{INTERRUPTED}")
         }
     }
 
@@ -376,10 +350,24 @@ impl<T> RwLock<T> {
         }
     }
 
+    /// Takes a shared read guard if intact, waiting for any active writer;
+    /// returns `None` without panicking if an earlier writer panicked while
+    /// holding the lock (ADR 0148).
+    pub fn read_if_live(&self) -> Option<RwLockReadGuard<'_, T>> {
+        self.inner.read().ok().map(RwLockReadGuard)
+    }
+
+    /// Whether an earlier writer panicked while holding the lock.
+    #[must_use]
+    pub fn is_interrupted(&self) -> bool {
+        self.inner.is_poisoned()
+    }
+
     /// Takes a shared read guard without waiting and without panicking: returns
     /// `None` both while a writer holds the lock and after a panic interrupted
-    /// a writer. Used by the crash-report panic hook and masked log writer,
-    /// which must never panic or end anything twice (ADR 0148).
+    /// a writer. Used by the crash-report panic hook and masked log writer
+    /// while unwinding, which must never deadlock, panic, or end anything twice
+    /// (ADR 0148).
     pub fn try_read_if_live(&self) -> Option<RwLockReadGuard<'_, T>> {
         match self.inner.try_read() {
             Ok(guard) => Some(RwLockReadGuard(guard)),
@@ -496,12 +484,15 @@ impl Condvar {
         &self,
         mut guard: MutexGuard<'a, T>,
         duration: Duration,
-    ) -> (MutexGuard<'a, T>, std::sync::WaitTimeoutResult) {
+    ) -> (MutexGuard<'a, T>, InnerWaitTimeoutResult) {
         let inner = guard
             .guard
             .take()
             .expect("invariant: MutexGuard holds its inner guard until drop");
         let owner = guard.owner;
+        // Drop the emptied wrapper before waiting so its `Drop` impl cannot
+        // run during unwind and notify `owner` a second time on poison.
+        drop(guard);
         if let Ok((woken, waited)) = self.0.wait_timeout(inner, duration) {
             (
                 MutexGuard {
@@ -707,140 +698,6 @@ impl<T> Drop for AsyncMutexGuard<'_, T> {
     }
 }
 
-/// An async reader-writer lock (`tokio::sync::RwLock`) that carries the
-/// interrupted-state rule even when held across an `.await` (ADR 0148).
-pub struct AsyncRwLock<T> {
-    inner: tokio::sync::RwLock<AsyncState<T>>,
-    owner: Option<StateOwner>,
-}
-
-impl<T> AsyncRwLock<T> {
-    /// An async reader-writer lock guarding `value` with no separate owner.
-    pub fn new(value: T) -> Self {
-        Self {
-            inner: tokio::sync::RwLock::new(AsyncState {
-                interrupted: false,
-                value,
-            }),
-            owner: None,
-        }
-    }
-
-    /// An async reader-writer lock guarding `value` owned by `owner`.
-    pub fn owned(value: T, owner: StateOwner) -> Self {
-        Self {
-            inner: tokio::sync::RwLock::new(AsyncState {
-                interrupted: false,
-                value,
-            }),
-            owner: Some(owner),
-        }
-    }
-
-    /// Takes a shared read guard asynchronously; panics if an earlier writer
-    /// panicked while holding the lock.
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the wait future before acquiring the lock loses nothing.
-    pub async fn read(&self) -> AsyncRwLockReadGuard<'_, T> {
-        let guard = self.inner.read().await;
-        if guard.interrupted {
-            drop(guard);
-            self.interrupted();
-        }
-        AsyncRwLockReadGuard(guard)
-    }
-
-    /// Takes an exclusive write guard asynchronously; panics if an earlier
-    /// writer panicked while holding the lock.
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the wait future before acquiring the lock loses nothing.
-    pub async fn write(&self) -> AsyncRwLockWriteGuard<'_, T> {
-        let guard = self.inner.write().await;
-        if guard.interrupted {
-            drop(guard);
-            self.interrupted();
-        }
-        AsyncRwLockWriteGuard {
-            guard: Some(guard),
-            owner: self.owner.as_ref(),
-            was_panicking: std::thread::panicking(),
-        }
-    }
-
-    #[cold]
-    fn interrupted(&self) -> ! {
-        if let Some(owner) = &self.owner {
-            owner.interrupted();
-        }
-        panic!("{INTERRUPTED}")
-    }
-}
-
-impl<T: Default> Default for AsyncRwLock<T> {
-    fn default() -> Self {
-        Self::new(T::default())
-    }
-}
-
-/// A shared read guard of [`AsyncRwLock`].
-pub struct AsyncRwLockReadGuard<'a, T>(tokio::sync::RwLockReadGuard<'a, AsyncState<T>>);
-
-impl<T> Deref for AsyncRwLockReadGuard<'_, T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        &self.0.value
-    }
-}
-
-/// An exclusive write guard of [`AsyncRwLock`].
-pub struct AsyncRwLockWriteGuard<'a, T> {
-    guard: Option<tokio::sync::RwLockWriteGuard<'a, AsyncState<T>>>,
-    owner: Option<&'a StateOwner>,
-    was_panicking: bool,
-}
-
-impl<T> Deref for AsyncRwLockWriteGuard<'_, T> {
-    type Target = T;
-
-    fn deref(&self) -> &T {
-        &self
-            .guard
-            .as_ref()
-            .expect("invariant: AsyncRwLockWriteGuard holds its inner guard until drop")
-            .value
-    }
-}
-
-impl<T> DerefMut for AsyncRwLockWriteGuard<'_, T> {
-    fn deref_mut(&mut self) -> &mut T {
-        &mut self
-            .guard
-            .as_mut()
-            .expect("invariant: AsyncRwLockWriteGuard holds its inner guard until drop")
-            .value
-    }
-}
-
-impl<T> Drop for AsyncRwLockWriteGuard<'_, T> {
-    fn drop(&mut self) {
-        if let Some(mut guard) = self.guard.take()
-            && !self.was_panicking
-            && std::thread::panicking()
-        {
-            guard.interrupted = true;
-            drop(guard);
-            if let Some(owner) = self.owner {
-                owner.interrupted();
-            }
-        }
-    }
-}
-
 /// In-memory count of declared Effect bodies currently running for one Run,
 /// read with a single atomic load and no I/O on the Response cache hot path
 /// (ADRs 0046, 0106 and 0140).
@@ -962,30 +819,78 @@ mod tests {
     }
 
     #[test]
-    fn async_rwlock_write_held_across_await_marks_interrupted_on_panic() {
-        goodfetch_test_support::runtime().block_on(async {
-            let (owner, told) = counter_owner();
-            let lock = std::sync::Arc::new(AsyncRwLock::owned(10_u32, owner));
+    fn condvar_wait_timeout_tells_owner_once_when_poisoned_during_wait() {
+        let (owner, told) = counter_owner();
+        let pair = std::sync::Arc::new((Mutex::owned(false, owner), Condvar::new()));
+        let worker_pair = std::sync::Arc::clone(&pair);
+        let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let worker_ready = std::sync::Arc::clone(&ready);
 
-            let panicked = {
-                let lock = std::sync::Arc::clone(&lock);
-                let future = async move {
-                    let mut guard = lock.write().await;
-                    *guard = 20;
-                    tokio::task::yield_now().await;
-                    panic!("interrupted write across await");
-                };
-                futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(future)).await
-            };
-            assert!(panicked.is_err());
-            assert_eq!(told.load(StdOrdering::SeqCst), 1);
-
-            let after_read =
-                futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async {
-                    let _ = lock.read().await;
-                }))
-                .await;
-            assert!(after_read.is_err());
+        let waiter = std::thread::spawn(move || {
+            let guard = worker_pair.0.lock();
+            worker_ready.wait();
+            let _ = worker_pair.1.wait_timeout(guard, Duration::from_secs(5));
         });
+
+        ready.wait();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut flag = pair.0.lock();
+            *flag = true;
+            pair.1.notify_all();
+            panic!("interrupted while notifying");
+        }));
+        assert!(poisoned.is_err());
+        assert!(waiter.join().is_err());
+        // Once when the panicking holder dropped its guard, and once when
+        // `wait_timeout` saw the poisoned lock (not twice from `wait_timeout`).
+        assert_eq!(told.load(StdOrdering::SeqCst), 2);
+    }
+
+    #[test]
+    fn rwlock_read_if_live_blocks_on_writer_and_returns_none_when_interrupted() {
+        let lock = std::sync::Arc::new(RwLock::new(1_u32));
+        let writer = lock.write();
+        let reader_lock = std::sync::Arc::clone(&lock);
+        let reader = std::thread::spawn(move || reader_lock.read_if_live().map(|guard| *guard));
+        std::thread::yield_now();
+        drop(writer);
+        assert_eq!(reader.join().unwrap(), Some(1));
+        assert!(!lock.is_interrupted());
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut value = lock.write();
+            *value = 2;
+            panic!("interrupted writer");
+        }));
+        assert!(lock.is_interrupted());
+        assert!(lock.read_if_live().is_none());
+    }
+
+    #[test]
+    fn lock_on_drop_does_not_abort_when_unwinding_past_an_interrupted_lock() {
+        struct Guard {
+            lock: std::sync::Arc<Mutex<u32>>,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                if let Some(mut value) = self.lock.lock_on_drop() {
+                    *value = 0;
+                }
+            }
+        }
+
+        let (owner, told) = counter_owner();
+        let lock = std::sync::Arc::new(Mutex::owned(1_u32, owner));
+        let guard_lock = std::sync::Arc::clone(&lock);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _cleanup = Guard { lock: guard_lock };
+            let mut value = lock.lock();
+            *value = 2;
+            panic!("interrupted while guard is in scope");
+        }));
+        assert!(caught.is_err());
+        // Owner told when `MutexGuard` unwound (and when `Guard::drop` saw the
+        // interrupted lock via `lock_on_drop`), without aborting the process.
+        assert!(told.load(StdOrdering::SeqCst) >= 1);
     }
 }

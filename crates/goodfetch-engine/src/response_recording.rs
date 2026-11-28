@@ -192,11 +192,34 @@ impl Replay {
         masks: Masks,
         max_decompression_ratio: u64,
     ) -> Result<Self, RecordingInvalid> {
+        Self::open_with_owner(contents, masks, max_decompression_ratio, None)
+    }
+
+    /// As [`Self::open`], binding its usage state to `owner` (ADR 0148).
+    pub(crate) fn open_owned(
+        contents: &Bytes,
+        masks: Masks,
+        max_decompression_ratio: u64,
+        owner: crate::sync::StateOwner,
+    ) -> Result<Self, RecordingInvalid> {
+        Self::open_with_owner(contents, masks, max_decompression_ratio, Some(owner))
+    }
+
+    fn open_with_owner(
+        contents: &Bytes,
+        masks: Masks,
+        max_decompression_ratio: u64,
+        owner: Option<crate::sync::StateOwner>,
+    ) -> Result<Self, RecordingInvalid> {
         let records = warc::read(contents, max_decompression_ratio)?;
         let index = Index::of(&records);
         let warcinfo = records
             .iter()
             .find(|record| record.record_type() == RecordType::Warcinfo);
+        let used = match owner {
+            Some(owner) => Mutex::owned(Used::default(), owner),
+            None => Mutex::new(Used::default()),
+        };
         let mut replay = Self {
             masks,
             entries: HashMap::new(),
@@ -206,7 +229,7 @@ impl Replay {
                 .unwrap_or_default()
                 .to_owned(),
             written_by: warcinfo.and_then(software),
-            used: Mutex::new(Used::default()),
+            used,
         };
         for record in &records {
             let kind = record.record_type();
@@ -511,6 +534,13 @@ pub struct Recordings {
 }
 
 impl Recordings {
+    /// A live Run recordings table owned by `owner` (ADR 0148).
+    pub(crate) fn owned(owner: crate::sync::StateOwner) -> Self {
+        Self {
+            runs: Arc::new(Mutex::owned(HashMap::new(), owner)),
+        }
+    }
+
     /// Reads and indexes the WARC file at `path` on `owner`'s blocking
     /// threads, failing with `recording_invalid` if the file cannot be
     /// read or is not a WARC recording the engine replays.
@@ -532,6 +562,7 @@ impl Recordings {
     ) -> Result<Replayed, CallError> {
         let display = path.to_owned();
         let file = PathBuf::from(path);
+        let state_owner = owner.state_owner();
         let parsed = owner
             .blocking(move || {
                 #[expect(
@@ -539,8 +570,13 @@ impl Recordings {
                     reason = "runs inside the TaskOwner's blocking policy (STYLE.md)"
                 )]
                 let bytes = std::fs::read(&file).map_err(|error| error.to_string())?;
-                Replay::open(&Bytes::from(bytes), masks, max_decompression_ratio)
-                    .map_err(|error| error.to_string())
+                Replay::open_owned(
+                    &Bytes::from(bytes),
+                    masks,
+                    max_decompression_ratio,
+                    state_owner,
+                )
+                .map_err(|error| error.to_string())
             })
             .await;
         match parsed {

@@ -444,15 +444,16 @@ impl EgressRelay {
         };
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let address = listener.local_addr()?;
+        let state_owner = run.identity.owner().state_owner();
         let record = Arc::new(Record {
             address,
-            terminated: Mutex::new(BTreeMap::new()),
+            terminated: Mutex::owned(BTreeMap::new(), state_owner.clone()),
             log: Arc::new(RequestLog::new(&run.trace)),
             run,
             met,
-            refusals: Mutex::new(VecDeque::new()),
-            unreached: Mutex::new(BTreeMap::new()),
-            client_hellos: Mutex::new(VecDeque::new()),
+            refusals: Mutex::owned(VecDeque::new(), state_owner.clone()),
+            unreached: Mutex::owned(BTreeMap::new(), state_owner.clone()),
+            client_hellos: Mutex::owned(VecDeque::new(), state_owner),
             sequence: AtomicU64::new(0),
         });
         let stop = CancellationToken::new();

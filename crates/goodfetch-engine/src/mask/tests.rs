@@ -639,3 +639,71 @@ proptest! {
         );
     }
 }
+
+#[test]
+fn apply_bytes_if_live_into_waits_for_writer_and_withholds_when_interrupted() {
+    let masks = Masks::new();
+    let mask = masks.for_run(Redaction::On);
+    mask.join(
+        "api.token",
+        &SecretString::from("super-secret-token"),
+        Reach::Value,
+    );
+
+    // Benign concurrent write-lock contention waits and preserves/masks the line.
+    let holding = masks.clone();
+    let entered = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let release = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let entered_writer = std::sync::Arc::clone(&entered);
+    let release_writer = std::sync::Arc::clone(&release);
+    let writer = std::thread::spawn(move || {
+        holding.write_for_test(|| {
+            entered_writer.wait();
+            release_writer.wait();
+        });
+    });
+
+    entered.wait();
+    let reader_masks = masks.clone();
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let applied = reader_masks.apply_bytes_if_live_into(
+            b"seen super-secret-token here\n",
+            Scope::KeptOutput,
+            &mut out,
+        );
+        (applied, out)
+    });
+    std::thread::yield_now();
+    release.wait();
+    writer.join().unwrap();
+
+    let (applied, out) = reader.join().unwrap();
+    assert!(applied);
+    assert_eq!(out, b"seen %api.token% here\n");
+    assert!(!masks.is_interrupted());
+
+    // After a panic interrupts a writer, `apply_bytes_if_live_into`,
+    // `apply_value_if_live`, and `apply_json_line_if_live` report interrupted
+    // without panicking.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        masks.write_for_test(|| panic!("interrupted masks"));
+    }));
+    assert!(masks.is_interrupted());
+
+    let mut withheld = Vec::new();
+    assert!(!masks.apply_bytes_if_live_into(
+        b"seen super-secret-token here\n",
+        Scope::KeptOutput,
+        &mut withheld,
+    ));
+    assert!(withheld.is_empty());
+
+    let mut value = json!({ "msg": "super-secret-token" });
+    assert!(!masks.apply_value_if_live(&mut value, Scope::Kept));
+    assert!(
+        masks
+            .apply_json_line_if_live(br#"{"msg":"super-secret-token"}"#.to_vec(), Scope::Returned)
+            .is_none()
+    );
+}

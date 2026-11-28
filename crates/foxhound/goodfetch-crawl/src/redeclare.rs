@@ -111,12 +111,10 @@ impl Claim {
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        if let Some(declared) = self.declared.take() {
-            self.redeclared
-                .lock()
-                .kept
-                .entry(self.run_id.clone())
-                .or_insert(declared);
+        if let Some(declared) = self.declared.take()
+            && let Some(mut state) = self.redeclared.0.lock_on_drop()
+        {
+            state.kept.entry(self.run_id.clone()).or_insert(declared);
         }
     }
 }
@@ -178,7 +176,20 @@ impl PendingDelivery {
 
 impl Drop for PendingDelivery {
     fn drop(&mut self) {
-        let _ = self.take_staged();
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let Some(mut state) = self.redeclared.0.lock_on_drop() else {
+            return;
+        };
+        if state
+            .delivering
+            .get(&self.run_id)
+            .is_some_and(|(token, _)| *token == self.token)
+        {
+            let _ = state.delivering.remove(&self.run_id);
+        }
     }
 }
 

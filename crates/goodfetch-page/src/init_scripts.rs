@@ -21,7 +21,8 @@ use tokio_util::sync::CancellationToken;
 use crate::cdp::{CdpPage, InitScriptId};
 use crate::page_children::{Child, ChildKind, OnChild};
 
-/// Locks `mutex`, whose holders never panic while they hold it.
+/// Locks `mutex`, panicking and ending its owner if an earlier panic
+/// interrupted its state (ADR 0148).
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock()
 }
@@ -78,13 +79,14 @@ impl InitScripts {
     /// whose Page ID `page_id` holds, none yet, added and removed by tasks
     /// of `run`.
     pub(crate) fn new(cdp: CdpPage, run: RunIdentity, page_id: watch::Receiver<PageId>) -> Self {
+        let state_owner = run.owner().state_owner();
         Self {
             shared: Arc::new(Shared {
                 cdp,
                 run,
                 pending: watch::Sender::new(0),
                 page_id,
-                frames: Mutex::default(),
+                frames: Mutex::owned(Frames::default(), state_owner),
             }),
         }
     }
@@ -343,9 +345,13 @@ impl Drop for Registered {
         let Some(key) = self.key.take() else {
             return;
         };
-        let Some(live) = lock(&self.scripts.shared.frames).live.remove(&key) else {
+        let Some(mut frames) = self.scripts.shared.frames.lock_on_drop() else {
             return;
         };
+        let Some(live) = frames.live.remove(&key) else {
+            return;
+        };
+        drop(frames);
         let leaving = self.scripts.begin();
         let scripts = self.scripts.clone();
         self.scripts.shared.run.spawn(async move {

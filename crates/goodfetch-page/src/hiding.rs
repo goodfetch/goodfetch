@@ -227,7 +227,7 @@ impl PageHiding {
             cosmetic,
             sheets: Arc::clone(sheets),
             session: Arc::clone(session),
-            frames: Mutex::new(BTreeMap::new()),
+            frames: Mutex::owned(BTreeMap::new(), identity.owner().state_owner()),
             refreshes: AtomicU64::new(0),
         });
         let mut pages = session.pages.lock().await;

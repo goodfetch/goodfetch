@@ -272,7 +272,9 @@ impl Kept {
 
 impl Drop for Kept {
     fn drop(&mut self) {
-        let mut watches = self.inner.watches();
+        let Some(mut watches) = self.inner.watches.lock_on_drop() else {
+            return;
+        };
         if watches
             .open
             .get(&self.session)

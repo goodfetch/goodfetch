@@ -34,7 +34,8 @@ use super::driver::PageDriver;
 /// developer tools ask.
 const QUALITY: i64 = 80;
 
-/// Locks `mutex`, whose holders never panic while they hold it.
+/// Locks `mutex`, panicking and ending its owner if an earlier panic
+/// interrupted its state (ADR 0148).
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock()
 }

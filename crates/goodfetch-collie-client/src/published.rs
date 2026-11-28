@@ -344,10 +344,15 @@ impl Subscription {
     }
 
     /// Lets the reader `key` go, if it has not left yet; the last to leave
-    /// cancels it and stops its task.
+    /// cancels it and stops its task. Safe to call from `Drop`: skips
+    /// interrupted state without double-panicking when unwinding (ADR 0148).
     fn leave(&self, core: &Core, key: u64) {
-        let mut current = lock(&core.current);
-        let mut state = self.lock();
+        let Some(mut current) = core.current.lock_on_drop() else {
+            return;
+        };
+        let Some(mut state) = self.state.lock_on_drop() else {
+            return;
+        };
         let Some(at) = state.readers.iter().position(|reader| reader.key == key) else {
             return;
         };

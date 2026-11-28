@@ -167,7 +167,9 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        lock(&self.shared.slots).remove(&self.number);
+        if let Some(mut slots) = self.shared.slots.lock_on_drop() {
+            slots.remove(&self.number);
+        }
         if let Some(waiting) = &self.waiting {
             waiting.send_modify(|waiting| *waiting = waiting.saturating_sub(1));
         }

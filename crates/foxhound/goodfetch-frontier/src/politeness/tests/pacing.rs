@@ -508,7 +508,7 @@ async fn two_runs_sharing_a_key_are_held_to_its_rate_over_a_minute() {
         run_until(&second, "second", thirty.clone(), &clock, end, &host),
     );
 
-    let host = host.into_inner();
+    let host = host.lock().clone();
     let gaps_ok = host
         .windows(2)
         .all(|pair| pair[1].1.duration_since(pair[0].1).unwrap() >= Duration::from_secs(2));

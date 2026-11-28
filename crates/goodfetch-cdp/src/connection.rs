@@ -222,9 +222,45 @@ impl Connection {
         R: AsyncRead + Unpin + Send,
         W: AsyncWrite + Unpin + Send,
     {
+        Self::build(reader, writer, work, log, None)
+    }
+
+    /// As [`Self::new`], notifying `on_interrupted` if a panic interrupts the
+    /// connection's shared subscription table (ADR 0148).
+    pub fn new_owned<R, W>(
+        reader: R,
+        writer: W,
+        work: CountedWork,
+        log: Option<CommandLog>,
+        on_interrupted: crate::sync::OwnerHook,
+    ) -> (Self, Driver<R, W>)
+    where
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
+    {
+        Self::build(reader, writer, work, log, Some(on_interrupted))
+    }
+
+    fn build<R, W>(
+        reader: R,
+        writer: W,
+        work: CountedWork,
+        log: Option<CommandLog>,
+        on_interrupted: Option<crate::sync::OwnerHook>,
+    ) -> (Self, Driver<R, W>)
+    where
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
+    {
         let (requests, receiver) = mpsc::channel(REQUESTS);
         let (left, told) = mpsc::channel(1);
-        let joining = Shared::default();
+        let joining = match on_interrupted {
+            Some(owner) => Arc::new(crate::sync::Mutex::owned(
+                readers::Joining::default(),
+                owner,
+            )),
+            None => Shared::default(),
+        };
         let (ended, closed) = watch::channel(false);
         (
             Self {

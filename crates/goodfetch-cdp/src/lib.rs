@@ -31,6 +31,7 @@ pub use connection::{
 };
 pub use failure::{Failure, PartyText, Refusal};
 pub use framing::{Framer, FramingError, MAX_FRAME};
+pub use sync::OwnerHook;
 
 /// A command of the protocol: its params, tied to its method's name and to
 /// what it returns.

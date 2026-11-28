@@ -180,7 +180,9 @@ pub struct HandedOver {
 
 impl Drop for HandedOver {
     fn drop(&mut self) {
-        let mut handed = lock(&self.served.handed);
+        let Some(mut handed) = self.served.handed.lock_on_drop() else {
+            return;
+        };
         if let Some(attempts) = handed.by_run.get_mut(&self.run) {
             attempts.retain(|(number, _)| *number != self.number);
             if attempts.is_empty() {
@@ -948,7 +950,8 @@ fn light_unavailable(settings: &Resolved, layer: SettingsLayer, label: Option<&s
     )
 }
 
-/// Locks `mutex`, whose holders never panic while they hold it.
+/// Locks `mutex`, panicking and ending its owner if an earlier panic
+/// interrupted its state (ADR 0148).
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock()
 }
@@ -1190,6 +1193,7 @@ impl FetchTiers {
                 _ => caching,
             }
         });
+        let state_owner = run.identity.owner().state_owner();
         Ok(HttpTier {
             addresses,
             transport: answering(caching.as_ref(), &transport),
@@ -1200,9 +1204,9 @@ impl FetchTiers {
             session_proxy: None,
             egress,
             bounds: FetchBounds::of(settings),
-            redundant: Arc::new(Redundant::of(settings)),
+            redundant: Arc::new(Redundant::owned(settings, state_owner.clone())),
             following: Following::of(settings),
-            sessions: Arc::new(SessionTransports::new(config, presents)),
+            sessions: Arc::new(SessionTransports::owned(config, presents, state_owner)),
             jars: Arc::default(),
         })
     }
@@ -2794,11 +2798,24 @@ struct Built {
 }
 
 impl SessionTransports {
+    #[cfg(test)]
     fn new(config: TransportConfig, presents: Option<DocumentRequest>) -> Self {
         Self {
             config,
             presents,
             built: Mutex::new(Built::default()),
+        }
+    }
+
+    fn owned(
+        config: TransportConfig,
+        presents: Option<DocumentRequest>,
+        owner: goodfetch_engine::sync::StateOwner,
+    ) -> Self {
+        Self {
+            config,
+            presents,
+            built: Mutex::owned(Built::default(), owner),
         }
     }
 

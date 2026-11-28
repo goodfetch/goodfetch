@@ -935,9 +935,29 @@ impl RunEndHandler for ObservedEnds {
 async fn start_or_resume_panicking_crawl(
     params: Value,
     context: CallContext,
-    trigger: Arc<Notify>,
+    wrote: Arc<Notify>,
+    resumed_done: Arc<Notify>,
+    resumed_notes: Arc<crate::sync::Mutex<Vec<String>>>,
 ) -> Result<Value, CallError> {
     let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let driver = context
+        .driver(RunKind::Crawl)
+        .expect("invariant: test crawl driver is registered");
+    let (settings, _) = context
+        .engine()
+        .settings()
+        .open(crate::settings::Opening {
+            run: None,
+            project: None,
+            recipe: None,
+            settings: serde_json::Map::new(),
+            origin: None,
+            registered: serde_json::Map::new(),
+            acting_for_model: false,
+            exposed: false,
+        })
+        .await
+        .unwrap();
     let started = context
         .runs()
         .start(Start {
@@ -954,28 +974,19 @@ async fn start_or_resume_panicking_crawl(
             clean_up_digest: None,
             checkpoint_interval: None,
             timeout: None,
-            settings: None,
+            settings: Some(settings.clone()),
             detached: false,
         })
         .await
         .unwrap();
     match started {
         Started::New(run) => {
-            run.state
-                .write(|connection| {
-                    connection
-                        .prepare_cached("INSERT INTO driver_notes (note) VALUES (?1)")?
-                        .execute(["committed-before-panic"])
-                        .map(drop)
-                })
-                .await
-                .unwrap();
-            run.identity.spawn(async move {
-                trigger.notified().await;
-                panic!("{PANIC_TEXT}");
-            });
+            let run_id = run.identity.id().to_string();
+            run.identity
+                .spawn(driver(run.clone(), context.clone(), settings));
+            wrote.notified().await;
             Ok(json!({
-                "run_id": run.identity.id().to_string(),
+                "run_id": run_id,
                 "started_as": "new",
             }))
         }
@@ -987,7 +998,7 @@ async fn start_or_resume_panicking_crawl(
                     checkpoint: None,
                     checkpoint_interval: None,
                     timeout: None,
-                    settings: None,
+                    settings: Some(settings.clone()),
                     retry_failed: false,
                     redeclared: true,
                 })
@@ -996,23 +1007,13 @@ async fn start_or_resume_panicking_crawl(
             let Resumed::New { run, .. } = resumed else {
                 panic!("expected resumed Run");
             };
-            let notes: Vec<String> = run
-                .state
-                .read(|connection| {
-                    let mut stmt = connection.prepare_cached("SELECT note FROM driver_notes")?;
-                    let rows = stmt
-                        .query_map([], |row| row.get(0))?
-                        .collect::<Result<Vec<String>, _>>()?;
-                    Ok(rows)
-                })
-                .await
-                .unwrap();
-            let end = run.end.clone();
-            run.identity.spawn(async move {
-                end.end(Ending::Finished(Vec::new())).await;
-            });
+            let run_id = run.identity.id().to_string();
+            run.identity
+                .spawn(driver(*run.clone(), context.clone(), settings));
+            resumed_done.notified().await;
+            let notes = resumed_notes.lock().clone();
             Ok(json!({
-                "run_id": run.identity.id().to_string(),
+                "run_id": run_id,
                 "started_as": "resumed",
                 "notes": notes,
             }))
@@ -1025,16 +1026,55 @@ fn panicking_crawl_contribution(
     trigger: Arc<Notify>,
     observed: Arc<crate::sync::AsyncMutex<Vec<(String, Lifecycle)>>>,
 ) -> Contribution {
-    let trigger_for_start = Arc::clone(&trigger);
-    let resume_driver: Driver = Arc::new(|run: RunParts, _: CallContext, _: RunSettings| {
+    let wrote = Arc::new(Notify::new());
+    let resumed_done = Arc::new(Notify::new());
+    let resumed_notes = Arc::new(crate::sync::Mutex::new(Vec::<String>::new()));
+    let attempt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let trigger_for_driver = Arc::clone(&trigger);
+    let wrote_for_driver = Arc::clone(&wrote);
+    let done_for_driver = Arc::clone(&resumed_done);
+    let notes_for_driver = Arc::clone(&resumed_notes);
+    let crawl_driver: Driver = Arc::new(move |run: RunParts, _: CallContext, _: RunSettings| {
+        let attempt = Arc::clone(&attempt);
+        let trigger = Arc::clone(&trigger_for_driver);
+        let wrote = Arc::clone(&wrote_for_driver);
+        let resumed_done = Arc::clone(&done_for_driver);
+        let resumed_notes = Arc::clone(&notes_for_driver);
         Box::pin(async move {
+            if attempt.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                run.state
+                    .write(|connection| {
+                        connection
+                            .prepare_cached("INSERT INTO driver_notes (note) VALUES (?1)")?
+                            .execute(["committed-before-panic"])
+                            .map(drop)
+                    })
+                    .await
+                    .unwrap();
+                wrote.notify_one();
+                trigger.notified().await;
+                panic!("{PANIC_TEXT}");
+            }
+            let notes: Vec<String> = run
+                .state
+                .read(|connection| {
+                    let mut stmt = connection.prepare_cached("SELECT note FROM driver_notes")?;
+                    let rows = stmt
+                        .query_map([], |row| row.get(0))?
+                        .collect::<Result<Vec<String>, _>>()?;
+                    Ok(rows)
+                })
+                .await
+                .unwrap();
+            *resumed_notes.lock() = notes;
             run.end.end(Ending::Finished(Vec::new())).await;
+            resumed_done.notify_one();
         })
     });
     Contribution::new("test_panicking_crawl")
         .with_driver(
             RunKind::Crawl,
-            resume_driver,
+            crawl_driver,
             Driving {
                 ended_by: EndedBy::Driver,
                 ..Driving::default()
@@ -1045,7 +1085,13 @@ fn panicking_crawl_contribution(
         .with_handler(Handler::new(
             &PANICKING_CRAWL,
             move |params: Value, context: CallContext| {
-                start_or_resume_panicking_crawl(params, context, Arc::clone(&trigger_for_start))
+                start_or_resume_panicking_crawl(
+                    params,
+                    context,
+                    Arc::clone(&wrote),
+                    Arc::clone(&resumed_done),
+                    Arc::clone(&resumed_notes),
+                )
             },
         ))
         .with_handler(Handler::new(
@@ -1234,47 +1280,79 @@ fn a_crawl_whose_driver_panics_ends_failed_is_resumable_and_other_runs_go_on() {
     );
 }
 
+fn index_owner(env: &TestEnv, run_id: &str) -> Option<String> {
+    let index = rusqlite::Connection::open(env.home().join("1").join("run-index.sqlite")).unwrap();
+    index
+        .query_row(
+            "SELECT owner FROM runs WHERE run_id = ?1",
+            [run_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
 fn panicking_writer_contribution() -> Contribution {
-    Contribution::new("test_panicking_writer").with_handler(Handler::new(
-        &PANIC_RUN_WRITER,
-        |params: Value, context: CallContext| async move {
-            let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
-            let started = context
-                .runs()
-                .start(Start {
-                    run_id: Some(run_id),
-                    tags: Tags::default(),
-                    kind: RunKind::Collie,
-                    needs: Product::Collie,
-                    inputs: BTreeMap::new(),
-                    ended_by: EndedBy::Finish,
-                    initialize: None,
-                    policy_version: None,
-                    weakened: Vec::new(),
-                    binding: None,
-                    clean_up_digest: None,
-                    checkpoint_interval: None,
-                    timeout: None,
-                    settings: None,
-                    detached: false,
-                })
-                .await
-                .unwrap();
-            let Started::New(run) = started else {
-                panic!("expected new Run");
-            };
-            // The closure runs on the `run-state-writer` actor; panicking here
-            // ends the writer actor, so the write returns `Closed`.
-            let _ = run.state.write::<(), _>(|_| panic!("{PANIC_TEXT}")).await;
-            Ok::<Value, CallError>(json!({ "run_id": run.identity.id().to_string() }))
-        },
-    ))
+    let held: Arc<crate::sync::AsyncMutex<Option<crate::run_state::RunState>>> =
+        Arc::new(crate::sync::AsyncMutex::new(None));
+    let held_for_start = Arc::clone(&held);
+    Contribution::new("test_panicking_writer")
+        .with_handler(Handler::new(
+            &PANIC_RUN_WRITER,
+            move |params: Value, context: CallContext| {
+                let held = Arc::clone(&held_for_start);
+                async move {
+                    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+                    let started = context
+                        .runs()
+                        .start(Start {
+                            run_id: Some(run_id),
+                            tags: Tags::default(),
+                            kind: RunKind::Collie,
+                            needs: Product::Collie,
+                            inputs: BTreeMap::new(),
+                            ended_by: EndedBy::Finish,
+                            initialize: None,
+                            policy_version: None,
+                            weakened: Vec::new(),
+                            binding: None,
+                            clean_up_digest: None,
+                            checkpoint_interval: None,
+                            timeout: None,
+                            settings: None,
+                            detached: false,
+                        })
+                        .await
+                        .unwrap();
+                    let Started::New(run) = started else {
+                        panic!("expected new Run");
+                    };
+                    let run_id_text = run.identity.id().to_string();
+                    *held.lock().await = Some(run.state.clone());
+                    Ok::<Value, CallError>(json!({ "run_id": run_id_text }))
+                }
+            },
+        ))
+        .with_handler(Handler::new(
+            &TRIGGER_DRIVER_PANIC,
+            move |_: Value, _: CallContext| {
+                let held = Arc::clone(&held);
+                async move {
+                    // The closure runs on the `run-state-writer` actor;
+                    // panicking here ends the writer actor, so the write
+                    // returns `Closed`.
+                    let state = held.lock().await.take().expect("Run started");
+                    let _ = state.write::<(), _>(|_| panic!("{PANIC_TEXT}")).await;
+                    Ok::<Value, CallError>(json!({}))
+                }
+            },
+        ))
 }
 
 /// When a Run's run-file writer panics, its end cannot be written: the Run
-/// is left interrupted (with no live writer), read as interrupted by the Run
-/// index, `run.report` raises `run_interrupted`, a start with its Run ID
-/// resumes it, and the ops counter reads 1 for `run` (ADR 0148, #2429).
+/// is left interrupted (with no live writer), its Run index `owner` is cleared
+/// from non-null to `NULL`, `run.list` still lists it as `running`,
+/// `run.report` raises `run_interrupted`, a start with its Run ID resumes it,
+/// and the ops counter reads 1 for `run` (ADR 0148, #2429).
 #[rstest]
 #[case::inline(BlockingPolicy::Inline)]
 #[case::threads(BlockingPolicy::Threads)]
@@ -1284,16 +1362,28 @@ fn a_run_whose_run_file_writer_panics_is_interrupted_and_resumable(#[case] polic
     let engine =
         engine_with(Product::Collie, Some(panicking_writer_contribution())).with_metrics(metrics);
     let env_ref = &env;
+    let asked = CancellationToken::new();
+    let asked_for_client = asked.clone();
 
-    let (report, listed_before_resume, resumed, finished) = attached_with(
+    let (
+        _,
+        (
+            owner_while_live,
+            report,
+            listed_before_resume,
+            owner_after_panic,
+            listed_via_rpc,
+            resumed,
+            finished,
+        ),
+    ) = daemon_within(
         &engine,
-        || {
-            let mut deps = dependencies(&env);
-            deps.blocking = policy;
-            deps
-        },
-        |mut client: Client| async move {
-            opened(&mut client).await;
+        &env,
+        policy,
+        draining(&asked),
+        OWED,
+        |dialer| async move {
+            let mut client = daemon_opened(&dialer, cli_hello()).await;
             call(
                 &mut client,
                 1,
@@ -1301,19 +1391,21 @@ fn a_run_whose_run_file_writer_panics_is_interrupted_and_resumable(#[case] polic
                 json!({ "run_id": "writer-panicked" }),
             )
             .await;
+            let owner_while_live = index_owner(env_ref, "writer-panicked");
+            call(&mut client, 2, "test.trigger_driver_panic", json!({})).await;
             let report = if policy == BlockingPolicy::Inline {
                 client
                     .send(&[json!({
-                        "jsonrpc": "2.0", "id": 2, "method": "run.report",
+                        "jsonrpc": "2.0", "id": 3, "method": "run.report",
                         "params": { "run_id": "writer-panicked" },
                     })])
                     .await;
-                tokio::time::timeout(OWED, reply(&mut client, 2)).await.ok()
+                tokio::time::timeout(OWED, reply(&mut client, 3)).await.ok()
             } else {
                 Some(
                     call(
                         &mut client,
-                        2,
+                        3,
                         "run.report",
                         json!({ "run_id": "writer-panicked" }),
                     )
@@ -1321,11 +1413,13 @@ fn a_run_whose_run_file_writer_panics_is_interrupted_and_resumable(#[case] polic
                 )
             };
             let listed_before_resume = index_row(env_ref, "writer-panicked");
+            let owner_after_panic = index_owner(env_ref, "writer-panicked");
+            let listed_via_rpc = call(&mut client, 4, "run.list", json!({})).await;
             let resumed = if report.is_some() {
                 Some(
                     call(
                         &mut client,
-                        3,
+                        5,
                         "run.start",
                         json!({ "run_id": "writer-panicked" }),
                     )
@@ -1338,7 +1432,7 @@ fn a_run_whose_run_file_writer_panics_is_interrupted_and_resumable(#[case] polic
                 Some(
                     call(
                         &mut client,
-                        4,
+                        6,
                         "run.finish",
                         json!({ "run_id": "writer-panicked" }),
                     )
@@ -1347,33 +1441,56 @@ fn a_run_whose_run_file_writer_panics_is_interrupted_and_resumable(#[case] polic
             } else {
                 None
             };
-            (report, listed_before_resume, resumed, finished)
+            client.close().await;
+            asked_for_client.cancel();
+            (
+                owner_while_live,
+                report,
+                listed_before_resume,
+                owner_after_panic,
+                listed_via_rpc,
+                resumed,
+                finished,
+            )
         },
     );
 
     let report = report.expect("`run.report` should not hang after the writer panics");
     let resumed = resumed.unwrap();
     let finished = finished.unwrap();
+    let rpc_entry = listed_via_rpc["result"]["runs"]
+        .as_array()
+        .and_then(|runs| {
+            runs.iter()
+                .find(|entry| entry["run_id"] == json!("writer-panicked"))
+        })
+        .cloned();
     assert_eq!(
         (
+            owner_while_live.is_some(),
+            owner_after_panic,
             &report["error"]["data"]["code"],
             &listed_before_resume["lifecycle"],
             &listed_before_resume["verdict"],
             &listed_before_resume["completeness"],
+            rpc_entry.as_ref().map(|entry| entry["lifecycle"].clone()),
             &resumed["result"]["started_as"],
             &finished["result"]["lifecycle"],
             series(&registry).contains(r#"goodfetch_engine_panics_total{ended="run"} 1"#),
         ),
         (
+            true,
+            None,
             &json!("run_interrupted"),
             &json!("running"),
             &json!(null),
             &json!(null),
+            Some(json!("running")),
             &json!("resumed"),
             &json!("finished"),
             true,
         ),
-        "report={report}\nindex={listed_before_resume}\nresumed={resumed}\nfinished={finished}"
+        "owner_while_live={owner_while_live:?}\nreport={report}\nindex={listed_before_resume}\nrun.list={listed_via_rpc}\nresumed={resumed}\nfinished={finished}"
     );
 }
 
@@ -1461,29 +1578,37 @@ fn a_call_that_panics_while_changing_the_engines_masks_stops_the_engine_with_wit
     let next_read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = masks.apply("still-secret", crate::mask::Scope::Kept);
     }));
-    let (_, resumed) = reported_then_resumed(&env, "masks-stopped");
+    let row = run_row(&run_folder(&env, "masks-stopped"));
+    let (report, resumed) = reported_then_resumed(&env, "masks-stopped");
+    let metrics_text = series(&registry);
     assert_eq!(
         (
             served.ok(),
             closed,
+            row["lifecycle"].clone(),
+            report["error"]["data"]["code"].clone(),
             resumed["result"]["started_as"].clone(),
             reports.len(),
             reports
                 .first()
                 .is_some_and(|text| text.contains("(withheld:") && !text.contains(PANIC_TEXT)),
             next_read.is_err(),
-            series(&registry).contains(r#"goodfetch_engine_panics_total{ended="engine"} 1"#),
+            metrics_text.contains(r#"goodfetch_engine_panics_total{ended="engine"} 1"#),
+            metrics_text.contains(r#"goodfetch_engine_panics_total{ended="run"}"#),
         ),
         (
             Some("Err(Panicked)".to_owned()),
             true,
+            json!("running"),
+            json!("run_interrupted"),
             json!("resumed"),
             1,
             true,
             true,
             true,
+            false,
         ),
-        "reports={reports:#?}\nresumed={resumed}"
+        "reports={reports:#?}\nrow={row}\nreport={report}\nresumed={resumed}\nmetrics={metrics_text:?}"
     );
 }
 
@@ -1573,5 +1698,118 @@ fn a_panic_while_changing_one_runs_own_state_fails_that_run_and_no_other() {
             true,
         ),
         "failed_call={failed_call}\nfailed_finish={failed_finish}\nhealthy_finish={healthy_finish}"
+    );
+}
+
+/// A call that panics while reading a `KeptStore` (holding its `reader` lock).
+const PANIC_IN_KEPT_STORE_READER: Operation = Operation {
+    name: "test.panic_in_kept_store_reader",
+    description: "Panics while holding a KeptStore reader lock.",
+    ..PANIC
+};
+
+/// A call that panics while holding a `KeptStore`'s `reader` lock tells its
+/// bound `TaskOwner` so the engine stops by its panic rule rather than
+/// leaving the store poisoned while the engine keeps running (ADR 0148, #2430).
+#[test]
+fn a_call_that_panics_while_holding_a_kept_store_reader_ends_the_engine() {
+    #[derive(Debug)]
+    struct InMemoryFile(std::path::PathBuf);
+
+    impl crate::sqlite_store::StoreFile for InMemoryFile {
+        type Error = String;
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+
+        fn open(&self) -> Result<rusqlite::Connection, Self::Error> {
+            rusqlite::Connection::open_in_memory().map_err(|error| error.to_string())
+        }
+
+        fn open_read(&self) -> Result<rusqlite::Connection, Self::Error> {
+            rusqlite::Connection::open_in_memory().map_err(|error| error.to_string())
+        }
+
+        fn stopped(&self, stopped: &crate::tasks::ActorStopped) -> Self::Error {
+            stopped.to_string()
+        }
+    }
+
+    let env = TestEnv::new();
+    let (metrics, registry, _provider) = metering();
+    let contribution = Contribution::new("test_panic_in_kept_store").with_handler(Handler::new(
+        &PANIC_IN_KEPT_STORE_READER,
+        |_: Value, context: CallContext| async move {
+            let store = crate::sqlite_store::KeptStore::of(
+                InMemoryFile(std::path::PathBuf::from("in-memory.sqlite")),
+                "test-kept-writer",
+                Arc::clone(context.engine().owner()),
+            );
+            let _ = store
+                .read(None, |_, _| -> Result<(), String> {
+                    panic!("{PANIC_TEXT}")
+                })
+                .await;
+            Ok::<Value, CallError>(json!({}))
+        },
+    ));
+    let engine = engine_with(Product::Collie, Some(contribution)).with_metrics(metrics);
+
+    let (served, closed) = goodfetch_test_support::runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let talk = async {
+            let (reader, writer) = dialer.connect().await.unwrap().split();
+            let mut client = Client {
+                lines: BufReader::new(reader).lines(),
+                writer,
+            };
+            opened(&mut client).await;
+            call(
+                &mut client,
+                1,
+                "run.start",
+                json!({ "run_id": "store-stopped" }),
+            )
+            .await;
+            client
+                .send(&[request(2, "test.panic_in_kept_store_reader")])
+                .await;
+            let (_, closed) = until_closed(&mut client).await;
+            if !closed {
+                client.close().await;
+            }
+            closed
+        };
+        let (served, closed) = tokio::join!(
+            tokio::time::timeout(
+                OWED,
+                engine.run_attached(Network::InMemory(network), dependencies(&env)),
+            ),
+            talk
+        );
+        (served.map(|result| format!("{result:?}")), closed)
+    });
+
+    let stopped = run_row(&run_folder(&env, "store-stopped"));
+    let (report, resumed) = reported_then_resumed(&env, "store-stopped");
+    assert_eq!(
+        (
+            served.ok(),
+            closed,
+            stopped["lifecycle"].clone(),
+            warnings(&report),
+            resumed["result"]["started_as"].clone(),
+            series(&registry).contains(r#"goodfetch_engine_panics_total{ended="engine"} 1"#),
+        ),
+        (
+            Some("Err(Panicked)".to_owned()),
+            true,
+            json!("stopped"),
+            vec![json!("engine_panicked")],
+            json!("resumed"),
+            true,
+        ),
+        "stopped={stopped}\nreport={report}\nresumed={resumed}"
     );
 }

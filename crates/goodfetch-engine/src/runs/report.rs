@@ -405,26 +405,32 @@ pub(super) fn count(
     Ok(())
 }
 
-/// `report` with every value a Run resolved masked, as what the engine
-/// keeps: its error, its warnings and every other text of it. A report
-/// whose masked form no longer reads as one, which no value of a Run
-/// should cause, keeps its texts but its error's and warnings'.
-pub(super) fn masked(report: RunReport, masks: &Masks) -> RunReport {
+/// As [`masked`], returning `None` without panicking if an earlier panic
+/// interrupted `masks` (ADR 0148), so engine shutdown never emits an unmasked
+/// report or panics while stopping Runs.
+pub(super) fn masked_if_live(report: RunReport, masks: &Masks) -> Option<RunReport> {
     let Ok(mut value) = serde_json::to_value(&report) else {
-        return report;
+        return (!masks.is_interrupted()).then_some(report);
     };
     let unmasked = value.clone();
-    masks.apply_value(&mut value, Scope::Kept);
-    if value == unmasked {
-        return report;
+    if !masks.apply_value_if_live(&mut value, Scope::Kept) {
+        return None;
     }
-    serde_json::from_value(value).unwrap_or_else(|_| {
-        let mut report = report;
-        for warning in &mut report.warnings {
-            warning.message = masks.apply(&warning.message, Scope::Kept).into_owned();
+    if value == unmasked {
+        return Some(report);
+    }
+    match serde_json::from_value(value) {
+        Ok(masked) => Some(masked),
+        Err(_) => {
+            let mut report = report;
+            for warning in &mut report.warnings {
+                warning.message = masks
+                    .apply_if_live(&warning.message, Scope::Kept)?
+                    .into_owned();
+            }
+            Some(report)
         }
-        report
-    })
+    }
 }
 
 /// A live Run's warnings for its report, and the record of why it did
@@ -501,6 +507,34 @@ impl ReportWarnings {
     /// As [`ReportWarnings::warn_once`]'s.
     pub async fn warn_once_deferred(&self, warning: RunWarning) -> Result<(), RunStateError> {
         self.warn_once_with(Syncing::Deferred { charged: 0 }, warning)
+            .await
+    }
+
+    /// Hands `warning` over as [`ReportWarnings::warn_once`] does, skipping
+    /// the write without panicking if the engine's masks were interrupted
+    /// (ADR 0148). Used when the engine's registry stops live Runs on a shared
+    /// part's panic.
+    pub(super) async fn warn_once_if_masks_live(
+        &self,
+        mut warning: RunWarning,
+    ) -> Result<(), RunStateError> {
+        let Some(masked) = self
+            .mask
+            .masks()
+            .apply_if_live(&warning.message, Scope::Kept)
+        else {
+            return Ok(());
+        };
+        if let Cow::Owned(message) = masked {
+            warning.message = message;
+        }
+        self.state
+            .write_with(Syncing::Required, move |connection| {
+                if warned(connection, &warning.code, warning.folder.as_deref())? {
+                    return Ok(());
+                }
+                warn(connection, &warning)
+            })
             .await
     }
 

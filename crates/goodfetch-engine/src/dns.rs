@@ -398,6 +398,22 @@ impl Dns {
         }
     }
 
+    /// As [`Self::new`], binding the answer cache lock to `owner` (ADR 0148).
+    pub fn owned(
+        mapping: HostMapping,
+        configuration: ResolverConfiguration,
+        clock: Clock,
+        owner: crate::sync::StateOwner,
+    ) -> Self {
+        Self {
+            mapping: Arc::new(mapping),
+            engine: engine_resolver(configuration.clone()),
+            configuration: Arc::new(configuration),
+            clock,
+            cache: Arc::new(Mutex::owned(AnswerCache::default(), owner)),
+        }
+    }
+
     /// The same resolution for a Session that holds these local addresses
     /// (ADR 0044): its engine resolver sends each query from the Session's
     /// address of the name server's family, and asks no name server of a

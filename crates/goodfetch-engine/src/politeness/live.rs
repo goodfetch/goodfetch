@@ -132,6 +132,8 @@ pub struct RunPolitenessParts {
     pub admits: bool,
     /// What watches the storage failures of the file once it opens.
     pub on_storage_failures: OnStorageFailures,
+    /// The Run's owner, notified if a panic interrupts this lock (ADR 0148).
+    pub owner: crate::sync::StateOwner,
 }
 
 impl RunPoliteness {
@@ -140,11 +142,14 @@ impl RunPoliteness {
         Self(Arc::new(Opening {
             shared: parts.shared,
             opened: OnceCell::new(),
-            own: crate::sync::AsyncMutex::new(if parts.admits {
-                OwnHolding::Before
-            } else {
-                OwnHolding::After
-            }),
+            own: crate::sync::AsyncMutex::owned(
+                if parts.admits {
+                    OwnHolding::Before
+                } else {
+                    OwnHolding::After
+                },
+                parts.owner,
+            ),
             run_id: parts.run_id,
             epoch: parts.epoch,
             folder: parts.folder,

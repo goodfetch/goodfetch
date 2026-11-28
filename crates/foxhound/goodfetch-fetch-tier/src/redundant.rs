@@ -140,16 +140,19 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Redundant {
-    /// A Run's, under its settings.
-    pub(crate) fn of(settings: &Resolved) -> Self {
+    /// A Run's, under its settings, binding its locks to `owner` (ADR 0148).
+    pub(crate) fn owned(settings: &Resolved, owner: goodfetch_engine::sync::StateOwner) -> Self {
         let hedges = settings.get::<bool>(&FETCH_HEDGE_ENABLED).then(|| Hedges {
-            latencies: Mutex::new(Latencies::default()),
-            budget: Mutex::new(Budget::new(settings.get(&FETCH_HEDGE_MAX_PERCENT))),
+            latencies: Mutex::owned(Latencies::default(), owner.clone()),
+            budget: Mutex::owned(
+                Budget::new(settings.get(&FETCH_HEDGE_MAX_PERCENT)),
+                owner.clone(),
+            ),
         });
         Self {
             hedges,
             coalesces: settings.get(&FETCH_COALESCE),
-            in_flight: Mutex::new(BTreeMap::new()),
+            in_flight: Mutex::owned(BTreeMap::new(), owner),
         }
     }
 
@@ -310,7 +313,9 @@ impl Lead<'_> {
 
 impl Drop for Lead<'_> {
     fn drop(&mut self) {
-        lock(&self.redundant.in_flight).remove(&self.identity);
+        if let Some(mut in_flight) = self.redundant.in_flight.lock_on_drop() {
+            in_flight.remove(&self.identity);
+        }
     }
 }
 

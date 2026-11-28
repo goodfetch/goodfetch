@@ -65,10 +65,11 @@ impl<F: StoreFile> KeptStore<F> {
     /// `file`, its writer the actor `writer` of `owner` and its reads on
     /// `owner`'s blocking threads; neither opens it before its first call.
     pub(crate) fn of(file: F, writer: &'static str, owner: Arc<TaskOwner>) -> Self {
+        let reader = Arc::new(Mutex::owned(None, owner.state_owner()));
         Self {
             file: Arc::new(file),
             writer: StateActor::of(writer, owner),
-            reader: Arc::default(),
+            reader,
         }
     }
 

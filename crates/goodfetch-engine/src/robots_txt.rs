@@ -451,6 +451,15 @@ pub struct RunCopies {
     memory: Memory,
 }
 
+impl RunCopies {
+    /// Copies whose in-memory table notifies `owner` on panic (ADR 0148).
+    pub fn owned(owner: crate::sync::StateOwner) -> Self {
+        Self {
+            memory: Arc::new(crate::sync::Mutex::owned(InMemory::default(), owner)),
+        }
+    }
+}
+
 /// What a Run's copies hold in memory.
 type Memory = Arc<crate::sync::Mutex<InMemory>>;
 
@@ -523,7 +532,9 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        let mut in_memory = lock(&self.memory);
+        let Some(mut in_memory) = self.memory.lock_on_drop() else {
+            return;
+        };
         // Every hold is taken and dropped under the lock, so the count seen
         // here is exact: the map's and this hold's.
         if let Some(reading) = self.reading.take()
@@ -663,10 +674,8 @@ pub struct OwnCopies {
 impl OwnCopies {
     /// The copies of the Run whose run state is `state`, none read yet.
     pub fn new(state: RunState) -> Self {
-        Self {
-            copies: RunCopies::default(),
-            state,
-        }
+        let copies = RunCopies::owned(state.state_owner());
+        Self { copies, state }
     }
 
     /// The robots.txt at `location` as its copies hold it, sending `fetch`

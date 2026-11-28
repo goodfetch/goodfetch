@@ -383,14 +383,15 @@ impl ResponseCache {
         owner: Arc<TaskOwner>,
         work: CountedWork,
     ) -> Self {
+        let state_owner = owner.state_owner();
         let file = CacheFile {
             index: folder.join(INDEX),
             folder,
             vfs,
             work,
             bodies_made: OnceLock::new(),
-            partials: Mutex::new(0),
-            uses: Mutex::new(Uses::default()),
+            partials: Mutex::owned(0, state_owner.clone()),
+            uses: Mutex::owned(Uses::default(), state_owner),
         };
         Self {
             store: Arc::new(KeptStore::of(

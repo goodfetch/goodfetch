@@ -339,6 +339,13 @@ impl Masks {
         utf8(self.apply_bytes(text.as_bytes(), scope), text)
     }
 
+    /// As [`Masks::apply`], returning `None` without panicking if an earlier
+    /// panic interrupted the masks (ADR 0148).
+    pub fn apply_if_live<'t>(&self, text: &'t str, scope: Scope) -> Option<Cow<'t, str>> {
+        let state = self.0.state.read_if_live()?;
+        Some(apply_str_with_state(&state, text, scope))
+    }
+
     /// As [`Masks::apply`], without waiting and without panicking: none while
     /// a value joins or a Run's values leave, or once a panic interrupted such
     /// a change (ADR 0148).
@@ -379,12 +386,25 @@ impl Masks {
         }
     }
 
-    /// As [`Masks::apply_bytes_into`], without waiting and without panicking:
-    /// returns `false` when a change holds the lock or a panic interrupted it
-    /// (ADR 0148), so a tracing log writer in a panic hook or during unwind
-    /// neither deadlocks nor double-panics.
-    pub fn try_apply_bytes_into(&self, bytes: &[u8], scope: Scope, out: &mut Vec<u8>) -> bool {
-        let Some(state) = self.0.state.try_read_if_live() else {
+    /// Whether an earlier panic interrupted a change to the masks (ADR 0148).
+    #[must_use]
+    pub fn is_interrupted(&self) -> bool {
+        self.0.state.is_interrupted()
+    }
+
+    /// As [`Masks::apply_bytes_into`], without panicking if an earlier panic
+    /// interrupted the masks (ADR 0148): waits for any active change when not
+    /// unwinding so benign contention never drops a log line, uses a
+    /// non-blocking read while unwinding so a panic hook or drop never
+    /// self-deadlocks, and returns `false` when the masks are interrupted (or
+    /// held during unwind).
+    pub fn apply_bytes_if_live_into(&self, bytes: &[u8], scope: Scope, out: &mut Vec<u8>) -> bool {
+        let state = if std::thread::panicking() {
+            self.0.state.try_read_if_live()
+        } else {
+            self.0.state.read_if_live()
+        };
+        let Some(state) = state else {
             return false;
         };
         match state.automaton(scope) {
@@ -423,25 +443,18 @@ impl Masks {
     /// Masks every string of `value`, its members' names included, as
     /// `scope` says.
     pub fn apply_value(&self, value: &mut Value, scope: Scope) {
-        match value {
-            Value::String(text) => {
-                if let Cow::Owned(masked) = self.apply(text, scope) {
-                    *text = masked;
-                }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    self.apply_value(item, scope);
-                }
-            }
-            Value::Object(members) => {
-                for (name, mut member) in std::mem::take(members) {
-                    self.apply_value(&mut member, scope);
-                    members.insert(self.apply(&name, scope).into_owned(), member);
-                }
-            }
-            Value::Null | Value::Bool(_) | Value::Number(_) => {}
-        }
+        let state = self.read();
+        apply_value_with_state(&state, value, scope);
+    }
+
+    /// As [`Masks::apply_value`], returning `false` without panicking if an
+    /// earlier panic interrupted the masks (ADR 0148).
+    pub fn apply_value_if_live(&self, value: &mut Value, scope: Scope) -> bool {
+        let Some(state) = self.0.state.read_if_live() else {
+            return false;
+        };
+        apply_value_with_state(&state, value, scope);
+        true
     }
 
     /// `value`'s JSON text with every string of it masked, its members'
@@ -484,22 +497,15 @@ impl Masks {
     /// back as it came, unread: only a line holding a masked value is read
     /// again, and encoded again only when masking it as text broke it.
     pub fn apply_json_line(&self, line: Vec<u8>, scope: Scope) -> Vec<u8> {
-        let masked = match self.apply_bytes(&line, scope) {
-            Cow::Borrowed(_) => return line,
-            Cow::Owned(masked) => masked,
-        };
-        if serde_json::from_slice::<serde::de::IgnoredAny>(&masked).is_ok() {
-            return masked;
-        }
-        let Ok(mut value) = serde_json::from_slice::<Value>(&line) else {
-            return masked;
-        };
-        self.apply_value(&mut value, scope);
-        let mut rewritten = serde_json::to_vec(&value).expect("invariant: a JSON value encodes");
-        if line.ends_with(b"\n") {
-            rewritten.push(b'\n');
-        }
-        rewritten
+        let state = self.read();
+        apply_json_line_with_state(&state, line, scope)
+    }
+
+    /// As [`Masks::apply_json_line`], returning `None` without panicking if an
+    /// earlier panic interrupted the masks (ADR 0148).
+    pub fn apply_json_line_if_live(&self, line: Vec<u8>, scope: Scope) -> Option<Vec<u8>> {
+        let state = self.0.state.read_if_live()?;
+        Some(apply_json_line_with_state(&state, line, scope))
     }
 
     /// Adds `value` under `name` for `run`, and rebuilds the automata,
@@ -564,6 +570,64 @@ impl Masks {
         let _guard = self.write();
         work();
     }
+}
+
+fn apply_str_with_state<'t>(state: &State, text: &'t str, scope: Scope) -> Cow<'t, str> {
+    let masked = match state
+        .automaton(scope)
+        .map(|automaton| automaton.replace(text.as_bytes()))
+    {
+        None | Some(Cow::Borrowed(_)) => Cow::Borrowed(text.as_bytes()),
+        Some(Cow::Owned(masked)) => Cow::Owned(masked),
+    };
+    utf8(masked, text)
+}
+
+fn apply_value_with_state(state: &State, value: &mut Value, scope: Scope) {
+    match value {
+        Value::String(text) => {
+            if let Cow::Owned(masked) = apply_str_with_state(state, text, scope) {
+                *text = masked;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                apply_value_with_state(state, item, scope);
+            }
+        }
+        Value::Object(members) => {
+            for (name, mut member) in std::mem::take(members) {
+                apply_value_with_state(state, &mut member, scope);
+                members.insert(
+                    apply_str_with_state(state, &name, scope).into_owned(),
+                    member,
+                );
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn apply_json_line_with_state(state: &State, line: Vec<u8>, scope: Scope) -> Vec<u8> {
+    let masked = match state
+        .automaton(scope)
+        .map(|automaton| automaton.replace(&line))
+    {
+        None | Some(Cow::Borrowed(_)) => return line,
+        Some(Cow::Owned(masked)) => masked,
+    };
+    if serde_json::from_slice::<serde::de::IgnoredAny>(&masked).is_ok() {
+        return masked;
+    }
+    let Ok(mut value) = serde_json::from_slice::<Value>(&line) else {
+        return masked;
+    };
+    apply_value_with_state(state, &mut value, scope);
+    let mut rewritten = serde_json::to_vec(&value).expect("invariant: a JSON value encodes");
+    if line.ends_with(b"\n") {
+        rewritten.push(b'\n');
+    }
+    rewritten
 }
 
 /// One Run's mask: the values it resolved join it. Clones share it; its

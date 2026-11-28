@@ -68,13 +68,18 @@ struct Kept {
 impl RunStateReaders {
     /// The readers of the run file at `path`, opened through the VFS `vfs`,
     /// which read on `threads`. None opens before its first read.
-    pub(super) fn new(path: PathBuf, vfs: Option<String>, threads: BlockingThreads) -> Self {
+    pub(super) fn new(
+        path: PathBuf,
+        vfs: Option<String>,
+        threads: BlockingThreads,
+        owner: crate::sync::StateOwner,
+    ) -> Self {
         Self {
             path,
             vfs,
             threads,
             permits: Arc::new(Semaphore::new(READERS)),
-            idle: Mutex::new(Idle::default()),
+            idle: Mutex::owned(Idle::default(), owner),
         }
     }
 

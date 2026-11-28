@@ -839,7 +839,11 @@ async fn write_lines(
         if line.encoded() {
             work.count(Row::MessageEncodes);
         }
-        let line = masks.apply_json_line(line.bytes, Scope::Returned);
+        let Some(line) = masks.apply_json_line_if_live(line.bytes, Scope::Returned) else {
+            // Masks were interrupted by an earlier panic (ADR 0148): never
+            // send an unmasked message on the wire or panic the writer task.
+            return;
+        };
         let sent = match &mut writing {
             Writing::Lines(writer) => writer.write_all(&line).await.is_ok(),
             Writing::Messages(messages) => messages.feed(line).await,
@@ -1899,7 +1903,9 @@ pub(crate) struct HttpContext {
 
 /// Encodes `error` as a single JSON-RPC `ErrorResponse` body for an HTTP 4xx
 /// refusal, masked against every live Run's resolved values and counted once
-/// on `work`.
+/// on `work`. If the engine's masks were interrupted (ADR 0148), falls back to
+/// a static `engine_panicked` error with no caller-provided text so neither an
+/// unmasked value nor a secondary panic escapes.
 pub(crate) fn http_error_bytes(
     error: &CallError,
     form: Form,
@@ -1907,7 +1913,20 @@ pub(crate) fn http_error_bytes(
     work: &CountedWork,
 ) -> Vec<u8> {
     work.count(Row::MessageEncodes);
-    let mut bytes = masks.apply_json_line(failure_line(None, error, form), Scope::Returned);
+    let mut bytes = masks
+        .apply_json_line_if_live(failure_line(None, error, form), Scope::Returned)
+        .unwrap_or_else(|| {
+            let safe = CallError::new(
+                &goodfetch_protocol::connection::ENGINE_PANICKED,
+                "The engine stopped on a bug in Goodfetch",
+                &goodfetch_protocol::connection::EnginePanickedDetails {
+                    ended: PanicEnded::Engine,
+                    id: None,
+                    crash_report: None,
+                },
+            );
+            failure_line(None, &safe, form)
+        });
     if bytes.ends_with(b"\n") {
         bytes.pop();
     }
@@ -1964,14 +1983,23 @@ pub(crate) async fn serve_http_request(
             crash_report = crash_report::take_written().as_deref(),
             "the task that serves an HTTP RPC request panicked"
         );
+        let error = engine_panicked(&metrics);
+        let body = if masks.is_interrupted() {
+            // `engine_panicked` carries only static text and the crash-report
+            // file name (never a Secret or panic payload), and `Masks` cannot
+            // be read after an interrupting panic (ADR 0148).
+            work.count(Row::MessageEncodes);
+            let mut bytes = failure_line(None, &error, form);
+            if bytes.ends_with(b"\n") {
+                bytes.pop();
+            }
+            bytes
+        } else {
+            http_error_bytes(&error, form, &masks, &work)
+        };
         HttpAnswer {
             status: HttpStatus::Ok,
-            body: Some(http_error_bytes(
-                &engine_panicked(&metrics),
-                form,
-                &masks,
-                &work,
-            )),
+            body: Some(body),
         }
     }
 }

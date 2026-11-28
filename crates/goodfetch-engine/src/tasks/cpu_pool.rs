@@ -146,7 +146,9 @@ impl CpuPool {
 
 impl Drop for CpuPool {
     fn drop(&mut self) {
-        self.shared.lock().closed = true;
+        if let Some(mut state) = self.shared.state.lock_on_drop() {
+            state.closed = true;
+        }
         self.shared.wake.notify_all();
     }
 }

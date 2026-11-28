@@ -543,6 +543,7 @@ impl Pool {
             }
         };
         let clock = shared.run.identity.clock();
+        let state_owner = shared.run.identity.owner().state_owner();
         let dns = shared
             .dns
             .get_or_init(|| async {
@@ -552,7 +553,9 @@ impl Pool {
                     .owner()
                     .blocking(ResolverConfiguration::system)
                     .await
-                    .map(|configuration| Dns::new(HostMapping::default(), configuration, clock))
+                    .map(|configuration| {
+                        Dns::owned(HostMapping::default(), configuration, clock, state_owner)
+                    })
                     .map_err(|unreadable| unreadable.to_string())
             })
             .await
@@ -804,7 +807,9 @@ impl Pool {
 
     /// A page of the seat `seat` in the browser `number` closed.
     fn page_closed(&self, number: u64, seat: u64) {
-        let mut browsers = lock(&self.shared.browsers);
+        let Some(mut browsers) = self.shared.browsers.lock_on_drop() else {
+            return;
+        };
         if let Some(pooled) = browsers.list.get_mut(&number)
             && let Some(open) = pooled.open.get_mut(&seat)
         {
@@ -1055,7 +1060,9 @@ struct Opening {
 
 impl Drop for Opening {
     fn drop(&mut self) {
-        let mut browsers = lock(&self.pool.shared.browsers);
+        let Some(mut browsers) = self.pool.shared.browsers.lock_on_drop() else {
+            return;
+        };
         if let Some(pooled) = browsers.list.get_mut(&self.number) {
             pooled.opening -= 1;
         }
@@ -1076,7 +1083,9 @@ pub(crate) struct Hold {
 
 impl Drop for Hold {
     fn drop(&mut self) {
-        let mut browsers = lock(&self.pool.shared.browsers);
+        let Some(mut browsers) = self.pool.shared.browsers.lock_on_drop() else {
+            return;
+        };
         if let Some(pooled) = browsers.list.get_mut(&self.number) {
             pooled.held -= 1;
             if self.by == PageHold::Person {

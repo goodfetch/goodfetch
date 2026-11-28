@@ -50,6 +50,23 @@ impl<T> Mutex<T> {
             .expect("state interrupted by an earlier panic")
     }
 
+    /// Takes the lock if intact; returns `None` if an earlier panic
+    /// interrupted it.
+    pub(crate) fn lock_if_live(&self) -> Option<MutexGuard<'_, T>> {
+        self.0.lock().ok()
+    }
+
+    /// For `Drop` clean-up: takes the lock if intact, returning `None` without
+    /// double-panicking when unwinding after an earlier panic interrupted it;
+    /// panics as [`Self::lock`] when not unwinding.
+    pub(crate) fn lock_on_drop(&self) -> Option<MutexGuard<'_, T>> {
+        if std::thread::panicking() {
+            self.lock_if_live()
+        } else {
+            Some(self.lock())
+        }
+    }
+
     /// Mutable access when uniquely held, panicking if interrupted.
     pub(crate) fn get_mut(&mut self) -> &mut T {
         self.0

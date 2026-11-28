@@ -23,8 +23,8 @@ pub fn record_panics(folder: PathBuf, executable: String, clock: Clock, masks: M
     std::panic::set_hook(Box::new(move |panic| {
         let report = report(&executable, clock, panic, &masks);
         match write(&folder, &report) {
-            Ok(path) => {
-                LAST_WRITTEN.set(Some(report.name));
+            Ok((path, name)) => {
+                LAST_WRITTEN.set(Some(name));
                 tracing::error!(
                     report = %path.display(),
                     "the process panicked; its crash report stays on this machine"
@@ -165,11 +165,34 @@ struct Report {
     clippy::disallowed_methods,
     reason = "a panic hook writes its report where it runs, on the panicking thread, outside any await"
 )]
-fn write(folder: &Path, report: &Report) -> std::io::Result<PathBuf> {
+fn write(folder: &Path, report: &Report) -> std::io::Result<(PathBuf, String)> {
+    use std::io::Write as _;
+
     std::fs::create_dir_all(folder)?;
+    let stem = report.name.strip_suffix(".txt").unwrap_or(&report.name);
+    for attempt in 1_u32..=1024 {
+        let name = if attempt == 1 {
+            report.name.clone()
+        } else {
+            format!("{stem}-{attempt}.txt")
+        };
+        let path = folder.join(&name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                file.write_all(report.text.as_bytes())?;
+                return Ok((path, name));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
     let path = folder.join(&report.name);
     std::fs::write(&path, &report.text)?;
-    Ok(path)
+    Ok((path, report.name.clone()))
 }
 
 #[cfg(test)]

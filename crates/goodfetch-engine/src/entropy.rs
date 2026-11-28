@@ -74,6 +74,11 @@ impl RunEntropy {
         Self(Arc::new(crate::sync::AsyncMutex::new(stream)))
     }
 
+    /// As [`Self::new`], binding the stream lock to `owner` (ADR 0148).
+    pub fn owned(stream: Entropy, owner: crate::sync::StateOwner) -> Self {
+        Self(Arc::new(crate::sync::AsyncMutex::owned(stream, owner)))
+    }
+
     /// An `Entropy` of its own for one of the Run's owners, forked from the
     /// Run's stream.
     ///

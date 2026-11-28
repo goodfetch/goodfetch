@@ -46,7 +46,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::cdp::{CdpPage, DialogEvent, DialogEvents, OpenedDialog};
 use crate::errors::page_closed;
 
-/// Locks `mutex`, whose holders never panic while they hold it.
+/// Locks `mutex`, panicking and ending its owner if an earlier panic
+/// interrupted its state (ADR 0148).
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock()
 }
@@ -225,7 +226,9 @@ impl Armed {
 
 impl Drop for Armed {
     fn drop(&mut self) {
-        self.dialogs.remove(&self.handler);
+        if let Some(mut handlers) = self.dialogs.page.handlers.lock_on_drop() {
+            handlers.retain(|armed| !Arc::ptr_eq(armed, &self.handler));
+        }
     }
 }
 
@@ -239,7 +242,9 @@ struct Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        lock(&self.shared.slots).remove(&self.number);
+        if let Some(mut slots) = self.shared.slots.lock_on_drop() {
+            slots.remove(&self.number);
+        }
     }
 }
 
@@ -253,11 +258,12 @@ impl Dialogs {
         cdp: CdpPage,
         run: &RunIdentity,
     ) -> PageDialogs {
+        let state_owner = run.owner().state_owner();
         let dialogs = PageDialogs {
             page: Arc::new(OfPage {
                 page_id,
-                handlers: Mutex::new(Vec::new()),
-                failure: Mutex::new(None),
+                handlers: Mutex::owned(Vec::new(), state_owner.clone()),
+                failure: Mutex::owned(None, state_owner),
                 closed: watch::Sender::new(false),
             }),
         };

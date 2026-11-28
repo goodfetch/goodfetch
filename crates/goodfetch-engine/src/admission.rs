@@ -486,10 +486,28 @@ impl Wakes {
 
 impl Admission {
     /// Admission through `gate` under the rate cap `settings` give.
+    #[cfg(test)]
     pub(crate) fn new(gate: Box<dyn Gate>, settings: &Resolved) -> Self {
         Self {
             gate,
             rate: Arc::new(Mutex::new(rate_cap_of(settings).map(RateCap::per_minute))),
+            shared: None,
+            refused: BTreeMap::new(),
+        }
+    }
+
+    /// As [`Self::new`], binding the rate-cap state to `owner` (ADR 0148).
+    pub(crate) fn owned(
+        gate: Box<dyn Gate>,
+        settings: &Resolved,
+        owner: crate::sync::StateOwner,
+    ) -> Self {
+        Self {
+            gate,
+            rate: Arc::new(Mutex::owned(
+                rate_cap_of(settings).map(RateCap::per_minute),
+                owner,
+            )),
             shared: None,
             refused: BTreeMap::new(),
         }

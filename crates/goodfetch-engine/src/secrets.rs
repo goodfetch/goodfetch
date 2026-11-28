@@ -463,6 +463,7 @@ impl Secrets {
                 Arc::clone(&owner),
             ))),
         );
+        let state_owner = owner.state_owner();
         Self(Arc::new(Shared {
             providers,
             configured: BTreeMap::new(),
@@ -475,7 +476,7 @@ impl Secrets {
             key_lock,
             made: Arc::default(),
             masks: Masks::new(),
-            entropy: Arc::new(crate::sync::AsyncMutex::new(carried.entropy)),
+            entropy: Arc::new(crate::sync::AsyncMutex::owned(carried.entropy, state_owner)),
         }))
     }
 
@@ -721,15 +722,18 @@ impl Secrets {
         redaction: Redaction,
         each_use: BTreeSet<String>,
     ) -> RunSecrets {
+        let owner = crate::sync::OwnerSlot::new();
+        let state_owner = owner.state_owner();
         RunSecrets(Arc::new(ForRun {
             secrets: self.clone(),
             timeout,
-            held: crate::sync::AsyncMutex::new(Vec::new()),
-            exception_hosts: ExceptionHosts::default(),
+            held: crate::sync::AsyncMutex::owned(Vec::new(), state_owner.clone()),
+            exception_hosts: ExceptionHosts::owned(state_owner.clone()),
             mask: self.0.masks.for_run(redaction),
-            values: crate::sync::AsyncMutex::default(),
+            values: crate::sync::AsyncMutex::owned(BTreeMap::new(), state_owner),
             each_use,
             caller: std::sync::OnceLock::new(),
+            owner,
         }))
     }
 }
@@ -742,9 +746,28 @@ impl Secrets {
 /// whatever its case, IDNA spelling and trailing dot.
 /// Clones share it.
 #[derive(Clone, Debug, Default)]
-pub struct ExceptionHosts(Arc<crate::sync::AsyncMutex<BTreeMap<String, (KeyHash, ExceptionKind)>>>);
+pub struct ExceptionHosts {
+    hosts: Arc<crate::sync::AsyncMutex<BTreeMap<String, (KeyHash, ExceptionKind)>>>,
+    owner: Option<crate::sync::StateOwner>,
+}
 
 impl ExceptionHosts {
+    /// An empty set whose lock notifies `owner` on panic (ADR 0148).
+    pub(crate) fn owned(owner: crate::sync::StateOwner) -> Self {
+        Self {
+            hosts: Arc::new(crate::sync::AsyncMutex::owned(
+                BTreeMap::new(),
+                owner.clone(),
+            )),
+            owner: Some(owner),
+        }
+    }
+
+    /// The owner bound to these exception hosts, if any.
+    pub(crate) fn state_owner(&self) -> Option<crate::sync::StateOwner> {
+        self.owner.clone()
+    }
+
     /// The key `host` presented, when the Run reached it through an
     /// exception.
     ///
@@ -752,7 +775,7 @@ impl ExceptionHosts {
     ///
     /// Dropping the future loses only the answer.
     pub async fn reached(&self, host: &str) -> Option<KeyHash> {
-        self.0
+        self.hosts
             .lock()
             .await
             .get(&host_name::lookup_key(host))
@@ -765,7 +788,7 @@ impl ExceptionHosts {
     ///
     /// Dropping the future may leave the host out.
     pub(crate) async fn add(&self, host: &str, key: KeyHash, kind: ExceptionKind) {
-        self.0
+        self.hosts
             .lock()
             .await
             .insert(host_name::lookup_key(host), (key, kind));
@@ -778,7 +801,7 @@ impl ExceptionHosts {
     ///
     /// Dropping the future loses only the answer.
     pub(crate) async fn used(&self) -> Vec<(String, KeyHash, ExceptionKind)> {
-        self.0
+        self.hosts
             .lock()
             .await
             .iter()
@@ -818,6 +841,9 @@ struct ForRun {
     /// alone answers its `caller:` references (ADR 0092); none until it is
     /// opened from one.
     caller: std::sync::OnceLock<(RunId, Client)>,
+    /// The Run's owner, notified if a panic interrupts its lock-guarded state
+    /// (ADR 0148).
+    owner: crate::sync::OwnerSlot,
 }
 
 /// A value a Run resolved once for a reference and placeholder, or the
@@ -847,6 +873,11 @@ impl std::fmt::Debug for RunSecrets {
 }
 
 impl RunSecrets {
+    /// Binds this Run's owner to its lock-guarded state (ADR 0148).
+    pub(crate) fn bind_owner(&self, owner: crate::sync::StateOwner) {
+        self.0.owner.bind(owner);
+    }
+
     /// The owner whose blocking work runs the Secrets' reads and writes,
     /// on which the files the Run's settings name beside a Secret
     /// reference, such as a client certificate's, are read too

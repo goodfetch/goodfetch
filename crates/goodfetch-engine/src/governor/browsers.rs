@@ -74,6 +74,10 @@ pub struct GovernedBrowser {
 }
 
 impl Browsers {
+    pub(crate) fn owned(owner: crate::sync::StateOwner) -> Self {
+        Self(Arc::new(Mutex::owned(Table::default(), owner)))
+    }
+
     fn table(&self) -> MutexGuard<'_, Table> {
         self.0.lock()
     }
@@ -187,6 +191,8 @@ impl GovernedBrowser {
 
 impl Drop for GovernedBrowser {
     fn drop(&mut self) {
-        self.browsers.table().list.remove(&self.id);
+        if let Some(mut table) = self.browsers.0.lock_on_drop() {
+            table.list.remove(&self.id);
+        }
     }
 }

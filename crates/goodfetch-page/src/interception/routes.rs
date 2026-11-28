@@ -100,6 +100,14 @@ impl Default for RouteTable {
 }
 
 impl RouteTable {
+    /// An empty route table whose lock notifies `owner` on panic (ADR 0148).
+    pub(super) fn owned(owner: goodfetch_engine::sync::StateOwner) -> Self {
+        Self {
+            routes: Mutex::owned(Vec::new(), owner),
+            closed: watch::Sender::new(false),
+        }
+    }
+
     /// Adds `route` as the latest.
     pub(super) fn arm(self: &Arc<Self>, route: Route) -> Armed {
         let route = Arc::new(route);
@@ -186,6 +194,8 @@ impl Armed {
 
 impl Drop for Armed {
     fn drop(&mut self) {
-        self.table.remove(&self.route);
+        if let Some(mut routes) = self.table.routes.lock_on_drop() {
+            routes.retain(|armed| !Arc::ptr_eq(armed, &self.route));
+        }
     }
 }

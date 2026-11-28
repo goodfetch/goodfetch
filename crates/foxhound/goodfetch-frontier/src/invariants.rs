@@ -40,6 +40,9 @@ pub struct Invariants {
     /// Each sitemap seed's rules, compiled, by their JSON as the run file
     /// keeps them with the seed's sitemaps.
     sitemap_rules: Mutex<HashMap<String, Arc<Rules>>>,
+    /// The Run's owner, notified if a panic interrupts lock-guarded state
+    /// (ADR 0148).
+    owner: goodfetch_engine::sync::OwnerSlot,
     /// The visits a batching writer has not committed, held once the Run
     /// batches its writes (#2168).
     unwritten: OnceLock<UnwrittenVisits>,
@@ -75,15 +78,22 @@ impl Invariants {
             .iter()
             .map(|budget| UrlPattern::glob(&budget.pattern))
             .collect::<Result<_, _>>()?;
+        let owner = goodfetch_engine::sync::OwnerSlot::new();
         Ok(Self {
             scope,
             bounds,
             budgets,
-            sitemap_rules: Mutex::new(HashMap::new()),
+            sitemap_rules: Mutex::owned(HashMap::new(), owner.state_owner()),
+            owner,
             unwritten: OnceLock::new(),
             work: OnceLock::new(),
             behind: OnceLock::new(),
         })
+    }
+
+    /// Binds this Run's owner to the invariants' lock-guarded state (ADR 0148).
+    pub fn bind_owner(&self, owner: goodfetch_engine::sync::StateOwner) {
+        self.owner.bind(owner);
     }
 
     /// The invariants the run file `connection` holds, as a Run resumes:
@@ -132,8 +142,9 @@ impl Invariants {
         committed: impl Fn() -> u64 + Send + Sync + 'static,
         metrics: &Metrics,
     ) -> &UnwrittenVisits {
-        self.unwritten
-            .get_or_init(|| UnwrittenVisits::new(budget, committed, metrics))
+        self.unwritten.get_or_init(|| {
+            UnwrittenVisits::owned(budget, committed, metrics, self.owner.state_owner())
+        })
     }
 
     /// Counts, from now on, the evidence the Run's admissions read and

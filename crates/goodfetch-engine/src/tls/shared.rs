@@ -110,11 +110,15 @@ impl SharedTrust {
     /// The decision of `trust`, with `exceptions` for the hosts they cover,
     /// judging a certificate's dates at `clock`'s wall time.
     pub fn new(trust: Trust, exceptions: CertificateExceptions, clock: Clock) -> Self {
+        let known = match exceptions.state_owner() {
+            Some(owner) => Arc::new(Mutex::owned(BTreeMap::new(), owner)),
+            None => Arc::default(),
+        };
         Self {
             trust,
             exceptions,
             clock,
-            known: Arc::default(),
+            known,
         }
     }
 

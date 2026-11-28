@@ -1,0 +1,43 @@
+#:schema ./journey.schema.json
+id = "J-054"
+title = "Be told when a Sink falls behind"
+goal = """
+An operator configures a webhook Notification channel (with default attention \
+events and an explicit channel subscribed to `sink_behind` and `sink_recovered`) \
+and starts a Foxhound crawl delivering to a webhook Sink. When the Sink's \
+destination temporarily fails (503) and then recovers (200), the operator MUST \
+receive signed Standard Webhooks Notifications for `sink_behind` and then \
+`sink_recovered`; when a destination rejects an expired credential (401), the \
+operator MUST receive `sink_auth_expired` through the default attention set; \
+`records_changed` MUST carry counts and links and never Records and be sent \
+once per run; and a Foxhound event on a Collie engine MUST load in \
+configuration and fail with `not_in_product` when used (ADRs 0027, 0095 and \
+0129; spec #611, issue 1527)."""
+area = 11
+product = "foxhound"
+status = "active"
+covers = ["story:11-1142"]
+
+[surfaces]
+sdk-rust = "M4"
+
+[[steps]]
+text = "Configure a webhook Notification channel using the default attention set and one subscribed to `sink_behind` and `sink_recovered`, and run a Foxhound crawl whose webhook Sink fails transiently (503) before recovering (200)"
+
+[[steps]]
+text = "Run a Foxhound crawl whose webhook Sink destination returns HTTP 401 for an expired credential"
+
+[[steps]]
+text = "Deliver a `records_changed` Notification for a Run with Baseline diffs and replay the delivery against the same ledger"
+
+[[steps]]
+text = "Load a Foxhound Notification event in a Collie engine's configuration and attempt to subscribe to it on a Collie engine"
+
+[[expect]]
+text = "The webhook channels receive signed `sink_behind` then `sink_recovered` deliveries (verified with `verify_webhook`), and the default attention set receives `sink_behind` and `sink_auth_expired` (and includes `sink_failed`)"
+
+[[expect]]
+text = "`records_changed` carries per-Dataset counts, Baseline, Schedule/occurrence and link, never Records, and is delivered once per run"
+
+[[expect]]
+text = "The Collie engine loads the Foxhound event in configuration (marked Foxhound's) and refuses subscribing to it with `not_in_product`"

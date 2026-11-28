@@ -20,12 +20,19 @@ use goodfetch_engine::runs::{RunKeys, RunParts, Runs};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::tasks::TaskOwner;
 use goodfetch_engine::{CallError, Contribution, Handler, named};
+use goodfetch_notification::dispatch::{
+    DeliveryContext, configured_channels, deliver_webhook_channels, deterministic_event_id,
+};
+use goodfetch_notification::message::Message as NotificationMessage;
+use goodfetch_notification::rate_limit::RateLimit as NotificationRateLimit;
+use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::foxhound::dataset::DatasetDeclaration;
 use goodfetch_protocol::foxhound::report::SinkStatus;
 use goodfetch_protocol::foxhound::sink::{
     CRAWL_MIN_SINK_GUARANTEE, CRAWL_ON_SINK_FAILURE, DeliveredAs, OnSinkFailure, SINK_DELIVER,
     SINK_LIST, SINK_PROBE, SINKS, SinkSettings, SinkType,
 };
+use goodfetch_protocol::notifications::ChannelSettings;
 use goodfetch_protocol::run::{Lifecycle, Presence, RunKind, RunListParams};
 use goodfetch_protocol::settings::{
     CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SettingsLayer, TIMEOUT_SINK_WRITE,
@@ -126,6 +133,8 @@ impl Sinks {
             run.identity.clock(),
             run.identity.owner().blocking_threads(),
         );
+        let notification_channels = Arc::new(configured_channels(settings));
+        let notification_rate_limit = Arc::new(NotificationRateLimit::new(run.identity.clock()));
         let stop_requested = Arc::new(watch::Sender::new(None));
         let sinks = entries(settings)
             .map(|(name, mut settings)| {
@@ -161,6 +170,9 @@ impl Sinks {
                     on_failure,
                     stop_requested: Arc::clone(&stop_requested),
                     inactive_undeclared,
+                    notification_channels: Arc::clone(&notification_channels),
+                    notification_rate_limit: Arc::clone(&notification_rate_limit),
+                    notification_seq: Arc::new(Mutex::new(0)),
                 })
             })
             .collect();
@@ -374,6 +386,14 @@ struct Sink {
     /// Non-empty when this inherited Sink names none of the crawl's Datasets
     /// and is therefore inactive for the Run (ADR 0103).
     inactive_undeclared: Vec<String>,
+    /// Configured `notifications.channels` entries for delivering Sink
+    /// Notifications (ADR 0027; issue 1527).
+    notification_channels: Arc<Vec<(String, ChannelSettings)>>,
+    /// Shared per-destination rate limiter for Notification channel delivery.
+    notification_rate_limit: Arc<NotificationRateLimit>,
+    /// Monotonic counter giving each Sink state-transition Notification a
+    /// distinct deterministic event ID within this Run.
+    notification_seq: Arc<Mutex<u64>>,
 }
 
 /// What a Sink's delivery does after an attempt.
@@ -503,7 +523,8 @@ impl Sink {
     }
 
     /// Persists `state_row` into `sink_state`, plus any new `rejected` dead
-    /// letters and `notifications`, in a single run-state write.
+    /// letters and `notifications`, in a single run-state write, then delivers
+    /// `notifications` through configured Notification channels (ADR 0027).
     async fn persist_state(
         &self,
         state_row: SinkStateRow,
@@ -511,6 +532,7 @@ impl Sink {
         notifications: Vec<crate::schedule::SinkNotification>,
     ) {
         let masks = self.keys.secrets().mask().masks().clone();
+        let to_deliver = notifications.clone();
         if let Err(error) = self
             .state
             .write(move |connection| {
@@ -525,6 +547,68 @@ impl Sink {
             .await
         {
             tracing::warn!(sink = %self.name, %error, "Sink state could not be recorded in the run file");
+        }
+        if !to_deliver.is_empty() && !self.notification_channels.is_empty() {
+            self.deliver_notifications(&to_deliver).await;
+        }
+    }
+
+    /// Delivers `notifications` to matching configured `webhook` Notification
+    /// channels using the Run's delivery ledger (ADR 0027; issue 1527).
+    async fn deliver_notifications(&self, notifications: &[crate::schedule::SinkNotification]) {
+        let clock = self.identity.clock();
+        let run_id = self.identity.id().clone();
+        for note in notifications {
+            let seq = {
+                let mut guard = self
+                    .notification_seq
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                *guard += 1;
+                *guard
+            };
+            let seq_text = seq.to_string();
+            let event = note.event.notification_event();
+            let event_id = deterministic_event_id(
+                "sink",
+                &[run_id.as_str(), &note.sink, &seq_text],
+                event.as_str(),
+            );
+            let message = NotificationMessage {
+                event_id,
+                event,
+                run_id: Some(run_id.clone()),
+                schedule_id: None,
+                product: Product::Foxhound,
+                title: format!("Sink `{}` {}", note.sink, event.as_str()),
+                text: format!(
+                    "Sink `{}` on run `{}` reported `{}`: {}",
+                    note.sink,
+                    run_id.as_str(),
+                    event.as_str(),
+                    note.reason
+                ),
+                link: None,
+                occurred_at: note.occurred_at,
+            };
+            let delivery_ctx = DeliveryContext {
+                run_state: &self.state,
+                secrets: self.keys.secrets(),
+                endpoint: &self.endpoint,
+                rate_limit: &self.notification_rate_limit,
+                clock: &clock,
+            };
+            if let Err(error) =
+                deliver_webhook_channels(&self.notification_channels, &message, &[], &delivery_ctx)
+                    .await
+            {
+                tracing::warn!(
+                    sink = %self.name,
+                    event = event.as_str(),
+                    %error,
+                    "failed to deliver Sink Notification to configured channels"
+                );
+            }
         }
     }
 

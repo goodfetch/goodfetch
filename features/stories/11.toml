@@ -2807,6 +2807,14 @@ product = "foxhound"
 status = "active"
 
 [[story]]
+id = 1142
+title = "As an operator, I want Notification events `records_changed`, `sink_behind`, `sink_failed`, `sink_paused`, `sink_recovered`, `dataset_schema_changed` and `sink_auth_expired` among those a channel's `.events` can pick, so that a Sink that falls behind reaches a person without a custom check **(shape)** (ADRs 0027, 0095, 0129)."
+milestone = "M4 Everything else"
+journey = true
+product = "foxhound"
+status = "active"
+
+[[story]]
 id = 1143
 title = "As a developer whose program is written for Collie and meets a Foxhound engine, I want Foxhound's Notification events, Usage kinds and Limit scopes kept as unknown strings and a Foxhound error code arriving as its group's class, so that a program written for Collie keeps working when the engine is Foxhound (ADRs 0079, 0095; G3)."
 milestone = "M2 Client surfaces"

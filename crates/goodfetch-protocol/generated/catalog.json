@@ -16930,6 +16930,13 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "A Sink's destination credential expired or was refused.",
+      "name": "sink_auth_expired",
+      "product": "foxhound",
+      "type": "notification_event"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A Sink fell behind its Run.",
       "name": "sink_behind",
       "product": "foxhound",

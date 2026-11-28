@@ -484,7 +484,7 @@ pub const NOTIFICATIONS_CHANNELS: Setting = Setting {
     authority: Authority::Machine,
     weakens: None,
     fixed_for_run: false,
-    unbuilt: Some("notifications"),
+    unbuilt: None,
     deprecated: None,
     arrived_in: ARRIVED_IN,
 };
@@ -564,8 +564,9 @@ impl JsonSchema for NotificationEvent {
 impl NotificationEvent {
     /// The attention set: the events a channel with no `events` receives
     /// (ADRs 0027 and 0029), what needs a person rather than what went
-    /// well.
-    pub const ATTENTION: [Self; 13] = [
+    /// well. Includes Foxhound's `sink_failed`, `sink_behind` and
+    /// `sink_auth_expired` (issue 1527).
+    pub const ATTENTION: [Self; 16] = [
         Self::RUN_FAILED,
         Self::RUN_STOPPED,
         Self::VERDICT_REJECTED,
@@ -579,6 +580,9 @@ impl NotificationEvent {
         Self::SCHEDULE_AUTO_PAUSED,
         Self::IDENTITY_COOKIE_EXPIRY,
         Self::QUARANTINED,
+        Self::SINK_FAILED,
+        Self::SINK_BEHIND,
+        Self::SINK_AUTH_EXPIRED,
     ];
 
     /// The events a Run's end raises, from its axes as it ended (ADR

@@ -972,6 +972,8 @@ impl Fetching<'_> {
             untouched: std::sync::Arc::clone(self.untouched.of_label(label)),
             capture: None,
             site_files: site_files.map(HttpTier::robots_txt_fetch),
+            label_settings: self.labels.settings.session_values(label),
+            secret_headers: BTreeMap::new(),
         })
     }
 

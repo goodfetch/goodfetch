@@ -14,8 +14,10 @@
 use std::collections::BTreeMap;
 
 use encoding_rs::Encoding;
+use goodfetch_engine::settings::Values;
 use goodfetch_engine::{CallError, named};
 use goodfetch_extractor::BuiltIn;
+use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::foxhound::crawl::{
     ATTEMPT_ENDED, CRAWL_CONTENT_TYPES, CRAWL_RETRY_HANDLER_FAILED, LabelDeclaration,
 };
@@ -26,10 +28,11 @@ use goodfetch_protocol::foxhound::fetch::{
 };
 use goodfetch_protocol::foxhound::frontier::CRAWL_KEEP_URL_FRAGMENT;
 use goodfetch_protocol::page::{CONTENT_EXTRACTOR, CONTENT_EXTRACTORS};
+use goodfetch_protocol::secrets::placeholders::{BoundPlaceholder, SECRETS_PLACEHOLDERS};
 use goodfetch_protocol::setting_scopes::LABEL_SETTINGS;
 use goodfetch_protocol::settings::page_check::PageCheck;
 use goodfetch_protocol::settings::{
-    SESSION_PAGE_CHECK, SESSION_SOURCE, SETTING_INVALID, SETTING_NOT_APPLICABLE,
+    RunOrigin, SESSION_PAGE_CHECK, SESSION_SOURCE, SETTING_INVALID, SETTING_NOT_APPLICABLE,
     SettingInvalidDetails, SettingNotApplicableDetails, SettingsLayer, TIMEOUT_HOOK,
 };
 use serde_json::{Map, Value, json};
@@ -65,6 +68,7 @@ pub struct LabelSettings {
     extractors: BTreeMap<String, BuiltIn>,
     hook_timeouts: BTreeMap<String, u64>,
     retries_handler_failed: BTreeMap<String, bool>,
+    secret_placeholders: BTreeMap<String, Value>,
 }
 
 /// How a request's tier is chosen.
@@ -166,6 +170,7 @@ impl LabelSettings {
         let mut extractors = BTreeMap::new();
         let mut hook_timeouts = BTreeMap::new();
         let mut retries_handler_failed = BTreeMap::new();
+        let mut secret_placeholders = BTreeMap::new();
         for (name, declaration) in labels {
             let mut keys = Vec::new();
             flatten("", &declaration.settings, &mut keys);
@@ -227,6 +232,11 @@ impl LabelSettings {
                     retries_handler_failed.insert(name.clone(), boolean(name, &key, &value)?);
                     continue;
                 }
+                if key == SECRETS_PLACEHOLDERS.name {
+                    let placeholders = secret_placeholders_of(name, &value)?;
+                    secret_placeholders.insert(name.clone(), placeholders);
+                    continue;
+                }
                 // The Session pool reads a Label's own Session source.
                 if key == SESSION_SOURCE.name || key.starts_with(SESSION_SOURCE_KEYS) {
                     continue;
@@ -249,6 +259,7 @@ impl LabelSettings {
             extractors,
             hook_timeouts,
             retries_handler_failed,
+            secret_placeholders,
         })
     }
 
@@ -346,6 +357,27 @@ impl LabelSettings {
             SetTier::Forced(tier) => Some((name.as_str(), *tier)),
             SetTier::Unset | SetTier::Auto => None,
         })
+    }
+
+    /// The Session-applicable settings (such as `secrets.placeholders`) that
+    /// the Label `label` declares over its Run's settings (ADRs 0092 and 0093).
+    pub fn session_values(&self, label: &str) -> Values {
+        let Some(placeholders) = self.secret_placeholders.get(label) else {
+            return Values::default();
+        };
+        let mut table = Map::new();
+        table.insert(SECRETS_PLACEHOLDERS.name.to_owned(), placeholders.clone());
+        Values::read(SettingsLayer::Run, &table, Product::Foxhound)
+            .expect("invariant: Label `secrets.placeholders` was validated by `LabelSettings::of`")
+            .from_origin(RunOrigin::Settings)
+    }
+
+    /// Every declared Label that sets Session-applicable settings, with those
+    /// settings ready to layer over the Run's resolved settings.
+    pub fn labels_with_session_values(&self) -> impl Iterator<Item = (&str, Values)> + '_ {
+        self.secret_placeholders
+            .keys()
+            .map(|name| (name.as_str(), self.session_values(name)))
     }
 
     /// How the tier of a request of `label` is chosen, the Run's own
@@ -532,13 +564,46 @@ fn flatten(prefix: &str, settings: &Map<String, Value>, keys: &mut Vec<(String, 
             format!("{prefix}.{name}")
         };
         match value {
-            // A Page check is one setting's value, read whole.
-            Value::Object(nested) if key != SESSION_PAGE_CHECK.name => {
+            // A Page check and Secret placeholders are each one setting's value, read whole.
+            Value::Object(nested)
+                if key != SESSION_PAGE_CHECK.name && key != SECRETS_PLACEHOLDERS.name =>
+            {
                 flatten(&key, nested, keys);
             }
             leaf => keys.push((key, leaf.clone())),
         }
     }
+}
+
+/// Validates `value` as a Label's `secrets.placeholders` table without ever
+/// quoting a raw value in any error message (ADR 0092).
+fn secret_placeholders_of(name: &str, value: &Value) -> Result<Value, CallError> {
+    let invalid_placeholder = |reason: String| {
+        CallError::new(
+            &SETTING_INVALID,
+            format!(
+                "The Label `{name}` sets `{}` to an invalid binding: {reason}.",
+                named::setting(SECRETS_PLACEHOLDERS.name)
+            ),
+            &SettingInvalidDetails {
+                key: SECRETS_PLACEHOLDERS.name.to_owned(),
+                layer: Some(SettingsLayer::Run),
+                reason,
+                limit: None,
+                fix: None,
+            },
+        )
+    };
+    let Some(table) = value.as_object() else {
+        return Err(invalid_placeholder(
+            "expected a table of placeholder bindings".to_owned(),
+        ));
+    };
+    for (placeholder, binding) in table {
+        BoundPlaceholder::read(binding)
+            .map_err(|reason| invalid_placeholder(format!("`{placeholder}`: {reason}")))?;
+    }
+    Ok(value.clone())
 }
 
 /// The Page check `value` the Label `name` sets, `None` for `null`.

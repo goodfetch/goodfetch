@@ -63,6 +63,7 @@ use goodfetch_engine::{
 };
 use goodfetch_extractor::BuiltIn;
 use goodfetch_extractor::fields::Found;
+use goodfetch_page::HeaderPlaceholders;
 use goodfetch_page::blocks::Block;
 use goodfetch_page::document_request::{DocumentRequest, Unread};
 use goodfetch_page::page_value::{
@@ -118,7 +119,9 @@ use crate::content_types::{Accepts, ContentTypes, is_document, typed};
 use crate::cookies::{Jars, WithJar};
 use crate::discovered_api::Plan;
 use crate::document::{self, Matched, SelectorInvalid, matched};
-use crate::driver::{FetchBounds, Hop, OwnDocument, Transport, fetch_accepting, fetch_start};
+use crate::driver::{
+    FetchBounds, FetchFailure, Fetched, Hop, OwnDocument, Transport, fetch_accepting, fetch_start,
+};
 use crate::expected_page::{self, Verdict};
 use crate::gate::{Admitted, ChainGate, Gate, HandOver, Lease, RobotsTxtFetch};
 use crate::light_browser::LightBrowser;
@@ -1306,11 +1309,16 @@ impl FetchTiers {
             readers: Some(&hand_over.untouched),
         };
         let (serve_transport, deferred_cache) = tier.deferred_transport();
-        let fetched = follow_reading(hop, &tier.following, &gate, on, |hop| {
+        let hook_secrets = bind_hook_secrets(run, hand_over)?;
+        let fetched = follow_reading(hop, &tier.following, &gate, on, |mut hop| {
             let lead = std::mem::replace(&mut first, false);
             let clock = &clock;
             let serve_transport = Arc::clone(&serve_transport);
+            let hook_secrets = hook_secrets.clone();
             async move {
+                if let Some(placeholders) = &hook_secrets {
+                    return fetch_secret_hop(placeholders, tier, &mut hop, clock, own).await;
+                }
                 if lead {
                     tier.redundant
                         .fetch(
@@ -2583,6 +2591,26 @@ impl HandlerPages for FetchTiers {
         }))
     }
 
+    fn session_settings(
+        &self,
+        run: &RunId,
+        _session: &SessionId,
+    ) -> goodfetch_engine::settings::Values {
+        self.handed_over(run)
+            .map(|hand_over| hand_over.label_settings.clone())
+            .unwrap_or_default()
+    }
+
+    fn own_secret_headers(
+        &self,
+        run: &RunId,
+        _session: &SessionId,
+    ) -> BTreeMap<String, goodfetch_protocol::page::request::SecretHeader> {
+        self.handed_over(run)
+            .map(|hand_over| hand_over.secret_headers.clone())
+            .unwrap_or_default()
+    }
+
     fn document(&self, page_id: &PageId) -> Option<Arc<ServedDocument>> {
         lock(&self.served.pages)
             .open
@@ -3300,6 +3328,46 @@ fn forced(settings: &Resolved) -> Option<(FetchTier, SettingsLayer)> {
     let effective = settings.effective(&FETCH_TIER)?;
     let tier = FetchTier::named(effective.value.as_str()?)?;
     Some((tier, effective.layer))
+}
+
+/// Binds `hand_over`'s before-request Hook Secret placeholder headers against
+/// the Run's settings layered under the Label's settings.
+fn bind_hook_secrets(
+    run: &BrowserRun,
+    hand_over: &HandOver,
+) -> Result<Option<Arc<HeaderPlaceholders>>, Unfollowed> {
+    if hand_over.secret_headers.is_empty() {
+        return Ok(None);
+    }
+    let effective = run.identity.settings().map(|settings| {
+        settings
+            .resolved()
+            .beneath(&hand_over.label_settings)
+            .expect("invariant: Label settings were validated at crawl start")
+    });
+    HeaderPlaceholders::bind(
+        (&run.identity, &run.keys),
+        effective.as_ref(),
+        &hand_over.secret_headers,
+    )
+    .map_err(|error| Unfollowed::from(Stop::failed(error)))
+    .map(|bound| bound.map(Arc::new))
+}
+
+/// Checks `placeholders` against `hop`'s URL, resolves and injects the Secret
+/// headers, and fetches the hop bypassing coalescing and the Response cache.
+async fn fetch_secret_hop(
+    placeholders: &HeaderPlaceholders,
+    tier: &HttpTier,
+    hop: &mut Hop,
+    clock: &goodfetch_engine::clock::Clock,
+    own: OwnDocument<'_>,
+) -> Result<Fetched, FetchFailure> {
+    placeholders.admit(hop.url.as_str())?;
+    placeholders
+        .apply_to_headers(hop.url.as_str(), &mut hop.headers)
+        .await?;
+    fetch_accepting(tier.uncached.as_ref(), hop, &tier.bounds, clock, Some(own)).await
 }
 
 /// The first hop of `request`'s fetch.

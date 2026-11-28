@@ -63,9 +63,9 @@ impl On<'_> {
             Err(answer) => return (answer, (None, false)),
         };
         let started = run.identity.clock().now();
-        let hand_over = self.hand_over;
+        let (request, hand_over) = self.effective_request(self.hand_over).await;
         // The navigation's page takes the attempt's value as it opens.
-        let handed_over = tiers.hand_over(Arc::clone(hand_over));
+        let handed_over = tiers.hand_over(Arc::clone(&hand_over));
         let fetching = first.client(tiers, http);
         // Provenance names the tier that sent the first request (#2421).
         let sent_on = fetching.sent_on(FetchTier::Http);
@@ -82,9 +82,9 @@ impl On<'_> {
                     Navigation {
                         run: Arc::clone(run),
                         tiers: tiers.clone(),
-                        hand_over: Arc::clone(hand_over),
+                        hand_over: Arc::clone(&hand_over),
                         pooled: self.in_browser.clone(),
-                        crawl_request: leased.crawl_request.clone(),
+                        crawl_request: request,
                         context: self.context.clone(),
                         second_copies: tiering.second_copies.clone(),
                         domain_key: leased.waiting.key.clone(),
@@ -98,7 +98,7 @@ impl On<'_> {
             // A raced chain a hop ends `skipped` teaches nothing: the
             // navigation may still serve the request.
             let (served, facts) = first
-                .document(tiering, &fetching, &FETCHED, hand_over)
+                .document(tiering, &fetching, &FETCHED, &hand_over)
                 .await
                 .map_err(|unserved| unserved.answer)?;
             let latency = run.identity.clock().now().duration_since(started);

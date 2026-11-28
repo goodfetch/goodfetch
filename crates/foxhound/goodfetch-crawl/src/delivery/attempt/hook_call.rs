@@ -12,19 +12,33 @@
 //! [`ended_in_stage`] runs a request or page stage's chain, the Record
 //! stage's `record_stage`.
 
+use std::collections::BTreeMap;
+
 use goodfetch_engine::client::ClientRequestError;
+use goodfetch_engine::hostile_input;
 use goodfetch_protocol::foxhound::crawl::{CrawlRequest, HANDLER_FAILED, PushedRecord};
 use goodfetch_protocol::foxhound::hook::{
     CRAWL_HOOK_HANDLE, CrawlHookDeclaration, CrawlHookHandled, CrawlHookStage,
 };
 use goodfetch_protocol::hook::{HOOK_FAILED, HookFailedDetails};
+use goodfetch_protocol::page::request::SecretHeader;
 use goodfetch_protocol::run::RunId;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use super::{Answer, On, given_back};
+use super::{Answer, On, failed, given_back};
 use crate::delivery::failure::AttemptFailure;
 use crate::policy::lease_for;
+
+/// Plain headers and Secret placeholder headers accumulated across an
+/// attempt's `before_request` Hooks (ADRs 0092 and 0104): placeholders stay
+/// unresolved until after the last Hook, and no later Hook can read or
+/// overwrite an earlier Hook's secret header.
+#[derive(Clone, Debug, Default)]
+pub(super) struct BeforeRequestChanges {
+    pub(super) headers: BTreeMap<String, String>,
+    pub(super) secret_headers: BTreeMap<String, SecretHeader>,
+}
 
 /// What one call of a Hook sends, borrowed from the attempt: written as
 /// `crawl_hook.handle`'s params are.
@@ -38,6 +52,62 @@ struct Calling<'a> {
     lease_epoch: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     record: Option<&'a PushedRecord>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    secret_headers: &'a BTreeMap<String, SecretHeader>,
+}
+
+/// Runs the attempt's `before_request` Hook chain in declaration order,
+/// accumulating plain `headers` and Secret-placeholder `secret_headers`
+/// without resolving any Secret value (ADRs 0092 and 0104).
+pub(super) async fn before_request(on: &On<'_>) -> Result<BeforeRequestChanges, Answer> {
+    let label = on.leased.crawl_request.label.as_str();
+    let mut request = on.leased.crawl_request.clone();
+    let mut secret_headers: BTreeMap<String, SecretHeader> = BTreeMap::new();
+    for hook in on.hooks.on_request(&CrawlHookStage::BeforeRequest, label) {
+        let handled = call_hook(on, hook, &request, &secret_headers, None).await?;
+        if let Some(returned) = handled.headers {
+            for (name, value) in returned {
+                hostile_input::check_header_value(&name, &name)
+                    .map_err(|invalid| failed(&invalid.error()))?;
+                hostile_input::check_header_value(&name, &value)
+                    .map_err(|invalid| failed(&invalid.error()))?;
+                // A later Hook cannot overwrite a header an earlier Hook
+                // claimed as a Secret placeholder.
+                if secret_headers
+                    .keys()
+                    .any(|existing| existing.eq_ignore_ascii_case(&name))
+                {
+                    continue;
+                }
+                request
+                    .headers
+                    .retain(|existing, _| !existing.eq_ignore_ascii_case(&name));
+                request.headers.insert(name, value);
+            }
+        }
+        if let Some(returned) = handled.secret_headers {
+            for (name, secret_header) in returned {
+                hostile_input::check_header_value(&name, &name)
+                    .map_err(|invalid| failed(&invalid.error()))?;
+                // A later Hook cannot overwrite an earlier Hook's secret
+                // header.
+                if secret_headers
+                    .keys()
+                    .any(|existing| existing.eq_ignore_ascii_case(&name))
+                {
+                    continue;
+                }
+                request
+                    .headers
+                    .retain(|existing, _| !existing.eq_ignore_ascii_case(&name));
+                secret_headers.insert(name, secret_header);
+            }
+        }
+    }
+    Ok(BeforeRequestChanges {
+        headers: request.headers,
+        secret_headers,
+    })
 }
 
 /// The attempt through the Hooks of the request or page stage `stage` its
@@ -46,8 +116,25 @@ struct Calling<'a> {
 /// there, else how the first that did not ended the attempt.
 pub(super) async fn ended_in_stage(on: &On<'_>, stage: &CrawlHookStage) -> Option<Answer> {
     let label = on.leased.crawl_request.label.as_str();
-    for hook in on.hooks.on_request(stage, label) {
-        if let Some(answer) = called(on, hook, None).await {
+    let hooks: Vec<&CrawlHookDeclaration> = on.hooks.on_request(stage, label).collect();
+    if hooks.is_empty() {
+        return None;
+    }
+    let (request, secret_headers) = {
+        let guard = on.before_request.lock().await;
+        match &*guard {
+            Some(changes) => (
+                CrawlRequest {
+                    headers: changes.headers.clone(),
+                    ..on.leased.crawl_request.clone()
+                },
+                changes.secret_headers.clone(),
+            ),
+            None => (on.leased.crawl_request.clone(), BTreeMap::new()),
+        }
+    };
+    for hook in hooks {
+        if let Err(answer) = call_hook(on, hook, &request, &secret_headers, None).await {
             return Some(answer);
         }
     }
@@ -61,16 +148,32 @@ pub(super) async fn called(
     hook: &CrawlHookDeclaration,
     record: Option<&PushedRecord>,
 ) -> Option<Answer> {
+    let empty = BTreeMap::new();
+    call_hook(on, hook, &on.leased.crawl_request, &empty, record)
+        .await
+        .err()
+}
+
+/// Sends one `crawl_hook.handle` call for `hook` with `crawl_request`,
+/// `secret_headers` (placeholders only) and optional `record`.
+async fn call_hook(
+    on: &On<'_>,
+    hook: &CrawlHookDeclaration,
+    crawl_request: &CrawlRequest,
+    secret_headers: &BTreeMap<String, SecretHeader>,
+    record: Option<&PushedRecord>,
+) -> Result<CrawlHookHandled, Answer> {
     let label = on.leased.crawl_request.label.as_str();
     let stage = &hook.stage;
     let calling = Calling {
         run_id: on.run.identity.id(),
         hook: &hook.name,
         stage,
-        crawl_request: &on.leased.crawl_request,
+        crawl_request,
         attempt: on.leased.attempt,
         lease_epoch: on.leased.lease_epoch,
         record,
+        secret_headers,
     };
     let deadline = on.hooks.deadline(label);
     on.lease
@@ -81,7 +184,7 @@ pub(super) async fn called(
         .send::<CrawlHookHandled>(&CRAWL_HOOK_HANDLE, &calling)
         .await
     else {
-        return Some(Answer::ClientGone);
+        return Err(Answer::ClientGone);
     };
     let clock = on.run.identity.clock();
     let raised = |code, message: &str, details: &Map<String, Value>| {
@@ -90,22 +193,22 @@ pub(super) async fn called(
     tokio::select! {
         biased;
         answer = deadline.within(&clock, stage.waited_for(), sent.answer()) => match answer {
-            Ok(Ok(CrawlHookHandled {})) => None,
+            Ok(Ok(handled)) => Ok(handled),
             Ok(Err(ClientRequestError::Failed { code, details, .. })) if given_back(&code, &details) => {
-                Some(Answer::Released)
+                Err(Answer::Released)
             }
             Ok(Err(ClientRequestError::Failed { code, retryable, message, details })) => {
-                Some(raised((code, retryable), &message, &details))
+                Err(raised((code, retryable), &message, &details))
             }
-            Ok(Err(ClientRequestError::Malformed(message))) => Some(raised(
+            Ok(Err(ClientRequestError::Malformed(message))) => Err(raised(
                 (HOOK_FAILED.name.to_owned(), true),
                 &message,
                 &Map::new(),
             )),
-            Ok(Err(_)) => Some(Answer::ClientGone),
+            Ok(Err(_)) => Err(Answer::ClientGone),
             Err(exceeded) => {
                 sent.cancel().await;
-                Some(Answer::failed(AttemptFailure::entered(
+                Err(Answer::failed(AttemptFailure::entered(
                     exceeded.code().to_owned(),
                     exceeded.retryable(),
                     exceeded.message().to_owned(),
@@ -115,7 +218,7 @@ pub(super) async fn called(
         },
         _ = on.lease.ended() => {
             sent.cancel().await;
-            Some(Answer::LeaseEnded)
+            Err(Answer::LeaseEnded)
         }
     }
 }

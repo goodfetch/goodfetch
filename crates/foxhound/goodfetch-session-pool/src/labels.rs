@@ -145,8 +145,25 @@ impl LabelPools {
     }
 }
 
-/// The value at `path` in the nested settings `settings`, if set.
+/// The value at `path` in the nested settings `settings`, if set, accepting
+/// both nested tables (`{ "secrets": { "placeholders": … } }`) and dotted keys
+/// (`{ "secrets.placeholders": … }`).
 fn at<'a>(settings: &'a Map<String, Value>, path: &[&str]) -> Option<&'a Value> {
+    if let Some(found) = at_nested(settings, path) {
+        return Some(found);
+    }
+    let dotted = path.join(".");
+    if let Some(exact) = settings.get(&dotted) {
+        return Some(exact);
+    }
+    let prefix = format!("{dotted}.");
+    settings
+        .iter()
+        .find(|(key, _)| key.starts_with(&prefix))
+        .map(|(_, value)| value)
+}
+
+fn at_nested<'a>(settings: &'a Map<String, Value>, path: &[&str]) -> Option<&'a Value> {
     let (last, parents) = path.split_last()?;
     let mut nested = settings;
     for parent in parents {

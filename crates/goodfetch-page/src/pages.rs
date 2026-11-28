@@ -122,7 +122,7 @@ use crate::page_value::{
     BrowserPages, DiscoveredByClicking, EngineFetch, EngineFetched, FetchedBody, HandlerPages,
     HeldPlace, Opening, OwnFetch, PageValue, PooledSession, ProgramPages, ServedFormatsAhead,
 };
-use crate::placeholders::Placeholders;
+use crate::placeholders::{HeaderPlaceholders, Placeholders};
 use crate::proxy;
 use crate::recovery;
 use crate::sessions::{self, EngineWork, OpenPage, PageEvent, Sessions, interception_run};
@@ -1027,6 +1027,23 @@ impl BrowserPages for Opener {
             if let Some(reader) = page.driver.reader() {
                 reader.expect_own();
             }
+            let own_secret_headers = self.pages.product.own_secret_headers(run_id, &page.session);
+            let own_placeholders = if own_secret_headers.is_empty() {
+                None
+            } else {
+                let (_, own_session) = self.pages.sessions.own_settings(&page.session)?;
+                let effective = page.run.identity.settings().map(|settings| {
+                    settings
+                        .resolved()
+                        .beneath(&own_session)
+                        .expect("invariant: the Session's own settings opened beneath its Run's")
+                });
+                HeaderPlaceholders::bind(
+                    (&page.run.identity, &page.run.keys),
+                    effective.as_ref(),
+                    &own_secret_headers,
+                )?
+            };
             // Dropped before its navigation answered, the page closes.
             let closing = ClosingOnDrop {
                 sessions: self.pages.sessions.clone(),
@@ -1036,7 +1053,7 @@ impl BrowserPages for Opener {
             // Its document is fetched with the crawl request's method and
             // body for as long as the navigation goes on, its request charged
             // at its admission already.
-            let sent = page.owner.interception().send_own(own);
+            let sent = page.owner.interception().send_own(own, own_placeholders);
             if own.bypass_cache {
                 CdpPage::of(&page.driver).set_cache_disabled(true).await?;
             }

@@ -285,6 +285,17 @@ async fn start(
     let pages = code_free::declare(&mut params, &pages, &work, &context).await?;
     let settings = opened_settings(&mut params, &context).await?;
     let label_settings = goodfetch_fetch_tier::LabelSettings::of(&params.labels)?;
+    for (_, own) in label_settings.labels_with_session_values() {
+        let own = if context.surface().acts_for_model() {
+            own.from_model()
+        } else {
+            own
+        };
+        settings
+            .resolved()
+            .beneath(&own)
+            .map_err(|error| goodfetch_engine::run::settings_error(&error, &context))?;
+    }
     servable::check(settings.resolved(), &label_settings)?;
     let fragments = labels::Fragments::of(settings.resolved(), &label_settings);
     let labels = labels::Declared::of(&params.labels, fragments.clone(), settings.resolved())?;

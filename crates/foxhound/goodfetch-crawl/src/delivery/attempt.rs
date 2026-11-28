@@ -632,11 +632,13 @@ pub(super) async fn attempt(
     (in_flight, lessons): (SharedInFlight, &Lessons),
 ) -> Attempt {
     let (document, sent_at) = (Mutex::new(None), Mutex::new(None));
+    let before_request = Mutex::new(None);
     let (moved, refused) = (OnceLock::new(), OnceLock::new());
     let escalated = OnceLock::new();
     let on = On {
         permit: tiering.permit.as_ref(),
         document: &document,
+        before_request: &before_request,
         escalated_to: &escalated,
         sent_at: &sent_at,
         moved: &moved,
@@ -867,6 +869,9 @@ struct On<'a> {
     /// that fetched it met it, which its domain's Politeness reads (the
     /// `backoff_classes` rule).
     document: &'a Mutex<Option<Document>>,
+    /// Plain headers and Secret placeholder headers accumulated by the
+    /// attempt's `before_request` Hooks (ADRs 0092 and 0104).
+    before_request: &'a Mutex<Option<hook_call::BeforeRequestChanges>>,
     /// When its handler request last went out ([`Attempt::handed_at`]).
     sent_at: &'a Mutex<Option<SystemTime>>,
     /// Whether a Challenge met on a tier short of the browser moved the
@@ -972,7 +977,12 @@ impl On<'_> {
     /// ([`On::permitted`]).
     async fn ended_in(&self, stages: &[CrawlHookStage]) -> Option<Answer> {
         for stage in stages {
-            if let Some(ended) = hook_call::ended_in_stage(self, stage).await {
+            if *stage == CrawlHookStage::BeforeRequest {
+                match hook_call::before_request(self).await {
+                    Ok(changes) => *self.before_request.lock().await = Some(changes),
+                    Err(ended) => return Some(ended),
+                }
+            } else if let Some(ended) = hook_call::ended_in_stage(self, stage).await {
                 return Some(ended);
             }
         }
@@ -980,6 +990,30 @@ impl On<'_> {
             return self.permitted().await;
         }
         None
+    }
+
+    /// The crawl request and hand-over with any `before_request` Hook plain
+    /// headers and Secret-placeholder `secret_headers` applied (never
+    /// resolved values).
+    pub(super) async fn effective_request(
+        &self,
+        hand_over: &Arc<HandOver>,
+    ) -> (
+        goodfetch_protocol::foxhound::crawl::CrawlRequest,
+        Arc<HandOver>,
+    ) {
+        let guard = self.before_request.lock().await;
+        let Some(changes) = guard.as_ref() else {
+            return (self.leased.crawl_request.clone(), Arc::clone(hand_over));
+        };
+        let mut request = self.leased.crawl_request.clone();
+        request.headers = changes.headers.clone();
+        let hand_over = if changes.secret_headers.is_empty() {
+            Arc::clone(hand_over)
+        } else {
+            Arc::new(hand_over.with_secret_headers(changes.secret_headers.clone()))
+        };
+        (request, hand_over)
     }
 
     /// The attempt's handler request `params`, once its page-ready Hooks
@@ -1633,11 +1667,12 @@ impl On<'_> {
             paid: false,
         };
         let tiers = &tiering.tiers;
+        let (request, hand_over) = self.effective_request(hand_over).await;
         let fetched = tokio::select! {
             biased;
             document = async {
                 address_check(&run.identity, http, leased).await?;
-                if let Ok(url) = goodfetch_frontier::Url::parse(&leased.crawl_request.url) {
+                if let Ok(url) = goodfetch_frontier::Url::parse(&request.url) {
                     self.site_preferences_judged(Request::CrawlRequest, &url)
                         .await?;
                 }
@@ -1651,16 +1686,16 @@ impl On<'_> {
                         .light(
                             http,
                             &run.browser,
-                            &leased.crawl_request,
+                            &request,
                             choice,
-                            hand_over,
+                            &hand_over,
                             (self.context.engine().home(), &pinned_by),
                         )
                         .await
                         .map_err(Unfollowed::from)
                 } else {
                     tiers
-                        .serve(http, &run.browser, &leased.crawl_request, &requester, choice, hand_over)
+                        .serve(http, &run.browser, &request, &requester, choice, &hand_over)
                         .await
                 };
                 served.map_err(|Unfollowed { stop, redirects }| match stop {
@@ -1798,14 +1833,15 @@ impl On<'_> {
         if let Some(answer) = self.ended_in(&[CrawlHookStage::BeforeNavigation]).await {
             return ended(answer);
         }
+        let (request, base_hand_over) = self.effective_request(self.hand_over).await;
         let hand_over = match capture {
-            Some(capture) => Arc::new(self.hand_over.capturing(capture.clone())),
-            None => Arc::clone(self.hand_over),
+            Some(capture) => Arc::new(base_hand_over.capturing(capture.clone())),
+            None => base_hand_over,
         };
         let handed_over = tiers.hand_over(Arc::clone(&hand_over));
         let opened = tokio::select! {
             biased;
-            opened = tiers.browser(&hand_over, self.in_browser, &leased.crawl_request, self.context) => {
+            opened = tiers.browser(&hand_over, self.in_browser, &request, self.context) => {
                 opened.map_err(|error| failed(&error))
             }
             _ = lease.ended() => Err(Answer::LeaseEnded),

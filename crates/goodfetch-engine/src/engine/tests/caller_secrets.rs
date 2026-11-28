@@ -65,7 +65,7 @@ async fn use_secret(params: Value, context: CallContext) -> Result<Value, CallEr
         .secrets()
         .resolve(&reference, &purpose)
         .await
-        .map_err(|error| crate::run::secret_error(&error))?;
+        .map_err(|error| crate::secrets::secret_error(&error))?;
     Ok(json!({ "text": value.expose_secret() }))
 }
 

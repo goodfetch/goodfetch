@@ -291,6 +291,210 @@
       ],
       "type": "object"
     },
+    "NetFetchBody": {
+      "contentEncoding": "base64",
+      "description": "The bytes of a `net.fetch` body, in Base64 (RFC 4648, with padding).",
+      "type": "string"
+    },
+    "NetFetchHeader": {
+      "description": "One header of a `net.fetch` request or response.",
+      "properties": {
+        "name": {
+          "arrived_in": "0.1",
+          "description": "Its name.",
+          "type": "string"
+        },
+        "value": {
+          "arrived_in": "0.1",
+          "description": "Its value; in a response, a value that is no UTF-8 is read with each\ninvalid sequence replaced.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "value"
+      ],
+      "type": "object"
+    },
+    "NetFetchParams": {
+      "description": "What `net.fetch` asks the engine to send.",
+      "properties": {
+        "body": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NetFetchBody"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The request's body, when it has one."
+        },
+        "call_id": {
+          "$ref": "#/$defs/RequestId",
+          "arrived_in": "0.1",
+          "description": "The id of the engine's call the Plugin is serving."
+        },
+        "headers": {
+          "arrived_in": "0.1",
+          "description": "The request's headers, in order. The engine sets `Host`,\n`Content-Length` and the connection's own headers itself and\nrefuses a request that sets them.",
+          "items": {
+            "$ref": "#/$defs/NetFetchHeader"
+          },
+          "type": "array"
+        },
+        "method": {
+          "arrived_in": "0.1",
+          "description": "The HTTP method, such as `GET`.",
+          "type": "string"
+        },
+        "secrets": {
+          "arrived_in": "0.1",
+          "description": "The Secrets the engine inserts, each by its reference, which the\nPlugin's manifest declares and the operator approved; the engine\ninserts a value only toward a domain the Run binds that reference\nto (ADR 0033), and the Plugin never sees it.",
+          "items": {
+            "$ref": "#/$defs/NetFetchSecret"
+          },
+          "type": "array"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The absolute URL, `http` or `https`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "call_id",
+        "method",
+        "url"
+      ],
+      "type": "object"
+    },
+    "NetFetchResult": {
+      "description": "What the engine answers to `net.fetch`: the response it received, a\nredirect included, never followed.",
+      "properties": {
+        "body": {
+          "$ref": "#/$defs/NetFetchBody",
+          "arrived_in": "0.1",
+          "description": "The response's body, whole."
+        },
+        "headers": {
+          "arrived_in": "0.1",
+          "description": "The response's headers, in order.",
+          "items": {
+            "$ref": "#/$defs/NetFetchHeader"
+          },
+          "type": "array"
+        },
+        "status": {
+          "arrived_in": "0.1",
+          "description": "The response's status code.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "status",
+        "headers",
+        "body"
+      ],
+      "type": "object"
+    },
+    "NetFetchSecret": {
+      "description": "Where the engine inserts one Secret's value in a `net.fetch` request.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "As the value of the header `name`, which the request sets nowhere\nelse.",
+          "properties": {
+            "in": {
+              "const": "header",
+              "type": "string"
+            },
+            "name": {
+              "arrived_in": "0.1",
+              "description": "The header's name.",
+              "type": "string"
+            },
+            "reference": {
+              "arrived_in": "0.1",
+              "description": "The Secret reference, as the manifest declares it.",
+              "type": "string"
+            },
+            "template": {
+              "arrived_in": "0.1",
+              "description": "The text the value goes in, at its one `{}`, such as\n`Bearer {}`; the value alone when absent.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "in",
+            "name",
+            "reference"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "As the query parameter `name`, which the URL holds nowhere else; the\nURL is masked wherever the engine writes it.",
+          "properties": {
+            "in": {
+              "const": "query",
+              "type": "string"
+            },
+            "name": {
+              "arrived_in": "0.1",
+              "description": "The parameter's name.",
+              "type": "string"
+            },
+            "reference": {
+              "arrived_in": "0.1",
+              "description": "The Secret reference, as the manifest declares it.",
+              "type": "string"
+            },
+            "template": {
+              "arrived_in": "0.1",
+              "description": "The text the value goes in, at its one `{}`; the value alone\nwhen absent.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "in",
+            "name",
+            "reference"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "As the form field the operator set for the reference's binding\n(`secrets.placeholders.<name>.form_field`), appended to a body of\n`application/x-www-form-urlencoded` that holds no such field.",
+          "properties": {
+            "in": {
+              "const": "form",
+              "type": "string"
+            },
+            "reference": {
+              "arrived_in": "0.1",
+              "description": "The Secret reference, as the manifest declares it.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "in",
+            "reference"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "NetworkLevel": {
       "description": "What a process Plugin may reach on the network (ADR 0033), derived from\nits kinds rather than chosen: see [`NetworkLevel::allowed_for`].",
       "oneOf": [
@@ -892,6 +1096,38 @@
           "type": "string"
         }
       ]
+    },
+    "UsageReportParams": {
+      "description": "What `usage.report` reports to the engine: the call being served, the\ndeclared unit name, and the raw quantity spent.",
+      "properties": {
+        "call_id": {
+          "$ref": "#/$defs/RequestId",
+          "arrived_in": "0.1",
+          "description": "The id of the engine's call the Plugin is serving."
+        },
+        "quantity": {
+          "arrived_in": "0.1",
+          "description": "The raw quantity of `unit` spent.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unit": {
+          "arrived_in": "0.1",
+          "description": "The spend unit's name, as declared in the manifest's `spend` table.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "call_id",
+        "unit",
+        "quantity"
+      ],
+      "type": "object"
+    },
+    "UsageReportResult": {
+      "description": "What the engine answers to `usage.report`: acknowledgement that the\nreported quantity was recorded for the call.",
+      "type": "object"
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -911,12 +1147,28 @@
   "manifest": {
     "$ref": "#/$defs/PluginManifest"
   },
+  "net_fetch": {
+    "params": {
+      "$ref": "#/$defs/NetFetchParams"
+    },
+    "result": {
+      "$ref": "#/$defs/NetFetchResult"
+    }
+  },
   "ping": {
     "params": {
       "$ref": "#/$defs/PluginPingParams"
     },
     "result": {
       "$ref": "#/$defs/PluginPingResult"
+    }
+  },
+  "usage_report": {
+    "params": {
+      "$ref": "#/$defs/UsageReportParams"
+    },
+    "result": {
+      "$ref": "#/$defs/UsageReportResult"
     }
   }
 }

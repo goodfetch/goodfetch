@@ -47,6 +47,8 @@ impl PolicySpec {
 pub(super) struct LevelSpec {
     pub(super) name: String,
     pub(super) seccomp: Vec<SeccompRule>,
+    #[serde(default)]
+    pub(super) calls_only: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -127,7 +129,10 @@ pub(super) struct PathCase {
 
 /// Reads the workspace's Linux confinement rules from `goodfetch-confinement`.
 pub(super) fn read_workspace_confinement(root: &Path) -> Result<PolicySpec> {
-    let seccomp = read_seccomp_none(&root.join(SECCOMP_SOURCE))?;
+    let seccomp_path = root.join(SECCOMP_SOURCE);
+    let none = read_seccomp_level(&seccomp_path, "NONE")?;
+    let outgoing_ip = read_seccomp_level(&seccomp_path, "OUTGOING_IP")?;
+    let sandbox_baseline = read_seccomp_slice(&seccomp_path, "SANDBOX_BASELINE")?;
     let deny_list = read_linux_deny_list(&root.join(DENY_LIST_SOURCE))?;
     let (signal_rule, file_rules) = read_policy_rules(&root.join(POLICY_SOURCE))?;
     Ok(PolicySpec {
@@ -138,31 +143,54 @@ pub(super) fn read_workspace_confinement(root: &Path) -> Result<PolicySpec> {
             "mount_namespace".to_owned(),
         ],
         signal_rule: Some(signal_rule),
-        levels: vec![LevelSpec {
-            name: "none".to_owned(),
-            seccomp,
-        }],
+        levels: vec![
+            LevelSpec {
+                name: "none".to_owned(),
+                seccomp: none,
+                calls_only: false,
+            },
+            LevelSpec {
+                name: "proxy_tcp".to_owned(),
+                seccomp: outgoing_ip.clone(),
+                calls_only: false,
+            },
+            LevelSpec {
+                name: "direct".to_owned(),
+                seccomp: outgoing_ip,
+                calls_only: false,
+            },
+            LevelSpec {
+                name: "sandbox_baseline".to_owned(),
+                seccomp: sandbox_baseline,
+                calls_only: true,
+            },
+        ],
         deny_list,
         file_rules,
     })
 }
 
-fn read_seccomp_none(path: &Path) -> Result<Vec<SeccompRule>> {
+fn read_seccomp_slice(path: &Path, slice_const: &str) -> Result<Vec<SeccompRule>> {
+    let file = parse(path)?;
+    parse_rule_slice(&file, slice_const, path)
+}
+
+fn read_seccomp_level(path: &Path, extra_const: &str) -> Result<Vec<SeccompRule>> {
     let file = parse(path)?;
     let baseline = parse_rule_slice(&file, "BASELINE", path)?;
     let ioctls = parse_ioctl_slice(&file, path)?;
     let refused = parse_rule_slice(&file, "REFUSED", path)?;
-    let mut none = parse_rule_slice(&file, "NONE", path)?;
-    for rule in &mut none {
+    let mut extra = parse_rule_slice(&file, extra_const, path)?;
+    for rule in &mut extra {
         if rule.name == "socket" {
             rule.socket_families = Some(LINUX_SOCKET_FAMILIES);
         }
     }
-    let mut rules = Vec::with_capacity(baseline.len() + ioctls.len() + refused.len() + none.len());
+    let mut rules = Vec::with_capacity(baseline.len() + ioctls.len() + refused.len() + extra.len());
     rules.extend(baseline);
     rules.extend(ioctls);
     rules.extend(refused);
-    rules.extend(none);
+    rules.extend(extra);
     Ok(rules)
 }
 

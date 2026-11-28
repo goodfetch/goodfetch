@@ -27,7 +27,11 @@ fn main() -> ExitCode {
     }
     #[cfg(target_os = "linux")]
     let status = linux::run();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    let status = macos::run();
+    #[cfg(windows)]
+    let status = windows::run();
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     let status = u8::MAX;
     ExitCode::from(status)
 }
@@ -42,9 +46,10 @@ mod linux {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
+    use goodfetch_confinement::linux::limits::Resource;
     use goodfetch_confinement::linux::number;
     use goodfetch_confinement::linux::probe::{Fault, Probe, Report, Request};
-    use goodfetch_confinement::linux::{confine_self, confine_self_with};
+    use goodfetch_confinement::linux::{apply_sandbox_baseline, confine_self, confine_self_with};
     use goodfetch_confinement::probes::{Access, Arg, Outcome, ProcessArg};
     use goodfetch_confinement::seccomp::Call;
 
@@ -65,7 +70,14 @@ mod linux {
         // The runner's id, read before a PID namespace hides it.
         let parent = i64::from(std::os::unix::process::parent_id());
         let mechanism = match &request.policy {
-            None => None,
+            None => {
+                if request.sandbox_baseline
+                    && let Err(error) = apply_sandbox_baseline()
+                {
+                    return Report::Fault(Fault::from(&error));
+                }
+                None
+            }
             Some(policy) => match request.mechanism.map_or_else(
                 || confine_self(policy),
                 |kind| confine_self_with(policy, kind),
@@ -80,6 +92,8 @@ mod linux {
             (Probe::Mechanism, Some(mechanism)) => Report::Mechanism(mechanism),
             (Probe::KernelAbi, None) => kernel_abi(),
             (Probe::UserNamespace, None) => user_namespace(),
+            (Probe::Raise { resource, to }, _) => raised(resource, to),
+            (Probe::Capabilities, _) => capabilities(),
             (Probe::Mechanism, None) | (Probe::KernelAbi | Probe::UserNamespace, Some(_)) => {
                 Report::Fault(Fault::Request)
             }
@@ -259,9 +273,448 @@ mod linux {
         }
     }
 
+    /// The report of setting `resource`'s soft and hard rlimit to `to`.
+    /// Its own mapping to the rlimit, apart from the launcher's, so that a
+    /// wrong one in either shows.
+    fn raised(resource: Resource, to: u64) -> Report {
+        let number = i64::from(match resource {
+            Resource::Memory => libc::RLIMIT_DATA,
+            Resource::CpuTime => libc::RLIMIT_CPU,
+            Resource::OpenFiles => libc::RLIMIT_NOFILE,
+        });
+        let limit = [to, to];
+        // SAFETY: the kernel reads the limit pair from `limit`, which
+        // outlives the call, and writes nothing, as the old pair's pointer
+        // is null.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_prlimit64,
+                0_i64,
+                number,
+                limit.as_ptr(),
+                std::ptr::null_mut::<u64>(),
+            )
+        };
+        if result == -1 {
+            return last_errno();
+        }
+        Report::Outcome(Outcome::Ok)
+    }
+
+    /// Probes that all effective, permitted and inheritable capabilities are
+    /// zero (via raw `capget`) and `PR_GET_NO_NEW_PRIVS` is 1.
+    fn capabilities() -> Report {
+        const CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+        #[repr(C)]
+        struct CapHeader {
+            version: u32,
+            pid: c_int,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct CapData {
+            effective: u32,
+            permitted: u32,
+            inheritable: u32,
+        }
+        let mut header = CapHeader {
+            version: CAPABILITY_VERSION_3,
+            pid: 0,
+        };
+        let mut data = [CapData::default(); 2];
+        // SAFETY: `header` and `data` match Linux's version-3 `capget` layout
+        // and outlive the syscall; pid 0 queries the calling thread.
+        if unsafe { libc::syscall(libc::SYS_capget, &raw mut header, data.as_mut_ptr()) } == -1 {
+            return last_errno();
+        }
+        let any_cap = data
+            .iter()
+            .any(|word| word.effective != 0 || word.permitted != 0 || word.inheritable != 0);
+        if any_cap {
+            return Report::Outcome(Outcome::Exit(1));
+        }
+        // SAFETY: `prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0)` takes integer arguments only.
+        let nnp = unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) };
+        if nnp == -1 {
+            return last_errno();
+        }
+        if nnp != 1 {
+            return Report::Outcome(Outcome::Exit(2));
+        }
+        Report::Outcome(Outcome::Ok)
+    }
+
     fn last_errno() -> Report {
         std::io::Error::last_os_error()
             .raw_os_error()
             .map_or(Report::Fault(Fault::ErrnoOutOfRange), Report::errno)
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[expect(
+    unsafe_code,
+    reason = "macOS confinement probe invokes raw POSIX syscalls (open, kill, fork) to verify exact Seatbelt errno outcomes"
+)]
+mod macos {
+    use std::ffi::{CString, c_int, c_uint};
+    use std::net::{TcpListener, TcpStream, ToSocketAddrs as _};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::net::UnixStream;
+    use std::path::Path;
+
+    use goodfetch_confinement::macos::probe::{Fault, Probe, Report, Request};
+    use goodfetch_confinement::macos::{Mechanism, SeatbeltOperation, confine_self, is_sandboxed};
+    use goodfetch_confinement::probes::{Access, Errno, Outcome};
+
+    pub(super) fn run() -> u8 {
+        report().status()
+    }
+
+    fn report() -> Report {
+        let Some(text) = std::env::args().nth(1) else {
+            return Report::Fault(Fault::Request);
+        };
+        let Ok(request) = serde_json::from_str::<Request>(&text) else {
+            return Report::Fault(Fault::Request);
+        };
+        let parent = std::os::unix::process::parent_id();
+        let mechanism = match &request.policy {
+            None => None,
+            Some(policy) => match confine_self(policy, request.proxy_port) {
+                Ok(mechanism) => Some(mechanism),
+                Err(error) => return Report::Fault(Fault::from(&error)),
+            },
+        };
+        match (request.probe, mechanism) {
+            (
+                Probe::Operation {
+                    operation,
+                    port,
+                    unix_path,
+                },
+                _,
+            ) => run_operation(operation, port, unix_path.as_deref(), parent),
+            (Probe::Path { access, path }, _) => opened(access, &path),
+            (Probe::Mechanism, Some(Mechanism::Seatbelt)) => {
+                if is_sandboxed(std::process::id()) {
+                    Report::Mechanism(Mechanism::Seatbelt)
+                } else {
+                    Report::Fault(Fault::NotConfined)
+                }
+            }
+            (Probe::Mechanism, None) => Report::Fault(Fault::Request),
+            (Probe::Raise { resource, to }, _) => match resource.set_both(to) {
+                Ok(()) => Report::Outcome(Outcome::Ok),
+                Err(error) => error
+                    .raw_os_error()
+                    .map_or(Report::Fault(Fault::ErrnoOutOfRange), Report::errno),
+            },
+        }
+    }
+
+    fn run_operation(
+        operation: SeatbeltOperation,
+        port: Option<u16>,
+        unix_path: Option<&Path>,
+        parent: u32,
+    ) -> Report {
+        match operation {
+            SeatbeltOperation::NetworkOutboundIp | SeatbeltOperation::NetworkOutboundProxy => {
+                let Some(port) = port else {
+                    return Report::Fault(Fault::Request);
+                };
+                match TcpStream::connect(("127.0.0.1", port)) {
+                    Ok(_) => Report::Outcome(Outcome::Ok),
+                    Err(error) => io_errno(error),
+                }
+            }
+            SeatbeltOperation::NetworkInbound => match TcpListener::bind(("127.0.0.1", 0)) {
+                Ok(listener) => {
+                    let _ = listener.set_nonblocking(true);
+                    Report::Outcome(Outcome::Ok)
+                }
+                Err(error) => io_errno(error),
+            },
+            SeatbeltOperation::NetworkBind => match TcpListener::bind(("127.0.0.1", 0)) {
+                Ok(_) => Report::Outcome(Outcome::Ok),
+                Err(error) => io_errno(error),
+            },
+            SeatbeltOperation::NetworkUnixSocket => {
+                let Some(path) = unix_path else {
+                    return Report::Fault(Fault::Request);
+                };
+                match UnixStream::connect(path) {
+                    Ok(_) => Report::Outcome(Outcome::Ok),
+                    Err(error) => io_errno(error),
+                }
+            }
+            SeatbeltOperation::MachLookupDns => match ("localhost", 80).to_socket_addrs() {
+                Ok(mut addrs) if addrs.next().is_some() => Report::Outcome(Outcome::Ok),
+                Ok(_) => Report::Outcome(Outcome::Errno(Errno::Eperm)),
+                Err(_) => Report::Outcome(Outcome::Errno(Errno::Eperm)),
+            },
+            SeatbeltOperation::ProcessFork => {
+                // SAFETY: single-threaded probe process forks and child exits immediately.
+                let pid = unsafe { libc::fork() };
+                if pid < 0 {
+                    return last_errno();
+                }
+                if pid == 0 {
+                    // SAFETY: child exits immediately without flushing shared buffers.
+                    unsafe { libc::_exit(0) }
+                }
+                // SAFETY: waits for the child just started.
+                if unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) } == -1 {
+                    return last_errno();
+                }
+                Report::Outcome(Outcome::Ok)
+            }
+            SeatbeltOperation::SignalOutside => {
+                let Ok(pid) = c_int::try_from(parent) else {
+                    return Report::Fault(Fault::Request);
+                };
+                // SAFETY: signal 0 checks permission without delivering a signal.
+                if unsafe { libc::kill(pid, 0) } == -1 {
+                    last_errno()
+                } else {
+                    Report::Outcome(Outcome::Ok)
+                }
+            }
+        }
+    }
+
+    fn opened(access: Access, path: &Path) -> Report {
+        let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+            return Report::Fault(Fault::Request);
+        };
+        let flags = match access {
+            Access::Read => libc::O_RDONLY,
+            Access::Write => libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+        } | libc::O_CLOEXEC;
+        let mode: c_uint = 0o600;
+        // SAFETY: `path` is a valid NUL-terminated C string outliving the call.
+        let fd = unsafe { libc::open(path.as_ptr(), flags, mode) };
+        if fd == -1 {
+            return last_errno();
+        }
+        // SAFETY: closes the descriptor just opened.
+        unsafe { libc::close(fd) };
+        Report::Outcome(Outcome::Ok)
+    }
+
+    fn io_errno(error: std::io::Error) -> Report {
+        error
+            .raw_os_error()
+            .map_or(Report::Fault(Fault::ErrnoOutOfRange), Report::errno)
+    }
+
+    fn last_errno() -> Report {
+        std::io::Error::last_os_error()
+            .raw_os_error()
+            .map_or(Report::Fault(Fault::ErrnoOutOfRange), Report::errno)
+    }
+}
+
+#[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "Windows confinement probe invokes Win32 OpenProcess and OpenDesktopW to verify exact AppContainer/desktop access-denied outcomes"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "standalone probe executable tests real OS TCP bind/connect enforcement inside confinement"
+)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "standalone probe executable performs direct synchronous file, process and sleep syscalls inside confinement"
+)]
+mod windows {
+    use std::ffi::OsStr;
+    use std::fs::OpenOptions;
+    use std::net::{TcpListener, TcpStream};
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    use goodfetch_confinement::probes::{Access, Outcome};
+    use goodfetch_confinement::windows::probe::{Fault, Probe, Report, Request};
+    use goodfetch_confinement::windows::{Mechanism, WindowsOperation, is_appcontainer};
+    use windows_sys::Win32::Foundation::{CloseHandle, FALSE};
+    use windows_sys::Win32::System::StationsAndDesktops::{
+        CloseDesktop, DESKTOP_READOBJECTS, OpenDesktopW,
+    };
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE};
+
+    pub(super) fn run() -> u8 {
+        report().status()
+    }
+
+    fn report() -> Report {
+        let Some(text) = std::env::args().nth(1) else {
+            return Report::Fault(Fault::Request);
+        };
+        let Ok(request) = serde_json::from_str::<Request>(&text) else {
+            return Report::Fault(Fault::Request);
+        };
+        match request.probe {
+            Probe::Operation { operation, port } => {
+                run_operation(operation, port, request.parent_pid)
+            }
+            Probe::Path { access, path } => opened(access, &path),
+            Probe::Mechanism => {
+                if is_appcontainer() {
+                    Report::Mechanism(Mechanism::AppContainer)
+                } else {
+                    Report::Fault(Fault::NotConfined)
+                }
+            }
+            Probe::AllocateMemory { bytes } => {
+                let mut chunks: Vec<Vec<u8>> = Vec::new();
+                let mut remaining = bytes;
+                while remaining > 0 {
+                    let step = remaining.min(4 * 1024 * 1024);
+                    let mut buf = Vec::new();
+                    if buf.try_reserve_exact(step).is_err() {
+                        return Report::Outcome(Outcome::Exit(2));
+                    }
+                    buf.resize(step, 0xA5);
+                    std::hint::black_box(&buf);
+                    chunks.push(buf);
+                    remaining -= step;
+                }
+                std::hint::black_box(&chunks);
+                Report::Outcome(Outcome::Ok)
+            }
+            Probe::BurnCpu => {
+                let mut acc = 0_u64;
+                loop {
+                    acc = acc.wrapping_add(1);
+                    std::hint::black_box(acc);
+                }
+            }
+            Probe::SpawnChild => {
+                let Ok(exe) = std::env::current_exe() else {
+                    return Report::Fault(Fault::Request);
+                };
+                match Command::new(exe)
+                    .arg(r#"{"probe":{"kind":"mechanism"}}"#)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                {
+                    Ok(_) => Report::Outcome(Outcome::Ok),
+                    Err(error) => io_report(&error),
+                }
+            }
+            Probe::HoldHandles { dir, count } => {
+                let mut files = Vec::new();
+                for i in 0..count {
+                    let path = dir.join(format!("h-{i}.tmp"));
+                    match OpenOptions::new()
+                        .create(true)
+                        .write(true)
+                        .truncate(true)
+                        .open(&path)
+                    {
+                        Ok(file) => files.push(file),
+                        Err(error) => return io_report(&error),
+                    }
+                }
+                // Hold briefly so the launcher's Job Object handle monitor
+                // observes the count.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                std::hint::black_box(&files);
+                Report::Outcome(Outcome::Ok)
+            }
+        }
+    }
+
+    fn run_operation(
+        operation: WindowsOperation,
+        port: Option<u16>,
+        parent_pid: Option<u32>,
+    ) -> Report {
+        match operation {
+            WindowsOperation::NetworkOutboundIp
+            | WindowsOperation::NetworkOutboundProxy
+            | WindowsOperation::NetworkOutboundConfigured
+            | WindowsOperation::NetworkOutboundPrivate => {
+                let Some(port) = port else {
+                    return Report::Fault(Fault::Request);
+                };
+                match TcpStream::connect(("127.0.0.1", port)) {
+                    Ok(_) => Report::Outcome(Outcome::Ok),
+                    Err(error) => io_report(&error),
+                }
+            }
+            WindowsOperation::NetworkInbound => match TcpListener::bind(("127.0.0.1", 0)) {
+                Ok(listener) => {
+                    let _ = listener.set_nonblocking(true);
+                    Report::Outcome(Outcome::Ok)
+                }
+                Err(error) => io_report(&error),
+            },
+            WindowsOperation::NetworkBind => match TcpListener::bind(("127.0.0.1", 0)) {
+                Ok(_) => Report::Outcome(Outcome::Ok),
+                Err(error) => io_report(&error),
+            },
+            WindowsOperation::DesktopEscape => {
+                let wide: Vec<u16> = OsStr::new("Default")
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                // SAFETY: `wide` is a NUL-terminated UTF-16 string.
+                let desk = unsafe { OpenDesktopW(wide.as_ptr(), 0, FALSE, DESKTOP_READOBJECTS) };
+                if desk.is_null() {
+                    io_report(&std::io::Error::last_os_error())
+                } else {
+                    // SAFETY: closes the desktop handle just opened.
+                    unsafe {
+                        CloseDesktop(desk);
+                    }
+                    Report::Outcome(Outcome::Ok)
+                }
+            }
+            WindowsOperation::ProcessOpenParent => {
+                let Some(pid) = parent_pid else {
+                    return Report::Fault(Fault::Request);
+                };
+                // SAFETY: checks whether we can open the unconfined parent for
+                // termination (Windows equivalent of `kill(parent, 0)`).
+                let handle = unsafe { OpenProcess(PROCESS_TERMINATE, FALSE, pid) };
+                if handle.is_null() {
+                    io_report(&std::io::Error::last_os_error())
+                } else {
+                    // SAFETY: closes the process handle just opened.
+                    unsafe {
+                        CloseHandle(handle);
+                    }
+                    Report::Outcome(Outcome::Ok)
+                }
+            }
+        }
+    }
+
+    fn opened(access: Access, path: &Path) -> Report {
+        let result = match access {
+            Access::Read => OpenOptions::new().read(true).open(path),
+            Access::Write => OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(path),
+        };
+        match result {
+            Ok(_) => Report::Outcome(Outcome::Ok),
+            Err(error) => io_report(&error),
+        }
+    }
+
+    fn io_report(error: &std::io::Error) -> Report {
+        error
+            .raw_os_error()
+            .map_or(Report::Fault(Fault::ErrorOutOfRange), Report::win32_error)
     }
 }

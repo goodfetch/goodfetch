@@ -45,9 +45,11 @@ use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::secret_reference::{Provider, SecretReference};
 use goodfetch_protocol::secrets::placeholders::{BoundPlaceholder, SECRETS_PLACEHOLDERS};
 use goodfetch_protocol::secrets::{
-    KEY_REFERENCE_IN_FILE, KEY_REFERENCE_IN_KEYCHAIN, RUN_STATE_KEY_REFERENCE, SECRETS_RESOLVE,
-    SECRETS_RESOLVE_EACH_USE, SecretFailure, SecretInputRefusedReason, SecretResolved,
-    SecretsResolveParams, TIMEOUT_SECRET,
+    KEY_REFERENCE_IN_FILE, KEY_REFERENCE_IN_KEYCHAIN, RUN_STATE_KEY_REFERENCE,
+    SECRET_DOMAIN_NOT_ALLOWED, SECRET_INPUT_REFUSED, SECRET_UNAVAILABLE, SECRET_UNBOUND,
+    SECRETS_RESOLVE, SECRETS_RESOLVE_EACH_USE, SecretDomainNotAllowedDetails, SecretFailure,
+    SecretInputRefusedDetails, SecretInputRefusedReason, SecretResolved, SecretUnavailableDetails,
+    SecretUnboundDetails, SecretsResolveParams, TIMEOUT_SECRET,
 };
 use goodfetch_protocol::security::SECURITY_REDACTION;
 use goodfetch_protocol::settings::SettingsLayer;
@@ -59,6 +61,7 @@ use subtle::ConstantTimeEq as _;
 pub use keychain::Keychain;
 
 use crate::audit::{AuditError, AuditLog, Origin};
+use crate::call_error::CallError;
 use crate::client::{Client, ClientRequestError};
 use crate::clock::Clock;
 use crate::entropy::Entropy;
@@ -342,6 +345,73 @@ pub enum SecretError {
         #[source]
         source: AuditError,
     },
+}
+
+/// The failure a call answers with for a Secret reference that gave no
+/// value: each names the placeholder and the reference, never a value
+/// (ADR 0092).
+pub fn secret_error(error: &SecretError) -> CallError {
+    let message = error.to_string();
+    match error {
+        SecretError::Unbound { placeholder, bound } => CallError::new(
+            &SECRET_UNBOUND,
+            message,
+            &SecretUnboundDetails {
+                placeholder: placeholder.clone(),
+                bound: bound.clone(),
+            },
+        ),
+        SecretError::Unavailable {
+            placeholder,
+            reference,
+            failure,
+            fix,
+        } => CallError::new(
+            &SECRET_UNAVAILABLE,
+            message,
+            &SecretUnavailableDetails {
+                placeholder: placeholder.clone(),
+                reference: reference.to_string(),
+                provider: reference.provider().as_str().to_owned(),
+                failure: *failure,
+                fix: fix.clone(),
+            },
+        ),
+        SecretError::DomainNotAllowed {
+            placeholder,
+            reference,
+            domain,
+            domains,
+        } => CallError::new(
+            &SECRET_DOMAIN_NOT_ALLOWED,
+            message,
+            &SecretDomainNotAllowedDetails {
+                placeholder: placeholder.clone(),
+                reference: reference.to_string(),
+                domain: domain.clone(),
+                domains: domains.clone(),
+            },
+        ),
+        SecretError::InputRefused {
+            placeholder,
+            reference,
+            domain,
+            reason,
+        } => CallError::new(
+            &SECRET_INPUT_REFUSED,
+            message,
+            &SecretInputRefusedDetails {
+                placeholder: placeholder.clone(),
+                reference: reference.to_string(),
+                domain: domain.clone(),
+                reason: *reason,
+            },
+        ),
+        SecretError::Unrecorded { .. } => {
+            tracing::error!("{error}");
+            CallError::protocol(ProtocolFailure::InternalError, message)
+        }
+    }
 }
 
 /// A provider as the driver holds it.
@@ -729,6 +799,7 @@ impl Secrets {
             mask: self.0.masks.for_run(redaction),
             values: tokio::sync::Mutex::default(),
             each_use,
+            plugin_provider: std::sync::OnceLock::new(),
             caller: std::sync::OnceLock::new(),
         }))
     }
@@ -814,6 +885,9 @@ struct ForRun {
     /// The references resolved again at each use, its
     /// `secrets.resolve_each_use`.
     each_use: BTreeSet<String>,
+    /// The Run's process-Plugin Secret provider (`plugin:<scheme>:<rest>`),
+    /// set once when the Run opens (ADR 0033).
+    plugin_provider: std::sync::OnceLock<Arc<dyn SecretProvider>>,
     /// The Run and the Client of the Connection that opened it, which
     /// alone answers its `caller:` references (ADR 0092); none until it is
     /// opened from one.
@@ -865,6 +939,30 @@ impl RunSecrets {
     /// placeholder, or the setting's key where none names it.
     pub fn mask(&self) -> &Mask {
         &self.0.mask
+    }
+
+    /// Attaches the Run's process-Plugin Secret provider
+    /// (`plugin:<scheme>:<rest>`), set once when the Run opens (ADR 0033).
+    pub(crate) fn set_plugin_provider(&self, provider: Arc<dyn SecretProvider>) {
+        let _ = self.0.plugin_provider.set(provider);
+    }
+
+    /// A view of this Run's Secrets sharing its mask, exception hosts and
+    /// built-in providers, without the process-Plugin Secret provider, used
+    /// when resolving a Secret provider Plugin's own environment so it cannot
+    /// recurse into `plugin:` references.
+    pub(crate) fn without_plugin_provider(&self) -> Self {
+        Self(Arc::new(ForRun {
+            secrets: self.0.secrets.clone(),
+            timeout: self.0.timeout,
+            held: tokio::sync::Mutex::new(Vec::new()),
+            exception_hosts: self.0.exception_hosts.clone(),
+            mask: self.0.mask.clone(),
+            values: tokio::sync::Mutex::default(),
+            each_use: self.0.each_use.clone(),
+            plugin_provider: std::sync::OnceLock::new(),
+            caller: std::sync::OnceLock::new(),
+        }))
     }
 
     /// Makes `client`, of the Connection that opened the Run `run_id`, the
@@ -970,12 +1068,26 @@ impl RunSecrets {
                 .map_err(|fix| unavailable(SecretFailure::ResolverFailed, fix));
         }
         let scheme = reference.provider().as_str();
-        let Some(Implementation(provider)) = self.0.secrets.0.providers.get(&reference.provider())
-        else {
-            return Err(unavailable(
-                SecretFailure::NotConfigured,
-                format!("This engine has no `{scheme}` provider; use another reference."),
-            ));
+        let provider: Arc<dyn SecretProvider> = if reference.provider() == Provider::Plugin {
+            match self.0.plugin_provider.get() {
+                Some(provider) => Arc::clone(provider),
+                None => {
+                    return Err(unavailable(
+                        SecretFailure::NotConfigured,
+                        "No process-Plugin Secret provider is available in this scope; use a built-in provider reference.".to_owned(),
+                    ));
+                }
+            }
+        } else {
+            let Some(Implementation(provider)) =
+                self.0.secrets.0.providers.get(&reference.provider())
+            else {
+                return Err(unavailable(
+                    SecretFailure::NotConfigured,
+                    format!("This engine has no `{scheme}` provider; use another reference."),
+                ));
+            };
+            Arc::clone(provider)
         };
         if let Err(problem) = provider.check_config() {
             return Err(unavailable(SecretFailure::NotConfigured, problem.fix));

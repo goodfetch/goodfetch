@@ -3794,6 +3794,10 @@ reason = "A completed Checkpoint of a Run with `saveAs` and `stream` (ADRs 0102 
 words = ["checkpoint"]
 form = "type"
 
+[[unreached]]
+entries = ["plugin.search", "plugin.list"]
+reason = "Reached through the CLI (`plugin search`, `plugin list`) and raw `connection.call(...)` (issues 919, 928); typed SDK plugin-management helpers are not added yet."
+
 [[member]]
 package = "@goodfetch/collie-client"
 receiver = "Checkpoint"

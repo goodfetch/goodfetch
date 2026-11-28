@@ -170,6 +170,29 @@ const SCHEMA: &[&str] = &[
         sessions TEXT NOT NULL,
         folder TEXT
     ) STRICT",
+    // Each Plugin or SDK handler that ran in the Run, with its form, kind,
+    // origin, digest, network level, confinement state and any confinement
+    // parts the host lacked (ADRs 0016, 0033 and 0104).
+    "CREATE TABLE IF NOT EXISTS run_plugins (
+        name TEXT NOT NULL PRIMARY KEY,
+        form TEXT NOT NULL DEFAULT 'process',
+        kind TEXT,
+        origin TEXT,
+        digest TEXT,
+        network_level TEXT NOT NULL,
+        confinement TEXT NOT NULL DEFAULT 'full',
+        confinement_missing TEXT NOT NULL DEFAULT '[]'
+    ) STRICT",
+    // Each third-party Plugin digest change accepted on a resume via
+    // `--accept-plugin-change` (ADR 0033).
+    "CREATE TABLE IF NOT EXISTS plugin_change_acceptances (
+        run_epoch INTEGER NOT NULL,
+        plugin TEXT NOT NULL,
+        previous_digest TEXT NOT NULL,
+        new_digest TEXT,
+        accepted_at TEXT NOT NULL,
+        PRIMARY KEY (run_epoch, plugin)
+    ) STRICT",
 ];
 
 /// The statement that sets the "unclean" mark of a run file at `off` (ADR

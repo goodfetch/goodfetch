@@ -11,8 +11,10 @@ fn every_key_of_the_schema_names_its_area_first() {
         .flat_map(|entries| entries.settings)
         .filter(|setting| {
             let segments: Vec<&str> = setting.name.split('.').collect();
-            // A map's entries name the next segment, as `sinks.<name>`.
-            let least = if matches!(setting.kind, ValueKind::Map(_)) {
+            // A map's entries name the next segment, as `sinks.<name>`, and
+            // `hooks` is the top-level ordered list of Hook entries (ADRs
+            // 0033, 0088 and 0104).
+            let least = if matches!(setting.kind, ValueKind::Map(_)) || setting.name == "hooks" {
                 1
             } else {
                 2

@@ -3004,6 +3004,14 @@
           "arrived_in": "0.1",
           "description": "The crawl's Run."
         },
+        "secret_headers": {
+          "additionalProperties": {
+            "$ref": "#/$defs/SecretHeader"
+          },
+          "arrived_in": "0.1",
+          "description": "At `before_request`, the headers earlier `before_request` Hooks set\nwhose values hold Secret placeholders (ADRs 0092 and 0104): each\ncarries only its placeholder, never its resolved value.",
+          "type": "object"
+        },
         "stage": {
           "$ref": "#/$defs/CrawlHookStage",
           "arrived_in": "0.1",
@@ -3021,7 +3029,31 @@
       "type": "object"
     },
     "CrawlHookHandled": {
-      "description": "What a Hook answers once it returned: nothing yet, the work going on\nunchanged.",
+      "description": "What a Hook answers once it returned: at `before_request`, optional plain\n`headers` and Secret-placeholder `secret_headers` to attach to the request\n(ADRs 0092 and 0104); at any other stage, empty.",
+      "properties": {
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "arrived_in": "0.1",
+          "description": "Plain headers a `before_request` Hook adds to or sets on the request,\nmatched without regard to case; a header already claimed by an earlier\nHook's `secret_headers` is never overwritten (ADR 0104).",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "secret_headers": {
+          "additionalProperties": {
+            "$ref": "#/$defs/SecretHeader"
+          },
+          "arrived_in": "0.1",
+          "description": "Headers a `before_request` Hook sets whose values hold Secret\nplaceholders (ADRs 0092 and 0104): the engine resolves them after the\nlast `before_request` Hook, checks them against the request's URL at\nevery hop (failing with `secret_domain_not_allowed` on a hop outside\ntheir bound domains so no value reaches another domain), and passes\nonly the placeholder to later Hooks, which cannot read or overwrite an\nearlier Hook's secret header.",
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      },
       "type": "object"
     },
     "CrawlHookStage": {
@@ -37436,7 +37468,7 @@
         "clearable": false,
         "default": {},
         "deprecated": null,
-        "description": "Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret(\"name\")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.",
+        "description": "Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret(\"name\")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.",
         "fixed_for_run": false,
         "name": "secrets.placeholders",
         "product": "collie",
@@ -37447,6 +37479,7 @@
         "scopes": [
           "connection",
           "run",
+          "label",
           "session"
         ],
         "value": {

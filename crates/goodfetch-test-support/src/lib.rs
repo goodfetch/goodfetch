@@ -96,6 +96,7 @@ mod no_console;
 ))]
 mod no_exec;
 mod observation;
+mod oci_registry;
 mod older_engine;
 mod player;
 mod process;
@@ -241,6 +242,7 @@ pub use no_exec::NoExec;
 pub use observation::{
     Epoch, Fault, LOG_FILE, ObservationLog, Operation, REDACTED, Record, Redacted, ValueDigest,
 };
+pub use oci_registry::OciRegistryStandIn;
 pub use older_engine::older_engine;
 pub use player::{
     ATTACHED_ENVIRONMENT, ATTACHED_RECORD, ATTACHED_SCRIPT, Ending, PlayError, play, play_relinking,

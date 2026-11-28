@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Literal, TypeAlias
 
-AuditKind: TypeAlias = Literal["audit_log_anchor", "audit_log_pruned", "certificate_any_used", "certificate_change_accepted", "certificate_exceptions_used", "certificate_pin_forgotten", "certificate_pinned", "consent_domain_allowed", "effect_reconciled", "endpoint_authentication_failed", "endpoint_refusals_folded", "exposed_daemon_set_up", "fingerprint_method_chosen", "lent_page_attached", "operator_policy_written", "personal_data_notice", "politeness_weakened", "pressing_harder_value_set", "private_addresses_allowed", "raw_cdp_attached", "refetch_domain_removed", "run_rolled_back", "secret_reference_used", "security_switch_turned_off", "session_exported", "session_imported", "tls_terminated_upstream", "user_configuration_written", "wall_domain_denied"] | str
+AuditKind: TypeAlias = Literal["audit_log_anchor", "audit_log_pruned", "certificate_any_used", "certificate_change_accepted", "certificate_exceptions_used", "certificate_pin_forgotten", "certificate_pinned", "consent_domain_allowed", "effect_reconciled", "endpoint_authentication_failed", "endpoint_refusals_folded", "exposed_daemon_set_up", "fingerprint_method_chosen", "lent_page_attached", "operator_policy_written", "personal_data_notice", "plugin_approved", "plugin_change_accepted", "plugin_direct_started", "plugin_index_imported", "plugin_permission_used", "plugin_quarantined", "plugin_reduced_confinement", "plugin_removed", "plugin_revoked", "plugin_secret_value_released", "politeness_weakened", "pressing_harder_value_set", "private_addresses_allowed", "raw_cdp_attached", "refetch_domain_removed", "run_rolled_back", "secret_reference_used", "security_switch_turned_off", "session_exported", "session_imported", "tls_terminated_upstream", "user_configuration_written", "wall_domain_denied"] | str
 """A `audit_kind`, a type both Products share (ADR 0095).
 
 Collie's values below; a value this package does not know is kept as
@@ -29,6 +29,16 @@ received (ADR 0079).
 - `lent_page_attached`: A page was lent to the program's own Playwright client (ADR 0089).
 - `operator_policy_written`: A person wrote the Operator policy through `config.policy_write`, with its digest before and after and each key's values before and after.
 - `personal_data_notice`: A Run's schema marked one or more fields as personal (`"x-goodfetch-personal": true`): the advisory personal-data notice was shown once for the Run, naming the fields, without blocking it (ADR 0016).
+- `plugin_approved`: A person approved a Plugin through `plugin.add`, which wrote `plugins.<name>` into the Operator policy: its name, its digest and each permission approved, with what it lets the Plugin do and what the engine cannot check.
+- `plugin_change_accepted`: A caller accepted a changed third-party Plugin digest on resume via `--accept-plugin-change`: the Run, the Plugin, the previous digest and the new digest.
+- `plugin_direct_started`: A Plugin started at network level `direct`: its name, origin (`first_party`, `third_party` or `private`), digest when known, and Run.
+- `plugin_index_imported`: A person imported a fresh signed Plugin index verified offline against the bundled trust root: its freshness version and expiry.
+- `plugin_permission_used`: A Plugin performed an action under an Operator-approved permission (`effects`, `page_script` or `session_credentials`) on a domain: the Plugin, the permission, the domain, the method and the Run.
+- `plugin_quarantined`: A process Plugin crashed three times within 10 minutes of a Run and was quarantined for the rest of the Run: the Plugin, the Run and the crash count.
+- `plugin_reduced_confinement`: A first-party Plugin started under `plugins.<name>.reduced_confinement` on a host that could not provide full confinement: its name, digest when known, network level, the confinement parts that were not confined, and the Run.
+- `plugin_removed`: A person removed an installed Plugin from the Plugin store, its lockfile entry and its Operator policy approvals.
+- `plugin_revoked`: The Plugin index revoked a Plugin's digest or signer: running instances were stopped at once and new starts are refused, recording the Plugin, its digest, the revocation reason and the Run when stopped in flight.
+- `plugin_secret_value_released`: The engine released a Secret reference's value to a Plugin, as the Operator policy's `plugins.<name>.approved.secret_values` allows: the Plugin, the reference and the Run, never the value.
 - `politeness_weakened`: A run set a Politeness or Site-preferences value that presses a site harder than its built-in default, or a `site_preferences.robots_txt_user_agent`, once per run per key, with the key, its value, its built-in default and the layer that set it (ADR 0086).
 - `pressing_harder_value_set`: A run set a value that presses a site harder than its default, with the setting and its value (ADR 0086).
 - `private_addresses_allowed`: A run allowed private addresses through `egress.private_ranges`, with the ranges it listed.
@@ -168,7 +178,7 @@ received (ADR 0079).
 - `storage_low`: The Run met the `low` storage level: the folder, its free space and what was shed.
 """
 
-UsageKind: TypeAlias = Literal["browser_time", "cache_hits", "model_calls", "model_tokens", "page_crashes", "paid_solves", "plugin_calls", "plugin_time", "proxy_bytes", "requests", "sample_echoes"] | str
+UsageKind: TypeAlias = Literal["browser_time", "cache_hits", "model_calls", "model_tokens", "page_crashes", "paid_solves", "plugin_calls", "plugin_stream_bytes", "plugin_stream_time", "plugin_time", "plugin_units", "proxy_bytes", "requests", "sample_echoes"] | str
 """A `usage_kind`, a type both Products share (ADR 0095).
 
 Collie's values below; a value this package does not know is kept as
@@ -181,7 +191,10 @@ received (ADR 0079).
 - `page_crashes`: Crashes of a run: one per renderer that crashed, and one per browser process that crashed, however many pages it held (ADR 0040). A crash racing the page's close does not count.
 - `paid_solves`: Paid solves and their price, by currency (ADR 0035); its Limits carry must understand.
 - `plugin_calls`: Calls a run made into Plugins, of every form, per implementation (ADR 0033).
+- `plugin_stream_bytes`: Opaque bytes a Plugin sent and received over `net.connect` or `proxy_tcp` streams, per destination (ADR 0033).
+- `plugin_stream_time`: Time a Plugin's `net.connect` or `proxy_tcp` streams stayed open, in milliseconds, per destination (ADR 0033).
 - `plugin_time`: The time a run's calls into Plugins took, in milliseconds, per implementation (ADR 0033).
+- `plugin_units`: Raw spend units a Plugin reported outside the engine, and their price by currency (ADR 0033).
 - `proxy_bytes`: Bytes a run sent and received through a proxy, per proxy kind.
 - `requests`: Requests a run sent: a crawl's Crawl requests, and a page's navigations.
 - `sample_echoes`: Texts the sample operation repeated.

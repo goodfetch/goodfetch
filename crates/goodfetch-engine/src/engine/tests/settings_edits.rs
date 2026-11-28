@@ -697,3 +697,110 @@ fn a_settings_write_waits_for_a_write_in_flight_and_both_land(
         "{written}"
     );
 }
+
+/// Writing `plugins.<name>.settings` through `config.policy_write` or
+/// `config.user_write` validates the values against an installed Plugin's
+/// `settings_schema` and refuses invalid values with `setting_invalid` naming
+/// the key without modifying the file (ADR 0033, issue 861).
+///
+/// Covers: operation:config.policy_write, operation:config.user_write, error:setting_invalid
+#[test]
+fn config_writes_validate_installed_plugin_settings_against_schema() {
+    let env = TestEnv::new();
+    let bundle = env.home().join("plugins").join("kettle").join("1.0.0");
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::write(
+        bundle.join("goodfetch-plugin.json"),
+        json!({
+            "manifest_version": "0.1",
+            "name": "kettle",
+            "version": "1.0.0",
+            "kinds": ["extract"],
+            "protocol": { "min": "0.1", "max": "0.1" },
+            "entrypoint": "kettle",
+            "network_level": "none",
+            "settings_schema": {
+                "type": "object",
+                "properties": {
+                    "retries": { "type": "integer", "minimum": 1, "maximum": 5 },
+                    "api_key": { "type": "string", "secret": true },
+                },
+                "additionalProperties": false,
+            },
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (policy_refused, user_refused, user_valid) = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client| async move {
+            opened(&mut client, "kennel", "collie").await;
+            let read = call(&mut client, 1, "config.policy_read", json!({})).await;
+            let policy_refused = call(
+                &mut client,
+                2,
+                "config.policy_write",
+                json!({
+                    "digest": read["result"]["digest"],
+                    "changes": [{
+                        "table": "settings",
+                        "key": "plugins.kettle.settings",
+                        "value": { "retries": 99 },
+                    }],
+                }),
+            )
+            .await;
+            let user_refused = call(
+                &mut client,
+                3,
+                "config.user_write",
+                json!({
+                    "changes": [{
+                        "key": "plugins.kettle.settings",
+                        "value": { "api_key": "plaintext-not-a-secret-ref" },
+                    }],
+                }),
+            )
+            .await;
+            let user_valid = call(
+                &mut client,
+                4,
+                "config.user_write",
+                json!({
+                    "changes": [{
+                        "key": "plugins.kettle.settings",
+                        "value": { "retries": 3, "api_key": "env:KETTLE_KEY" },
+                    }],
+                }),
+            )
+            .await;
+            (policy_refused, user_refused, user_valid)
+        },
+    );
+
+    assert_eq!(
+        policy_refused["error"]["data"]["code"],
+        json!("setting_invalid"),
+        "{policy_refused}"
+    );
+    assert_eq!(
+        policy_refused["error"]["data"]["key"],
+        json!("plugins.kettle.settings.retries"),
+        "{policy_refused}"
+    );
+    assert!(!file(&env, OPERATOR_POLICY_FILE).exists());
+
+    assert_eq!(
+        user_refused["error"]["data"]["code"],
+        json!("setting_invalid"),
+        "{user_refused}"
+    );
+    assert_eq!(
+        user_refused["error"]["data"]["key"],
+        json!("plugins.kettle.settings.api_key"),
+        "{user_refused}"
+    );
+    assert_eq!(user_valid["error"], Value::Null, "{user_valid}");
+}

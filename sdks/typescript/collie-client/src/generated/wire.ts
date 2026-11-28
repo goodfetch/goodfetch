@@ -8,6 +8,7 @@ import type { CollieOperationTypes } from "./operations.ts";
 export type CollieWireType =
   | "AddInitScriptParams"
   | "AppliedLimit"
+  | "Approvals"
   | "ArtifactDownloadFailedDetails"
   | "ArtifactUnavailableOfflineDetails"
   | "AuditExported"
@@ -38,6 +39,7 @@ export type CollieWireType =
   | "ClickParams"
   | "Concurrency"
   | "ConfigExplainParams"
+  | "ConformanceResult"
   | "ConsoleLocation"
   | "ConsoleMessage"
   | "CpuReading"
@@ -66,6 +68,7 @@ export type CollieWireType =
   | "EveryTrigger"
   | "ExplainedSetting"
   | "ExportedAuditEntry"
+  | "ExtractHandlerFailedDetails"
   | "FieldTransform"
   | "FileWriteFailedDetails"
   | "FillParams"
@@ -76,6 +79,9 @@ export type CollieWireType =
   | "HelloResult"
   | "HookFailedDetails"
   | "HumanPause"
+  | "IndexEntry"
+  | "InstalledPluginApprovals"
+  | "InstalledPluginInfo"
   | "KeyValueStoreAttempt"
   | "KeyValueStoreBytes"
   | "KeyValueStoreBytesValue"
@@ -118,7 +124,9 @@ export type CollieWireType =
   | "NotVerifiedDetails"
   | "NothingDone"
   | "NotificationData"
+  | "NotificationHandlerFailedDetails"
   | "NotificationPayload"
+  | "NotificationSendParams"
   | "PageBodyParams"
   | "PageCloseParams"
   | "PageCrashedDetails"
@@ -143,8 +151,25 @@ export type CollieWireType =
   | "PathNotWritableDetails"
   | "PaymentMark"
   | "Period"
+  | "PermissionDiff"
   | "PlanReport"
+  | "PluginAdded"
+  | "PluginAttestationInvalidDetails"
+  | "PluginChangedDetails"
+  | "PluginIndex"
+  | "PluginIndexImportParams"
+  | "PluginIndexImported"
+  | "PluginIndexStaleDetails"
+  | "PluginListResult"
+  | "PluginRemoved"
   | "PluginRun"
+  | "PluginSearchResult"
+  | "PluginSetupParams"
+  | "PluginSetupResult"
+  | "PluginSignerChangedDetails"
+  | "PluginUnitUsage"
+  | "PluginUpdateParams"
+  | "PluginUpdated"
   | "PressParams"
   | "PreviewOccurrence"
   | "PrivateEndpoint"
@@ -160,6 +185,7 @@ export type CollieWireType =
   | "ResponseBodyParams"
   | "ResponseOrigin"
   | "Resync"
+  | "Revocation"
   | "RouteAbortParams"
   | "RouteAlreadyHandledDetails"
   | "RouteFetched"
@@ -221,10 +247,14 @@ export type CollieWireType =
   | "SessionSource"
   | "SetLogLevelParams"
   | "SettingsExplanation"
+  | "SignatureBundle"
+  | "SignedBundle"
   | "SigningKeyCreateParams"
   | "SigningKeyCreated"
   | "SigningKeyDirectory"
   | "SigningKeyDirectoryParams"
+  | "Spend"
+  | "StatedPermission"
   | "StopReason"
   | "StructuredTriggerDescription"
   | "SystemInfo"
@@ -249,13 +279,15 @@ export type CollieWireType =
   | "WaitForUrlParams"
   | "WebError"
   | "WebSocketClosed"
-  | "WebSocketFrame";
+  | "WebSocketFrame"
+  | "WidenedPermission";
 
 /** Where Collie's types, operation params and results and event payloads hold fields the engine names otherwise, and points in time, which a program reads as `Date`s (ADRs 0092 and 0099). */
 export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieEventPayloads & string, CollieWireType> = {
   types: {
     "AddInitScriptParams": { fields: { "page_id": "pageId" } },
     "AppliedLimit": { fields: { "period": ["period", { type: "Period" }], "resets_at": ["resetsAt", "time"], "set_by": "setBy", "usage_kind": "usageKind" } },
+    "Approvals": { fields: { "page_script": "pageScript", "secret_values": "secretValues", "session_credentials": "sessionCredentials" } },
     "ArtifactDownloadFailedDetails": { fields: { "pinned_by": "pinnedBy" } },
     "ArtifactUnavailableOfflineDetails": { fields: { "pinned_by": "pinnedBy" } },
     "AuditExported": { fields: { "entries": ["entries", { items: { type: "ExportedAuditEntry" } }] } },
@@ -286,6 +318,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "ClickParams": { fields: { "locator": ["locator", { type: "Locator" }] } },
     "Concurrency": { fields: { "browser_page": ["browserPage", { type: "KindConcurrency" }], "http": ["http", { type: "KindConcurrency" }], "model_call": ["modelCall", { type: "KindConcurrency" }] } },
     "ConfigExplainParams": { fields: { "missing_project": "missingProject", "run_id": "runId" } },
+    "ConformanceResult": { fields: { "engine_version": "engineVersion" } },
     "ConsoleLocation": { fields: { "column_number": "columnNumber", "line_number": "lineNumber" } },
     "ConsoleMessage": { fields: { "location": ["location", { type: "ConsoleLocation" }], "page_id": "pageId" } },
     "CpuReading": { fields: { "tokio_busy": "tokioBusy" } },
@@ -314,6 +347,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "EveryTrigger": { fields: { "anchor": ["anchor", "time"] } },
     "ExplainedSetting": { fields: { "fixed_for_run": "fixedForRun", "locked_by": "lockedBy", "user_settable": "userSettable", "yields_to": "yieldsTo" } },
     "ExportedAuditEntry": { fields: { "run_id": "runId", "time": ["time", "time"] } },
+    "ExtractHandlerFailedDetails": { fields: { "exception_message": "exceptionMessage", "exception_stack": "exceptionStack", "exception_type": "exceptionType" } },
     "FieldTransform": { fields: { "time_zone": "timeZone" } },
     "FileWriteFailedDetails": { fields: { "os_code": "osCode" } },
     "FillParams": { fields: { "locator": ["locator", { type: "Locator" }] } },
@@ -324,6 +358,9 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "HelloResult": { fields: { "engine_instance": "engineInstance", "max_calls_in_flight": "maxCallsInFlight", "private_endpoint": ["privateEndpoint", { type: "PrivateEndpoint" }], "product_version": "productVersion", "protocol_version": "protocolVersion" } },
     "HookFailedDetails": { fields: { "exception_message": "exceptionMessage", "exception_stack": "exceptionStack", "exception_type": "exceptionType", "wrapped_code": "wrappedCode" } },
     "HumanPause": { fields: { "deadline": ["deadline", "time"], "raised_by": "raisedBy", "since": ["since", "time"] } },
+    "IndexEntry": { fields: { "conformance": ["conformance", { items: { type: "ConformanceResult" } }] } },
+    "InstalledPluginApprovals": { fields: { "approved": ["approved", { type: "Approvals" }] } },
+    "InstalledPluginInfo": { fields: { "approvals": ["approvals", { type: "InstalledPluginApprovals" }], "available_in_product": "availableInProduct", "conformance": ["conformance", { items: { type: "ConformanceResult" } }], "network_level": "networkLevel", "settings_schema": "settingsSchema", "unsupported_kinds": "unsupportedKinds" } },
     "KeyValueStoreAttempt": { fields: { "crawl_request_id": "crawlRequestId", "lease_epoch": "leaseEpoch" } },
     "KeyValueStoreBytes": { fields: { "content_type": "contentType" } },
     "KeyValueStoreBytesValue": { fields: { "bytes": ["bytes", { type: "KeyValueStoreBytes" }] } },
@@ -366,7 +403,9 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "NotVerifiedDetails": { fields: { "reasons": ["reasons", { items: { type: "AxisReason" } }] } },
     "NothingDone": { fields: { "ended_at": ["endedAt", "time"] } },
     "NotificationData": { fields: { "event_id": "eventId", "run_id": "runId", "schedule_id": "scheduleId" } },
+    "NotificationHandlerFailedDetails": { fields: { "event_id": "eventId" } },
     "NotificationPayload": { fields: { "data": ["data", { type: "NotificationData" }], "timestamp": ["timestamp", "time"] } },
+    "NotificationSendParams": { fields: { "event_id": "eventId" } },
     "PageBodyParams": { fields: { "run_id": "runId" } },
     "PageCloseParams": { fields: { "page_id": "pageId", "run_before_unload": "runBeforeUnload" } },
     "PageCrashedDetails": { fields: { "browser_exit": "browserExit" } },
@@ -391,8 +430,25 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "PathNotWritableDetails": { fields: { "os_code": "osCode" } },
     "PaymentMark": { fields: { "payee_domain": "payeeDomain" } },
     "Period": { fields: { "time_zone": "timeZone" } },
+    "PermissionDiff": { fields: { "added": ["added", { items: { type: "StatedPermission" } }], "removed": ["removed", { items: { type: "StatedPermission" } }], "requires_approval": "requiresApproval", "widened": ["widened", { items: { type: "WidenedPermission" } }] } },
     "PlanReport": { fields: { "steps_changed": "stepsChanged" } },
+    "PluginAdded": { fields: { "network_level": "networkLevel", "permissions": ["permissions", { items: { type: "StatedPermission" } }], "spend": ["spend", { values: { type: "Spend" } }] } },
+    "PluginAttestationInvalidDetails": { fields: { "expected_signer": "expectedSigner", "found_signer": "foundSigner" } },
+    "PluginChangedDetails": { fields: { "current_digest": "currentDigest", "recorded_digest": "recordedDigest" } },
+    "PluginIndex": { fields: { "expires_at": "expiresAt", "plugins": ["plugins", { items: { type: "IndexEntry" } }], "revocations": ["revocations", { items: { type: "Revocation" } }], "signed_at": "signedAt" } },
+    "PluginIndexImportParams": { fields: { "bundle": ["bundle", { type: "SignedBundle" }] } },
+    "PluginIndexImported": { fields: { "expires_at": "expiresAt", "signed_at": "signedAt" } },
+    "PluginIndexStaleDetails": { fields: { "expires_at": "expiresAt", "last_seen": "lastSeen" } },
+    "PluginListResult": { fields: { "plugins": ["plugins", { items: { type: "InstalledPluginInfo" } }] } },
+    "PluginRemoved": { fields: { "removed_from_lockfile": "removedFromLockfile", "removed_from_store": "removedFromStore" } },
     "PluginRun": { fields: { "confinement_missing": "confinementMissing", "network_level": "networkLevel" } },
+    "PluginSearchResult": { fields: { "expires_at": "expiresAt", "index_version": "indexVersion", "plugins": ["plugins", { items: { type: "IndexEntry" } }] } },
+    "PluginSetupParams": { fields: { "profile_attestation": "profileAttestation" } },
+    "PluginSetupResult": { fields: { "helper_digest": "helperDigest", "helper_path": "helperPath", "profile_loaded": "profileLoaded", "profile_path": "profilePath", "service_installed": "serviceInstalled", "service_name": "serviceName" } },
+    "PluginSignerChangedDetails": { fields: { "found_signer": "foundSigner", "previous_signer": "previousSigner" } },
+    "PluginUnitUsage": { fields: { "from_plugin": "fromPlugin" } },
+    "PluginUpdateParams": { fields: { "approve_signer_change": "approveSignerChange" } },
+    "PluginUpdated": { fields: { "diff": ["diff", { type: "PermissionDiff" }], "previous_digest": "previousDigest", "previous_signer": "previousSigner", "previous_version": "previousVersion", "signer_changed": "signerChanged" } },
     "PressParams": { fields: { "locator": ["locator", { type: "Locator" }] } },
     "PreviewOccurrence": { fields: { "at": ["at", "time"] } },
     "PrivateEndpoint": { fields: { "token_file": "tokenFile" } },
@@ -408,6 +464,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "ResponseBodyParams": { fields: { "page_id": "pageId", "request_id": "requestId" } },
     "ResponseOrigin": { fields: { "fetched_at": ["fetchedAt", "time"], "recorded_at": ["recordedAt", "time"], "run_id": "runId" } },
     "Resync": { fields: { "needs_you": ["needsYou", { items: { type: "NeedsYouItem" } }], "runs": ["runs", { items: { type: "RunAxes" } }] } },
+    "Revocation": { fields: { "revoked_at": "revokedAt" } },
     "RouteAbortParams": { fields: { "error_code": "errorCode", "route_id": "routeId" } },
     "RouteAlreadyHandledDetails": { fields: { "route_id": "routeId" } },
     "RouteFetched": { fields: { "status_text": "statusText" } },
@@ -446,7 +503,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "RunStorage": { fields: { "free_bytes": "freeBytes" } },
     "RunTrace": { fields: { "run_id": "runId" } },
     "RunTraceResult": { fields: { "trace": ["trace", { type: "RunTrace" }] } },
-    "RunUsage": { fields: { "browser_time": "browserTime", "cache_hits": "cacheHits", "limits": ["limits", { items: { type: "AppliedLimit" } }], "model": ["model", { type: "ModelUsage" }], "model_allowance": ["modelAllowance", { items: { type: "ModelAllowance" } }], "other": ["other", { items: { type: "KindUsage" } }], "paid_fetches": "paidFetches", "paid_solves": "paidSolves", "proxy_bytes": "proxyBytes", "proxy_bytes_by_kind": "proxyBytesByKind", "proxy_price": "proxyPrice" } },
+    "RunUsage": { fields: { "browser_time": "browserTime", "cache_hits": "cacheHits", "limits": ["limits", { items: { type: "AppliedLimit" } }], "model": ["model", { type: "ModelUsage" }], "model_allowance": ["modelAllowance", { items: { type: "ModelAllowance" } }], "other": ["other", { items: { type: "KindUsage" } }], "paid_fetches": "paidFetches", "paid_solves": "paidSolves", "plugin_streams": "pluginStreams", "plugin_units": ["pluginUnits", { items: { type: "PluginUnitUsage" } }], "proxy_bytes": "proxyBytes", "proxy_bytes_by_kind": "proxyBytesByKind", "proxy_price": "proxyPrice" } },
     "ScheduleCapExceededDetails": { fields: { "policy_version": "policyVersion" } },
     "ScheduleCreateParams": { fields: { "definition": ["definition", { type: "ScheduleDefinition" }] } },
     "ScheduleCreated": { fields: { "schedule_id": "scheduleId" } },
@@ -469,10 +526,14 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "SessionSource": { fields: { "chromium_profile": "chromiumProfile" } },
     "SetLogLevelParams": { fields: { "log_level": "logLevel" } },
     "SettingsExplanation": { fields: { "policy_version": "policyVersion", "settings": ["settings", { items: { type: "ExplainedSetting" } }] } },
+    "SignatureBundle": { fields: { "key_id": "keyId" } },
+    "SignedBundle": { fields: { "bundle": ["bundle", { type: "SignatureBundle" }], "payload": ["payload", { type: "PluginIndex" }] } },
     "SigningKeyCreateParams": { fields: { "signing_key": "signingKey" } },
     "SigningKeyCreated": { fields: { "key_id": "keyId", "public_key": "publicKey", "signing_key": "signingKey" } },
     "SigningKeyDirectory": { fields: { "content_type": "contentType", "expires": ["expires", "time"], "key_ids": "keyIds", "signature_input": "signatureInput" } },
     "SigningKeyDirectoryParams": { fields: { "signing_keys": "signingKeys", "valid_for": "validFor" } },
+    "Spend": { fields: { "max_per_call": "maxPerCall" } },
+    "StatedPermission": { fields: { "cannot_check": "cannotCheck" } },
     "StopReason": { union: { tag: "kind", known: ["abort", "pause", "migrate", "timeout", "drain", "limit", "limit_not_understood", "engine_lost", "engine_panicked", "resources"], path: { fields: { "period": ["period", { type: "Period" }], "resets_at": ["resetsAt", "time"], "usage_kind": "usageKind" } } } },
     "StructuredTriggerDescription": { fields: { "anchor": ["anchor", "time"], "day_of_month": "dayOfMonth", "day_of_week": "dayOfWeek", "fixed_time": "fixedTime" } },
     "SystemInfo": { fields: { "concurrency": ["concurrency", { type: "Concurrency" }], "cpu": ["cpu", { type: "CpuReading" }], "last_resort": "lastResort", "memory": ["memory", { type: "MemoryReading" }], "pressure_source": "pressureSource" } },
@@ -498,6 +559,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "WebError": { fields: { "page_id": "pageId" } },
     "WebSocketClosed": { fields: { "page_id": "pageId", "web_socket_id": "webSocketId" } },
     "WebSocketFrame": { fields: { "page_id": "pageId", "web_socket_id": "webSocketId" } },
+    "WidenedPermission": { fields: { "statement": ["statement", { type: "StatedPermission" }] } },
   },
   params: {
     "cache.clear": { type: "CacheClearParams" },
@@ -613,6 +675,8 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "page.wait_for_request": { type: "PageRequest" },
     "page.wait_for_request_finished": { type: "PageExchange" },
     "page.wait_for_response": { type: "PageExchange" },
+    "plugin.list": { type: "PluginListResult" },
+    "plugin.search": { type: "PluginSearchResult" },
     "recipe.start": { type: "RunStarted" },
     "response.body": { type: "BodyHandle" },
     "route.fetch": { type: "RouteFetched" },

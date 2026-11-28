@@ -69,6 +69,7 @@ fn file_formats() -> serde_json::Value {
         stored_format("recipe-manifest", "toml", "default", "RecipeManifest"),
         stored_format("plugin-protocol", "transcript", "lower_minor", "Message"),
         stored_format("plugin-manifest", "json", "default", "PluginManifest"),
+        stored_format("plugin-lockfile", "toml", "default", "PluginLockfile"),
         stored_format("notification-payload", "json", "frozen_major", "NotificationPayload"),
         {
             "name": "warc",
@@ -500,6 +501,14 @@ fn the_bundle_holds_the_plugin_protocols_types_and_the_plugin_manifest() {
             "ping": {
                 "params": reference("PluginPingParams"),
                 "result": reference("PluginPingResult"),
+            },
+            "net_fetch": {
+                "params": reference("NetFetchParams"),
+                "result": reference("NetFetchResult"),
+            },
+            "usage_report": {
+                "params": reference("UsageReportParams"),
+                "result": reference("UsageReportResult"),
             },
             "manifest": reference("PluginManifest"),
         })

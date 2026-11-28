@@ -91,12 +91,30 @@ use goodfetch_engine::runs::Ending;
 use goodfetch_engine::runs::outcome::record_outcome;
 use goodfetch_engine::settings::{Resolved, RunSettings};
 use goodfetch_fetch_tier::{
-    ContentTypes, FetchAdmission, FetchTiers, HandOver, HopChecks, HttpFrom, HttpTier, LocalSource,
-    ReservedSend, RunHandOver, SetTier, TierChoice, UntouchedDemand, UntouchedReaders,
+    ConditionalRevisit, ContentTypes, FetchAdmission, FetchTiers, HandOver, HopChecks, HttpFrom,
+    HttpTier, LocalSource, ReservedSend, RunHandOver, SetTier, TierChoice, UntouchedDemand,
+    UntouchedReaders,
 };
 use goodfetch_frontier::Bounds;
+use goodfetch_frontier::lastmod_trust::TrustThresholds;
+use goodfetch_frontier::revisit::{self, RevisitRow, SiteHintSwitches, SiteHints, VisitResult};
 use goodfetch_protocol::catalog::Setting;
 use goodfetch_protocol::egress::EGRESS_LOCAL_ADDRESSES;
+use goodfetch_protocol::foxhound::continuous::{
+    CRAWL_CONTINUOUS, CRAWL_CONTINUOUS_FORGET_AFTER, CRAWL_CONTINUOUS_MAX_ENTRY_AGE,
+    CRAWL_CONTINUOUS_RETENTION, CRAWL_SITEMAP_LASTMOD_TRUST_MIN_CLAIMS,
+    CRAWL_SITEMAP_LASTMOD_TRUST_MIN_PRECISION, CRAWL_SITEMAP_LASTMOD_TRUST_WINDOW,
+    CRAWL_SITEMAP_NEWS_REVISIT, CRAWL_SITEMAP_READ_LASTMOD, CRAWL_SITEMAP_REVISIT,
+    CRAWL_SYNDICATION_DISCOVER, CRAWL_SYNDICATION_REVISIT, LASTMOD_TRUST_DEFAULT_MIN_CLAIMS,
+    LASTMOD_TRUST_DEFAULT_MIN_PRECISION, LASTMOD_TRUST_DEFAULT_WINDOW, LastmodHint,
+    REVISIT_ADAPTIVE_DEFAULT_RATE_CHANGED, REVISIT_ADAPTIVE_DEFAULT_RATE_UNCHANGED,
+    REVISIT_CHANGE_CHECK, REVISIT_GONE_AFTER, REVISIT_ON_ERROR, REVISIT_ON_UNCHANGED,
+    REVISIT_POLICY, REVISIT_SITE_HINTS_CACHE_CONTROL, REVISIT_SITE_HINTS_CHANGEFREQ,
+    REVISIT_SITE_HINTS_EXPIRES, REVISIT_SITE_HINTS_LASTMOD, REVISIT_SITE_HINTS_PRIORITY,
+    REVISIT_SITE_HINTS_RETRY_AFTER, REVISIT_SITE_HINTS_SY_UPDATE_PERIOD, REVISIT_SITE_HINTS_TTL,
+    RevisitChangeCheck, RevisitOnUnchanged, RevisitPolicy, SITEMAP_NEWS_DEFAULT_INITIAL_MS,
+    SITEMAP_NEWS_DEFAULT_MAX_MS, SITEMAP_NEWS_DEFAULT_MIN_MS,
+};
 use goodfetch_protocol::foxhound::crawl::{
     CLIENT_GONE, CRAWL_CONTENT_TYPES, CRAWL_KEEP_ALIVE, CrawlRequestHandled, HANDLER_LOST,
     LEASE_LOST, TIMEOUT_HANDLER, WORK_ITEM_QUEUED, WORK_ITEM_RETRIED,
@@ -107,21 +125,24 @@ use goodfetch_protocol::foxhound::fetch::{
 };
 use goodfetch_protocol::foxhound::frontier::FRONTIER_LEARNING;
 use goodfetch_protocol::foxhound::hook::CrawlHookDeclaration;
-use goodfetch_protocol::foxhound::outcomes::SkipReason;
+use goodfetch_protocol::foxhound::outcomes::{OutcomeKind, SkipReason};
 use goodfetch_protocol::foxhound::report::{
-    BLOCK_CLASSIFICATION_OFF, LEARNING_OFF, LOCAL_ADDRESS_ROTATED_WITHIN_BLOCK, PROVENANCE_OFF,
-    RECORDS_OFF, TRAP_LINKS_OFF,
+    BLOCK_CLASSIFICATION_OFF, CONTINUOUS_NO_SINK, LASTMOD_GENERATED, LEARNING_OFF,
+    LOCAL_ADDRESS_ROTATED_WITHIN_BLOCK, PROVENANCE_OFF, RECORDS_OFF, REVISIT_BROWSER_SIGNATURE,
+    REVISIT_DOMAIN_BEHIND, TRAP_LINKS_OFF,
 };
 use goodfetch_protocol::foxhound::session_pool::{ESCALATION_PROXY_KINDS, ServingSession};
 use goodfetch_protocol::foxhound::settings::{
     DATASET_RECORDS, FETCH_BLOCK_CLASSIFICATION, PROVENANCE_LOG,
 };
+use goodfetch_protocol::foxhound::sink::SINKS;
 use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::page::SITE_PREFERENCES_REFUSED;
 use goodfetch_protocol::page::proxy::{PROXY_KIND, ProxyKind};
 use goodfetch_protocol::run::{
     EndingError, NothingDone, RUN_STATE_UNAVAILABLE, RunDetails, RunWarning, StopReason,
 };
+use goodfetch_protocol::settings::CLEAN_UP_FOLLOW_LATEST;
 use goodfetch_protocol::settings::page_check::PageCheck;
 use goodfetch_protocol::usage::REQUESTS;
 use goodfetch_session_pool::{
@@ -160,6 +181,7 @@ use failure::{AttemptFailure, RETRY_AFTER_FIX, Why, kept_failure, retried_or_fai
 mod pages;
 mod politeness;
 mod watch;
+mod websub;
 
 use attempt::{
     Answer, Attempt, Escalating, Handling, Lessons, Tiering, TransportSession, effect,
@@ -290,20 +312,20 @@ pub(crate) async fn drive(
         code_free: code_free.map(std::sync::Arc::new),
         hooks,
         asking: arrivals.asking.clone(),
-    };
-    for (setting, code, message) in SWITCHED_OFF {
-        if !settings.resolved().get::<bool>(setting) {
-            warn_switched_off(&run, code, message).await;
-        }
-    }
-    if labels::TrapLinksAvoidance::of(settings.resolved(), &fetching.labels.settings).any_off() {
-        warn_switched_off(
-            &run,
-            TRAP_LINKS_OFF,
-            "`crawl.trap_links.avoid` is off: the Frontier did not judge or filter trap links, so hidden links may have been fetched.",
+        continuous: settings.resolved().get(&CRAWL_CONTINUOUS),
+        run_change_check: RevisitChangeCheck::read(
+            settings.resolved().value(&REVISIT_CHANGE_CHECK),
         )
-        .await;
-    }
+        .unwrap_or_default(),
+        run_on_unchanged: RevisitOnUnchanged::read(
+            settings.resolved().value(&REVISIT_ON_UNCHANGED),
+        )
+        .unwrap_or_default(),
+        run_gone_after: parse_gone_after(settings.resolved()),
+        browser_signature_warned: std::sync::OnceLock::new(),
+        sitemap: std::sync::Arc::new(SitemapReadConfig::of(settings.resolved())),
+    };
+    warn_all_switched_off(&run, settings.resolved(), &fetching.labels.settings).await;
     arrivals
         .invariants
         .prepare((&run.identity, &run.state), &work_items::SITEMAP_READ)
@@ -320,13 +342,13 @@ pub(crate) async fn drive(
     .await;
     let fetching = (&fetching, &handing);
     let choices = choices.sampled_as(sampling(settings.resolved()));
-    deliver(
+    Box::pin(deliver(
         &run,
         &mut servers,
         &mut arrivals,
         (&settings, choices),
         fetching,
-    )
+    ))
     .await;
     crawls.close(run.identity.id()).await;
 }
@@ -427,15 +449,135 @@ struct Read {
     pool: PoolSettings,
     /// The longest wait a response may ask of its domain.
     longest_wait: Option<Duration>,
+    /// Whether this Run is a Continuous crawl (`crawl.continuous.enabled`, ADR 0139).
+    continuous: bool,
+    /// Whether `crawl.continuous.forget_after` is configured so committed
+    /// Continuous pages stamp `visited.last_seen_at` (ADR 0139).
+    forget_after_enabled: bool,
+    /// Whether this Run adopts newly published Clean-up rules versions at
+    /// Safe points (`clean_up.follow_latest`, on in a Continuous crawl and
+    /// off elsewhere, ADRs 0047 and 0139).
+    follow_latest: bool,
+    /// Run-level `revisit.policy` fallback for Labels that set none.
+    run_revisit_policy: RevisitPolicy,
+    /// Run-level `revisit.on_error` fallback in ms for Labels that set none.
+    run_revisit_on_error: u64,
+    /// Run-level `revisit.site_hints.*` fallback switches for Labels that set none.
+    run_site_hints: SiteHintSwitches,
+}
+
+/// Reads `revisit.gone_after` from `resolved`, defaulting to 1.
+fn parse_gone_after(resolved: &Resolved) -> u32 {
+    resolved
+        .value(&REVISIT_GONE_AFTER)
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v >= 1)
+        .unwrap_or(1)
+}
+
+/// Feed-level refresh hint switches (`revisit.site_hints.{ttl,sy_update_period}`).
+#[derive(Clone, Copy)]
+struct FeedHintSwitches {
+    ttl: bool,
+    sy_update_period: bool,
+}
+
+/// Run-level sitemap and syndication date, standing revisit, and hint settings (ADR 0139).
+struct SitemapReadConfig {
+    read_lastmod: bool,
+    changefreq: bool,
+    priority: bool,
+    feed_hints: FeedHintSwitches,
+    lastmod_hint: LastmodHint,
+    lastmod_trust: TrustThresholds,
+    revisit: RevisitPolicy,
+    news_revisit: RevisitPolicy,
+    syndication_revisit: RevisitPolicy,
+    max_entry_age: Option<u64>,
+}
+
+impl SitemapReadConfig {
+    fn of(resolved: &Resolved) -> Self {
+        let lastmod_hint = resolved
+            .value(&REVISIT_SITE_HINTS_LASTMOD)
+            .as_str()
+            .map_or(LastmodHint::Learned, LastmodHint::from_setting);
+        let min_claims = resolved
+            .value(&CRAWL_SITEMAP_LASTMOD_TRUST_MIN_CLAIMS)
+            .as_u64()
+            .unwrap_or(LASTMOD_TRUST_DEFAULT_MIN_CLAIMS);
+        let min_precision = resolved
+            .value(&CRAWL_SITEMAP_LASTMOD_TRUST_MIN_PRECISION)
+            .as_f64()
+            .unwrap_or(LASTMOD_TRUST_DEFAULT_MIN_PRECISION);
+        let window = resolved
+            .value(&CRAWL_SITEMAP_LASTMOD_TRUST_WINDOW)
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(usize::try_from(LASTMOD_TRUST_DEFAULT_WINDOW).unwrap_or(20));
+        Self {
+            read_lastmod: resolved.get(&CRAWL_SITEMAP_READ_LASTMOD),
+            changefreq: resolved.get(&REVISIT_SITE_HINTS_CHANGEFREQ),
+            priority: resolved.get(&REVISIT_SITE_HINTS_PRIORITY),
+            feed_hints: FeedHintSwitches {
+                ttl: resolved.get(&REVISIT_SITE_HINTS_TTL),
+                sy_update_period: resolved.get(&REVISIT_SITE_HINTS_SY_UPDATE_PERIOD),
+            },
+            lastmod_hint,
+            lastmod_trust: TrustThresholds {
+                min_claims,
+                min_precision,
+                window,
+            },
+            revisit: RevisitPolicy::read(resolved.value(&CRAWL_SITEMAP_REVISIT))
+                .unwrap_or_else(|_| RevisitPolicy::default_adaptive()),
+            news_revisit: RevisitPolicy::read(resolved.value(&CRAWL_SITEMAP_NEWS_REVISIT))
+                .unwrap_or(RevisitPolicy::Adaptive {
+                    initial: SITEMAP_NEWS_DEFAULT_INITIAL_MS,
+                    min: SITEMAP_NEWS_DEFAULT_MIN_MS,
+                    max: SITEMAP_NEWS_DEFAULT_MAX_MS,
+                    rate_changed: REVISIT_ADAPTIVE_DEFAULT_RATE_CHANGED,
+                    rate_unchanged: REVISIT_ADAPTIVE_DEFAULT_RATE_UNCHANGED,
+                }),
+            syndication_revisit: RevisitPolicy::read(resolved.value(&CRAWL_SYNDICATION_REVISIT))
+                .unwrap_or_else(|_| RevisitPolicy::default_entry_rate()),
+            max_entry_age: resolved
+                .get::<Option<Duration>>(&CRAWL_CONTINUOUS_MAX_ENTRY_AGE)
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+        }
+    }
 }
 
 impl Read {
     /// What `resolved` gives the loop.
     fn of(resolved: &Resolved) -> Self {
+        let continuous: bool = resolved.get(&CRAWL_CONTINUOUS);
+        let follow_latest = resolved
+            .get::<Option<bool>>(&CLEAN_UP_FOLLOW_LATEST)
+            .unwrap_or(continuous);
         Self {
             policy: CrawlPolicy::of(resolved),
             pool: PoolSettings::of(resolved),
             longest_wait: goodfetch_frontier::longest_wait(resolved),
+            continuous,
+            forget_after_enabled: continuous
+                && resolved
+                    .get::<Option<Duration>>(&CRAWL_CONTINUOUS_FORGET_AFTER)
+                    .is_some(),
+            follow_latest,
+            run_revisit_policy: RevisitPolicy::read(resolved.value(&REVISIT_POLICY))
+                .unwrap_or_else(|_| RevisitPolicy::default_adaptive()),
+            run_revisit_on_error: resolved
+                .value(&REVISIT_ON_ERROR)
+                .as_u64()
+                .filter(|&ms| ms >= 1)
+                .unwrap_or(7_200_000),
+            run_site_hints: SiteHintSwitches {
+                cache_control: resolved.get(&REVISIT_SITE_HINTS_CACHE_CONTROL),
+                expires: resolved.get(&REVISIT_SITE_HINTS_EXPIRES),
+                retry_after: resolved.get(&REVISIT_SITE_HINTS_RETRY_AFTER),
+            },
         }
     }
 }
@@ -467,6 +609,10 @@ async fn idled(
     (run, resolved): (&CrawlRun, &Resolved),
     (admission, state): (&mut Admission, &mut RunState),
     (servers, arrivals, in_flight): (&mut Vec<Serving>, &mut Opened, &SharedInFlight),
+    (maintenance, mut websub): (
+        Option<&ContinuousMaintenance>,
+        Option<&mut websub::WebSubManager>,
+    ),
     (halt, starved): (Option<Halt>, bool),
 ) -> Idled {
     match halt {
@@ -483,18 +629,42 @@ async fn idled(
     let again = |waited| match waited {
         Waited::Ended => Idled::Ended,
         Waited::Stop(reason) => Idled::Again(Some(Halt::Stop(reason))),
+        Waited::SinkFailed(reason) => Idled::Again(Some(Halt::SinkFailed(reason))),
         Waited::Again => Idled::Again(None),
     };
     if !servers.iter_mut().any(Serving::serves) {
         let state = (admission, state);
-        return again(waited(run, state, servers, arrivals, in_flight, false).await);
+        return again(
+            waited(
+                run,
+                state,
+                servers,
+                arrivals,
+                in_flight,
+                websub.as_deref_mut(),
+                (false, None),
+            )
+            .await,
+        );
     }
-    match when_idle(run, admission, state).await {
+    let continuous: bool = resolved.get(&CRAWL_CONTINUOUS);
+    match when_idle(run, admission, state, continuous).await {
         Ok(Idle::Admit) if !starved => Idled::Again(None),
         Ok(Idle::Admit | Idle::Wait) => Idled::Waits,
         Ok(Idle::Done) => {
             let state = (admission, state);
-            again(drained(run, resolved, state, servers, arrivals, in_flight).await)
+            again(
+                drained(
+                    run,
+                    resolved,
+                    state,
+                    servers,
+                    arrivals,
+                    in_flight,
+                    (maintenance, websub),
+                )
+                .await,
+            )
         }
         Err(error) => {
             tracing::error!(%error, run_id = %run.identity.id(), "the crawl's work items could not be read");
@@ -508,7 +678,265 @@ async fn idled(
 /// attempt it starts handing over `handing` with its own part. It owns the
 /// crawl's Run state, which starts from the Session pool the run file
 /// holds and from `choices`, and answers what every other task asks of it
+/// Current wall-clock time of `run` in milliseconds since the Unix epoch.
+fn now_ms_of(run: &CrawlRun) -> u64 {
+    run.identity
+        .point_in_time()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Periodic retention and identity-forgetting state for a Continuous crawl
+/// (ADR 0139).
+struct ContinuousMaintenance {
+    has_sinks: bool,
+    retention: Duration,
+    forget_after_ms: Option<u64>,
+    shortest_ms: u64,
+    sweep_interval_ms: u64,
+    last_sweep_ms: u64,
+}
+
+impl ContinuousMaintenance {
+    fn of(run: &CrawlRun, resolved: &Resolved) -> Option<Self> {
+        let has_sinks = !resolved
+            .value(&SINKS)
+            .as_object()
+            .is_none_or(serde_json::Map::is_empty);
+        let retention: Duration = resolved.get(&CRAWL_CONTINUOUS_RETENTION);
+        let forget_after_ms = resolved
+            .get::<Option<Duration>>(&CRAWL_CONTINUOUS_FORGET_AFTER)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        if !has_sinks && forget_after_ms.is_none() {
+            return None;
+        }
+        let retention_ms = u64::try_from(retention.as_millis()).unwrap_or(u64::MAX);
+        let shortest = match (has_sinks, forget_after_ms) {
+            (true, Some(f)) => retention_ms.min(f),
+            (true, None) => retention_ms,
+            (false, Some(f)) => f,
+            (false, None) => unreachable!(),
+        };
+        let sweep_interval_ms = shortest.clamp(100, 60_000);
+        Some(Self {
+            has_sinks,
+            retention,
+            forget_after_ms,
+            shortest_ms: shortest,
+            sweep_interval_ms,
+            last_sweep_ms: now_ms_of(run),
+        })
+    }
+
+    const fn next_idle_sweep_at_ms(&self) -> u64 {
+        self.last_sweep_ms
+            .saturating_add(if self.shortest_ms < 100 {
+                100
+            } else {
+                self.shortest_ms
+            })
+    }
+
+    async fn prepare(&self, run: &CrawlRun) {
+        if self.forget_after_ms.is_some() {
+            let _ = run
+                .state
+                .write(goodfetch_frontier::ensure_forget_indexes)
+                .await;
+        }
+    }
+
+    async fn maybe_run(&mut self, run: &CrawlRun, state: &mut RunState) {
+        let now = run.identity.point_in_time();
+        let now_ms = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        if now_ms.saturating_sub(self.last_sweep_ms) < self.sweep_interval_ms {
+            return;
+        }
+        self.last_sweep_ms = now_ms;
+        if self.has_sinks
+            && let Some(cutoff) = now.checked_sub(self.retention)
+        {
+            let _ = run
+                .state
+                .write(move |connection| goodfetch_dataset::prune_acknowledged(connection, cutoff))
+                .await;
+        }
+        if let Some(forget_ms) = self.forget_after_ms {
+            forget_stale_identities(run, state, forget_ms).await;
+        }
+    }
+}
+
+/// Stamps unseen visited identities and forgets any not seen within
+/// `forget_after_ms`, evicting them from in-memory caches as well (ADR 0139).
+async fn forget_stale_identities(run: &CrawlRun, state: &mut RunState, forget_after_ms: u64) {
+    let now_ms = now_ms_of(run);
+    let cutoff_ms = now_ms.saturating_sub(forget_after_ms);
+    let Ok(forgotten) = run
+        .state
+        .write(move |connection| {
+            goodfetch_frontier::stamp_unseen_visited(connection, now_ms)?;
+            goodfetch_frontier::forget_stale(connection, cutoff_ms)
+        })
+        .await
+    else {
+        return;
+    };
+    if !forgotten.is_empty() {
+        let (identities, work_items): (Vec<String>, Vec<String>) = forgotten.into_iter().unzip();
+        if let Some(unwritten) = state.stored().frontier().unwritten() {
+            unwritten.forget(&identities);
+        }
+        state.forget_revisits(&work_items);
+    }
+}
+
+/// Starts Continuous-crawl housekeeping: emits `continuous_no_sink` when no
+/// Sink is configured, builds the periodic maintenance state if needed, and
+/// initializes the `WebSub` manager (emitting `websub_listener_unavailable` in
+/// `auto` mode when no public listener address is configured).
+async fn start_continuous(
+    run: &CrawlRun,
+    continuous: bool,
+    resolved: &Resolved,
+    websub_registry: std::sync::Arc<goodfetch_engine::websub::WebSubRegistry>,
+) -> (
+    Option<ContinuousMaintenance>,
+    Option<Box<websub::WebSubManager>>,
+) {
+    if !continuous {
+        return (None, None);
+    }
+    warn_continuous_no_sink(run, resolved).await;
+    let websub = websub::WebSubManager::of(continuous, resolved, websub_registry);
+    if let Some(ws) = &websub {
+        ws.warn_if_auto_without_listener(run).await;
+    }
+    let maintenance = ContinuousMaintenance::of(run, resolved);
+    if let Some(maint) = &maintenance {
+        maint.prepare(run).await;
+    }
+    (maintenance, websub)
+}
+
+/// Emits `continuous_no_sink` once when a Continuous crawl has no Sink configured
+/// (ADR 0139).
+async fn warn_continuous_no_sink(run: &CrawlRun, resolved: &Resolved) {
+    if !resolved
+        .value(&SINKS)
+        .as_object()
+        .is_none_or(serde_json::Map::is_empty)
+    {
+        return;
+    }
+    if let Err(error) = run
+        .warnings
+        .warn_once_deferred(RunWarning {
+            code: CONTINUOUS_NO_SINK.to_owned(),
+            message: "This Continuous crawl has no Sink configured, so committed Records are kept in the run file and it will keep growing until a Sink acknowledges them or the Run ends.".to_owned(),
+            sessions: Vec::new(),
+            folder: None,
+        })
+        .await
+    {
+        tracing::warn!(%error, run_id = %run.identity.id(), "the crawl's continuous_no_sink warning could not be recorded");
+    }
+}
+
+/// Enqueues due revisits (or drops queued revisits after `run.finish()`).
+/// Returns `false` if reading due revisits failed and the Run ended.
+async fn advance_revisits(
+    run: &CrawlRun,
+    read: &Read,
+    stopping: bool,
+    admission: &mut Admission,
+    state: &mut RunState,
+) -> bool {
+    if !read.continuous {
+        return true;
+    }
+    if run.end.is_let_finish() {
+        state.drop_unleased_revisits();
+    } else if !stopping && let Err(error) = enqueue_due_revisits(run, admission, state).await {
+        tracing::error!(%error, run_id = %run.identity.id(), "the crawl's due revisits could not be read");
+        end(run, admission, failed(&run.identity, &error)).await;
+        return false;
+    }
+    true
+}
+
+/// Earliest wakeup instant across Politeness readiness and in-memory revisits.
+fn next_wake_at(
+    run: &CrawlRun,
+    read: &Read,
+    admission: &Admission,
+    state: &RunState,
+    can_lease: bool,
+) -> Option<tokio::time::Instant> {
+    if !can_lease {
+        return None;
+    }
+    let now_instant = run.identity.clock().now();
+    let admission_wake = admission.ready_at(now_instant);
+    let revisit_wake = (read.continuous && !run.end.is_let_finish())
+        .then(|| {
+            state
+                .next_revisit_due_in_memory()
+                .map(|due_ms| due_instant(run, now_instant, due_ms))
+        })
+        .flatten();
+    match (admission_wake, revisit_wake) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Runs the start-of-turn Safe-point Clean-up rules refresh (under
+/// `clean_up.follow_latest`), enqueues due revisits, and leases pending work
+/// items to connected servers. Returns `false` if the Run failed and ended.
+async fn prepare_and_lease(
+    (run, read, run_leases): (&std::sync::Arc<CrawlRun>, &Read, &Leases),
+    (admission, state): (&mut Admission, &mut RunState),
+    (servers, pages): (&mut [Serving], &mut Pages),
+    (fetching, handing): (&Fetching<'_>, &std::sync::Arc<RunHandOver>),
+    (stopping, settling_empty): (bool, bool),
+) -> bool {
+    let at_safe_point = !stopping && pages.idle() && settling_empty && state.undrawn() == 0;
+    if read.follow_latest
+        && at_safe_point
+        && let Some(switched) = run.refresh_clean_up_rules().await
+    {
+        run_leases.set_clean_up_rules(Some(switched.to_version));
+    }
+    if !advance_revisits(run, read, stopping, admission, state).await {
+        return false;
+    }
+    if !stopping
+        && let Err(error) = lease_to_servers(
+            run,
+            run_leases,
+            read.policy,
+            Pooled::of(state, read.pool, (fetching, handing)),
+            admission,
+            servers,
+            pages,
+        )
+        .await
+    {
+        tracing::error!(%error, run_id = %run.identity.id(), "the crawl's work items could not be leased");
+        end(run, admission, failed(&run.identity, &error)).await;
+        return false;
+    }
+    true
+}
+
 /// (ADR 0142).
+#[expect(
+    clippy::too_many_lines,
+    reason = "central select! loop coordinating delivery, politeness, settlements, revisits, and WebSub"
+)]
 async fn deliver(
     run: &std::sync::Arc<CrawlRun>,
     servers: &mut Vec<Serving>,
@@ -538,21 +966,26 @@ async fn deliver(
     // Resolved once, as the Run opened: no turn reads the settings again
     // (ADR 0138).
     let (resolved, read) = (settings.resolved(), Read::of(settings.resolved()));
+    let websub_registry = std::sync::Arc::clone(servers[0].context.engine().websub());
+    let (mut maintenance, mut websub) =
+        start_continuous(run, read.continuous, resolved, websub_registry).await;
     loop {
-        if halt.is_none()
-            && let Err(error) = lease_to_servers(
-                run,
-                &run_leases,
-                read.policy,
-                Pooled::of(&mut state, read.pool, (fetching, handing)),
-                &mut admission,
-                servers,
-                &mut pages,
-            )
-            .await
+        if let Some(maint) = &mut maintenance {
+            maint.maybe_run(run, &mut state).await;
+        }
+        if let Some(ws) = &mut websub {
+            let http = fetching.http.cloned().map(std::sync::Arc::new);
+            ws.renew_expiring(run, http.as_ref(), now_ms_of(run)).await;
+        }
+        if !prepare_and_lease(
+            (run, &read, &run_leases),
+            (&mut admission, &mut state),
+            (servers, &mut pages),
+            (fetching, handing),
+            (halt.is_some(), settling.is_empty()),
+        )
+        .await
         {
-            tracing::error!(%error, run_id = %run.identity.id(), "the crawl's work items could not be leased");
-            end(run, &mut admission, failed(&run.identity, &error)).await;
             return;
         }
         let starved = run.governor.share().waits(WorkKind::Http);
@@ -568,7 +1001,16 @@ async fn deliver(
             }
             let state = (&mut admission, &mut state);
             let serving = (&mut *servers, &mut *arrivals, in_flight);
-            match idled((run, resolved), state, serving, (halt.take(), starved)).await {
+            let continuous = (maintenance.as_ref(), websub.as_deref_mut());
+            match idled(
+                (run, resolved),
+                state,
+                serving,
+                continuous,
+                (halt.take(), starved),
+            )
+            .await
+            {
                 Idled::Ended => return,
                 Idled::Again(reason) => {
                     halt = reason;
@@ -578,13 +1020,16 @@ async fn deliver(
             }
         }
         let free = halt.is_none() && has_room(servers, read.policy);
-        let wake = (free && !starved)
-            .then(|| admission.ready_at(run.identity.clock().now()))
-            .flatten();
+        let wake = wake_with_websub(
+            run,
+            next_wake_at(run, &read, &admission, &state, free && !starved),
+            websub.as_deref(),
+        );
         let shown = (resolved, read.policy);
         let room = [halt.is_some(), free, starved];
         show(run, &mut admission, shown, servers, room, &state, in_flight).await;
         let settles = !settling.is_empty();
+        let has_websub = websub.is_some();
         tokio::select! {
             biased;
             () = run.identity.owner().cancelled() => {
@@ -596,6 +1041,9 @@ async fn deliver(
             }
             reason = run.identity.stopping(), if halt.is_none() => halt = Some(Halt::Stop(reason)),
             reason = run.sink_failed(), if halt.is_none() => halt = Some(Halt::SinkFailed(reason)),
+            Some(event) = next_websub_event(websub.as_deref_mut()), if has_websub => {
+                handle_websub_event(run, &mut state, websub.as_deref_mut(), event).await;
+            }
             Some(server) = arrivals.joined.recv() => {
                 servers.push(Serving::joined(server));
             }
@@ -605,14 +1053,14 @@ async fn deliver(
             () = admission.serve_politeness() => {}
             Some(written) = settling.next(), if settles => {
                 let on = (&mut admission, servers.as_mut_slice());
-                completed(run, on, (&mut state, fetching), written).await;
+                completed(run, on, (&mut state, fetching, websub.as_deref_mut()), written).await;
             }
             moved = taught.taken() => {
                 merged(run, (&mut admission, &mut state), in_flight, moved).await;
             }
             ended = pages.ended() => {
                 let state = (&mut state, fetching);
-                let settlement = settled(run, read, state, servers, ended).await;
+                let settlement = settled(run, read, state, servers, websub.as_deref(), ended).await;
                 settling.push(settlement);
             }
             () = sleep_until(run.identity.clock(), wake), if wake.is_some() => {}
@@ -624,6 +1072,91 @@ async fn deliver(
             // to the page and draws again as an attempt ends (#2178).
             () = run.governor.share().turn(WorkKind::BrowserPage), if undrawn && pages.idle() => {}
             key = next_wake(wakes.as_mut()) => admission.wake(key.as_deref()),
+        }
+    }
+}
+
+fn wake_with_websub(
+    run: &CrawlRun,
+    wake: Option<Instant>,
+    websub: Option<&websub::WebSubManager>,
+) -> Option<Instant> {
+    let Some(renewal_ms) = websub.and_then(websub::WebSubManager::next_renewal_at_ms) else {
+        return wake;
+    };
+    let renewal_wake = due_instant(run, run.identity.clock().now(), renewal_ms);
+    Some(wake.map_or(renewal_wake, |w| w.min(renewal_wake)))
+}
+
+async fn handle_websub_event(
+    run: &CrawlRun,
+    state: &mut RunState,
+    websub: Option<&mut websub::WebSubManager>,
+    event: goodfetch_engine::websub::WebSubEvent,
+) {
+    if let Some(ws) = websub
+        && let Some(work_item) = ws.handle_event(run, event, now_ms_of(run)).await
+    {
+        bring_source_forward_on_push(run, state, &work_item).await;
+    }
+}
+
+async fn next_websub_event(
+    websub: Option<&mut websub::WebSubManager>,
+) -> Option<goodfetch_engine::websub::WebSubEvent> {
+    match websub {
+        Some(ws) => ws.next_event().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn warn_all_switched_off(
+    run: &CrawlRun,
+    resolved: &Resolved,
+    label_settings: &goodfetch_fetch_tier::LabelSettings,
+) {
+    for (setting, code, message) in SWITCHED_OFF {
+        if !resolved.get::<bool>(setting) {
+            warn_switched_off(run, code, message).await;
+        }
+    }
+    if labels::TrapLinksAvoidance::of(resolved, label_settings).any_off() {
+        warn_switched_off(
+            run,
+            TRAP_LINKS_OFF,
+            "`crawl.trap_links.avoid` is off: the Frontier did not judge or filter trap links, so hidden links may have been fetched.",
+        )
+        .await;
+    }
+}
+
+/// Brings a syndication source's next read forward to `now` when a verified
+/// `WebSub` push arrives (never replacing the read, ADR 0139, issue 1880).
+async fn bring_source_forward_on_push(run: &CrawlRun, state: &mut RunState, work_item: &str) {
+    let row = if let Some(row) = state.revisit_row(work_item).cloned() {
+        Some(row)
+    } else {
+        let work_item_id = work_item.to_owned();
+        run.state
+            .read(move |connection| goodfetch_frontier::revisit::get(connection, &work_item_id))
+            .await
+            .ok()
+            .flatten()
+    };
+    let Some(mut row) = row else {
+        return;
+    };
+    let now_ms = now_ms_of(run);
+    if row.next_visit_at.is_none_or(|due| now_ms < due) {
+        row.next_visit_at = Some(now_ms);
+        let row_for_db = row.clone();
+        if run
+            .state
+            .write(move |connection| goodfetch_frontier::revisit::upsert(connection, &row_for_db))
+            .await
+            .is_ok()
+        {
+            state.bring_revisit_forward(row, 0);
         }
     }
 }
@@ -715,9 +1248,20 @@ async fn answered(
             return false;
         }
     };
+    let is_seeding = question.is_seeding();
+    if is_seeding && let Some(forget_ms) = state.stored().frontier().forget_after_ms() {
+        forget_stale_identities(run, state, forget_ms).await;
+    }
     let Some(added) = state.answer(question).await else {
         return false;
     };
+    if is_seeding && state.stored().frontier().forget_after_ms().is_some() {
+        let now_ms = now_ms_of(run);
+        let _ = run
+            .state
+            .write(move |connection| goodfetch_frontier::stamp_unseen_visited(connection, now_ms))
+            .await;
+    }
     for waiting in added {
         admission.enqueue(waiting);
     }
@@ -796,8 +1340,12 @@ pub(crate) async fn resume(
             work_items::recover_leases(connection, &lost, retry_max, resumed_at, recovered)?;
             let fragments = labels::Fragments::read(connection)?;
             let invariants = Invariants::read(connection, fragments.clone())?;
+            invariants.configure_continuous(&resolved);
+            let has_scheduled_revisits = resolved.get::<bool>(&CRAWL_CONTINUOUS)
+                && goodfetch_frontier::revisit::earliest_due(connection)?.is_some();
             Ok((
                 work_items::left(connection)?,
+                has_scheduled_revisits,
                 labels::read(connection)?,
                 fragments,
                 tier_choice::read(connection)?,
@@ -810,7 +1358,14 @@ pub(crate) async fn resume(
         })
         .await;
     let left = left.map(
-        |(left, declared, fragments, choices, (code_free, datasets, invariants))| {
+        |(
+            left,
+            has_scheduled_revisits,
+            declared,
+            fragments,
+            choices,
+            (code_free, datasets, invariants),
+        )| {
             let labels = labels::Declared::of(&declared, fragments, settings.resolved())
                 .unwrap_or_else(|error| {
                     tracing::warn!(%error, run_id = %run.identity.id(), "the resumed crawl's Labels no longer read; its requests take the Run's tier and pool");
@@ -820,7 +1375,11 @@ pub(crate) async fn resume(
                 settings.resolved(),
                 &labels.settings,
             ));
-            (left, (labels, choices, (code_free, datasets, invariants)))
+            (
+                left,
+                has_scheduled_revisits,
+                (labels, choices, (code_free, datasets, invariants)),
+            )
         },
     );
     let (labels, choices, (code_free, datasets, invariants)) = match left {
@@ -829,25 +1388,25 @@ pub(crate) async fn resume(
             run.end(failed(&run.identity, &error)).await;
             return;
         }
-        Ok((0, labels)) => {
+        Ok((0, false, labels)) => {
             if let Err(error) = run.warnings.nothing_done(NothingDone::NothingPending).await {
                 tracing::warn!(%error, run_id = %run.identity.id(), "the resumed crawl's `nothingDone` was not kept");
             }
             labels
         }
-        Ok((_, labels)) => labels,
+        Ok((_, _, labels)) => labels,
     };
     let egress = resumed_domain_policy(settings.resolved(), run.identity.id());
     let opened = crawls.open(&run, egress, invariants, datasets).await;
     let code_free = CodeFree::of(code_free, &crawls, &tiers, &run.identity);
-    drive(
+    Box::pin(drive(
         run,
         context,
         opened,
         crawls,
         settings,
         (tiers, labels, choices, (code_free, hooks)),
-    )
+    ))
     .await;
 }
 
@@ -888,6 +1447,18 @@ struct Fetching<'a> {
     /// the crawl's Run state through, for the Session it runs again in
     /// (#2416).
     asking: Asking,
+    /// Whether this Run is a Continuous crawl (`crawl.continuous`, ADR 0139).
+    continuous: bool,
+    /// Run-level `revisit.change_check` fallback for Labels that set none.
+    run_change_check: RevisitChangeCheck,
+    /// Run-level `revisit.on_unchanged` fallback for Labels that set none.
+    run_on_unchanged: RevisitOnUnchanged,
+    /// Run-level `revisit.gone_after` fallback for Labels that set none.
+    run_gone_after: u32,
+    /// Whether the Run has already emitted [`REVISIT_BROWSER_SIGNATURE`] once.
+    browser_signature_warned: std::sync::OnceLock<()>,
+    /// Sitemap date, standing revisit, and hint settings (ADR 0139).
+    sitemap: std::sync::Arc<SitemapReadConfig>,
 }
 
 /// The readers of the untouched page a Run's documents are read by (ADR
@@ -908,21 +1479,41 @@ impl Untouched {
         let work = run.identity.metrics().counted_work();
         goodfetch_fetch_tier::compile_served_call_selectors(work);
         let demands = code_free.map(CodeFree::untouched).unwrap_or_default();
+        let (continuous, run_change_check, discover_feeds) = run.identity.settings().map_or(
+            (false, RevisitChangeCheck::default(), false),
+            |settings| {
+                let resolved = settings.resolved();
+                let continuous: bool = resolved.get(&CRAWL_CONTINUOUS);
+                let discover_feeds = resolved
+                    .get::<Option<bool>>(&CRAWL_SYNDICATION_DISCOVER)
+                    .unwrap_or(continuous);
+                (
+                    continuous,
+                    RevisitChangeCheck::read(resolved.value(&REVISIT_CHANGE_CHECK))
+                        .unwrap_or_default(),
+                    discover_feeds,
+                )
+            },
+        );
+        let learns = attempt::learns(&run.identity);
         let demand =
-            |(links, fields): &code_free::Demand, page_check: Option<PageCheck>| UntouchedDemand {
-                links: links.clone(),
-                fields: fields.clone(),
-                page_check,
-                signs: attempt::learns(&run.identity),
-                // A program's handler reads its pages: each keeps its untouched
-                // tree for the handler's calls (spec #1577's #1918).
-                keeps: code_free.is_none(),
-                // A code-free crawl's formats are read ahead in each document's
-                // hand-off to the CPU pool (issue 2189).
-                formats: code_free.map(CodeFree::formats).unwrap_or_default(),
+            |(links, fields): &code_free::Demand, page_check: Option<PageCheck>, signs: bool| {
+                UntouchedDemand {
+                    links: links.clone(),
+                    fields: fields.clone(),
+                    page_check,
+                    signs,
+                    // A program's handler reads its pages: each keeps its untouched
+                    // tree for the handler's calls (spec #1577's #1918).
+                    keeps: code_free.is_none(),
+                    // A code-free crawl's formats are read ahead in each document's
+                    // hand-off to the CPU pool (issue 2189).
+                    formats: code_free.map(CodeFree::formats).unwrap_or_default(),
+                    discover_feeds,
+                }
             };
-        let readers = |own, page_check| {
-            std::sync::Arc::new(UntouchedReaders::of(demand(own, page_check), work))
+        let readers = |own, page_check, signs| {
+            std::sync::Arc::new(UntouchedReaders::of(demand(own, page_check, signs), work))
         };
         let run_check = attempt::run_page_check(&run.identity);
         let checks: BTreeMap<&str, &PageCheck> = labels.settings.page_checks().collect();
@@ -930,6 +1521,12 @@ impl Untouched {
             .keys()
             .copied()
             .chain(demands.labels.keys().map(String::as_str))
+            .chain(
+                labels
+                    .settings
+                    .revisit_change_checks()
+                    .map(|(label, _)| label),
+            )
             .collect();
         Self {
             labels: own
@@ -940,10 +1537,18 @@ impl Untouched {
                         .map(|&check| check.clone())
                         .or_else(|| run_check.clone());
                     let own = demands.labels.get(label).unwrap_or(&demands.run);
-                    (label.to_owned(), readers(own, check))
+                    let label_change_check = labels
+                        .settings
+                        .revisit_change_check(label, run_change_check);
+                    let signs = learns || (continuous && label_change_check.uses_signature());
+                    (label.to_owned(), readers(own, check, signs))
                 })
                 .collect(),
-            run: readers(&demands.run, run_check),
+            run: readers(
+                &demands.run,
+                run_check,
+                learns || (continuous && run_change_check.uses_signature()),
+            ),
         }
     }
 
@@ -979,6 +1584,7 @@ impl Fetching<'_> {
             ReservedSend,
         ),
         site_files: Option<&HttpTier>,
+        conditional_revisit: Option<ConditionalRevisit>,
     ) -> std::sync::Arc<HandOver> {
         let label = leased.crawl_request.label.as_str();
         std::sync::Arc::new(HandOver {
@@ -1002,6 +1608,7 @@ impl Fetching<'_> {
             untouched: std::sync::Arc::clone(self.untouched.of_label(label)),
             capture: None,
             site_files: site_files.map(HttpTier::robots_txt_fetch),
+            conditional_revisit,
             label_settings: self.labels.settings.session_values(label),
             secret_headers: BTreeMap::new(),
         })
@@ -1228,33 +1835,26 @@ async fn lease_to_servers(
                 (transport, site_files),
                 (&copies, pooled.settings, admission.permits_after_hooks()),
             );
-            let admission = FetchAdmission::holding(
-                permits
-                    .pop()
-                    .expect("invariant: one admission per work item admitted"),
-            );
+            let (tiering, conditional_revisit) =
+                plan_revisit_for_lease(run, fetching, pooled.state, &leased, tiering).await;
+            let permit = permits
+                .pop()
+                .expect("invariant: one admission per work item admitted");
+            let admission = FetchAdmission::holding(permit);
             let watch = Watch::new(run.identity.metrics());
             let hand_over = fetching.hand_over(
                 (run, pooled.handing),
                 (&leased, &lease, &watch),
                 (copies, admission.clone(), reserved_send),
                 reader.as_ref(),
+                conditional_revisit,
             );
-            let fetches = tiering.tier().or(leased.sitemap.then_some(FetchTier::Http));
+            let fetches = tiering
+                .tier()
+                .or(leased.is_source().then_some(FetchTier::Http));
             pooled.fetching.in_flight.lock().await.began(
                 run,
-                InFlightRequest {
-                    request_id: leased.crawl_request.id.clone(),
-                    url: leased.crawl_request.url.clone(),
-                    phase: if fetches.is_some() {
-                        InFlightPhase::Fetching
-                    } else {
-                        InFlightPhase::Handling
-                    },
-                    tier: fetches.map(|tier| tier.as_str().to_owned()),
-                    attempt: leased.attempt,
-                    started_at: run.identity.point_in_time(),
-                },
+                in_flight_request(&leased, fetches, run.identity.point_in_time()),
             );
             pages.start(Box::new(Start {
                 server: (place, server.context.clone()),
@@ -1276,14 +1876,112 @@ async fn lease_to_servers(
     Ok(())
 }
 
+fn in_flight_request(
+    leased: &Leased,
+    fetches: Option<FetchTier>,
+    started_at: SystemTime,
+) -> InFlightRequest {
+    InFlightRequest {
+        request_id: leased.crawl_request.id.clone(),
+        url: leased.crawl_request.url.clone(),
+        phase: if fetches.is_some() {
+            InFlightPhase::Fetching
+        } else {
+            InFlightPhase::Handling
+        },
+        tier: fetches.map(|tier| tier.as_str().to_owned()),
+        attempt: leased.attempt,
+        started_at,
+    }
+}
+
+/// Builds the Continuous crawl [`attempt::RevisitPlan`] and optional
+/// [`ConditionalRevisit`] validators for a leased work item, emitting
+/// [`REVISIT_BROWSER_SIGNATURE`] once when a browser-tier URL falls back to
+/// `signature` (ADR 0139).
+async fn plan_revisit_for_lease(
+    run: &std::sync::Arc<CrawlRun>,
+    fetching: &Fetching<'_>,
+    state: &RunState,
+    leased: &Leased,
+    tiering: Tiering,
+) -> (Tiering, Option<ConditionalRevisit>) {
+    if !fetching.continuous || leased.is_source() {
+        return (tiering, None);
+    }
+    let label = leased.crawl_request.label.as_str();
+    let configured_check = fetching
+        .labels
+        .settings
+        .revisit_change_check(label, fetching.run_change_check);
+    let on_unchanged = fetching
+        .labels
+        .settings
+        .revisit_on_unchanged(label, fetching.run_on_unchanged);
+    let gone_after = fetching
+        .labels
+        .settings
+        .revisit_gone_after(label, fetching.run_gone_after);
+    let prev_row = leased
+        .revisit_row
+        .as_ref()
+        .or_else(|| state.revisit_row(&leased.crawl_request.id));
+    let was_browser = prev_row
+        .and_then(|row| row.last_tier.as_deref())
+        .is_some_and(|tier| tier == "browser" || tier == "light_browser");
+    let effective_check = if was_browser {
+        RevisitChangeCheck::Signature
+    } else {
+        configured_check
+    };
+    if leased.is_revisit_attempt()
+        && was_browser
+        && configured_check != RevisitChangeCheck::Signature
+        && fetching.browser_signature_warned.set(()).is_ok()
+    {
+        warn_switched_off(
+            run,
+            REVISIT_BROWSER_SIGNATURE,
+            "A URL last served by a browser tier uses `signature` on revisit, whatever `revisit.change_check` says (ADR 0139).",
+        )
+        .await;
+    }
+    let conditional = if leased.is_revisit_attempt()
+        && effective_check.uses_conditional()
+        && on_unchanged == RevisitOnUnchanged::Skip
+    {
+        prev_row.and_then(|row| {
+            (row.etag.is_some() || row.last_modified.is_some()).then(|| ConditionalRevisit {
+                etag: row.etag.clone(),
+                last_modified: row.last_modified.clone(),
+            })
+        })
+    } else {
+        None
+    };
+    (
+        tiering.revisiting(attempt::RevisitPlan {
+            continuous: true,
+            change_check: effective_check,
+            on_unchanged,
+            gone_after,
+            previous_consecutive_gone: prev_row.map_or(0, |row| row.consecutive_gone),
+            previous_signature: prev_row.and_then(|row| row.signature.clone()),
+        }),
+        conditional,
+    )
+}
+
 /// What a crawl with nothing to deliver now does next.
 enum Waited {
     /// It ended the Run, or the Run stopped at once.
     Ended,
     /// The Run is asked to stop at its next safe point.
     Stop(StopReason),
-    /// `run.finish` let it finish, a Connection joined to serve it, or a
-    /// seed was added: look for work once more.
+    /// A Sink failed under `crawl.on_sink_failure: stop` while idle.
+    SinkFailed(String),
+    /// `run.finish` let it finish, a Connection joined to serve it, a `WebSub`
+    /// event arrived, or a seed was added: look for work once more.
     Again,
 }
 
@@ -1311,8 +2009,13 @@ async fn drained(
     servers: &mut Vec<Serving>,
     arrivals: &mut Opened,
     in_flight: &SharedInFlight,
+    (maintenance, websub): (
+        Option<&ContinuousMaintenance>,
+        Option<&mut websub::WebSubManager>,
+    ),
 ) -> Waited {
-    let keeps_alive: bool = resolved.get(&CRAWL_KEEP_ALIVE);
+    let continuous: bool = resolved.get(&CRAWL_CONTINUOUS);
+    let keeps_alive = resolved.get::<bool>(&CRAWL_KEEP_ALIVE) || continuous;
     let counted = state.counted();
     if keeps_alive && !run.end.is_let_finish() {
         if !counted.is_empty()
@@ -1326,61 +2029,101 @@ async fn drained(
         if let Err(error) = state.seal().await {
             tracing::warn!(%error, run_id = %run.identity.id(), "the open batch was not sealed");
         }
-    } else {
-        let lost = AttemptFailure::outcome_not_written("its attempt ended and left it leased");
-        let unwritten = Failure {
-            code: lost.code,
-            message: lost.message,
-            details: lost.details,
-        };
-        let retry_max = CrawlPolicy::of(resolved).retry_max;
-        let ended_at = run.identity.point_in_time();
-        // Its answer promises nothing outside (#2117): the Run's end, which
-        // follows it, syncs, and so does a later call's refusal, as its own
-        // write commits after the close.
-        let closed = state
-            .stored()
-            .close_if_drained(counted, (unwritten, retry_max), ended_at)
-            .await;
-        let ending = match closed {
-            Ok((short, changed)) => {
-                state.changed(changed);
-                show_counted(run, state, in_flight, []).await;
-                match short {
-                    Some(reasons) => Ending::Finished(reasons),
-                    // A work item it gave back is pending in a batch the
-                    // next reads must see (ADR 0142), and memory missed it.
-                    None => match state.spill().seal().await {
-                        Ok(()) => return Waited::Again,
-                        Err(error) => failed(&run.identity, &error),
-                    },
+        let next_due = if continuous {
+            match state.next_revisit_due_at().await {
+                Ok(Some(due_ms)) => {
+                    let now_ms = wall_ms(&run.identity);
+                    if due_ms <= now_ms {
+                        return Waited::Again;
+                    }
+                    let wall = std::time::UNIX_EPOCH + Duration::from_millis(due_ms);
+                    let instant = due_instant(run, run.identity.clock().now(), due_ms);
+                    Some((wall, instant))
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    tracing::error!(%error, run_id = %run.identity.id(), "the crawl's revisit schedule could not be read");
+                    end(run, admission, failed(&run.identity, &error)).await;
+                    return Waited::Ended;
                 }
             }
-            Err(error) => {
-                tracing::error!(%error, run_id = %run.identity.id(), "the crawl's work items could not be read");
-                failed(&run.identity, &error)
-            }
+        } else {
+            None
         };
-        end(run, admission, ending).await;
-        return Waited::Ended;
+        let mut wake_at =
+            wake_with_websub(run, next_due.map(|(_, instant)| instant), websub.as_deref());
+        if let Some(maint) = maintenance {
+            let sweep_wake = due_instant(
+                run,
+                run.identity.clock().now(),
+                maint.next_idle_sweep_at_ms(),
+            );
+            wake_at = Some(wake_at.map_or(sweep_wake, |w| w.min(sweep_wake)));
+        }
+        progress::show_waits(
+            run,
+            &[],
+            resolved,
+            run.identity.clock().now(),
+            Room::None,
+            &[],
+            in_flight,
+        )
+        .await;
+        progress::show_idle(run, true, next_due.map(|(wall, _)| wall));
+        return waited(
+            run,
+            (admission, state),
+            servers,
+            arrivals,
+            in_flight,
+            websub,
+            (true, wake_at),
+        )
+        .await;
     }
-    progress::show_waits(
-        run,
-        &[],
-        resolved,
-        run.identity.clock().now(),
-        Room::None,
-        &[],
-        in_flight,
-    )
-    .await;
-    progress::show_idle(run, true);
-    waited(run, (admission, state), servers, arrivals, in_flight, true).await
+    let lost = AttemptFailure::outcome_not_written("its attempt ended and left it leased");
+    let unwritten = Failure {
+        code: lost.code,
+        message: lost.message,
+        details: lost.details,
+    };
+    let retry_max = CrawlPolicy::of(resolved).retry_max;
+    let ended_at = run.identity.point_in_time();
+    // Its answer promises nothing outside (#2117): the Run's end, which
+    // follows it, syncs, and so does a later call's refusal, as its own
+    // write commits after the close.
+    let closed = state
+        .stored()
+        .close_if_drained(counted, (unwritten, retry_max), ended_at)
+        .await;
+    let ending = match closed {
+        Ok((short, changed)) => {
+            state.changed(changed);
+            show_counted(run, state, in_flight, []).await;
+            match short {
+                Some(reasons) => Ending::Finished(reasons),
+                // A work item it gave back is pending in a batch the
+                // next reads must see (ADR 0142), and memory missed it.
+                None => match state.spill().seal().await {
+                    Ok(()) => return Waited::Again,
+                    Err(error) => failed(&run.identity, &error),
+                },
+            }
+        }
+        Err(error) => {
+            tracing::error!(%error, run_id = %run.identity.id(), "the crawl's work items could not be read");
+            failed(&run.identity, &error)
+        }
+    };
+    end(run, admission, ending).await;
+    Waited::Ended
 }
 
 /// Waits, with nothing to deliver now, until the Run stops at once, is
 /// asked to stop at its next safe point, a Connection joins to serve it, a
-/// seed is added or failures are re-admitted or, `until_finish`,
+/// seed is added or failures are re-admitted, a Continuous crawl's next
+/// revisit becomes due (`wake_at`), or, `until_finish`,
 /// `run.finish` lets it finish; meanwhile it answers what other tasks ask
 /// of the crawl's Run state, `state`, serves what they send its
 /// admission's Politeness, and shows what a write it waited
@@ -1392,8 +2135,10 @@ async fn waited(
     servers: &mut Vec<Serving>,
     arrivals: &mut Opened,
     in_flight: &SharedInFlight,
-    until_finish: bool,
+    mut websub: Option<&mut websub::WebSubManager>,
+    (until_finish, wake_at): (bool, Option<Instant>),
 ) -> Waited {
+    let has_websub = websub.is_some();
     loop {
         tokio::select! {
             biased;
@@ -1403,7 +2148,13 @@ async fn waited(
                 return Waited::Ended;
             }
             reason = run.identity.stopping() => return Waited::Stop(reason),
+            reason = run.sink_failed() => return Waited::SinkFailed(reason),
+            Some(event) = next_websub_event(websub.as_deref_mut()), if has_websub => {
+                handle_websub_event(run, state, websub.as_deref_mut(), event).await;
+                return Waited::Again;
+            }
             () = run.end.let_finish(), if until_finish => return Waited::Again,
+            () = sleep_until(run.identity.clock(), wake_at), if wake_at.is_some() => return Waited::Again,
             Some(server) = arrivals.joined.recv() => {
                 servers.push(Serving::joined(server));
                 return Waited::Again;
@@ -1437,6 +2188,7 @@ async fn when_idle(
     run: &CrawlRun,
     admission: &mut Admission,
     state: &mut RunState,
+    continuous: bool,
 ) -> Result<Idle, StateError> {
     if admission.ready_at(run.identity.clock().now()).is_some() {
         return Ok(Idle::Wait);
@@ -1445,6 +2197,9 @@ async fn when_idle(
         state.spill();
     }
     fill(state, admission, None).await?;
+    if continuous && !run.end.is_let_finish() {
+        enqueue_due_revisits(run, admission, state).await?;
+    }
     if admission.ready_at(run.identity.clock().now()).is_some() {
         return Ok(Idle::Admit);
     }
@@ -1453,6 +2208,60 @@ async fn when_idle(
     } else {
         Idle::Done
     })
+}
+
+/// Converts a wall-clock due timestamp `due_ms` (ms since Unix epoch) into a
+/// monotonic [`Instant`] relative to `now_instant` and `run`'s wall clock.
+fn due_instant(run: &CrawlRun, now_instant: Instant, due_ms: u64) -> Instant {
+    let now_ms = wall_ms(&run.identity);
+    now_instant + Duration::from_millis(due_ms.saturating_sub(now_ms))
+}
+
+/// Pulls any due Continuous crawl revisits at `run`'s current wall clock and
+/// enqueues them into `admission`'s per-domain queues.
+async fn enqueue_due_revisits(
+    run: &CrawlRun,
+    admission: &mut Admission,
+    state: &mut RunState,
+) -> Result<(), StateError> {
+    let due = state
+        .due_revisits(None, wall_ms(&run.identity), revisit::DUE_WINDOW_LIMIT)
+        .await?;
+    for waiting in due {
+        admission.enqueue(waiting);
+    }
+    Ok(())
+}
+
+/// Emits [`REVISIT_DOMAIN_BEHIND`] once per domain that has due revisits
+/// waiting while Politeness holds its requests (ADR 0086, ADR 0139).
+async fn warn_domains_behind(
+    run: &CrawlRun,
+    admission: &mut Admission,
+    state: &mut RunState,
+    now: Instant,
+) {
+    let queued = admission.queued(now, HELD_DOMAINS);
+    for group in queued {
+        if group.held.is_none() {
+            continue;
+        }
+        for (domain, _) in group.sample {
+            if state.has_queued_revisit_for(&domain) && state.mark_revisit_domain_behind(&domain) {
+                let warning = RunWarning {
+                    code: REVISIT_DOMAIN_BEHIND.to_owned(),
+                    message: format!(
+                        "Domain `{domain}` fell behind its revisit schedule because Politeness limits hold its requests (ADR 0086, ADR 0139)."
+                    ),
+                    sessions: Vec::new(),
+                    folder: None,
+                };
+                if let Err(error) = run.warnings.warn(warning).await {
+                    tracing::warn!(%error, run_id = %run.identity.id(), domain, "the warning of a domain falling behind its revisit schedule was not kept");
+                }
+            }
+        }
+    }
 }
 
 /// What settling one ended attempt keeps of it once its Session is scored,
@@ -1499,6 +2308,7 @@ async fn settled(
     read: Read,
     (state, fetching): (&mut RunState, &Fetching<'_>),
     servers: &mut [Serving],
+    websub: Option<&websub::WebSubManager>,
     ended: Vec<Attempt>,
 ) -> Settlement {
     let (attempts, settlings, scores) = scored(run, read, &mut *state, servers, ended);
@@ -1512,6 +2322,7 @@ async fn settled(
             .await;
     }
     let mut queued = Vec::with_capacity(attempts.len());
+    let now_ms = wall_ms(&run.identity);
     for ((attempt, settling), scored) in attempts.into_iter().zip(&settlings).zip(scores) {
         let held = settling.held.is_some();
         let on = (run, state.stored());
@@ -1523,12 +2334,426 @@ async fn settled(
                 .settings
                 .retries_handler_failed(&attempt.leased.crawl_request.label),
         );
-        queued.push(queue_outcome(on, policy, held, attempt, scored).await);
+        let revisit_row = planned_revisit(run, read, state, fetching, &attempt, now_ms);
+        let claim_judgement =
+            planned_claim_judgement(read, fetching, &attempt, revisit_row.as_ref());
+        let source_options =
+            source_read_options(run, read, state, fetching, websub, &attempt, now_ms);
+        queued.push(
+            queue_outcome(
+                on,
+                policy,
+                held,
+                read.forget_after_enabled,
+                attempt,
+                (scored, revisit_row, claim_judgement, source_options),
+            )
+            .await,
+        );
     }
     let stored = state.stored().clone();
     Box::pin(async move {
         let finished = join_all(queued.into_iter().map(|queued| queued.finished(&stored))).await;
         (settlings, finished)
+    })
+}
+
+/// Builds [`attempt_outcome::SourceReadOptions`] for a sitemap or syndication
+/// attempt (ADR 0139).
+fn source_read_options(
+    run: &CrawlRun,
+    read: Read,
+    state: &RunState,
+    fetching: &Fetching<'_>,
+    websub: Option<&websub::WebSubManager>,
+    attempt: &Attempt,
+    now_ms: u64,
+) -> Option<attempt_outcome::SourceReadOptions> {
+    if !matches!(attempt.answer, Answer::SourceRead(_)) {
+        return None;
+    }
+    let previous = if read.continuous {
+        state
+            .revisit_row(&attempt.leased.crawl_request.id)
+            .or(attempt.leased.revisit_row.as_ref())
+            .cloned()
+    } else {
+        None
+    };
+    let cfg = &fetching.sitemap;
+    let max_entry_age = read
+        .continuous
+        .then_some(cfg.max_entry_age)
+        .flatten()
+        .map(|age| (now_ms, age));
+    let sitemap = goodfetch_frontier::sitemap::ReadOptions {
+        read_lastmod: cfg.read_lastmod,
+        max_entry_age,
+        previous_fetched_at: previous.as_ref().and_then(|row| row.last_fetched_at),
+    };
+    let hints = work_items::SitemapHintPolicy {
+        labels: std::sync::Arc::new(fetching.labels.settings.clone()),
+        run_changefreq: cfg.changefreq,
+        run_priority: cfg.priority,
+    };
+    let revisit = read.continuous.then(|| attempt_outcome::SourceRevisitPlan {
+        sitemap_policy: cfg.revisit,
+        news_policy: cfg.news_revisit,
+        syndication_policy: cfg.syndication_revisit,
+        site_hints: read.run_site_hints,
+        use_ttl: cfg.feed_hints.ttl,
+        use_sy_update_period: cfg.feed_hints.sy_update_period,
+        now_ms,
+        url: attempt.leased.crawl_request.url.clone(),
+        domain_key: attempt.leased.waiting.key.clone(),
+        previous,
+        let_finish: run.end.is_let_finish(),
+        lastmod: Some(std::sync::Arc::new(attempt_outcome::LastmodClaimConfig {
+            labels: std::sync::Arc::clone(&hints.labels),
+            run_policy: read.run_revisit_policy,
+            run_hint: cfg.lastmod_hint,
+        })),
+        websub_poll_factor: websub
+            .and_then(|ws| ws.poll_factor_for(&attempt.leased.crawl_request.url, now_ms)),
+    });
+    Some(attempt_outcome::SourceReadOptions {
+        sitemap,
+        hints,
+        revisit,
+    })
+}
+
+/// Computes site-hint floor timestamps from response headers in `meta` under
+/// the Label's (or Run's) `revisit.site_hints.*` switches (ADR 0139).
+fn site_hints_for(
+    read: Read,
+    fetching: &Fetching<'_>,
+    label: &str,
+    meta: Option<&attempt::RevisitMeta>,
+    initial_interval_ms: Option<u64>,
+    now_ms: u64,
+) -> SiteHints {
+    let mut hints = match meta {
+        Some(meta) => {
+            let (cache_control, expires, retry_after) =
+                fetching.labels.settings.revisit_site_hints(
+                    label,
+                    (
+                        read.run_site_hints.cache_control,
+                        read.run_site_hints.expires,
+                        read.run_site_hints.retry_after,
+                    ),
+                );
+            SiteHints::from_headers(
+                meta.cache_control.as_deref(),
+                meta.expires.as_deref(),
+                meta.retry_after.as_deref(),
+                meta.date.as_deref(),
+                SiteHintSwitches {
+                    cache_control,
+                    expires,
+                    retry_after,
+                },
+                now_ms,
+            )
+        }
+        None => SiteHints::default(),
+    };
+    hints.initial_interval_ms = initial_interval_ms;
+    hints
+}
+
+/// Preserves prior revisit metadata while updating schedule and gone streak
+/// for a revisit that ended `gone` or `failed` (ADR 0139).
+fn preserved_revisit_row(
+    attempt: &Attempt,
+    prev_row: Option<&RevisitRow>,
+    previous: goodfetch_frontier::revisit::PreviousState,
+    next_visit_at: Option<u64>,
+    last_fetched_at: Option<u64>,
+    consecutive_gone: u32,
+    at_min_floor: bool,
+) -> RevisitRow {
+    let request = &attempt.leased.crawl_request;
+    let meta = attempt.revisit_meta.as_ref();
+    RevisitRow {
+        work_item: request.id.clone(),
+        identity: request.url.clone(),
+        domain_key: attempt.leased.waiting.key.clone(),
+        next_visit_at,
+        interval_ms: prev_row
+            .and_then(|r| r.interval_ms)
+            .or(previous.interval_ms),
+        last_fetched_at,
+        last_changed_at: prev_row.and_then(|r| r.last_changed_at),
+        signature: prev_row.and_then(|r| r.signature.clone()),
+        etag: prev_row.and_then(|r| r.etag.clone()),
+        last_modified: prev_row.and_then(|r| r.last_modified.clone()),
+        visits: previous.visits,
+        changes: previous.changes,
+        consecutive_gone,
+        last_tier: meta
+            .and_then(|m| m.tier.map(|t| t.as_str().to_owned()))
+            .or_else(|| prev_row.and_then(|r| r.last_tier.clone())),
+        at_min_floor,
+        floor_at_ms: prev_row.and_then(|r| r.floor_at_ms),
+    }
+}
+
+/// Builds the `<lastmod>` / `news:publication_date` claim judgement for a
+/// completed Continuous page visit (ADR 0139, spec #1836).
+fn planned_claim_judgement(
+    read: Read,
+    fetching: &Fetching<'_>,
+    attempt: &Attempt,
+    revisit_row: Option<&RevisitRow>,
+) -> Option<attempt_outcome::ClaimJudgement> {
+    if !read.continuous {
+        return None;
+    }
+    let row = revisit_row?;
+    let changed = match &attempt.answer {
+        Answer::Handled(handled) if handled.skipped.is_none() => {
+            !attempt.revisit_meta.as_ref().is_some_and(|m| m.unchanged)
+        }
+        Answer::Unchanged => false,
+        _ => return None,
+    };
+    let host = goodfetch_frontier::Url::parse(&attempt.leased.crawl_request.url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_default();
+    if host.is_empty() {
+        return None;
+    }
+    Some(attempt_outcome::ClaimJudgement {
+        host,
+        domain_key: row.domain_key.clone(),
+        changed,
+        is_revisit: row.visits > 1,
+        thresholds: fetching.sitemap.lastmod_trust,
+    })
+}
+
+/// Computes the updated [`RevisitRow`] for a revisit ending `gone` or `failed`
+/// (ADR 0139), or `None` for other endings.
+fn planned_unsuccessful_revisit(
+    run: &CrawlRun,
+    read: Read,
+    fetching: &Fetching<'_>,
+    attempt: &Attempt,
+    prev_row: Option<&RevisitRow>,
+    previous: goodfetch_frontier::revisit::PreviousState,
+    now_ms: u64,
+) -> Option<RevisitRow> {
+    let request = &attempt.leased.crawl_request;
+    let is_revisit = attempt.leased.is_revisit_attempt() || prev_row.is_some();
+    let meta = attempt.revisit_meta.as_ref();
+    match &attempt.answer {
+        Answer::Gone => {
+            let consecutive_gone = meta.map_or_else(
+                || prev_row.map_or(1, |r| r.consecutive_gone.saturating_add(1)),
+                |m| m.consecutive_gone,
+            );
+            Some(preserved_revisit_row(
+                attempt,
+                prev_row,
+                previous,
+                None,
+                Some(now_ms),
+                consecutive_gone,
+                false,
+            ))
+        }
+        Answer::Failed(failed) if is_revisit => {
+            let is_blocked = matches!(failed.why(), Why::Blocked(_));
+            let is_gone_status = meta.is_some_and(|m| m.gone_status);
+            let reschedule = !is_blocked
+                && !run.end.is_let_finish()
+                && (failed.retryable || is_gone_status || attempt.leased.is_source());
+            let on_error_ms = fetching
+                .labels
+                .settings
+                .revisit_on_error(&request.label, read.run_revisit_on_error);
+            let hints = site_hints_for(
+                read,
+                fetching,
+                &request.label,
+                meta,
+                attempt.leased.initial_interval_ms,
+                now_ms,
+            );
+            let next_visit_at = reschedule.then(|| {
+                let policy_due = now_ms.saturating_add(on_error_ms.max(1));
+                hints
+                    .floor_at_ms
+                    .map_or(policy_due, |floor| policy_due.max(floor))
+            });
+            let consecutive_gone = if is_gone_status {
+                meta.map_or(0, |m| m.consecutive_gone)
+            } else {
+                prev_row.map_or(0, |r| r.consecutive_gone)
+            };
+            Some(preserved_revisit_row(
+                attempt,
+                prev_row,
+                previous,
+                next_visit_at,
+                prev_row.and_then(|r| r.last_fetched_at),
+                consecutive_gone,
+                prev_row.is_some_and(|r| r.at_min_floor),
+            ))
+        }
+        Answer::Handled(handled) if handled.skipped.is_some() && is_revisit => {
+            Some(clear_revisit_schedule(attempt, prev_row, previous))
+        }
+        Answer::Refused(_)
+        | Answer::RobotsTxtUnreachable(_)
+        | Answer::HopsRobotsTxtUnreachable(_)
+            if is_revisit =>
+        {
+            Some(clear_revisit_schedule(attempt, prev_row, previous))
+        }
+        Answer::ClientGone | Answer::LeaseEnded if is_revisit => {
+            let on_error_ms = fetching
+                .labels
+                .settings
+                .revisit_on_error(&request.label, read.run_revisit_on_error);
+            let next_visit_at =
+                (!run.end.is_let_finish()).then(|| now_ms.saturating_add(on_error_ms.max(1)));
+            Some(preserved_revisit_row(
+                attempt,
+                prev_row,
+                previous,
+                next_visit_at,
+                prev_row.and_then(|r| r.last_fetched_at),
+                prev_row.map_or(0, |r| r.consecutive_gone),
+                prev_row.is_some_and(|r| r.at_min_floor),
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn clear_revisit_schedule(
+    attempt: &Attempt,
+    prev_row: Option<&RevisitRow>,
+    previous: goodfetch_frontier::revisit::PreviousState,
+) -> RevisitRow {
+    preserved_revisit_row(
+        attempt,
+        prev_row,
+        previous,
+        None,
+        prev_row.and_then(|r| r.last_fetched_at),
+        prev_row.map_or(0, |r| r.consecutive_gone),
+        prev_row.is_some_and(|r| r.at_min_floor),
+    )
+}
+
+/// Computes the updated [`RevisitRow`] for a Continuous crawl attempt that is
+/// committing a handled page, ending `unchanged`, `gone`, `blocked`, or
+/// `skipped`, or failing a revisit (`revisit.on_error`), or `None` on batch
+/// crawls, successful source reads, or unsuccessful first visits (ADR 0139).
+fn planned_revisit(
+    run: &CrawlRun,
+    read: Read,
+    state: &RunState,
+    fetching: &Fetching<'_>,
+    attempt: &Attempt,
+    now_ms: u64,
+) -> Option<RevisitRow> {
+    if !read.continuous || matches!(&attempt.answer, Answer::SourceRead(_)) {
+        return None;
+    }
+    let request = &attempt.leased.crawl_request;
+    let prev_row = state
+        .revisit_row(&request.id)
+        .or(attempt.leased.revisit_row.as_ref());
+    let previous = state
+        .revisit_previous(&request.id)
+        .unwrap_or(attempt.leased.revisit_previous);
+    if let Some(row) =
+        planned_unsuccessful_revisit(run, read, fetching, attempt, prev_row, previous, now_ms)
+    {
+        return Some(row);
+    }
+    let meta = attempt.revisit_meta.as_ref();
+    let is_unchanged = match &attempt.answer {
+        Answer::Unchanged => true,
+        Answer::Handled(handled) if handled.skipped.is_none() => meta.is_some_and(|m| m.unchanged),
+        _ => return None,
+    };
+    let policy = fetching
+        .labels
+        .settings
+        .revisit_policy(&request.label, &read.run_revisit_policy);
+    let visit_result = if is_unchanged {
+        VisitResult::Unchanged
+    } else {
+        VisitResult::Changed
+    };
+    let hints = site_hints_for(
+        read,
+        fetching,
+        &request.label,
+        meta,
+        attempt.leased.initial_interval_ms,
+        now_ms,
+    );
+    let scheduled = if run.end.is_let_finish() {
+        None
+    } else {
+        revisit::next_visit(policy, previous, visit_result, hints, now_ms)
+    };
+    let meta = attempt.revisit_meta.as_ref();
+    let (etag, last_modified, signature, last_tier) =
+        if matches!(&attempt.answer, Answer::Unchanged) {
+            // RFC 9110 §15.4.5: a 304 updates validators if present, otherwise keeps stored ones.
+            (
+                meta.and_then(|m| m.etag.clone())
+                    .or_else(|| prev_row.and_then(|r| r.etag.clone())),
+                meta.and_then(|m| m.last_modified.clone())
+                    .or_else(|| prev_row.and_then(|r| r.last_modified.clone())),
+                meta.and_then(|m| m.signature.clone())
+                    .or_else(|| prev_row.and_then(|r| r.signature.clone())),
+                meta.and_then(|m| m.tier.map(|t| t.as_str().to_owned()))
+                    .or_else(|| prev_row.and_then(|r| r.last_tier.clone())),
+            )
+        } else {
+            (
+                meta.and_then(|m| m.etag.clone()),
+                meta.and_then(|m| m.last_modified.clone()),
+                meta.and_then(|m| m.signature.clone()),
+                meta.and_then(|m| m.tier.map(|t| t.as_str().to_owned()))
+                    .or_else(|| prev_row.and_then(|r| r.last_tier.clone())),
+            )
+        };
+    Some(RevisitRow {
+        work_item: request.id.clone(),
+        identity: request.url.clone(),
+        domain_key: attempt.leased.waiting.key.clone(),
+        next_visit_at: scheduled.map(|s| s.next_visit_at),
+        interval_ms: scheduled.map(|s| s.interval_ms),
+        last_fetched_at: Some(now_ms),
+        last_changed_at: if is_unchanged {
+            prev_row.and_then(|r| r.last_changed_at)
+        } else {
+            Some(now_ms)
+        },
+        signature,
+        etag,
+        last_modified,
+        visits: previous.visits.saturating_add(1),
+        changes: if is_unchanged {
+            previous.changes
+        } else {
+            previous.changes.saturating_add(1)
+        },
+        consecutive_gone: 0,
+        last_tier,
+        at_min_floor: scheduled.is_some_and(|s| s.clamped_at_min),
+        floor_at_ms: hints.floor_at_ms,
     })
 }
 
@@ -1545,17 +2770,64 @@ async fn settled(
 async fn completed(
     run: &CrawlRun,
     (admission, servers): (&mut Admission, &mut [Serving]),
-    (state, fetching): (&mut RunState, &Fetching<'_>),
+    (state, fetching, websub): (
+        &mut RunState,
+        &Fetching<'_>,
+        Option<&mut websub::WebSubManager>,
+    ),
     (settlings, finished): (Vec<Settling>, Vec<Finished>),
 ) {
     let mut again = Vec::with_capacity(finished.len());
     let mut keyed = Vec::new();
+    let mut lastmod_generated = false;
+    let mut discovered_hubs = Vec::new();
     for (outcome, settling) in finished.into_iter().zip(&settlings) {
         servers[settling.server].in_flight -= 1;
+        if let Some((revisit_row, outcome_kind)) = outcome.revisit {
+            state.record_revisit(
+                outcome.leased.clone(),
+                revisit_row,
+                outcome_kind,
+                outcome.commits,
+            );
+        } else if outcome.leased.is_revisit {
+            state.revisit_unsuccessful(&outcome.leased.crawl_request.id);
+        }
+        for row in outcome.brought_forward {
+            state.bring_revisit_forward(row, outcome.commits);
+        }
+        state.forget_revisits(&outcome.forgotten_work_items);
+        if let Some(hub) = outcome.discovered_hub {
+            discovered_hubs.push((
+                outcome.leased.crawl_request.id.clone(),
+                outcome.leased.crawl_request.url.clone(),
+                hub,
+            ));
+        }
+        lastmod_generated |= outcome.lastmod_generated;
         state.settled(outcome.leased, outcome.again, outcome.commits);
         keyed.extend(state.added(outcome.keyed, outcome.commits));
         again.push(outcome.again);
         state.changed(outcome.changed);
+    }
+    if let Some(ws) = websub {
+        let http = fetching.http.cloned().map(std::sync::Arc::new);
+        let now_ms = now_ms_of(run);
+        for (work_item, topic, hub) in discovered_hubs {
+            ws.on_hub_discovered(run, http.clone(), &work_item, &topic, hub, now_ms)
+                .await;
+        }
+    }
+    if lastmod_generated {
+        let _ = run
+            .warnings
+            .warn_once_deferred(RunWarning {
+                code: LASTMOD_GENERATED.to_owned(),
+                message: "At least one sitemap file carried the same <lastmod> date on 90 % or more of its entries (at least 10 entries), so its dates were ignored as generated at build time.".to_owned(),
+                sessions: Vec::new(),
+                folder: None,
+            })
+            .await;
     }
     let ended = settlings
         .iter()
@@ -1846,8 +3118,9 @@ async fn open(
     {
         admission.enqueue(waiting);
     }
+    let continuous: bool = resolved.get(&CRAWL_CONTINUOUS);
     let (pool, opening) = stored
-        .open(run.entropy.fork().await)
+        .open(run.entropy.fork().await, continuous)
         .await
         .map_err(|error| error.to_string())?;
     let pool = match Rotation::of(resolved) {
@@ -2061,6 +3334,9 @@ async fn admit(
         ids.push(admitted.id);
         keys.push(admitted.key);
     }
+    if pooled.fetching.continuous && ids.len() < room && pooled.state.has_queued_revisits() {
+        warn_domains_behind(run, admission, pooled.state, now).await;
+    }
     if !refused.is_empty() {
         // Each ended in a batch a read may not see yet.
         let unsent: Vec<String> = refused
@@ -2205,6 +3481,8 @@ struct QueuedOutcome {
     policy: CrawlPolicy,
     /// Whether it commits its answer.
     commits: bool,
+    /// Revisit row and outcome written with this attempt if it settles (ADR 0139).
+    revisit: Option<(RevisitRow, crate::work_items::CountedAs)>,
     written: QueuedEnd,
 }
 
@@ -2220,6 +3498,11 @@ struct Finished {
     again: Again,
     changed: Changed,
     commits: u64,
+    revisit: Option<(RevisitRow, crate::work_items::CountedAs)>,
+    brought_forward: Vec<RevisitRow>,
+    forgotten_work_items: Vec<String>,
+    lastmod_generated: bool,
+    discovered_hub: Option<goodfetch_frontier::Url>,
 }
 
 /// Queues `attempt`'s outcome as one job of the run state's writer (ADR
@@ -2230,18 +3513,29 @@ struct Finished {
 /// failure's site asked for a time further away than the Run waits
 /// (`held`), or its sitemap's entries admitted and keyed, the fetch ended
 /// with no outcome (ADR 0093).
+#[expect(
+    clippy::too_many_lines,
+    reason = "maps every Answer variant into its Run-state writer Ending"
+)]
 async fn queue_outcome(
     (run, file): (&std::sync::Arc<CrawlRun>, &Stored),
     policy: CrawlPolicy,
     held: bool,
+    touch_visited: bool,
     attempt: Attempt,
-    scored: Scored,
+    (scored, revisit, claim_judgement, source_options): (
+        Scored,
+        Option<RevisitRow>,
+        Option<attempt_outcome::ClaimJudgement>,
+        Option<attempt_outcome::SourceReadOptions>,
+    ),
 ) -> QueuedOutcome {
     let Attempt {
         leased,
         lease,
         answer,
         refused: transport_refused,
+        discovered_feeds,
         ..
     } = attempt;
     let (work_item, lease_epoch) = (leased.crawl_request.id.clone(), leased.lease_epoch);
@@ -2269,10 +3563,29 @@ async fn queue_outcome(
         Answer::RobotsTxtUnreachable(_) | Answer::HopsRobotsTxtUnreachable(_) => {
             refused(SkipReason::RobotsTxt)
         }
-        Answer::SitemapRead(document) => {
-            let ending = file.sitemap_read(AttemptKey::new(work_item, lease_epoch), document);
-            return queued(on, (leased, lease), (scored, ending), false).await;
+        Answer::SourceRead(document) => {
+            let ending = file.source_read(
+                AttemptKey::new(work_item, lease_epoch),
+                *document,
+                source_options.unwrap_or_default(),
+            );
+            return queued(
+                on,
+                (leased, lease),
+                QueuedParts {
+                    scored,
+                    revisit: None,
+                    touch_visited: false,
+                    claim_judgement: None,
+                    discovered_feeds: None,
+                    ending,
+                },
+                false,
+            )
+            .await;
         }
+        Answer::Unchanged => Unsuccessful::Unchanged,
+        Answer::Gone => Unsuccessful::Gone,
         Answer::Handled(handled) => {
             match lease.committing(
                 &run.state,
@@ -2288,7 +3601,23 @@ async fn queue_outcome(
                             failure(kept, &why, retryable)
                         });
                     let ending = attempt_outcome::Ending::Commit { commit, refused };
-                    return queued(on, (leased, lease), (scored, ending), commits).await;
+                    let revisit = revisit.map(|row| (row, (OutcomeKind::Succeeded, String::new())));
+                    let discovered_feeds =
+                        file.discovered_feeds(discovered_feeds, leased.crawl_request.label.clone());
+                    return queued(
+                        on,
+                        (leased, lease),
+                        QueuedParts {
+                            scored,
+                            revisit,
+                            touch_visited,
+                            claim_judgement,
+                            discovered_feeds,
+                            ending,
+                        },
+                        commits,
+                    )
+                    .await;
                 }
                 Err(_) => failure(
                     Failure::new(LEASE_LOST.name, LEASE_LOST.description),
@@ -2308,34 +3637,93 @@ async fn queue_outcome(
             HANDLER_LOST.retryable,
         ),
         Answer::Released => Unsuccessful::Released,
-        Answer::Failed(failed) => {
-            let failed = *failed;
-            let (why, retryable) = (failed.why().clone(), failed.retryable);
-            let kept = kept_failure(&masks, failed.code, &failed.message, failed.details);
-            match why {
-                // A refusal of the transport runs again as a sample of its
-                // Label, whose comparison may move it off the transport
-                // (#2419), without spending `crawl.retry.max` (ADR 0093; #1145).
-                Why::Blocked(_) if transport_refused && scored.resample_release => {
-                    Unsuccessful::Released
-                }
-                // Proxy-tier escalation or rotation re-admits the request on
-                // the replacement Session without spending `crawl.retry.max`
-                // (ADR 0021; ADR 0093; spec #600).
-                Why::Blocked(_) if scored.escalate_retry => Unsuccessful::Released,
-                Why::Blocked(cause) => Unsuccessful::Blocked(cause),
-                _ if held => Unsuccessful::Failed(kept.with_fix(RETRY_AFTER_FIX)),
-                why => failure(kept, &why, retryable),
-            }
-        }
+        Answer::Failed(failed) => unsuccessful_from_failed(
+            &masks,
+            policy,
+            tries,
+            held,
+            transport_refused,
+            &scored,
+            *failed,
+        ),
     };
+    let revisit = revisit.zip(unsuccessful_revisit_outcome(&unsuccessful));
     let ending = attempt_outcome::Ending::End {
         work_item,
         lease_epoch,
         unsuccessful,
         ended_at: run.identity.point_in_time(),
     };
-    queued(on, (leased, lease), (scored, ending), commits).await
+    queued(
+        on,
+        (leased, lease),
+        QueuedParts {
+            scored,
+            revisit,
+            touch_visited,
+            claim_judgement,
+            discovered_feeds: None,
+            ending,
+        },
+        commits,
+    )
+    .await
+}
+
+fn unsuccessful_from_failed(
+    masks: &goodfetch_engine::mask::Masks,
+    policy: CrawlPolicy,
+    tries: u32,
+    held: bool,
+    transport_refused: bool,
+    scored: &Scored,
+    failed: AttemptFailure,
+) -> Unsuccessful {
+    let (why, retryable) = (failed.why().clone(), failed.retryable);
+    let kept = kept_failure(masks, failed.code, &failed.message, failed.details);
+    match why {
+        // A refusal of the transport runs again as a sample of its
+        // Label, whose comparison may move it off the transport
+        // (#2419), without spending `crawl.retry.max` (ADR 0093; #1145).
+        Why::Blocked(_) if transport_refused && scored.resample_release => Unsuccessful::Released,
+        // Proxy-tier escalation or rotation re-admits the request on
+        // the replacement Session without spending `crawl.retry.max`
+        // (ADR 0021; ADR 0093; spec #600).
+        Why::Blocked(_) if scored.escalate_retry => Unsuccessful::Released,
+        Why::Blocked(cause) => Unsuccessful::Blocked(cause),
+        _ if held => Unsuccessful::Failed(kept.with_fix(RETRY_AFTER_FIX)),
+        why => retried_or_failed(policy, tries, kept, &why, retryable),
+    }
+}
+
+/// The outcome recorded for a revisit row when an attempt settles via
+/// `Unsuccessful`, or `None` when the attempt is retried or released.
+fn unsuccessful_revisit_outcome(
+    unsuccessful: &Unsuccessful,
+) -> Option<crate::work_items::CountedAs> {
+    match unsuccessful {
+        Unsuccessful::Unchanged => Some((OutcomeKind::Unchanged, String::new())),
+        Unsuccessful::Gone => Some((OutcomeKind::Gone, String::new())),
+        Unsuccessful::Failed(failure) => Some((OutcomeKind::Failed, failure.code.clone())),
+        Unsuccessful::Blocked(cause) => Some((OutcomeKind::Blocked, cause.as_str().to_owned())),
+        Unsuccessful::Skipped { reason, .. } => {
+            let name = match serde_json::to_value(reason) {
+                Ok(serde_json::Value::String(name)) => name,
+                _ => String::new(),
+            };
+            Some((OutcomeKind::Skipped, name))
+        }
+        Unsuccessful::Retried(_) | Unsuccessful::Released => None,
+    }
+}
+
+struct QueuedParts {
+    scored: Scored,
+    revisit: Option<(RevisitRow, crate::work_items::CountedAs)>,
+    touch_visited: bool,
+    claim_judgement: Option<attempt_outcome::ClaimJudgement>,
+    discovered_feeds: Option<attempt_outcome::DiscoveredFeeds>,
+    ending: attempt_outcome::Ending,
 }
 
 /// Queues the outcome of `leased`'s attempt under `lease`, ending as
@@ -2343,12 +3731,24 @@ async fn queue_outcome(
 async fn queued(
     (run, file, policy): (&std::sync::Arc<CrawlRun>, &Stored, CrawlPolicy),
     (leased, lease): (Leased, WorkItemLease),
-    (scored, ending): (Scored, attempt_outcome::Ending),
+    parts: QueuedParts,
     commits: bool,
 ) -> QueuedOutcome {
+    let QueuedParts {
+        scored,
+        revisit,
+        touch_visited,
+        claim_judgement,
+        discovered_feeds,
+        ending,
+    } = parts;
     let outcome = Outcome {
         scored: scored.changes,
         chosen: scored.chosen,
+        revisit: revisit.as_ref().map(|(row, _)| row.clone()),
+        touch_visited,
+        claim_judgement,
+        discovered_feeds,
         ending,
     };
     let written = file.end(outcome).await;
@@ -2358,6 +3758,7 @@ async fn queued(
         run: std::sync::Arc::clone(run),
         policy,
         commits,
+        revisit,
         written,
     }
 }
@@ -2369,6 +3770,10 @@ impl QueuedOutcome {
     /// ended with counted in its Run's outcomes. A job that failed ends
     /// its attempt as one whose outcome was not written, in a job of its
     /// own ([`outcome_lost`]): its work item never stays leased.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "handles every Ended variant and releases the attempt lease"
+    )]
     async fn finished(self, stored: &Stored) -> Finished {
         let Self {
             leased,
@@ -2376,6 +3781,7 @@ impl QueuedOutcome {
             run,
             policy,
             commits,
+            revisit,
             written,
         } = self;
         let written = match written.await {
@@ -2402,6 +3808,11 @@ impl QueuedOutcome {
                     again,
                     changed,
                     commits,
+                    revisit: None,
+                    brought_forward: Vec::new(),
+                    forgotten_work_items: Vec::new(),
+                    lastmod_generated: false,
+                    discovered_hub: None,
                 };
             }
         };
@@ -2411,6 +3822,11 @@ impl QueuedOutcome {
             again: Again::Not,
             changed: written.answer.changed,
             commits: written.commits,
+            revisit: None,
+            brought_forward: Vec::new(),
+            forgotten_work_items: Vec::new(),
+            lastmod_generated: false,
+            discovered_hub: None,
         };
         match written.answer.ended {
             attempt_outcome::Ended::Committed(committed) => {
@@ -2431,6 +3847,7 @@ impl QueuedOutcome {
                 )
                 .await;
                 finished.keyed = committed.keyed;
+                finished.revisit = revisit;
             }
             attempt_outcome::Ended::LeaseLost => {
                 let _ = lease.committed(Ok(None));
@@ -2447,17 +3864,30 @@ impl QueuedOutcome {
                         record_outcome(&run.identity, &code);
                     }
                     finished.again = again;
+                    finished.revisit = revisit;
                 } else {
                     tracing::debug!(run_id = %run.identity.id(), work_item = %leased.crawl_request.id, "an attempt past its lease commits nothing");
                 }
             }
-            attempt_outcome::Ended::SitemapRead(read) => {
+            attempt_outcome::Ended::SitemapRead {
+                added,
+                revisit,
+                brought_forward,
+                forgotten_work_items,
+                lastmod_generated,
+                discovered_hub,
+            } => {
                 lease.release();
-                match read {
-                    Some(keyed) => finished.keyed = keyed,
-                    None => {
-                        tracing::debug!(run_id = %run.identity.id(), work_item = %leased.crawl_request.id, "a sitemap's fetch past its lease reads nothing");
-                    }
+                finished.forgotten_work_items = forgotten_work_items;
+                if let Some(keyed) = added {
+                    finished.keyed = keyed;
+                    finished.revisit =
+                        revisit.map(|row| (*row, (OutcomeKind::Succeeded, String::new())));
+                    finished.brought_forward = brought_forward;
+                    finished.lastmod_generated = lastmod_generated;
+                    finished.discovered_hub = discovered_hub;
+                } else {
+                    tracing::debug!(run_id = %run.identity.id(), work_item = %leased.crawl_request.id, "a sitemap's fetch past its lease reads nothing");
                 }
             }
         }

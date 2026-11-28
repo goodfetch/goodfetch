@@ -644,6 +644,36 @@ prefix = "crawl.keep_alive"
 [[area]]
 number = 3
 kind = "setting"
+prefix = "crawl.continuous"
+
+[[area]]
+number = 3
+kind = "setting"
+prefix = "crawl.revisit."
+
+[[area]]
+number = 3
+kind = "setting"
+prefix = "crawl.sitemap."
+
+[[area]]
+number = 3
+kind = "setting"
+prefix = "crawl.syndication."
+
+[[area]]
+number = 3
+kind = "error"
+prefix = "websub_"
+
+[[area]]
+number = 3
+kind = "setting"
+prefix = "revisit."
+
+[[area]]
+number = 3
+kind = "setting"
 prefix = "admission."
 
 [[area]]
@@ -1409,6 +1439,11 @@ prefix = "webhook."
 number = 6
 kind = "setting"
 prefix = "sinks"
+
+[[area]]
+number = 6
+kind = "setting"
+prefix = "sink."
 
 [[area]]
 number = 6

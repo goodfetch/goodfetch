@@ -15,7 +15,7 @@ use crate::governor::{AllowanceSource, GovernorLevel};
 use crate::run::RunProgress;
 use crate::settings::{SettingLimit, SettingsLayer};
 
-use super::report::{CountOf, SitemapReport};
+use super::report::{CountOf, SitemapReport, SourceReport};
 
 /// A crawl's parts of `run.progress`, the operation's answer and the
 /// event's payload for a crawl, which Foxhound's SDKs type as
@@ -86,11 +86,24 @@ pub struct CrawlRunProgress {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub sitemaps: Option<Vec<SitemapReport>>,
-    /// Whether `crawl.keep_alive` holds it `running` with an empty Frontier
-    /// and nothing in flight, until `run.add_seed` gives it work.
+    /// Each syndication source's reads, failures and entry counts (ADR 0139).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub sources: Option<Vec<SourceReport>>,
+    /// Whether `crawl.keep_alive` or `crawl.continuous.enabled` holds it `running`
+    /// with an empty Frontier and nothing in flight, until new work or a due
+    /// revisit arrives.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub idle: Option<bool>,
+    /// When a Continuous crawl's next revisit is due while idle (ADR 0139).
+    #[serde(
+        with = "crate::point_in_time::nullable",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<PointInTime>", extend("arrived_in" = "0.1"))]
+    pub next_due_at: Option<SystemTime>,
     /// Its handlers running and the Resource governor's level.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
@@ -115,6 +128,9 @@ pub struct RequestProgress {
     /// How many wait in a Human pause.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub in_human_pause: u64,
+    // ADR 0102 keeps `RequestProgress` and `RequestCounts` separate wire structs
+    // with the same ended-request counters (ADR 0079, ADR 0139).
+    // jscpd:ignore-start
     /// How many succeeded.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub succeeded: u64,
@@ -127,6 +143,15 @@ pub struct RequestProgress {
     /// How many a site blocked.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub blocked: u64,
+    /// How many Continuous crawl revisits ended unchanged (ADR 0139).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub unchanged: u64,
+    /// How many Continuous crawl URLs ended gone (ADR 0139).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub gone: u64,
+    // jscpd:ignore-end
     /// The skipped ones, by skip reason.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]

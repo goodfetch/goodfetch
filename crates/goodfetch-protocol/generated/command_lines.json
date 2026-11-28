@@ -884,6 +884,10 @@
           },
           {
             "commands": [],
+            "name": "report-so-far"
+          },
+          {
+            "commands": [],
             "name": "erase"
           }
         ],

@@ -15,18 +15,15 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use goodfetch_protocol::catalog::{Authority, Product, Setting, ValueKind};
-use goodfetch_protocol::entries::YIELDING;
+use goodfetch_protocol::entries::{PRESET_SOURCES, PresetSource, YIELDING};
 use goodfetch_protocol::governor::{THREAD_COUNT_SHAPE, ThreadCount};
 use goodfetch_protocol::page::EXTRACTOR_NAME_SHAPE;
 use goodfetch_protocol::plugin::hook::HOOKS;
 use goodfetch_protocol::plugin::settings::PLUGINS;
 use goodfetch_protocol::recipe::RecipeManifest;
-use goodfetch_protocol::run::durability::{
-    BATCH_THRESHOLD_SHAPE, BatchThreshold, durability_preset,
-};
+use goodfetch_protocol::run::durability::{BATCH_THRESHOLD_SHAPE, BatchThreshold};
 use goodfetch_protocol::run::{
-    RUN_STATE_BATCH_BYTES, RUN_STATE_BATCH_INTERVAL, RUN_STATE_BATCH_PAGES, RUN_STATE_DURABILITY,
-    RUN_STATE_MEMORY_BUDGET,
+    RUN_STATE_BATCH_BYTES, RUN_STATE_BATCH_INTERVAL, RUN_STATE_BATCH_PAGES, RUN_STATE_MEMORY_BUDGET,
 };
 use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::settings::{
@@ -777,22 +774,25 @@ pub fn resolve(layers: &Layers, engine: Product, run: Product) -> Result<Resolve
         }
     }
     let honoured = |key: &Key| engine.contains(key.product) && run.contains(key.product);
-    let level = keys::find(RUN_STATE_DURABILITY.name)
-        .filter(honoured)
-        .map(|key| resolve_key(layers, key, None))
-        .transpose()?;
+    let mut preset_selectors: Vec<(PresetSource, Effective)> = Vec::new();
+    for source in PRESET_SOURCES {
+        if let Some(key) = keys::find(source.setting.name).filter(honoured) {
+            let effective = resolve_key(layers, key, None)?;
+            preset_selectors.push((source, effective));
+        }
+    }
     let mut settings = BTreeMap::new();
     for key in keys::all().filter(honoured) {
-        let effective = match &level {
-            Some(level) if key.setting.name == RUN_STATE_DURABILITY.name => level.clone(),
-            _ => resolve_key(
-                layers,
-                key,
-                level
-                    .as_ref()
-                    .and_then(|level| unfolded(level, key))
-                    .as_ref(),
-            )?,
+        let effective = if let Some((_, effective)) = preset_selectors
+            .iter()
+            .find(|(source, _)| source.setting.name == key.setting.name)
+        {
+            effective.clone()
+        } else {
+            let unfolded = preset_selectors
+                .iter()
+                .find_map(|(source, effective)| unfolded(*source, effective, key));
+            resolve_key(layers, key, unfolded.as_ref())?
         };
         settings.insert(key.setting.name, effective);
     }
@@ -893,26 +893,26 @@ struct Unfolded {
     locked_by: Option<SettingsLayer>,
 }
 
-/// What `level`, the effective Durability level, gives `key`, when its
-/// preset sets that key.
-fn unfolded(level: &Effective, key: Key) -> Option<Unfolded> {
-    let name = level.value.as_str()?;
-    let preset = durability_preset(name)
+/// What `source`'s effective value `selector` gives `key`, when its preset
+/// sets that key.
+fn unfolded(source: PresetSource, selector: &Effective, key: Key) -> Option<Unfolded> {
+    let name = selector.value.as_str()?;
+    let preset = (source.values)(name)
         .iter()
         .find(|preset| preset.setting.name == key.setting.name)?;
     Some(Unfolded {
         preset: SettingPreset {
-            key: RUN_STATE_DURABILITY.name.to_owned(),
-            value: level.value.clone(),
+            key: source.setting.name.to_owned(),
+            value: selector.value.clone(),
         },
         value: (preset.value)(),
-        layer: level.layer,
+        layer: selector.layer,
         given: Given {
-            origin: level.origin,
-            for_model: level.for_model,
+            origin: selector.origin,
+            for_model: selector.for_model,
             run_authority: false,
         },
-        locked_by: level.locked_by,
+        locked_by: selector.locked_by,
     })
 }
 

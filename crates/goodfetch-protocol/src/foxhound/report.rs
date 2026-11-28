@@ -6,12 +6,25 @@
 //! Completeness reasons a crawl adds to every Run's (ADRs 0005, 0045,
 //! 0048, 0107, 0118 and 0120), each named by its setting or its cause.
 
+use std::collections::BTreeMap;
+use std::time::{Duration, SystemTime};
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::{Entries, ProtocolVersion, SharedType, SharedTypeValue};
-use crate::run::RunReport;
+use crate::catalog::{
+    Entries, ErrorCodeDefinition, ErrorGroup, Operation, OperationClass, OperationKind,
+    ProtocolVersion, Reach, SharedType, SharedTypeValue, Stability, schema_of,
+};
+use crate::clean_up_rules::CleanUpRulesReport;
+use crate::milliseconds::Milliseconds;
+use crate::point_in_time::PointInTime;
 use crate::run::completeness::reason;
+use crate::run::{
+    Checkpoint, EndingError, Lifecycle, NothingDone, PlanReport, PluginRun, RecordingReport, RunId,
+    RunParams, RunReport, RunUsage, RunWarning, StopReason, UncertainEffect,
+};
+use crate::settings::{ExplainedSetting, WeakenedSetting};
 
 use super::crawl::RESPONSE_UNAVAILABLE;
 use super::frontier::{
@@ -51,6 +64,41 @@ pub const LOCAL_ADDRESS_ROTATED_WITHIN_BLOCK: &str = "local_address_rotated_with
 /// a `standard` Session's own HTTP transport presented no browser identity
 /// (ADR 0021).
 pub const BROWSER_VERSION_UNREAD: &str = "browser_version_unread";
+
+/// The warning that a Continuous crawl revisited a URL last served by a
+/// browser tier using `signature` instead of the configured
+/// `revisit.change_check` (ADR 0139).
+pub const REVISIT_BROWSER_SIGNATURE: &str = "revisit_browser_signature";
+
+/// The warning that a domain in a Continuous crawl fell behind its revisit
+/// schedule because Politeness limits hold its requests (ADR 0086, ADR 0139).
+pub const REVISIT_DOMAIN_BEHIND: &str = "revisit_domain_behind";
+
+/// The warning that a Continuous crawl has no Sink configured, so committed
+/// Records remain in its run file and the file will keep growing (ADR 0139).
+pub const CONTINUOUS_NO_SINK: &str = "continuous_no_sink";
+
+/// The warning that a sitemap file of at least 10 entries carried the same
+/// `<lastmod>` on at least 90 % of its entries, so its dates were ignored as
+/// generated at build time (ADR 0139, spec #1836).
+pub const LASTMOD_GENERATED: &str = "lastmod_generated";
+
+/// The warning that `crawl.syndication.websub.mode: auto` started without a
+/// configured `http_listener.public_url`, so `WebSub` subscriptions were
+/// disabled and the crawl polls feeds normally (ADR 0139, issue 1880).
+pub const WEBSUB_LISTENER_UNAVAILABLE: &str = "websub_listener_unavailable";
+
+/// The warning that a syndication feed advertised a `WebSub` hub on a private
+/// address, which was refused (ADR 0139, issue 1880).
+pub const WEBSUB_PRIVATE_HUB: &str = "websub_private_hub";
+
+/// The warning that a `WebSub` delivery arrived with an invalid
+/// `X-Hub-Signature` and was ignored (ADR 0139, issue 1880).
+pub const WEBSUB_BAD_SIGNATURE: &str = "websub_bad_signature";
+
+/// The warning that a verified `WebSub` lease expired before renewal was
+/// verified, restoring normal syndication polling (ADR 0139, issue 1880).
+pub const WEBSUB_LEASE_LAPSED: &str = "websub_lease_lapsed";
 
 /// The Completeness reason of the URLs learned traps refused (ADR 0005).
 pub const TRAP_PATH: &str = "trap_path";
@@ -103,9 +151,338 @@ pub struct CrawlRunReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub sitemaps: Option<Vec<SitemapReport>>,
+    /// Each syndication source's reads, failures and entry counts (ADR 0139).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub sources: Option<Vec<SourceReport>>,
+    /// URLs in a Continuous crawl changing faster than their Revisit policy's
+    /// `min` interval allows, each clamped to `min` (ADR 0139).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub revisits_at_min: Option<Vec<String>>,
+    /// Freshness metrics of a Continuous crawl: revisits overdue, lag,
+    /// revisit outcome counts and trusted `<lastmod>` hosts, overall and
+    /// per domain (ADR 0139). Absent on a batch crawl.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub freshness: Option<FreshnessReport>,
     /// What every Run's report holds.
     #[serde(flatten)]
     pub report: RunReport,
+}
+
+/// Freshness metrics of a Continuous crawl (ADR 0139): revisits overdue,
+/// median and largest lag across overdue revisits, counts of `unchanged`,
+/// `gone` and changed revisits, and trusted `<lastmod>` hosts, overall
+/// and per domain.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FreshnessReport {
+    /// How many scheduled revisits are currently overdue.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub overdue: u64,
+    /// Median lag across overdue revisits; absent when none are overdue.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::milliseconds::nullable"
+    )]
+    #[schemars(with = "Option<Milliseconds>", extend("arrived_in" = "0.1"))]
+    pub median_lag: Option<Duration>,
+    /// Largest lag across overdue revisits; absent when none are overdue.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::milliseconds::nullable"
+    )]
+    #[schemars(with = "Option<Milliseconds>", extend("arrived_in" = "0.1"))]
+    pub largest_lag: Option<Duration>,
+    /// How many revisits ended `unchanged`.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub unchanged: u64,
+    /// How many URLs ended `gone`.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub gone: u64,
+    /// How many revisits observed a change (excluding first visits).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub changed: u64,
+    /// Hosts whose sitemap `<lastmod>` claims are currently trusted, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub trusted_lastmod_hosts: Vec<String>,
+    /// Per-host `<lastmod>` trust ledger entries (confirmed, false claims,
+    /// misses, and current trust status), sorted by host (ADR 0139, spec #1836).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub lastmod_trust: Vec<LastmodTrustHost>,
+    /// False claims per host from unlearned freshness hints
+    /// (`news:publication_date` and feed update dates, ADR 0139, spec #1836).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub news_false_claims: BTreeMap<String, u64>,
+    /// The same Freshness metrics broken down per domain, sorted by domain.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub domains: Vec<DomainFreshness>,
+}
+
+/// Per-host `<lastmod>` trust counts in a Continuous crawl's Freshness report
+/// (ADR 0139, spec #1836).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LastmodTrustHost {
+    /// Host name whose `<lastmod>` claims were judged.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub host: String,
+    /// Whether this host's `<lastmod>` claims are currently trusted.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub trusted: bool,
+    /// Total `<lastmod>` claims judged for this host.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub claims_judged: u64,
+    /// Claims confirmed by a content change on the next revisit.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub confirmed: u64,
+    /// Claims disproved by an unchanged revisit.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub false_claims: u64,
+    /// Content changes observed on revisits with no open `<lastmod>` claim
+    /// (counted and reported, never counted against trust).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub misses: u64,
+}
+
+/// Freshness metrics for one domain in a Continuous crawl (ADR 0139).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DomainFreshness {
+    /// The domain key.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub domain: String,
+    /// How many scheduled revisits on this domain are currently overdue.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub overdue: u64,
+    /// Median lag across overdue revisits on this domain; absent when none are overdue.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::milliseconds::nullable"
+    )]
+    #[schemars(with = "Option<Milliseconds>", extend("arrived_in" = "0.1"))]
+    pub median_lag: Option<Duration>,
+    /// Largest lag across overdue revisits on this domain; absent when none are overdue.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::milliseconds::nullable"
+    )]
+    #[schemars(with = "Option<Milliseconds>", extend("arrived_in" = "0.1"))]
+    pub largest_lag: Option<Duration>,
+    /// How many revisits on this domain ended `unchanged`.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub unchanged: u64,
+    /// How many URLs on this domain ended `gone`.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub gone: u64,
+    /// How many revisits on this domain observed a change (excluding first visits).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub changed: u64,
+    /// Hosts in this domain whose sitemap `<lastmod>` claims are currently trusted, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub trusted_lastmod_hosts: Vec<String>,
+}
+
+// ADR 0139: `RunReportSoFar` carries the same parts as `RunReport` without
+// Verdict, Completeness, or `ended_at`, so `RunReport`'s fields stay required.
+// jscpd:ignore-start
+/// What `run.report_so_far` answers for a Continuous crawl while it runs
+/// (ADR 0139): built from the same parts as the Run report, with no Verdict
+/// and no Completeness.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunReportSoFar {
+    /// The Run's ID.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub run_id: RunId,
+    /// Where it stands in its lifecycle (`running` while live).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub lifecycle: Lifecycle,
+    /// Why it stopped, if it already ended stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub stop_reason: Option<StopReason>,
+    /// When it started.
+    #[serde(with = "crate::point_in_time")]
+    #[schemars(with = "PointInTime", extend("arrived_in" = "0.1"))]
+    pub started_at: SystemTime,
+    /// What it has used so far, as the Usage ledger charged it, with the
+    /// Limits that apply to it (ADR 0101).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub usage: RunUsage,
+    /// Every setting that weakened a safeguard for it (ADR 0028).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub weakened: Vec<WeakenedSetting>,
+    /// What it did with its Plan file (ADR 0091).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub plan: Option<PlanReport>,
+    /// The version of the Operator policy it ran under, when one applied
+    /// (ADR 0031).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub policy_version: Option<String>,
+    /// Each effective value it runs with, when recorded (ADR 0028).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub settings: Option<Vec<ExplainedSetting>>,
+    /// Each Plugin that ran (ADRs 0016 and 0033).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub plugins: Option<Vec<PluginRun>>,
+    /// What the areas warn of so far, each with a code and a message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub warnings: Vec<RunWarning>,
+    /// What it did with the Response recording its start named (ADR 0105).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub recording: Option<RecordingReport>,
+    /// The Clean-up rules version and publication date the Run holds to, and
+    /// any switches adopted under `clean_up.follow_latest` (ADRs 0047 and
+    /// 0139).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub clean_up_rules: Option<CleanUpRulesReport>,
+    /// The last Checkpoint written of it in this engine, when one was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub checkpoint: Option<Checkpoint>,
+    /// Why the Run did nothing, if applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub nothing_done: Option<NothingDone>,
+    /// Each Effect left uncertain so far (ADR 0106).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub uncertain_effects: Option<Vec<UncertainEffect>>,
+    /// The error that ended it, if it already ended failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub error: Option<EndingError>,
+    /// How its requests ended so far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub requests: Option<RequestCounts>,
+    /// Its Records so far, per Dataset (ADR 0103).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub records: Option<Vec<DatasetRecords>>,
+    /// Each Sink that applies to it (ADRs 0026 and 0103).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub sinks: Option<Vec<SinkReport>>,
+    /// Its Frontier's learned URL rules so far (ADR 0005).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub learned_rules: Option<Vec<LearnedRule>>,
+    /// Each sitemap seed's sitemaps so far.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub sitemaps: Option<Vec<SitemapReport>>,
+    /// Each syndication source's reads, failures and entry counts so far (ADR 0139).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub sources: Option<Vec<SourceReport>>,
+    /// URLs changing faster than their Revisit policy's `min` interval allows (ADR 0139).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub revisits_at_min: Option<Vec<String>>,
+    /// Freshness metrics overall and per domain (ADR 0139).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub freshness: Option<FreshnessReport>,
+}
+// jscpd:ignore-end
+
+impl RunReportSoFar {
+    /// Projects a [`CrawlRunReport`] assembled from a Continuous crawl's
+    /// state into a [`RunReportSoFar`], dropping Verdict, Completeness and
+    /// `ended_at`.
+    #[must_use]
+    pub fn from_crawl_report(crawl: CrawlRunReport) -> Self {
+        let CrawlRunReport {
+            requests,
+            records,
+            sinks,
+            learned_rules,
+            sitemaps,
+            sources,
+            revisits_at_min,
+            freshness,
+            report,
+        } = crawl;
+        Self {
+            run_id: report.run_id,
+            lifecycle: report.lifecycle,
+            stop_reason: report.stop_reason,
+            started_at: report.started_at,
+            usage: report.usage,
+            weakened: report.weakened,
+            plan: report.plan,
+            policy_version: report.policy_version,
+            settings: report.settings,
+            plugins: report.plugins,
+            warnings: report.warnings,
+            recording: report.recording,
+            clean_up_rules: report.clean_up_rules,
+            checkpoint: report.checkpoint,
+            nothing_done: report.nothing_done,
+            uncertain_effects: report.uncertain_effects,
+            error: report.error,
+            requests,
+            records,
+            sinks,
+            learned_rules,
+            sitemaps,
+            sources,
+            revisits_at_min,
+            freshness,
+        }
+    }
+}
+
+/// `run.report_so_far` (ADR 0139).
+pub const RUN_REPORT_SO_FAR: Operation = Operation {
+    name: "run.report_so_far",
+    description: "Reads a Continuous crawl's report while it runs: its Lifecycle, Usage, Learned rules, Sinks, warnings and Freshness, built from the same parts as the Run report, with no Verdict and no Completeness. A Run another engine works is read through that engine, and one no engine works from its committed state, never taking its writer lock. On a Run that is not a Continuous crawl, fails with `run_not_continuous`; on a Run ID the Run index does not list, fails with `run_not_found`.",
+    class: OperationClass::Read,
+    kind: OperationKind::RoundTrip,
+    reach: Reach::AllSurfaces,
+    params: schema_of::<RunParams>,
+    result: schema_of::<RunReportSoFar>,
+    events: &[],
+    cancellable: true,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `run_not_continuous` (ADR 0139).
+pub const RUN_NOT_CONTINUOUS: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "run_not_continuous",
+    description: "The Run is not a Continuous crawl, so `run.report_so_far` does not apply to it; call `run.report` once it ends. The details name the Run.",
+    group: ErrorGroup::Program,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's `skip_serializing_if` passes the field by reference"
+)]
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 /// How a crawl's requests ended (ADR 0079).
@@ -123,6 +500,14 @@ pub struct RequestCounts {
     /// How many a site blocked.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub blocked: u64,
+    /// How many Continuous crawl revisits ended unchanged (ADR 0139).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub unchanged: u64,
+    /// How many Continuous crawl URLs ended gone (ADR 0139).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub gone: u64,
     /// How many were left pending.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub pending: u64,
@@ -215,9 +600,15 @@ pub struct LearnedRule {
     pub contradiction: Option<String>,
     /// Each URL it merged with another or refused, in the order the crawl
     /// met them, a pending request it ended `skipped` with `duplicate`
-    /// included.
+    /// included. In a Continuous crawl, bounded to the last
+    /// `crawl.continuous.merged_kept` URLs.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub merged: Vec<String>,
+    /// Total URLs this rule merged, present on a Continuous crawl where
+    /// `crawl.continuous.merged_kept` bounds `merged` (ADR 0139).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub merged_total: Option<u64>,
 }
 
 /// What a learned URL rule learned (ADRs 0005 and 0120).
@@ -316,13 +707,64 @@ pub struct SitemapFailure {
     pub message: String,
 }
 
+/// A syndication source's reads, failures and entry counts (ADRs 0102 and
+/// 0139): entries are counted rather than listed, since a feed can hold up to
+/// 50,000.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SourceReport {
+    /// The URL of the syndication feed.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub url: String,
+    /// How many times the feed was read.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub read: u64,
+    /// How many times reading the feed failed.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub failed: u64,
+    /// The latest failure when the feed could not be read, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub failure: Option<SourceFailure>,
+    /// How many of its entries were added.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub added: u64,
+    /// How many of its entries were not added.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub not_added: u64,
+    /// Those not added, by the reason the Frontier gave, `no_rule` for an
+    /// entry no rule matched, sorted by name.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub not_added_by_reason: Vec<CountOf>,
+}
+
+/// Why a syndication source could not be read (ADRs 0102 and 0139).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SourceFailure {
+    /// Its URL.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub url: String,
+    /// Why, as a name: its fetch's Error code (`response_unavailable`,
+    /// `response_not_ok` for a status or an unreadable feed,
+    /// `response_limit_exceeded`), its skip reason (`robots_txt`), or its
+    /// Block cause.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub code: String,
+    /// The HTTP status the site answered, when one answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub status: Option<u16>,
+    /// Why, in words.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub message: String,
+}
+
 /// Every entry this module defines.
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
-    operations: &[],
+    operations: &[RUN_REPORT_SO_FAR],
     events: &[],
     handler_requests: &[],
-    error_codes: &[],
+    error_codes: &[RUN_NOT_CONTINUOUS],
     plugin_kinds: &[],
     metrics: &[],
     settings: &[],
@@ -368,6 +810,54 @@ pub const ENTRIES: Entries = Entries {
             shared_type: SharedType::RunWarningCode,
             name: BROWSER_VERSION_UNREAD,
             description: "The installed browser's version could not be read, so a `standard` Session's own HTTP transport presented no browser identity.",
+            arrived_in: ARRIVED_IN,
+        },
+        SharedTypeValue {
+            shared_type: SharedType::RunWarningCode,
+            name: REVISIT_BROWSER_SIGNATURE,
+            description: "A Continuous crawl revisited a URL last served by a browser tier using `signature` instead of the configured `revisit.change_check`.",
+            arrived_in: ARRIVED_IN,
+        },
+        SharedTypeValue {
+            shared_type: SharedType::RunWarningCode,
+            name: REVISIT_DOMAIN_BEHIND,
+            description: "A domain in a Continuous crawl fell behind its revisit schedule because Politeness limits hold its requests.",
+            arrived_in: ARRIVED_IN,
+        },
+        SharedTypeValue {
+            shared_type: SharedType::RunWarningCode,
+            name: CONTINUOUS_NO_SINK,
+            description: "A Continuous crawl has no Sink configured, so committed Records remain in its run file and the file will keep growing.",
+            arrived_in: ARRIVED_IN,
+        },
+        SharedTypeValue {
+            shared_type: SharedType::RunWarningCode,
+            name: LASTMOD_GENERATED,
+            description: "A sitemap file of at least 10 entries carried the same `<lastmod>` on at least 90 % of its entries, so its dates were ignored as generated at build time.",
+            arrived_in: ARRIVED_IN,
+        },
+        SharedTypeValue {
+            shared_type: SharedType::RunWarningCode,
+            name: WEBSUB_LISTENER_UNAVAILABLE,
+            description: "`crawl.syndication.websub.mode: auto` started without `http_listener.public_url`, so WebSub subscriptions are disabled and syndication feeds poll normally.",
+            arrived_in: ARRIVED_IN,
+        },
+        SharedTypeValue {
+            shared_type: SharedType::RunWarningCode,
+            name: WEBSUB_PRIVATE_HUB,
+            description: "A syndication feed advertised a WebSub hub on a private address, which was refused.",
+            arrived_in: ARRIVED_IN,
+        },
+        SharedTypeValue {
+            shared_type: SharedType::RunWarningCode,
+            name: WEBSUB_BAD_SIGNATURE,
+            description: "A WebSub push delivery arrived with an invalid `X-Hub-Signature` and was ignored.",
+            arrived_in: ARRIVED_IN,
+        },
+        SharedTypeValue {
+            shared_type: SharedType::RunWarningCode,
+            name: WEBSUB_LEASE_LAPSED,
+            description: "A verified WebSub lease expired before renewal was verified, restoring normal syndication polling.",
             arrived_in: ARRIVED_IN,
         },
         reason(

@@ -329,6 +329,7 @@ fn the_http_listener_port_default_follows_the_product_version(
 #[case::enabled("http_listener.enabled", serde_json::json!(true))]
 #[case::address("http_listener.address", serde_json::json!("127.0.0.1"))]
 #[case::port("http_listener.port", serde_json::json!(7801))]
+#[case::public_url("http_listener.public_url", serde_json::json!("https://crawler.example"))]
 #[case::mcp_oauth_issuer("mcp.oauth.issuer", serde_json::json!("https://auth.example.test"))]
 #[case::mcp_oauth_audience("mcp.oauth.audience", serde_json::json!("https://mcp.example.test/mcp"))]
 fn http_listener_settings_from_code_are_refused_naming_the_files(

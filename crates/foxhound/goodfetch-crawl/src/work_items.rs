@@ -22,7 +22,7 @@
 //! commit writes, not a concern of their own.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock};
 use std::time::SystemTime;
 
 use goodfetch_counted_work::CountedWork;
@@ -35,9 +35,11 @@ use goodfetch_engine::mask::Masks;
 use goodfetch_engine::run_state::{BatchRows, BatchWriter, RunStateTables, run_row};
 use goodfetch_frontier::payload::{self, Payload};
 use goodfetch_frontier::trap_links::{self, Mark};
-use goodfetch_frontier::{Candidate, Declared, Entering, Keyed, Url, sitemap};
+use goodfetch_frontier::{
+    Candidate, Declared, Entering, Keyed, LANE_FIRST_VISIT, LANE_SOURCE, Url, sitemap, syndication,
+};
 use goodfetch_protocol::foxhound::block::BlockCause;
-use goodfetch_protocol::foxhound::crawl::{CrawlRequest, Seed, SitemapSeed};
+use goodfetch_protocol::foxhound::crawl::{CrawlRequest, Seed, SitemapSeed, SyndicationSeed};
 use goodfetch_protocol::foxhound::frontier::{Enqueued, HttpBody, HttpMethod, NotAddedReason};
 use goodfetch_protocol::foxhound::outcomes::{
     AttemptError, CrawlRequestOutcome, DatasetRecords, Ending, NotAddedAtCommit, NothingCommitted,
@@ -46,7 +48,7 @@ use goodfetch_protocol::foxhound::outcomes::{
 use goodfetch_protocol::foxhound::provenance::{
     CertificateExceptionMark, EncodingProvenance, RecordProvenance, RobotsTxtMark, TierProvenance,
 };
-use goodfetch_protocol::foxhound::report::SitemapReport;
+use goodfetch_protocol::foxhound::report::{SitemapReport, SourceReport};
 use goodfetch_protocol::hook::{
     HEADER_FORBIDDEN, HeaderForbiddenDetails, is_forbidden_request_header,
 };
@@ -76,7 +78,8 @@ pub(crate) const TABLES: RunStateTables = RunStateTables {
             error_code TEXT,
             domain_key TEXT,
             priority INTEGER NOT NULL,
-            forefront INTEGER
+            forefront INTEGER,
+            initial_interval_ms INTEGER
         ) STRICT",
         "CREATE INDEX IF NOT EXISTS work_items_by_status ON work_items (status, position)",
         "CREATE INDEX IF NOT EXISTS work_items_unkeyed ON work_items (position)
@@ -131,6 +134,8 @@ const SUCCEEDED: &str = "succeeded";
 const FAILED: &str = "failed";
 const SKIPPED: &str = "skipped";
 const BLOCKED: &str = "blocked";
+const UNCHANGED: &str = "unchanged";
+const GONE: &str = "gone";
 
 /// Whether a work item is still leased to an attempt, which every end of an
 /// attempt checks first.
@@ -146,6 +151,15 @@ const ENDED: &str = "UPDATE work_items SET status = ?1, error_code = NULL WHERE 
 /// that the sitemap read never prepares one, whether or not a page ended
 /// before it (ADR 0140, `F3.prepares.sitemap`).
 pub(crate) const SITEMAP_READ: [&str; 2] = [STILL_LEASED, ENDED];
+
+/// Which source kind a non-handler work item fetches (ADRs 0093 and 0139).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceKind {
+    /// A sitemap or robots.txt fetch.
+    Sitemap,
+    /// An RSS or Atom syndication feed fetch.
+    Syndication,
+}
 
 /// A work item leased to one attempt.
 #[derive(Clone, Debug, PartialEq)]
@@ -163,16 +177,39 @@ pub(crate) struct Leased {
     pub(crate) lease_epoch: u64,
     /// Its domain key and priority, under which it waits again on a retry.
     pub(crate) waiting: Waiting,
-    /// Whether it is a sitemap's fetch, which runs no handler (ADR 0093).
-    pub(crate) sitemap: bool,
+    /// Which source kind this work item fetches when it runs no handler
+    /// (ADRs 0093 and 0139).
+    pub(crate) source: Option<SourceKind>,
     /// Whether it was added through a link its served document's markup
     /// hides, a suspected trap, which a browser tier never follows (ADR
     /// 0035); a link a person reveals in a menu, a tab or a disclosure
     /// leaves it unmarked here.
     pub(crate) trap_link_suspected: bool,
+    /// Whether this lease is a Continuous crawl revisit of a previously
+    /// visited work item (ADR 0139).
+    pub(crate) is_revisit: bool,
+    /// Previous revisit schedule state for this URL when known (loaded on
+    /// spilled revisit lease or resume with 0 extra queries).
+    pub(crate) revisit_previous: goodfetch_frontier::revisit::PreviousState,
+    /// Previous persisted [`RevisitRow`] for this URL when known (loaded on
+    /// revisit lease for conditional GET validators, signature, and `last_tier`).
+    pub(crate) revisit_row: Option<goodfetch_frontier::revisit::RevisitRow>,
+    /// Prior outcome counted in `request_counts` for this revisit, loaded from
+    /// SQLite when `RevisitTracker` spilled or after resume so in-memory `Tally`
+    /// decrements the exact same bucket SQLite decrements (ADR 0139).
+    pub(crate) revisit_previous_outcome: Option<CountedAs>,
+    /// Optional initial revisit interval hint in milliseconds (e.g. from a
+    /// sitemap `<changefreq>` when `revisit.site_hints.changefreq` is enabled).
+    pub(crate) initial_interval_ms: Option<u64>,
 }
 
 impl Leased {
+    /// Whether this work item is a non-handler source fetch (sitemap or
+    /// syndication feed).
+    pub(crate) const fn is_source(&self) -> bool {
+        self.source.is_some()
+    }
+
     /// The same work item as its next lease takes it, once this attempt
     /// left it pending for a retry: one attempt and one try further, under
     /// the next lease epoch.
@@ -181,6 +218,28 @@ impl Leased {
             attempt: self.attempt.saturating_add(1),
             tries: self.tries.saturating_add(1),
             lease_epoch: self.lease_epoch.saturating_add(1),
+            is_revisit: false,
+            ..self
+        }
+    }
+
+    /// Whether this attempt is a Continuous crawl revisit (including retries
+    /// of a revisit attempt after `Leased::next` cleared `is_revisit` for SQL
+    /// pending-claim semantics, ADR 0139).
+    pub(crate) fn is_revisit_attempt(&self) -> bool {
+        self.is_revisit || self.revisit_row.is_some()
+    }
+
+    /// The same work item prepared for a Continuous crawl revisit (ADR 0139):
+    /// keeps its ID, Label, Payload and depth, counts attempts on, resets
+    /// `tries` to 1 for a fresh `crawl.retry.max`, advances `lease_epoch`,
+    /// and marks `is_revisit = true`.
+    pub(crate) fn for_revisit(self) -> Self {
+        Self {
+            attempt: self.attempt.saturating_add(1),
+            tries: 1,
+            lease_epoch: self.lease_epoch.saturating_add(1),
+            is_revisit: true,
             ..self
         }
     }
@@ -191,6 +250,7 @@ impl Leased {
     pub(crate) fn released(self) -> Self {
         Self {
             lease_epoch: self.lease_epoch.saturating_add(1),
+            is_revisit: false,
             ..self
         }
     }
@@ -326,6 +386,12 @@ pub(crate) enum Unsuccessful {
     },
     /// Blocked by its site.
     Blocked(BlockCause),
+    /// A Continuous crawl revisit found the page unchanged and skipped its
+    /// handler (ADR 0139).
+    Unchanged,
+    /// A Continuous crawl URL answered 404 or 410 on `revisit.gone_after`
+    /// revisits in a row and will not be revisited (ADR 0139).
+    Gone,
     /// Back to pending with its attempt uncounted, its error as it was:
     /// the program gave its request back (ADR 0102).
     Released,
@@ -354,6 +420,9 @@ pub(crate) struct Adding<'a> {
     pub(crate) forefront: bool,
     /// Its depth: 0 for a seed.
     pub(crate) depth: u32,
+    /// Optional initial revisit interval hint in milliseconds (e.g. from a
+    /// sitemap `<changefreq>`).
+    pub(crate) initial_interval_ms: Option<u64>,
 }
 
 /// Whether `byte` is an RFC 9110 / RFC 7230 HTTP header name token byte (`tchar`).
@@ -414,22 +483,75 @@ pub(crate) fn check_request_headers(headers: &BTreeMap<String, String>) -> Resul
 /// A `GET`, the method of a sitemap's fetch and of its entries.
 static GET: LazyLock<HttpMethod> = LazyLock::new(HttpMethod::get);
 
+/// How sitemap `<changefreq>` and `<priority>` hints are applied to admitted
+/// entries (`revisit.site_hints.changefreq` and `revisit.site_hints.priority`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SitemapHintPolicy {
+    pub(crate) labels: Arc<goodfetch_fetch_tier::LabelSettings>,
+    pub(crate) run_changefreq: bool,
+    pub(crate) run_priority: bool,
+}
+
+impl SitemapHintPolicy {
+    fn priority_for(&self, label: &str, raw: Option<f32>) -> i64 {
+        if !self
+            .labels
+            .revisit_site_hints_priority(label, self.run_priority)
+        {
+            return 0;
+        }
+        let Some(p) = raw else {
+            return 0;
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "sitemap priority is validated in 0.0..=1.0, so (p - 0.5) * 100.0 fits in -50..=50"
+        )]
+        let scaled = ((f64::from(p) - 0.5) * 100.0).round() as i64;
+        scaled
+    }
+
+    fn initial_interval_for(
+        &self,
+        label: &str,
+        changefreq: Option<sitemap::ChangeFreq>,
+    ) -> Option<u64> {
+        if !self
+            .labels
+            .revisit_site_hints_changefreq(label, self.run_changefreq)
+        {
+            return None;
+        }
+        changefreq.map(sitemap::ChangeFreq::interval_ms)
+    }
+}
+
 /// What a sitemap's read adds: its fetch, a `GET` at depth 0 of no Label,
 /// which runs no handler and writes no outcome, or one of its entries, a
 /// `GET` at depth 0 of its rule's Label, with no Payload (ADR 0093).
-fn from_sitemap(adding: sitemap::Adding<'_>) -> Adding<'_> {
+fn from_sitemap<'a>(adding: sitemap::Adding<'a>, hints: &SitemapHintPolicy) -> Adding<'a> {
+    let (label, priority, initial_interval_ms) = match adding {
+        sitemap::Adding::Entry {
+            label,
+            changefreq,
+            priority,
+        } => (
+            label,
+            hints.priority_for(label, priority),
+            hints.initial_interval_for(label, changefreq),
+        ),
+        sitemap::Adding::Sitemap => ("", 0, None),
+    };
     Adding {
         method: &GET,
         headers: None,
         body: None,
-        label: match adding {
-            sitemap::Adding::Entry(label) => label,
-            sitemap::Adding::Sitemap => "",
-        },
+        label,
         payload: None,
-        priority: 0,
+        priority,
         forefront: false,
         depth: 0,
+        initial_interval_ms,
     }
 }
 
@@ -511,6 +633,20 @@ pub(crate) fn check_seed(
                 payload: None,
             })
         }
+        Seed::Syndication(syndication) => {
+            invariants
+                .frontier()
+                .know_sitemap_rules(&syndication.rules)
+                .map_err(CallError::from)?;
+            syndication
+                .rules
+                .iter()
+                .try_for_each(|rule| payloads.check(&rule.label, None, work))?;
+            Ok(CheckedSeed {
+                seed,
+                payload: None,
+            })
+        }
     }
 }
 
@@ -528,26 +664,139 @@ pub(crate) fn read_sitemap(
     policy: &Policy,
     (id, lease_epoch): (&str, u64),
     document: &sitemap::Document,
+    (options, hints): (sitemap::ReadOptions, &SitemapHintPolicy),
     (keys, work, changed): (&Keys, &CountedWork, &mut Changed),
-) -> rusqlite::Result<Option<Vec<Waiting>>> {
+) -> rusqlite::Result<Option<(Vec<Waiting>, sitemap::ReadOutcome)>> {
     if !still_leased(connection, AttemptKey::new(id, lease_epoch))? {
         return Ok(None);
     }
     let mut positions = Positions::keying(connection, keys.clone())?;
-    sitemap::read(
+    let outcome = sitemap::read(
         connection,
         invariants,
         policy,
         id,
         document,
+        options,
         work,
-        |url, adding| add(connection, &mut positions, url, from_sitemap(adding)),
+        |url, adding| add(connection, &mut positions, url, from_sitemap(adding, hints)),
     )?;
     connection
         .prepare_cached(ENDED)
         .and_then(|mut cached| cached.execute((SUCCEEDED, id)))?;
     changed.fetches_ended += 1;
-    Ok(Some(changed.adds(&mut positions)))
+    Ok(Some((changed.adds(&mut positions), outcome)))
+}
+
+/// Reads `document`, what the syndication feed fetch `id` holding its lease
+/// under `lease_epoch` gave, admitting its entries in one links batch within
+/// `invariants` and `policy` (ADR 0139, ADR 0140 F3), and ends the fetch with
+/// no outcome.
+pub(crate) fn read_syndication(
+    connection: &Connection,
+    invariants: &goodfetch_frontier::Invariants,
+    policy: &Policy,
+    (id, lease_epoch): (&str, u64),
+    document: &syndication::FeedDocument,
+    options: sitemap::ReadOptions,
+    (keys, work, changed): (&Keys, &CountedWork, &mut Changed),
+) -> rusqlite::Result<Option<(Vec<Waiting>, syndication::ReadOutcome)>> {
+    if !still_leased(connection, AttemptKey::new(id, lease_epoch))? {
+        return Ok(None);
+    }
+    let mut positions = Positions::keying(connection, keys.clone())?;
+    let no_hints = SitemapHintPolicy::default();
+    let outcome = syndication::read(
+        connection,
+        invariants,
+        policy,
+        id,
+        (document, options),
+        work,
+        |url, label| {
+            add(
+                connection,
+                &mut positions,
+                url,
+                from_sitemap(
+                    sitemap::Adding::Entry {
+                        label,
+                        changefreq: None,
+                        priority: None,
+                    },
+                    &no_hints,
+                ),
+            )
+        },
+    )?;
+    connection
+        .prepare_cached(ENDED)
+        .and_then(|mut cached| cached.execute((SUCCEEDED, id)))?;
+    changed.fetches_ended += 1;
+    Ok(Some((changed.adds(&mut positions), outcome)))
+}
+
+/// Ends a standing syndication feed fetch whose conditional request answered
+/// `304 Not Modified`, incrementing its read count with no new entries.
+pub(crate) fn read_syndication_unchanged(
+    connection: &Connection,
+    (id, lease_epoch): (&str, u64),
+    changed: &mut Changed,
+) -> rusqlite::Result<bool> {
+    if !still_leased(connection, AttemptKey::new(id, lease_epoch))? {
+        return Ok(false);
+    }
+    syndication::record_unchanged_read(connection, id)?;
+    connection
+        .prepare_cached(ENDED)
+        .and_then(|mut cached| cached.execute((SUCCEEDED, id)))?;
+    changed.fetches_ended += 1;
+    Ok(true)
+}
+
+/// Admits RSS/Atom feeds discovered via `<link rel="alternate">` on a page in
+/// scope (`crawl.syndication.discover`, ADR 0139), returning the newly added
+/// source work items ready to enter their domains' `LANE_SOURCE` queues.
+pub(crate) fn admit_discovered_feeds(
+    connection: &Connection,
+    invariants: &goodfetch_frontier::Invariants,
+    policy: &Policy,
+    feeds: &[String],
+    label: &str,
+    (keys, changed): (&Keys, &mut Changed),
+) -> rusqlite::Result<Vec<Leased>> {
+    if feeds.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut positions = Positions::keying(connection, keys.clone())?;
+    let rules = vec![goodfetch_protocol::foxhound::crawl::SitemapRule {
+        pattern: "**".to_owned(),
+        label: label.to_owned(),
+    }];
+    let no_hints = SitemapHintPolicy::default();
+    for feed_url in feeds {
+        let seed = SyndicationSeed {
+            syndication: feed_url.clone(),
+            rules: rules.clone(),
+        };
+        let answer = syndication::admit_discovered(connection, invariants, policy, &seed, |url| {
+            add(
+                connection,
+                &mut positions,
+                url,
+                from_sitemap(sitemap::Adding::Sitemap, &no_hints),
+            )
+        })?;
+        if matches!(answer, Enqueued::Added { .. }) {
+            positions.mark_syndication_seed();
+        }
+    }
+    let waiting = changed.adds(&mut positions);
+    let mut leased = leasable_added(connection, &waiting)?;
+    for item in &mut leased {
+        item.waiting.lane = LANE_SOURCE;
+    }
+    Ok(leased)
 }
 
 /// Admits each seed through the Frontier within the Run's `invariants` and
@@ -586,6 +835,25 @@ pub(crate) fn admit_seeds(
                     }
                     return Ok(answer);
                 }
+                Seed::Syndication(seed) => {
+                    let answer = admit_syndication_seed(
+                        connection,
+                        positions,
+                        invariants.frontier(),
+                        policy,
+                        seed,
+                    )?;
+                    if matches!(answer, Enqueued::Added { .. }) {
+                        positions.decide(|| {
+                            Decided::Syndication(Box::new((
+                                invariants.shared_frontier(),
+                                policy.clone(),
+                                seed.clone(),
+                            )))
+                        });
+                    }
+                    return Ok(answer);
+                }
             };
             let declared = Declared {
                 method: &seed.method,
@@ -606,6 +874,7 @@ pub(crate) fn admit_seeds(
                 priority: seed.priority,
                 forefront: seed.forefront,
                 depth: 0,
+                initial_interval_ms: None,
             };
             admit(connection, positions, invariants, policy, candidate, adding)
         })
@@ -634,13 +903,45 @@ fn admit_sitemap_seed(
                 connection,
                 positions,
                 url,
-                from_sitemap(sitemap::Adding::Sitemap),
+                from_sitemap(sitemap::Adding::Sitemap, &SitemapHintPolicy::default()),
             )
         },
     );
     positions.admitting = admitting;
     if matches!(answer, Ok(Enqueued::Added { .. })) {
         positions.sitemap_seed = true;
+    }
+    answer
+}
+
+/// Admits the syndication seed `seed` through the Frontier within `invariants`
+/// and `policy`: its feed's fetch, added at its position from `positions`.
+fn admit_syndication_seed(
+    connection: &Connection,
+    positions: &mut Positions,
+    invariants: &goodfetch_frontier::Invariants,
+    policy: &Policy,
+    seed: &SyndicationSeed,
+) -> rusqlite::Result<Enqueued> {
+    let mut admitting = std::mem::take(&mut positions.admitting);
+    let answer = syndication::admit_seed_in(
+        connection,
+        invariants,
+        policy,
+        seed,
+        &mut admitting,
+        |url| {
+            add(
+                connection,
+                positions,
+                url,
+                from_sitemap(sitemap::Adding::Sitemap, &SitemapHintPolicy::default()),
+            )
+        },
+    );
+    positions.admitting = admitting;
+    if matches!(answer, Ok(Enqueued::Added { .. })) {
+        positions.mark_syndication_seed();
     }
     answer
 }
@@ -863,6 +1164,9 @@ pub(crate) enum Decided {
     /// A sitemap seed it answered `added`, with the Frontier's invariants
     /// and the domain policy it was admitted under.
     Sitemap(Box<(Arc<goodfetch_frontier::Invariants>, Policy, SitemapSeed)>),
+    /// A syndication seed it answered `added`, with the Frontier's invariants
+    /// and the domain policy it was admitted under.
+    Syndication(Box<(Arc<goodfetch_frontier::Invariants>, Policy, SyndicationSeed)>),
     /// A request the visited set holds that a link of the attempt's page
     /// reached again, seen as `revealable` says (ADR 0035).
     SeenAgain(Box<(Arc<goodfetch_frontier::Invariants>, Keyed, bool)>),
@@ -926,6 +1230,7 @@ impl Decided {
                         priority: request.priority,
                         forefront: request.forefront,
                         depth: request.depth,
+                        initial_interval_ms: None,
                     },
                     via: request.via,
                 };
@@ -936,6 +1241,10 @@ impl Decided {
             Self::Sitemap(seed) => {
                 let (invariants, policy, seed) = &**seed;
                 admit_sitemap_seed(connection, positions, invariants, policy, seed).map(drop)
+            }
+            Self::Syndication(seed) => {
+                let (invariants, policy, seed) = &**seed;
+                admit_syndication_seed(connection, positions, invariants, policy, seed).map(drop)
             }
             Self::SeenAgain(seen) => {
                 let (invariants, keyed, revealable) = &**seen;
@@ -974,9 +1283,22 @@ pub(crate) struct Positions {
     added: u64,
     /// Whether a sitemap seed is among them.
     sitemap_seed: bool,
+    /// Whether a syndication seed is among them.
+    syndication_seed: bool,
 }
 
 impl Positions {
+    fn mark_syndication_seed(&mut self) {
+        self.syndication_seed = true;
+    }
+
+    fn apply_adds(&mut self, changed: &mut Changed) -> Vec<Waiting> {
+        changed.added += std::mem::take(&mut self.added);
+        changed.sitemap_seed |= std::mem::take(&mut self.sitemap_seed);
+        changed.syndication_seed |= std::mem::take(&mut self.syndication_seed);
+        self.keyed()
+    }
+
     /// The positions after everything the run file `connection` holds,
     /// admitting against the run file alone.
     pub(crate) fn of(connection: &Connection) -> rusqlite::Result<Self> {
@@ -998,6 +1320,7 @@ impl Positions {
             decided: None,
             added: 0,
             sitemap_seed: false,
+            syndication_seed: false,
         })
     }
 
@@ -1157,9 +1480,12 @@ pub(crate) fn add(
         .map(serde_json::to_string)
         .transpose()
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+    let initial_interval_ms = adding
+        .initial_interval_ms
+        .map(|ms| i64::try_from(ms).unwrap_or(i64::MAX));
     let id: String = connection.prepare_cached("INSERT INTO work_items
-             (id, position, url, method, headers, body, label, depth, status, attempts, retried_from, lease_epoch, priority, forefront, domain_key)
-         VALUES (CAST(?1 AS TEXT), ?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', 0, 0, 0, ?8, CASE WHEN ?9 THEN ?1 END, ?10)
+             (id, position, url, method, headers, body, label, depth, status, attempts, retried_from, lease_epoch, priority, forefront, domain_key, initial_interval_ms)
+         VALUES (CAST(?1 AS TEXT), ?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', 0, 0, 0, ?8, CASE WHEN ?9 THEN ?1 END, ?10, ?11)
          RETURNING id").and_then(|mut cached| cached.query_row((
             position,
             url.as_str(),
@@ -1171,6 +1497,7 @@ pub(crate) fn add(
             adding.priority,
             adding.forefront,
             key.as_deref(),
+            initial_interval_ms,
         ), |row| row.get(0)))?;
     payload::store(connection, &id, adding.payload.map(|payload| &**payload))?;
     positions.added += 1;
@@ -1181,6 +1508,11 @@ pub(crate) fn add(
             priority: adding.priority,
             order: position,
             forefront: adding.forefront,
+            lane: if adding.label.is_empty() {
+                LANE_SOURCE
+            } else {
+                LANE_FIRST_VISIT
+            },
         });
     }
     Ok(id)
@@ -1249,10 +1581,11 @@ pub(crate) fn unkeyed(
 ) -> rusqlite::Result<Vec<(String, Waiting)>> {
     connection
         .prepare_cached(
-            "SELECT url, id, priority, position, forefront IS NOT NULL FROM work_items
+            "SELECT url, id, priority, position, forefront IS NOT NULL, label = '' FROM work_items
              WHERE domain_key IS NULL ORDER BY position LIMIT ?1",
         )?
         .query_map([i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
+            let is_source: bool = row.get(5)?;
             Ok((
                 row.get(0)?,
                 Waiting {
@@ -1261,6 +1594,11 @@ pub(crate) fn unkeyed(
                     priority: row.get(2)?,
                     order: row.get(3)?,
                     forefront: row.get(4)?,
+                    lane: if is_source {
+                        LANE_SOURCE
+                    } else {
+                        LANE_FIRST_VISIT
+                    },
                 },
             ))
         })?
@@ -1292,18 +1630,24 @@ pub(crate) fn waiting(
 ) -> rusqlite::Result<Vec<Waiting>> {
     let bound = i64::try_from(bound).unwrap_or(i64::MAX);
     let row = |row: &rusqlite::Row<'_>| {
+        let is_source: bool = row.get(5)?;
         Ok(Waiting {
             id: row.get(0)?,
             key: row.get(1)?,
             priority: row.get(2)?,
             order: row.get(3)?,
             forefront: row.get(4)?,
+            lane: if is_source {
+                LANE_SOURCE
+            } else {
+                LANE_FIRST_VISIT
+            },
         })
     };
     match key {
         Some(key) => connection
             .prepare_cached(
-                "SELECT id, domain_key, priority, position, forefront IS NOT NULL FROM work_items
+                "SELECT id, domain_key, priority, position, forefront IS NOT NULL, label = '' FROM work_items
                  WHERE status = 'pending' AND domain_key = ?1
                  ORDER BY forefront DESC, priority DESC, position LIMIT ?2",
             )?
@@ -1311,8 +1655,8 @@ pub(crate) fn waiting(
             .collect(),
         None => connection
             .prepare_cached(
-                "SELECT id, domain_key, priority, position, forefront IS NOT NULL FROM (
-                     SELECT id, domain_key, priority, position, forefront, row_number() OVER (
+                "SELECT id, domain_key, priority, position, forefront IS NOT NULL, label = '' FROM (
+                     SELECT id, domain_key, priority, position, forefront, label, row_number() OVER (
                          PARTITION BY domain_key ORDER BY forefront DESC, priority DESC, position
                      ) AS rank
                      FROM work_items WHERE status = 'pending' AND domain_key IS NOT NULL
@@ -1329,7 +1673,7 @@ pub(crate) fn lease(connection: &Connection, ids: &[String]) -> rusqlite::Result
     let mut statement = connection.prepare_cached("UPDATE work_items SET status = 'leased', attempts = attempts + 1, lease_epoch = lease_epoch + 1
          WHERE id = ?1 AND status = 'pending'
          RETURNING id, url, label, attempts, lease_epoch, domain_key, priority, position,
-             forefront IS NOT NULL, method, body, attempts - retried_from, headers")?;
+             forefront IS NOT NULL, method, body, attempts - retried_from, headers, initial_interval_ms")?;
     leased_rows(connection, &mut statement, ids)
 }
 
@@ -1339,7 +1683,7 @@ pub(crate) fn lease(connection: &Connection, ids: &[String]) -> rusqlite::Result
 pub(crate) fn leasable(connection: &Connection, ids: &[String]) -> rusqlite::Result<Vec<Leased>> {
     let mut statement = connection.prepare_cached(
         "SELECT id, url, label, attempts + 1, lease_epoch + 1, domain_key, priority, position,
-             forefront IS NOT NULL, method, body, attempts + 1 - retried_from, headers
+             forefront IS NOT NULL, method, body, attempts + 1 - retried_from, headers, initial_interval_ms
          FROM work_items WHERE id = ?1 AND status = 'pending'",
     )?;
     leased_rows(connection, &mut statement, ids)
@@ -1362,25 +1706,111 @@ pub(crate) fn leasable_added(
     Ok(rows)
 }
 
-/// Leases the work item of each attempt of `claims` that is still pending
-/// as it was when its row was read ([`leasable`]): its lease epoch one
-/// below the attempt's. Answers the IDs it did not lease, whose attempts
-/// then end with their lease lost.
-pub(crate) fn claim(
+/// Each revisit work item of `ids` whose status is ended (`succeeded`,
+/// `failed`, `unchanged`), in that order, as its next revisit lease takes it:
+/// attempts and lease epoch one up, `tries = 1`, `is_revisit = true`, with its
+/// prior revisit schedule state loaded in the same query.
+/// Reads on one of the run file's readers without mutating anything.
+pub(crate) fn leasable_revisits(
     connection: &Connection,
-    claims: &[AttemptKey<String>],
-) -> rusqlite::Result<Vec<String>> {
+    ids: &[String],
+) -> rusqlite::Result<Vec<Leased>> {
     let mut statement = connection.prepare_cached(
+        "SELECT w.id, w.url, w.label, w.attempts + 1, w.lease_epoch + 1, w.domain_key,
+                w.priority, w.position, w.forefront IS NOT NULL, w.method, w.body, 1, w.headers,
+                w.initial_interval_ms
+         FROM work_items w
+         WHERE w.id = ?1 AND w.status IN ('succeeded', 'failed', 'unchanged')",
+    )?;
+    let mut prev_stmt = connection.prepare_cached(
+        "SELECT interval_ms, last_fetched_at, last_changed_at, signature, etag, last_modified,
+                visits, changes, consecutive_gone, last_tier, at_min_floor, floor_at_ms
+         FROM revisits WHERE work_item = ?1",
+    )?;
+    let mut rows = leased_rows(connection, &mut statement, ids)?;
+    for row in &mut rows {
+        row.is_revisit = true;
+        row.revisit_previous_outcome =
+            latest_outcome(connection, &row.crawl_request.id)?.map(|o| counted_as(&o.ending));
+        if let Some(prev_row) = prev_stmt
+            .query_row([&row.crawl_request.id], |r| {
+                let opt_u64 = |idx| -> rusqlite::Result<Option<u64>> {
+                    Ok(r.get::<_, Option<i64>>(idx)?
+                        .map(|v| u64::try_from(v).unwrap_or(0)))
+                };
+                Ok(goodfetch_frontier::revisit::RevisitRow {
+                    work_item: row.crawl_request.id.clone(),
+                    identity: row.crawl_request.url.clone(),
+                    domain_key: row.waiting.key.clone(),
+                    next_visit_at: None,
+                    interval_ms: opt_u64(0)?,
+                    last_fetched_at: opt_u64(1)?,
+                    last_changed_at: opt_u64(2)?,
+                    signature: r.get(3)?,
+                    etag: r.get(4)?,
+                    last_modified: r.get(5)?,
+                    visits: u64::try_from(r.get::<_, i64>(6)?).unwrap_or(0),
+                    changes: u64::try_from(r.get::<_, i64>(7)?).unwrap_or(0),
+                    consecutive_gone: u32::try_from(r.get::<_, i64>(8)?).unwrap_or(0),
+                    last_tier: r.get(9)?,
+                    at_min_floor: r.get::<_, i64>(10)? != 0,
+                    floor_at_ms: opt_u64(11)?,
+                })
+            })
+            .optional()?
+        {
+            row.revisit_previous = goodfetch_frontier::revisit::PreviousState {
+                interval_ms: prev_row.interval_ms,
+                visits: prev_row.visits,
+                changes: prev_row.changes,
+            };
+            row.revisit_row = Some(prev_row);
+        }
+    }
+    Ok(rows)
+}
+
+/// One work item being claimed in [`claim`]: either a normal pending work
+/// item or a due Continuous crawl revisit re-admitted and claimed in the same
+/// transaction (ADR 0139, ADR 0140).
+#[derive(Clone, Debug)]
+pub(crate) struct Claiming {
+    pub(crate) key: AttemptKey<String>,
+    pub(crate) revisit: bool,
+}
+
+/// Leases the work item of each attempt of `claims` that is still pending (or
+/// ended and due for revisit when `revisit` is set) as it was when its row was
+/// read: its lease epoch one below the attempt's. Answers the IDs it did not
+/// lease, whose attempts then end with their lease lost.
+pub(crate) fn claim(connection: &Connection, claims: &[Claiming]) -> rusqlite::Result<Vec<String>> {
+    let mut pending_stmt = connection.prepare_cached(
         "UPDATE work_items SET status = 'leased', attempts = attempts + 1, lease_epoch = lease_epoch + 1
          WHERE id = ?1 AND status = 'pending' AND lease_epoch + 1 = ?2",
     )?;
     let mut unclaimed = Vec::new();
-    for AttemptKey {
-        work_item: id,
-        lease_epoch,
+    for Claiming {
+        key: AttemptKey {
+            work_item: id,
+            lease_epoch,
+        },
+        revisit,
     } in claims
     {
-        if statement.execute((id, integer(*lease_epoch)))? == 0 {
+        if *revisit {
+            let mut revisit_stmt = connection.prepare_cached(
+                "UPDATE work_items
+                 SET status = 'leased', error_code = NULL, retried_from = attempts,
+                     attempts = attempts + 1, lease_epoch = lease_epoch + 1
+                 WHERE id = ?1 AND status IN ('succeeded', 'failed', 'unchanged')
+                   AND lease_epoch + 1 = ?2",
+            )?;
+            if revisit_stmt.execute((id, integer(*lease_epoch)))? == 0 {
+                unclaimed.push(id.clone());
+            } else if let Some(outcome) = latest_outcome(connection, id)? {
+                count(connection, &outcome.ending, -1)?;
+            }
+        } else if pending_stmt.execute((id, integer(*lease_epoch)))? == 0 {
             unclaimed.push(id.clone());
         }
     }
@@ -1436,15 +1866,32 @@ fn leased_rows(
                         priority: row.get(6)?,
                         order: row.get(7)?,
                         forefront: row.get(8)?,
+                        lane: LANE_FIRST_VISIT,
                     },
-                    sitemap: false,
+                    source: None,
                     trap_link_suspected: false,
+                    is_revisit: false,
+                    revisit_previous: goodfetch_frontier::revisit::PreviousState::default(),
+                    revisit_row: None,
+                    revisit_previous_outcome: None,
+                    initial_interval_ms: row
+                        .get::<_, Option<i64>>(13)?
+                        .and_then(|v| u64::try_from(v).ok()),
                 })
             })
             .optional()?;
         if let Some(mut row) = row {
             row.crawl_request.payload = payload::of_request(connection, &row.crawl_request.id)?;
-            row.sitemap = sitemap::is_fetch(connection, &row.crawl_request.id)?;
+            row.source = if sitemap::is_fetch(connection, &row.crawl_request.id)? {
+                Some(SourceKind::Sitemap)
+            } else if syndication::is_fetch(connection, &row.crawl_request.id)? {
+                Some(SourceKind::Syndication)
+            } else {
+                None
+            };
+            if row.is_source() {
+                row.waiting.lane = LANE_SOURCE;
+            }
             row.trap_link_suspected = trap_links::suspected(connection, &row.crawl_request.id)?
                 == Some(trap_links::Mark::Hidden);
             leased.push(row);
@@ -1521,23 +1968,62 @@ pub(crate) struct Committed<'a> {
     pub(crate) clean_up_rules: &'a CleanUpRules,
 }
 
-/// The digest of the Clean-up rules a Run holds to, which the Provenance of
-/// each of its Records names. The Run's start records it and nothing
-/// changes it, so a crawl reads it from its run file once, in its first
-/// commit that keeps Records, and for no Record after (ADR 0140's F4). A
-/// clone shares what was read.
+/// Cached state of a Run's Clean-up rules digest: unread until the first
+/// commit that keeps Records or the first Safe-point switch.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct CleanUpRules(Arc<OnceLock<Option<String>>>);
+enum CachedDigest {
+    #[default]
+    Unread,
+    Read(Option<String>),
+}
+
+/// The digest of the Clean-up rules a Run holds to, which the Provenance of
+/// each of its Records names. A crawl reads it from its run file once, in
+/// its first commit that keeps Records, and for no Record after (ADR 0140's
+/// F4); a Continuous crawl under `clean_up.follow_latest` updates it in
+/// memory at each Safe point where the Run adopts a new version (ADR 0139).
+/// A clone shares what was read.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CleanUpRules(
+    #[expect(
+        clippy::disallowed_types,
+        reason = "uncontended in-memory cache of the Run's current Clean-up rules digest, never held across `.await` (ADR 0060)"
+    )]
+    Arc<std::sync::Mutex<CachedDigest>>,
+);
 
 impl CleanUpRules {
     /// The digest, read from the run file `connection` holds unless a
-    /// commit read it before.
+    /// commit read it before or a Safe-point switch updated it.
     fn digest(&self, connection: &Connection) -> rusqlite::Result<Option<String>> {
-        if let Some(read) = self.0.get() {
+        if let CachedDigest::Read(read) = &*self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
             return Ok(read.clone());
         }
         let digest = run_row::clean_up_digest(connection)?;
-        Ok(self.0.get_or_init(|| digest).clone())
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &*guard {
+            CachedDigest::Read(read) => Ok(read.clone()),
+            CachedDigest::Unread => {
+                *guard = CachedDigest::Read(digest.clone());
+                Ok(digest)
+            }
+        }
+    }
+
+    /// Updates the cached digest after a Safe-point Clean-up rules switch
+    /// (ADR 0139), so subsequent Records carry the new version in Provenance.
+    pub(crate) fn set(&self, digest: Option<String>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = CachedDigest::Read(digest);
     }
 }
 
@@ -1689,6 +2175,14 @@ pub(crate) fn end(
             set(BLOCKED, None)?;
             Ending::Blocked { cause }
         }
+        Unsuccessful::Unchanged => {
+            set(UNCHANGED, None)?;
+            Ending::Unchanged
+        }
+        Unsuccessful::Gone => {
+            set(GONE, None)?;
+            Ending::Gone
+        }
         Unsuccessful::Released => {
             connection
                 .prepare_cached(
@@ -1818,6 +2312,10 @@ fn write_outcome(write: &mut EndWrite<'_>, id: &str, ending: Ending) -> rusqlite
         changed.fetches_ended += 1;
         return sitemap::ended(connection, id, &ending);
     }
+    if syndication::is_fetch(connection, id)? {
+        changed.fetches_ended += 1;
+        return syndication::ended(connection, id, &ending);
+    }
     let (url, label, depth, attempts): (String, String, u32, u32) = connection
         .prepare_cached("SELECT url, label, depth, attempts FROM work_items WHERE id = ?1")
         .and_then(|mut cached| {
@@ -1887,6 +2385,27 @@ fn write_outcome(write: &mut EndWrite<'_>, id: &str, ending: Ending) -> rusqlite
     Ok(())
 }
 
+/// Reads the Label name of work item `id`, if present.
+pub(crate) fn label_of(connection: &Connection, id: &str) -> rusqlite::Result<Option<String>> {
+    connection
+        .prepare_cached("SELECT label FROM work_items WHERE id = ?1")?
+        .query_row([id], |row| row.get(0))
+        .optional()
+}
+
+/// Removes earlier outcome rows for `id`, keeping only the latest outcome row
+/// while `request_counts` and `revisits` keep the counters (ADR 0139).
+pub(crate) fn prune_old_outcomes(connection: &Connection, id: &str) -> rusqlite::Result<()> {
+    connection
+        .prepare_cached(
+            "DELETE FROM outcomes
+             WHERE work_item = ?1
+               AND position < (SELECT max(position) FROM outcomes WHERE work_item = ?1)",
+        )?
+        .execute([id])?;
+    Ok(())
+}
+
 /// What an ended request counts under among its Run's ended requests: its
 /// kind, and its skip reason, Error code or Block cause, none for
 /// `succeeded`.
@@ -1910,18 +2429,21 @@ pub(crate) struct Changed {
     pub(crate) fetches_reopened: u64,
     /// Whether it added a sitemap seed.
     pub(crate) sitemap_seed: bool,
+    /// Whether it added a syndication seed.
+    pub(crate) syndication_seed: bool,
     /// Each sitemap seed's report after it, when it changed them
     /// ([`Changed::with_sitemaps`]).
     pub(crate) sitemaps: Option<Vec<SitemapReport>>,
+    /// Each syndication source's report after it, when it changed them
+    /// ([`Changed::with_sitemaps`]).
+    pub(crate) sources: Option<Vec<SourceReport>>,
 }
 
 impl Changed {
     /// Counts the work items `positions` added, and answers them keyed,
     /// in order, as [`Positions::keyed`] does.
     pub(crate) fn adds(&mut self, positions: &mut Positions) -> Vec<Waiting> {
-        self.added += std::mem::take(&mut positions.added);
-        self.sitemap_seed |= std::mem::take(&mut positions.sitemap_seed);
-        positions.keyed()
+        positions.apply_adds(self)
     }
 
     /// Counts what another job, or another part of the same one, `other`,
@@ -1933,8 +2455,12 @@ impl Changed {
         self.reopened.extend(other.reopened);
         self.fetches_reopened += other.fetches_reopened;
         self.sitemap_seed |= other.sitemap_seed;
+        self.syndication_seed |= other.syndication_seed;
         if other.sitemaps.is_some() {
             self.sitemaps = other.sitemaps;
+        }
+        if other.sources.is_some() {
+            self.sources = other.sources;
         }
     }
 
@@ -1943,9 +2469,9 @@ impl Changed {
         *self == Self::default()
     }
 
-    /// The same, with each sitemap seed's report as `connection`'s
-    /// transaction holds them once the job is done, when the job changed
-    /// them: it added a sitemap seed, or ended a sitemap's fetch.
+    /// The same, with each sitemap seed's and syndication source's report as
+    /// `connection`'s transaction holds them once the job is done, when the
+    /// job changed them.
     ///
     /// # Errors
     ///
@@ -1953,6 +2479,9 @@ impl Changed {
     pub(crate) fn with_sitemaps(mut self, connection: &Connection) -> rusqlite::Result<Self> {
         if self.sitemap_seed || self.fetches_ended > 0 {
             self.sitemaps = Some(sitemap::reports(connection)?);
+        }
+        if self.syndication_seed || self.fetches_ended > 0 {
+            self.sources = Some(syndication::reports(connection)?);
         }
         Ok(self)
     }

@@ -879,6 +879,7 @@ export type Enqueued =
  * - `max_path_segments`: Its URL's path has more segments than `crawl.max_path_segments`.
  * - `max_segment_repeats`: A segment of its URL's path repeats more than `crawl.max_segment_repeats`.
  * - `max_sitemap_nesting`: A sitemap nested more levels under its sitemap seed than `crawl.max_sitemap_nesting` (ADR 0093).
+ * - `max_entry_age`: A dated sitemap or syndication entry older than `crawl.continuous.max_entry_age` in a Continuous crawl (ADR 0139).
  * - `path_budget`: The first entry of `crawl.path_budgets` whose pattern its URL's path and query match already counted that entry's `max_requests`.
  * - `trap_path`: Its URL's path falls under a trap the Frontier learned and closed (ADR 0005): a path pattern whose pages brought no new page and no URL outside it, which leaves a finished Run `unverified`.
  * - `no_rule`: A sitemap entry no rule of its sitemap seed matches (ADR 0093).
@@ -900,6 +901,7 @@ export type NotAddedReason =
   | "max_path_segments"
   | "max_segment_repeats"
   | "max_sitemap_nesting"
+  | "max_entry_age"
   | "path_budget"
   | "trap_path"
   | "no_rule"
@@ -2232,13 +2234,13 @@ export type SecretFailure =
  */
 export type SecretInputRefusedReason = "invalid_certificate_exception";
 /**
- * What a crawl starts from (ADR 0093): a request, or a sitemap seed, which
- * seeds the entries of a site's sitemaps.
+ * What a crawl starts from (ADR 0093): a request, a sitemap seed, or a
+ * syndication seed, which seeds the entries of an RSS or Atom feed.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "Seed".
  */
-export type Seed = RequestSeed | SitemapSeed;
+export type Seed = RequestSeed | SitemapSeed | SyndicationSeed;
 /**
  * A Session's event a program listens to.
  *
@@ -3536,6 +3538,55 @@ export interface Chunk {
    * Where its bytes start in the body.
    */
   offset: number;
+}
+/**
+ * What a Run's report records of the Clean-up rules it held to (ADRs 0047
+ * and 0139): the digest and publication date of the current version, and
+ * each switch adopted at a Safe point under `clean_up.follow_latest`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "CleanUpRulesReport".
+ */
+export interface CleanUpRulesReport {
+  /**
+   * When that version was published, in RFC 3339.
+   */
+  publishedAt: PointInTime;
+  /**
+   * Every switch to a newer Clean-up rules version adopted at a Safe point
+   * under `clean_up.follow_latest`, in order; absent when none occurred.
+   */
+  switches?: CleanUpRulesSwitch[];
+  /**
+   * The digest, `sha256:<hex>`, of the Clean-up rules version the Run held
+   * to (the latest version adopted when `clean_up.follow_latest` switched).
+   */
+  version: string;
+}
+/**
+ * One switch to a newer Clean-up rules version adopted at a Safe point
+ * under `clean_up.follow_latest` (ADR 0139).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "CleanUpRulesSwitch".
+ */
+export interface CleanUpRulesSwitch {
+  /**
+   * The digest, `sha256:<hex>`, the Run held before the switch.
+   */
+  fromVersion: string;
+  /**
+   * When the adopted version was published, in RFC 3339.
+   */
+  publishedAt: PointInTime;
+  /**
+   * When the Run adopted the new version at its Safe point, in RFC 3339.
+   */
+  switchedAt: PointInTime;
+  /**
+   * The digest, `sha256:<hex>`, the Run adopted at the switch.
+   */
+  toVersion: string;
 }
 /**
  * What `locator.click` takes: the locator whose element it clicks.
@@ -10892,6 +10943,12 @@ export interface RunReport {
    */
   checkpoint?: Checkpoint | null;
   /**
+   * The Clean-up rules version and publication date the Run held to, and
+   * any switches adopted under `clean_up.follow_latest` (ADRs 0047 and
+   * 0139).
+   */
+  cleanUpRules?: CleanUpRulesReport | null;
+  /**
    * Whether its results cover its scope.
    */
   completeness: Completeness;
@@ -12078,6 +12135,30 @@ export interface SitemapRule {
    * The URL pattern.
    */
   pattern: string;
+}
+/**
+ * A syndication feed seed (ADRs 0093, 0119 and 0139): `syndication` names an
+ * RSS 2.0, RSS 1.0 or Atom 1.0 feed. The engine reads it once the Run is
+ * running, through the domain policy, Politeness and robots.txt, running no
+ * handler; each entry's link is checked as an enqueue is, at depth 0, with
+ * the Label of the first rule whose pattern matches its URL and no Payload,
+ * and one no rule matches is not added, with `no_rule`, while one outside the
+ * scope is not added, with `out_of_scope`. The seed widens the crawl's scope
+ * by the host of the URL it names. In a batch crawl it is read once.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SyndicationSeed".
+ */
+export interface SyndicationSeed {
+  /**
+   * The rules that give each entry its Label, in order: the first whose
+   * pattern matches the entry's URL wins.
+   */
+  rules: SitemapRule[];
+  /**
+   * The URL of the RSS 2.0, RSS 1.0 or Atom 1.0 feed.
+   */
+  syndication: string;
 }
 /**
  * What `$/seeds` carries: the next seeds a Client streams to a

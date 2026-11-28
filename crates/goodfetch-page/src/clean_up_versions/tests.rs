@@ -302,3 +302,379 @@ async fn versions_no_run_holds_are_kept_within_their_bound() {
         (true, KEPT_VERSIONS + 1, true, KEPT_VERSIONS + 2)
     );
 }
+
+/// Switching Clean-up rules versions via `Versions::refresh_run` invokes
+/// `Interception`'s `on_switch` callback (`HostCaches::clear_run` and served
+/// cosmetic cache eviction), dropping the Run's `filter_lists.host_cache`
+/// entries and reading the new version's generic set so no page mixes versions,
+/// while throttling repeated refresh checks within `REFRESH_CHECK_INTERVAL`
+/// (spec #2164 story 11, #1873).
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end test exercises Interception, Versions::refresh_run, HostCaches::clear_run, served cosmetic eviction, and refresh throttling"
+)]
+#[tokio::test(start_paused = true)]
+async fn switching_clean_up_rules_drops_host_cache_and_uses_new_generic_set() {
+    use goodfetch_clean_up_rules::removal::{self, Rules};
+    use goodfetch_counted_work::{CountedWork, ParsedHtml};
+    use goodfetch_engine::entropy::Entropy;
+    use goodfetch_engine::home::RunStateLocation;
+    use goodfetch_engine::run_state::RunStateOptions;
+    use goodfetch_engine::runs::{EndedBy, Start, Started};
+    use goodfetch_engine::settings::Opening;
+    use goodfetch_engine::transport::{self, Network};
+    use goodfetch_engine::{
+        CallContext, CallError, Channel, Composition, Contribution, Dependencies, Engine, Handler,
+        Identity,
+    };
+    use goodfetch_protocol::catalog::{
+        Operation, OperationClass, OperationKind, Product, Reach, Stability, schema_of,
+    };
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::run::{RunId, RunKind, Tags};
+    use goodfetch_protocol::settings::UPSTREAM_LISTS;
+    use serde_json::{Map, Value};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    use crate::interception::{Interception, RunPowers};
+
+    const SWITCH_TEST_OP: Operation = Operation {
+        name: "test.switch_clean_up",
+        description: "Exercises Versions::refresh_run -> on_switch -> HostCaches::clear_run.",
+        class: OperationClass::Effect,
+        kind: OperationKind::RoundTrip,
+        reach: Reach::AllSurfaces,
+        params: schema_of::<Value>,
+        result: schema_of::<Value>,
+        events: &[],
+        cancellable: false,
+        input: None,
+        bound: None,
+        stability: Stability::Experimental,
+        deprecated: None,
+        arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
+    };
+
+    async fn keep_fresh(sources: &Sources, now: jiff::Timestamp, ads_rule: &str) -> Version {
+        let manifest = CleanUpRulesManifest {
+            format_version: CLEAN_UP_RULES.version,
+            source: RulesSource::Upstream,
+            published_at: SystemTime::from(now - jiff::SignedDuration::from_hours(1)),
+            expires_at: Some(SystemTime::from(now + jiff::SignedDuration::from_hours(24))),
+            lists: RulesLists {
+                ads: "easylist.txt".to_owned(),
+                trackers: "easyprivacy.txt".to_owned(),
+                annoyances: "fanboy-annoyance.txt".to_owned(),
+                unbreak: "brave-unbreak.txt".to_owned(),
+            },
+        };
+        let mut files: Vec<(String, Vec<u8>)> = manifest
+            .lists
+            .files()
+            .into_iter()
+            .map(|(list, file)| {
+                let body = if list == "ads" {
+                    ads_rule.as_bytes().to_vec()
+                } else {
+                    Vec::new()
+                };
+                (file.to_owned(), body)
+            })
+            .collect();
+        files.push((MANIFEST_FILE.to_owned(), manifest_file(&manifest)));
+        let (version, _) = sources
+            .kept
+            .keep(RulesSource::Upstream, files, now)
+            .await
+            .unwrap();
+        version
+    }
+
+    let env = TestEnv::new();
+    let product_version = ProductVersion::parse("1.4.0").unwrap();
+    let home = Home::new(env.home().to_owned());
+    let state_path = home.per_major(&product_version).join(super::STATE_FILE);
+    let upstream_lists: BTreeMap<String, String> = UPSTREAM_LISTS
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    let test_clock = Clock::paused(env.start_time());
+    let now = now_of(test_clock);
+
+    let prep_sources = Sources {
+        fetching: Fetching::new(test_clock),
+        kept: Kept::in_home(&home, TaskOwner::root(BlockingPolicy::Inline)),
+        state: state_path.clone(),
+        channel: String::new(),
+        lists: upstream_lists.clone(),
+        limits: Limits::default(),
+    };
+    let v1 = keep_fresh(&prep_sources, now, "##.v1-ad\n").await;
+    let v2 = keep_fresh(&prep_sources, now, "##.v2-ad\n").await;
+    assert_ne!(v1.digest, v2.digest);
+    prep_sources
+        .write_state(json!({
+            "upstream": { "version": v1.digest, "lists": upstream_lists }
+        }))
+        .await;
+
+    let interception = Interception::default();
+    let interception_for_op = interception.clone();
+    let state_for_op = state_path.clone();
+    let lists_for_op = upstream_lists.clone();
+    let v1_digest = v1.digest.clone();
+    let v2_digest = v2.digest.clone();
+    let clock_for_op = test_clock;
+
+    let composition = Composition::default()
+        .with(goodfetch_engine::contribution())
+        .with(
+            Contribution::new("test")
+                .with_clean_up_versions(interception.versions() as _)
+                .with_handler(Handler::new(
+                    &SWITCH_TEST_OP,
+                    move |_params: Value, context: CallContext| {
+                        let interception = interception_for_op.clone();
+                        let state_path = state_for_op.clone();
+                        let upstream_lists = lists_for_op.clone();
+                        let v1_digest = v1_digest.clone();
+                        let v2_digest = v2_digest.clone();
+                        async move {
+                            let settings_map: Map<String, Value> = serde_json::from_value(json!({
+                                "clean_up": { "update": "upstream", "follow_latest": true },
+                                "filter_lists": { "ads": true }
+                            }))
+                            .unwrap();
+                            let (settings, _) = context
+                                .engine()
+                                .settings()
+                                .open(Opening {
+                                    run: Some(Product::Collie),
+                                    settings: settings_map,
+                                    ..Opening::default()
+                                })
+                                .await
+                                .unwrap();
+                            let started = context
+                                .runs()
+                                .start(Start {
+                                    run_id: Some(RunId::parse("switch-cache").unwrap()),
+                                    tags: Tags::default(),
+                                    kind: RunKind::Collie,
+                                    needs: Product::Collie,
+                                    inputs: BTreeMap::new(),
+                                    ended_by: EndedBy::Driver,
+                                    initialize: None,
+                                    policy_version: None,
+                                    weakened: Vec::new(),
+                                    binding: None,
+                                    clean_up_digest: None,
+                                    checkpoint_interval: None,
+                                    timeout: None,
+                                    settings: Some(settings),
+                                    detached: false,
+                                })
+                                .await
+                                .map_err(goodfetch_engine::run::start_error)?;
+                            let Started::New(run) = started else {
+                                panic!("expected new Run");
+                            };
+                            let powers = RunPowers::new(
+                                run.identity.clone(),
+                                run.state.clone(),
+                                run.trace.clone(),
+                                run.warnings.clone(),
+                                run.keys.secrets().clone(),
+                                run.governor.clone(),
+                            );
+                            let refresher = context
+                                .runs()
+                                .clean_up_refresher(&run, RunKind::Collie)
+                                .expect("clean_up_refresher");
+
+                            let html = "<html><body><div class=\"v1-ad\">old</div><div class=\"v2-ad\">new</div><p>keep</p></body></html>";
+                            let work = CountedWork::default();
+
+                            // Page 1 under v1 populates the Run's HostCaches entry and removes only .v1-ad.
+                            let cosmetic1 = interception
+                                .served_cosmetic(&powers)
+                                .await
+                                .expect("cosmetic v1");
+                            assert_eq!(cosmetic1.version, v1_digest);
+                            let doc1 = ParsedHtml::from(html);
+                            let removed1 = removal::remove(
+                                &doc1,
+                                "https://news.test/story",
+                                Rules {
+                                    lists: &cosmetic1.lists,
+                                    version: &cosmetic1.version,
+                                    choices: &cosmetic1.choices,
+                                    hosts: &cosmetic1.hosts,
+                                },
+                                &work,
+                            );
+                            assert_eq!(
+                                removed1
+                                    .removed
+                                    .iter()
+                                    .map(|r| r.rule.as_str())
+                                    .collect::<Vec<_>>(),
+                                vec![".v1-ad"]
+                            );
+                            assert_eq!(
+                                cosmetic1.hosts.entries(),
+                                1,
+                                "v1 must populate the Run's host cache"
+                            );
+
+                            // Publish v2 into the upstream state file and trigger Versions::refresh_run.
+                            replace(
+                                &state_path,
+                                json!({
+                                    "upstream": { "version": v2_digest, "lists": upstream_lists }
+                                })
+                                .to_string()
+                                .as_bytes(),
+                            )
+                            .unwrap();
+                            let switched = refresher
+                                .refresh()
+                                .await
+                                .expect("refresh_run must switch from v1 to v2");
+                            assert_eq!(switched.from_version, v1_digest);
+                            assert_eq!(switched.to_version, v2_digest);
+
+                            // The switch callback itself (Versions::refresh_run -> on_switch -> HostCaches::clear_run)
+                            // must have cleared the Run's host cache without any manual hosts.clear().
+                            assert_eq!(
+                                cosmetic1.hosts.entries(),
+                                0,
+                                "on_switch must clear HostCaches for the Run"
+                            );
+
+                            // Page 2 fetches refreshed served_cosmetic (evicted by on_switch) on v2
+                            // sharing the same cleared HostCache and removes only .v2-ad.
+                            let cosmetic2 = interception
+                                .served_cosmetic(&powers)
+                                .await
+                                .expect("cosmetic v2");
+                            assert_eq!(cosmetic2.version, v2_digest);
+                            assert!(
+                                Arc::ptr_eq(&cosmetic1.hosts, &cosmetic2.hosts),
+                                "Run keeps the same cleared HostCache instance"
+                            );
+                            let doc2 = ParsedHtml::from(html);
+                            let removed2 = removal::remove(
+                                &doc2,
+                                "https://news.test/story",
+                                Rules {
+                                    lists: &cosmetic2.lists,
+                                    version: &cosmetic2.version,
+                                    choices: &cosmetic2.choices,
+                                    hosts: &cosmetic2.hosts,
+                                },
+                                &work,
+                            );
+                            assert_eq!(
+                                removed2
+                                    .removed
+                                    .iter()
+                                    .map(|r| r.rule.as_str())
+                                    .collect::<Vec<_>>(),
+                                vec![".v2-ad"]
+                            );
+                            assert_eq!(cosmetic2.hosts.entries(), 1);
+
+                            // Immediately calling refresh() again within REFRESH_CHECK_INTERVAL is
+                            // throttled (no disk check), even if state changes on disk.
+                            replace(
+                                &state_path,
+                                json!({
+                                    "upstream": { "version": v1_digest, "lists": upstream_lists }
+                                })
+                                .to_string()
+                                .as_bytes(),
+                            )
+                            .unwrap();
+                            assert!(
+                                refresher.refresh().await.is_none(),
+                                "refresh_run must throttle immediate re-checks"
+                            );
+                            // Advancing past REFRESH_CHECK_INTERVAL allows the next check to proceed.
+                            clock_for_op.sleep(Duration::from_secs(61)).await;
+                            let switched_back = refresher
+                                .refresh()
+                                .await
+                                .expect("refresh_run must check again after throttle interval");
+                            assert_eq!(switched_back.to_version, v1_digest);
+                            assert_eq!(cosmetic2.hosts.entries(), 0);
+
+                            drop(run);
+                            Ok::<_, CallError>(json!({ "ok": true }))
+                        }
+                    },
+                )),
+        );
+    let engine = Engine::new(
+        Identity {
+            product: Product::Collie,
+            product_version,
+            channel: Channel::CratesIo,
+        },
+        &composition,
+    )
+    .unwrap();
+    let deps = Dependencies {
+        environment: BTreeMap::new(),
+        keychain: goodfetch_engine::secrets::Keychain::absent(),
+        home,
+        clock: test_clock,
+        entropy: Entropy::seeded(env.seed()),
+        blocking: BlockingPolicy::Inline,
+        run_state_location: RunStateLocation::PerMajor,
+        run_state: RunStateOptions::default(),
+        politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
+    };
+    let (network, dialer) = transport::in_memory();
+    let client = async {
+        let (reader, mut writer) = dialer.connect().await.unwrap().split();
+        let mut lines = BufReader::new(reader).lines();
+        let mut reply = async |id: i64, method: &str, params: Value| {
+            let mut line = serde_json::to_vec(
+                &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+            )
+            .unwrap();
+            line.push(b'\n');
+            writer.write_all(&line).await.unwrap();
+            loop {
+                let line = lines.next_line().await.unwrap().unwrap();
+                let message: Value = serde_json::from_str(&line).unwrap();
+                if message["id"] == json!(id) {
+                    return message;
+                }
+            }
+        };
+        let hello = reply(
+            0,
+            "hello",
+            json!({
+                "protocol_version": goodfetch_protocol::catalog::PROTOCOL_VERSION,
+                "surface": "rust",
+                "needs": "collie",
+                "product_version": "1.4.0",
+            }),
+        )
+        .await;
+        assert!(hello["error"].is_null(), "{hello}");
+        let res = reply(1, "test.switch_clean_up", json!({})).await;
+        assert!(res["error"].is_null(), "{res}");
+        assert_eq!(res["result"], json!({ "ok": true }));
+        drop(reply);
+        writer.shutdown().await.unwrap();
+    };
+    let (served, ()) = tokio::join!(
+        engine.run_attached(Network::InMemory(network), deps),
+        client
+    );
+    served.unwrap();
+}

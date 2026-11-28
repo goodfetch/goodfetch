@@ -286,6 +286,103 @@ pub mod crawl {
         }
     }
 
+    /// The `crawl.continuous.*` settings.
+    pub mod continuous {
+
+        /// Whether a crawl's Run is a Continuous crawl (ADR 0139): it stays `running` when its Frontier empties, implies `crawl.keep_alive`, and revisits each URL when due under its Label's `revisit.policy` until `run.finish`, `run.stop`, an abort, a Limit or `timeout.run` ends it. Fixed for the Run's life: a resume that changes it is refused with `setting_not_applicable`. `false` by default.
+        ///
+        /// `crawl.continuous.enabled`.
+        pub const ENABLED: crate::settings::Setting<bool> = crate::settings::Setting::new(
+            "crawl.continuous.enabled",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+
+        /// How long a visited identity not seen by a Continuous crawl is kept before being forgotten, in whole milliseconds: unset (`null`, never forgotten) by default. Once forgotten, a source that names its URL again adds it as new. Accepted on a batch crawl, where `config explain` marks it inactive.
+        ///
+        /// `crawl.continuous.forget_after`. `None` clears it.
+        pub const FORGET_AFTER: crate::settings::Setting<Option<::std::time::Duration>> =
+            crate::settings::Setting::new(
+                "crawl.continuous.forget_after",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
+
+        /// Maximum age of a dated sitemap or syndication entry to admit in a Continuous crawl, in whole milliseconds: 30 days (2,592,000,000 ms, CC-NEWS's rule) by default; `null` turns the bound off. Accepted on a batch crawl, where `config explain` marks it inactive.
+        ///
+        /// `crawl.continuous.max_entry_age`. `None` clears it.
+        pub const MAX_ENTRY_AGE: crate::settings::Setting<Option<::std::time::Duration>> =
+            crate::settings::Setting::new(
+                "crawl.continuous.max_entry_age",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
+
+        /// Maximum number of recent merged URLs kept per Learned rule in a Continuous crawl, beside its total count: 1,000 by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+        ///
+        /// `crawl.continuous.merged_kept`.
+        pub const MERGED_KEPT: crate::settings::Setting<u64> = crate::settings::Setting::new(
+            "crawl.continuous.merged_kept",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+
+        /// Named overlay of default values for a Continuous crawl on ADR 0028's layers: `custom` (the default, no overlay), `news`, `monitoring`, or `archive`. Every key a preset sets stays overridable, and `config explain` names the preset as the origin. Accepted on a batch crawl, where `config explain` marks it inactive.
+        ///
+        /// `crawl.continuous.preset`.
+        pub const PRESET: crate::settings::Setting<Preset> = crate::settings::Setting::new(
+            "crawl.continuous.preset",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+
+        /// How long a Continuous crawl keeps Records in its run file after every Sink has acknowledged them, in whole milliseconds: 7 days (604,800,000 ms) by default. A Record no Sink acknowledged is never removed. Accepted on a batch crawl, where `config explain` marks it inactive.
+        ///
+        /// `crawl.continuous.retention`.
+        pub const RETENTION: crate::settings::Setting<::std::time::Duration> =
+            crate::settings::Setting::new(
+                "crawl.continuous.retention",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
+
+        /// A word a setting of this module takes, as the catalog spells it.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Preset {
+            /// `custom`.
+            Custom,
+            /// `news`.
+            News,
+            /// `monitoring`.
+            Monitoring,
+            /// `archive`.
+            Archive,
+        }
+
+        impl ::goodfetch_protocol::catalog::SettingWord for Preset {
+            fn word(&self) -> &'static str {
+                match self {
+                    Self::Custom => "custom",
+                    Self::News => "news",
+                    Self::Monitoring => "monitoring",
+                    Self::Archive => "archive",
+                }
+            }
+        }
+    }
+
     /// The `crawl.handler.*` settings.
     pub mod handler {
 
@@ -354,6 +451,36 @@ pub mod crawl {
         );
     }
 
+    /// The `crawl.revisit.*` settings.
+    pub mod revisit {
+
+        /// Maximum share of a domain's starts revisits may take while first visits wait on that domain in a Continuous crawl (0.0 to 1.0, `0.5` by default). Accepted on a batch crawl, where `config explain` marks it inactive.
+        ///
+        /// `crawl.revisit.domain_share`.
+        pub const DOMAIN_SHARE: crate::settings::Setting<
+            ::goodfetch_protocol::foxhound::continuous::RevisitDomainShare,
+        > = crate::settings::Setting::new(
+            "crawl.revisit.domain_share",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+
+        /// Order in which each turn of a domain in a Continuous crawl picks among `sources`, `first_visits` and `revisits`: `["sources", "first_visits", "revisits"]` by default. Within each kind, ADR 0004's priority and `forefront` order holds. Accepted on a batch crawl, where `config explain` marks it inactive.
+        ///
+        /// `crawl.revisit.order`.
+        pub const ORDER: crate::settings::Setting<
+            ::goodfetch_protocol::foxhound::continuous::RevisitOrder,
+        > = crate::settings::Setting::new(
+            "crawl.revisit.order",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+    }
+
     /// The `crawl.scope.*` settings.
     pub mod scope {
 
@@ -410,6 +537,161 @@ pub mod crawl {
                     Self::SameDomain => "same_domain",
                     Self::SameOrigin => "same_origin",
                     Self::All => "all",
+                }
+            }
+        }
+    }
+
+    /// The `crawl.sitemap.*` settings.
+    pub mod sitemap {
+
+        /// Revisit policy for Google News sitemaps in a Continuous crawl: `adaptive` (initial 1 hour, 15 minutes to 24 hours) by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+        ///
+        /// `crawl.sitemap.news_revisit`.
+        pub const NEWS_REVISIT: crate::settings::Setting<
+            ::goodfetch_protocol::foxhound::continuous::RevisitPolicy,
+        > = crate::settings::Setting::new(
+            "crawl.sitemap.news_revisit",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+
+        /// Whether sitemap reads read `<lastmod>` and the `news:` extension (`<news:publication_date>`) in any crawl: `true` by default.
+        ///
+        /// `crawl.sitemap.read_lastmod`.
+        pub const READ_LASTMOD: crate::settings::Setting<bool> = crate::settings::Setting::new(
+            "crawl.sitemap.read_lastmod",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+
+        /// Revisit policy for standing sitemaps (other than Google News sitemaps) in a Continuous crawl: `adaptive` (initial 24 hours, 1 hour to 30 days) by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+        ///
+        /// `crawl.sitemap.revisit`.
+        pub const REVISIT: crate::settings::Setting<
+            ::goodfetch_protocol::foxhound::continuous::RevisitPolicy,
+        > = crate::settings::Setting::new(
+            "crawl.sitemap.revisit",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+
+        /// The `crawl.sitemap.lastmod_trust.*` settings.
+        pub mod lastmod_trust {
+
+            /// Minimum number of judged `<lastmod>` claims before a host can earn trust in a Continuous crawl: `10` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+            ///
+            /// `crawl.sitemap.lastmod_trust.min_claims`.
+            pub const MIN_CLAIMS: crate::settings::Setting<u64> = crate::settings::Setting::new(
+                "crawl.sitemap.lastmod_trust.min_claims",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
+
+            /// Minimum share of confirmed `<lastmod>` claims in the rolling window required for a host to earn and keep trust in a Continuous crawl, in `(0, 1]`: `0.9` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+            ///
+            /// `crawl.sitemap.lastmod_trust.min_precision`.
+            pub const MIN_PRECISION: crate::settings::Setting<
+                ::goodfetch_protocol::foxhound::continuous::LastmodTrustMinPrecision,
+            > = crate::settings::Setting::new(
+                "crawl.sitemap.lastmod_trust.min_precision",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
+
+            /// Rolling window size of recent judged `<lastmod>` claims over which a host's precision is measured in a Continuous crawl: `20` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+            ///
+            /// `crawl.sitemap.lastmod_trust.window`.
+            pub const WINDOW: crate::settings::Setting<u64> = crate::settings::Setting::new(
+                "crawl.sitemap.lastmod_trust.window",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
+        }
+    }
+
+    /// The `crawl.syndication.*` settings.
+    pub mod syndication {
+
+        /// Whether pages in scope that link an RSS or Atom feed via `<link rel="alternate" type="application/rss+xml|application/atom+xml">` add that feed as a syndication source. Unset (`null`, the default) is on in a Continuous crawl (`crawl.continuous.enabled: true`) and off elsewhere.
+        ///
+        /// `crawl.syndication.discover`. `None` clears it.
+        pub const DISCOVER: crate::settings::Setting<Option<bool>> = crate::settings::Setting::new(
+            "crawl.syndication.discover",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+
+        /// Revisit policy for syndication sources (RSS and Atom feeds) in a Continuous crawl: `entry_rate` (one week divided by new entries per week, clamped to 15 minutes–24 hours with validators and 1 hour–24 hours without) by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+        ///
+        /// `crawl.syndication.revisit`.
+        pub const REVISIT: crate::settings::Setting<
+            ::goodfetch_protocol::foxhound::continuous::RevisitPolicy,
+        > = crate::settings::Setting::new(
+            "crawl.syndication.revisit",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+
+        /// The `crawl.syndication.websub.*` settings.
+        pub mod websub {
+
+            /// Whether a Continuous crawl subscribes to `WebSub` hubs advertised by syndication sources (`Link: rel="hub"` header or `<link rel="hub">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.
+            ///
+            /// `crawl.syndication.websub.mode`.
+            pub const MODE: crate::settings::Setting<Mode> = crate::settings::Setting::new(
+                "crawl.syndication.websub.mode",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
+
+            /// Factor by which a syndication source's polling interval slows while verified `WebSub` pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.
+            ///
+            /// `crawl.syndication.websub.poll_factor`.
+            pub const POLL_FACTOR: crate::settings::Setting<u64> = crate::settings::Setting::new(
+                "crawl.syndication.websub.poll_factor",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
+
+            /// A word a setting of this module takes, as the catalog spells it.
+            #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+            pub enum Mode {
+                /// `off`.
+                Off,
+                /// `auto`.
+                Auto,
+                /// `on`.
+                On,
+            }
+
+            impl ::goodfetch_protocol::catalog::SettingWord for Mode {
+                fn word(&self) -> &'static str {
+                    match self {
+                        Self::Off => "off",
+                        Self::Auto => "auto",
+                        Self::On => "on",
+                    }
                 }
             }
         }
@@ -1170,6 +1452,234 @@ pub mod provenance {
     );
 }
 
+/// The `revisit.*` settings.
+pub mod revisit {
+
+    /// How a Continuous crawl checks whether a revisited URL changed, set for the Run or for one of its Labels: `conditional+signature` (the default) sends `If-None-Match` and `If-Modified-Since`, treating 304 as unchanged and otherwise comparing the Page signature; `conditional` treats every 200 as changed; `signature` sends no validators and compares the Page signature; `none` treats every revisit as changed. A URL last served by a browser tier always uses `signature`. Accepted on a batch crawl, where `config explain` marks it inactive.
+    ///
+    /// `revisit.change_check`.
+    pub const CHANGE_CHECK: crate::settings::Setting<ChangeCheck> = crate::settings::Setting::new(
+        "revisit.change_check",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+            ::goodfetch_protocol::catalog::SettingScope::Label,
+        ],
+    );
+
+    /// How many consecutive 404 or 410 revisit responses end a URL `gone` so it is not revisited again, set for the Run or for one of its Labels: 1 by default (at least 1). Accepted on a batch crawl, where `config explain` marks it inactive.
+    ///
+    /// `revisit.gone_after`.
+    pub const GONE_AFTER: crate::settings::Setting<u64> = crate::settings::Setting::new(
+        "revisit.gone_after",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+            ::goodfetch_protocol::catalog::SettingScope::Label,
+        ],
+    );
+
+    /// How long a Continuous crawl waits before revisiting a URL whose revisit fetch failed retryably, in whole milliseconds, set for the Run or for one of its Labels: 2 hours (7,200,000 ms) by default (`StormCrawler`'s `fetchInterval.fetch.error`). Accepted on a batch crawl, where `config explain` marks it inactive.
+    ///
+    /// `revisit.on_error`.
+    pub const ON_ERROR: crate::settings::Setting<::std::time::Duration> =
+        crate::settings::Setting::new(
+            "revisit.on_error",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+                ::goodfetch_protocol::catalog::SettingScope::Label,
+            ],
+        );
+
+    /// What a Continuous crawl does when a revisit finds the page unchanged, set for the Run or for one of its Labels: `skip` (the default) runs no handler, pushes no Record, and ends the request `unchanged`; `handler` runs the handler anyway. Accepted on a batch crawl, where `config explain` marks it inactive.
+    ///
+    /// `revisit.on_unchanged`.
+    pub const ON_UNCHANGED: crate::settings::Setting<OnUnchanged> = crate::settings::Setting::new(
+        "revisit.on_unchanged",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+            ::goodfetch_protocol::catalog::SettingScope::Label,
+        ],
+    );
+
+    /// How a Continuous crawl schedules revisits of each URL, set for the Run or for one of its Labels: `never` for pages read once, `every` for a fixed interval, `adaptive` (the default for pages: initial 1 day, min 1 hour, max 30 days, both rates 0.5) for multiplicative adjustment, or `estimated` (Cho and Garcia-Molina's estimator targeting `target_freshness`). Accepted on a batch crawl, where `config explain` marks it inactive (`yields_to` `crawl.continuous.enabled`).
+    ///
+    /// `revisit.policy`.
+    pub const POLICY: crate::settings::Setting<
+        ::goodfetch_protocol::foxhound::continuous::RevisitPolicy,
+    > = crate::settings::Setting::new(
+        "revisit.policy",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+            ::goodfetch_protocol::catalog::SettingScope::Label,
+        ],
+    );
+
+    /// A word a setting of this module takes, as the catalog spells it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum ChangeCheck {
+        /// `conditional+signature`.
+        ConditionalSignature,
+        /// `conditional`.
+        Conditional,
+        /// `signature`.
+        Signature,
+        /// `none`.
+        None,
+    }
+
+    impl ::goodfetch_protocol::catalog::SettingWord for ChangeCheck {
+        fn word(&self) -> &'static str {
+            match self {
+                Self::ConditionalSignature => "conditional+signature",
+                Self::Conditional => "conditional",
+                Self::Signature => "signature",
+                Self::None => "none",
+            }
+        }
+    }
+
+    /// A word a setting of this module takes, as the catalog spells it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum OnUnchanged {
+        /// `skip`.
+        Skip,
+        /// `handler`.
+        Handler,
+    }
+
+    impl ::goodfetch_protocol::catalog::SettingWord for OnUnchanged {
+        fn word(&self) -> &'static str {
+            match self {
+                Self::Skip => "skip",
+                Self::Handler => "handler",
+            }
+        }
+    }
+
+    /// The `revisit.site_hints.*` settings.
+    pub mod site_hints {
+
+        /// Whether `Cache-Control: max-age` on a response acts as a floor for the URL's next revisit in a Continuous crawl, set for the Run or for one of its Labels: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+        ///
+        /// `revisit.site_hints.cache_control`.
+        pub const CACHE_CONTROL: crate::settings::Setting<bool> = crate::settings::Setting::new(
+            "revisit.site_hints.cache_control",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+                ::goodfetch_protocol::catalog::SettingScope::Label,
+            ],
+        );
+
+        /// Whether a sitemap entry's `<changefreq>` sets its initial revisit interval in a Continuous crawl, set for the Run or for one of its Labels: `false` by default (search engines ignore it). Accepted on a batch crawl, where `config explain` marks it inactive.
+        ///
+        /// `revisit.site_hints.changefreq`.
+        pub const CHANGEFREQ: crate::settings::Setting<bool> = crate::settings::Setting::new(
+            "revisit.site_hints.changefreq",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+                ::goodfetch_protocol::catalog::SettingScope::Label,
+            ],
+        );
+
+        /// Whether `Expires` on a response acts as a floor for the URL's next revisit in a Continuous crawl, set for the Run or for one of its Labels: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+        ///
+        /// `revisit.site_hints.expires`.
+        pub const EXPIRES: crate::settings::Setting<bool> = crate::settings::Setting::new(
+            "revisit.site_hints.expires",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+                ::goodfetch_protocol::catalog::SettingScope::Label,
+            ],
+        );
+
+        /// How a Continuous crawl treats sitemap `<lastmod>` claims, set for the Run or for one of its Labels: `learned` (the default) trusts a host once its claims earn trust, `always` brings revisits forward without waiting for trust, and `off` ignores `<lastmod>` claims. Accepted on a batch crawl, where `config explain` marks it inactive.
+        ///
+        /// `revisit.site_hints.lastmod`.
+        pub const LASTMOD: crate::settings::Setting<Lastmod> = crate::settings::Setting::new(
+            "revisit.site_hints.lastmod",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+                ::goodfetch_protocol::catalog::SettingScope::Label,
+            ],
+        );
+
+        /// Whether a sitemap entry's `<priority>` steers its queue priority in a Continuous crawl, set for the Run or for one of its Labels: `false` by default (search engines ignore it). Accepted on a batch crawl, where `config explain` marks it inactive.
+        ///
+        /// `revisit.site_hints.priority`.
+        pub const PRIORITY: crate::settings::Setting<bool> = crate::settings::Setting::new(
+            "revisit.site_hints.priority",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+                ::goodfetch_protocol::catalog::SettingScope::Label,
+            ],
+        );
+
+        /// Whether `Retry-After` on a response acts as a floor for the URL's next revisit in a Continuous crawl, set for the Run or for one of its Labels: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+        ///
+        /// `revisit.site_hints.retry_after`.
+        pub const RETRY_AFTER: crate::settings::Setting<bool> = crate::settings::Setting::new(
+            "revisit.site_hints.retry_after",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+                ::goodfetch_protocol::catalog::SettingScope::Label,
+            ],
+        );
+
+        /// Whether an RSS feed's `sy:updatePeriod` (and `sy:updateFrequency`) acts as a floor for the source's next revisit in a Continuous crawl: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+        ///
+        /// `revisit.site_hints.sy_update_period`.
+        pub const SY_UPDATE_PERIOD: crate::settings::Setting<bool> = crate::settings::Setting::new(
+            "revisit.site_hints.sy_update_period",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+
+        /// Whether an RSS feed's `<ttl>` element acts as a floor for the source's next revisit in a Continuous crawl: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+        ///
+        /// `revisit.site_hints.ttl`.
+        pub const TTL: crate::settings::Setting<bool> = crate::settings::Setting::new(
+            "revisit.site_hints.ttl",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+
+        /// A word a setting of this module takes, as the catalog spells it.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum Lastmod {
+            /// `learned`.
+            Learned,
+            /// `always`.
+            Always,
+            /// `off`.
+            Off,
+        }
+
+        impl ::goodfetch_protocol::catalog::SettingWord for Lastmod {
+            fn word(&self) -> &'static str {
+                match self {
+                    Self::Learned => "learned",
+                    Self::Always => "always",
+                    Self::Off => "off",
+                }
+            }
+        }
+    }
+}
+
 /// The `session.*` settings.
 pub mod session {
     pub use ::goodfetch_collie_client::settings::session::*;
@@ -1291,6 +1801,49 @@ pub mod session {
                 }
             }
         }
+    }
+}
+
+/// The `sink.*` settings.
+pub mod sink {
+
+    /// How often a Continuous crawl probes its Sinks again while the Run goes on, in milliseconds: 24 hours (86400000) by default (ADR 0139). A failing reprobe follows `crawl.on_sink_failure` (`continue` marks the Sink failed and keeps collecting; `stop` stops the Run at the next safe point). Accepted on a batch crawl, where `config explain` marks it inactive.
+    ///
+    /// `sink.reprobe_interval`.
+    pub const REPROBE_INTERVAL: crate::settings::Setting<::std::time::Duration> =
+        crate::settings::Setting::new(
+            "sink.reprobe_interval",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
+
+    /// The `sink.files.*` settings.
+    pub mod files {
+
+        /// Maximum age in milliseconds of an open Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 24 hours (86400000) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_age` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.
+        ///
+        /// `sink.files.rotate_after`.
+        pub const ROTATE_AFTER: crate::settings::Setting<::std::time::Duration> =
+            crate::settings::Setting::new(
+                "sink.files.rotate_after",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
+
+        /// Maximum size in bytes of a Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 1 GiB (1073741824) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_bytes` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.
+        ///
+        /// `sink.files.rotate_size`.
+        pub const ROTATE_SIZE: crate::settings::Setting<u64> = crate::settings::Setting::new(
+            "sink.files.rotate_size",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+            ],
+        );
     }
 }
 

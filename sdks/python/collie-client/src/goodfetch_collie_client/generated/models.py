@@ -702,6 +702,26 @@ class ChromeChannel(StrEnum):
     """Chrome Canary."""
 
 
+class CleanUpRulesSwitch(BaseModel):
+    """
+    One switch to a newer Clean-up rules version adopted at a Safe point
+    under `clean_up.follow_latest` (ADR 0139).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    from_version: str
+    """The digest, `sha256:<hex>`, the Run held before the switch."""
+    published_at: PointInTime
+    """When the adopted version was published, in RFC 3339."""
+    switched_at: PointInTime
+    """When the Run adopted the new version at its Safe point, in RFC 3339."""
+    to_version: str
+    """The digest, `sha256:<hex>`, the Run adopted at the switch."""
+
+
 class Completeness(StrEnum):
     """
     Whether a Run's results cover everything in its scope (ADRs 0005 and
@@ -6345,6 +6365,30 @@ class Surface(StrEnum):
     """
 
 
+class SyndicationSeed(BaseModel):
+    """
+    A syndication feed seed (ADRs 0093, 0119 and 0139): `syndication` names an
+    RSS 2.0, RSS 1.0 or Atom 1.0 feed. The engine reads it once the Run is
+    running, through the domain policy, Politeness and robots.txt, running no
+    handler; each entry's link is checked as an enqueue is, at depth 0, with
+    the Label of the first rule whose pattern matches its URL and no Payload,
+    and one no rule matches is not added, with `no_rule`, while one outside the
+    scope is not added, with `out_of_scope`. The seed widens the crawl's scope
+    by the host of the URL it names. In a batch crawl it is read once.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    rules: list[SitemapRule]
+    """
+    The rules that give each entry its Label, in order: the first whose
+    pattern matches the entry's URL wins.
+    """
+    syndication: str
+    """The URL of the RSS 2.0, RSS 1.0 or Atom 1.0 feed."""
+
+
 class Table(BaseModel):
     """
     A table of the page, in document order, a table inside another listed
@@ -7528,6 +7572,31 @@ class Chunk(BaseModel):
     """The id of the `page.body` call."""
     offset: Annotated[int, Field(ge=0)]
     """Where its bytes start in the body."""
+
+
+class CleanUpRulesReport(BaseModel):
+    """
+    What a Run's report records of the Clean-up rules it held to (ADRs 0047
+    and 0139): the digest and publication date of the current version, and
+    each switch adopted at a Safe point under `clean_up.follow_latest`.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    published_at: PointInTime
+    """When that version was published, in RFC 3339."""
+    switches: list[CleanUpRulesSwitch] | None = None
+    """
+    Every switch to a newer Clean-up rules version adopted at a Safe point
+    under `clean_up.follow_latest`, in order; absent when none occurred.
+    """
+    version: str
+    """
+    The digest, `sha256:<hex>`, of the Clean-up rules version the Run held
+    to (the latest version adopted when `clean_up.follow_latest` switched).
+    """
 
 
 class Concurrency(BaseModel):
@@ -10434,11 +10503,11 @@ class SecretInputRefusedDetails(BaseModel):
     """The Secret reference."""
 
 
-class Seed(RootModel[RequestSeed | SitemapSeed]):
-    root: RequestSeed | SitemapSeed
+class Seed(RootModel[RequestSeed | SitemapSeed | SyndicationSeed]):
+    root: RequestSeed | SitemapSeed | SyndicationSeed
     """
-    What a crawl starts from (ADR 0093): a request, or a sitemap seed, which
-    seeds the entries of a site's sitemaps.
+    What a crawl starts from (ADR 0093): a request, a sitemap seed, or a
+    syndication seed, which seeds the entries of an RSS or Atom feed.
     """
 
 
@@ -12116,6 +12185,12 @@ class RunReport(BaseModel):
     """
     checkpoint: Checkpoint | None = None
     """The last Checkpoint written of it in this engine, when one was."""
+    clean_up_rules: CleanUpRulesReport | None = None
+    """
+    The Clean-up rules version and publication date the Run held to, and
+    any switches adopted under `clean_up.follow_latest` (ADRs 0047 and
+    0139).
+    """
     completeness: Completeness
     """Whether its results cover its scope."""
     completeness_reasons: list[AxisReason] | None = None

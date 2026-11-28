@@ -1296,6 +1296,40 @@ fn usage_tracks_proxy_bytes_per_kind_and_money_limit_stops_escalation_with_limit
     );
 }
 
+#[cfg(unix)]
+fn mid_attempt_escalation_response(handle: &Value, esc_calls: &mut Vec<(String, String)>) -> Value {
+    let url = handle["crawl_request"]["url"].as_str().unwrap_or_default();
+    if !url.contains("mark=esc") {
+        return json!({ "result": { "records": [] } });
+    }
+    let tier = handle["tier"].as_str().unwrap_or_default().to_owned();
+    let proxy_tier = handle["session"]["proxy_tier"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    esc_calls.push((tier.clone(), proxy_tier.clone()));
+    match (tier.as_str(), proxy_tier.as_str()) {
+        // 1) Transport HTTP run meets a Challenge -> mid-attempt escalation to browser.
+        ("http", "datacenter") => json!({
+            "error": {
+                "code": -32003,
+                "message": "challenge",
+                "data": { "code": "blocked", "retryable": false, "cause": "challenge" }
+            }
+        }),
+        // 2) Escalated browser Session at datacenter meets ip_block -> must escalate to isp and re-admit.
+        ("browser", "datacenter") => json!({
+            "error": {
+                "code": -32003,
+                "message": "ip block",
+                "data": { "code": "blocked", "retryable": false, "cause": "ip_block" }
+            }
+        }),
+        // 3) Replacement Session at isp succeeds.
+        _ => json!({ "result": { "records": [] } }),
+    }
+}
+
 /// A mid-attempt transport->browser escalation that hits `ip_block` on the
 /// escalated browser Session settles that escalated Session and re-admits the
 /// request on the replacement Session at the next proxy kind (`datacenter` ->
@@ -1355,38 +1389,7 @@ fn mid_attempt_transport_to_browser_escalation_re_admits_on_ip_block() {
         ],
         &json!({ "page": {} }),
         &run_settings,
-        &mut |_, handle| {
-            let url = handle["crawl_request"]["url"].as_str().unwrap_or_default();
-            if !url.contains("mark=esc") {
-                return json!({ "result": { "records": [] } });
-            }
-            let tier = handle["tier"].as_str().unwrap_or_default().to_owned();
-            let proxy_tier = handle["session"]["proxy_tier"]
-                .as_str()
-                .unwrap_or_default()
-                .to_owned();
-            esc_calls.push((tier.clone(), proxy_tier.clone()));
-            match (tier.as_str(), proxy_tier.as_str()) {
-                // 1) Transport HTTP run meets a Challenge -> mid-attempt escalation to browser.
-                ("http", "datacenter") => json!({
-                    "error": {
-                        "code": -32003,
-                        "message": "challenge",
-                        "data": { "code": "blocked", "retryable": false, "cause": "challenge" }
-                    }
-                }),
-                // 2) Escalated browser Session at datacenter meets ip_block -> must escalate to isp and re-admit.
-                ("browser", "datacenter") => json!({
-                    "error": {
-                        "code": -32003,
-                        "message": "ip block",
-                        "data": { "code": "blocked", "retryable": false, "cause": "ip_block" }
-                    }
-                }),
-                // 3) Replacement Session at isp succeeds.
-                _ => json!({ "result": { "records": [] } }),
-            }
-        },
+        &mut |_, handle| mid_attempt_escalation_response(handle, &mut esc_calls),
     );
     assert_eq!(finished["result"]["lifecycle"], "finished");
     let outcomes = engine.call(

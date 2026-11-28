@@ -168,6 +168,51 @@ fn assert_monotonic_escalation(proving_ground: &goodfetch_test_support::ProvingG
     );
 }
 
+fn run_cli_json<C>(run: &JourneyRun<C>, password: &str, subcommand: &str) -> Value {
+    let out = command_line(run.env(), run.engine())
+        .env(PASSWORD_VARIABLE, password)
+        .args(["run", subcommand, RUN_ID, "--json"])
+        .run()
+        .unwrap();
+    assert_eq!(out.exit, Some(0), "{out}");
+    serde_json::from_str(&out.stdout).expect("CLI printed JSON")
+}
+
+fn kinds_with_bytes<'a>(entries: &'a Value, label: &str) -> BTreeSet<&'a str> {
+    entries
+        .as_array()
+        .expect(label)
+        .iter()
+        .filter(|entry| entry["bytes"].as_u64().unwrap_or(0) > 0)
+        .filter_map(|entry| entry["kind"].as_str())
+        .collect()
+}
+
+fn assert_proxy_usage_and_report(usage: &Value, report: &Value) {
+    let expected = BTreeSet::from(["datacenter", "isp", "residential"]);
+    assert_eq!(
+        kinds_with_bytes(
+            &usage["proxy_bytes_by_kind"],
+            "run usage proxy_bytes_by_kind"
+        ),
+        expected,
+        "expected proxy_bytes_by_kind for datacenter, isp, residential in run usage: {usage}"
+    );
+    assert_eq!(report["lifecycle"], json!("finished"), "{report}");
+    assert_eq!(
+        kinds_with_bytes(
+            &report["usage"]["proxy_bytes_by_kind"],
+            "run report usage.proxy_bytes_by_kind"
+        ),
+        expected,
+        "expected proxy_bytes_by_kind in run report: {report}"
+    );
+    assert!(
+        report["requests"]["succeeded"].as_u64().unwrap_or(0) >= 25,
+        "expected at least 25 succeeded requests in run report: {report}"
+    );
+}
+
 /// Covers: story:8-218, story:8-219, story:8-224, row:SA-22, row:ST-08, row:ST-09, row:CO-12, setting:escalation.proxy_kinds
 #[test]
 fn cli() {
@@ -216,20 +261,8 @@ fn cli() {
         let start = proving_ground.start_url("limits/2").unwrap();
         outcomes = crawl_list(run, &start, &fields_path, &settings_path, &password);
         items = item_records(run, &password);
-        let usage_out = command_line(run.env(), run.engine())
-            .env(PASSWORD_VARIABLE, &password)
-            .args(["run", "usage", RUN_ID, "--json"])
-            .run()
-            .unwrap();
-        assert_eq!(usage_out.exit, Some(0), "{usage_out}");
-        usage = serde_json::from_str(&usage_out.stdout).expect("CLI printed JSON RunUsage");
-        let report_out = command_line(run.env(), run.engine())
-            .env(PASSWORD_VARIABLE, &password)
-            .args(["run", "report", RUN_ID, "--json"])
-            .run()
-            .unwrap();
-        assert_eq!(report_out.exit, Some(0), "{report_out}");
-        report = serde_json::from_str(&report_out.stdout).expect("CLI printed JSON RunReport");
+        usage = run_cli_json(run, &password, "usage");
+        report = run_cli_json(run, &password, "report");
     });
 
     run.check(
@@ -257,36 +290,7 @@ fn cli() {
     );
     run.check(
         "Usage reports proxy_bytes_by_kind for datacenter, isp, and residential and the Run report summarizes the crawl",
-        |_run| {
-            let expected = BTreeSet::from(["datacenter", "isp", "residential"]);
-            let usage_kinds: BTreeSet<&str> = usage["proxy_bytes_by_kind"]
-                .as_array()
-                .expect("run usage proxy_bytes_by_kind")
-                .iter()
-                .filter(|entry| entry["bytes"].as_u64().unwrap_or(0) > 0)
-                .filter_map(|entry| entry["kind"].as_str())
-                .collect();
-            assert_eq!(
-                usage_kinds, expected,
-                "expected proxy_bytes_by_kind for datacenter, isp, residential in run usage: {usage}"
-            );
-            assert_eq!(report["lifecycle"], json!("finished"), "{report}");
-            let report_kinds: BTreeSet<&str> = report["usage"]["proxy_bytes_by_kind"]
-                .as_array()
-                .expect("run report usage.proxy_bytes_by_kind")
-                .iter()
-                .filter(|entry| entry["bytes"].as_u64().unwrap_or(0) > 0)
-                .filter_map(|entry| entry["kind"].as_str())
-                .collect();
-            assert_eq!(
-                report_kinds, expected,
-                "expected proxy_bytes_by_kind in run report: {report}"
-            );
-            assert!(
-                report["requests"]["succeeded"].as_u64().unwrap_or(0) >= 25,
-                "expected at least 25 succeeded requests in run report: {report}"
-            );
-        },
+        |_run| assert_proxy_usage_and_report(&usage, &report),
     );
     run.expect_task(
         "The oracle verifies the Crawl's Records",

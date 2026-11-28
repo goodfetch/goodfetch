@@ -1799,6 +1799,35 @@ impl On<'_> {
         Ok(())
     }
 
+    /// Opens this attempt's browser Session when it has not opened yet,
+    /// reporting `session` as the domain's waiting reason until it opens
+    /// (spec #600; ADR 0102).
+    async fn ensure_browser_session_open(&self, tiers: &FetchTiers) -> Result<(), Answer> {
+        if tiers
+            .browser_session_open(self.run.identity.id(), self.in_browser)
+            .await
+        {
+            return Ok(());
+        }
+        self.in_flight.lock().await.session_open_began(
+            self.run,
+            &self.leased.crawl_request.id,
+            &self.leased.waiting.key,
+        );
+        let opened = tokio::select! {
+            biased;
+            opened = tiers.open_browser_session(self.run.identity.id(), self.in_browser, self.context) => {
+                opened.map_err(|error| failed(&error))
+            }
+            _ = self.lease.ended() => Err(Answer::LeaseEnded),
+        };
+        self.in_flight
+            .lock()
+            .await
+            .session_open_ended(self.run, &self.leased.crawl_request.id);
+        opened
+    }
+
     /// [`On::browser`], answering also the encoding the browser read the
     /// request's own document in, its `document.characterSet`; its page's
     /// JSON calls are captured into `capture`, when given.
@@ -1838,29 +1867,8 @@ impl On<'_> {
             None => Arc::clone(self.hand_over),
         };
         let handed_over = tiers.hand_over(Arc::clone(&hand_over));
-        if !tiers
-            .browser_session_open(run.identity.id(), self.in_browser)
-            .await
-        {
-            self.in_flight.lock().await.session_open_began(
-                run,
-                &leased.crawl_request.id,
-                &leased.waiting.key,
-            );
-            let opened_session = tokio::select! {
-                biased;
-                opened = tiers.open_browser_session(run.identity.id(), self.in_browser, self.context) => {
-                    opened.map_err(|error| failed(&error))
-                }
-                _ = lease.ended() => Err(Answer::LeaseEnded),
-            };
-            self.in_flight
-                .lock()
-                .await
-                .session_open_ended(run, &leased.crawl_request.id);
-            if let Err(answer) = opened_session {
-                return ended(answer);
-            }
+        if let Err(answer) = self.ensure_browser_session_open(tiers).await {
+            return ended(answer);
         }
         let opened = tokio::select! {
             biased;

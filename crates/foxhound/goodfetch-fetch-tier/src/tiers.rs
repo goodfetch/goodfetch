@@ -2890,9 +2890,9 @@ impl HttpTier {
         };
         let (uncached, session_proxy) = match (&self.proxies, direct) {
             (Some(proxies), direct) => {
-                let proxied = proxies.of(session, proxy_kind, own.cloned(), direct);
-                let session_proxy = Arc::clone(&proxied);
-                (proxied as Arc<dyn Transport>, Some(session_proxy))
+                let bound = proxies.of(session, proxy_kind, own.cloned(), direct);
+                let session_proxy = Arc::clone(&bound);
+                (bound as Arc<dyn Transport>, Some(session_proxy))
             }
             (None, Some(direct)) => (direct, None),
             // The Run's own transport, already answering from its source.
@@ -2934,9 +2934,8 @@ impl HttpTier {
             return Ok(());
         };
         match proxy.ensure_open().await {
-            Ok(()) => Ok(()),
             Err(crate::driver::TransportFailure::Proxy(failure)) => Err(failure.0),
-            Err(_) => Ok(()),
+            Ok(()) | Err(_) => Ok(()),
         }
     }
 

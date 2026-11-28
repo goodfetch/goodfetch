@@ -641,9 +641,19 @@ pub(crate) struct Options {
     pub(crate) second_engine: bool,
     /// The origins a code-free crawl starts from, each at its index.
     pub(crate) origins: Origins,
+    /// Whether the site triggers proxy-tier escalation on `/page-0` (issue 1137).
+    pub(crate) escalation: Escalation,
+}
+
+/// Whether the scenario site triggers a proxy-tier escalation on `/page-0`.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Escalation {
+    /// No synthetic 403 block.
+    #[default]
+    None,
     /// Answers the first request for `/page-0` with a 403 without a challenge
     /// page so B1 exercises proxy-tier escalation (issue 1137).
-    pub(crate) escalating_403: bool,
+    FirstPage403,
 }
 
 /// The origins of the site a code-free crawl starts from.
@@ -806,8 +816,9 @@ pub(crate) fn crawl_with(home: &Path, start: SystemTime, seed: u64, options: Opt
         after_start,
         second_engine,
         origins,
-        escalating_403,
+        escalation,
     } = options;
+    let escalating_403 = escalation == Escalation::FirstPage403;
     let mut settings = settings;
     if after_start == AfterStart::BarrierCalls {
         let crawl = settings.entry("crawl").or_insert_with(|| json!({}));

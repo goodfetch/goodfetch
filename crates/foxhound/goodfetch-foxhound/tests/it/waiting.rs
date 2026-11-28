@@ -257,45 +257,25 @@ fn a_due_request_waits_under_handler_concurrency_while_the_handlers_are_busy() {
     );
 }
 
-/// A crawl whose Session was retired on an IP block reports waiting reason
-/// `session` in `run.progress()` while the replacement Session opens (ADR
-/// 0102; #1145).
-///
-/// Covers: story:8-225, operation:run.progress
-#[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the test runs on the paused Clock and Entropy in process (ADR 0059)"
-)]
 #[expect(
     clippy::disallowed_types,
     reason = "the gated browser pages track opened sessions in one step, never held across awaits (ADR 0060)"
 )]
-#[expect(
-    clippy::doc_markdown,
-    reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
-)]
-fn a_request_awaiting_a_replacement_session_reports_session_waiting_reason() {
+mod replacement_session_wait {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Arc, Mutex};
 
-    use goodfetch_engine::clock::Clock;
-    use goodfetch_engine::entropy::Entropy;
-    use goodfetch_engine::home::{Home, RunStateLocation};
     use goodfetch_engine::run_identity::RunIdentity;
-    use goodfetch_engine::run_state::RunStateOptions;
-    use goodfetch_engine::tasks::BlockingPolicy;
     use goodfetch_engine::tls::ExceptionUsed;
-    use goodfetch_engine::transport::{self, Network};
-    use goodfetch_engine::{CallContext, CallError, Channel, Dependencies, Engine, Identity};
-    use goodfetch_fetch_tier::{BuiltIn, FetchTiers, PooledSession};
-    use goodfetch_memory_site::{MemorySite, Page};
+    use goodfetch_engine::transport::{self, InMemoryDialer};
+    use goodfetch_engine::{CallContext, CallError};
+    use goodfetch_fetch_tier::{BuiltIn, PooledSession};
     use goodfetch_page::BrowserRun;
     use goodfetch_page::blocks::Block;
     use goodfetch_page::document_request::{DocumentRequest, Unread};
     use goodfetch_page::page_value::{
-        BrowserPages, EngineFetch, EngineFetched, FetchedBody, HandlerPages as _, Opening,
-        OwnFetch, PageValue, ServedFormatsAhead,
+        BrowserPages, EngineFetch, EngineFetched, FetchedBody, Opening, OwnFetch, PageValue,
+        ServedFormatsAhead,
     };
     use goodfetch_protocol::catalog::Product;
     use goodfetch_protocol::connection::{ProductVersion, Surface};
@@ -305,14 +285,15 @@ fn a_request_awaiting_a_replacement_session_reports_session_waiting_reason() {
     };
     use goodfetch_protocol::run::RunId;
     use goodfetch_test_client::Hello;
+    use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
     use tokio::sync::Notify;
 
-    struct GatedPages {
-        opened: Mutex<BTreeSet<SessionId>>,
-        pages: Mutex<u64>,
-        replacement_started: Arc<Notify>,
-        replacement_release: Arc<Notify>,
+    pub(super) struct GatedPages {
+        pub(super) opened: Mutex<BTreeSet<SessionId>>,
+        pub(super) pages: Mutex<u64>,
+        pub(super) replacement_started: Arc<Notify>,
+        pub(super) replacement_release: Arc<Notify>,
     }
 
     impl BrowserPages for GatedPages {
@@ -422,6 +403,7 @@ fn a_request_awaiting_a_replacement_session_reports_session_waiting_reason() {
                     status: 200,
                     headers: Vec::new(),
                     body: FetchedBody::Whole(Vec::new()),
+                    forwarded: false,
                 })
             })
         }
@@ -465,6 +447,176 @@ fn a_request_awaiting_a_replacement_session_reports_session_waiting_reason() {
         }
     }
 
+    async fn send_line(writer: &mut transport::ConnectionWriter, msg: &str) {
+        writer.write_all(msg.as_bytes()).await.unwrap();
+        writer.write_all(b"\n").await.unwrap();
+    }
+
+    pub(super) async fn drive_client(
+        dialer: InMemoryDialer,
+        replacement_started: Arc<Notify>,
+        replacement_release: Arc<Notify>,
+    ) -> Value {
+        let (reader, mut writer) = dialer.connect().await.unwrap().split();
+        let mut lines = BufReader::new(reader).lines();
+        let hello = Hello::needing(Product::Foxhound)
+            .id("hello")
+            .surface(Surface::Rust)
+            .with(|p| p.product_version = ProductVersion::parse("1.4.0").unwrap())
+            .message()
+            .to_string();
+        send_line(&mut writer, &hello).await;
+        let _ = lines.next_line().await.unwrap().unwrap();
+
+        let start = json!({
+            "jsonrpc": "2.0",
+            "id": "start",
+            "method": "crawl.start",
+            "params": {
+                "run_id": "session-wait",
+                "seeds": [{ "url": "https://shop.test/page/1", "label": "page" }],
+                "labels": { "page": {} },
+                "datasets": [{ "name": "pages" }],
+                "settings": {
+                    "fetch": { "tier": "browser" },
+                    "politeness": { "domain": { "concurrency": 1, "delay": 0 } },
+                    "session": { "pool": { "max_size": 1 } },
+                    "crawl": { "retry": { "max": 0 } },
+                    "network": { "resolve": { "shop.test": ["127.0.0.1"] } },
+                    "egress": { "private_ranges": ["shop.test"] },
+                    "proxy": { "provider": "list" },
+                },
+            },
+        });
+        send_line(&mut writer, &start.to_string()).await;
+
+        loop {
+            let line = lines.next_line().await.unwrap().unwrap();
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg["id"] == "start" {
+                assert!(msg.get("result").is_some(), "crawl.start failed: {msg}");
+            }
+            if msg["method"] == "crawl_request.handle" {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "error": {
+                        "code": -32003,
+                        "message": "blocked",
+                        "data": { "code": "blocked", "retryable": false, "cause": "ip_block" },
+                    },
+                });
+                send_line(&mut writer, &err.to_string()).await;
+                break;
+            }
+        }
+
+        replacement_started.notified().await;
+        let session_group = poll_session_wait(&mut writer, &mut lines).await;
+        replacement_release.notify_one();
+        finish_crawl(&mut writer, &mut lines).await;
+        session_group
+    }
+
+    async fn poll_session_wait(
+        writer: &mut transport::ConnectionWriter,
+        lines: &mut tokio::io::Lines<BufReader<transport::ConnectionReader>>,
+    ) -> Value {
+        let mut params = json!({ "run_id": "session-wait" });
+        loop {
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": "progress",
+                "method": "run.progress",
+                "params": params,
+            });
+            send_line(writer, &req.to_string()).await;
+            let line = lines.next_line().await.unwrap().unwrap();
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg["id"] != "progress" {
+                continue;
+            }
+            let progress = &msg["result"];
+            if let Some(group) = progress["waiting"]
+                .as_array()
+                .and_then(|groups| groups.iter().find(|g| g["reason"] == "session"))
+            {
+                return group.clone();
+            }
+            assert_eq!(
+                progress["last"], false,
+                "crawl ended before session wait: {msg}"
+            );
+            params["after"] = progress["position"].clone();
+        }
+    }
+
+    async fn finish_crawl(
+        writer: &mut transport::ConnectionWriter,
+        lines: &mut tokio::io::Lines<BufReader<transport::ConnectionReader>>,
+    ) {
+        send_line(
+            writer,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "finish",
+                "method": "run.finish",
+                "params": { "run_id": "session-wait" },
+            })
+            .to_string(),
+        )
+        .await;
+        while let Some(line) = lines.next_line().await.unwrap() {
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg["method"] == "crawl_request.handle" {
+                send_line(
+                    writer,
+                    &json!({ "jsonrpc": "2.0", "id": msg["id"], "result": { "records": [] } })
+                        .to_string(),
+                )
+                .await;
+            } else if msg["id"] == "finish" {
+                assert_eq!(msg["result"]["lifecycle"], json!("finished"), "{msg}");
+                break;
+            }
+        }
+        writer.shutdown().await.unwrap();
+        while let Ok(Some(_)) = lines.next_line().await {}
+    }
+}
+
+/// A crawl whose Session was retired on an IP block reports waiting reason
+/// `session` in `run.progress()` while the replacement Session opens (ADR
+/// 0102; #1145).
+///
+/// Covers: story:8-225, operation:run.progress
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test runs on the paused Clock and Entropy in process (ADR 0059)"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "the gated browser pages track opened sessions in one step, never held across awaits (ADR 0060)"
+)]
+fn a_request_awaiting_a_replacement_session_reports_session_waiting_reason() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::{Arc, Mutex};
+
+    use goodfetch_engine::clock::Clock;
+    use goodfetch_engine::entropy::Entropy;
+    use goodfetch_engine::home::{Home, RunStateLocation};
+    use goodfetch_engine::run_state::RunStateOptions;
+    use goodfetch_engine::tasks::BlockingPolicy;
+    use goodfetch_engine::transport::{self, Network};
+    use goodfetch_engine::{Channel, Dependencies, Engine, Identity};
+    use goodfetch_fetch_tier::FetchTiers;
+    use goodfetch_memory_site::{MemorySite, Page};
+    use goodfetch_page::page_value::HandlerPages as _;
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+    use tokio::sync::Notify;
+
     let env = TestEnv::new();
     let config_folder = env.home().join("1");
     std::fs::create_dir_all(&config_folder).unwrap();
@@ -475,7 +627,7 @@ fn a_request_awaiting_a_replacement_session_reports_session_waiting_reason() {
     .unwrap();
     let replacement_started = Arc::new(Notify::new());
     let replacement_release = Arc::new(Notify::new());
-    let pages = Arc::new(GatedPages {
+    let pages = Arc::new(replacement_session_wait::GatedPages {
         opened: Mutex::new(BTreeSet::new()),
         pages: Mutex::new(0),
         replacement_started: Arc::clone(&replacement_started),
@@ -505,132 +657,13 @@ fn a_request_awaiting_a_replacement_session_reports_session_waiting_reason() {
             run_state: RunStateOptions::default(),
             politeness: goodfetch_engine::politeness::PolitenessOptions::default(),
         };
-        let client = async {
-            let (reader, mut writer) = dialer.connect().await.unwrap().split();
-            let mut lines = BufReader::new(reader).lines();
-            let send = async |writer: &mut transport::ConnectionWriter, msg: &str| {
-                writer.write_all(msg.as_bytes()).await.unwrap();
-                writer.write_all(b"\n").await.unwrap();
-            };
-            let hello = Hello::needing(Product::Foxhound)
-                .id("hello")
-                .surface(Surface::Rust)
-                .with(|p| p.product_version = ProductVersion::parse("1.4.0").unwrap())
-                .message()
-                .to_string();
-            send(&mut writer, &hello).await;
-            let _ = lines.next_line().await.unwrap().unwrap();
-
-            let start = json!({
-                "jsonrpc": "2.0",
-                "id": "start",
-                "method": "crawl.start",
-                "params": {
-                    "run_id": "session-wait",
-                    "seeds": [{ "url": "https://shop.test/page/1", "label": "page" }],
-                    "labels": { "page": {} },
-                    "datasets": [{ "name": "pages" }],
-                    "settings": {
-                        "fetch": { "tier": "browser" },
-                        "politeness": { "domain": { "concurrency": 1, "delay": 0 } },
-                        "session": { "pool": { "max_size": 1 } },
-                        "crawl": { "retry": { "max": 0 } },
-                        "network": { "resolve": { "shop.test": ["127.0.0.1"] } },
-                        "egress": { "private_ranges": ["shop.test"] },
-                        "proxy": { "provider": "list" },
-                    },
-                },
-            });
-            send(&mut writer, &start.to_string()).await;
-
-            loop {
-                let line = lines.next_line().await.unwrap().unwrap();
-                let msg: Value = serde_json::from_str(&line).unwrap();
-                if msg["id"] == "start" {
-                    assert!(msg.get("result").is_some(), "crawl.start failed: {msg}");
-                }
-                if msg["method"] == "crawl_request.handle" {
-                    // First Session (datacenter) meets ip_block -> retires and opens replacement (isp).
-                    let err = json!({
-                        "jsonrpc": "2.0",
-                        "id": msg["id"],
-                        "error": {
-                            "code": -32003,
-                            "message": "blocked",
-                            "data": { "code": "blocked", "retryable": false, "cause": "ip_block" },
-                        },
-                    });
-                    send(&mut writer, &err.to_string()).await;
-                    break;
-                }
-            }
-
-            // Wait until the replacement Session has entered `open_session`.
-            replacement_started.notified().await;
-
-            // Poll `run.progress` while the replacement Session is opening.
-            let mut params = json!({ "run_id": "session-wait" });
-            let session_group = loop {
-                let req = json!({
-                    "jsonrpc": "2.0",
-                    "id": "progress",
-                    "method": "run.progress",
-                    "params": params,
-                });
-                send(&mut writer, &req.to_string()).await;
-                let line = lines.next_line().await.unwrap().unwrap();
-                let msg: Value = serde_json::from_str(&line).unwrap();
-                if msg["id"] != "progress" {
-                    continue;
-                }
-                let progress = &msg["result"];
-                if let Some(group) = progress["waiting"]
-                    .as_array()
-                    .and_then(|groups| groups.iter().find(|g| g["reason"] == "session"))
-                {
-                    break group.clone();
-                }
-                assert_eq!(
-                    progress["last"], false,
-                    "crawl ended before session wait: {msg}"
-                );
-                params["after"] = progress["position"].clone();
-            };
-
-            // Release the replacement Session and finish the crawl cleanly.
-            replacement_release.notify_one();
-            send(
-                &mut writer,
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": "finish",
-                    "method": "run.finish",
-                    "params": { "run_id": "session-wait" },
-                })
-                .to_string(),
-            )
-            .await;
-            while let Some(line) = lines.next_line().await.unwrap() {
-                let msg: Value = serde_json::from_str(&line).unwrap();
-                if msg["method"] == "crawl_request.handle" {
-                    send(
-                        &mut writer,
-                        &json!({ "jsonrpc": "2.0", "id": msg["id"], "result": { "records": [] } })
-                            .to_string(),
-                    )
-                    .await;
-                } else if msg["id"] == "finish" {
-                    assert_eq!(msg["result"]["lifecycle"], json!("finished"), "{msg}");
-                    break;
-                }
-            }
-            writer.shutdown().await.unwrap();
-            while let Ok(Some(_)) = lines.next_line().await {}
-            session_group
-        };
         let (served, group) = tokio::join!(
             engine.run_attached(Network::InMemory(network), deps),
-            client
+            replacement_session_wait::drive_client(
+                dialer,
+                replacement_started,
+                replacement_release
+            ),
         );
         served.unwrap();
         group

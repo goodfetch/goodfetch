@@ -208,8 +208,8 @@ use goodfetch_test_support::CountingVfs;
 use goodfetch_test_support::callgrind;
 use plants::{Counted as PlantOn, politeness_plant, run_state_plant};
 use scenarios::{
-    AfterStart, BARRIER_CALLS, Frontier, Handler, Navigation, Options, Origins, PAGES, Plant,
-    body_bytes, crawl_with, entries, page_analysis_plant, run_trace_plant,
+    AfterStart, BARRIER_CALLS, Escalation, Frontier, Handler, Navigation, Options, Origins, PAGES,
+    Plant, body_bytes, crawl_with, entries, page_analysis_plant, run_trace_plant,
 };
 use serde_json::{Map, Value, json};
 
@@ -1311,7 +1311,11 @@ fn crawl(
             } else {
                 Origins::One
             },
-            escalating_403: cell.name == ESCALATING_403_CELL,
+            escalation: if cell.name == ESCALATING_403_CELL {
+                Escalation::FirstPage403
+            } else {
+                Escalation::None
+            },
         },
     );
     Crawl {

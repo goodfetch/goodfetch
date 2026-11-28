@@ -247,6 +247,7 @@ async function exerciseProvingGroundOverHttp(
     );
   }
   let bodyError: unknown;
+  let finishError: unknown;
   try {
     const sess = await callTool("run_new_session", { run_id: runId });
     const sessId = sess["session_id"];
@@ -280,16 +281,23 @@ async function exerciseProvingGroundOverHttp(
     }
   } catch (err) {
     bodyError = err;
-    throw err;
   } finally {
     try {
       await callTool("run_finish", { run_id: runId });
-    } catch (finishErr) {
-      if (bodyError === undefined) {
-        throw finishErr;
-      }
-      process.stderr.write(`warning: run_finish cleanup failed: ${String(finishErr)}\n`);
+    } catch (err) {
+      finishError = err;
     }
+  }
+  if (bodyError !== undefined) {
+    if (finishError !== undefined) {
+      const detail =
+        finishError instanceof Error ? finishError.message : JSON.stringify(finishError);
+      process.stderr.write(`warning: run_finish cleanup failed: ${detail}\n`);
+    }
+    throw bodyError;
+  }
+  if (finishError !== undefined) {
+    throw finishError;
   }
 }
 

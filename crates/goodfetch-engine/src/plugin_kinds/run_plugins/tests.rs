@@ -949,46 +949,7 @@ fn first_party_direct_plugin_receives_cloud_secret_without_approved_secret_value
 
     let env = TestEnv::new();
     let home = Home::new(env.home().to_path_buf());
-    let bundle = home.plugins().join("cloud-sink").join("1.0.0");
-    std::fs::create_dir_all(&bundle).unwrap();
-    let script = bundle.join("run.sh");
-    std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    std::fs::write(
-        bundle.join("goodfetch-plugin.json"),
-        json!({
-            "manifest_version": "0.1",
-            "name": "cloud-sink",
-            "version": "1.0.0",
-            "kinds": ["notification"],
-            "protocol": { "min": "0.1", "max": "0.1" },
-            "entrypoint": "run.sh",
-            "network_level": "direct",
-            "settings_schema": {
-                "type": "object",
-                "properties": {
-                    "endpoint": { "type": "string" },
-                    "cloud_token": { "type": "string", "secret": true },
-                },
-                "required": ["endpoint", "cloud_token"],
-            },
-            "permissions": {
-                "env": ["CLOUD_TOKEN"],
-                "needs_secret_value": ["cloud_token"],
-            },
-        })
-        .to_string(),
-    )
-    .unwrap();
-    std::fs::write(
-        home.plugins().join("cloud-sink").join("1.0.0.digest"),
-        DIGEST,
-    )
-    .unwrap();
+    install_direct_plugin(&home, "cloud-sink");
     write_index_with_origin(
         &home,
         "cloud-sink",
@@ -1008,7 +969,7 @@ fn first_party_direct_plugin_receives_cloud_secret_without_approved_secret_value
                 "cloud-sink": {
                     "settings": {
                         "endpoint": "https://cloud.example/ingest",
-                        "cloud_token": "env:TEST_CLOUD_TOKEN",
+                        "aws_secret_access_key": "env:TEST_CLOUD_TOKEN",
                     }
                 }
             }

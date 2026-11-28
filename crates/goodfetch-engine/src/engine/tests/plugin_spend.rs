@@ -1094,6 +1094,7 @@ fn run_report_lists_plugins_confinement_usage_and_marks_plugin_produced_figures(
             {
                 "name": "my-sdk-hook",
                 "form": "sdk_handler",
+                "kind": "hook",
                 "network_level": "unconfined",
                 "confinement": "unconfined",
             },

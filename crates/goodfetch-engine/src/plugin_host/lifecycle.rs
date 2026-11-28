@@ -110,13 +110,8 @@ impl CrashTracker {
     /// [`QUARANTINE_WINDOW`], and decides whether to restart with backoff or
     /// quarantine.
     pub fn record(&mut self, now: Instant) -> CrashDecision {
-        while let Some(&oldest) = self.recent.front() {
-            if now.saturating_duration_since(oldest) > QUARANTINE_WINDOW {
-                self.recent.pop_front();
-            } else {
-                break;
-            }
-        }
+        self.recent
+            .retain(|&at| now.saturating_duration_since(at) <= QUARANTINE_WINDOW);
         self.recent.push_back(now);
         self.total_crashes = self.total_crashes.saturating_add(1);
         if self.recent.len() >= QUARANTINE_CRASHES {

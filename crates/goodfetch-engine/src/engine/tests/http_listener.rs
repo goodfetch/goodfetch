@@ -1523,8 +1523,12 @@ fn get_records_route_returns_500_when_handler_panics() {
             Handler::new(
                 &TEST_RUN_RECORDS,
                 |_params: Value, _context: CallContext| async move {
-                    let value: Value = panic!("simulated records handler panic");
-                    Ok::<_, CallError>(value)
+                    panic!("simulated records handler panic");
+                    #[expect(
+                        unreachable_code,
+                        reason = "handler intentionally panics to verify HTTP 500 error mapping"
+                    )]
+                    Ok::<Value, CallError>(Value::Null)
                 },
             )
             .streaming(),

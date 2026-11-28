@@ -63,7 +63,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use url::Url;
 
 const FOXHOUND: &str = env!("CARGO_BIN_EXE_goodfetch-foxhound");
@@ -89,12 +89,15 @@ async fn start_scripted_receiver(
 ) -> (
     SocketAddr,
     Arc<Mutex<Vec<CapturedHttp>>>,
+    Arc<Notify>,
     oneshot::Sender<()>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let received: Arc<Mutex<Vec<CapturedHttp>>> = Arc::default();
     let captured = Arc::clone(&received);
+    let hit_notify = Arc::new(Notify::new());
+    let notify = Arc::clone(&hit_notify);
     let call_index = Arc::new(AtomicUsize::new(0));
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
     tokio::spawn(async move {
@@ -104,6 +107,7 @@ async fn start_scripted_receiver(
                 accepted = listener.accept() => {
                     let Ok((mut stream, _)) = accepted else { break };
                     let captured = Arc::clone(&captured);
+                    let notify = Arc::clone(&notify);
                     let statuses = statuses.clone();
                     let call_index = Arc::clone(&call_index);
                     tokio::spawn(async move {
@@ -154,12 +158,13 @@ async fn start_scripted_receiver(
                             "HTTP/1.1 {status} {reason}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
                         );
                         let _ = stream.write_all(response.as_bytes()).await;
+                        notify.notify_waiters();
                     });
                 }
             }
         }
     });
-    (addr, received, stop_tx)
+    (addr, received, hit_notify, stop_tx)
 }
 
 async fn start_page_server() -> (SocketAddr, oneshot::Sender<()>) {
@@ -264,9 +269,10 @@ fn foxhound_options(
 }
 
 async fn step_sink_behind_and_recovered(home: &Path) -> (Vec<CapturedEvent>, Vec<CapturedEvent>) {
-    let (sink_addr, _sink_hits, stop_sink) = start_scripted_receiver(vec![503, 200]).await;
-    let (attn_addr, attn_hits, stop_attn) = start_scripted_receiver(vec![200]).await;
-    let (expl_addr, expl_hits, stop_expl) = start_scripted_receiver(vec![200]).await;
+    let (sink_addr, _sink_hits, _sink_notify, stop_sink) =
+        start_scripted_receiver(vec![503, 200]).await;
+    let (attn_addr, attn_hits, _attn_notify, stop_attn) = start_scripted_receiver(vec![200]).await;
+    let (expl_addr, expl_hits, expl_notify, stop_expl) = start_scripted_receiver(vec![200]).await;
     let (page_addr, stop_page) = start_page_server().await;
 
     let extra_env = vec![
@@ -306,12 +312,33 @@ async fn step_sink_behind_and_recovered(home: &Path) -> (Vec<CapturedEvent>, Vec
                 }
             })
             .unwrap();
+        let wait_hits = Arc::clone(&expl_hits);
+        let wait_notify = Arc::clone(&expl_notify);
         crawl_def
-            .handle(&wait, |_ctx: CrawlContext<()>| async move {
-                // Keep the Run open past the 5 s first retry wait so
-                // the behind Sink retries, succeeds, and emits `sink_recovered`.
-                tokio::time::sleep(Duration::from_secs(6)).await;
-                Ok(())
+            .handle(&wait, move |_ctx: CrawlContext<()>| {
+                let wait_hits = Arc::clone(&wait_hits);
+                let wait_notify = Arc::clone(&wait_notify);
+                async move {
+                    // Keep the Run open until the behind Sink retries, succeeds,
+                    // and the explicit channel receives `sink_recovered`.
+                    let recovered = async {
+                        loop {
+                            let notified = wait_notify.notified();
+                            if verify_captured(&wait_hits.lock().unwrap()).iter().any(
+                                |(event, _)| {
+                                    *event == goodfetch_foxhound::notification_event::SINK_RECOVERED
+                                },
+                            ) {
+                                break;
+                            }
+                            notified.await;
+                        }
+                    };
+                    tokio::time::timeout(Duration::from_secs(30), recovered)
+                        .await
+                        .expect("timed out waiting for sink_recovered notification");
+                    Ok(())
+                }
             })
             .unwrap();
 
@@ -350,9 +377,9 @@ async fn step_sink_behind_and_recovered(home: &Path) -> (Vec<CapturedEvent>, Vec
 }
 
 async fn step_sink_auth_expired(home: &Path) -> Vec<CapturedEvent> {
-    let (sink_addr, _sink_hits, stop_sink) = start_scripted_receiver(vec![401]).await;
-    let (attn_addr, attn_hits, stop_attn) = start_scripted_receiver(vec![200]).await;
-    let (expl_addr, _expl_hits, stop_expl) = start_scripted_receiver(vec![200]).await;
+    let (sink_addr, _sink_hits, _sink_notify, stop_sink) = start_scripted_receiver(vec![401]).await;
+    let (attn_addr, attn_hits, _attn_notify, stop_attn) = start_scripted_receiver(vec![200]).await;
+    let (expl_addr, _expl_hits, _expl_notify, stop_expl) = start_scripted_receiver(vec![200]).await;
     let (page_addr, stop_page) = start_page_server().await;
 
     let extra_env = vec![
@@ -417,7 +444,7 @@ async fn step_sink_auth_expired(home: &Path) -> Vec<CapturedEvent> {
 }
 
 async fn step_records_changed(folder: &Path) -> Vec<CapturedEvent> {
-    let (rc_addr, rc_hits, stop_rc) = start_scripted_receiver(vec![200]).await;
+    let (rc_addr, rc_hits, _rc_notify, stop_rc) = start_scripted_receiver(vec![200]).await;
     let owner = TaskOwner::root(BlockingPolicy::Inline);
     let clock = Clock::system();
     let run_file = folder.join("records-changed.db");

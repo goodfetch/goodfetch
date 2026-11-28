@@ -271,6 +271,45 @@ fn check_blocking_view(env: &TestEnv, ground: &ProvingGround, run_id: &RunId) {
     assert_eq!(blocking_report.report.run_id, *run_id);
 
     blocking_view.close();
+
+    // Also exercise `blocking::CrawlRun::{records_after, rejected_records_after}` directly.
+    let mut owned_crawl = blocking::Crawl::new();
+    let ok_label = owned_crawl.label::<()>("ok").unwrap();
+    let owned_items = owned_crawl
+        .dataset(DatasetDeclaration::<serde_json::Value>::new("items").key(&["id"]))
+        .unwrap();
+    let items_h = owned_items.clone();
+    owned_crawl
+        .handle(&ok_label, move |ctx: blocking::CrawlContext<()>| {
+            ctx.push(&items_h, &serde_json::json!({ "id": "b1", "title": "B1" }))?;
+            let _ = ctx.push(&items_h, &serde_json::json!({ "title": "missing-b1" }));
+            ctx.push(&items_h, &serde_json::json!({ "id": "b2", "title": "B2" }))?;
+            let _ = ctx.push(&items_h, &serde_json::json!({ "title": "missing-b2" }));
+            Ok(())
+        })
+        .unwrap();
+    let ok_url = ground.start_url("catalog/1").unwrap();
+    let blocking_run = blocking_fox
+        .start_crawl(&owned_crawl, [Seed::new(&ok_url, &ok_label, ())])
+        .settings(site_settings(ground).set(handler::CONCURRENCY, 1))
+        .send()
+        .unwrap();
+    let _ = owned_crawl.serve(&blocking_run).unwrap();
+
+    let run_records_after: Vec<_> = blocking_run
+        .records_after(&owned_items, 1)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(run_records_after.len(), 1);
+    assert_eq!(run_records_after[0].number, 2);
+
+    let run_rejected_after: Vec<_> = blocking_run
+        .rejected_records_after(&owned_items, 1)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(run_rejected_after.len(), 1);
+    assert_eq!(run_rejected_after[0].number, 2);
+
     blocking_fox.close().unwrap();
 }
 

@@ -75,11 +75,15 @@ describe("Foxhound.openCrawlRun and CrawlRunView", () => {
       const writerCrawl = new Crawl();
       const page = writerCrawl.label("page");
       const items = writerCrawl.dataset("items", { schema: itemSchema, key: ["id"] });
+      const keyed = writerCrawl.dataset<{ readonly id?: string; readonly title: string }>("keyed", {
+        key: ["id"],
+      });
       writerCrawl.handle(page, async (ctx) => {
         await ctx.push(items, [
           { id: "item-1", title: "First" },
           { id: "item-2", title: "Second" },
         ]);
+        await ctx.push(keyed, { title: "missing-id" }).catch(() => undefined);
         await ctx.run.keyValueStore.set("stage", "one");
         resolveFirstCommitted();
       });
@@ -103,6 +107,10 @@ describe("Foxhound.openCrawlRun and CrawlRunView", () => {
       // Second program declares its own Dataset handle of the same name and opens a view.
       const readerCrawl = new Crawl();
       const readerItems = readerCrawl.dataset("items", { schema: itemSchema, key: ["id"] });
+      const readerKeyed = readerCrawl.dataset<{ readonly id?: string; readonly title: string }>(
+        "keyed",
+        { key: ["id"] },
+      );
       const view = await reader.openCrawlRun(runId);
       expect(view.id()).toBe(runId);
 
@@ -160,6 +168,9 @@ describe("Foxhound.openCrawlRun and CrawlRunView", () => {
         const resumeCrawl = new Crawl();
         const resumePage = resumeCrawl.label("page");
         resumeCrawl.dataset("items", { schema: itemSchema, key: ["id"] });
+        resumeCrawl.dataset<{ readonly id?: string; readonly title: string }>("keyed", {
+          key: ["id"],
+        });
         resumeCrawl.handle(resumePage, async () => undefined);
 
         // oxlint-disable-next-line no-restricted-properties -- resuming program.
@@ -194,6 +205,13 @@ describe("Foxhound.openCrawlRun and CrawlRunView", () => {
 
         const failed = await view.failedRequests();
         expect(failed).toEqual([]);
+
+        const rejected = [];
+        for await (const entry of view.rejectedRecords(readerKeyed)) rejected.push(entry);
+        expect(rejected).toHaveLength(1);
+        expect(rejected[0]?.number).toBe(1);
+
+        expect(await view.trace()).toBeNull();
 
         await view.close();
         await expect(view.report()).rejects.toBeInstanceOf(ClosedError);

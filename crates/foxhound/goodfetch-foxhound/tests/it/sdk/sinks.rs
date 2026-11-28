@@ -18,20 +18,21 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use goodfetch_foxhound::settings::{self, Settings, crawl, politeness};
 use goodfetch_foxhound::{
-    Connection, Crawl, CrawlContext, DatasetDeclaration, DatasetSettings, ErrorCode, Foxhound,
-    GuaranteeClass, LabelDeclaration, Schema, Seed, SinkSettings, SinkStatus, SinkType,
-    SinkWebhook, WebhookPayload, WriteMode,
+    Connection, Crawl, CrawlContext, DatasetDeclaration, DatasetSettings, DeliveredAs, ErrorCode,
+    ExportCompression, ExportFormat, Foxhound, GuaranteeClass, LabelDeclaration, Schema, Seed,
+    SinkFiles, SinkSettings, SinkStatus, SinkType, SinkWebhook, WebhookPayload, WriteMode,
 };
 use goodfetch_protocol::run::Lifecycle;
 use goodfetch_protocol::settings::SettingInvalidDetails;
 use goodfetch_test_support::{ProvingGround, TestEnv, real_time_runtime};
-use rusqlite::Connection as SqliteConnection;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -130,16 +131,176 @@ async fn start_webhook_receiver() -> (SocketAddr, Arc<Mutex<Vec<Value>>>, onesho
     (addr, received, stop_tx)
 }
 
+type S3Store = Arc<Mutex<BTreeMap<String, (Vec<u8>, String)>>>;
+
+fn xml_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+async fn start_s3_server() -> (SocketAddr, S3Store, oneshot::Sender<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let objects: S3Store = Arc::default();
+    let store = Arc::clone(&objects);
+    let etag_seq = Arc::new(AtomicU64::new(1));
+    let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break };
+                    let store = Arc::clone(&store);
+                    let etag_seq = Arc::clone(&etag_seq);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let header_end = loop {
+                            let Ok(n) = stream.read(&mut tmp).await else { return };
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                        let mut lines = head.lines();
+                        let Some(req_line) = lines.next() else { return };
+                        let mut parts = req_line.split_whitespace();
+                        let method = parts.next().unwrap_or("");
+                        let target = parts.next().unwrap_or("/");
+                        let mut headers = BTreeMap::new();
+                        let mut content_length = 0usize;
+                        for line in lines {
+                            if let Some((k, v)) = line.split_once(':') {
+                                let key = k.trim().to_ascii_lowercase();
+                                let val = v.trim().to_owned();
+                                if key == "content-length" {
+                                    content_length = val.parse().unwrap_or(0);
+                                }
+                                headers.insert(key, val);
+                            }
+                        }
+                        while buf.len() < header_end + content_length {
+                            let Ok(n) = stream.read(&mut tmp).await else { break };
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                        }
+                        let body = buf[header_end..buf.len().min(header_end + content_length)].to_vec();
+                        let (raw_path, query) = target.split_once('?').unwrap_or((target, ""));
+                        let path = raw_path.trim_start_matches('/');
+                        let (bucket, key) = path.split_once('/').unwrap_or((path, ""));
+
+                        let response = if method == "GET" && key.is_empty() {
+                            let prefix = url::form_urlencoded::parse(query.as_bytes())
+                                .find(|(k, _)| k == "prefix")
+                                .map(|(_, v)| v.into_owned())
+                                .unwrap_or_default();
+                            let mut xml = format!(
+                                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+                                 <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+                                 <Name>{}</Name><IsTruncated>false</IsTruncated>",
+                                xml_escape(bucket)
+                            );
+                            let guard = store.lock().unwrap();
+                            for (obj_key, (bytes, etag)) in guard.iter() {
+                                if obj_key.starts_with(&prefix) {
+                                    let _ = write!(
+                                        xml,
+                                        "<Contents><Key>{}</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>&quot;{etag}&quot;</ETag><Size>{}</Size></Contents>",
+                                        xml_escape(obj_key),
+                                        bytes.len()
+                                    );
+                                }
+                            }
+                            xml.push_str("</ListBucketResult>");
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+                                xml.len()
+                            )
+                            .into_bytes()
+                        } else if method == "GET" || method == "HEAD" {
+                            let found = store.lock().unwrap().get(key).cloned();
+                            match found {
+                                Some((bytes, etag)) => {
+                                    let mut out = format!(
+                                        "HTTP/1.1 200 OK\r\nETag: \"{etag}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        bytes.len()
+                                    )
+                                    .into_bytes();
+                                    if method == "GET" {
+                                        out.extend_from_slice(&bytes);
+                                    }
+                                    out
+                                }
+                                None => {
+                                    let err = "<Error><Code>NoSuchKey</Code></Error>";
+                                    format!(
+                                        "HTTP/1.1 404 Not Found\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+                                        err.len()
+                                    )
+                                    .into_bytes()
+                                }
+                            }
+                        } else if method == "PUT" {
+                            let if_none_match = headers.get("if-none-match").map(String::as_str);
+                            let if_match = headers
+                                .get("if-match")
+                                .map(|v| v.trim().trim_matches('"'));
+                            let mut guard = store.lock().unwrap();
+                            let conflict = (if_none_match == Some("*") && guard.contains_key(key))
+                                || if_match.is_some_and(|expected| {
+                                    guard.get(key).map(|(_, etag)| etag.as_str()) != Some(expected)
+                                });
+                            if conflict {
+                                let err = "<Error><Code>PreconditionFailed</Code></Error>";
+                                format!(
+                                    "HTTP/1.1 412 Precondition Failed\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+                                    err.len()
+                                )
+                                .into_bytes()
+                            } else {
+                                let etag = format!("etag-{}", etag_seq.fetch_add(1, Ordering::Relaxed));
+                                guard.insert(key.to_owned(), (body, etag.clone()));
+                                format!(
+                                    "HTTP/1.1 200 OK\r\nETag: \"{etag}\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                )
+                                .into_bytes()
+                            }
+                        } else {
+                            b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+                        };
+                        let _ = stream.write_all(&response).await;
+                    });
+                }
+            }
+        }
+    });
+    (addr, objects, stop_tx)
+}
+
 fn delivery_sinks_settings() -> Settings {
     let mut sinks = BTreeMap::new();
-    sinks.insert(
-        "local_db".to_owned(),
-        base_sink(
-            SinkType::Sqlite,
-            vec!["products".to_owned()],
-            "env:SINK_DB_PATH",
-        ),
+    let mut files_sink = base_sink(
+        SinkType::S3,
+        vec!["products".to_owned()],
+        "env:SINK_FILES_URL",
     );
+    files_sink.deliver = Some(DeliveredAs::Files);
+    files_sink.files = Some(SinkFiles {
+        format: Some(ExportFormat::Jsonl),
+        compression: Some(ExportCompression::None),
+        part: None,
+    });
+    sinks.insert("files_out".to_owned(), files_sink);
     let mut webhook = base_sink(
         SinkType::Webhook,
         vec!["products".to_owned()],
@@ -170,20 +331,23 @@ fn delivery_sinks_settings() -> Settings {
         )
 }
 
-/// A crawl with a SQLite Sink and a webhook Sink delivers its Dataset to both
-/// destinations, accepts `datasets.<name>.retention`, `crawl.on_sink_failure`
-/// and `crawl.min_sink_guarantee`, and reports each Sink's status, Guarantee
-/// class and dead-letter count in the Run report.
+/// A crawl with a `files`-mode Sink (S3 JSONL) and a webhook Sink delivers its
+/// Dataset to both destinations, accepts `datasets.<name>.retention`,
+/// `crawl.on_sink_failure` and `crawl.min_sink_guarantee`, and reports each
+/// Sink's status, Guarantee class and dead-letter count in the Run report.
 ///
 /// Covers: story:11-1065, setting:sinks, setting:datasets, setting:crawl.on_sink_failure, setting:crawl.min_sink_guarantee
 #[test]
-fn a_crawl_delivers_to_sqlite_and_webhook_sinks_and_reports_status_class_and_dead_letters() {
+fn a_crawl_delivers_to_files_and_webhook_sinks_and_reports_status_class_and_dead_letters() {
     let env = TestEnv::new();
     let site = ProvingGround::start(&env, SEED).unwrap();
-    let db_path = env.folder().join("products.sqlite");
 
     real_time_runtime().block_on(async {
+        let (s3_addr, s3_objects, stop_s3) = start_s3_server().await;
         let (addr, payloads, stop_tx) = start_webhook_receiver().await;
+        let files_url = format!(
+            "s3://goodfetch-test/exports?endpoint=http://{s3_addr}&region=us-east-1&allow_http=true&skip_signature=true"
+        );
         let hook_url = format!("http://{addr}/hook");
 
         let mut env_map: BTreeMap<OsString, OsString> = BTreeMap::new();
@@ -192,8 +356,8 @@ fn a_crawl_delivers_to_sqlite_and_webhook_sinks_and_reports_status_class_and_dea
             env.home().as_os_str().to_owned(),
         );
         env_map.insert(
-            OsString::from("SINK_DB_PATH"),
-            db_path.as_os_str().to_owned(),
+            OsString::from("SINK_FILES_URL"),
+            OsString::from(files_url),
         );
         env_map.insert(OsString::from("SINK_HOOK_URL"), OsString::from(hook_url));
         env_map.insert(
@@ -243,16 +407,28 @@ fn a_crawl_delivers_to_sqlite_and_webhook_sinks_and_reports_status_class_and_dea
         let report = crawl.serve(&run).await.unwrap();
         assert_eq!(report.report.lifecycle, Lifecycle::Finished);
 
-        // Oracle check: SQLite Sink received the Record.
-        let conn = SqliteConnection::open(&db_path).unwrap();
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM records WHERE sku = 'SKU-1'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(count, 1);
+        // Oracle check: `files`-mode S3 Sink wrote the JSONL part carrying SKU-1.
+        let uploaded_records: Vec<Product> = s3_objects
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| key.ends_with(".jsonl"))
+            .flat_map(|(_, (bytes, _))| {
+                String::from_utf8_lossy(bytes)
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .map(|line| serde_json::from_str::<Product>(line).unwrap())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(
+            uploaded_records,
+            vec![Product {
+                sku: "SKU-1".to_owned(),
+                title: "Widget".to_owned(),
+                note: None,
+            }]
+        );
 
         // Oracle check: webhook Sink received the batch carrying SKU-1.
         let delivered = payloads.lock().unwrap().clone();
@@ -271,16 +447,17 @@ fn a_crawl_delivers_to_sqlite_and_webhook_sinks_and_reports_status_class_and_dea
             .iter()
             .map(|entry| (entry.name.as_str(), entry))
             .collect();
-        let db_report = by_name.get("local_db").expect("local_db in report.sinks");
-        assert_eq!(db_report.status, SinkStatus::Complete);
-        assert_eq!(db_report.guarantee_class, GuaranteeClass::Fenced);
-        assert_eq!(db_report.dead_letters, 0);
+        let files_report = by_name.get("files_out").expect("files_out in report.sinks");
+        assert_eq!(files_report.status, SinkStatus::Complete);
+        assert_eq!(files_report.guarantee_class, GuaranteeClass::Fenced);
+        assert_eq!(files_report.dead_letters, 0);
 
         let hook_report = by_name.get("hook").expect("hook in report.sinks");
         assert_eq!(hook_report.status, SinkStatus::Complete);
         assert_eq!(hook_report.guarantee_class, GuaranteeClass::AtLeastOnce);
         assert_eq!(hook_report.dead_letters, 0);
 
+        let _ = stop_s3.send(());
         let _ = stop_tx.send(());
         Connection::close(&foxhound).await.unwrap();
     });

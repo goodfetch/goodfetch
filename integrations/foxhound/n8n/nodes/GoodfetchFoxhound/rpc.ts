@@ -345,10 +345,15 @@ export function rangePageParams(
  * is read. */
 export function recordsAnswer(dataset: string, range: RecordRange, page: IDataObject): IDataObject {
   const records = Array.isArray(page["records"]) ? page["records"] : [];
+  const lastRecord = records.length > 0 ? records[records.length - 1] : undefined;
+  const lastNumber =
+    isRecord(lastRecord) && typeof lastRecord["number"] === "number"
+      ? lastRecord["number"]
+      : undefined;
   const pageNext = page["next"];
   const next =
     typeof pageNext === "number" && pageNext < range.to && records.length > 0 ? pageNext + 1 : null;
-  return { dataset, from: range.from, to: range.to, records, next };
+  return { dataset, from: range.from, to: lastNumber ?? range.to, records, next };
 }
 
 export function parseRpcErrorResponse(

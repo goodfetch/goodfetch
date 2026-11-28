@@ -388,6 +388,8 @@ describe.skipIf(process.platform !== "linux")(
       {
         tags: [
           "story:11-1139",
+          "story:11-1140",
+          "story:11-1145",
           "integration:n8n/start-recipe",
           "integration:n8n/start-catalog-run",
           "integration:n8n/get-run-report",
@@ -396,6 +398,7 @@ describe.skipIf(process.platform !== "linux")(
           "integration:n8n/get-records",
           "integration:n8n/export-dataset",
           "integration:n8n/notification",
+          "integration:n8n/new-records",
         ],
         timeout: 300_000,
       },
@@ -417,13 +420,13 @@ describe.skipIf(process.platform !== "linux")(
 
         // 1. Direct execution against real Foxhound Daemon HTTP listener.
         const progressOut = await actionNode.execute.call(
-          makeExecuteCtx(okCreds, { operation: "getRunProgress", runId }),
+          makeExecuteCtx(okCreds, { resource: "run", operation: "getRunProgress", runId }),
         );
         expect(progressOut[0]?.[0]?.json["run_id"]).toBe(runId);
 
         await callDaemonJsonRpc(daemonHttp, httpToken, "run.finish", { run_id: runId });
         const reportOut = await actionNode.execute.call(
-          makeExecuteCtx(okCreds, { operation: "getRunReport", runId }),
+          makeExecuteCtx(okCreds, { resource: "run", operation: "getRunReport", runId }),
         );
         expect(reportOut[0]?.[0]?.json["run_id"]).toBe(runId);
 
@@ -432,6 +435,7 @@ describe.skipIf(process.platform !== "linux")(
         try {
           await actionNode.execute.call(
             makeExecuteCtx(okCreds, {
+              resource: "run",
               operation: "startRecipe",
               recipe: "nonexistent-recipe",
               additionalFields: {
@@ -452,6 +456,7 @@ describe.skipIf(process.platform !== "linux")(
         try {
           await actionNode.execute.call(
             makeExecuteCtx(okCreds, {
+              resource: "run",
               operation: "startCrawl",
               recipe: "nonexistent-crawl-recipe",
               additionalFields: {
@@ -474,6 +479,7 @@ describe.skipIf(process.platform !== "linux")(
 
         const recordsOut = await actionNode.execute.call(
           makeExecuteCtx(okCreds, {
+            resource: "dataset",
             operation: "getRecords",
             runId: crawlRunId,
             dataset: "products",
@@ -485,6 +491,7 @@ describe.skipIf(process.platform !== "linux")(
         const rawRecords = recordsJson?.["records"];
         expect(Array.isArray(rawRecords)).toBe(true);
         expect(Array.isArray(rawRecords) ? rawRecords.length : 0).toBe(100);
+        expect(recordsJson?.["to"]).toBe(100);
         expect(recordsJson?.["next"]).toBeNull();
         const judged = await judgeTask(provingGround, {
           task: CATALOG_TASK,
@@ -494,14 +501,30 @@ describe.skipIf(process.platform !== "linux")(
 
         const exportOut = await actionNode.execute.call(
           makeExecuteCtx(okCreds, {
+            resource: "dataset",
             operation: "exportDataset",
             runId: crawlRunId,
             dataset: "products",
             format: "jsonl",
+            compression: "gzip",
           }),
         );
         expect(exportOut[0]?.[0]?.json["format"]).toBe("jsonl");
+        expect(exportOut[0]?.[0]?.json["compression"]).toBe("gzip");
         expect(exportOut[0]?.[0]?.json["records"]).toBe(100);
+
+        const atomExportOut = await actionNode.execute.call(
+          makeExecuteCtx(okCreds, {
+            resource: "dataset",
+            operation: "exportDataset",
+            runId: crawlRunId,
+            dataset: "products",
+            format: "atom",
+            compression: "none",
+          }),
+        );
+        expect(atomExportOut[0]?.[0]?.json["format"]).toBe("atom");
+        expect(atomExportOut[0]?.[0]?.json["records"]).toBe(100);
 
         // 2. P13: Real Daemon webhook delivery -> GoodfetchFoxhoundTrigger (no synthetic signing).
         const receiver = await startWebhookReceiver();
@@ -526,6 +549,9 @@ describe.skipIf(process.platform !== "linux")(
           expect(await trigger.webhookMethods.default.create.call(hookCtx)).toBe(true);
           const storedSecret = staticData["webhookSecret"];
           expect(typeof storedSecret === "string" && storedSecret.startsWith("whsec_")).toBe(true);
+          // Idempotent re-subscribe preserves the stored secret.
+          expect(await trigger.webhookMethods.default.create.call(hookCtx)).toBe(true);
+          expect(staticData["webhookSecret"]).toBe(storedSecret);
 
           // Start and finish a real Run on the Daemon so it sends a real HMAC-signed webhook.
           const trigRun = await callDaemonJsonRpc(daemonHttp, httpToken, "run.start", {});
@@ -709,7 +735,7 @@ async function runPinnedN8nContainerChecks(
     workflow: buildFoxhoundWorkflow({
       id: "gf-n8n-progress",
       credentialId: "cred-ok",
-      parameters: { operation: "getRunProgress", runId },
+      parameters: { resource: "run", operation: "getRunProgress", runId },
     }),
   });
   expect(progressRes.exitCode).toBe(0);
@@ -723,7 +749,7 @@ async function runPinnedN8nContainerChecks(
     workflow: buildFoxhoundWorkflow({
       id: "gf-n8n-report",
       credentialId: "cred-ok",
-      parameters: { operation: "getRunReport", runId },
+      parameters: { resource: "run", operation: "getRunReport", runId },
     }),
   });
   expect(reportRes.exitCode).toBe(0);
@@ -738,7 +764,7 @@ async function runPinnedN8nContainerChecks(
       id: "gf-n8n-recipe",
       credentialId: "cred-ok",
       continueOnFail: true,
-      parameters: { operation: "startRecipe", recipe: "nonexistent-recipe" },
+      parameters: { resource: "run", operation: "startRecipe", recipe: "nonexistent-recipe" },
     }),
   });
   expect(recipeRes.exitCode).toBe(0);
@@ -754,7 +780,7 @@ async function runPinnedN8nContainerChecks(
       id: "gf-n8n-start-crawl",
       credentialId: "cred-ok",
       continueOnFail: true,
-      parameters: { operation: "startCrawl", recipe: "nonexistent-crawl-recipe" },
+      parameters: { resource: "run", operation: "startCrawl", recipe: "nonexistent-crawl-recipe" },
     }),
   });
   expect(startCrawlRes.exitCode).toBe(0);
@@ -770,6 +796,7 @@ async function runPinnedN8nContainerChecks(
       id: "gf-n8n-get-records",
       credentialId: "cred-ok",
       parameters: {
+        resource: "dataset",
         operation: "getRecords",
         runId: crawlRunId,
         dataset: "products",
@@ -798,10 +825,12 @@ async function runPinnedN8nContainerChecks(
       id: "gf-n8n-export-dataset",
       credentialId: "cred-ok",
       parameters: {
+        resource: "dataset",
         operation: "exportDataset",
         runId: crawlRunId,
         dataset: "products",
         format: "jsonl",
+        compression: "none",
       },
       logMarker: "GF_N8N_EXPORT:",
     }),

@@ -42,7 +42,7 @@ export class GoodfetchFoxhound implements INodeType {
     },
     group: ["transform"],
     version: 1,
-    subtitle: '={{$parameter["operation"]}}',
+    subtitle: '={{$parameter["operation"] + ": " + $parameter["resource"]}}',
     description: "Start Foxhound crawls and runs, read their Records, and export Datasets",
     defaults: {
       name: "Goodfetch Foxhound",
@@ -58,24 +58,34 @@ export class GoodfetchFoxhound implements INodeType {
     ],
     properties: [
       {
+        displayName: "Resource",
+        name: "resource",
+        type: "options",
+        noDataExpression: true,
+        default: "run",
+        options: [
+          {
+            name: "Dataset",
+            value: "dataset",
+          },
+          {
+            name: "Run",
+            value: "run",
+          },
+        ],
+      },
+      {
         displayName: "Operation",
         name: "operation",
         type: "options",
         noDataExpression: true,
+        displayOptions: {
+          show: {
+            resource: ["run"],
+          },
+        },
         default: "startRecipe",
         options: [
-          {
-            name: "Export Dataset",
-            value: "exportDataset",
-            description: "Export one Dataset of a crawl's Run whole, in a format",
-            action: "Export a dataset",
-          },
-          {
-            name: "Get Records",
-            value: "getRecords",
-            description: "Read a range of committed Records of one Dataset of a crawl's Run",
-            action: "Get records",
-          },
           {
             name: "Get Run Progress",
             value: "getRunProgress",
@@ -109,6 +119,32 @@ export class GoodfetchFoxhound implements INodeType {
         ],
       },
       {
+        displayName: "Operation",
+        name: "operation",
+        type: "options",
+        noDataExpression: true,
+        displayOptions: {
+          show: {
+            resource: ["dataset"],
+          },
+        },
+        default: "getRecords",
+        options: [
+          {
+            name: "Export Dataset",
+            value: "exportDataset",
+            description: "Export one Dataset of a crawl's Run whole, in a format",
+            action: "Export a dataset",
+          },
+          {
+            name: "Get Records",
+            value: "getRecords",
+            description: "Read a range of committed Records of one Dataset of a crawl's Run",
+            action: "Get records",
+          },
+        ],
+      },
+      {
         displayName: "Recipe",
         name: "recipe",
         type: "string",
@@ -116,6 +152,7 @@ export class GoodfetchFoxhound implements INodeType {
         required: true,
         displayOptions: {
           show: {
+            resource: ["run"],
             operation: ["startRecipe", "startCrawl"],
           },
         },
@@ -129,6 +166,7 @@ export class GoodfetchFoxhound implements INodeType {
         required: true,
         displayOptions: {
           show: {
+            resource: ["run"],
             operation: ["startCatalogRun"],
           },
         },
@@ -143,6 +181,7 @@ export class GoodfetchFoxhound implements INodeType {
         required: true,
         displayOptions: {
           show: {
+            resource: ["run", "dataset"],
             operation: ["getRunReport", "getRunProgress", "getRecords", "exportDataset"],
           },
         },
@@ -156,6 +195,7 @@ export class GoodfetchFoxhound implements INodeType {
         required: true,
         displayOptions: {
           show: {
+            resource: ["dataset"],
             operation: ["getRecords", "exportDataset"],
           },
         },
@@ -170,6 +210,7 @@ export class GoodfetchFoxhound implements INodeType {
         typeOptions: { minValue: 1 },
         displayOptions: {
           show: {
+            resource: ["dataset"],
             operation: ["getRecords"],
           },
         },
@@ -184,6 +225,7 @@ export class GoodfetchFoxhound implements INodeType {
         typeOptions: { minValue: 1 },
         displayOptions: {
           show: {
+            resource: ["dataset"],
             operation: ["getRecords"],
           },
         },
@@ -197,18 +239,43 @@ export class GoodfetchFoxhound implements INodeType {
         default: "jsonl",
         displayOptions: {
           show: {
+            resource: ["dataset"],
             operation: ["exportDataset"],
           },
         },
         options: [
+          { name: "Arrow IPC", value: "arrow_ipc" },
+          { name: "Atom", value: "atom" },
+          { name: "Avro", value: "avro" },
           { name: "CSV", value: "csv" },
+          { name: "HTML Table", value: "html_table" },
           { name: "JSON", value: "json" },
           { name: "JSON Lines", value: "jsonl" },
           { name: "Markdown", value: "markdown" },
           { name: "Parquet", value: "parquet" },
+          { name: "RSS", value: "rss" },
           { name: "XLSX", value: "xlsx" },
+          { name: "XML", value: "xml" },
         ],
         description: "Format of the Export",
+      },
+      {
+        displayName: "Compression",
+        name: "compression",
+        type: "options",
+        default: "none",
+        displayOptions: {
+          show: {
+            resource: ["dataset"],
+            operation: ["exportDataset"],
+          },
+        },
+        options: [
+          { name: "Gzip", value: "gzip" },
+          { name: "None", value: "none" },
+          { name: "Zstd", value: "zstd" },
+        ],
+        description: "Optional whole-file compression applied to the Export",
       },
       {
         displayName: "Additional Fields",
@@ -218,6 +285,7 @@ export class GoodfetchFoxhound implements INodeType {
         default: {},
         displayOptions: {
           show: {
+            resource: ["run"],
             operation: ["startRecipe", "startCatalogRun", "startCrawl"],
           },
         },
@@ -365,11 +433,19 @@ export class GoodfetchFoxhound implements INodeType {
             this.getNodeParameter("format", itemIndex, "jsonl"),
             "jsonl",
           );
+          const compression = readStringParam(
+            this.getNodeParameter("compression", itemIndex, ""),
+            "",
+          ).trim();
+          const payload: IDataObject = { run_id: runId, dataset, format };
+          if (compression.length > 0 && compression !== "none") {
+            payload["compression"] = compression;
+          }
           result = await callFoxhoundRpc({
             helpers: this.helpers,
             credentials,
             method: "run.export",
-            params: { run_id: runId, dataset, format },
+            params: payload,
             node,
           });
         } else if (operation === "getRunProgress") {

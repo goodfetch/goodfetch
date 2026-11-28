@@ -8,7 +8,7 @@ import {
   type ShortTextProperty,
   type StaticDropdownProperty,
 } from "@activepieces/pieces-framework";
-import type { ExportFormat } from "@goodfetch/foxhound-integrations-core";
+import type { ExportCompression, ExportFormat } from "@goodfetch/foxhound-integrations-core";
 import {
   createFoxhoundClient,
   goodfetchFoxhoundAuth,
@@ -19,6 +19,7 @@ export interface ExportDatasetProps extends Record<string, unknown> {
   readonly runId: string;
   readonly dataset: string;
   readonly format: ExportFormat;
+  readonly compression?: ExportCompression | undefined;
 }
 
 const FORMATS: readonly { readonly label: string; readonly value: ExportFormat }[] = [
@@ -26,8 +27,20 @@ const FORMATS: readonly { readonly label: string; readonly value: ExportFormat }
   { label: "JSON", value: "json" },
   { label: "CSV", value: "csv" },
   { label: "XLSX", value: "xlsx" },
-  { label: "Parquet", value: "parquet" },
+  { label: "HTML Table", value: "html_table" },
   { label: "Markdown", value: "markdown" },
+  { label: "XML", value: "xml" },
+  { label: "Parquet", value: "parquet" },
+  { label: "Avro", value: "avro" },
+  { label: "Arrow IPC", value: "arrow_ipc" },
+  { label: "RSS", value: "rss" },
+  { label: "Atom", value: "atom" },
+];
+
+const COMPRESSIONS: readonly { readonly label: string; readonly value: ExportCompression }[] = [
+  { label: "None", value: "none" },
+  { label: "Gzip", value: "gzip" },
+  { label: "Zstd", value: "zstd" },
 ];
 
 export const exportDatasetAction: Action<
@@ -36,6 +49,7 @@ export const exportDatasetAction: Action<
     runId: ShortTextProperty<true>;
     dataset: ShortTextProperty<true>;
     format: StaticDropdownProperty<ExportFormat, true>;
+    compression: StaticDropdownProperty<ExportCompression, false>;
   }
 > = createAction({
   auth: goodfetchFoxhoundAuth,
@@ -60,6 +74,12 @@ export const exportDatasetAction: Action<
       defaultValue: "jsonl",
       options: { options: [...FORMATS] },
     }),
+    compression: Property.StaticDropdown({
+      displayName: "Compression",
+      description: "Optional whole-file compression applied to the Export.",
+      required: false,
+      options: { options: [...COMPRESSIONS] },
+    }),
   },
   async run(context) {
     try {
@@ -68,6 +88,7 @@ export const exportDatasetAction: Action<
         runId: context.propsValue.runId.trim(),
         dataset: context.propsValue.dataset.trim(),
         format: context.propsValue.format,
+        compression: context.propsValue.compression,
       });
     } catch (error) {
       throw toActivepiecesError(error);

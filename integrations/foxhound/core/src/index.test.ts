@@ -12,8 +12,8 @@ import {
   INTEGRATION_FORM,
   INTEGRATION_PRODUCT,
   INTEGRATION_TRIGGERS,
-  IntegrationHttpClient,
   IntegrationToolError,
+  parseRpcError,
   rangePageParams,
   recordsAnswer,
   recordsAvailableDedupKey,
@@ -21,6 +21,7 @@ import {
   mapCatalogError,
   verifyNotificationDelivery,
   verifyRecordsAvailableDelivery,
+  type ExportFormat,
 } from "./index.ts";
 
 const REPO_ROOT = resolve(fileURLToPath(new URL("../../../..", import.meta.url)));
@@ -172,61 +173,83 @@ describe("@goodfetch/foxhound-integrations-core", () => {
   );
 
   test(
-    "sends form catalog and Product foxhound headers and surfaces refused token and protocol errors with fix",
+    "parses refused token, protocol version, and not_in_product JSON-RPC errors with fix",
     { tags: ["story:11-1139"] },
-    async () => {
-      let seenHeaders: Headers | undefined;
-      const fakeFetch: typeof fetch = async (_url, init) => {
-        seenHeaders = new Headers(init?.headers);
-        return new Response(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            error: {
-              code: -32001,
-              message: "protocol version 99.0 is not supported",
-              data: {
-                code: "protocol_version_unsupported",
-                group: "program",
-              },
+    () => {
+      const versionErr = parseRpcError(
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          error: {
+            code: -32001,
+            message: "protocol version 99.0 is not supported",
+            data: {
+              code: "protocol_version_unsupported",
+              group: "program",
             },
-          }),
-          { status: 400, headers: { "Content-Type": "application/json" } },
-        );
-      };
+          },
+        },
+        400,
+      );
+      expect(versionErr).toBeInstanceOf(IntegrationToolError);
+      expect(versionErr.code).toBe("protocol_version_unsupported");
+      expect(versionErr.group).toBe("program");
+      expect(versionErr.fix.length).toBeGreaterThan(0);
 
-      const client = new IntegrationHttpClient({
-        baseUrl: "http://127.0.0.1:7801",
-        token: "test-token-0000",
-        protocolVersion: "99.0",
-        fetchImpl: fakeFetch,
-      });
+      const authErr = parseRpcError(
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          error: {
+            code: -32002,
+            message: "unauthorized",
+            data: { code: "unauthorized", group: "refused" },
+          },
+        },
+        401,
+      );
+      expect(authErr.code).toBe("unauthorized");
+      expect(authErr.group).toBe("refused");
+      expect(authErr.fix.length).toBeGreaterThan(0);
 
-      let caught: unknown;
-      try {
-        await client.getRunProgress("r_test");
-      } catch (error) {
-        caught = error;
-      }
-
-      expect(seenHeaders?.get("Goodfetch-Product")).toBe("foxhound");
-      expect(seenHeaders?.get("Goodfetch-Form")).toBe("catalog");
-      expect(seenHeaders?.get("Goodfetch-Protocol")).toBe("99.0");
-      expect(seenHeaders?.get("Authorization")).toBe("Bearer test-token-0000");
-
-      if (!(caught instanceof IntegrationToolError)) {
-        throw new Error(`expected IntegrationToolError, got ${String(caught)}`);
-      }
-      expect(caught.code).toBe("protocol_version_unsupported");
-      expect(caught.group).toBe("program");
-      expect(caught.fix.length).toBeGreaterThan(0);
+      const productErr = parseRpcError(
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          error: {
+            code: -32001,
+            message: "Foxhound operation on Collie engine",
+            data: { code: "not_in_product", group: "program" },
+          },
+        },
+        400,
+      );
+      expect(productErr.code).toBe("not_in_product");
+      expect(productErr.group).toBe("program");
+      expect(productErr.fix.length).toBeGreaterThan(0);
     },
   );
 
   test(
-    "a range reads as dataset.page params capped at 1,000 Records, and its answer names the next number",
+    "a range reads as dataset.page params capped at 1,000 Records, and its answer names the last returned number and next",
     { tags: ["story:11-1139"] },
     () => {
+      const allFormats: readonly ExportFormat[] = [
+        "json",
+        "jsonl",
+        "csv",
+        "xlsx",
+        "html_table",
+        "markdown",
+        "xml",
+        "parquet",
+        "avro",
+        "arrow_ipc",
+        "rss",
+        "atom",
+      ];
+      expect(allFormats).toContain("atom");
+
       expect(rangePageParams("r_1", "products", { from: 1, to: 10 })).toEqual({
         run_id: "r_1",
         dataset: "products",
@@ -248,10 +271,21 @@ describe("@goodfetch/foxhound-integrations-core", () => {
         expect(() => rangePageParams("r_1", "products", range)).toThrow(IntegrationToolError);
       }
       const range = { from: 501, to: 5000 };
-      expect(recordsAnswer("products", range, { records: [{}], next: 1500 }).next).toBe(1501);
-      expect(recordsAnswer("products", range, { records: [{}], next: 5000 }).next).toBeNull();
-      expect(recordsAnswer("products", range, { records: [{}] }).next).toBeNull();
-      expect(recordsAnswer("products", range, { records: [], next: 900 }).next).toBeNull();
+      const capped = recordsAnswer("products", range, {
+        records: [{ number: 501 }, { number: 1500 }],
+        next: 1500,
+      });
+      expect(capped.to).toBe(1500);
+      expect(capped.next).toBe(1501);
+      expect(
+        recordsAnswer("products", range, { records: [{ number: 5000 }], next: 5000 }).next,
+      ).toBeNull();
+      const exactEnd = recordsAnswer("products", range, { records: [{ number: 1500 }] });
+      expect(exactEnd.to).toBe(1500);
+      expect(exactEnd.next).toBeNull();
+      const empty = recordsAnswer("products", range, { records: [], next: 900 });
+      expect(empty.to).toBe(5000);
+      expect(empty.next).toBeNull();
     },
   );
 

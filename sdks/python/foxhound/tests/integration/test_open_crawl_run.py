@@ -9,6 +9,7 @@ and `outcomes`, `failed_requests`, `rejected_records`, `export`, `progress`,
 
 from __future__ import annotations
 
+import contextlib
 import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -18,6 +19,7 @@ import anyio.to_thread
 import pytest
 from goodfetch_collie_client.generated.errors import ClosedError, RunInterruptedError
 from goodfetch_foxhound import AsyncCrawl, AsyncFoxhound, Crawl, Foxhound, seed
+from goodfetch_foxhound.generated.errors import RecordInvalidError
 from goodfetch_test_support import Product as ToolProduct
 from pydantic import BaseModel
 
@@ -91,6 +93,7 @@ async def test_open_crawl_run_live_interrupted_and_resume(
     writer_crawl = AsyncCrawl()
     page = writer_crawl.label("page")
     items = writer_crawl.dataset("items", schema=Item, key=["id"])
+    keyed = writer_crawl.dataset("keyed", key=["id"])
 
     @writer_crawl.handle(page)
     async def handle(ctx: AsyncCrawlContext[None]) -> None:
@@ -98,6 +101,8 @@ async def test_open_crawl_run_live_interrupted_and_resume(
             items,
             [Item(id="item-1", title="First"), Item(id="item-2", title="Second")],
         )
+        with contextlib.suppress(RecordInvalidError):
+            await ctx.push(keyed, [{"title": "missing-id"}])
         await ctx.run.key_value_store.set("stage", "one")
         first_committed.set()
 
@@ -121,6 +126,7 @@ async def test_open_crawl_run_live_interrupted_and_resume(
         # Second program declares its own Dataset handle and opens a read-only view.
         reader_crawl = AsyncCrawl()
         reader_items = reader_crawl.dataset("items", schema=Item, key=["id"])
+        reader_keyed = reader_crawl.dataset("keyed", key=["id"])
         view = await reader.open_crawl_run(run_id)
         assert view.id == run_id
 
@@ -169,6 +175,7 @@ async def test_open_crawl_run_live_interrupted_and_resume(
         resume_crawl = AsyncCrawl()
         resume_page = resume_crawl.label("page")
         resume_crawl.dataset("items", schema=Item, key=["id"])
+        resume_crawl.dataset("keyed", key=["id"])
 
         @resume_crawl.handle(resume_page)
         async def handle_resume(_ctx: AsyncCrawlContext[None]) -> None:
@@ -204,6 +211,13 @@ async def test_open_crawl_run_live_interrupted_and_resume(
         failed = await view.failed_requests()
         assert failed == []
 
+        async with view.rejected_records(reader_keyed) as rej_seq:
+            rejected = [r async for r in rej_seq]
+        assert len(rejected) == 1
+        assert rejected[0].number == 1
+
+        assert await view.trace() is None
+
         await view.close()
         with pytest.raises(ClosedError):
             await view.report()
@@ -212,6 +226,7 @@ async def test_open_crawl_run_live_interrupted_and_resume(
     def _check_sync() -> None:
         sync_crawl = Crawl()
         sync_items = sync_crawl.dataset("items", schema=Item, key=["id"])
+        sync_keyed = sync_crawl.dataset("keyed", key=["id"])
         with Foxhound.connect(env=env) as sync_reader:
             with sync_reader.open_crawl_run(run_id) as sync_view:
                 assert sync_view.id == run_id
@@ -219,6 +234,11 @@ async def test_open_crawl_run_live_interrupted_and_resume(
                     recs = list(seq)
                 assert len(recs) == 1
                 assert recs[0].value == Item(id="item-2", title="Second")
+                with sync_view.rejected_records(sync_keyed) as rej_seq:
+                    sync_rejected = list(rej_seq)
+                assert len(sync_rejected) == 1
+                assert sync_rejected[0].number == 1
+                assert sync_view.trace() is None
                 assert sync_view.export(sync_items, format="json").records == 2
                 assert sync_view.failed_requests() == []
                 assert sync_view.report().run_id.root == run_id

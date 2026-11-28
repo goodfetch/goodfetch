@@ -293,6 +293,8 @@ describe.skipIf(process.platform !== "linux")(
       {
         tags: [
           "story:11-1139",
+          "story:11-1140",
+          "story:11-1145",
           "integration:activepieces/start-recipe",
           "integration:activepieces/start-catalog-run",
           "integration:activepieces/get-run-report",
@@ -301,6 +303,7 @@ describe.skipIf(process.platform !== "linux")(
           "integration:activepieces/get-records",
           "integration:activepieces/export-dataset",
           "integration:activepieces/notification",
+          "integration:activepieces/new-records",
         ],
         timeout: 300_000,
       },
@@ -427,12 +430,27 @@ describe.skipIf(process.platform !== "linux")(
               runId: crawlRunId,
               dataset: "products",
               format: "jsonl",
+              compression: "gzip",
             }),
           ),
           "export-dataset output",
         );
         expect(exported["format"]).toBe("jsonl");
+        expect(exported["compression"]).toBe("gzip");
         expect(exported["records"]).toBe(100);
+
+        const atomExported = expectRecord(
+          await compiled.exportDatasetAction.run(
+            makeActionCtx(compiled.exportDatasetAction, auth, {
+              runId: crawlRunId,
+              dataset: "products",
+              format: "atom",
+            }),
+          ),
+          "export-dataset atom output",
+        );
+        expect(atomExported["format"]).toBe("atom");
+        expect(atomExported["records"]).toBe(100);
 
         // 3. Refused token and refused hello version arrive as Activepieces errors with fix.
         const tokenErr = await expectActivepiecesError(
@@ -475,6 +493,9 @@ describe.skipIf(process.platform !== "linux")(
           const storedSecret = await store.get<string>("goodfetch_foxhound_secret");
           expect(typeof storedSecret).toBe("string");
           expect(storedSecret?.startsWith("whsec_")).toBe(true);
+          // Idempotent re-subscribe preserves the stored secret.
+          await compiled.notificationTrigger.onEnable(hookCtx);
+          expect(await store.get<string>("goodfetch_foxhound_secret")).toBe(storedSecret);
 
           // Start and finish a real Run so the Daemon's `SubscriptionRunEndObserver`
           // delivers a real Standard Webhooks HMAC-signed POST to `receiver.url`.
@@ -537,10 +558,18 @@ describe.skipIf(process.platform !== "linux")(
             TriggerStrategy.WEBHOOK
           > = {
             ...createMockActionContext({
-              propsValue: { signingSecret: THIN_SECRET, dataset: "products" },
+              propsValue: {
+                instructions: undefined,
+                signingSecret: THIN_SECRET,
+                dataset: "products",
+              },
             }),
             auth,
-            propsValue: { signingSecret: THIN_SECRET, dataset: "products" },
+            propsValue: {
+              instructions: undefined,
+              signingSecret: THIN_SECRET,
+              dataset: "products",
+            },
             store: thinStore,
             webhookUrl: thinReceiver.url,
             payload: {
@@ -638,6 +667,70 @@ describe.skipIf(process.platform !== "linux")(
           crawlRunId,
           provingGround,
         );
+      },
+    );
+  },
+);
+
+describe.skipIf(process.platform !== "linux")(
+  "goodfetch-foxhound compiled Activepieces piece against a Collie Daemon",
+  () => {
+    test.override({
+      product: "collie",
+      withDaemon: true,
+      withHttpListener: true,
+    });
+
+    beforeAll(() => {
+      execFileSync("pnpm", ["run", "build"], {
+        cwd: PACKAGE_ROOT,
+        stdio: "pipe",
+      });
+    }, 60_000);
+
+    test(
+      "fails with not_in_product before any action on the compiled piece",
+      { tags: ["story:11-1145", "error:not_in_product"] },
+      async ({ daemon }) => {
+        if (daemon.http === undefined || daemon.http_token === undefined) {
+          throw new Error("expected Daemon HTTP listener URL and token from goodfetch-test-env");
+        }
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- runtime dynamic import of compiled dist/index.js piece.
+        const compiled = (await import(
+          pathToFileURL(DIST_ENTRY).href
+        )) as typeof import("../src/index.ts");
+        const auth = makeAuth(daemon.http, daemon.http_token);
+
+        for (const call of [
+          () =>
+            compiled.startCrawlAction.run(
+              makeActionCtx(compiled.startCrawlAction, auth, { recipe: "shop-crawl" }),
+            ),
+          () =>
+            compiled.getRecordsAction.run(
+              makeActionCtx(compiled.getRecordsAction, auth, {
+                runId: "r_1",
+                dataset: "products",
+                from: 1,
+                to: 10,
+              }),
+            ),
+          () =>
+            compiled.exportDatasetAction.run(
+              makeActionCtx(compiled.exportDatasetAction, auth, {
+                runId: "r_1",
+                dataset: "products",
+                format: "jsonl",
+              }),
+            ),
+          () =>
+            compiled.getRunProgressAction.run(
+              makeActionCtx(compiled.getRunProgressAction, auth, { runId: "r_1" }),
+            ),
+        ]) {
+          const err = await expectActivepiecesError(call());
+          expect(err.code).toBe("not_in_product");
+        }
       },
     );
   },

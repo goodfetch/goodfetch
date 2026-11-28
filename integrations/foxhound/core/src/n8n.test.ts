@@ -15,14 +15,14 @@ import {
   GoodfetchFoxhoundNewRecordsTrigger,
   GoodfetchFoxhoundTrigger,
   mapCatalogErrorToN8n,
+  parseRpcErrorResponse,
+  rangePageParams,
   readFoxhoundErrorMetadata,
+  recordsAnswer,
 } from "@goodfetch/n8n-nodes-foxhound";
 import {
   NodeOperationError,
   type IDataObject,
-  type IExecuteFunctions,
-  type IHookFunctions,
-  type IHttpRequestOptions,
   type INode,
   type IWebhookFunctions,
 } from "n8n-workflow";
@@ -63,55 +63,21 @@ function signStandardWebhookV1(
   return `v1,${digest}`;
 }
 
-function expectRecord(value: unknown, label: string): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw new TypeError(`expected object for ${label}`);
-  }
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(value)) {
-    out[k] = v;
-  }
-  return out;
-}
-
-function makeExecuteContext(options: {
-  readonly params: Record<string, unknown>;
-  readonly credentials?: IDataObject | undefined;
-  readonly httpRequest: (req: IHttpRequestOptions) => Promise<unknown>;
-  readonly continueOnFail?: boolean | undefined;
-}): IExecuteFunctions {
-  // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- partial n8n IExecuteFunctions test harness.
-  return {
-    getInputData: () => [{ json: {} }],
-    getNodeParameter: (name: string, _index: number, fallbackValue?: unknown) =>
-      name in options.params ? options.params[name] : fallbackValue,
-    getCredentials: async () =>
-      options.credentials ?? {
-        baseUrl: "http://127.0.0.1:7801",
-        token: "test-token-0000",
-        protocolVersion: "0.1",
-      },
-    getNode: () => TEST_NODE,
-    continueOnFail: () => options.continueOnFail === true,
-    helpers: {
-      httpRequest: options.httpRequest,
-    },
-  } as unknown as IExecuteFunctions;
-}
-
 describe("@goodfetch/n8n-nodes-foxhound", () => {
   test(
-    "passes official strict n8n-node lint (zero runtime deps, verified-node cloud rules)",
+    "passes official strict n8n-node lint with zero errors and zero warnings (zero runtime deps, verified-node cloud rules)",
     { tags: ["story:11-1139"] },
     () => {
       // `eslint-plugin-n8n-nodes-base` mocks filenames when `NODE_ENV=test` (Vitest).
       const lintEnv: NodeJS.ProcessEnv = { ...process.env };
       delete lintEnv["NODE_ENV"];
-      execFileSync("pnpm", ["--dir", N8N_PACKAGE_ROOT, "run", "lint"], {
+      const lintOutput = execFileSync("pnpm", ["--dir", N8N_PACKAGE_ROOT, "run", "lint"], {
         stdio: "pipe",
+        encoding: "utf8",
         timeout: 60_000,
         env: lintEnv,
       });
+      expect(lintOutput).not.toMatch(/\bwarning\b/i);
 
       const pkg = readJson(join(N8N_PACKAGE_ROOT, "package.json"));
       expect(pkg["dependencies"]).toBeUndefined();
@@ -124,6 +90,37 @@ describe("@goodfetch/n8n-nodes-foxhound", () => {
       const node = new GoodfetchFoxhound();
       expect(node.description.name).toBe("goodfetchFoxhound");
       expect(node.description.usableAsTool).toBe(true);
+
+      const resourceProp = node.description.properties.find((p) => p.name === "resource");
+      const resourceValues = (resourceProp?.options ?? []).map((opt) =>
+        "value" in opt ? opt.value : undefined,
+      );
+      expect(resourceValues).toEqual(["dataset", "run"]);
+
+      const formatProp = node.description.properties.find((p) => p.name === "format");
+      const formatValues = (formatProp?.options ?? []).map((opt) =>
+        "value" in opt ? opt.value : undefined,
+      );
+      expect(formatValues).toEqual([
+        "arrow_ipc",
+        "atom",
+        "avro",
+        "csv",
+        "html_table",
+        "json",
+        "jsonl",
+        "markdown",
+        "parquet",
+        "rss",
+        "xlsx",
+        "xml",
+      ]);
+
+      const compressionProp = node.description.properties.find((p) => p.name === "compression");
+      const compressionValues = (compressionProp?.options ?? []).map((opt) =>
+        "value" in opt ? opt.value : undefined,
+      );
+      expect(compressionValues).toEqual(["gzip", "none", "zstd"]);
 
       const trigger = new GoodfetchFoxhoundTrigger();
       expect(trigger.description.name).toBe("goodfetchFoxhoundTrigger");
@@ -172,184 +169,83 @@ describe("@goodfetch/n8n-nodes-foxhound", () => {
   );
 
   test(
-    "executes all four actions without sending unknown recipe.start fields and surfaces refused errors with fix",
-    {
-      tags: [
-        "story:11-1139",
-        "integration:n8n/start-recipe",
-        "integration:n8n/start-catalog-run",
-        "integration:n8n/get-run-report",
-        "integration:n8n/get-run-progress",
-      ],
-    },
-    async () => {
-      const node = new GoodfetchFoxhound();
-      const seenRequests: Array<{
-        readonly method: string;
-        readonly params: Record<string, unknown>;
-      }> = [];
-
-      const okCtx = (params: Record<string, unknown>) =>
-        makeExecuteContext({
-          params,
-          httpRequest: async (req) => {
-            expect(req.headers?.["Goodfetch-Product"]).toBe("foxhound");
-            expect(req.headers?.["Goodfetch-Form"]).toBe("catalog");
-            expect(req.headers?.["Authorization"]).toBe("Bearer test-token-0000");
-            const body = expectRecord(req.body, "request body");
-            const method = typeof body["method"] === "string" ? body["method"] : "";
-            seenRequests.push({ method, params: expectRecord(body["params"], "request params") });
-            return {
-              statusCode: 200,
-              body: { jsonrpc: "2.0", id: 1, result: { ok: true, method } },
-            };
+    "parses refused token, protocol version, and range paging helpers without fake HTTP listeners",
+    { tags: ["story:11-1139", "story:11-1145"] },
+    () => {
+      const tokenErr = parseRpcErrorResponse(
+        {
+          error: {
+            code: -32002,
+            message: "unauthorized",
+            data: { code: "unauthorized", group: "refused" },
           },
-        });
-
-      const r1 = await node.execute.call(
-        okCtx({
-          operation: "startRecipe",
-          recipe: "checkout",
-          additionalFields: {
-            tags: '["env:test"]',
-            settings: '{"timeout":{"navigation":15000}}',
-          },
-        }),
+        },
+        401,
+        TEST_NODE,
       );
-      const r2 = await node.execute.call(
-        okCtx({
-          operation: "startCatalogRun",
-          catalogTarget: '{"kind":"extract","url":"https://example.com","schema":{}}',
-        }),
-      );
-      const r3 = await node.execute.call(okCtx({ operation: "getRunReport", runId: "r_1" }));
-      const r4 = await node.execute.call(okCtx({ operation: "getRunProgress", runId: "r_1" }));
-
-      expect(seenRequests.map((r) => r.method)).toEqual([
-        "recipe.start",
-        "catalog_run.start",
-        "run.report",
-        "run.progress",
-      ]);
-      // P10: `recipe.start` must match `RecipeStartParams` (no unknown `params` field).
-      expect(seenRequests[0]?.params["params"]).toBeUndefined();
-      expect(seenRequests[0]?.params["recipe"]).toBe("checkout");
-      expect(seenRequests[0]?.params["detached"]).toBe(true);
-      expect(seenRequests[0]?.params["tags"]).toEqual(["env:test"]);
-      expect(seenRequests[0]?.params["settings"]).toEqual({ timeout: { navigation: 15000 } });
-
-      expect(r1[0]?.[0]?.json["method"]).toBe("recipe.start");
-      expect(r2[0]?.[0]?.json["method"]).toBe("catalog_run.start");
-      expect(r3[0]?.[0]?.json["method"]).toBe("run.report");
-      expect(r4[0]?.[0]?.json["method"]).toBe("run.progress");
-
-      const badTokenCtx = makeExecuteContext({
-        params: { operation: "getRunProgress", runId: "r_1" },
-        httpRequest: async () => ({
-          statusCode: 401,
-          body: {
-            error: {
-              code: -32002,
-              message: "unauthorized",
-              data: { code: "unauthorized", group: "refused" },
-            },
-          },
-        }),
-      });
-      let tokenErr: unknown;
-      try {
-        await node.execute.call(badTokenCtx);
-      } catch (error) {
-        tokenErr = error;
-      }
       expect(tokenErr).toBeInstanceOf(NodeOperationError);
       const tokenMeta = readFoxhoundErrorMetadata(tokenErr);
       expect(tokenMeta?.code).toBe("unauthorized");
       expect(tokenMeta?.group).toBe("refused");
       expect((tokenMeta?.fix ?? "").length).toBeGreaterThan(0);
 
-      const badVersionCtx = makeExecuteContext({
-        params: { operation: "getRunProgress", runId: "r_1" },
-        credentials: {
-          baseUrl: "http://127.0.0.1:7801",
-          token: "test-token-0000",
-          protocolVersion: "99.0",
-        },
-        httpRequest: async () => ({
-          statusCode: 400,
-          body: {
-            jsonrpc: "2.0",
-            id: 1,
-            error: {
-              code: -32001,
-              message: "protocol version 99.0 is not supported",
-              data: { code: "protocol_version_unsupported", group: "program" },
-            },
+      const versionErr = parseRpcErrorResponse(
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          error: {
+            code: -32001,
+            message: "protocol version 99.0 is not supported",
+            data: { code: "protocol_version_unsupported", group: "program" },
           },
-        }),
-      });
-      let versionErr: unknown;
-      try {
-        await node.execute.call(badVersionCtx);
-      } catch (error) {
-        versionErr = error;
-      }
+        },
+        400,
+        TEST_NODE,
+      );
       expect(versionErr).toBeInstanceOf(NodeOperationError);
       const versionMeta = readFoxhoundErrorMetadata(versionErr);
       expect(versionMeta?.code).toBe("protocol_version_unsupported");
       expect(versionMeta?.group).toBe("program");
       expect((versionMeta?.fix ?? "").length).toBeGreaterThan(0);
+
+      expect(rangePageParams("r_1", "products", { from: 1001, to: 2500 }, TEST_NODE)).toEqual({
+        run_id: "r_1",
+        dataset: "products",
+        after: 1000,
+        through: 2500,
+        limit: 1000,
+      });
+
+      const capped = recordsAnswer(
+        "products",
+        { from: 1001, to: 2500 },
+        { records: [{ number: 1001 }, { number: 2000 }], through: 2500, next: 2000 },
+      );
+      expect(capped).toEqual({
+        dataset: "products",
+        from: 1001,
+        to: 2000,
+        records: [{ number: 1001 }, { number: 2000 }],
+        next: 2001,
+      });
+
+      let rangeError: unknown;
+      try {
+        rangePageParams("r_1", "products", { from: 5, to: 4 }, TEST_NODE);
+      } catch (error) {
+        rangeError = error;
+      }
+      expect(readFoxhoundErrorMetadata(rangeError)?.code).toBe("invalid_params");
     },
   );
 
   test(
-    "trigger fails closed without stored secret, preserves secret on idempotent re-subscribe, verifies HMAC, and deduplicates",
+    "notification trigger webhook fails closed without stored secret, verifies HMAC, and deduplicates",
     { tags: ["story:11-1139", "integration:n8n/notification"] },
     async () => {
       const trigger = new GoodfetchFoxhoundTrigger();
-      const staticData: IDataObject = {};
       const fakeSecret = `whsec_${Buffer.alloc(32, 0x42).toString("base64")}`;
-      const rpcCalls: string[] = [];
-      let subscribeCount = 0;
-
-      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- partial n8n IHookFunctions test harness.
-      const hookCtx = {
-        getNodeWebhookUrl: () => "https://hooks.example.com/n8n-trigger",
-        getNodeParameter: (name: string, fallbackValue?: unknown) =>
-          name === "channel" ? "n8n-ch-1" : name === "events" ? ["run_finished"] : fallbackValue,
-        getCredentials: async () => ({
-          baseUrl: "http://127.0.0.1:7801",
-          token: "test-token-0000",
-          protocolVersion: "0.1",
-        }),
-        getWorkflowStaticData: () => staticData,
-        getNode: () => TEST_NODE,
-        helpers: {
-          httpRequest: async (req: IHttpRequestOptions) => {
-            const body = expectRecord(req.body, "hook request body");
-            const method = typeof body["method"] === "string" ? body["method"] : "";
-            rpcCalls.push(method);
-            if (method === "notification.subscribe") {
-              subscribeCount += 1;
-              return {
-                statusCode: 200,
-                body: {
-                  jsonrpc: "2.0",
-                  id: 1,
-                  result:
-                    subscribeCount === 1
-                      ? { channel: "n8n-ch-1", created: true, secret: fakeSecret }
-                      : { channel: "n8n-ch-1", created: false },
-                },
-              };
-            }
-            return {
-              statusCode: 200,
-              body: { jsonrpc: "2.0", id: 1, result: { channel: "n8n-ch-1", removed: true } },
-            };
-          },
-        },
-      } as unknown as IHookFunctions;
+      const staticData: IDataObject = { webhookSecret: fakeSecret };
 
       const now = Math.floor(Date.now() / 1000);
       const eventId = "evt_01JN8NTRIGGER0000000000001";
@@ -407,15 +303,6 @@ describe("@goodfetch/n8n-nodes-foxhound", () => {
       );
       expect(rejectedMissingSecret.workflowData).toBeUndefined();
 
-      expect(await trigger.webhookMethods.default.checkExists.call(hookCtx)).toBe(false);
-      expect(await trigger.webhookMethods.default.create.call(hookCtx)).toBe(true);
-      expect(await trigger.webhookMethods.default.checkExists.call(hookCtx)).toBe(true);
-      expect(staticData["webhookSecret"]).toBe(fakeSecret);
-
-      // Idempotent re-subscribe (`created: false`, no secret) preserves stored secret.
-      expect(await trigger.webhookMethods.default.create.call(hookCtx)).toBe(true);
-      expect(staticData["webhookSecret"]).toBe(fakeSecret);
-
       // Invalid signature is rejected (fires 0 times).
       const badRes = await trigger.webhook.call(makeWebhookCtx("v1,AAAA"));
       expect(badRes.workflowData).toBeUndefined();
@@ -427,87 +314,6 @@ describe("@goodfetch/n8n-nodes-foxhound", () => {
       // Duplicate delivery with same event_id does not fire a second time.
       const dupRes = await trigger.webhook.call(makeWebhookCtx(validSig));
       expect(dupRes.workflowData).toBeUndefined();
-
-      expect(await trigger.webhookMethods.default.delete.call(hookCtx)).toBe(true);
-      expect(await trigger.webhookMethods.default.checkExists.call(hookCtx)).toBe(false);
-      expect(rpcCalls).toEqual([
-        "notification.subscribe",
-        "notification.subscribe",
-        "notification.unsubscribe",
-      ]);
-    },
-  );
-
-  test(
-    "startCrawl, getRecords and exportDataset announce Foxhound and read a range in pages of at most 1,000",
-    {
-      tags: [
-        "story:11-1139",
-        "story:11-1145",
-        "integration:n8n/start-crawl",
-        "integration:n8n/get-records",
-        "integration:n8n/export-dataset",
-      ],
-    },
-    async () => {
-      const node = new GoodfetchFoxhound();
-      const seen: Array<{ readonly method: string; readonly params: Record<string, unknown> }> = [];
-      const ctx = (params: Record<string, unknown>) =>
-        makeExecuteContext({
-          params,
-          httpRequest: async (req) => {
-            expect(req.headers?.["Goodfetch-Product"]).toBe("foxhound");
-            const body = expectRecord(req.body, "request body");
-            const method = typeof body["method"] === "string" ? body["method"] : "";
-            const rpcParams = expectRecord(body["params"], "request params");
-            seen.push({ method, params: rpcParams });
-            const result =
-              method === "dataset.page"
-                ? {
-                    records: [{ number: 1001 }, { number: 1002 }],
-                    through: 2500,
-                    next: 2000,
-                  }
-                : { ok: true, method };
-            return { statusCode: 200, body: { jsonrpc: "2.0", id: 1, result } };
-          },
-        });
-
-      const crawl = await node.execute.call(ctx({ operation: "startCrawl", recipe: "shop-crawl" }));
-      expect(crawl[0]?.[0]?.json["method"]).toBe("recipe.start");
-      expect(seen[0]?.params).toEqual({ recipe: "shop-crawl", detached: true });
-
-      const records = await node.execute.call(
-        ctx({ operation: "getRecords", runId: "r_1", dataset: "products", from: 1001, to: 2500 }),
-      );
-      expect(seen[1]).toEqual({
-        method: "dataset.page",
-        params: { run_id: "r_1", dataset: "products", after: 1000, through: 2500, limit: 1000 },
-      });
-      expect(records[0]?.[0]?.json).toEqual({
-        dataset: "products",
-        from: 1001,
-        to: 2500,
-        records: [{ number: 1001 }, { number: 1002 }],
-        next: 2001,
-      });
-
-      const exported = await node.execute.call(
-        ctx({ operation: "exportDataset", runId: "r_1", dataset: "products", format: "csv" }),
-      );
-      expect(exported[0]?.[0]?.json["method"]).toBe("run.export");
-      expect(seen[2]?.params).toEqual({ run_id: "r_1", dataset: "products", format: "csv" });
-
-      let rangeError: unknown;
-      try {
-        await node.execute.call(
-          ctx({ operation: "getRecords", runId: "r_1", dataset: "products", from: 5, to: 4 }),
-        );
-      } catch (error) {
-        rangeError = error;
-      }
-      expect(readFoxhoundErrorMetadata(rangeError)?.code).toBe("invalid_params");
-      expect(seen).toHaveLength(3);
     },
   );
 

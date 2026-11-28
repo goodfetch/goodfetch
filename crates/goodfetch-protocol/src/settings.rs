@@ -1243,8 +1243,7 @@ pub const TIMEOUT_AI: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
-/// `timeout.model` (ADRs 0080 and 0101), refused away from its default until its phase is
-/// built.
+/// `timeout.model` (ADRs 0080 and 0101).
 pub const TIMEOUT_MODEL: Setting = Setting {
     name: "timeout.model",
     description: "How long one attempt of one model request may take before it is retried within the call that made it: 60 s.",
@@ -1254,7 +1253,7 @@ pub const TIMEOUT_MODEL: Setting = Setting {
     authority: Authority::Every,
     weakens: None,
     fixed_for_run: false,
-    unbuilt: Some("model_calls"),
+    unbuilt: None,
     deprecated: None,
     arrived_in: ARRIVED_IN,
 };

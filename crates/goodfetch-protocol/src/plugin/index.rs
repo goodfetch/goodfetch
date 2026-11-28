@@ -88,7 +88,7 @@ pub const PLUGIN_INDEX_URL: Setting = Setting {
     authority: Authority::Machine,
     weakens: None,
     fixed_for_run: false,
-    unbuilt: None,
+    unbuilt: Some("plugin_index_refresh"),
     deprecated: None,
     arrived_in: ARRIVED_IN,
 };

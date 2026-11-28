@@ -3469,12 +3469,8 @@ dependencies = [
  "goodfetch-dev-workspace-hack",
  "goodfetch-protocol",
  "goodfetch-workspace-hack",
- "rstest",
- "serde",
  "serde_json",
- "tempfile",
  "thiserror 2.0.21",
- "tracing",
  "windows-sys 0.61.2",
 ]
 
@@ -3881,7 +3877,6 @@ dependencies = [
  "goodfetch-protocol",
  "goodfetch-workspace-hack",
  "libc",
- "rstest",
  "serde_json",
  "tempfile",
 ]

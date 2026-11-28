@@ -12,7 +12,6 @@ use goodfetch_protocol::catalog::OperationClass;
 use goodfetch_protocol::connection::WaitedFor;
 use goodfetch_protocol::effect::UncertainReason;
 use goodfetch_protocol::jsonrpc::RequestId;
-use goodfetch_protocol::notifications::NOTIFICATIONS_CHANNELS;
 use goodfetch_protocol::plugin::notification::{
     NOTIFICATION_CHANNEL_UNAVAILABLE, NOTIFICATION_HANDLER_FAILED, NOTIFICATION_SEND,
     NotificationChannelUnavailableDetails, NotificationHandlerFailedDetails,
@@ -28,6 +27,11 @@ use crate::plugin_host::instance::{
 };
 use crate::sync::{AtomicU64, Ordering};
 use crate::wire::Received;
+
+/// The `notifications.channels` key name for error messages; kept as a literal
+/// rather than referencing `NOTIFICATIONS_CHANNELS` because the engine does not
+/// yet read that setting to deliver Notifications (ADR 0083).
+const NOTIFICATIONS_CHANNELS_KEY: &str = "notifications.channels";
 
 /// What every Notification channel implementation fills: the one primitive of
 /// its kind, answered without any of the driver's checks.
@@ -377,7 +381,7 @@ impl<'a> NotificationDriver<'a> {
             format!(
                 "The Notification channel `{}` that {} names answered what the engine cannot take; its answer is in the log at `warn`.",
                 self.channel,
-                named::setting(NOTIFICATIONS_CHANNELS.name),
+                named::setting(NOTIFICATIONS_CHANNELS_KEY),
             ),
             &NotificationHandlerFailedDetails {
                 channel: self.channel.to_owned(),
@@ -396,7 +400,7 @@ pub fn unavailable(channel: &str) -> CallError {
         &NOTIFICATION_CHANNEL_UNAVAILABLE,
         format!(
             "No one answers for the Notification channel `{channel}` that {} names: no built-in has its type, and no installed Plugin of the Notification channel kind does or its Plugin cannot start; why is in the log at `warn`.",
-            named::setting(NOTIFICATIONS_CHANNELS.name),
+            named::setting(NOTIFICATIONS_CHANNELS_KEY),
         ),
         &NotificationChannelUnavailableDetails {
             channel: channel.to_owned(),

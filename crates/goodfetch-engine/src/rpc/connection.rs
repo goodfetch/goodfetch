@@ -1360,6 +1360,7 @@ impl Session<'_> {
         };
         match answered {
             Ok((accepted, surface, form, log_level, (settings, registered, handlers))) => {
+                record(HELLO, None);
                 self.connection.log.set(log_level.unwrap_or_default());
                 self.accept_open(
                     id,
@@ -1401,7 +1402,6 @@ impl Session<'_> {
             registered,
             handlers,
         } = open;
-        record(HELLO, None);
         if let Err(refused) = self.transition(ConnectionEvent::Accepted) {
             let _ = refused.logged();
             return Flow::Close;

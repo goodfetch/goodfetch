@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use goodfetch_protocol::catalog::{PluginKind, Product, Setting};
 use goodfetch_protocol::entries::MODULES;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
-use goodfetch_protocol::notifications::{BUILT_IN_TYPES, NOTIFICATIONS_CHANNELS};
+use goodfetch_protocol::notifications::BUILT_IN_TYPES;
 use goodfetch_protocol::page::{CONTENT_EXTRACTOR, CONTENT_EXTRACTORS};
 use goodfetch_protocol::plugin::PluginKindName;
 use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, SettingsLayer};
@@ -37,12 +37,17 @@ pub(crate) fn carried(engine: Product) -> Vec<&'static PluginKind> {
         .collect()
 }
 
+/// The `notifications.channels` key name; kept as a literal rather than
+/// referencing `NOTIFICATIONS_CHANNELS` because the engine does not yet read
+/// that setting to deliver Notifications (ADR 0083).
+const NOTIFICATIONS_CHANNELS_KEY: &str = "notifications.channels";
+
 /// The single-value choosing setting of `kind`, when one setting chooses a
 /// single implementation by name (ADR 0104). Map-valued settings such as
 /// `notifications.channels` choose per entry rather than one global name.
 fn single_key_setting(kind: &PluginKind) -> Option<&'static Setting> {
     kind.chosen_by
-        .filter(|setting| setting.name != NOTIFICATIONS_CHANNELS.name)
+        .filter(|setting| setting.name != NOTIFICATIONS_CHANNELS_KEY)
 }
 
 /// The built-in names reserved for `kind`, which no SDK handler of `kind`
@@ -279,7 +284,7 @@ pub(crate) fn chosen_sdk_handler_key(
     }
     if let Some(channels) = handlers.get("notification") {
         for map in [run_settings, connection_settings] {
-            if let Some(Value::Object(entries)) = lookup_dotted(map, NOTIFICATIONS_CHANNELS.name) {
+            if let Some(Value::Object(entries)) = lookup_dotted(map, NOTIFICATIONS_CHANNELS_KEY) {
                 for (channel_name, entry) in entries {
                     let chosen_type = entry
                         .as_object()
@@ -288,7 +293,7 @@ pub(crate) fn chosen_sdk_handler_key(
                     if channels.contains(channel_name)
                         || chosen_type.is_some_and(|t| channels.contains(t))
                     {
-                        return Some(format!("{}.{channel_name}", NOTIFICATIONS_CHANNELS.name));
+                        return Some(format!("{NOTIFICATIONS_CHANNELS_KEY}.{channel_name}"));
                     }
                 }
             }

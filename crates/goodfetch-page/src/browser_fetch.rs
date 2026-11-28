@@ -721,19 +721,46 @@ impl<'a> Load<'a> {
 
     /// The caller's method, headers and body over what the browser sends
     /// with `paused`, the load's first hop.
+    ///
+    /// CDP delivers `paused.headers()` as an unordered JSON object; placing
+    /// the document headers in Chromium's wire order before appending the
+    /// caller's extra headers keeps the browser's real order (ADR 0021;
+    /// issue 2536).
     fn overrides(&self, paused: &PausedRequest) -> Overrides {
+        const DOCUMENT_ORDER: [&str; 6] = [
+            "sec-ch-ua",
+            "sec-ch-ua-mobile",
+            "sec-ch-ua-platform",
+            "upgrade-insecure-requests",
+            "user-agent",
+            "accept",
+        ];
         let headers = self.request.headers.map(|given| {
-            let mut headers: BTreeMap<String, String> = paused
-                .headers()
-                .iter()
-                .filter(|(name, _)| !given.keys().any(|set| set.eq_ignore_ascii_case(name)))
-                .map(|(name, value)| (name.to_owned(), value.to_owned()))
-                .collect();
-            headers.extend(
-                given
+            let mut paused_entries: Vec<(&str, &str)> = paused.headers().iter().collect();
+            paused_entries.sort_by_key(|(name, _)| {
+                DOCUMENT_ORDER
                     .iter()
-                    .map(|(name, value)| (name.clone(), value.clone())),
-            );
+                    .position(|known| known.eq_ignore_ascii_case(name))
+                    .unwrap_or(DOCUMENT_ORDER.len())
+            });
+            let mut headers = Vec::with_capacity(paused_entries.len() + given.len());
+            for (name, value) in &paused_entries {
+                if let Some((own_name, own_value)) =
+                    given.iter().find(|(set, _)| set.eq_ignore_ascii_case(name))
+                {
+                    headers.push((own_name.clone(), own_value.clone()));
+                } else {
+                    headers.push(((*name).to_owned(), (*value).to_owned()));
+                }
+            }
+            for (name, value) in given {
+                if !paused_entries
+                    .iter()
+                    .any(|(existing, _)| existing.eq_ignore_ascii_case(name))
+                {
+                    headers.push((name.clone(), value.clone()));
+                }
+            }
             headers
         });
         Overrides {

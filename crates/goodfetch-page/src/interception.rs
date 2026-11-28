@@ -671,7 +671,7 @@ impl PageState {
                 merged.retain(|existing, _| !existing.eq_ignore_ascii_case(name));
                 merged.insert(name.clone(), value.clone());
             }
-            overrides.headers = Some(merged);
+            overrides.headers = Some(merged.into_iter().collect());
         }
         Some(overrides)
     }

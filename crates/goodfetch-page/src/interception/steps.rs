@@ -25,7 +25,7 @@ use url::Url;
 pub(crate) struct Overrides {
     pub(crate) url: Option<String>,
     pub(crate) method: Option<String>,
-    pub(crate) headers: Option<BTreeMap<String, String>>,
+    pub(crate) headers: Option<Vec<(String, String)>>,
     /// In Base64.
     pub(crate) post_data: Option<String>,
 }
@@ -213,7 +213,7 @@ fn send_on_with(
     });
     let headers = match signed {
         Some(signed) => Some(signed_entries(paused, signed)),
-        None => paused.overrides.headers.as_ref().map(entries),
+        None => paused.overrides.headers.as_deref().map(ordered_entries),
     };
     // Step 8: the network.
     Ok(Sent::Continue(ContinueRequest {
@@ -261,6 +261,17 @@ fn signed_entries(paused: &Paused<'_>, signed: SignedHeaders) -> Vec<Header> {
 
 /// Headers as the browser takes them.
 pub(crate) fn entries(headers: &BTreeMap<String, String>) -> Vec<Header> {
+    headers
+        .iter()
+        .map(|(name, value)| Header {
+            name: name.clone(),
+            value: value.clone(),
+        })
+        .collect()
+}
+
+/// Ordered headers as the browser takes them.
+fn ordered_entries(headers: &[(String, String)]) -> Vec<Header> {
     headers
         .iter()
         .map(|(name, value)| Header {

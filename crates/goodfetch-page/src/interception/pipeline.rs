@@ -416,11 +416,14 @@ impl Held {
     /// 0085's #703 note): without the Session's cookies, its body masked
     /// with `masks` as the page's events mask it.
     fn view(&self, masks: &Masks) -> RouteRequest {
-        let headers = self.overrides.headers.clone().unwrap_or_else(|| {
-            let mut headers = self.paused.headers().by_name();
-            headers.remove(COOKIE);
-            headers
-        });
+        let headers = self.overrides.headers.as_ref().map_or_else(
+            || {
+                let mut headers = self.paused.headers().by_name();
+                headers.remove(COOKIE);
+                headers
+            },
+            |headers| headers.iter().cloned().collect(),
+        );
         RouteRequest {
             url: self.url().to_owned(),
             method: self.method().to_owned(),

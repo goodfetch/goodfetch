@@ -739,7 +739,7 @@ fn overrides(params: RouteOverridesParams) -> Overrides {
     Overrides {
         url: params.url,
         method: params.method,
-        headers: params.headers,
+        headers: params.headers.map(|headers| headers.into_iter().collect()),
         post_data: params.post_data,
     }
 }

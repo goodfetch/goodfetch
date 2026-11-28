@@ -195,3 +195,103 @@ fn a_requests_own_headers_stay_over_the_sessions() {
     );
     assert!(header(&document[0], "user-agent").is_some());
 }
+
+/// On a plain HTTP site and on one in a secure context: a `GET` `page.request`
+/// with no header of its own, a `POST` with a body and a `Content-Type`, and
+/// a request setting its own headers each arrive with the same headers, values
+/// and order from a page served on `http` as from a browser page (ADR 0021;
+/// issue 2536).
+///
+/// Covers: story:5-121
+#[rstest]
+#[case::a_plain_http_site("access.test")]
+#[case::a_site_in_a_secure_context("access.localhost")]
+fn a_page_request_on_the_http_tier_matches_one_from_a_browser_page(#[case] host: &str) {
+    if skipped_without_gui_session(
+        "the `http` tier sends the full build's identity, where the headless shell shows `HeadlessChrome`",
+    ) {
+        return;
+    }
+    // `{"ok":true}` in Base64.
+    const POST_BODY: &str = "eyJvayI6dHJ1ZX0=";
+
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    let finished = crawl_declaring(
+        &mut engine,
+        "http-identity-page-request",
+        &[
+            json!({ "url": proving_ground.url(host, "/consistency/1?page=http"), "label": "http" }),
+            json!({ "url": proving_ground.url(host, "/consistency/1?page=browser"), "label": "browser" }),
+        ],
+        &json!({
+            "http": { "settings": { "fetch": { "tier": "http" } } },
+            "browser": { "settings": { "fetch": { "tier": "browser" } } },
+        }),
+        &settings(&proving_ground, &json!({})),
+        &mut |inside: &mut Inside<'_>, handle: &Value| {
+            let tier = if handle["crawl_request"]["url"]
+                .as_str()
+                .is_some_and(|url| url.contains("page=http"))
+            {
+                "http"
+            } else {
+                "browser"
+            };
+            let get = inside.call(
+                "page.request",
+                &json!({
+                    "page_id": handle["page_id"],
+                    "url": proving_ground.url(host, &format!("/consistency/2?req=get&tier={tier}")),
+                }),
+            );
+            assert_eq!(get["result"]["status"], 200, "{get}");
+            let post = inside.call(
+                "page.request",
+                &json!({
+                    "page_id": handle["page_id"],
+                    "url": proving_ground.url(host, &format!("/consistency/2?req=post&tier={tier}")),
+                    "method": "POST",
+                    "headers": { "Content-Type": "application/json" },
+                    "post_data": POST_BODY,
+                }),
+            );
+            assert!(post["result"]["status"].is_u64(), "{post}");
+            let own = inside.call(
+                "page.request",
+                &json!({
+                    "page_id": handle["page_id"],
+                    "url": proving_ground.url(host, &format!("/consistency/2?req=own&tier={tier}")),
+                    "headers": { "Accept": "application/json", "x-own": "1" },
+                }),
+            );
+            assert_eq!(own["result"]["status"], 200, "{own}");
+            json!({ "result": { "records": [] } })
+        },
+    );
+    assert!(engine.finished());
+    assert_eq!(finished["result"]["requests"]["succeeded"], 2, "{finished}");
+
+    let mut mismatches = Vec::new();
+    for kind in ["get", "post", "own"] {
+        let over_http = received(
+            &proving_ground,
+            host,
+            &format!("/consistency/2?req={kind}&tier=http"),
+        );
+        let via_browser = received(
+            &proving_ground,
+            host,
+            &format!("/consistency/2?req={kind}&tier=browser"),
+        );
+        assert_eq!(via_browser.len(), 1, "{kind}: {via_browser:?}");
+        if over_http != via_browser {
+            mismatches.push(format!(
+                "{host} {kind}:\n  http:    {over_http:?}\n  browser: {via_browser:?}"
+            ));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}

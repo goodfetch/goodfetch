@@ -681,28 +681,55 @@ pub(crate) async fn fetch_anew(
     fetch_on(transport, hop, Reuse::Never, bounds, clock, own, None).await
 }
 
+/// Network-layer document headers Chromium appends after the `Fetch` stage,
+/// so a hop's extra headers land ahead of them (ADR 0021; issue 2536).
+const NETWORK_TAIL: [&str; 6] = [
+    "sec-fetch-site",
+    "sec-fetch-mode",
+    "sec-fetch-user",
+    "sec-fetch-dest",
+    "accept-encoding",
+    "accept-language",
+];
+
 /// `hop` as it leaves on `transport`: the headers the transport's Session
-/// presents on a request to its URL (ADR 0021), in their order, each name
-/// the hop sets itself carrying the hop's values in its place, then the
-/// hop's other headers, and the codings Chrome asks for when neither names
-/// any.
+/// presents on a request to its URL (ADR 0021), in their order, with
+/// `Content-Length` first when a presenting transport sends a body, each name
+/// the hop sets itself carrying the hop's values in its place, the hop's
+/// other headers ahead of the browser's network-layer tail, and the codings
+/// Chrome asks for when neither names any.
 fn asked(transport: &dyn Transport, hop: &Hop) -> Hop {
     let presented = transport.presents(&hop.url);
-    let mut headers = Headers::with_capacity(presented.len() + hop.headers.len() + 1);
-    for (name, value) in &presented {
-        if !hop.headers.contains(name) {
-            headers.push(name, value);
-        } else if !headers.contains(name) {
-            for own_value in hop.headers.all(name) {
-                headers.push(name, own_value);
+    let mut headers = Headers::with_capacity(presented.len() + hop.headers.len() + 2);
+    if !presented.is_empty()
+        && let Some(body) = &hop.body
+        && !hop.headers.contains("content-length")
+    {
+        headers.push("content-length", body.len().to_string());
+    }
+    let tail = presented
+        .iter()
+        .position(|(name, _)| NETWORK_TAIL.contains(&name))
+        .unwrap_or(presented.len());
+    let push_presented = |slice: &[(String, String)], headers: &mut Headers| {
+        for (name, value) in slice {
+            if !hop.headers.contains(name) {
+                headers.push(name.as_str(), value.as_str());
+            } else if !headers.contains(name) {
+                for own_value in hop.headers.all(name) {
+                    headers.push(name.as_str(), own_value);
+                }
             }
         }
-    }
+    };
+    let pairs = presented.as_pairs();
+    push_presented(&pairs[..tail], &mut headers);
     for (name, value) in &hop.headers {
         if !presented.contains(name) {
             headers.push(name, value);
         }
     }
+    push_presented(&pairs[tail..], &mut headers);
     if !headers.contains("accept-encoding") {
         headers.push("accept-encoding", ACCEPT_ENCODING);
     }

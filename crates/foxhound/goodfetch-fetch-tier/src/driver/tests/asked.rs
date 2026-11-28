@@ -52,8 +52,47 @@ fn a_hops_own_header_takes_the_sessions_place_and_its_others_follow() {
         owned(&[
             ("user-agent", "Session"),
             ("accept", "application/json"),
-            ("accept-encoding", "gzip, deflate"),
             ("x-own", "1"),
+            ("accept-encoding", "gzip, deflate"),
+        ])
+    );
+}
+
+#[test]
+fn a_post_with_a_body_puts_content_length_first_and_content_type_before_network_tail() {
+    let hop = Hop {
+        method: http::Method::POST,
+        read: false,
+        headers: owned(&[("Content-Type", "application/json")]),
+        body: Some(bytes::Bytes::from_static(b"{\"ok\":true}")),
+        ..Hop::get(Url::parse("https://site.test/").unwrap())
+    };
+    let headers = asked(
+        &Presenting(&[
+            ("sec-ch-ua", "\"Chromium\";v=\"156\""),
+            ("upgrade-insecure-requests", "1"),
+            ("user-agent", "Session"),
+            ("accept", "text/html"),
+            ("sec-fetch-site", "none"),
+            ("accept-encoding", "gzip, deflate, br, zstd"),
+            ("accept-language", "en-US,en;q=0.9"),
+        ]),
+        &hop,
+    )
+    .headers;
+
+    assert_eq!(
+        headers,
+        owned(&[
+            ("content-length", "11"),
+            ("sec-ch-ua", "\"Chromium\";v=\"156\""),
+            ("upgrade-insecure-requests", "1"),
+            ("user-agent", "Session"),
+            ("accept", "text/html"),
+            ("content-type", "application/json"),
+            ("sec-fetch-site", "none"),
+            ("accept-encoding", "gzip, deflate, br, zstd"),
+            ("accept-language", "en-US,en;q=0.9"),
         ])
     );
 }

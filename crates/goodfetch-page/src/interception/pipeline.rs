@@ -512,6 +512,9 @@ impl PageContext {
             lock(&self.authenticated).seen(required.id())
         })
         .await;
+        let cancel_navigation = navigation
+            && matches!(challenged.response, crate::cdp::AuthAnswer::Cancel)
+            && challenged.refused.is_some();
         if let Some(refused) = challenged.refused {
             record_outcome(self.run.identity(), refused.code());
             if navigation {
@@ -523,6 +526,13 @@ impl PageContext {
             .cdp
             .continue_with_auth(required.id(), challenged.response)
             .await;
+        if cancel_navigation {
+            // Under `chrome-headless-shell`, `CancelAuth` alone leaves a
+            // pending navigation hanging until its deadline (issue 3296);
+            // `Page.stopLoading` aborts it at once so `page.goto` surfaces the
+            // refused error immediately.
+            let _ = self.cdp.stop_loading().await;
+        }
         match answered {
             Err(failure) => {
                 tracing::debug!(%failure, "the request that asked for credentials was gone");

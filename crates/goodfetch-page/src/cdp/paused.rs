@@ -494,6 +494,15 @@ impl CdpPage {
         .await
     }
 
+    /// Stops any pending document load on the page's target (`Page.stopLoading`).
+    /// Used after cancelling a proxy auth challenge so `chrome-headless-shell`,
+    /// which otherwise leaves a cancelled proxy navigation pending, fails the
+    /// navigation at once (issue 3296).
+    pub(crate) async fn stop_loading(&self) -> Result<(), NotTaken> {
+        self.taken(&goodfetch_cdp::generated::page::StopLoadingParams {})
+            .await
+    }
+
     /// Lets the response paused at `id` go on as it came.
     ///
     /// # Errors

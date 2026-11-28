@@ -37,7 +37,7 @@ const SEED: u64 = 759;
 /// naming the proxy without its credentials, never with
 /// `navigation_failed` (ADRs 0053 and 0017; issue 2232), and keeps the
 /// transport's failure for whoever paces or retries on it.
-/// Covers: story:5-128
+/// Covers: story:5-128, story:8-241
 #[rstest]
 #[case::a_proxy_refusing_the_tunnel(
     "refusing_tunnels",

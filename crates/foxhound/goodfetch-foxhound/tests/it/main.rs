@@ -28,6 +28,30 @@ pub(crate) fn run_file(env: &TestEnv, run_id: &str) -> rusqlite::Connection {
         .unwrap()
 }
 
+/// Recursively collects every regular file under `root` for canary leak scans.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous integration test walking its own temporary folder after the engine exits"
+)]
+pub(crate) fn collect_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file() {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
 /// Which of `arrived`, a host's requests in order of arrival, its robots.txt
 /// first, reached it before their turn under `delay` microseconds between
 /// starts. The first after robots.txt counts its delay from that file's
@@ -219,6 +243,7 @@ mod served_calls;
 mod service_manager;
 mod session_pool;
 mod sinks;
+mod sinks_security;
 mod site;
 mod sitemap;
 mod skill_install;

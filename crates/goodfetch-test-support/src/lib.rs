@@ -76,6 +76,7 @@ mod hostile;
 mod identity_consistency;
 mod invariants;
 mod journey_run;
+mod journey_surfaces;
 mod kill;
 #[cfg(target_os = "linux")]
 mod lazyfs;
@@ -208,6 +209,10 @@ pub use journey_run::{
     BodyResult, Finished, JourneyRun, JourneyRunError, UnfinishedJourneyRun, VariantNotProved,
     journey_engine,
 };
+pub use journey_surfaces::{
+    JourneySurfaceError, McpHttpJourneyClient, McpJourneyOptions, McpJourneySkill, McpJourneyTool,
+    McpStdioJourneyClient, configure_journey_proving_ground_access, read_installed_skills_over_mcp,
+};
 pub use kill::{KILL_DEADLINE, KillAtError, Killed, Moment, kill_at, kill_at_within};
 #[cfg(target_os = "linux")]
 pub use lazyfs::{LAZYFS_DEADLINE, LazyFs, LazyFsError};
@@ -259,7 +264,7 @@ pub use proving_ground_format::{
     RequestTiming, Routes, ServeLine, ToolStatus,
 };
 pub use proxy_in_front::proxy_in_front;
-pub use pty::{Pty, PtyError, PtyOutput, PtyRun, pty};
+pub use pty::{Pty, PtyError, PtyOutput, PtyRun, pty, run_command_in_pty};
 pub use raw_calls::raw_call_lines;
 pub use recordings::{
     ExchangeName, ModelRecording, Payload, RecordedExchange, RecordedRequest, RecordedResponse,

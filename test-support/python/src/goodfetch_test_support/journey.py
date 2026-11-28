@@ -255,6 +255,8 @@ class JourneyRun:
         """The home's environment with the Product's engine path: what the SDK takes."""
         self.proving_ground = None if journey.seed is None else test_env.proving_ground
         """The Proving ground on the Journey's seed, when the file has the table."""
+        self.daemon = test_env.daemon
+        """The Daemon started in the home, when requested or for `integration-*`."""
         self._journey = journey
         self._executable = executable
         self._result_documents = result_documents
@@ -567,6 +569,9 @@ def start_journey_run(
     environ: Mapping[str, str],
     browser: bool = False,
     browser_download: BrowserDownload | None = None,
+    daemon: bool | None = None,
+    http_listener: bool | None = None,
+    browser: bool = False,
 ) -> JourneyRun:
     """Starts the variant on `surface` of the Journey `file` holds.
 
@@ -583,6 +588,11 @@ def start_journey_run(
             cache goes, as `TestEnv.open`'s, from the Journey's Proving
             ground (#665): `SERVED` for a variant whose engine downloads its
             browser.
+        daemon: Whether to start the Product's Daemon in the Journey's home
+            (defaults to `True` for `integration-*` surfaces).
+        http_listener: Whether the started Daemon enables its HTTP JSON-RPC
+            listener (defaults to `True` for `integration-*` surfaces).
+        browser: Whether to lay out a Browser cache in the Journey's home.
 
     Raises:
         JourneyUnreadable: The file cannot be read.
@@ -598,11 +608,17 @@ def start_journey_run(
             f"{', '.join(journey.surfaces)}"
         )
         raise SurfaceUnlisted(message)
+    wants_daemon = surface.startswith("integration-") if daemon is None else daemon
+    wants_http = (
+        surface.startswith("integration-") if http_listener is None else http_listener
+    )
     # The Journey's own seed, never the test's (ADR 0063).
     test_env = TestEnv.open(
         test_name,
         environ,
         proving_ground_seed=journey.seed,
+        daemon=journey.product if wants_daemon else None,
+        http_listener=wants_daemon and wants_http,
         browser=browser,
         browser_download=browser_download,
     )
@@ -627,8 +643,10 @@ def journey(
     journey_id: str,
     surface: str,
     *,
-    browser: bool = False,
     browser_download: BrowserDownload | None = None,
+    daemon: bool | None = None,
+    http_listener: bool | None = None,
+    browser: bool = False,
 ) -> Callable[
     [Callable[[JourneyRun], Awaitable[None]]], Callable[[pytest.FixtureRequest], None]
 ]:
@@ -654,6 +672,9 @@ def journey(
                 environ=os.environ,
                 browser=browser,
                 browser_download=browser_download,
+                daemon=daemon,
+                http_listener=http_listener,
+                browser=browser,
             ) as run:
                 if run.id != journey_id:
                     message = (

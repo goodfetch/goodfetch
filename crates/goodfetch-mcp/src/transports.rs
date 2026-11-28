@@ -37,8 +37,28 @@ pub enum TransportError {
 ///
 /// Dropping this future cancels the running MCP service.
 pub async fn serve_stdio(server: McpServer) -> Result<(), TransportError> {
+    let outcome = serve_stdio_service(server.clone()).await;
+    server.shutdown().await;
+    outcome
+}
+
+/// Serves any `rmcp` [`ServerHandler`] over standard input and standard output
+/// (used by [`serve_stdio`] for [`McpServer`] and by the test-only MCP
+/// conformance fixture server, ADR 0070).
+///
+/// # Errors
+///
+/// Returns [`TransportError::Serve`] if the transport fails to initialize or
+/// exits with an error.
+///
+/// # Cancel safety
+///
+/// Dropping this future cancels the running MCP service.
+pub async fn serve_stdio_service<H>(server: H) -> Result<(), TransportError>
+where
+    H: rmcp::ServerHandler + Send + Sync + 'static,
+{
     let service = server
-        .clone()
         .serve(rmcp::transport::stdio())
         .await
         .map_err(|err| TransportError::Serve(err.to_string()))?;
@@ -46,7 +66,6 @@ pub async fn serve_stdio(server: McpServer) -> Result<(), TransportError> {
         .waiting()
         .await
         .map_err(|err| TransportError::Serve(err.to_string()))?;
-    server.shutdown().await;
     Ok(())
 }
 

@@ -583,10 +583,13 @@ const PROGRESS_POLL: Duration = Duration::from_millis(50);
 /// A handler whose `goto` waits for its domain's delay between starts is
 /// not timed out meanwhile: the wait lasts longer than the attempt's lease
 /// was granted for, the lease is renewed through it, the Run's live status
-/// names it, and the attempt then commits, never sent again. The handler
-/// opens its page within the lease, which nothing renews before its `goto`
-/// waits, so a first seed's handler starts the Run's browser before it
-/// ([`warm_up_the_browser`]).
+/// names it, and the attempt then commits, never sent again. The handler's
+/// `timeout.handler` bounds its own browser calls outside the permit wait
+/// (ADR 0080), so a first seed's handler starts the Run's browser before it
+/// ([`warm_up_the_browser`]) and the handler gets enough time to open its
+/// page and finish the admitted navigation under host load while the delay
+/// stays longer than the whole lease (`timeout.handler` plus its 10 s
+/// margin).
 ///
 /// Covers: story:5-134, setting:timeout.handler, setting:politeness.domain.delay, operation:run.progress
 #[test]
@@ -594,10 +597,13 @@ fn a_handler_waiting_for_a_permit_is_not_timed_out_and_its_wait_is_named() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let mut engine = engine(&env);
-    // A lease of 1 s plus the 10 s margin, shorter than the delay.
+    // A lease of 10 s plus the 10 s margin (20 s), shorter than the 22 s
+    // delay; `respect_robots_txt` is off so only the handler's `goto` waits
+    // out the delay.
     let more = json!({
-        "timeout": { "handler": 1_000 },
-        "politeness": { "domain": { "delay": 12_000 } },
+        "timeout": { "handler": 10_000 },
+        "politeness": { "domain": { "delay": 22_000 } },
+        "site_preferences": { "respect_robots_txt": false },
     });
     let warm_up_seed = proving_ground.url(HISTORY, "/");
 
@@ -640,6 +646,10 @@ fn a_handler_waiting_for_a_permit_is_not_timed_out_and_its_wait_is_named() {
                     "params": { "run_id": handle["run_id"] },
                 }));
                 let progress = answer_to(engine, &id, &mut others);
+                if let Some(at) = others.iter().position(|other| other["id"] == "goto") {
+                    went = Some(others.remove(at));
+                    break;
+                }
                 phases = progress["result"]["in_flight"]
                     .as_array()
                     .into_iter()
@@ -651,7 +661,9 @@ fn a_handler_waiting_for_a_permit_is_not_timed_out_and_its_wait_is_named() {
                 }
                 std::thread::sleep(PROGRESS_POLL);
             }
-            went = Some(answer_to(engine, "goto", &mut others));
+            if went.is_none() {
+                went = Some(answer_to(engine, "goto", &mut others));
+            }
             json!({ "result": { "records": [] } })
         },
     );
@@ -2122,5 +2134,96 @@ fn a_handlers_navigations_through_a_fresh_egress_relay_leave_the_delay_apart() {
             Vec::<String>::new(),
         ),
         "{sent:?} {arrived:?}"
+    );
+}
+
+/// A browser page's `goto` to a host whose address the Run's egress policy
+/// refuses answers `egress_refused` with its URL and rule through the
+/// navigation gate, before robots.txt is fetched, and a proxied Session still
+/// has robots.txt applied on navigations to allowed hosts (#1778).
+///
+/// Covers: story:4-10, story:5-134, error:egress_refused, error:site_preferences_refused, operation:page.goto, operation:run.new_page
+#[test]
+fn a_browser_goto_to_a_refused_address_answers_egress_refused_and_proxied_sessions_keep_robots_txt()
+{
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    // Allow only `CATALOG_HOST` in `egress.private_ranges` so `ROBOTS_HOST`
+    // resolves to the Proving ground's private address under the default
+    // egress policy.
+    let refused_url = proving_ground.url(ROBOTS_HOST, "/catalog/1");
+    let mut private_refusal = Value::Null;
+    let first = crawl_with(
+        &mut engine,
+        "browser-egress-refused",
+        &[json!({ "url": proving_ground.url(CATALOG_HOST, "/catalog/1"), "label": "page" })],
+        &settings(
+            &proving_ground,
+            &json!({ "egress": { "private_ranges": [CATALOG_HOST] } }),
+        ),
+        &mut |inside, handle| {
+            let page_id = new_page(inside, handle);
+            private_refusal = inside.call(
+                "page.goto",
+                &json!({ "page_id": page_id, "url": refused_url }),
+            );
+            json!({ "result": { "records": [] } })
+        },
+    );
+
+    // Through a proxy, an allowed host's robots.txt still refuses disallowed
+    // paths and admits allowed ones.
+    let proxy = proving_ground.description().fixtures.proxies["open"].clone();
+    let disallowed = proving_ground.url(ROBOTS_HOST, "/private/catalog/2");
+    let allowed = proving_ground.url(ROBOTS_HOST, "/catalog/3");
+    let mut proxied_answers = Vec::new();
+    let second = crawl_with(
+        &mut engine,
+        "proxied-robots",
+        &[json!({ "url": proving_ground.url(CATALOG_HOST, "/catalog/1"), "label": "page" })],
+        &settings(
+            &proving_ground,
+            &json!({ "proxy": { "server": format!("http://{proxy}") } }),
+        ),
+        &mut |inside, handle| {
+            let page_id = new_page(inside, handle);
+            for url in [&disallowed, &allowed] {
+                proxied_answers
+                    .push(inside.call("page.goto", &json!({ "page_id": page_id, "url": url })));
+            }
+            json!({ "result": { "records": [] } })
+        },
+    );
+    assert!(engine.finished());
+
+    let egress_data = &private_refusal["error"]["data"];
+    assert_eq!(
+        (
+            &first["result"]["lifecycle"],
+            &egress_data["code"],
+            &egress_data["url"],
+            &egress_data["rule"],
+            &second["result"]["lifecycle"],
+            refusal(&proxied_answers[0]),
+            proxied_answers[1]["result"]["response"]["status"].clone(),
+            requested(&proving_ground, ROBOTS_HOST, "/private/catalog/2"),
+        ),
+        (
+            &json!("finished"),
+            &json!("egress_refused"),
+            &json!(refused_url),
+            &json!("private_address"),
+            &json!("finished"),
+            (
+                json!("site_preferences_refused"),
+                json!("robots_txt"),
+                json!(disallowed),
+            ),
+            json!(200),
+            0,
+        ),
+        "private_refusal={private_refusal}\nproxied_answers={proxied_answers:?}"
     );
 }

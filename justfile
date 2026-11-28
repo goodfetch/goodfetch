@@ -129,6 +129,7 @@ lint-drift:
     step --after xtask xtask-modules 'cargo run --quiet --bin xtask -- modules'
     step --after xtask xtask-codegen 'cargo run --quiet --bin xtask -- codegen --check'
     step --after xtask xtask-clients 'cargo run --quiet --bin xtask -- clients check'
+    step --after xtask xtask-mcp 'cargo run --quiet --bin xtask -- mcp check'
     step --after xtask xtask-sdk-manifests 'cargo run --quiet --bin xtask -- sdk-manifests'
     step --after xtask xtask-sdk-exports 'cargo run --quiet --bin xtask -- sdk-exports'
     step --after xtask xtask-compat 'cargo run --quiet --bin xtask -- compat check'
@@ -2590,6 +2591,48 @@ duplicate-runs hosted="":
 # which `just pre-merge` runs first on a Linux host.
 _os-services:
     ci/os-services.sh setup
+
+# Runs the pinned MCP conformance suite against Collie's executable and the
+# test-only fixture server for `revision` (or every supported revision when
+# omitted), plus implemented extensions and StrictStdout stdio checks (ADR 0070,
+# ticket #414).
+mcp-conformance revision="":
+    cargo build --quiet -p goodfetch-collie --bin goodfetch-collie --features executable
+    cargo build --quiet -p goodfetch-mcp-fixture-server
+    node conformance/mcp/run-conformance.mjs {{ revision }}
+
+# Runs the MCP client matrix across TypeScript v1/v2, Python `mcp`, and Rust
+# `rmcp` over stdio (StrictStdout) and Streamable HTTP against Collie's
+# executable and the local Proving ground (ADR 0070, ticket #416).
+mcp-matrix:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{ just_executable() }} _test-tools
+    export GOODFETCH_TEST_TOOLS="$PWD/target/test-tools.json"
+    pnpm exec vitest run --project integration conformance/mcp/tests/client-matrix.test.ts
+    uv run pytest conformance/mcp/python/tests/integration/test_client_matrix.py
+    cargo nextest run --ignore-default-filter -P quick -p goodfetch-collie --test it mcp_matrix
+
+# Runs the pinned MCP Inspector CLI (`--format json --stored-auth-only`) for
+# boot smoke (stdio + Streamable HTTP), `--strict` on every profile, and
+# `--verify --require-digests` on skills for `artifact` (`all`, `collie`,
+# `foxhound`, or a binary path; ADR 0070, ticket #418).
+mcp-inspector artifact="all":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{ artifact }}" in
+      all)
+        cargo build --quiet -p goodfetch-collie --bin goodfetch-collie --features executable
+        cargo build --quiet -p goodfetch-foxhound --bin goodfetch-foxhound --features executable
+        ;;
+      collie)
+        cargo build --quiet -p goodfetch-collie --bin goodfetch-collie --features executable
+        ;;
+      foxhound)
+        cargo build --quiet -p goodfetch-foxhound --bin goodfetch-foxhound --features executable
+        ;;
+    esac
+    node --experimental-strip-types conformance/mcp/run-inspector.mjs "{{ artifact }}"
 
 # Runs the benchmark release-gate decision in patch correctness-only mode
 # (ADRs 0025, 0030, 0032, 0094; issue 176). Exits 0 on pass, 1 on block,

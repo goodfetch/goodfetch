@@ -181,6 +181,32 @@ impl Values {
             self.others.insert(name, aside.clone());
         }
     }
+
+    /// Combines `nearer` over `self`, key by key, merging `secrets.placeholders`
+    /// placeholder by placeholder (ADR 0092) so a nearer scope (such as a
+    /// Session over a Label) overrides only the placeholders it binds while
+    /// preserving the rest.
+    #[must_use]
+    pub fn with_nearer(&self, nearer: &Self) -> Self {
+        if self.is_empty() {
+            return nearer.clone();
+        }
+        if nearer.is_empty() {
+            return self.clone();
+        }
+        let mut combined = self.clone();
+        for (name, value) in &nearer.applied {
+            let merged = match (combined.applied.get(name), keys::find(name)) {
+                (Some(below), Some(key)) => over(key.setting, below, value),
+                _ => value.clone(),
+            };
+            combined.applied.insert(*name, merged);
+        }
+        combined.origin = nearer.origin.or(self.origin);
+        combined.for_model = self.for_model || nearer.for_model;
+        combined.run_authority = self.run_authority || nearer.run_authority;
+        combined
+    }
 }
 
 fn walk(

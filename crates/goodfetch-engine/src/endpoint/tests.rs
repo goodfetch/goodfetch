@@ -332,3 +332,29 @@ fn a_request_passes_only_with_a_host_and_origin_its_listener_admits(
 
     assert_eq!(refusal(host, origin, hosts, origins), refused);
 }
+
+/// `Authorities::advertised` avoids wildcard bind addresses (`0.0.0.0`, `[::]`)
+/// and prefers an explicit public authority over loopback when available.
+#[test]
+fn advertised_authority_prefers_public_and_avoids_wildcard_bind() {
+    let loopback = SocketAddr::from(([127, 0, 0, 1], 7801));
+    assert_eq!(
+        Authorities::loopback(loopback).advertised(loopback),
+        "127.0.0.1:7801"
+    );
+
+    let wildcard_v4 = SocketAddr::from(([0, 0, 0, 0], 7801));
+    assert_eq!(
+        Authorities::loopback(wildcard_v4).advertised(wildcard_v4),
+        "localhost:7801"
+    );
+
+    let wildcard_v6 = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 0], 7801));
+    assert_eq!(
+        Authorities::loopback(wildcard_v6).advertised(wildcard_v6),
+        "localhost:7801"
+    );
+
+    let tls = exposed_over_tls(443);
+    assert_eq!(tls.advertised(wildcard_v4), "daemon.example");
+}

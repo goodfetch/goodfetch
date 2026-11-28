@@ -101,7 +101,8 @@ pub fn record_state(connection: &Connection, row: &SinkStateRow) -> rusqlite::Re
 }
 
 /// Persists a queued Sink Notification in `sink_notifications`, masking its
-/// `reason` at `Scope::Kept` (ADR 0067).
+/// `reason` at `Scope::Kept` (ADR 0067), and returns its persisted row ID so
+/// Notification delivery derives a deterministic, resume-safe event ID.
 ///
 /// # Errors
 ///
@@ -110,7 +111,7 @@ pub fn record_notification(
     connection: &Connection,
     notification: &SinkNotification,
     masks: &Masks,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<i64> {
     let reason = masks.apply(&notification.reason, Scope::Kept);
     let occurred_at = clock::rfc3339(notification.occurred_at);
     connection
@@ -124,7 +125,7 @@ pub fn record_notification(
             reason.as_ref(),
             &occurred_at,
         ))?;
-    Ok(())
+    Ok(connection.last_insert_rowid())
 }
 
 /// Reads all queued Sink Notifications from `connection`, ordered by ID.
@@ -221,6 +222,23 @@ impl ExplainPart for SinkExplainPart {
         connection: &Connection,
         explanation: &mut SettingsExplanation,
     ) -> rusqlite::Result<()> {
+        let Some(entry) = explanation
+            .settings
+            .iter_mut()
+            .find(|setting| setting.key == "sinks")
+        else {
+            return Ok(());
+        };
+        if !entry.applied {
+            let mut names: Vec<String> = entry
+                .value
+                .as_object()
+                .map(|map| map.keys().cloned().collect())
+                .unwrap_or_default();
+            names.sort();
+            entry.inactive = names;
+            return Ok(());
+        }
         if !run_row::is_of_kind(connection, RunKind::Crawl)?
             || !has_table(connection, "sink_state")?
         {
@@ -232,14 +250,7 @@ impl ExplainPart for SinkExplainPart {
         let inactive: Vec<String> = query
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        if inactive.is_empty() {
-            return Ok(());
-        }
-        if let Some(entry) = explanation
-            .settings
-            .iter_mut()
-            .find(|setting| setting.key == "sinks")
-        {
+        if !inactive.is_empty() {
             entry.inactive = inactive;
         }
         Ok(())

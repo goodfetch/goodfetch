@@ -10,19 +10,18 @@ use crate::notifications::NotificationEvent;
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
 
-/// Defines each Foxhound event as an associated constant of
-/// [`NotificationEvent`] and as a value of the catalog's open value list.
+/// Defines each Foxhound event as a free constant of [`NotificationEvent`]
+/// in this module (mirroring [`crate::foxhound::error_code`], ADR 0095) and
+/// as a value of the catalog's open value list.
 macro_rules! foxhound_events {
     ($($constant:ident = $name:literal: $description:literal;)*) => {
-        impl NotificationEvent {
-            $(
-                #[doc = $description]
-                pub const $constant: Self = Self::from_static($name);
-            )*
+        $(
+            #[doc = $description]
+            pub const $constant: NotificationEvent = NotificationEvent::from_static($name);
+        )*
 
-            /// Foxhound's Notification events.
-            pub const FOXHOUND: &[Self] = &[$(Self::$constant),*];
-        }
+        /// Foxhound's Notification events.
+        pub const ALL: &[NotificationEvent] = &[$($constant),*];
 
         /// Foxhound's events in the catalog's open value list.
         const EVENT_VALUES: &[SharedTypeValue] = &[$(
@@ -44,6 +43,20 @@ foxhound_events! {
     SINK_RECOVERED = "sink_recovered": "A Sink recovered.";
     DATASET_SCHEMA_CHANGED = "dataset_schema_changed": "A Dataset's schema changed.";
     SINK_AUTH_EXPIRED = "sink_auth_expired": "A Sink's destination credential expired or was refused.";
+}
+
+/// Foxhound's additions to the attention set: the Foxhound events a channel
+/// with no `events` receives (ADRs 0027, 0029 and 0095; issue 1527).
+pub const ATTENTION: [NotificationEvent; 3] = [SINK_FAILED, SINK_BEHIND, SINK_AUTH_EXPIRED];
+
+/// Whether `channel` receives `event` on a Foxhound engine: its explicit
+/// `events`, or Collie's and Foxhound's attention sets when it names none.
+#[must_use]
+pub fn channel_receives(
+    channel: &crate::notifications::ChannelSettings,
+    event: NotificationEvent,
+) -> bool {
+    channel.receives(event) || (channel.events.is_none() && ATTENTION.contains(&event))
 }
 
 /// Every entry this module defines.

@@ -1304,41 +1304,43 @@ const TEST_RUN_RECORDS: Operation = Operation {
 };
 
 fn records_contribution(total: u64) -> Contribution {
-    Contribution::new("test-http-records").with_handler(
-        Handler::new(
-            &TEST_RUN_RECORDS,
-            move |params: Value, context: CallContext| async move {
-                let after = params.get("after").and_then(Value::as_u64).unwrap_or(0);
-                let through = params
-                    .get("through")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(total);
-                let stream = context.stream();
-                let start = after.saturating_add(1);
-                let end = through.min(total);
-                let mut count = 0_u64;
-                let mut last = after;
-                for number in start..=end {
-                    let _ = stream.spend(1).await;
-                    let record = json!({
-                        "number": number,
-                        "value": { "sku": format!("sku-{number}") },
-                        "request_id": format!("req-{number}"),
-                        "url": format!("https://shop.test/item/{number}"),
-                        "committed_at": "2026-11-28T00:00:00Z",
-                        "provenance": { "request_id": format!("req-{number}") }
-                    });
-                    if !stream.notify_record("$/record", number, &record).await {
-                        break;
+    Contribution::new("test-http-records")
+        .with_http_records_operation(&TEST_RUN_RECORDS)
+        .with_handler(
+            Handler::new(
+                &TEST_RUN_RECORDS,
+                move |params: Value, context: CallContext| async move {
+                    let after = params.get("after").and_then(Value::as_u64).unwrap_or(0);
+                    let through = params
+                        .get("through")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(total);
+                    let stream = context.stream();
+                    let start = after.saturating_add(1);
+                    let end = through.min(total);
+                    let mut count = 0_u64;
+                    let mut last = after;
+                    for number in start..=end {
+                        let _ = stream.spend(1).await;
+                        let record = json!({
+                            "number": number,
+                            "value": { "sku": format!("sku-{number}") },
+                            "request_id": format!("req-{number}"),
+                            "url": format!("https://shop.test/item/{number}"),
+                            "committed_at": "2026-11-28T00:00:00Z",
+                            "provenance": { "request_id": format!("req-{number}") }
+                        });
+                        if !stream.notify_record("$/record", number, &record).await {
+                            break;
+                        }
+                        count += 1;
+                        last = number;
                     }
-                    count += 1;
-                    last = number;
-                }
-                Ok::<Value, CallError>(json!({ "count": count, "last": last }))
-            },
+                    Ok::<Value, CallError>(json!({ "count": count, "last": last }))
+                },
+            )
+            .streaming(),
         )
-        .streaming(),
-    )
 }
 
 fn valid_records_request(uri: &str, headers: &[(&str, &str)]) -> Request<Full<Bytes>> {
@@ -1509,4 +1511,43 @@ fn get_records_route_pages_over_1000_records_and_enforces_http_listener_refusals
         collie_body["error"]["data"]["code"],
         json!("not_in_product")
     );
+}
+
+/// A panic inside the HTTP Records route's handler returns HTTP `500 Internal
+/// Server Error` (never `200 OK`) with `engine_panicked`.
+#[test]
+fn get_records_route_returns_500_when_handler_panics() {
+    let panicking = Contribution::new("test-panicking-records")
+        .with_http_records_operation(&TEST_RUN_RECORDS)
+        .with_handler(
+            Handler::new(
+                &TEST_RUN_RECORDS,
+                |_params: Value, _context: CallContext| async move {
+                    let value: Value = panic!("simulated records handler panic");
+                    Ok::<_, CallError>(value)
+                },
+            )
+            .streaming(),
+        );
+    let test_engine = engine_with(Product::Foxhound, Some(panicking));
+    let (options, http_dialer) = with_http_listener();
+    let (_, (status, _, body)) = served(
+        &test_engine,
+        &TestEnv::new(),
+        options,
+        |_socket_dialer| async move {
+            let answer = send_http(
+                &http_dialer,
+                valid_records_request(
+                    "/v1/runs/r-panic/datasets/products/records?from=1&to=10",
+                    &[],
+                ),
+            )
+            .await;
+            drop(http_dialer);
+            answer
+        },
+    );
+    assert_eq!(status, 500, "{body}");
+    assert_eq!(body["error"]["data"]["code"], json!("engine_panicked"));
 }

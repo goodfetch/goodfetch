@@ -65,6 +65,17 @@ pub fn epoch(connection: &Connection) -> rusqlite::Result<u64> {
     })
 }
 
+/// The Run's tags from the `tags` table, in declaration order.
+///
+/// # Errors
+///
+/// SQLite's.
+pub fn tags(connection: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut statement = connection.prepare_cached("SELECT tag FROM tags ORDER BY position")?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    rows.collect()
+}
+
 /// The one text column `statement` reads of the Run's row.
 fn text(connection: &Connection, statement: &str) -> rusqlite::Result<String> {
     connection

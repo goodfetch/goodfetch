@@ -175,6 +175,9 @@ pub(crate) struct Dispatch {
     /// Where the attempts of each contribution's live Runs stage (ADR
     /// 0145).
     pub(crate) attempt_stagings: Arc<[Arc<dyn AttemptStaging>]>,
+    /// The operation name contributed by a Product to back the HTTP listener's
+    /// Records route (`GET /v1/runs/<run>/datasets/<dataset>/records`), if any.
+    pub(crate) http_records_operation: Option<&'static str>,
 }
 
 impl Dispatch {
@@ -1896,6 +1899,8 @@ pub(crate) enum HttpStatus {
     BadRequest,
     /// The named Run or Dataset was not found.
     NotFound,
+    /// An internal server error or panic occurred while serving the request.
+    InternalServerError,
 }
 
 /// The single answer to a `POST /v1/rpc` request.
@@ -1988,7 +1993,7 @@ pub(crate) async fn serve_http_records(
             "the task that serves an HTTP Records request panicked"
         );
         HttpAnswer {
-            status: HttpStatus::Ok,
+            status: HttpStatus::InternalServerError,
             body: Some(http_error_bytes(
                 &engine_panicked(&metrics),
                 form,
@@ -1998,6 +2003,11 @@ pub(crate) async fn serve_http_records(
         }
     }
 }
+
+/// Fallback operation name checked against `foxhound_names::OPERATIONS` when
+/// no contribution registers an HTTP Records route operation, so a Collie
+/// engine answers `not_in_product` cleanly (ADR 0096).
+const FALLBACK_HTTP_RECORDS_OPERATION: &str = "run.records";
 
 #[derive(serde::Serialize)]
 struct RecordsQuery<'a> {
@@ -2012,9 +2022,7 @@ async fn resolve_http_records_setup(
     context: &HttpContext,
     hello: Option<&HelloParams>,
     form: Form,
-) -> Result<(handshake::Accepted, Handler), HttpAnswer> {
-    const RUN_RECORDS: &str = "run.records";
-
+) -> Result<(handshake::Accepted, Handler, &'static str), HttpAnswer> {
     let accepted = match hello {
         Some(hello) => {
             match handshake::answer(&context.dispatch.identity, context.events.instance(), hello) {
@@ -2045,27 +2053,35 @@ async fn resolve_http_records_setup(
         None => None,
     };
 
-    let Some(handler) = context.dispatch.handlers.get(RUN_RECORDS).cloned() else {
+    let operation = context
+        .dispatch
+        .http_records_operation
+        .unwrap_or(FALLBACK_HTTP_RECORDS_OPERATION);
+    let Some(handler) = context
+        .dispatch
+        .http_records_operation
+        .and_then(|name| context.dispatch.handlers.get(name).cloned())
+    else {
         let error = if !context
             .dispatch
             .identity
             .product
             .contains(Product::Foxhound)
-            && foxhound_names::OPERATIONS.contains(&RUN_RECORDS)
+            && foxhound_names::OPERATIONS.contains(&operation)
         {
             not_in_product(
                 &context.dispatch.identity,
-                Requested::Name(RUN_RECORDS),
+                Requested::Name(operation),
                 Product::Foxhound,
                 accepted.as_ref().is_some_and(|a| a.behind_gateway),
             )
         } else {
             CallError::protocol(
                 ProtocolFailure::MethodNotFound,
-                format!("no Product carries the operation `{RUN_RECORDS}`"),
+                format!("no Product carries the operation `{operation}`"),
             )
         };
-        record(RUN_RECORDS, Some(error.code()));
+        record(operation, Some(error.code()));
         return Err(HttpAnswer {
             status: HttpStatus::BadRequest,
             body: Some(http_error_bytes(
@@ -2099,22 +2115,21 @@ async fn resolve_http_records_setup(
         .ok()
         .expect("invariant: default HTTP listener hello matches this engine")
     });
-    Ok((accepted, handler))
+    Ok((accepted, handler, operation))
 }
 
 fn finish_http_records_outcome(
     context: &HttpContext,
+    operation: &'static str,
     collector: RecordsCollector,
     requested_to: Option<u64>,
     form: Form,
     span: tracing::Span,
     outcome: Result<crate::composition::Answered, CallError>,
 ) -> HttpAnswer {
-    const RUN_RECORDS: &str = "run.records";
-
     match outcome {
         Ok(_answered) => {
-            record(RUN_RECORDS, None);
+            record(operation, None);
             drop(span);
             match collector.finish(requested_to) {
                 Ok(bytes) => {
@@ -2131,7 +2146,7 @@ fn finish_http_records_outcome(
                 Err(detail) => {
                     let error = CallError::protocol(ProtocolFailure::InternalError, detail);
                     HttpAnswer {
-                        status: HttpStatus::BadRequest,
+                        status: HttpStatus::InternalServerError,
                         body: Some(http_error_bytes(
                             &error,
                             form,
@@ -2143,11 +2158,12 @@ fn finish_http_records_outcome(
             }
         }
         Err(error) => {
-            record(RUN_RECORDS, Some(error.code()));
+            record(operation, Some(error.code()));
             trace::record_failure(&span, error.code(), error.wire_code());
             drop(span);
             let status = match error.code() {
                 "run_not_found" | "dataset_unknown" => HttpStatus::NotFound,
+                "engine_panicked" => HttpStatus::InternalServerError,
                 _ => HttpStatus::BadRequest,
             };
             HttpAnswer {
@@ -2169,9 +2185,7 @@ async fn serve_http_records_inner(
     form: Form,
     owner: &TaskOwner,
 ) -> HttpAnswer {
-    const RUN_RECORDS: &str = "run.records";
-
-    let (accepted, handler) =
+    let (accepted, handler, operation) =
         match resolve_http_records_setup(&context, request.hello.as_ref(), form).await {
             Ok(setup) => setup,
             Err(answer) => return answer,
@@ -2210,7 +2224,7 @@ async fn serve_http_records_inner(
     let answer = match handler.call(arrived.params(), call_context) {
         Ok(answer) => answer,
         Err(error) => {
-            record(RUN_RECORDS, Some(error.code()));
+            record(operation, Some(error.code()));
             return HttpAnswer {
                 status: HttpStatus::BadRequest,
                 body: Some(http_error_bytes(
@@ -2224,7 +2238,7 @@ async fn serve_http_records_inner(
     };
 
     let span = trace::server_span(
-        RUN_RECORDS,
+        operation,
         &id,
         &trace::Ids::default(),
         request.fallback_trace.as_ref(),
@@ -2240,7 +2254,9 @@ async fn serve_http_records_inner(
         () = token.cancelled() => Err(closing.error().unwrap_or_else(cancelled_by_client)),
         () = closing.closed() => Err(closing.error().unwrap_or_else(cancelled_by_client)),
     };
-    finish_http_records_outcome(&context, collector, request.to, form, span, outcome)
+    finish_http_records_outcome(
+        &context, operation, collector, request.to, form, span, outcome,
+    )
 }
 
 /// Serves one `POST /v1/rpc` request as a single-request Connection carriage

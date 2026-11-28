@@ -572,14 +572,104 @@ describe("@goodfetch/n8n-nodes-foxhound", () => {
 
       const first = makeDelivery(1, "r_resume_1/hooks/products/1-10", 1, 10);
 
-      // Fail closed with missing secret or invalid signature.
+      // Fail closed with missing secret, empty `whsec_`, fractional timestamp, or invalid signature.
       expect(
         (await trigger.webhook.call(makeCtx(first, { signingSecret: "" }))).workflowData,
+      ).toBeUndefined();
+      expect(
+        (await trigger.webhook.call(makeCtx(first, { signingSecret: "whsec_" }))).workflowData,
+      ).toBeUndefined();
+      const fractionalTs = {
+        ...first,
+        headers: { ...first.headers, "webhook-timestamp": `${now}.5` },
+      };
+      expect(
+        (await trigger.webhook.call(makeCtx(fractionalTs, { signingSecret: secret }))).workflowData,
       ).toBeUndefined();
       const tampered = { ...first, headers: { ...first.headers, "webhook-signature": "v1,AAAA" } };
       expect(
         (await trigger.webhook.call(makeCtx(tampered, { signingSecret: secret }))).workflowData,
       ).toBeUndefined();
+
+      // Parses from verified `rawBody`, ignoring any mismatched `getBodyData()` object.
+      // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- partial n8n IWebhookFunctions test harness.
+      const mismatchedBodyCtx = {
+        ...makeCtx(first, { signingSecret: secret, dataset: "products" }),
+        getBodyData: () => ({
+          run_epoch: 1,
+          data: {
+            type: "records.available",
+            run_id: "r_forged",
+            dataset: "products",
+            from: 999,
+            to: 999,
+            count: 1,
+            fetch_url: "http://evil.invalid/steal",
+          },
+        }),
+      } as unknown as IWebhookFunctions;
+      const verifiedFromRaw = await trigger.webhook.call(mismatchedBodyCtx);
+      expect(verifiedFromRaw.workflowData?.[0]?.[0]?.json["run_id"]).toBe("r_resume_1");
+      // Reset staticData so the rest of the lifecycle checks start fresh.
+      delete staticData["seenRecordRanges"];
+
+      // Ed25519 `v2a` (`whpk_`) verification succeeds with endpointId and fails without it.
+      const pair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+      const rawPub = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
+      const whpk = `whpk_${Buffer.from(rawPub).toString("base64")}`;
+      const endpointId = "ep_n8n_1";
+      const v2aId = "r_resume_1/hooks/products/100-105";
+      const v2aBody = JSON.stringify({
+        run_epoch: 1,
+        data: {
+          type: "records.available",
+          run_id: "r_v2a_1",
+          dataset: "products",
+          from: 100,
+          to: 105,
+          count: 6,
+          fetch_url:
+            "http://127.0.0.1:7801/v1/runs/r_v2a_1/datasets/products/records?from=100&to=105",
+        },
+      });
+      const v2aDigest = new Uint8Array(
+        await crypto.subtle.digest(
+          "SHA-256",
+          new TextEncoder().encode(`${endpointId}.${v2aId}.${now}.${v2aBody}`),
+        ),
+      );
+      const v2aSig = new Uint8Array(
+        await crypto.subtle.sign("Ed25519", pair.privateKey, v2aDigest),
+      );
+      const v2aHeaders = {
+        "webhook-id": v2aId,
+        "webhook-timestamp": String(now),
+        "webhook-signature": `v2a,${Buffer.from(v2aSig).toString("base64")}`,
+      };
+      const v2aCtx = (ep: string): IWebhookFunctions =>
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- partial n8n IWebhookFunctions test harness.
+        ({
+          getRequestObject: () => ({ rawBody: v2aBody, headers: v2aHeaders }),
+          getBodyData: () => ({}),
+          getHeaderData: () => v2aHeaders,
+          getNodeParameter: (name: string, fallbackValue?: unknown) =>
+            name === "signingSecret"
+              ? whpk
+              : name === "endpointId"
+                ? ep
+                : name === "dataset"
+                  ? "products"
+                  : fallbackValue,
+          getWorkflowStaticData: () => staticData,
+          getNode: () => TEST_NODE,
+          helpers: {
+            returnJsonArray: (items: IDataObject[]) => items.map((json) => ({ json })),
+          },
+        }) as unknown as IWebhookFunctions;
+      expect((await trigger.webhook.call(v2aCtx(""))).workflowData).toBeUndefined();
+      const v2aFired = await trigger.webhook.call(v2aCtx(endpointId));
+      expect(v2aFired.workflowData?.[0]?.[0]?.json["run_id"]).toBe("r_v2a_1");
+      delete staticData["seenRecordRanges"];
 
       // Dataset filter ignores non-matching datasets without consuming dedup state.
       expect(

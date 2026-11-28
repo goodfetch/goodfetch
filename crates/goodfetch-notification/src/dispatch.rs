@@ -12,9 +12,7 @@ use goodfetch_engine::secrets::{Purpose, RunSecrets};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::webhook_signing::{Signer, SigningKey};
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::notifications::{
-    ChannelSettings, NOTIFICATIONS_CHANNELS, NotificationEvent, WEBHOOK,
-};
+use goodfetch_protocol::notifications::{ChannelSettings, NOTIFICATIONS_CHANNELS, WEBHOOK};
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::schedule::ScheduleId;
 use goodfetch_protocol::secret_reference::SecretReference;
@@ -94,7 +92,7 @@ impl RecordsChanged {
         let event_id = deterministic_event_id(
             "rc",
             &[self.run_id.as_str(), self.ending.as_str()],
-            NotificationEvent::RECORDS_CHANGED.as_str(),
+            goodfetch_protocol::foxhound::notifications::RECORDS_CHANGED.as_str(),
         );
         let title = format!(
             "Run {} records changed against baseline {}",
@@ -125,7 +123,7 @@ impl RecordsChanged {
         }
         Some(Message {
             event_id,
-            event: NotificationEvent::RECORDS_CHANGED,
+            event: goodfetch_protocol::foxhound::notifications::RECORDS_CHANGED,
             run_id: Some(self.run_id),
             schedule_id: self.schedule_id,
             product: Product::Foxhound,
@@ -232,7 +230,7 @@ pub async fn deliver_webhook_channels(
         .iter()
         .filter(|(_, cfg)| {
             cfg.channel_type.as_deref() == Some(WEBHOOK)
-                && cfg.receives(message.event)
+                && goodfetch_protocol::foxhound::notifications::channel_receives(cfg, message.event)
                 && matches_runs(cfg.runs.as_deref(), run_tags)
         })
         .collect();
@@ -244,9 +242,11 @@ pub async fn deliver_webhook_channels(
     let mut outcomes = Vec::with_capacity(matching.len());
     for (name, cfg) in matching {
         let Some((url_ref, secret_ref, payload)) = cfg.webhook_delivery() else {
+            tracing::warn!(channel = %name, "skipping webhook Notification channel: missing url or signing secret");
             continue;
         };
         let Ok(url_parsed_ref) = SecretReference::parse(url_ref) else {
+            tracing::warn!(channel = %name, "skipping webhook Notification channel: invalid url secret reference");
             continue;
         };
         let url_placeholder = format!("{}.{name}.url", NOTIFICATIONS_CHANNELS.name);
@@ -266,6 +266,7 @@ pub async fn deliver_webhook_channels(
             continue;
         };
         let Ok(secret_parsed_ref) = SecretReference::parse(secret_ref) else {
+            tracing::warn!(channel = %name, "skipping webhook Notification channel: invalid signing secret reference");
             continue;
         };
         let secret_placeholder = format!("{}.{name}.webhook.secret", NOTIFICATIONS_CHANNELS.name);
@@ -289,6 +290,7 @@ pub async fn deliver_webhook_channels(
             continue;
         };
         let Ok(signer) = Signer::new(vec![signing_key], None) else {
+            tracing::warn!(channel = %name, "failed to build webhook channel signer");
             continue;
         };
         let Ok(channel) = Webhook::new(
@@ -299,6 +301,7 @@ pub async fn deliver_webhook_channels(
             context.endpoint.clone(),
             *context.clock,
         ) else {
+            tracing::warn!(channel = %name, "failed to construct webhook Notification channel");
             continue;
         };
         let entry = driver.deliver(&channel, message).await?;

@@ -684,6 +684,7 @@ pub struct Contribution {
     user_stores: Vec<&'static UserStoreKind>,
     attempt_stagings: Vec<Arc<dyn AttemptStaging>>,
     run_end_observers: Vec<RunEndObserver>,
+    http_records_operation: Option<&'static str>,
 }
 
 impl Contribution {
@@ -696,6 +697,7 @@ impl Contribution {
             watched_sessions: Vec::new(),
             attempt_stagings: Vec::new(),
             run_end_observers: Vec::new(),
+            http_records_operation: None,
             name,
             handlers: Vec::new(),
             run_state_tables: Vec::new(),
@@ -891,6 +893,15 @@ impl Contribution {
         self
     }
 
+    /// The same, contributing `operation` as the handler backing the HTTP
+    /// listener's `GET /v1/runs/<run>/datasets/<dataset>/records` route
+    /// (ADRs 0027 and 0087).
+    #[must_use]
+    pub fn with_http_records_operation(mut self, operation: &'static Operation) -> Self {
+        self.http_records_operation = Some(operation.name);
+        self
+    }
+
     /// The same, adding `part` to each value of a Run's progress, read from
     /// its committed state (ADR 0102).
     #[must_use]
@@ -1039,6 +1050,14 @@ impl Composition {
             .iter()
             .flat_map(|contribution| contribution.explain_parts.iter().cloned())
             .collect()
+    }
+
+    /// The operation name contributed to back the HTTP listener's Records
+    /// route, if any Product's contribution registered one.
+    pub(crate) fn http_records_operation(&self) -> Option<&'static str> {
+        self.contributions
+            .iter()
+            .find_map(|contribution| contribution.http_records_operation)
     }
 
     /// What finds the Run a call names by a page or a Session, each

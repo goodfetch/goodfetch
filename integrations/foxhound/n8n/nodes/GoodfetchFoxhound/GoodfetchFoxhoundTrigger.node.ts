@@ -217,7 +217,11 @@ export class GoodfetchFoxhoundTrigger implements INodeType {
     if (typeof req.rawBody === "string") {
       rawBody = req.rawBody;
     } else if (req.rawBody instanceof Uint8Array) {
-      rawBody = new TextDecoder().decode(req.rawBody);
+      try {
+        rawBody = new TextDecoder("utf-8", { fatal: true }).decode(req.rawBody);
+      } catch {
+        return {};
+      }
     } else {
       rawBody = JSON.stringify(body);
     }
@@ -230,7 +234,15 @@ export class GoodfetchFoxhoundTrigger implements INodeType {
       return {};
     }
 
-    const data = isRecord(body["data"]) ? body["data"] : undefined;
+    let parsedBody: unknown;
+    try {
+      parsedBody = JSON.parse(rawBody);
+    } catch {
+      return {};
+    }
+    const verifiedBody = isRecord(parsedBody) ? parsedBody : {};
+
+    const data = isRecord(verifiedBody["data"]) ? verifiedBody["data"] : undefined;
     const eventName = typeof data?.["event"] === "string" ? data["event"] : undefined;
     const selectedEvents = readStringArray(this.getNodeParameter("events", []));
     if (
@@ -254,7 +266,7 @@ export class GoodfetchFoxhoundTrigger implements INodeType {
       staticData["seenEventIds"] = seen;
     }
 
-    const items = this.helpers.returnJsonArray([body]);
+    const items = this.helpers.returnJsonArray([verifiedBody]);
     return {
       workflowData: [items],
     };

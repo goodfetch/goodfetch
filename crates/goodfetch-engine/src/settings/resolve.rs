@@ -486,35 +486,26 @@ impl Resolved {
                 yields_to: self.yields_to(key, effective),
                 inactive: Vec::new(),
             })
-            .chain(self.unapplied.iter().map(|(key, unapplied)| {
-                let inactive = if *key == "sinks" {
-                    let mut names: Vec<String> = unapplied
-                        .value
-                        .as_object()
-                        .map(|map| map.keys().cloned().collect())
-                        .unwrap_or_default();
-                    names.sort();
-                    names
-                } else {
-                    Vec::new()
-                };
-                ExplainedSetting {
-                    key: (*key).to_owned(),
-                    products: honouring(unapplied.product),
-                    applied: false,
-                    value: unapplied.value.clone(),
-                    layer: unapplied.layer,
-                    origin: None,
-                    preset: None,
-                    locked_by: None,
-                    cap: None,
-                    weakens: false,
-                    user_settable: false,
-                    fixed_for_run: keys::fixed_for_run(key),
-                    yields_to: None,
-                    inactive,
-                }
-            }))
+            .chain(
+                self.unapplied
+                    .iter()
+                    .map(|(key, unapplied)| ExplainedSetting {
+                        key: (*key).to_owned(),
+                        products: honouring(unapplied.product),
+                        applied: false,
+                        value: unapplied.value.clone(),
+                        layer: unapplied.layer,
+                        origin: None,
+                        preset: None,
+                        locked_by: None,
+                        cap: None,
+                        weakens: false,
+                        user_settable: false,
+                        fixed_for_run: keys::fixed_for_run(key),
+                        yields_to: None,
+                        inactive: Vec::new(),
+                    }),
+            )
             .filter(|setting| wanted(&setting.key))
             .collect();
         settings.sort_by(|left, right| left.key.cmp(&right.key));

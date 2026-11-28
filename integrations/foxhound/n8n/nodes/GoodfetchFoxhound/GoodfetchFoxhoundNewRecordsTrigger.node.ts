@@ -79,7 +79,15 @@ export class GoodfetchFoxhoundNewRecordsTrigger implements INodeType {
         default: "",
         required: true,
         description:
-          "Standard Webhooks `whsec_` signing secret configured on the Foxhound thin webhook Sink",
+          "Standard Webhooks `whsec_` signing secret or `whpk_` public key configured on the Foxhound thin webhook Sink",
+      },
+      {
+        displayName: "Endpoint ID",
+        name: "endpointId",
+        type: "string",
+        default: "",
+        description:
+          "Endpoint ID for verifying `whpk_` Ed25519 (`v2a`) signatures; leave empty for `whsec_` (`v1`) secrets",
       },
       {
         displayName: "Dataset Filter",
@@ -97,6 +105,7 @@ export class GoodfetchFoxhoundNewRecordsTrigger implements INodeType {
     const body = this.getBodyData();
     const headers = this.getHeaderData() as Record<string, string | string[] | undefined>;
     const secret = readStringParam(this.getNodeParameter("signingSecret", ""), "").trim();
+    const endpointId = readStringParam(this.getNodeParameter("endpointId", ""), "").trim();
 
     // Fail closed whenever no signing secret is configured.
     if (secret.length === 0) {
@@ -107,7 +116,11 @@ export class GoodfetchFoxhoundNewRecordsTrigger implements INodeType {
     if (typeof req.rawBody === "string") {
       rawBody = req.rawBody;
     } else if (req.rawBody instanceof Uint8Array) {
-      rawBody = new TextDecoder().decode(req.rawBody);
+      try {
+        rawBody = new TextDecoder("utf-8", { fatal: true }).decode(req.rawBody);
+      } catch {
+        return {};
+      }
     } else {
       rawBody = JSON.stringify(body);
     }
@@ -115,12 +128,20 @@ export class GoodfetchFoxhoundNewRecordsTrigger implements INodeType {
       rawBody,
       headers,
       secret,
+      ...(endpointId.length > 0 ? { endpoint: endpointId } : {}),
     });
     if (!valid) {
       return {};
     }
 
-    const payload = parseRecordsAvailablePayload(body);
+    let verifiedBody: unknown;
+    try {
+      verifiedBody = JSON.parse(rawBody);
+    } catch {
+      return {};
+    }
+
+    const payload = parseRecordsAvailablePayload(verifiedBody);
     if (payload === undefined) {
       return {};
     }

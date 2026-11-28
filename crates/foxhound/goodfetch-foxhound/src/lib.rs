@@ -82,6 +82,9 @@ pub use goodfetch_protocol::foxhound::export::{
 pub use goodfetch_protocol::foxhound::frontier::{
     Enqueued, EnqueuedLink, EnqueuedLinks, HttpMethod, MatchedLink, NotAddedReason,
 };
+/// Foxhound's Notification events, each a value of [`NotificationEvent`]
+/// (ADR 0095).
+pub use goodfetch_protocol::foxhound::notifications as notification_event;
 pub use goodfetch_protocol::foxhound::outcomes::{
     AttemptError, CrawlRequestOutcome, NothingCommitted, OutcomeKind, OutcomeRequest,
     OutcomesAfter, SkipReason,

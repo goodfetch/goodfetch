@@ -33,23 +33,34 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use goodfetch_collie::EngineChoice;
 use goodfetch_counted_work::Row;
-use goodfetch_dataset::{Query as DatasetQuery, read as read_dataset_records};
-use goodfetch_engine::home::Home;
+use goodfetch_engine::clock::Clock;
+use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds, Succession};
+use goodfetch_engine::endpoint::{Authorities, Exposure, Termination};
+use goodfetch_engine::entropy::Entropy;
+use goodfetch_engine::home::{Home, RunStateLocation};
+use goodfetch_engine::http_listener::HttpListenerOptions;
 use goodfetch_engine::metrics::Metrics;
-use goodfetch_engine::run_state::{RunState, RunStateOptions};
-use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+use goodfetch_engine::ops::Ops;
+use goodfetch_engine::politeness::PolitenessOptions;
+use goodfetch_engine::run_state::RunStateOptions;
+use goodfetch_engine::secrets::Keychain;
+use goodfetch_engine::tasks::BlockingPolicy;
+use goodfetch_engine::transport::{self, Network};
 use goodfetch_engine::webhook_signing::{
     ID_HEADER, Received, SIGNATURE_HEADER, TIMESTAMP_HEADER, Verifier, VerifyingKey,
 };
+use goodfetch_engine::{Channel, Dependencies, Engine, Identity};
 use goodfetch_foxhound::settings::{self, Settings, crawl, egress, fetch, network};
 use goodfetch_foxhound::{
     ConnectOptions, Crawl, CrawlContext, DatasetDeclaration, Foxhound, Seed, SinkSettings,
     SinkType, SinkWebhook, WebhookPayload,
 };
 use goodfetch_protocol::catalog::{PROTOCOL_VERSION, Product};
-use goodfetch_protocol::connection::Surface;
-use goodfetch_protocol::home::{DaemonFile, RUN_FILE};
+use goodfetch_protocol::connection::{ProductVersion, Surface};
+use goodfetch_protocol::daemon::DaemonEndpoint;
+use goodfetch_protocol::home::DaemonFile;
 use goodfetch_protocol::result_document::ResultDocument;
+use goodfetch_protocol::run::{Lifecycle, RunId, StartedAs};
 use goodfetch_test_client::{DaemonClient, Hello, HomeLayout};
 use goodfetch_test_support::{
     AuditUnreadable, Canaries, Endpoint, EndpointRunner, JourneyRun, Listener, ListenerKind,
@@ -61,7 +72,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use url::Url;
 
 const FOXHOUND: &str = env!("CARGO_BIN_EXE_goodfetch-foxhound");
@@ -177,12 +188,15 @@ fn raw_http_get(address: SocketAddr, target: &str, headers: &[(&str, &str)]) -> 
 async fn start_webhook_receiver() -> (
     SocketAddr,
     Arc<Mutex<Vec<CapturedHttp>>>,
+    Arc<Notify>,
     oneshot::Sender<()>,
 ) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let received: Arc<Mutex<Vec<CapturedHttp>>> = Arc::default();
     let captured = Arc::clone(&received);
+    let delivered = Arc::new(Notify::new());
+    let delivered_tx = Arc::clone(&delivered);
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
     tokio::spawn(async move {
         loop {
@@ -191,6 +205,7 @@ async fn start_webhook_receiver() -> (
                 accepted = listener.accept() => {
                     let Ok((mut stream, _)) = accepted else { break };
                     let captured = Arc::clone(&captured);
+                    let delivered = Arc::clone(&delivered_tx);
                     tokio::spawn(async move {
                         let mut buf = Vec::new();
                         let mut tmp = [0u8; 4096];
@@ -222,6 +237,7 @@ async fn start_webhook_receiver() -> (
                         }
                         let body = buf[header_end..buf.len().min(header_end + content_len)].to_vec();
                         captured.lock().unwrap().push(CapturedHttp { headers, body });
+                        delivered.notify_waiters();
 
                         let response = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
                         let _ = stream.write_all(response.as_bytes()).await;
@@ -230,7 +246,7 @@ async fn start_webhook_receiver() -> (
             }
         }
     });
-    (addr, received, stop_tx)
+    (addr, received, delivered, stop_tx)
 }
 
 async fn start_page_server() -> (SocketAddr, oneshot::Sender<()>) {
@@ -440,14 +456,132 @@ fn provision_ops_token(env: &TestEnv, canaries: &mut Canaries) -> String {
     token
 }
 
+async fn run_resumed_thin_crawl(
+    env: &TestEnv,
+    page_addr: SocketAddr,
+    thin_sink: (&str, &str),
+    extra_env: &[(&str, String)],
+    webhook_hits: &Arc<Mutex<Vec<CapturedHttp>>>,
+    webhook_delivered: &Arc<Notify>,
+) -> String {
+    let run_id = RunId::parse("j055-thin-resume").unwrap();
+    let first_url = format!("http://site.test:{}/catalog", page_addr.port());
+    let hold_url = format!("http://site.test:{}/hold", page_addr.port());
+
+    // 1. Start the Crawl Run, commit 3 Records, wait for the Daemon's real
+    //    thin-webhook delivery on epoch 1, then stop cleanly.
+    let opts = foxhound_daemon_options(env, extra_env, crawl_settings("products", Some(thin_sink)));
+    let hits_for_first = Arc::clone(webhook_hits);
+    let delivered_for_first = Arc::clone(webhook_delivered);
+    let ready_to_stop = Arc::new(Notify::new());
+    let ready_tx = Arc::clone(&ready_to_stop);
+    let hold_url_first = hold_url.clone();
+    let first_url_start = first_url.clone();
+    let run_id_first = run_id.clone();
+    Foxhound::scope(opts, async |foxhound| {
+        let mut crawl_def = Crawl::new();
+        let catalog = crawl_def.label::<()>("catalog").unwrap();
+        let hold = crawl_def.label::<()>("hold").unwrap();
+        let hold_h = hold.clone();
+        let products = crawl_def
+            .dataset(DatasetDeclaration::<ProductRecord>::new("products"))
+            .unwrap();
+        let products_h = products.clone();
+        crawl_def
+            .handle(&catalog, move |ctx: CrawlContext<()>| {
+                let products = products_h.clone();
+                let hold_label = hold_h.clone();
+                let next_url = hold_url_first.clone();
+                async move {
+                    for index in 1..=3 {
+                        ctx.push(
+                            &products,
+                            &ProductRecord {
+                                sku: format!("SKU-{index}"),
+                                title: format!("{SENSITIVE_MARKER}-{index}"),
+                            },
+                        )
+                        .await?;
+                    }
+                    ctx.enqueue(next_url, &hold_label, ()).await?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+        crawl_def
+            .handle(&hold, move |_ctx: CrawlContext<()>| {
+                let hits = Arc::clone(&hits_for_first);
+                let delivered = Arc::clone(&delivered_for_first);
+                let ready = Arc::clone(&ready_tx);
+                async move {
+                    while hits.lock().unwrap().is_empty() {
+                        delivered.notified().await;
+                    }
+                    ready.notify_one();
+                    std::future::pending::<()>().await;
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        let crawl_run = foxhound
+            .start_crawl(&crawl_def, [Seed::new(&first_url_start, &catalog, ())])
+            .run_id(&run_id_first)
+            .await?;
+        assert_eq!(crawl_run.started_as(), StartedAs::New);
+        tokio::select! {
+            served = crawl_def.serve(&crawl_run) => panic!("crawl ended before stop: {served:?}"),
+            () = ready_to_stop.notified() => {}
+        }
+        let stopped = crawl_run.stop().await?.into_inner();
+        assert_eq!(stopped.report.lifecycle, Lifecycle::Stopped);
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    // 2. Resume the same Crawl Run on the Daemon: `WebhookSink` is AtLeastOnce,
+    //    so resuming re-delivers the committed range on `run_epoch == 2`.
+    let opts2 =
+        foxhound_daemon_options(env, extra_env, crawl_settings("products", Some(thin_sink)));
+    let run_id_second = run_id.clone();
+    Foxhound::scope(opts2, async |foxhound| {
+        let mut crawl_def = Crawl::new();
+        let catalog = crawl_def.label::<()>("catalog").unwrap();
+        let hold = crawl_def.label::<()>("hold").unwrap();
+        let _products = crawl_def
+            .dataset(DatasetDeclaration::<ProductRecord>::new("products"))
+            .unwrap();
+        crawl_def
+            .handle(&catalog, |_ctx: CrawlContext<()>| async { Ok(()) })
+            .unwrap();
+        crawl_def
+            .handle(&hold, |_ctx: CrawlContext<()>| async { Ok(()) })
+            .unwrap();
+
+        let resumed = foxhound
+            .start_crawl(&crawl_def, [Seed::new(&first_url, &catalog, ())])
+            .run_id(&run_id_second)
+            .await?;
+        assert_eq!(resumed.started_as(), StartedAs::Resumed);
+        let report = crawl_def.serve(&resumed).await?;
+        assert_eq!(report.report.lifecycle, Lifecycle::Finished);
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    run_id.as_str().to_owned()
+}
+
 fn verify_thin_delivery(
     hits: &[CapturedHttp],
 ) -> (BTreeMap<String, String>, Vec<u8>, Value, usize) {
     assert!(
-        !hits.is_empty(),
-        "expected at least one thin-webhook delivery"
+        hits.len() >= 2,
+        "expected at least two real thin-webhook deliveries across stop + resume, got {}",
+        hits.len()
     );
-    let first = &hits[0];
     let key = VerifyingKey::from_secret(&SecretString::from(WEBHOOK_SECRET.to_owned())).unwrap();
     let verifier = Verifier::new(vec![key], None).unwrap();
     let now_secs = i64::try_from(
@@ -457,23 +591,26 @@ fn verify_thin_delivery(
             .as_secs(),
     )
     .unwrap();
-    let checked = verifier
-        .verify(
-            &Received {
-                id: first.headers.get(ID_HEADER).map(String::as_str),
-                timestamp: first.headers.get(TIMESTAMP_HEADER).map(String::as_str),
-                signature: first.headers.get(SIGNATURE_HEADER).map(String::as_str),
-                body: &first.body,
-            },
-            now_secs,
-        )
-        .expect("thin webhook Standard Webhooks signature verifies");
 
-    let payload = checked.data;
     let mut seen_ranges = BTreeSet::new();
+    let mut epochs = BTreeSet::new();
     let mut fired = 0usize;
-    let replay_same_range = payload.clone();
-    for delivery in [&payload, &replay_same_range] {
+    let mut first_payload = None;
+
+    for hit in hits {
+        let checked = verifier
+            .verify(
+                &Received {
+                    id: hit.headers.get(ID_HEADER).map(String::as_str),
+                    timestamp: hit.headers.get(TIMESTAMP_HEADER).map(String::as_str),
+                    signature: hit.headers.get(SIGNATURE_HEADER).map(String::as_str),
+                    body: &hit.body,
+                },
+                now_secs,
+            )
+            .expect("thin webhook Standard Webhooks signature verifies");
+        epochs.insert(checked.run_epoch);
+        let delivery = checked.data;
         let dedup_key = (
             delivery["run_id"].as_str().unwrap().to_owned(),
             delivery["dataset"].as_str().unwrap().to_owned(),
@@ -482,8 +619,122 @@ fn verify_thin_delivery(
         if seen_ranges.insert(dedup_key) {
             fired += 1;
         }
+        if first_payload.is_none() {
+            first_payload = Some(delivery);
+        }
     }
-    (first.headers.clone(), first.body.clone(), payload, fired)
+
+    assert!(
+        epochs.len() >= 2,
+        "expected distinct run_epoch values across stop + resume deliveries, got {epochs:?}"
+    );
+    let first = &hits[0];
+    (
+        first.headers.clone(),
+        first.body.clone(),
+        first_payload.expect("at least one verified payload"),
+        fired,
+    )
+}
+
+struct InProcessPick;
+
+impl Succession for InProcessPick {
+    fn is_pick(&self) -> bool {
+        true
+    }
+
+    fn begin_handover(&self) -> Box<dyn Send> {
+        Box::new(())
+    }
+}
+
+fn measure_http_records_writer_reads(
+    env: &TestEnv,
+    rt: &tokio::runtime::Runtime,
+    big_run_id: &str,
+) -> u64 {
+    let metrics = Metrics::none();
+    let work = metrics.counted_work().clone();
+    let engine = Engine::new(
+        Identity {
+            product: Product::Foxhound,
+            product_version: ProductVersion::parse(VERSION).expect("valid package version"),
+            channel: Channel::CratesIo,
+        },
+        &goodfetch_foxhound::composition(),
+    )
+    .unwrap()
+    .with_metrics(metrics);
+    let token = "j055-f2-in-process-token";
+    let path = format!("/v1/runs/{big_run_id}/datasets/bulk/records?from=1&to=1000");
+
+    rt.block_on(async {
+        let (in_mem, _dialer) = transport::in_memory();
+        let (sock_listener, _) = Network::InMemory(in_mem)
+            .listen(Path::new("j055-f2.sock"))
+            .unwrap();
+        let (http_listener, http_endpoint) = Network::Os
+            .listen_at(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let DaemonEndpoint::Tcp(http_addr) = http_endpoint else {
+            panic!("expected TCP HTTP listener");
+        };
+        let options = DaemonOptions {
+            token: token.to_owned(),
+            endpoint: DaemonEndpoint::Tcp(http_addr),
+            pid: std::process::id(),
+            idle_timeout: Duration::from_millis(50),
+            keep_alive: false,
+            holds: Holds::new(),
+            succession: Arc::new(InProcessPick),
+            drain: Drain {
+                asked: None,
+                grace: Duration::from_secs(1),
+            },
+            install: None,
+            ops: Ops::default(),
+            websocket: None,
+            accounts: None,
+            live_view: None,
+            http_listener: Some(HttpListenerOptions {
+                listener: http_listener,
+                bound: http_addr,
+                token: SecretString::from(token.to_owned()),
+                exposure: Exposure {
+                    authorities: Authorities::loopback(http_addr),
+                    termination: Termination::Plain,
+                },
+            }),
+        };
+        let dependencies = Dependencies {
+            home: Home::new(env.home().to_path_buf()),
+            clock: Clock::system(),
+            entropy: Entropy::seeded(55),
+            blocking: BlockingPolicy::Inline,
+            run_state_location: RunStateLocation::PerMajor,
+            run_state: RunStateOptions::default(),
+            politeness: PolitenessOptions::default(),
+            environment: env.env_os(),
+            keychain: Keychain::absent(),
+        };
+        let daemon_task = tokio::spawn(async move {
+            engine
+                .run_daemon(sock_listener, dependencies, options)
+                .await
+        });
+        let auth = format!("Bearer {token}");
+        let (status, body) = tokio::task::spawn_blocking(move || {
+            raw_http_get(http_addr, &path, &[("Authorization", &auth)])
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, 200, "in-process HTTP Records route failed: {body}");
+        assert_eq!(body["records"].as_array().unwrap().len(), 1_000);
+        let _ = daemon_task.await.unwrap();
+    });
+    work.read(Row::WriterReads)
 }
 
 fn fetch_and_page_records(
@@ -517,51 +768,8 @@ fn fetch_and_page_records(
     let (status_2, page_2) = raw_http_get(address, &second_path, &[("Authorization", &auth)]);
     assert_eq!(status_2, 200, "second page failed: {page_2}");
 
-    let run_file = HomeLayout::of(env.home())
-        .runs()
-        .join(&big_run_id)
-        .join(RUN_FILE);
-    let metrics = Metrics::none();
-    let work = metrics.counted_work().clone();
-    rt.block_on(async {
-        let owner = TaskOwner::root(BlockingPolicy::Inline);
-        let state = RunState::open(
-            run_file,
-            &RunStateOptions {
-                work: work.clone(),
-                ..RunStateOptions::default()
-            },
-            vec![goodfetch_dataset::TABLES],
-            1,
-            &owner,
-        )
-        .await
-        .unwrap();
-        let batch = state
-            .read(|conn| {
-                read_dataset_records(
-                    conn,
-                    DatasetQuery {
-                        dataset: "bulk",
-                        after: 0,
-                        through: Some(1_000),
-                        wall: None,
-                    },
-                    1_000,
-                )
-            })
-            .await
-            .unwrap();
-        assert_eq!(batch.len(), 1_000);
-        drop(state);
-        owner.stop().await;
-    });
-    (
-        fetched_products,
-        page_1,
-        page_2,
-        work.read(Row::WriterReads),
-    )
+    let writer_reads = measure_http_records_writer_reads(env, rt, &big_run_id);
+    (fetched_products, page_1, page_2, writer_reads)
 }
 
 fn exercise_refusals_and_tls_endpoint_table(
@@ -783,6 +991,7 @@ fn start_daemon_and_commit_thin_crawl(
     webhook_url: &str,
     page_addr: SocketAddr,
     webhook_hits: &Arc<Mutex<Vec<CapturedHttp>>>,
+    webhook_delivered: &Arc<Notify>,
     obs: &mut J055Observed,
 ) {
     json_of(
@@ -800,16 +1009,16 @@ fn start_daemon_and_commit_thin_crawl(
         ("J055_WEBHOOK_URL", webhook_url.to_owned()),
         ("J055_WEBHOOK_SECRET", WEBHOOK_SECRET.to_owned()),
     ];
-    obs.thin_run_id = rt.block_on(run_commit_crawl(
+    obs.thin_run_id = rt.block_on(run_resumed_thin_crawl(
         env,
         page_addr,
-        "products",
-        3,
-        Some(("J055_WEBHOOK_URL", "J055_WEBHOOK_SECRET")),
+        ("J055_WEBHOOK_URL", "J055_WEBHOOK_SECRET"),
         &extra_env,
+        webhook_hits,
+        webhook_delivered,
     ));
     let deadline = Instant::now() + Duration::from_secs(15);
-    while webhook_hits.lock().unwrap().is_empty() && Instant::now() < deadline {
+    while webhook_hits.lock().unwrap().len() < 2 && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -826,7 +1035,8 @@ fn sdk_rust() {
     .expect("J-055's sdk-rust variant starts");
 
     let rt = real_time_runtime();
-    let (webhook_addr, webhook_hits, stop_webhook) = rt.block_on(start_webhook_receiver());
+    let (webhook_addr, webhook_hits, webhook_delivered, stop_webhook) =
+        rt.block_on(start_webhook_receiver());
     let (page_addr, stop_page) = rt.block_on(start_page_server());
     let webhook_url = format!("http://{webhook_addr}/flow-hook");
     let mut obs = J055Observed {
@@ -851,6 +1061,7 @@ fn sdk_rust() {
                 &webhook_url,
                 page_addr,
                 &webhook_hits,
+                &webhook_delivered,
                 &mut obs,
             );
         },

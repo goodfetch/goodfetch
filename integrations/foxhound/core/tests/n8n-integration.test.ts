@@ -23,10 +23,17 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   GoodfetchFoxhound,
+  GoodfetchFoxhoundNewRecordsTrigger,
   GoodfetchFoxhoundTrigger,
   readFoxhoundErrorMetadata,
 } from "@goodfetch/n8n-nodes-foxhound";
-import { judgeTask, runN8nWorkflow, test, toolPath } from "@goodfetch/test-support";
+import {
+  judgeTask,
+  runN8nWorkflow,
+  test,
+  toolPath,
+  type ProvingGroundDescription,
+} from "@goodfetch/test-support";
 import { CATALOG_TASK, extractRecordValues, runCatalogCrawlOnDaemon } from "./crawl-fixture.ts";
 import {
   NodeOperationError,
@@ -193,41 +200,74 @@ function buildFoxhoundWorkflow(options: {
   readonly credentialId: string;
   readonly parameters: Record<string, unknown>;
   readonly continueOnFail?: boolean | undefined;
+  readonly logMarker?: string | undefined;
 }): Record<string, unknown> {
+  const nodes: Record<string, unknown>[] = [
+    {
+      id: "1",
+      name: "Start",
+      type: "n8n-nodes-base.manualTrigger",
+      typeVersion: 1,
+      position: [0, 0],
+      parameters: {},
+    },
+    {
+      id: "2",
+      name: "Foxhound",
+      type: "CUSTOM.goodfetchFoxhound",
+      typeVersion: 1,
+      position: [240, 0],
+      continueOnFail: options.continueOnFail === true,
+      parameters: options.parameters,
+      credentials: {
+        goodfetchFoxhoundApi: {
+          id: options.credentialId,
+          name: "Goodfetch Foxhound Test API",
+        },
+      },
+    },
+  ];
+  const connections: Record<string, unknown> = {
+    Start: { main: [[{ node: "Foxhound", type: "main", index: 0 }]] },
+  };
+  if (options.logMarker !== undefined) {
+    nodes.push({
+      id: "3",
+      name: "Emit",
+      type: "n8n-nodes-base.code",
+      typeVersion: 2,
+      position: [480, 0],
+      parameters: {
+        jsCode: `console.log(${JSON.stringify(options.logMarker)} + JSON.stringify($input.first().json)); return $input.all();`,
+      },
+    });
+    connections["Foxhound"] = { main: [[{ node: "Emit", type: "main", index: 0 }]] };
+  }
   return {
     id: options.id,
     name: `Goodfetch Foxhound ${options.id}`,
-    nodes: [
-      {
-        id: "1",
-        name: "Start",
-        type: "n8n-nodes-base.manualTrigger",
-        typeVersion: 1,
-        position: [0, 0],
-        parameters: {},
-      },
-      {
-        id: "2",
-        name: "Foxhound",
-        type: "CUSTOM.goodfetchFoxhound",
-        typeVersion: 1,
-        position: [240, 0],
-        continueOnFail: options.continueOnFail === true,
-        parameters: options.parameters,
-        credentials: {
-          goodfetchFoxhoundApi: {
-            id: options.credentialId,
-            name: "Goodfetch Foxhound Test API",
-          },
-        },
-      },
-    ],
-    connections: {
-      Start: { main: [[{ node: "Foxhound", type: "main", index: 0 }]] },
-    },
+    nodes,
+    connections,
     active: false,
     settings: {},
   };
+}
+
+function parseMarkedJson(stdout: string, marker: string): Record<string, unknown> {
+  for (const line of stdout.split("\n")) {
+    const idx = line.indexOf(marker);
+    if (idx !== -1) {
+      const parsed: unknown = JSON.parse(line.slice(idx + marker.length));
+      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+        const out: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(parsed)) {
+          out[k] = v;
+        }
+        return out;
+      }
+    }
+  }
+  throw new Error(`marker ${marker} not found in n8n stdout:\n${stdout}`);
 }
 
 async function callDaemonJsonRpc(
@@ -529,6 +569,64 @@ describe.skipIf(process.platform !== "linux")(
           await receiver.close();
         }
 
+        // 2b. Real Daemon thin-webhook Sink delivery -> GoodfetchFoxhoundNewRecordsTrigger.
+        const THIN_SECRET = "whsec_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        const thinReceiver = await startWebhookReceiver();
+        const newRecordsTrigger = new GoodfetchFoxhoundNewRecordsTrigger();
+        const newRecordsStaticData: IDataObject = {};
+        try {
+          const thinCrawlRunId = await runCatalogCrawlOnDaemon({
+            daemon,
+            provingGround,
+            runId: "n8n-thin-webhook-crawl",
+            thinWebhook: { url: thinReceiver.url, secret: THIN_SECRET },
+          });
+          const delivered = await thinReceiver.nextDelivery();
+          // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- partial n8n IWebhookFunctions test harness.
+          const newRecordsCtx = {
+            getRequestObject: () => ({
+              rawBody: delivered.rawBody,
+              body: delivered.body,
+              headers: delivered.headers,
+            }),
+            getBodyData: () => delivered.body,
+            getHeaderData: () => delivered.headers,
+            getNodeParameter: (name: string, fallbackValue?: unknown) =>
+              name === "signingSecret"
+                ? THIN_SECRET
+                : name === "dataset"
+                  ? "products"
+                  : fallbackValue,
+            getWorkflowStaticData: () => newRecordsStaticData,
+            getNode: () => TEST_NODE,
+            helpers: {
+              httpRequest: async () => ({}),
+              returnJsonArray: (items: IDataObject[]) => items.map((json) => ({ json })),
+            },
+          } as unknown as IWebhookFunctions;
+
+          const firstNewRecords = await newRecordsTrigger.webhook.call(newRecordsCtx);
+          expect(firstNewRecords.workflowData?.[0]?.length).toBe(1);
+          const firedPayload = firstNewRecords.workflowData?.[0]?.[0]?.json;
+          expect(firedPayload?.["type"]).toBe("records.available");
+          expect(firedPayload?.["run_id"]).toBe(thinCrawlRunId);
+          expect(firedPayload?.["dataset"]).toBe("products");
+          const fetchUrl = firedPayload?.["fetch_url"];
+          if (typeof fetchUrl !== "string" || !fetchUrl.includes("/records?")) {
+            throw new Error(`expected fetch_url with /records?, got ${JSON.stringify(fetchUrl)}`);
+          }
+          const fetchResp = await fetch(fetchUrl, {
+            headers: { Authorization: `Bearer ${httpToken}` },
+          });
+          expect(fetchResp.status).toBe(200);
+
+          // Duplicate suppression on replay of the exact same `(run_id, dataset, from)`.
+          const replayNewRecords = await newRecordsTrigger.webhook.call(newRecordsCtx);
+          expect(replayNewRecords.workflowData).toBeUndefined();
+        } finally {
+          await thinReceiver.close();
+        }
+
         // 3. P13: Scripted engine (`--mode http`) delivers `model_unavailable` -> NodeOperationError.
         const scriptedBin = toolPath(testEnv.tools, "scripted_engine");
         const scriptPath = join(testEnv.folder, "n8n-scripted-http.json");
@@ -586,7 +684,7 @@ describe.skipIf(process.platform !== "linux")(
         }
 
         // 4. When Docker/Podman is available, run the built `dist/` node inside the pinned n8n image.
-        await runPinnedN8nContainerChecks(daemonHttp, httpToken, runId);
+        await runPinnedN8nContainerChecks(daemonHttp, httpToken, runId, crawlRunId, provingGround);
       },
     );
   },
@@ -596,6 +694,8 @@ async function runPinnedN8nContainerChecks(
   daemonHttp: string,
   httpToken: string,
   runId: string,
+  crawlRunId: string,
+  provingGround: ProvingGroundDescription,
 ): Promise<void> {
   if (!hasContainerEngine()) {
     return;
@@ -644,4 +744,70 @@ async function runPinnedN8nContainerChecks(
   expect(recipeRes.exitCode).toBe(0);
   expect(recipeRes.stdout).toContain("run_target_unbuilt");
   expect(recipeRes.stdout).toContain("Fix:");
+
+  const startCrawlRes = await runN8nWorkflow({
+    workflowId: "gf-n8n-start-crawl",
+    daemonHttp,
+    customExtensionsDir: DIST_DIR,
+    credentials: [credOk],
+    workflow: buildFoxhoundWorkflow({
+      id: "gf-n8n-start-crawl",
+      credentialId: "cred-ok",
+      continueOnFail: true,
+      parameters: { operation: "startCrawl", recipe: "nonexistent-crawl-recipe" },
+    }),
+  });
+  expect(startCrawlRes.exitCode).toBe(0);
+  expect(startCrawlRes.stdout).toContain("run_target_unbuilt");
+  expect(startCrawlRes.stdout).toContain("Fix:");
+
+  const getRecordsRes = await runN8nWorkflow({
+    workflowId: "gf-n8n-get-records",
+    daemonHttp,
+    customExtensionsDir: DIST_DIR,
+    credentials: [credOk],
+    workflow: buildFoxhoundWorkflow({
+      id: "gf-n8n-get-records",
+      credentialId: "cred-ok",
+      parameters: {
+        operation: "getRecords",
+        runId: crawlRunId,
+        dataset: "products",
+        from: 1,
+        to: 100,
+      },
+      logMarker: "GF_N8N_RECORDS:",
+    }),
+  });
+  expect(getRecordsRes.exitCode).toBe(0);
+  const n8nRecordsOut = parseMarkedJson(getRecordsRes.stdout, "GF_N8N_RECORDS:");
+  const n8nRawRecords = Array.isArray(n8nRecordsOut["records"]) ? n8nRecordsOut["records"] : [];
+  expect(n8nRawRecords.length).toBe(100);
+  const n8nJudged = await judgeTask(provingGround, {
+    task: CATALOG_TASK,
+    records: extractRecordValues(n8nRawRecords),
+  });
+  expect(n8nJudged.outcome).toBe("verified");
+
+  const exportRes = await runN8nWorkflow({
+    workflowId: "gf-n8n-export-dataset",
+    daemonHttp,
+    customExtensionsDir: DIST_DIR,
+    credentials: [credOk],
+    workflow: buildFoxhoundWorkflow({
+      id: "gf-n8n-export-dataset",
+      credentialId: "cred-ok",
+      parameters: {
+        operation: "exportDataset",
+        runId: crawlRunId,
+        dataset: "products",
+        format: "jsonl",
+      },
+      logMarker: "GF_N8N_EXPORT:",
+    }),
+  });
+  expect(exportRes.exitCode).toBe(0);
+  const n8nExportOut = parseMarkedJson(exportRes.stdout, "GF_N8N_EXPORT:");
+  expect(n8nExportOut["format"]).toBe("jsonl");
+  expect(n8nExportOut["records"]).toBe(100);
 }

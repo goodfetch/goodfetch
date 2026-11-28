@@ -532,3 +532,171 @@ fn inherited_sink_with_no_matching_dataset_is_inactive_in_explain_settings_and_r
         Connection::close(&foxhound).await.unwrap();
     });
 }
+
+/// Resuming a Crawl Run keeps inherited Sinks that named only undeclared
+/// Datasets `inactive`: the resumed start does not probe them, preserves
+/// `explain_settings().inactive`, and reports `SinkStatus::Inactive` at end
+/// (ADR 0103).
+///
+/// Covers: story:11-1065, setting:sinks
+#[test]
+fn resumed_crawl_keeps_inherited_inactive_sink_inactive() {
+    let env = TestEnv::new();
+    let site = ProvingGround::start(&env, SEED).unwrap();
+    let first_url = site.url("shop.test", "/book");
+    let second_url = site.url("shop.test", "/empty");
+    let run_id = goodfetch_protocol::run::RunId::parse("sink-inactive-resume").unwrap();
+
+    let mut inherited_sinks = BTreeMap::new();
+    inherited_sinks.insert(
+        "other_crawl".to_owned(),
+        base_sink(
+            SinkType::Sqlite,
+            vec!["unrelated".to_owned()],
+            "env:OTHER_CRAWL_DB",
+        ),
+    );
+    let make_opts = || {
+        options(&env).settings(
+            site_settings(&site)
+                .set(politeness::domain::CONCURRENCY, 4)
+                .set(politeness::domain::DELAY, Duration::ZERO)
+                .set(settings::SINKS, inherited_sinks.clone())
+                .set(
+                    crawl::MIN_SINK_GUARANTEE,
+                    Some(crawl::MinSinkGuarantee::Fenced),
+                ),
+        )
+    };
+
+    real_time_runtime().block_on(async {
+        // 1. Start fresh with inherited inactive Sink (pointing to an unset env
+        //    var — probing it would fail `crawl.min_sink_guarantee`!). Stop
+        //    cleanly after page 1 enqueues page 2.
+        let foxhound = Foxhound::connect(make_opts()).await.unwrap();
+        let in_flight = Arc::new(Notify::new());
+        let in_flight_tx = Arc::clone(&in_flight);
+        let second_for_first = second_url.clone();
+
+        let mut crawl = Crawl::new();
+        let first = crawl.label::<()>("first").unwrap();
+        let second = crawl.label::<()>("second").unwrap();
+        let second_handle = second.clone();
+        let products = crawl
+            .dataset(DatasetDeclaration::<Product>::new("products"))
+            .unwrap();
+        let products_h = products.clone();
+        crawl
+            .handle(&first, move |ctx: CrawlContext<()>| {
+                let products = products_h.clone();
+                let second_label = second_handle.clone();
+                let next_url = second_for_first.clone();
+                async move {
+                    ctx.push(
+                        &products,
+                        &Product {
+                            sku: "R-1".to_owned(),
+                            title: "Before Stop".to_owned(),
+                            note: None,
+                        },
+                    )
+                    .await?;
+                    ctx.enqueue(next_url, &second_label, ()).await?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+        crawl
+            .handle(&second, move |_ctx: CrawlContext<()>| {
+                let notify = Arc::clone(&in_flight_tx);
+                async move {
+                    notify.notify_one();
+                    std::future::pending::<()>().await;
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        let run = foxhound
+            .start_crawl(&crawl, [Seed::new(&first_url, &first, ())])
+            .run_id(&run_id)
+            .await
+            .unwrap();
+        tokio::select! {
+            served = crawl.serve(&run) => panic!("crawl ended unexpectedly: {served:?}"),
+            () = in_flight.notified() => {}
+        }
+        let stopped = run.stop().await.unwrap().into_inner();
+        assert_eq!(stopped.report.lifecycle, Lifecycle::Stopped);
+        Connection::close(&foxhound).await.unwrap();
+
+        // 2. Resume under the same Run ID with the same inherited Sink:
+        //    must stay inactive (not probed against `min_sink_guarantee`),
+        //    show in `explain_settings().inactive`, and end `SinkStatus::Inactive`.
+        let foxhound = Foxhound::connect(make_opts()).await.unwrap();
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let entered_tx = Arc::clone(&entered);
+        let release_rx = Arc::clone(&release);
+
+        let mut crawl2 = Crawl::new();
+        let first2 = crawl2.label::<()>("first").unwrap();
+        let second2 = crawl2.label::<()>("second").unwrap();
+        let _products2 = crawl2
+            .dataset(DatasetDeclaration::<Product>::new("products"))
+            .unwrap();
+        crawl2
+            .handle(&first2, |_ctx: CrawlContext<()>| async { Ok(()) })
+            .unwrap();
+        crawl2
+            .handle(&second2, move |_ctx: CrawlContext<()>| {
+                let entered = Arc::clone(&entered_tx);
+                let release = Arc::clone(&release_rx);
+                async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    Ok(())
+                }
+            })
+            .unwrap();
+
+        let resumed = foxhound
+            .start_crawl(&crawl2, [Seed::new(&first_url, &first2, ())])
+            .run_id(&run_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            resumed.started_as(),
+            goodfetch_protocol::run::StartedAs::Resumed
+        );
+        let resumed_handle = resumed.run().clone();
+        let serve = tokio::spawn(async move { crawl2.serve(&resumed).await });
+
+        entered.notified().await;
+        let explained = resumed_handle.explain_settings().await.unwrap();
+        let sinks_entry = explained
+            .settings
+            .iter()
+            .find(|entry| entry.key == "sinks")
+            .expect("sinks in resumed explain_settings");
+        assert_eq!(sinks_entry.inactive, vec!["other_crawl".to_owned()]);
+
+        release.notify_one();
+        let report = serve.await.unwrap().unwrap();
+        assert_eq!(report.report.lifecycle, Lifecycle::Finished);
+        let inactive_report = report
+            .sinks
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|entry| entry.name == "other_crawl")
+            .expect("other_crawl in resumed report.sinks");
+        assert_eq!(inactive_report.status, SinkStatus::Inactive);
+        assert_eq!(
+            inactive_report.undeclared_datasets,
+            vec!["unrelated".to_owned()]
+        );
+
+        Connection::close(&foxhound).await.unwrap();
+    });
+}

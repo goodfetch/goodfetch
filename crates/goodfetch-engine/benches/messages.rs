@@ -526,7 +526,8 @@ fn composition(plant: Option<Plant>) -> Composition {
         .with_handler(Handler::new(&ROUTE_FULFILL, fulfill))
         .with_handler(Handler::new(&PLUGIN_CALL, plugin_call))
         .with_handler(Handler::new(&PLUGIN_STORE_BODY, store_body))
-        .with_handler(Handler::new(&STAND_IN_RUN_RECORDS, stand_in_run_records).streaming());
+        .with_handler(Handler::new(&STAND_IN_RUN_RECORDS, stand_in_run_records).streaming())
+        .with_http_records_operation(&STAND_IN_RUN_RECORDS);
     let engine = goodfetch_engine::contribution();
     match plant {
         None => Composition::default().with(engine).with(stand_ins),

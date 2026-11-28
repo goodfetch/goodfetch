@@ -519,6 +519,60 @@ describe.skipIf(process.platform !== "linux")(
           await receiver.close();
         }
 
+        // 4b. Real Daemon thin-webhook Sink delivery -> compiled `new-records` trigger.
+        const THIN_SECRET = "whsec_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        const thinReceiver = await startWebhookReceiver();
+        const thinStore = createMemoryStore();
+        try {
+          const thinCrawlRunId = await runCatalogCrawlOnDaemon({
+            daemon,
+            provingGround,
+            runId: "ap-thin-webhook-crawl",
+            thinWebhook: { url: thinReceiver.url, secret: THIN_SECRET },
+          });
+          const delivered = await thinReceiver.nextDelivery();
+          const newRecordsRunCtx: TestOrRunHookContext<
+            typeof goodfetchFoxhoundAuth,
+            typeof compiled.newRecordsTrigger.props,
+            TriggerStrategy.WEBHOOK
+          > = {
+            ...createMockActionContext({
+              propsValue: { signingSecret: THIN_SECRET, dataset: "products" },
+            }),
+            auth,
+            propsValue: { signingSecret: THIN_SECRET, dataset: "products" },
+            store: thinStore,
+            webhookUrl: thinReceiver.url,
+            payload: {
+              body: delivered.body,
+              rawBody: delivered.rawBody,
+              headers: normalizeStringHeaders(delivered.headers),
+              queryParams: {},
+            },
+          };
+
+          const firstThinFire = await compiled.newRecordsTrigger.run(newRecordsRunCtx);
+          expect(firstThinFire.length).toBe(1);
+          const firedPayload = expectRecord(firstThinFire[0], "new-records output");
+          expect(firedPayload["type"]).toBe("records.available");
+          expect(firedPayload["run_id"]).toBe(thinCrawlRunId);
+          expect(firedPayload["dataset"]).toBe("products");
+          const fetchUrl = firedPayload["fetch_url"];
+          if (typeof fetchUrl !== "string" || !fetchUrl.includes("/records?")) {
+            throw new Error(`expected fetch_url with /records?, got ${JSON.stringify(fetchUrl)}`);
+          }
+          const fetchResp = await fetch(fetchUrl, {
+            headers: { Authorization: `Bearer ${httpToken}` },
+          });
+          expect(fetchResp.status).toBe(200);
+
+          // Duplicate suppression on replay of the exact same `(run_id, dataset, from)`.
+          const replayThinFire = await compiled.newRecordsTrigger.run(newRecordsRunCtx);
+          expect(replayThinFire).toEqual([]);
+        } finally {
+          await thinReceiver.close();
+        }
+
         // 5. P13: Scripted engine (`--mode http`) delivers an unprocurable Error code
         //    (`model_unavailable`) through the compiled Activepieces action.
         const scriptedBin = toolPath(testEnv.tools, "scripted_engine");
@@ -576,7 +630,14 @@ describe.skipIf(process.platform !== "linux")(
         // 6. P12: When Docker/Podman is available, bundle the compiled `dist/index.js`
         //    piece and execute its actions inside the pinned Activepieces container
         //    (`--network=none`) against the real Foxhound Daemon.
-        await runPinnedActivepiecesContainerCheck(testEnv.folder, daemonHttp, httpToken, runId);
+        await runPinnedActivepiecesContainerCheck(
+          testEnv.folder,
+          daemonHttp,
+          httpToken,
+          runId,
+          crawlRunId,
+          provingGround,
+        );
       },
     );
   },
@@ -587,6 +648,8 @@ async function runPinnedActivepiecesContainerCheck(
   daemonHttp: string,
   httpToken: string,
   runId: string,
+  crawlRunId: string,
+  provingGround: Parameters<typeof judgeTask>[0],
 ): Promise<void> {
   if (!hasContainerEngine()) {
     return;
@@ -626,7 +689,7 @@ async function runPinnedActivepiecesContainerCheck(
   });
   try {
     const pieceRunnerCode = [
-      "import { goodfetchFoxhoundPiece, getRunProgressAction, getRunReportAction, startRecipeAction } from '/tmp/goodfetch-piece/goodfetch-foxhound.mjs';",
+      "import { goodfetchFoxhoundPiece, getRunProgressAction, getRunReportAction, startRecipeAction, startCrawlAction, getRecordsAction, exportDatasetAction } from '/tmp/goodfetch-piece/goodfetch-foxhound.mjs';",
       "export const code = async (inputs) => {",
       "  const auth = { type: 'CUSTOM_AUTH', props: { baseUrl: inputs.url, token: inputs.token, protocolVersion: '0.1' } };",
       "  const mk = (propsValue) => ({ auth, propsValue });",
@@ -634,19 +697,35 @@ async function runPinnedActivepiecesContainerCheck(
       "  const report = await getRunReportAction.run(mk({ runId: inputs.runId }));",
       "  let recipeErrorCode = null;",
       "  try { await startRecipeAction.run(mk({ recipe: 'nonexistent-recipe', tags: ['surface:activepieces'], settings: { timeout: { navigation: 15000 } } })); } catch (e) { recipeErrorCode = e.code ?? null; }",
-      "  return { actions: Object.keys(goodfetchFoxhoundPiece.actions()), progressRunId: progress.run_id, reportRunId: report.run_id, recipeErrorCode };",
+      "  let crawlErrorCode = null;",
+      "  try { await startCrawlAction.run(mk({ recipe: 'nonexistent-crawl-recipe', tags: ['surface:activepieces-crawl'], settings: { timeout: { navigation: 15000 } } })); } catch (e) { crawlErrorCode = e.code ?? null; }",
+      "  const recordsAnswer = await getRecordsAction.run(mk({ runId: inputs.crawlRunId, dataset: 'products', from: 1, to: 100 }));",
+      "  const exported = await exportDatasetAction.run(mk({ runId: inputs.crawlRunId, dataset: 'products', format: 'jsonl' }));",
+      "  return { actions: Object.keys(goodfetchFoxhoundPiece.actions()), progressRunId: progress.run_id, reportRunId: report.run_id, recipeErrorCode, crawlErrorCode, records: recordsAnswer.records, recordsNext: recordsAnswer.next, exportFormat: exported.format, exportRecords: exported.records };",
       "};",
     ].join("\n");
     const result = await ap.runCodeStep({
       code: pieceRunnerCode,
-      input: { url: daemonHttp, token: httpToken, runId },
+      input: { url: daemonHttp, token: httpToken, runId, crawlRunId },
     });
     expect(result.status).toBe("SUCCEEDED");
     expect(result.output).toMatchObject({
       progressRunId: runId,
       reportRunId: runId,
       recipeErrorCode: "run_target_unbuilt",
+      crawlErrorCode: "run_target_unbuilt",
+      recordsNext: null,
+      exportFormat: "jsonl",
+      exportRecords: 100,
     });
+    const outRecord = expectRecord(result.output, "activepieces container output");
+    const containerRecords = Array.isArray(outRecord["records"]) ? outRecord["records"] : [];
+    expect(containerRecords.length).toBe(100);
+    const containerJudged = await judgeTask(provingGround, {
+      task: CATALOG_TASK,
+      records: extractRecordValues(containerRecords),
+    });
+    expect(containerJudged.outcome).toBe("verified");
   } finally {
     await ap.stop();
   }

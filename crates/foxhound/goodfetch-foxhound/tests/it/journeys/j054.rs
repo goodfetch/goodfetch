@@ -534,7 +534,7 @@ async fn step_collie_not_in_product(home: &Path) -> (bool, ErrorCode) {
                 serde_json::to_value(NotificationSubscribeParams {
                     channel: "ops-sub".to_owned(),
                     url: "https://hooks.example.com/notify".to_owned(),
-                    events: Some(vec![NotificationEvent::SINK_BEHIND]),
+                    events: Some(vec![goodfetch_foxhound::notification_event::SINK_BEHIND]),
                 })
                 .unwrap(),
             )
@@ -615,15 +615,24 @@ webhook = { secret = "env:J054_NOTIFY_SECRET" }
         "The webhook channels receive signed `sink_behind` then `sink_recovered` deliveries (verified with `verify_webhook`), and the default attention set receives `sink_behind` and `sink_auth_expired` (and includes `sink_failed`)",
         |_| {
             let default_channel = ChannelSettings::default();
-            assert!(default_channel.receives(NotificationEvent::SINK_FAILED));
-            assert!(default_channel.receives(NotificationEvent::SINK_BEHIND));
-            assert!(default_channel.receives(NotificationEvent::SINK_AUTH_EXPIRED));
+            assert!(goodfetch_foxhound::notification_event::channel_receives(
+                &default_channel,
+                goodfetch_foxhound::notification_event::SINK_FAILED,
+            ));
+            assert!(goodfetch_foxhound::notification_event::channel_receives(
+                &default_channel,
+                goodfetch_foxhound::notification_event::SINK_BEHIND,
+            ));
+            assert!(goodfetch_foxhound::notification_event::channel_receives(
+                &default_channel,
+                goodfetch_foxhound::notification_event::SINK_AUTH_EXPIRED,
+            ));
             let attn_kinds: Vec<_> = attention_events_behind.iter().map(|(e, _)| *e).collect();
-            assert!(attn_kinds.contains(&NotificationEvent::SINK_BEHIND), "{attn_kinds:?}");
+            assert!(attn_kinds.contains(&goodfetch_foxhound::notification_event::SINK_BEHIND), "{attn_kinds:?}");
             let expl_kinds: Vec<_> = explicit_events_behind.iter().map(|(e, _)| *e).collect();
-            assert_eq!(expl_kinds, vec![NotificationEvent::SINK_BEHIND, NotificationEvent::SINK_RECOVERED]);
+            assert_eq!(expl_kinds, vec![goodfetch_foxhound::notification_event::SINK_BEHIND, goodfetch_foxhound::notification_event::SINK_RECOVERED]);
             let auth_kinds: Vec<_> = attention_events_auth.iter().map(|(e, _)| *e).collect();
-            assert!(auth_kinds.contains(&NotificationEvent::SINK_AUTH_EXPIRED), "{auth_kinds:?}");
+            assert!(auth_kinds.contains(&goodfetch_foxhound::notification_event::SINK_AUTH_EXPIRED), "{auth_kinds:?}");
         },
     );
     run.check(
@@ -631,7 +640,7 @@ webhook = { secret = "env:J054_NOTIFY_SECRET" }
         |_| {
             assert_eq!(records_changed_deliveries.len(), 1);
             let (event, text) = &records_changed_deliveries[0];
-            assert_eq!(*event, NotificationEvent::RECORDS_CHANGED);
+            assert_eq!(*event, goodfetch_foxhound::notification_event::RECORDS_CHANGED);
             assert!(text.contains("products: 3 new, 2 changed by site, 1 missing"), "{text}");
             assert!(text.contains("run-daily-1"), "{text}");
             assert!(text.contains("sched-nightly"), "{text}");

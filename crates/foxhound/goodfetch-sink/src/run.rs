@@ -15,17 +15,13 @@ use std::time::Duration;
 use goodfetch_engine::mask::Masks;
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
 use goodfetch_engine::run_identity::RunIdentity;
-use goodfetch_engine::run_state::RunState;
+use goodfetch_engine::run_state::{RunState, run_row};
 use goodfetch_engine::runs::{RunKeys, RunParts, Runs};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::tasks::TaskOwner;
 use goodfetch_engine::{CallError, Contribution, Handler, named};
-use goodfetch_notification::dispatch::{
-    DeliveryContext, configured_channels, deliver_webhook_channels, deterministic_event_id,
-};
-use goodfetch_notification::message::Message as NotificationMessage;
+use goodfetch_notification::dispatch::configured_channels;
 use goodfetch_notification::rate_limit::RateLimit as NotificationRateLimit;
-use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::foxhound::dataset::DatasetDeclaration;
 use goodfetch_protocol::foxhound::report::SinkStatus;
 use goodfetch_protocol::foxhound::sink::{
@@ -40,17 +36,19 @@ use goodfetch_protocol::settings::{
 use rusqlite::Connection;
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, watch};
 
-use crate::contract::{Failure, GuaranteeClass, RunCopy};
+use crate::contract::{Failure, FailureKind, GuaranteeClass, RunCopy};
 use crate::dead_letters;
 use crate::driver::{Driver, RetryOutcome, Status};
 use crate::guarantee;
 use crate::report::{self, SinkExplainPart, SinkReportPart, SinkStateRow};
+use crate::schedule::{SinkNotification, SinkNotificationEvent};
 use crate::sync::Mutex;
 use crate::throughput::DEFAULT_WRITE_TIMEOUT;
 
 mod built_in;
 mod check;
 mod deliver;
+mod notify;
 mod ops;
 
 use built_in::{BuiltInSink, Destination};
@@ -189,7 +187,8 @@ impl Sinks {
                     inactive_undeclared,
                     notification_channels: Arc::clone(&notification_channels),
                     notification_rate_limit: Arc::clone(&notification_rate_limit),
-                    notification_seq: Arc::new(Mutex::new(0)),
+                    daemon: daemon.clone(),
+                    pending_notifications: Arc::new(watch::Sender::new(0)),
                 })
             })
             .collect();
@@ -272,10 +271,43 @@ impl Delivery {
                 continue;
             }
             let probed = sink.probe().await;
-            if let Err(cause) = &probed {
-                tracing::warn!(sink = %sink.name, %cause, "a Sink's probe at the Run's start failed");
-            }
-            if let Err(error) = guarantee::require(self.minimum, &sink.name, probed.clone()) {
+            let probe_notification = match &probed {
+                Ok(_) => None,
+                Err(error) => {
+                    tracing::warn!(sink = %sink.name, cause = %error.cause, "a Sink's probe at the Run's start failed");
+                    Some(SinkNotification {
+                        sink: sink.name.clone(),
+                        run_id: sink.identity.id().as_str().to_owned(),
+                        event: if error.is_auth {
+                            SinkNotificationEvent::AuthExpired
+                        } else {
+                            SinkNotificationEvent::Failed
+                        },
+                        reason: error.cause.clone(),
+                        occurred_at: sink.identity.clock().wall(),
+                    })
+                }
+            };
+            let probed_cause = probed.as_ref().copied().map_err(|err| err.cause.clone());
+            if let Err(error) = guarantee::require(self.minimum, &sink.name, probed_cause) {
+                if let Some(note) = probe_notification {
+                    let (persisted, run_tags) = sink
+                        .persist_state(
+                            SinkStateRow {
+                                sink: sink.name.clone(),
+                                guarantee_class: GuaranteeClass::AtLeastOnce,
+                                status: SinkStatus::Failed,
+                                paused_reason: None,
+                                outside_dedup_window: 0,
+                                undeclared_datasets: Vec::new(),
+                            },
+                            Vec::new(),
+                            vec![note],
+                        )
+                        .await;
+                    notify::spawn(sink, persisted, run_tags);
+                    notify::wait_pending(sink).await;
+                }
                 for sink in &self.sinks {
                     sink.stopped.send_replace(true);
                 }
@@ -290,8 +322,8 @@ impl Delivery {
                     outside_dedup_window: 0,
                     undeclared_datasets: Vec::new(),
                 },
-                Err(cause) => {
-                    sink.note_failure(cause);
+                Err(error) => {
+                    sink.note_failure(&error.cause);
                     SinkStateRow {
                         sink: sink.name.clone(),
                         guarantee_class: GuaranteeClass::AtLeastOnce,
@@ -302,7 +334,10 @@ impl Delivery {
                     }
                 }
             };
-            sink.persist_state(initial, Vec::new(), Vec::new()).await;
+            let notifications: Vec<SinkNotification> = probe_notification.into_iter().collect();
+            let (persisted, run_tags) =
+                sink.persist_state(initial, Vec::new(), notifications).await;
+            notify::spawn(sink, persisted, run_tags);
         }
         for sink in &self.sinks {
             if !*sink.stopped.borrow() {
@@ -349,6 +384,9 @@ impl Delivery {
                 }
                 Next::Wait | Next::Retry(_) | Next::Stop => {}
             }
+        }
+        for sink in &self.sinks {
+            notify::wait_pending(sink).await;
         }
     }
 }
@@ -409,9 +447,19 @@ struct Sink {
     notification_channels: Arc<Vec<(String, ChannelSettings)>>,
     /// Shared per-destination rate limiter for Notification channel delivery.
     notification_rate_limit: Arc<NotificationRateLimit>,
-    /// Monotonic counter giving each Sink state-transition Notification a
-    /// distinct deterministic event ID within this Run.
-    notification_seq: Arc<Mutex<u64>>,
+    /// The Daemon's task owner, when running on a Daemon, for async Sink
+    /// Notification deliveries outside `delivering` (falls back to `identity`).
+    daemon: Option<Arc<TaskOwner>>,
+    /// Number of in-flight Sink Notification delivery tasks for this Sink.
+    pending_notifications: Arc<watch::Sender<usize>>,
+}
+
+/// Outcome of a failed Sink probe, preserving whether the failure was an auth
+/// expiry/refusal so `Delivery::start` emits `sink_auth_expired` (ADR 0026).
+#[derive(Clone, Debug)]
+struct ProbeError {
+    cause: String,
+    is_auth: bool,
 }
 
 /// What a Sink's delivery does after an attempt.
@@ -445,9 +493,12 @@ impl Sink {
     }
 
     /// Probes its destination, opening it first: the class it proves, or
-    /// why it proved none.
-    async fn probe(&self) -> Result<GuaranteeClass, String> {
-        let driver = self.driver().await?;
+    /// why it proved none (preserving `FailureKind::Auth`).
+    async fn probe(&self) -> Result<GuaranteeClass, ProbeError> {
+        let driver = self.driver().await.map_err(|cause| ProbeError {
+            cause,
+            is_auth: false,
+        })?;
         self.identity
             .owner()
             .blocking(move || {
@@ -457,175 +508,147 @@ impl Sink {
                     .probe()
             })
             .await
-            .map_err(|failure| probe_failed(&failure))
+            .map_err(|failure| ProbeError {
+                is_auth: failure.kind() == FailureKind::Auth,
+                cause: probe_failed(&failure),
+            })
     }
 
     /// Delivers what the run file has committed and says what follows.
     /// On the first delivery pass, retries any dead letters stored for this
-    /// Sink in this Run or in earlier ended Runs (ADR 0026).
-    async fn deliver(&self) -> Next {
-        let _turn = self.delivering.lock().await;
-        let driver = match self.driver().await {
-            Ok(driver) => driver,
-            Err(cause) => {
-                tracing::warn!(sink = %self.name, %cause, "a Sink's destination did not open: it delivers nothing");
-                self.note_failure(&cause);
-                self.persist_state(
-                    SinkStateRow {
+    /// Sink in this Run or in earlier ended Runs (ADR 0026). Notification
+    /// channel delivery is spawned asynchronously outside `self.delivering`.
+    async fn deliver(self: &Arc<Self>) -> Next {
+        let (next, pending_notes) = {
+            let _turn = self.delivering.lock().await;
+            match self.driver().await {
+                Err(cause) => {
+                    tracing::warn!(sink = %self.name, %cause, "a Sink's destination did not open: it delivers nothing");
+                    self.note_failure(&cause);
+                    let open_note = SinkNotification {
                         sink: self.name.clone(),
-                        guarantee_class: GuaranteeClass::AtLeastOnce,
-                        status: SinkStatus::Failed,
-                        paused_reason: None,
-                        outside_dedup_window: 0,
-                        undeclared_datasets: Vec::new(),
-                    },
-                    Vec::new(),
-                    Vec::new(),
-                )
-                .await;
-                self.stopped.send_replace(true);
-                return Next::Stop;
-            }
-        };
-        let () = *self
-            .retried_dead_letters
-            .get_or_init(|| self.retry_dead_letters(&driver))
-            .await;
-        let driver_for_read = Arc::clone(&driver);
-        let sink_name = self.name.clone();
-        let delivered = self
-            .state
-            .read(move |run_file| deliver::deliver_pass(&driver_for_read, &sink_name, run_file))
-            .await;
-        let next = match delivered {
-            Ok(deliver::PassOutput {
-                status,
-                rejected,
-                notifications,
-                state_row,
-            }) => {
-                self.persist_state(state_row, rejected, notifications).await;
-                match status {
-                    Status::Complete | Status::CompleteWithRejections => Next::Wait,
-                    Status::Behind {
-                        failure, retry_in, ..
-                    } => {
-                        tracing::info!(sink = %self.name, %failure, ?retry_in, "a Sink's delivery failed and is retried");
-                        Next::Retry(retry_in)
-                    }
-                    Status::Paused { reason, failure } => {
-                        tracing::warn!(sink = %self.name, ?reason, %failure, "a Sink was paused");
-                        self.note_failure(&failure.to_string());
-                        Next::Stop
-                    }
-                    Status::Failed(failure) => {
-                        tracing::warn!(sink = %self.name, %failure, "a Sink failed: it delivers nothing more");
-                        self.note_failure(&failure.to_string());
-                        Next::Stop
-                    }
-                    Status::Superseded { run_epoch } => {
-                        tracing::info!(sink = %self.name, run_epoch, "a later copy of the Run delivers to this Sink: this copy stops");
-                        Next::Stop
+                        run_id: self.identity.id().as_str().to_owned(),
+                        event: SinkNotificationEvent::Failed,
+                        reason: cause,
+                        occurred_at: self.identity.clock().wall(),
+                    };
+                    let persisted = self
+                        .persist_state(
+                            SinkStateRow {
+                                sink: self.name.clone(),
+                                guarantee_class: GuaranteeClass::AtLeastOnce,
+                                status: SinkStatus::Failed,
+                                paused_reason: None,
+                                outside_dedup_window: 0,
+                                undeclared_datasets: Vec::new(),
+                            },
+                            Vec::new(),
+                            vec![open_note],
+                        )
+                        .await;
+                    self.stopped.send_replace(true);
+                    (Next::Stop, persisted)
+                }
+                Ok(driver) => {
+                    let () = *self
+                        .retried_dead_letters
+                        .get_or_init(|| self.retry_dead_letters(&driver))
+                        .await;
+                    let driver_for_read = Arc::clone(&driver);
+                    let sink_name = self.name.clone();
+                    let delivered = self
+                        .state
+                        .read(move |run_file| {
+                            deliver::deliver_pass(&driver_for_read, &sink_name, run_file)
+                        })
+                        .await;
+                    match delivered {
+                        Ok(deliver::PassOutput {
+                            status,
+                            rejected,
+                            notifications,
+                            state_row,
+                        }) => {
+                            let persisted =
+                                self.persist_state(state_row, rejected, notifications).await;
+                            let next = match status {
+                                Status::Complete | Status::CompleteWithRejections => Next::Wait,
+                                Status::Behind {
+                                    failure, retry_in, ..
+                                } => {
+                                    tracing::info!(sink = %self.name, %failure, ?retry_in, "a Sink's delivery failed and is retried");
+                                    Next::Retry(retry_in)
+                                }
+                                Status::Paused { reason, failure } => {
+                                    tracing::warn!(sink = %self.name, ?reason, %failure, "a Sink was paused");
+                                    self.note_failure(&failure.to_string());
+                                    Next::Stop
+                                }
+                                Status::Failed(failure) => {
+                                    tracing::warn!(sink = %self.name, %failure, "a Sink failed: it delivers nothing more");
+                                    self.note_failure(&failure.to_string());
+                                    Next::Stop
+                                }
+                                Status::Superseded { run_epoch } => {
+                                    tracing::info!(sink = %self.name, run_epoch, "a later copy of the Run delivers to this Sink: this copy stops");
+                                    Next::Stop
+                                }
+                            };
+                            if matches!(next, Next::Stop) {
+                                self.stopped.send_replace(true);
+                            }
+                            (next, persisted)
+                        }
+                        Err(error) => {
+                            tracing::warn!(sink = %self.name, %error, "a Sink's delivery could not read the run file: it stops");
+                            self.stopped.send_replace(true);
+                            (Next::Stop, (Vec::new(), Vec::new()))
+                        }
                     }
                 }
             }
-            Err(error) => {
-                tracing::warn!(sink = %self.name, %error, "a Sink's delivery could not read the run file: it stops");
-                Next::Stop
-            }
         };
-        if matches!(next, Next::Stop) {
-            self.stopped.send_replace(true);
-        }
+        notify::spawn(self, pending_notes.0, pending_notes.1);
         next
     }
 
     /// Persists `state_row` into `sink_state`, plus any new `rejected` dead
-    /// letters and `notifications`, in a single run-state write, then delivers
-    /// `notifications` through configured Notification channels (ADR 0027).
+    /// letters and `notifications`, in a single run-state write, returning
+    /// each persisted Notification paired with its `sink_notifications.id`
+    /// rowid and the Run's tags so delivery runs outside `self.delivering`.
     async fn persist_state(
         &self,
         state_row: SinkStateRow,
         rejected: Vec<dead_letters::DeadLetter>,
-        notifications: Vec<crate::schedule::SinkNotification>,
-    ) {
+        notifications: Vec<SinkNotification>,
+    ) -> (Vec<(i64, SinkNotification)>, Vec<String>) {
         let masks = self.keys.secrets().mask().masks().clone();
-        let to_deliver = notifications.clone();
-        if let Err(error) = self
+        let has_notifications = !notifications.is_empty();
+        match self
             .state
             .write(move |connection| {
                 for entry in &rejected {
                     dead_letters::record(connection, entry, &masks)?;
                 }
-                for notification in &notifications {
-                    report::record_notification(connection, notification, &masks)?;
+                let mut persisted = Vec::with_capacity(notifications.len());
+                for notification in notifications {
+                    let row_id = report::record_notification(connection, &notification, &masks)?;
+                    persisted.push((row_id, notification));
                 }
-                report::record_state(connection, &state_row)
+                let run_tags = if has_notifications {
+                    run_row::tags(connection).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                report::record_state(connection, &state_row)?;
+                Ok((persisted, run_tags))
             })
             .await
         {
-            tracing::warn!(sink = %self.name, %error, "Sink state could not be recorded in the run file");
-        }
-        if !to_deliver.is_empty() && !self.notification_channels.is_empty() {
-            self.deliver_notifications(&to_deliver).await;
-        }
-    }
-
-    /// Delivers `notifications` to matching configured `webhook` Notification
-    /// channels using the Run's delivery ledger (ADR 0027; issue 1527).
-    async fn deliver_notifications(&self, notifications: &[crate::schedule::SinkNotification]) {
-        let clock = self.identity.clock();
-        let run_id = self.identity.id().clone();
-        for note in notifications {
-            let seq = {
-                let mut guard = self
-                    .notification_seq
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                *guard += 1;
-                *guard
-            };
-            let seq_text = seq.to_string();
-            let event = note.event.notification_event();
-            let event_id = deterministic_event_id(
-                "sink",
-                &[run_id.as_str(), &note.sink, &seq_text],
-                event.as_str(),
-            );
-            let message = NotificationMessage {
-                event_id,
-                event,
-                run_id: Some(run_id.clone()),
-                schedule_id: None,
-                product: Product::Foxhound,
-                title: format!("Sink `{}` {}", note.sink, event.as_str()),
-                text: format!(
-                    "Sink `{}` on run `{}` reported `{}`: {}",
-                    note.sink,
-                    run_id.as_str(),
-                    event.as_str(),
-                    note.reason
-                ),
-                link: None,
-                occurred_at: note.occurred_at,
-            };
-            let delivery_ctx = DeliveryContext {
-                run_state: &self.state,
-                secrets: self.keys.secrets(),
-                endpoint: &self.endpoint,
-                rate_limit: &self.notification_rate_limit,
-                clock: &clock,
-            };
-            if let Err(error) =
-                deliver_webhook_channels(&self.notification_channels, &message, &[], &delivery_ctx)
-                    .await
-            {
-                tracing::warn!(
-                    sink = %self.name,
-                    event = event.as_str(),
-                    %error,
-                    "failed to deliver Sink Notification to configured channels"
-                );
+            Ok(result) => result,
+            Err(error) => {
+                tracing::warn!(sink = %self.name, %error, "Sink state could not be recorded in the run file");
+                (Vec::new(), Vec::new())
             }
         }
     }

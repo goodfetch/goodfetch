@@ -60,6 +60,10 @@ export async function runCatalogCrawlOnDaemon(options: {
   readonly daemon: DaemonDescription;
   readonly provingGround: ProvingGroundDescription;
   readonly runId: string;
+  readonly thinWebhook?: {
+    readonly url: string;
+    readonly secret: string;
+  };
 }): Promise<string> {
   const startUrl = await taskStartUrl(options.provingGround, CATALOG_TASK);
   const socket = createConnection(options.daemon.socket);
@@ -83,12 +87,62 @@ export async function runCatalogCrawlOnDaemon(options: {
     }
   };
 
+  const callerSecrets: Record<string, string> =
+    options.thinWebhook === undefined
+      ? {}
+      : {
+          thin_url: options.thinWebhook.url,
+          thin_secret: options.thinWebhook.secret,
+        };
+
+  const send = (msg: Record<string, unknown>): void => {
+    socket.write(`${JSON.stringify(msg)}\n`);
+  };
+
+  const maybeAnswerCallerRequest = (parsed: object): boolean => {
+    if (Reflect.get(parsed, "method") !== "secrets.resolve") {
+      return false;
+    }
+    const reqId = Reflect.get(parsed, "id");
+    const params = Reflect.get(parsed, "params");
+    const name =
+      typeof params === "object" && params !== null ? Reflect.get(params, "name") : undefined;
+    if (typeof name === "string" && name in callerSecrets) {
+      send({
+        jsonrpc: "2.0",
+        id: reqId,
+        result: { value: callerSecrets[name] },
+      });
+    } else {
+      send({
+        jsonrpc: "2.0",
+        id: reqId,
+        error: { code: -32602, message: `unknown caller secret ${String(name)}` },
+      });
+    }
+    return true;
+  };
+
   socket.on("data", (chunk: string) => {
     buffer += chunk;
     let nl = buffer.indexOf("\n");
     while (nl !== -1) {
       const line = buffer.slice(0, nl);
       buffer = buffer.slice(nl + 1);
+      try {
+        const parsed: unknown = JSON.parse(line);
+        if (
+          typeof parsed === "object" &&
+          parsed !== null &&
+          !Array.isArray(parsed) &&
+          maybeAnswerCallerRequest(parsed)
+        ) {
+          nl = buffer.indexOf("\n");
+          continue;
+        }
+      } catch {
+        // Non-JSON line falls through to response parser.
+      }
       if (waiter !== undefined) {
         const resolve = waiter;
         waiter = undefined;
@@ -128,13 +182,30 @@ export async function runCatalogCrawlOnDaemon(options: {
     }
   };
 
-  const send = (msg: Record<string, unknown>): void => {
-    socket.write(`${JSON.stringify(msg)}\n`);
-  };
-
   const resolveMap: Record<string, string[]> = {};
   for (const [host, addr] of Object.entries(options.provingGround.resolve)) {
     resolveMap[host] = [addr];
+  }
+  const privateRanges = Object.keys(resolveMap);
+  if (options.thinWebhook !== undefined && !privateRanges.includes("127.0.0.1")) {
+    privateRanges.push("127.0.0.1");
+  }
+  const crawlSettings: Record<string, unknown> = {
+    network: { resolve: resolveMap },
+    egress: { private_ranges: privateRanges },
+  };
+  if (options.thinWebhook !== undefined) {
+    crawlSettings["sinks"] = {
+      thin_hook: {
+        type: "webhook",
+        datasets: ["products"],
+        destination: "caller:thin_url",
+        webhook: {
+          payload: "thin",
+          signing_secret: "caller:thin_secret",
+        },
+      },
+    };
   }
 
   try {
@@ -169,10 +240,7 @@ export async function runCatalogCrawlOnDaemon(options: {
         seeds: [{ url: startUrl, label: "listing" }],
         datasets: [],
         declaration: CATALOG_DECLARATION,
-        settings: {
-          network: { resolve: resolveMap },
-          egress: { private_ranges: Object.keys(resolveMap) },
-        },
+        settings: crawlSettings,
       },
     });
     const startReply = await nextResponse(2);

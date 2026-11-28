@@ -575,11 +575,11 @@ impl JsonSchema for NotificationEvent {
 }
 
 impl NotificationEvent {
-    /// The attention set: the events a channel with no `events` receives
-    /// (ADRs 0027 and 0029), what needs a person rather than what went
-    /// well. Includes Foxhound's `sink_failed`, `sink_behind` and
-    /// `sink_auth_expired` (issue 1527).
-    pub const ATTENTION: [Self; 16] = [
+    /// The attention set: the Collie events a channel with no `events` receives
+    /// (ADRs 0027, 0029 and 0095), what needs a person rather than what went
+    /// well. Foxhound's own attention-set additions live in
+    /// `goodfetch_protocol::foxhound::notifications::ATTENTION`.
+    pub const ATTENTION: [Self; 13] = [
         Self::RUN_FAILED,
         Self::RUN_STOPPED,
         Self::VERDICT_REJECTED,
@@ -593,9 +593,6 @@ impl NotificationEvent {
         Self::SCHEDULE_AUTO_PAUSED,
         Self::IDENTITY_COOKIE_EXPIRY,
         Self::QUARANTINED,
-        Self::SINK_FAILED,
-        Self::SINK_BEHIND,
-        Self::SINK_AUTH_EXPIRED,
     ];
 
     /// The events a Run's end raises, from its axes as it ended (ADR

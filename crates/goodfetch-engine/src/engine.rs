@@ -142,6 +142,7 @@ impl Engine {
                 runs_of_calls: composition.runs_of_calls(),
                 watched_sessions: composition.watched_sessions(),
                 attempt_stagings: composition.attempt_stagings(),
+                http_records_operation: composition.http_records_operation(),
             }),
             tables: composition.run_state_tables(),
             driving: composition.driving(),

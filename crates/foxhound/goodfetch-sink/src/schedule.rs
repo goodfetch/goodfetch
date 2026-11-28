@@ -84,13 +84,13 @@ impl SinkNotificationEvent {
     /// Its [`goodfetch_protocol::notifications::NotificationEvent`] constant.
     #[must_use]
     pub const fn notification_event(self) -> goodfetch_protocol::notifications::NotificationEvent {
-        use goodfetch_protocol::notifications::NotificationEvent;
+        use goodfetch_protocol::foxhound::notifications as foxhound_events;
         match self {
-            Self::Behind => NotificationEvent::SINK_BEHIND,
-            Self::Failed => NotificationEvent::SINK_FAILED,
-            Self::Paused => NotificationEvent::SINK_PAUSED,
-            Self::Recovered => NotificationEvent::SINK_RECOVERED,
-            Self::AuthExpired => NotificationEvent::SINK_AUTH_EXPIRED,
+            Self::Behind => foxhound_events::SINK_BEHIND,
+            Self::Failed => foxhound_events::SINK_FAILED,
+            Self::Paused => foxhound_events::SINK_PAUSED,
+            Self::Recovered => foxhound_events::SINK_RECOVERED,
+            Self::AuthExpired => foxhound_events::SINK_AUTH_EXPIRED,
         }
     }
 

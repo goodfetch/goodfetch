@@ -167,13 +167,33 @@ pub fn contribution(tiers: FetchTiers, sinks: Sinks) -> Contribution {
                     (redeclaring.clone(), resuming.clone(), tiers.clone());
                 Box::pin(async move {
                     // A resumed copy probes its Sinks again (ADR 0026): one
-                    // that no longer meets the Run's minimum ends it.
+                    // that no longer meets the Run's minimum ends it. Read the
+                    // Run's declared Datasets so inherited Sinks that were
+                    // inactive for undeclared Datasets stay inactive on resume
+                    // (ADR 0103).
+                    let declared_datasets: Option<BTreeSet<String>> = match run
+                        .state
+                        .read(goodfetch_dataset::Declarations::read)
+                        .await
+                    {
+                        Ok(declarations) => Some(
+                            declarations
+                                .declarations()
+                                .iter()
+                                .map(|declaration| declaration.name.clone())
+                                .collect(),
+                        ),
+                        Err(error) => {
+                            tracing::warn!(%error, run_id = %run.identity.id(), "resumed crawl could not read declared Datasets before starting Sinks");
+                            None
+                        }
+                    };
                     let empty_sinks = BTreeSet::new();
                     let run = match CrawlRun::started(
                         &run,
                         &context,
                         (sinks, settings.resolved()),
-                        None,
+                        declared_datasets.as_ref(),
                         &empty_sinks,
                     )
                     .await

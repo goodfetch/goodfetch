@@ -181,7 +181,8 @@ async fn deliver_backlog(
                     dead_letters::record(connection, entry, &masks_for_write)?;
                 }
                 for notification in &notifications {
-                    report::record_notification(connection, notification, &masks_for_write)?;
+                    let _ =
+                        report::record_notification(connection, notification, &masks_for_write)?;
                 }
                 report::record_state(connection, &state_row)?;
                 report::refresh_stored_report(connection)
@@ -427,7 +428,7 @@ async fn persist_action_output(
                 dead_letters::record(connection, entry, &masks)?;
             }
             for notification in &output.notifications {
-                report::record_notification(connection, notification, &masks)?;
+                let _ = report::record_notification(connection, notification, &masks)?;
             }
             let remaining = u64::try_from(dead_letters::list(connection, &sink_for_write)?.len())
                 .unwrap_or(u64::MAX);

@@ -318,6 +318,61 @@ describe("@goodfetch/foxhound-integrations-core", () => {
           { at: new Date(signedAt * 1000) },
         ),
       ).rejects.toThrow("signature");
+
+      // Empty `whsec_` secret, unprefixed secret, lax timestamp, and invalid UTF-8 all fail closed.
+      await expect(
+        verifyRecordsAvailableDelivery(body, headers, "whsec_", {
+          at: new Date(signedAt * 1000),
+        }),
+      ).rejects.toThrow("key");
+      await expect(
+        verifyRecordsAvailableDelivery(body, headers, Buffer.alloc(32, 0x42).toString("base64"), {
+          at: new Date(signedAt * 1000),
+        }),
+      ).rejects.toThrow("key");
+      await expect(
+        verifyRecordsAvailableDelivery(
+          body,
+          { ...headers, "webhook-timestamp": `${signedAt}.5` },
+          fakeSecret,
+          { at: new Date(signedAt * 1000) },
+        ),
+      ).rejects.toThrow("timestamp");
+      await expect(
+        verifyRecordsAvailableDelivery(new Uint8Array([0xff, 0xfe]), headers, fakeSecret, {
+          at: new Date(signedAt * 1000),
+        }),
+      ).rejects.toThrow("UTF-8");
+
+      // Ed25519 `v2a` (`whpk_`) verification succeeds with endpoint and rejects wrong endpoint.
+      const pair = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+      const rawPub = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
+      const whpk = `whpk_${Buffer.from(rawPub).toString("base64")}`;
+      const endpoint = "ep_foxhound_1";
+      const v2aDigest = new Uint8Array(
+        await crypto.subtle.digest(
+          "SHA-256",
+          new TextEncoder().encode(`${endpoint}.${id}.${signedAt}.${body}`),
+        ),
+      );
+      const v2aSig = new Uint8Array(
+        await crypto.subtle.sign("Ed25519", pair.privateKey, v2aDigest),
+      );
+      const v2aHeaders = {
+        ...headers,
+        "webhook-signature": `v2a,${Buffer.from(v2aSig).toString("base64")}`,
+      };
+      const verifiedV2a = await verifyRecordsAvailableDelivery(body, v2aHeaders, whpk, {
+        at: new Date(signedAt * 1000),
+        endpoint,
+      });
+      expect(verifiedV2a.run_id).toBe("r_01JTHINWEBHOOK000000000001");
+      await expect(
+        verifyRecordsAvailableDelivery(body, v2aHeaders, whpk, {
+          at: new Date(signedAt * 1000),
+          endpoint: "wrong_ep",
+        }),
+      ).rejects.toThrow("signature");
     },
   );
 });

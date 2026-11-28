@@ -26,7 +26,7 @@ use crate::driver::Driver;
 use crate::ledger::{Entry, Ledger};
 use crate::message::{EVENT_ID_MAX, EventId, Message};
 use crate::rate_limit::RateLimit;
-use crate::webhook::{Payload, Webhook};
+use crate::webhook::Webhook;
 
 /// Per-Dataset Record change counts against a Run's Baseline (ADRs 0027 and
 /// 0036; issue 1527). Carries counts only, never Records.
@@ -243,14 +243,7 @@ pub async fn deliver_webhook_channels(
     let driver = Driver::new(ledger, Arc::clone(context.rate_limit), *context.clock);
     let mut outcomes = Vec::with_capacity(matching.len());
     for (name, cfg) in matching {
-        let Some(url_ref) = cfg.url.as_deref() else {
-            continue;
-        };
-        let Some(secret_ref) = cfg
-            .webhook
-            .as_ref()
-            .and_then(|webhook| webhook.secret.as_deref())
-        else {
+        let Some((url_ref, secret_ref, payload)) = cfg.webhook_delivery() else {
             continue;
         };
         let Ok(url_parsed_ref) = SecretReference::parse(url_ref) else {
@@ -298,11 +291,6 @@ pub async fn deliver_webhook_channels(
         let Ok(signer) = Signer::new(vec![signing_key], None) else {
             continue;
         };
-        let payload = cfg
-            .webhook
-            .as_ref()
-            .and_then(|webhook| webhook.payload)
-            .unwrap_or(Payload::Full);
         let Ok(channel) = Webhook::new(
             name.clone(),
             url,

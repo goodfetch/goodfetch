@@ -872,7 +872,7 @@ fn unapplied(layers: &Layers, run: Product) -> BTreeMap<&'static str, Unapplied>
                 },
             );
         }
-        for (name, value) in &values.applied {
+        for (name, value) in values.applied() {
             if let Some(key) = keys::find(name)
                 && !run.contains(key.product)
             {

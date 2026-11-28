@@ -1851,9 +1851,35 @@ impl Runs {
         &self.metrics
     }
 
-    /// What the composition's areas add to `config.explain` for a live Run.
-    pub(crate) fn explain_parts(&self) -> &[Arc<dyn ExplainPart>] {
-        &self.explain_parts
+    /// Lets each area that registered an [`ExplainPart`] annotate a live Run's
+    /// `config.explain` result from its run state.
+    pub(crate) async fn fill_explanation(
+        &self,
+        state: &RunState,
+        mut explanation: goodfetch_protocol::settings::SettingsExplanation,
+    ) -> goodfetch_protocol::settings::SettingsExplanation {
+        if self.explain_parts.is_empty() {
+            return explanation;
+        }
+        let parts = Arc::clone(&self.explain_parts);
+        let fallback = explanation.clone();
+        match state
+            .read(move |connection| {
+                for part in parts.iter() {
+                    if let Err(error) = part.fill(connection, &mut explanation) {
+                        tracing::warn!(%error, "an area's settings explanation part failed");
+                    }
+                }
+                Ok(explanation)
+            })
+            .await
+        {
+            Ok(updated) => updated,
+            Err(error) => {
+                tracing::warn!(%error, "reading live Run state for settings explanation failed");
+                fallback
+            }
+        }
     }
 
     /// The Secret-provider driver, and what a call outside any Run resolves

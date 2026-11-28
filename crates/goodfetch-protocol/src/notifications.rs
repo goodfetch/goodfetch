@@ -342,6 +342,19 @@ impl ChannelSettings {
         }
         Ok(settings)
     }
+
+    /// For a configured `webhook` channel, returns its destination URL Secret
+    /// reference, signing-secret reference, and payload form (`Full` by default).
+    #[must_use]
+    pub fn webhook_delivery(&self) -> Option<(&str, &str, WebhookPayload)> {
+        if self.channel_type.as_deref() != Some(WEBHOOK) {
+            return None;
+        }
+        let url = self.url.as_deref()?;
+        let webhook = self.webhook.as_ref()?;
+        let secret = webhook.secret.as_deref()?;
+        Some((url, secret, webhook.payload.unwrap_or_default()))
+    }
 }
 
 /// Whether an `email` channel's keys name its provider, its addresses and

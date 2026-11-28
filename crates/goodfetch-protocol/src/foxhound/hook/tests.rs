@@ -162,6 +162,7 @@ fn a_record_stage_call_names_the_hook_its_request_and_the_record() {
             dataset: "products".to_owned(),
             data: crate::foxhound::dataset::RecordData::of(&json!({ "name": "Kettle" })).unwrap(),
         }),
+        secret_headers: std::collections::BTreeMap::new(),
     };
 
     assert_eq!(

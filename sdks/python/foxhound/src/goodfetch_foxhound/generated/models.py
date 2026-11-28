@@ -40,6 +40,7 @@ from goodfetch_collie_client.generated.models import (
     RunWarning,
     RunWriter,
     SampleEchoed,
+    SecretHeader,
     SessionId,
     SettingLimit,
     SettingsLayer,
@@ -203,13 +204,30 @@ class CrawlHookDeclaration(BaseModel):
 
 class CrawlHookHandled(BaseModel):
     """
-    What a Hook answers once it returned: nothing yet, the work going on
-    unchanged.
+    What a Hook answers once it returned: at `before_request`, optional plain
+    `headers` and Secret-placeholder `secret_headers` to attach to the request
+    (ADRs 0092 and 0104); at any other stage, empty.
     """
 
     model_config = ConfigDict(
         extra="allow",
     )
+    headers: dict[str, Any] | None = None
+    """
+    Plain headers a `before_request` Hook adds to or sets on the request,
+    matched without regard to case; a header already claimed by an earlier
+    Hook's `secret_headers` is never overwritten (ADR 0104).
+    """
+    secret_headers: dict[str, Any] | None = None
+    """
+    Headers a `before_request` Hook sets whose values hold Secret
+    placeholders (ADRs 0092 and 0104): the engine resolves them after the
+    last `before_request` Hook, checks them against the request's URL at
+    every hop (failing with `secret_domain_not_allowed` on a hop outside
+    their bound domains so no value reaches another domain), and passes
+    only the placeholder to later Hooks, which cannot read or overwrite an
+    earlier Hook's secret header.
+    """
 
 
 class CrawlNotImportableDetails(BaseModel):
@@ -3471,6 +3489,12 @@ class CrawlHookHandleParams(BaseModel):
     """
     run_id: RunId
     """The crawl's Run."""
+    secret_headers: dict[str, SecretHeader] | None = None
+    """
+    At `before_request`, the headers earlier `before_request` Hooks set
+    whose values hold Secret placeholders (ADRs 0092 and 0104): each
+    carries only its placeholder, never its resolved value.
+    """
     stage: CrawlHookStage
     """The stage it runs at."""
 

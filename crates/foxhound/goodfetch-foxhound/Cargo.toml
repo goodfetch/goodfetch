@@ -125,6 +125,7 @@ insta.workspace = true
 # The multi-process writer-lock test's named seed cases (tests/it/writer_lock.rs).
 rstest.workspace = true
 rusqlite.workspace = true
+secrecy.workspace = true
 serde_json.workspace = true
 # The Journey files a Journey variant's document is read back against
 # (tests/it/journeys/).

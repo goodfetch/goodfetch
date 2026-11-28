@@ -6,6 +6,8 @@
 //! Hook that raises fails with Collie's `hook_failed` ([`crate::hook`]),
 //! since a Collie Run's Script Hook does too (ADR 0051).
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -16,6 +18,7 @@ use crate::connection::WaitedFor;
 use crate::foxhound::crawl::{CrawlRequest, PushedRecord};
 use crate::hook::ReportedHookStage;
 use crate::open_value::UnknownValue;
+use crate::page::request::SecretHeader;
 use crate::run::RunId;
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
@@ -169,12 +172,36 @@ pub struct CrawlHookHandleParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub record: Option<PushedRecord>,
+    /// At `before_request`, the headers earlier `before_request` Hooks set
+    /// whose values hold Secret placeholders (ADRs 0092 and 0104): each
+    /// carries only its placeholder, never its resolved value.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub secret_headers: BTreeMap<String, SecretHeader>,
 }
 
-/// What a Hook answers once it returned: nothing yet, the work going on
-/// unchanged.
+/// What a Hook answers once it returned: at `before_request`, optional plain
+/// `headers` and Secret-placeholder `secret_headers` to attach to the request
+/// (ADRs 0092 and 0104); at any other stage, empty.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct CrawlHookHandled {}
+pub struct CrawlHookHandled {
+    /// Plain headers a `before_request` Hook adds to or sets on the request,
+    /// matched without regard to case; a header already claimed by an earlier
+    /// Hook's `secret_headers` is never overwritten (ADR 0104).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub headers: Option<BTreeMap<String, String>>,
+    /// Headers a `before_request` Hook sets whose values hold Secret
+    /// placeholders (ADRs 0092 and 0104): the engine resolves them after the
+    /// last `before_request` Hook, checks them against the request's URL at
+    /// every hop (failing with `secret_domain_not_allowed` on a hop outside
+    /// their bound domains so no value reaches another domain), and passes
+    /// only the placeholder to later Hooks, which cannot read or overwrite an
+    /// earlier Hook's secret header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub secret_headers: Option<BTreeMap<String, SecretHeader>>,
+}
 
 /// `crawl_hook.handle`.
 pub const CRAWL_HOOK_HANDLE: HandlerRequest = HandlerRequest {

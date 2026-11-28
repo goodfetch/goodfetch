@@ -545,6 +545,44 @@ impl EndpointSettings {
         Ok(())
     }
 
+    /// Judges `host` on `port`, resolving its addresses when
+    /// `egress.no_private_endpoints` is on so non-HTTP drivers (databases,
+    /// object storage, FTP/SFTP) refuse hostnames that resolve to private or
+    /// loopback addresses before connecting (ADR 0017).
+    ///
+    /// # Errors
+    ///
+    /// [`WholeFailure::Refused`] when the host or any resolved address is
+    /// refused; [`WholeFailure::Network`] when resolution fails while
+    /// `egress.no_private_endpoints` is on.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future abandons the lookup without opening a connection.
+    pub(crate) async fn judge_host(
+        &self,
+        named: &str,
+        host: &str,
+        port: u16,
+    ) -> Result<(), WholeFailure> {
+        let judged = Gate::Endpoint(self.policy)
+            .judge_host(host, named)
+            .map_err(WholeFailure::Refused)?;
+        if !self.policy.no_private_endpoints() {
+            return Ok(());
+        }
+        let server = Server {
+            host: judged.lookup_name(),
+            port,
+            plain: true,
+        };
+        let found = addresses(&server, &self.resolve)
+            .await
+            .map_err(WholeFailure::of)?;
+        judged.addresses(&found).map_err(WholeFailure::Refused)?;
+        Ok(())
+    }
+
     /// The same settings, presenting to each endpoint the client
     /// certificate `certificates` lists for its host.
     pub(crate) fn presenting(self, certificates: ClientCertificates) -> Self {

@@ -1525,6 +1525,16 @@ impl Session<'_> {
         let Some(error) = refusal else {
             return Flow::Continue;
         };
+        if let Some(params) = call.params() {
+            super::raw_call::record_refused(
+                method,
+                params,
+                error.code(),
+                &self.connection,
+                &self.dispatch.runs_of_calls,
+            )
+            .await;
+        }
         record(self.named(method), Some(error.code()));
         if self.send(failure_line(Some(id), &error, self.form())).await {
             Flow::Continue

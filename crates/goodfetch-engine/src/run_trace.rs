@@ -201,6 +201,31 @@ impl RunTrace {
         }))
     }
 
+    /// Appends one raw call line to `run_folder`'s `trace/calls.jsonl` and
+    /// flushes it, for a dead-owner takeover where no live `RunTrace` actor is
+    /// running (ADR 0099, issue 3183).
+    pub async fn write_raw_call_once(
+        owner: Arc<TaskOwner>,
+        run_folder: &Path,
+        work: CountedWork,
+        operation: &str,
+        arrived_at: Timestamp,
+        ended: Result<(), &str>,
+    ) -> io::Result<()> {
+        let line = encode_raw_call_line(operation, arrived_at, ended).map_err(io::Error::other)?;
+        let folder = run_folder.to_owned();
+        owner
+            .blocking(move || {
+                let mut files = Files::new(&folder, work);
+                files.append(Log::Calls, &line)?;
+                if let Some(file) = &mut files.held[Log::Calls.at()] {
+                    file.flush()?;
+                }
+                Ok(())
+            })
+            .await
+    }
+
     /// Starts the writer, unless an entry already did: the Run's work, once,
     /// counted on `E5.run_spawns`, and an entry's on `E5.spawns` when it
     /// tries again after a start failed.
@@ -381,6 +406,38 @@ impl RunTrace {
 #[derive(Debug)]
 pub struct CallLog(mpsc::Sender<Entry>);
 
+/// Encodes one JSONL line for the Run trace's raw call log (`trace/calls.jsonl`).
+fn encode_raw_call_line(
+    operation: &str,
+    arrived_at: Timestamp,
+    ended: Result<(), &str>,
+) -> serde_json::Result<Vec<u8>> {
+    /// A line of the raw call log, its members in the order written.
+    #[derive(Serialize)]
+    struct Line<'l> {
+        operation: &'l str,
+        raw: bool,
+        arrived_at: Timestamp,
+        ended: Ended<'l>,
+    }
+    /// How the call ended: `"answered"`, or `{"failed": code}`.
+    #[derive(Serialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Ended<'l> {
+        Answered,
+        Failed(&'l str),
+    }
+    let entry = Line {
+        operation,
+        raw: true,
+        arrived_at,
+        ended: ended.map_or_else(Ended::Failed, |()| Ended::Answered),
+    };
+    let mut line = serde_json::to_vec(&entry)?;
+    line.push(b'\n');
+    Ok(line)
+}
+
 impl CallLog {
     /// Records a raw call of `operation` that arrived at `arrived_at` and
     /// ended as `ended`: answered, or failed with its Error code. Its line
@@ -389,35 +446,13 @@ impl CallLog {
     /// full, and with a `debug` one once the Run has ended; a call that ends
     /// its Run writes its [`RawCallLine`] before that end.
     pub fn raw_call(&self, operation: &str, arrived_at: Timestamp, ended: Result<(), &str>) {
-        /// A line of the raw call log, its members in the order written.
-        #[derive(Serialize)]
-        struct Line<'l> {
-            operation: &'l str,
-            raw: bool,
-            arrived_at: Timestamp,
-            ended: Ended<'l>,
-        }
-        /// How the call ended: `"answered"`, or `{"failed": code}`.
-        #[derive(Serialize)]
-        #[serde(rename_all = "snake_case")]
-        enum Ended<'l> {
-            Answered,
-            Failed(&'l str),
-        }
-        let entry = Line {
-            operation,
-            raw: true,
-            arrived_at,
-            ended: ended.map_or_else(Ended::Failed, |()| Ended::Answered),
-        };
-        let mut line = match serde_json::to_vec(&entry) {
+        let line = match encode_raw_call_line(operation, arrived_at, ended) {
             Ok(line) => line,
             Err(error) => {
                 tracing::warn!(%error, "a raw call line of the Run trace cannot be encoded");
                 return;
             }
         };
-        line.push(b'\n');
         let sent = self.0.try_send(Entry {
             log: Log::Calls,
             line,

@@ -311,21 +311,55 @@ impl Link {
     }
 }
 
+/// The operation and arrival timestamp of a raw call, carried on its
+/// [`RawMark`] so a dead-owner takeover can still write its line to the
+/// Run's trace when the Run was not live in this engine (ADR 0099).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RawCallMeta {
+    pub(crate) operation: &'static str,
+    pub(crate) arrived_at: jiff::Timestamp,
+}
+
 /// A raw call's mark (ADR 0099): its line in the trace of the live Run it
 /// names, when it names one, which the Run's end writes for a call that
-/// ends that Run or waits for its end.
+/// ends that Run or waits for its end, plus its operation and arrival
+/// timestamp for a dead-owner takeover.
 #[derive(Clone, Debug)]
-pub(crate) struct RawMark(Option<Arc<RawCallLine>>);
+pub(crate) struct RawMark {
+    line: Option<Arc<RawCallLine>>,
+    meta: Option<RawCallMeta>,
+}
 
 impl RawMark {
     /// The mark of a raw call whose line is `line`, if it has one.
+    #[cfg(test)]
     pub(crate) fn new(line: Option<Arc<RawCallLine>>) -> Self {
-        Self(line)
+        Self { line, meta: None }
+    }
+
+    /// The mark of a raw call with its operation and arrival timestamp.
+    pub(crate) fn with_meta(
+        line: Option<Arc<RawCallLine>>,
+        operation: &'static str,
+        arrived_at: jiff::Timestamp,
+    ) -> Self {
+        Self {
+            line,
+            meta: Some(RawCallMeta {
+                operation,
+                arrived_at,
+            }),
+        }
     }
 
     /// Its line, when it is one of `run_id`'s trace.
     pub(crate) fn line_of(&self, run_id: &RunId) -> Option<&Arc<RawCallLine>> {
-        self.0.as_ref().filter(|line| line.run() == run_id)
+        self.line.as_ref().filter(|line| line.run() == run_id)
+    }
+
+    /// Its operation and arrival timestamp, when carried.
+    pub(crate) fn meta(&self) -> Option<RawCallMeta> {
+        self.meta
     }
 }
 

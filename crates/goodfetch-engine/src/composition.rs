@@ -419,6 +419,11 @@ impl Answered {
     pub(crate) fn into_line(self) -> Vec<u8> {
         self.0
     }
+
+    /// Its encoded JSON-RPC response bytes.
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 /// What drives a kind of Run, such as Foxhound's crawl's delivery, given

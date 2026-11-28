@@ -21,6 +21,7 @@ use rstest::rstest;
 use serde_json::{Value, json};
 
 use super::run::{call, run_folder};
+use super::takeover::killed_after;
 use super::{Client, attached_on, engine_with, hello};
 use crate::call_error::CallError;
 use crate::composition::{CallContext, Contribution, Handler, RunOfCall};
@@ -190,16 +191,151 @@ fn a_generated_call_writes_nothing_to_the_runs_trace() {
     assert_eq!(lines, Vec::<Value>::new());
 }
 
-/// A raw call's `_meta` holding more than the mark is refused as a
-/// generated call's is, before its handler, and so is in no Run trace.
+/// A raw call refused before its handler — invalid `_meta`, `not_in_product`,
+/// or a reach refusal (`person_required`) — is recorded in the trace of the
+/// live Run it names, with its Error code (ADR 0099, issue 3183).
 /// Covers: story:11-181
 #[test]
-fn a_raw_call_whose_meta_is_refused_writes_nothing_to_the_runs_trace() {
-    let mut refused = raw(&json!({ "run_id": RUN }));
-    refused["_meta"]["baggage"] = json!("forged");
+fn a_raw_call_whose_meta_is_refused_is_recorded_in_its_runs_trace() {
+    let mut bad_meta = raw(&json!({ "run_id": RUN }));
+    bad_meta["_meta"]["baggage"] = json!("forged");
+    let env = TestEnv::new();
+    let engine = engine_with(Product::Collie, Some(pages()));
 
-    let (replies, lines) = traced(&[("run.usage", refused)]);
+    let replies = attached_on(&engine, &env, |mut client: Client| async move {
+        client.send(&[hello("collie", "0.1")]).await;
+        client.next().await;
+        call(&mut client, 1, "run.start", json!({ "run_id": RUN })).await;
+        let r1 = call(&mut client, 2, "run.usage", bad_meta).await;
+        let r2 = call(
+            &mut client,
+            3,
+            "crawl.start",
+            raw(&json!({ "run_id": RUN })),
+        )
+        .await;
+        let r3 = call(
+            &mut client,
+            4,
+            "usage.raise",
+            raw(&json!({ "run_id": RUN })),
+        )
+        .await;
+        let r4 = call(&mut client, 5, "crawl.start", raw(&json!({}))).await;
+        call(&mut client, 6, "run.finish", json!({ "run_id": RUN })).await;
+        vec![r1, r2, r3, r4]
+    });
 
     assert_eq!(replies[0]["error"]["data"]["code"], json!("invalid_params"));
-    assert_eq!(lines, Vec::<Value>::new());
+    assert_eq!(replies[1]["error"]["data"]["code"], json!("not_in_product"));
+    assert_eq!(
+        replies[2]["error"]["data"]["code"],
+        json!("person_required")
+    );
+    assert_eq!(replies[3]["error"]["data"]["code"], json!("not_in_product"));
+    assert_eq!(
+        raw_call_lines(&run_folder(&env, RUN).join(RUN_TRACE_CALLS)),
+        [
+            json!({ "operation": "run.usage", "raw": true, "ended": { "failed": "invalid_params" } }),
+            json!({ "operation": "crawl.start", "raw": true, "ended": { "failed": "not_in_product" } }),
+            json!({ "operation": "usage.raise", "raw": true, "ended": { "failed": "person_required" } }),
+        ]
+    );
+}
+
+/// Two raw ending calls on one Run sent at once are each recorded as a line of
+/// its trace before the Run's end closes the writer (ADR 0099, issue 3183).
+/// Covers: story:11-181
+#[test]
+fn two_concurrent_raw_ending_calls_are_both_recorded_in_their_runs_trace() {
+    let env = TestEnv::new();
+    let engine = engine_with(Product::Collie, Some(pages()));
+
+    let replies = attached_on(&engine, &env, |mut client: Client| async move {
+        client.send(&[hello("collie", "0.1")]).await;
+        client.next().await;
+        call(&mut client, 1, "run.start", json!({ "run_id": RUN })).await;
+        let abort = raw(&json!({ "run_id": RUN }));
+        client
+            .send(&[
+                json!({ "jsonrpc": "2.0", "id": 2, "method": "run.abort", "params": abort }),
+                json!({ "jsonrpc": "2.0", "id": 3, "method": "run.abort", "params": abort }),
+            ])
+            .await;
+        vec![client.next().await.unwrap(), client.next().await.unwrap()]
+    });
+
+    assert_eq!(replies[0]["result"]["lifecycle"], json!("stopped"));
+    assert_eq!(replies[1]["result"]["lifecycle"], json!("stopped"));
+    assert_eq!(
+        raw_call_lines(&run_folder(&env, RUN).join(RUN_TRACE_CALLS)),
+        [
+            json!({ "operation": "run.abort", "raw": true, "ended": "answered" }),
+            json!({ "operation": "run.abort", "raw": true, "ended": "answered" }),
+        ]
+    );
+}
+
+/// A raw `run.abort` taken over from a dead owner is recorded in the Run's
+/// trace (ADR 0099, issue 3183).
+/// Covers: story:11-181
+#[test]
+fn a_raw_abort_taken_over_from_a_dead_owner_is_recorded_in_the_runs_trace() {
+    let env = TestEnv::new();
+    killed_after(&env, &[("run.start", json!({ "run_id": "orphan" }))]);
+
+    let reply = attached_on(
+        &engine_with(Product::Collie, None),
+        &env,
+        |mut client: Client| async move {
+            client.send(&[hello("collie", "0.1")]).await;
+            client.next().await;
+            call(
+                &mut client,
+                1,
+                "run.abort",
+                raw(&json!({ "run_id": "orphan" })),
+            )
+            .await
+        },
+    );
+
+    assert_eq!(reply["result"]["lifecycle"], json!("stopped"));
+    assert_eq!(
+        raw_call_lines(&run_folder(&env, "orphan").join(RUN_TRACE_CALLS)),
+        [json!({ "operation": "run.abort", "raw": true, "ended": "answered" })]
+    );
+}
+
+/// A raw `run.start` — with an explicit `run_id` or one generated by the
+/// handler — is recorded as a raw line in the trace of the Run it starts
+/// (ADR 0099, issue 3183).
+/// Covers: story:11-181
+#[rstest]
+#[case::explicit_id(Some(RUN))]
+#[case::generated_id(None)]
+fn a_raw_run_start_is_recorded_in_the_run_it_starts(#[case] explicit: Option<&str>) {
+    let env = TestEnv::new();
+    let engine = engine_with(Product::Collie, Some(pages()));
+
+    let started_id = attached_on(&engine, &env, |mut client: Client| async move {
+        client.send(&[hello("collie", "0.1")]).await;
+        client.next().await;
+        let params = match explicit {
+            Some(id) => raw(&json!({ "run_id": id })),
+            None => raw(&json!({})),
+        };
+        let started = call(&mut client, 1, "run.start", params).await;
+        let run_id = started["result"]["run_id"]
+            .as_str()
+            .expect("run.start returns run_id")
+            .to_owned();
+        call(&mut client, 2, "run.finish", json!({ "run_id": run_id })).await;
+        run_id
+    });
+
+    assert_eq!(
+        raw_call_lines(&run_folder(&env, &started_id).join(RUN_TRACE_CALLS)),
+        [json!({ "operation": "run.start", "raw": true, "ended": "answered" })]
+    );
 }

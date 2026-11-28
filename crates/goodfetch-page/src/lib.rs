@@ -66,6 +66,7 @@ mod saved_identity;
 mod sessions;
 mod state_import;
 mod trace;
+pub mod turns;
 pub mod url_pattern;
 mod version_check;
 mod wall_state;

@@ -51,6 +51,7 @@ sessions = ["access_mode", "approvals", "browser_fetch", "browser_run", "cdp", "
 state_import = []
 robots_txt = []
 trace = ["browser_run"]
+turns = ["cdp", "trace"]
 url_pattern = []
 version_check = []
 wall_state = []

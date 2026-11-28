@@ -1674,7 +1674,15 @@ impl Drop for NavigationCall<'_> {
     }
 }
 
+/// Raw CDP event subscription returned by [`PageDriver::subscribe_raw_cdp`].
+pub(crate) type RawCdpSubscription = Subscription;
+
 impl PageDriver {
+    /// The page's target CDP session ID.
+    pub(crate) fn target_session_id(&self) -> &str {
+        &self.session.0
+    }
+
     /// The page's main frame.
     pub(crate) fn main_frame(&self) -> &FrameId {
         &self.frame

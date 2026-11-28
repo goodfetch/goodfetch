@@ -217,6 +217,7 @@ mod served_calls;
 mod service_manager;
 mod session_pool;
 mod sinks;
+mod sinks_security;
 mod site;
 mod sitemap;
 mod skill_install;

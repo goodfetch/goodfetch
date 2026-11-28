@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
+use goodfetch_engine::hostile_input::{HeaderValueInvalid, check_header_value};
 use goodfetch_engine::http_client::WholeFailure;
 use goodfetch_engine::notification_endpoint::{MailConnection, NotificationEndpoint};
 use mail_builder::MessageBuilder;
@@ -31,6 +32,9 @@ pub enum SmtpError {
     /// Invalid SMTP destination URL or missing recipient/sender.
     #[error("invalid SMTP Sink configuration: {0}")]
     Config(String),
+    /// An SMTP header value holds a CR, an LF or a NUL (ADR 0067).
+    #[error("SMTP header `{}` holds a CR, an LF or a NUL", .0.name)]
+    HeaderInvalid(HeaderValueInvalid),
     /// Transport/confinement error opening or upgrading the mail connection.
     #[error("SMTP endpoint failure: {0:?}")]
     Endpoint(WholeFailure),
@@ -138,6 +142,8 @@ impl SmtpSink {
             .ok_or_else(|| {
                 SmtpError::Config("missing recipient (`to` query param or `target`)".into())
             })?;
+        check_header_value("From", &from).map_err(SmtpError::HeaderInvalid)?;
+        check_header_value("To", &to).map_err(SmtpError::HeaderInvalid)?;
         let username =
             (!url.username().is_empty()).then(|| crate::contract::percent_decode(url.username()));
         let password = url
@@ -217,6 +223,11 @@ impl SmtpSink {
             batch.dataset,
             batch.records.len()
         );
+        check_header_value("Subject", &subject).map_err(SmtpError::HeaderInvalid)?;
+        check_header_value("X-Goodfetch-Delivery-Id", &delivery_id)
+            .map_err(SmtpError::HeaderInvalid)?;
+        check_header_value("X-Goodfetch-Run-Id", &batch.run.run_id)
+            .map_err(SmtpError::HeaderInvalid)?;
         let raw_message = MessageBuilder::new()
             .from(self.from.as_str())
             .to(self.to.as_str())
@@ -285,6 +296,7 @@ pub fn map_smtp_error(error: SmtpError) -> Failure {
         SmtpError::Config(msg) | SmtpError::Serialize(msg) => {
             Failure::new(FailureKind::Permanent, msg)
         }
+        SmtpError::HeaderInvalid(_) => Failure::new(FailureKind::Permanent, error.to_string()),
         SmtpError::NoStartTls => Failure::new(
             FailureKind::Permanent,
             "SMTP server does not advertise STARTTLS",
@@ -296,7 +308,9 @@ pub fn map_smtp_error(error: SmtpError) -> Failure {
         SmtpError::Endpoint(err) => {
             let text = format!("{err:?}");
             match err {
-                WholeFailure::Refused(_) => Failure::new(FailureKind::Permanent, text),
+                WholeFailure::Refused(refused) => {
+                    Failure::new(FailureKind::Permanent, text).with_egress_rule(refused.rule)
+                }
                 WholeFailure::CertificateInvalid(_)
                 | WholeFailure::ClientCertificate(_)
                 | WholeFailure::Network => Failure::new(FailureKind::Transient, text),

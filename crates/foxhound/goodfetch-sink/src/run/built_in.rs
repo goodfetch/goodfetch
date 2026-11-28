@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use goodfetch_engine::clock::Clock;
+use goodfetch_engine::mask::{Reach, SHORT};
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
 use goodfetch_engine::secrets::{Purpose, RunSecrets};
 use goodfetch_engine::tasks::TaskStarter;
@@ -532,12 +533,16 @@ impl Destination<'_> {
             layer: Some(self.layer),
             run_id: self.run_id,
         };
-        secrets
+        let resolved = secrets
             .resolve(&reference, &purpose)
             .await
             .map_err(|error| {
                 format!("its `{key_suffix}` (`{raw_reference}`) did not resolve: {error}")
-            })
+            })?;
+        if key_suffix == "destination" {
+            mask_destination_components(&placeholder, resolved.expose_secret(), secrets);
+        }
+        Ok(resolved)
     }
 
     async fn open_sqlite(
@@ -584,6 +589,9 @@ impl Destination<'_> {
     ) -> Result<(WebhookSink, usize), String> {
         let url =
             Url::parse(url_text).map_err(|error| format!("its webhook URL is invalid: {error}"))?;
+        self.endpoint
+            .judge(&url)
+            .map_err(|_| "Sink destination endpoint refused by egress policy".to_owned())?;
         let webhook_settings = self.settings.webhook.as_ref();
         let secret_ref = webhook_settings
             .and_then(|w| w.signing_secret.as_deref())
@@ -609,5 +617,57 @@ impl Destination<'_> {
         let sink = WebhookSink::new(self.name, url, signer, self.endpoint.clone(), clock, config)
             .map_err(|error| error.to_string())?;
         Ok((sink, max_batch_bytes))
+    }
+}
+
+/// Registers credential parts embedded inside a Sink destination URL (userinfo
+/// password and sensitive/non-trivial query values) with the Run's [`Mask`] so
+/// that an upstream error echoing only the password or query token is still
+/// redacted in Notifications, dead letters and logs (ADRs 0015 and 0067).
+fn mask_destination_components(placeholder: &str, destination: &str, secrets: &RunSecrets) {
+    let Ok(url) = Url::parse(destination) else {
+        return;
+    };
+    let mask = secrets.mask();
+    if let Some(password) = url.password()
+        && !password.is_empty()
+    {
+        mask.join(
+            placeholder,
+            &SecretString::from(password.to_owned()),
+            Reach::Value,
+        );
+        let decoded = crate::contract::percent_decode(password);
+        if decoded != password && !decoded.is_empty() {
+            mask.join(placeholder, &SecretString::from(decoded), Reach::Value);
+        }
+    }
+    for (key, value) in url.query_pairs() {
+        if value.is_empty() {
+            continue;
+        }
+        let lower = key.to_ascii_lowercase();
+        let is_credential_key = matches!(
+            lower.as_str(),
+            "token"
+                | "secret"
+                | "key"
+                | "api_key"
+                | "apikey"
+                | "password"
+                | "passwd"
+                | "access_token"
+                | "auth"
+                | "sig"
+                | "signature"
+                | "service_account_key"
+        );
+        if is_credential_key || value.chars().count() >= SHORT {
+            mask.join(
+                placeholder,
+                &SecretString::from(value.into_owned()),
+                Reach::Value,
+            );
+        }
     }
 }

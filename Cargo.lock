@@ -3502,6 +3502,7 @@ dependencies = [
  "rusqlite",
  "schemars",
  "scraper",
+ "secrecy",
  "serde",
  "serde_json",
  "sha2 0.10.9",

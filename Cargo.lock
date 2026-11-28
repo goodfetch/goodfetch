@@ -3008,6 +3008,7 @@ dependencies = [
  "glob",
  "goodfetch-dev-workspace-hack",
  "goodfetch-workspace-hack",
+ "html5ever 0.39.0",
  "lol_html",
  "moka",
  "regex",

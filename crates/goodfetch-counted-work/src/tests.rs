@@ -163,3 +163,97 @@ fn a_kept_compilation_counts_once_for_its_text_and_its_rules_version() {
         )
     );
 }
+
+/// Maximum element depth from the document root (`<html>` is 1, `<body>` is 2).
+fn max_element_depth(parsed: &super::ParsedHtml) -> usize {
+    let mut deepest = 0;
+    let mut stack = vec![(parsed.root(), 0usize)];
+    while let Some((node, depth)) = stack.pop() {
+        let next_depth = if node.is_element() { depth + 1 } else { depth };
+        deepest = deepest.max(next_depth);
+        for child in node.children_it(false) {
+            stack.push((child, next_depth));
+        }
+    }
+    deepest
+}
+
+#[test]
+fn parse_html_bounds_dom_depth_to_512_and_keeps_deep_text() {
+    let work = CountedWork::default();
+    let depth = 12_000;
+    let html = format!(
+        "<!doctype html><html><body>{}<p>Deep text</p><script>var secret = 1;</script><style>.x{{color:red}}</style>{}<p id=after>After</p></body></html>",
+        "<div>".repeat(depth),
+        "</div>".repeat(depth),
+    );
+
+    let parsed = work.parse_html(Row::PageParses, &html);
+
+    assert_eq!(max_element_depth(&parsed), super::MAX_HTML_NESTING_DEPTH);
+    let body_text = parsed.body().unwrap().text();
+    assert!(
+        body_text.contains("Deep text"),
+        "body text was {body_text:?}"
+    );
+    assert!(
+        !body_text.contains("secret") && !body_text.contains("color:red"),
+        "script/style body leaked into visible text: {body_text:?}"
+    );
+    let after = work.literal_selector(Row::PageSelectorCompilations, "body > p#after");
+    assert_eq!(parsed.select_matcher(&after).text().as_ref(), "After");
+}
+
+#[test]
+fn parse_html_handles_adversarial_deep_patterns_within_depth_cap() {
+    let work = CountedWork::default();
+    let alternating = format!(
+        "<body>{}Inner{}</body>",
+        "<div><span>".repeat(5_000),
+        "</span></div>".repeat(5_000),
+    );
+    let mismatched = format!(
+        "<body>{}{}Leaf</body>",
+        "<div>".repeat(510),
+        "</span><div>".repeat(5_000),
+    );
+    let templates = format!(
+        "<body>{}<p>Inside</p>{}</body>",
+        "<template>".repeat(2_000),
+        "</template>".repeat(2_000),
+    );
+
+    for (label, html) in [
+        ("alternating", alternating),
+        ("mismatched", mismatched),
+        ("templates", templates),
+    ] {
+        let parsed = work.parse_html(Row::PageParses, &html);
+        assert!(
+            max_element_depth(&parsed) <= super::MAX_HTML_NESTING_DEPTH,
+            "{label}: element depth {} exceeded {}",
+            max_element_depth(&parsed),
+            super::MAX_HTML_NESTING_DEPTH
+        );
+    }
+}
+
+#[test]
+fn parse_html_keeps_normal_documents_within_depth_512_unchanged() {
+    let work = CountedWork::default();
+    // `html` (1) -> `body` (2) -> 508 `div`s (510) -> `p` (511) -> `em` (512).
+    let depth = super::MAX_HTML_NESTING_DEPTH - 4;
+    let html = format!(
+        "<!doctype html><html><head><title>Ok</title></head><body>{}<img src=\"a.png\"><p>Hello <em>world</em></p>{}</body></html>",
+        "<div>".repeat(depth),
+        "</div>".repeat(depth),
+    );
+
+    let parsed = work.parse_html(Row::PageParses, &html);
+
+    assert_eq!(max_element_depth(&parsed), super::MAX_HTML_NESTING_DEPTH);
+    let em = work.literal_selector(Row::PageSelectorCompilations, "p > em");
+    assert_eq!(parsed.select_matcher(&em).text().as_ref(), "world");
+    let img = work.literal_selector(Row::PageSelectorCompilations, "img");
+    assert_eq!(parsed.select_matcher(&img).length(), 1);
+}

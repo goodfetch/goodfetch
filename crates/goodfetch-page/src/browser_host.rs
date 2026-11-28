@@ -21,6 +21,7 @@
 )]
 
 mod negotiation;
+mod offline;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicI64, AtomicU8, AtomicUsize, Ordering};

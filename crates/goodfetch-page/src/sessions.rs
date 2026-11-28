@@ -44,7 +44,7 @@
 mod ends;
 mod index;
 mod life;
-mod lifecycle;
+pub(crate) mod lifecycle;
 mod memory;
 pub(crate) mod robots_txt;
 mod session_pages;

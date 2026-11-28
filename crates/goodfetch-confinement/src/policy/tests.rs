@@ -283,3 +283,51 @@ fn nothing_a_user_or_a_plugin_sets_names_a_way_out_of_confinement() {
         .collect();
     assert_eq!(ways_out, Vec::<&String>::new());
 }
+
+#[test]
+fn debug_formatting_redacts_proxy_passwords_and_policy_env_values() {
+    use crate::launch::{ProxyLoopback, ProxyRelay};
+
+    let relay = ProxyRelay {
+        control_fd: 3,
+        username: "user-1".to_owned(),
+        password: "secret-relay-password".to_owned(),
+    };
+    let relay_dbg = format!("{relay:?}");
+    assert!(relay_dbg.contains("[REDACTED]"), "{relay_dbg}");
+    assert!(!relay_dbg.contains("secret-relay-password"), "{relay_dbg}");
+
+    let loopback = ProxyLoopback {
+        port: 43123,
+        username: "user-2".to_owned(),
+        password: "secret-loopback-password".to_owned(),
+    };
+    let loopback_dbg = format!("{loopback:?}");
+    assert!(loopback_dbg.contains("[REDACTED]"), "{loopback_dbg}");
+    assert!(
+        !loopback_dbg.contains("secret-loopback-password"),
+        "{loopback_dbg}"
+    );
+
+    let instance = Instance {
+        bundle: PathBuf::from("/bundle"),
+        runtime: None,
+        folders: Vec::new(),
+        env: BTreeMap::from([("API_TOKEN".to_owned(), "secret-env-value".to_owned())]),
+    };
+    let instance_dbg = format!("{instance:?}");
+    assert!(instance_dbg.contains("API_TOKEN"), "{instance_dbg}");
+    assert!(!instance_dbg.contains("secret-env-value"), "{instance_dbg}");
+
+    let policy = Policy {
+        network_level: NetworkLevel::None,
+        reads: Vec::new(),
+        writes: Vec::new(),
+        executables: Vec::new(),
+        env: BTreeMap::from([("API_TOKEN".to_owned(), "secret-policy-value".to_owned())]),
+        limits: Limits::default(),
+    };
+    let policy_dbg = format!("{policy:?}");
+    assert!(policy_dbg.contains("API_TOKEN"), "{policy_dbg}");
+    assert!(!policy_dbg.contains("secret-policy-value"), "{policy_dbg}");
+}

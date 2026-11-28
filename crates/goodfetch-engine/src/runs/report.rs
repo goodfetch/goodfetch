@@ -729,13 +729,14 @@ fn record_plugin(connection: &Connection, plugin: &PluginRun) -> rusqlite::Resul
     connection
         .prepare_cached(
             "INSERT OR REPLACE INTO run_plugins \
-             (name, form, origin, digest, network_level, confinement, confinement_missing) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             (name, form, kind, origin, digest, network_level, confinement, confinement_missing) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )
         .and_then(|mut cached| {
             cached.execute((
                 &plugin.name,
                 plugin.form.as_str(),
+                &plugin.kind,
                 origin,
                 &plugin.digest,
                 &plugin.network_level,
@@ -750,21 +751,23 @@ fn record_plugin(connection: &Connection, plugin: &PluginRun) -> rusqlite::Resul
 /// `None` when none ran.
 pub(super) fn run_plugins(connection: &Connection) -> rusqlite::Result<Option<Vec<PluginRun>>> {
     let mut statement = connection.prepare_cached(
-        "SELECT name, form, origin, digest, network_level, confinement, confinement_missing \
+        "SELECT name, form, kind, origin, digest, network_level, confinement, confinement_missing \
          FROM run_plugins ORDER BY name",
     )?;
     let rows = statement
         .query_map([], |row| {
             let form: String = row.get(1)?;
-            let origin: Option<String> = row.get(2)?;
-            let confinement: String = row.get(5)?;
-            let missing: String = row.get(6)?;
+            let kind: Option<String> = row.get(2)?;
+            let origin: Option<String> = row.get(3)?;
+            let confinement: String = row.get(6)?;
+            let missing: String = row.get(7)?;
             Ok(PluginRun {
                 name: row.get(0)?,
                 form: PluginForm::from_stored(&form),
+                kind,
                 origin: origin.as_deref().and_then(Origin::from_stored),
-                digest: row.get(3)?,
-                network_level: row.get(4)?,
+                digest: row.get(4)?,
+                network_level: row.get(5)?,
                 confinement: PluginConfinement::from_stored(&confinement),
                 confinement_missing: serde_json::from_str(&missing)
                     .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
@@ -846,6 +849,7 @@ mod tests {
                 "CREATE TABLE run_plugins (
                     name TEXT NOT NULL PRIMARY KEY,
                     form TEXT NOT NULL DEFAULT 'process',
+                    kind TEXT,
                     origin TEXT,
                     digest TEXT,
                     network_level TEXT NOT NULL,
@@ -859,6 +863,7 @@ mod tests {
         let direct = PluginRun {
             name: "pager".to_owned(),
             form: PluginForm::Process,
+            kind: None,
             origin: Some(Origin::ThirdParty),
             digest: Some(
                 "sha256:0000000000000000000000000000000000000000000000000000000000000001"

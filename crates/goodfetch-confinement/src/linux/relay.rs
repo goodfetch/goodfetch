@@ -17,7 +17,11 @@ use std::io::{self, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Maximum concurrent connections bridged by the Linux `proxy_tcp` relay child.
+const MAX_RELAY_CONNECTIONS: usize = 128;
 
 /// Standard inherited file descriptor number for the engine-to-shim relay
 /// control socket on Linux.
@@ -239,20 +243,26 @@ fn run_relay_child(control_fd: RawFd, listener: &TcpListener) -> ! {
     }
     // SAFETY: `control_fd` is owned exclusively by the relay child after fork.
     let control = Arc::new(Mutex::new(unsafe { UnixStream::from_raw_fd(control_fd) }));
+    let active = Arc::new(AtomicUsize::new(0));
     for accepted in listener.incoming() {
         let Ok(client) = accepted else {
             break;
         };
+        let Some(guard) = RelayConnectionGuard::try_acquire(&active) else {
+            drop(client);
+            continue;
+        };
         let control = Arc::clone(&control);
-        let _ = std::thread::spawn(move || {
+        let _ = std::thread::Builder::new().spawn(move || {
+            let _guard = guard;
             let upstream = {
-                let Ok(mut guard) = control.lock() else {
+                let Ok(mut control_guard) = control.lock() else {
                     return;
                 };
-                if guard.write_all(&[CONNECT_REQUEST]).is_err() {
+                if control_guard.write_all(&[CONNECT_REQUEST]).is_err() {
                     return;
                 }
-                let Ok(fd) = recv_fd(guard.as_raw_fd()) else {
+                let Ok(fd) = recv_fd(control_guard.as_raw_fd()) else {
                     return;
                 };
                 // SAFETY: `fd` is a connected AF_UNIX stream received via SCM_RIGHTS.
@@ -263,6 +273,25 @@ fn run_relay_child(control_fd: RawFd, listener: &TcpListener) -> ! {
     }
     // SAFETY: relay child terminates immediately when the listener closes.
     unsafe { libc::_exit(0) }
+}
+
+struct RelayConnectionGuard(Arc<AtomicUsize>);
+
+impl RelayConnectionGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
+        counter
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < MAX_RELAY_CONNECTIONS).then_some(current + 1)
+            })
+            .ok()
+            .map(|_| Self(Arc::clone(counter)))
+    }
+}
+
+impl Drop for RelayConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Copies bytes bidirectionally between the Plugin's TCP socket and the

@@ -322,6 +322,7 @@ fn direct_destination_extraction_finds_urls_and_broker_hosts_and_skips_secret_fi
 #[case::zone_id_url("postgres://[fe80::1%25eth0]:5432/db")]
 #[case::forbidden_file_scheme("file:///etc/passwd")]
 #[case::forbidden_gopher_scheme("gopher://example.com:70/")]
+#[case::non_host_unix_url("unix:///var/run/docker.sock")]
 fn direct_destination_check_refuses_metadata_link_local_and_forbidden_schemes(
     #[case] destination: &str,
 ) {
@@ -340,4 +341,51 @@ fn direct_destination_check_refuses_metadata_link_local_and_forbidden_schemes(
     ));
     let err = result.unwrap_err();
     assert_eq!(err.code(), "egress_refused", "for {destination}: {err:?}");
+}
+
+#[test]
+fn direct_destination_extraction_catches_non_host_urls_expanded_keys_and_bare_hosts() {
+    let values = serde_json::from_value(json!({
+        "socket": "unix:///var/run/docker.sock",
+        "pg_host": "db.internal:5432",
+        "addr": "10.0.0.5:6379",
+        "target": "cache.internal",
+        "unlisted_ip": "169.254.169.254",
+        "unlisted_host_port": "redis.internal:6379",
+        "label": "plain-text-not-a-host",
+        "time": "12:34",
+    }))
+    .unwrap();
+
+    let found = extract_direct_destinations(&values, &[]);
+
+    assert!(found.contains(&DirectDestination::ForbiddenScheme(
+        "unix:///var/run/docker.sock".to_owned()
+    )));
+    assert!(found.contains(&DirectDestination::Host {
+        named: "db.internal:5432".to_owned(),
+        host: "db.internal".to_owned(),
+        port: 5432,
+    }));
+    assert!(found.contains(&DirectDestination::Host {
+        named: "10.0.0.5:6379".to_owned(),
+        host: "10.0.0.5".to_owned(),
+        port: 6379,
+    }));
+    assert!(found.contains(&DirectDestination::Host {
+        named: "cache.internal".to_owned(),
+        host: "cache.internal".to_owned(),
+        port: 1,
+    }));
+    assert!(found.contains(&DirectDestination::Host {
+        named: "169.254.169.254".to_owned(),
+        host: "169.254.169.254".to_owned(),
+        port: 1,
+    }));
+    assert!(found.contains(&DirectDestination::Host {
+        named: "redis.internal:6379".to_owned(),
+        host: "redis.internal".to_owned(),
+        port: 6379,
+    }));
+    assert_eq!(found.len(), 6);
 }

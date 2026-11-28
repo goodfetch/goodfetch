@@ -170,12 +170,13 @@ const SCHEMA: &[&str] = &[
         sessions TEXT NOT NULL,
         folder TEXT
     ) STRICT",
-    // Each Plugin or SDK handler that ran in the Run, with its form, origin,
-    // digest, network level, confinement state and any confinement parts the
-    // host lacked (ADRs 0016, 0033 and 0104).
+    // Each Plugin or SDK handler that ran in the Run, with its form, kind,
+    // origin, digest, network level, confinement state and any confinement
+    // parts the host lacked (ADRs 0016, 0033 and 0104).
     "CREATE TABLE IF NOT EXISTS run_plugins (
         name TEXT NOT NULL PRIMARY KEY,
         form TEXT NOT NULL DEFAULT 'process',
+        kind TEXT,
         origin TEXT,
         digest TEXT,
         network_level TEXT NOT NULL,

@@ -272,6 +272,7 @@ impl ReportPart for Seeded {
         report.plugins = Some(vec![PluginRun {
             name: "sink-s3".to_owned(),
             form: PluginForm::Process,
+            kind: None,
             origin: None,
             digest: None,
             network_level: "egress".to_owned(),

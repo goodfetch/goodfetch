@@ -463,7 +463,7 @@ fn block_on_without_executor<F: std::future::Future>(future: F) -> F::Output {
     }
 }
 
-/// `Collie::extractor_requests(name)` returns an `EventStream<HandlerCall>`:
+/// `Collie::extract_requests(name)` returns an `EventStream<HandlerCall>`:
 /// - receives calls for the declared name;
 /// - refuses undeclared names and a second stream on the same name with `setting_invalid`;
 /// - a call dropped unanswered fails `page.formats` with `extractor_unavailable` (retryable);
@@ -498,16 +498,16 @@ fn rust_extractor_requests_event_stream_and_drop_unavailable() {
         .unwrap();
 
         // Undeclared name -> setting_invalid.
-        let undeclared = collie.extractor_requests("not_declared").unwrap_err();
+        let undeclared = collie.extract_requests("not_declared").unwrap_err();
         assert_eq!(
             undeclared.code(),
             ErrorCode::SETTING_INVALID,
             "{undeclared}"
         );
 
-        let mut stream = collie.extractor_requests("stream_ext").unwrap();
+        let mut stream = collie.extract_requests("stream_ext").unwrap();
         // Second stream on same name -> setting_invalid.
-        let duplicate = collie.extractor_requests("stream_ext").unwrap_err();
+        let duplicate = collie.extract_requests("stream_ext").unwrap_err();
         assert_eq!(duplicate.code(), ErrorCode::SETTING_INVALID, "{duplicate}");
 
         let run = collie.start().await.unwrap();
@@ -564,7 +564,7 @@ fn rust_extractor_requests_event_stream_and_drop_unavailable() {
 }
 
 /// The Rust async handler API spawns no task of its own: connecting, opening
-/// `extractor_requests`, running, and closing all complete on a bare
+/// `extract_requests`, running, and closing all complete on a bare
 /// `std::thread` with no Tokio runtime entered (the executor-free check).
 ///
 /// Covers: story:7-74
@@ -583,7 +583,7 @@ fn rust_handler_event_stream_is_executor_free() {
         );
         block_on_without_executor(async move {
             let collie = Collie::connect(options).await.unwrap();
-            let mut ext = collie.extractor_requests("exec_free_ext").unwrap();
+            let mut ext = collie.extract_requests("exec_free_ext").unwrap();
             let _notif = collie.notification_requests("exec_free_notif").unwrap();
             let _secret = collie.secret_provider_requests("exec_free_secret").unwrap();
             let run = collie.start().await.unwrap();

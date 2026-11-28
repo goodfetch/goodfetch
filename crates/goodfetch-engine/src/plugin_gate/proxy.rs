@@ -19,8 +19,10 @@ use std::time::Duration;
 
 use futures_util::future::BoxFuture;
 use serde::Serialize;
+use subtle::ConstantTimeEq as _;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use url::{Origin, Url};
 
@@ -30,6 +32,12 @@ use crate::tasks::{TaskOwner, TaskStarter};
 
 /// Maximum bytes read for an HTTP proxy request header block.
 const MAX_HTTP_HEAD: usize = 16 * 1024;
+
+/// Maximum concurrent client connections accepted by one [`PluginProxy`].
+const MAX_PROXY_CONNECTIONS: usize = 128;
+
+/// Maximum duration allowed for SOCKS5 or HTTP proxy handshake reads.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Which transport carried a Plugin's opaque stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -113,20 +121,11 @@ impl ProxyCredentials {
 
     /// Constant-time credential verification.
     fn verify(&self, user: &str, pass: &str) -> bool {
-        constant_time_eq(self.username.as_bytes(), user.as_bytes())
-            && constant_time_eq(self.password.as_bytes(), pass.as_bytes())
+        bool::from(
+            self.username.as_bytes().ct_eq(user.as_bytes())
+                & self.password.as_bytes().ct_eq(pass.as_bytes()),
+        )
     }
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0_u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 /// Optional sink for observing the exact [`CallError`] when the proxy refuses
@@ -146,6 +145,7 @@ struct Shared {
     accountant: Option<Arc<dyn StreamAccountant>>,
     observer: Option<Arc<dyn RefusalObserver>>,
     open_streams: Arc<AtomicUsize>,
+    connections: Arc<Semaphore>,
     stopping: CancellationToken,
 }
 
@@ -207,19 +207,27 @@ impl PluginProxy {
             accountant,
             observer,
             open_streams: Arc::new(AtomicUsize::new(0)),
+            connections: Arc::new(Semaphore::new(MAX_PROXY_CONNECTIONS)),
             stopping: stopping.clone(),
         });
         let task_shared = Arc::clone(&shared);
         let task_owner = TaskStarter::clone(owner);
         owner.spawn(async move {
             loop {
+                let permit = stopping
+                    .run_until_cancelled(Arc::clone(&task_shared.connections).acquire_owned())
+                    .await;
+                let Some(Ok(permit)) = permit else {
+                    break;
+                };
                 let accepted = stopping.run_until_cancelled(listener.accept()).await;
                 let Some(Ok((stream, _))) = accepted else {
+                    drop(permit);
                     break;
                 };
                 let conn_shared = Arc::clone(&task_shared);
                 task_owner.spawn(async move {
-                    serve_stream(conn_shared, stream, None).await;
+                    serve_stream(conn_shared, stream, None, permit).await;
                 });
             }
         });
@@ -259,6 +267,7 @@ impl PluginProxy {
             accountant,
             observer: None,
             open_streams: Arc::new(AtomicUsize::new(0)),
+            connections: Arc::new(Semaphore::new(MAX_PROXY_CONNECTIONS)),
             stopping: stopping.clone(),
         });
         let task_shared = Arc::clone(&shared);
@@ -267,25 +276,36 @@ impl PluginProxy {
             let mut ctrl = engine_ctrl;
             let mut req = [0_u8; 1];
             loop {
+                let permit = stopping
+                    .run_until_cancelled(Arc::clone(&task_shared.connections).acquire_owned())
+                    .await;
+                let Some(Ok(permit)) = permit else {
+                    break;
+                };
                 let read = stopping
                     .run_until_cancelled(ctrl.read_exact(&mut req))
                     .await;
                 let Some(Ok(_)) = read else {
+                    drop(permit);
                     break;
                 };
                 if req[0] != goodfetch_confinement::linux::relay::CONNECT_REQUEST {
+                    drop(permit);
                     break;
                 }
                 let Ok((engine_side, relay_side)) = StdUnixStream::pair() else {
+                    drop(permit);
                     break;
                 };
                 if engine_side.set_nonblocking(true).is_err() {
+                    drop(permit);
                     break;
                 }
                 // Wait until the control socket is writable, then send the
                 // relay half's descriptor via SCM_RIGHTS.
                 let writable = stopping.run_until_cancelled(ctrl.writable()).await;
                 let Some(Ok(())) = writable else {
+                    drop(permit);
                     break;
                 };
                 let sent = ctrl.try_io(tokio::io::Interest::WRITABLE, || {
@@ -296,14 +316,16 @@ impl PluginProxy {
                 });
                 drop(relay_side);
                 if sent.is_err() {
+                    drop(permit);
                     break;
                 }
                 let Ok(stream) = tokio::net::UnixStream::from_std(engine_side) else {
+                    drop(permit);
                     break;
                 };
                 let conn_shared = Arc::clone(&task_shared);
                 task_owner.spawn(async move {
-                    serve_stream(conn_shared, stream, None).await;
+                    serve_stream(conn_shared, stream, None, permit).await;
                 });
             }
         });
@@ -374,16 +396,33 @@ impl Drop for OpenStreamGuard {
     }
 }
 
+async fn with_handshake_timeout<T>(
+    shared: &Shared,
+    fut: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let clock = shared.fetch.clock();
+    tokio::select! {
+        biased;
+        () = shared.stopping.cancelled() => None,
+        () = clock.sleep(HANDSHAKE_TIMEOUT) => None,
+        output = fut => Some(output),
+    }
+}
+
 /// Auto-detects SOCKS5 (`0x05`) vs HTTP proxy protocol on the first byte and
 /// serves one client stream.
-async fn serve_stream<S>(shared: Arc<Shared>, mut stream: S, fetch_target: Option<Origin>)
-where
+async fn serve_stream<S>(
+    shared: Arc<Shared>,
+    mut stream: S,
+    fetch_target: Option<Origin>,
+    _permit: OwnedSemaphorePermit,
+) where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
     let mut first = [0_u8; 1];
-    if stream.read_exact(&mut first).await.is_err() {
+    let Some(Ok(_)) = with_handshake_timeout(&shared, stream.read_exact(&mut first)).await else {
         return;
-    }
+    };
     if first[0] == 0x05 {
         serve_socks5(&shared, stream, fetch_target.as_ref()).await;
     } else {
@@ -494,10 +533,14 @@ async fn serve_socks5<S>(shared: &Shared, mut stream: S, fetch_target: Option<&O
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    if !authenticate_socks5(&shared.credentials, &mut stream).await {
-        return;
-    }
-    let Some((host, port)) = read_socks5_target(&mut stream).await else {
+    let Some((host, port)) = with_handshake_timeout(shared, async {
+        if !authenticate_socks5(&shared.credentials, &mut stream).await {
+            return None;
+        }
+        read_socks5_target(&mut stream).await
+    })
+    .await
+    .flatten() else {
         return;
     };
     let upstream = match shared.fetch.connect(&host, port, fetch_target).await {
@@ -564,7 +607,11 @@ async fn serve_http<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
-    let Some((buf, head_end)) = read_http_head(first_byte, &mut stream).await else {
+    let Some((buf, head_end)) =
+        with_handshake_timeout(shared, read_http_head(first_byte, &mut stream))
+            .await
+            .flatten()
+    else {
         return;
     };
     let head_bytes = &buf[..head_end];
@@ -635,6 +682,10 @@ async fn serve_http<S>(
         let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
         return;
     };
+    if !matches!(url.scheme(), "http" | "https") {
+        let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+        return;
+    }
     let Some(host) = url.host_str().map(str::to_owned) else {
         let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
         return;

@@ -655,6 +655,12 @@ pub struct PluginRun {
     #[serde(default)]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub form: PluginForm,
+    /// The Plugin kind for an SDK handler (`extract`, `notification`, `secret`,
+    /// etc.), so resuming a Run checks registration under the recorded kind;
+    /// absent for process Plugins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub kind: Option<String>,
     /// Where a process Plugin came from (`first_party`, `third_party` or
     /// `private`); absent for the user's own code (`sdk_handler`,
     /// `rust_trait`).

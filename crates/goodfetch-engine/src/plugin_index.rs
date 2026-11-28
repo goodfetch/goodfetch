@@ -35,6 +35,7 @@ use crate::durable;
 use crate::egress::ConfiguredKind;
 use crate::pinned_download::Fetching;
 use crate::signed_set::{self, FetchError, SignedSetPayload, SignedSetVerdict, TrustRoot};
+use crate::tasks::BlockingThreads;
 
 /// File holding the verified signed Plugin index in `<home>/plugin-index/`.
 const INDEX_FILE: &str = "index.json";
@@ -250,8 +251,12 @@ impl PluginIndexStore {
         fetching: &Fetching,
         trust: &TrustRoot,
         now: Timestamp,
+        blocking: &BlockingThreads,
     ) -> Result<PluginIndex, IndexError> {
-        let last_seen = self.last_seen_version()?;
+        let folder = self.folder.clone();
+        let last_seen = blocking
+            .run(move || Self::new(folder).last_seen_version())
+            .await?;
         let (signed, verdict) = signed_set::fetch::<PluginIndex>(
             url,
             ConfiguredKind::PluginIndex,
@@ -263,8 +268,13 @@ impl PluginIndexStore {
         .await?;
         match verdict {
             SignedSetVerdict::Valid { version, .. } => {
-                self.persist(&signed, version)?;
-                Ok(signed.payload)
+                let folder = self.folder.clone();
+                blocking
+                    .run(move || {
+                        Self::new(folder).persist(&signed, version)?;
+                        Ok(signed.payload)
+                    })
+                    .await
             }
             verdict => Err(IndexError::Refused(Box::new(stale_error(
                 &verdict,
@@ -590,25 +600,4 @@ pub async fn record_import(
         plugins,
         revocations,
     })
-}
-
-/// Verifies `bundle` offline against `trust`, persists it in `store`, and
-/// records `plugin_index_imported` in `audit` (ADR 0033, issue 919).
-///
-/// # Errors
-///
-/// `plugin_index_stale` when verification fails (leaving `store` untouched),
-/// or an internal error if the store or Audit log cannot be written.
-pub async fn import_and_audit(
-    store: &PluginIndexStore,
-    audit: &AuditLog,
-    origin: &audit::Origin,
-    bundle: SignedBundle<PluginIndex>,
-    trust: &TrustRoot,
-    now: Timestamp,
-) -> Result<PluginIndexImported, CallError> {
-    let applied = store
-        .apply(bundle, trust, now)
-        .map_err(IndexError::into_call_error)?;
-    record_import(audit, origin, &applied, now).await
 }

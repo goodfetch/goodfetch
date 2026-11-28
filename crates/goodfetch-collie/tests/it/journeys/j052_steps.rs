@@ -8,7 +8,14 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
+use goodfetch_engine::plugin_index::PluginIndexStore;
+use goodfetch_engine::signed_set::{DEFAULT_INDEX_WORKFLOW, DEFAULT_ISSUER, SignedSetSigner};
 use goodfetch_protocol::home::RUN_TRACE_PLUGIN_CALLS;
+use goodfetch_protocol::plugin::PluginKindName;
+use goodfetch_protocol::plugin::approvals::Origin;
+use goodfetch_protocol::plugin::index::{
+    ConformanceResult, IndexEntry, PluginIndex, SignerIdentity,
+};
 use goodfetch_test_support::{
     BROWSERS_PATH_VARIABLE, JourneyRun, OciRegistryStandIn, ProvingGroundDescription, Tool,
     browser_cache, cli, pty, tools,
@@ -111,40 +118,44 @@ pub(super) fn run_plugin_journey_add_and_run<C>(run: &mut JourneyRun<C>) {
     );
 
     let index_dir = run.env().home().join("plugin-index");
-    std::fs::create_dir_all(&index_dir).expect("invariant: plugin-index directory creates");
-    let index_fixture = json!({
-        "payload": {
-            "version": 1,
-            "signed_at": "2026-11-27T00:00:00Z",
-            "expires_at": "2099-12-31T00:00:00Z",
-            "plugins": [{
-                "name": "kettle",
-                "reference": format!("{}/goodfetch-plugin-kettle", stand_in.origin(host)),
-                "digest": v1_digest,
-                "kinds": ["extract"],
-                "signer": {
-                    "issuer": "https://token.actions.githubusercontent.com",
-                    "workflow": "https://github.com/vendor/kettle/.github/workflows/release.yml@refs/tags/v1.0.0",
-                    "repository": "github.com/vendor/kettle",
+    let (index_signer, index_trust) = SignedSetSigner::for_root(
+        "j052-index-key",
+        DEFAULT_ISSUER,
+        DEFAULT_INDEX_WORKFLOW,
+        [0x52; 32],
+    );
+    let signed_index = index_signer
+        .sign(PluginIndex {
+            version: 1,
+            signed_at: "2026-11-27T00:00:00Z".to_owned(),
+            expires_at: "2099-12-31T00:00:00Z".to_owned(),
+            plugins: vec![IndexEntry {
+                name: "kettle".to_owned(),
+                reference: format!("{}/goodfetch-plugin-kettle", stand_in.origin(host)),
+                digest: v1_digest.clone(),
+                kinds: vec![PluginKindName::EXTRACT],
+                signer: SignerIdentity {
+                    issuer: DEFAULT_ISSUER.to_owned(),
+                    workflow: "https://github.com/vendor/kettle/.github/workflows/release.yml@refs/tags/v1.0.0"
+                        .to_owned(),
+                    repository: "github.com/vendor/kettle".to_owned(),
                 },
-                "origin": "third_party",
-                "conformance": [{
-                    "suite": "extract",
-                    "passed": true,
-                    "engine_version": "0.1.0",
+                origin: Origin::ThirdParty,
+                conformance: vec![ConformanceResult {
+                    suite: "extract".to_owned(),
+                    passed: true,
+                    engine_version: "0.1.0".to_owned(),
                 }],
             }],
-            "revocations": [],
-        },
-        "bundle": {
-            "key_id": "test-key",
-            "issuer": "https://token.actions.githubusercontent.com",
-            "workflow": "https://github.com/goodfetch/goodfetch/.github/workflows/plugin-index.yml@refs/heads/main",
-            "signature": "AAAA",
-        },
-    });
-    std::fs::write(index_dir.join("index.json"), index_fixture.to_string())
-        .expect("invariant: fixture plugin index writes");
+            revocations: Vec::new(),
+        })
+        .expect("invariant: J-052 signed Plugin index encodes");
+    let index_now: jiff::Timestamp = "2026-11-28T00:00:00Z"
+        .parse()
+        .expect("invariant: valid J-052 timestamp");
+    PluginIndexStore::new(index_dir)
+        .apply(signed_index, &index_trust, index_now)
+        .expect("invariant: J-052 signed Plugin index verifies and persists");
 
     let proving_ground = run
         .proving_ground()
@@ -152,6 +163,14 @@ pub(super) fn run_plugin_journey_add_and_run<C>(run: &mut JourneyRun<C>) {
         .description()
         .clone();
     write_policy(&policy_path, host, &ca_file, &proving_ground, &v1_digest);
+    let policy_before_add =
+        std::fs::read_to_string(&policy_path).expect("invariant: pre-add operator policy reads");
+    assert!(
+        !policy_before_add.contains("approved")
+            && !policy_before_add.contains("api.shop.test")
+            && !policy_before_add.contains("effects"),
+        "pre-add policy must not pre-populate Plugin permission approvals: {policy_before_add}"
+    );
     std::fs::write(
         run.env().folder().join("goodfetch.toml"),
         "version = \"0.1\"\n",
@@ -171,6 +190,7 @@ pub(super) fn run_plugin_journey_add_and_run<C>(run: &mut JourneyRun<C>) {
     let mut v1_unpacked = false;
     let mut v1_lockfile = String::new();
     let mut v1_policy = String::new();
+    let mut policy_before_update = String::new();
     let mut formats = Value::Null;
     let mut update_shown = String::new();
 
@@ -292,11 +312,22 @@ pub(super) fn run_plugin_journey_add_and_run<C>(run: &mut JourneyRun<C>) {
     run.step(
         "Update the installed Plugin to a new release with wider permissions and approve the permission diff",
         |run| {
+            // The local OCI stand-in ships an unattested v2 artifact while
+            // bundled release attestation keys are empty pre-first-publish, so
+            // update the exact-digest override without touching permissions;
+            // the post-update checks prove `plugin update` itself wrote the
+            // widened permission approvals into Operator policy.
             let current_policy = std::fs::read_to_string(&policy_path)
                 .expect("invariant: operator policy reads before update");
             let updated_policy = current_policy.replace(&v1_digest, &v2_digest);
-            std::fs::write(&policy_path, updated_policy)
+            std::fs::write(&policy_path, &updated_policy)
                 .expect("invariant: operator policy writes before update");
+            policy_before_update = updated_policy;
+            assert!(
+                !policy_before_update.contains("*.shop.test")
+                    && !policy_before_update.contains("extra.shop.test"),
+                "pre-update policy must not pre-populate v2 permissions: {policy_before_update}"
+            );
 
             let mut proc = pty(run.env(), run.engine())
                 .args(["plugin", "update", &v2_ref])
@@ -349,9 +380,13 @@ pub(super) fn run_plugin_journey_add_and_run<C>(run: &mut JourneyRun<C>) {
         |_| {
             assert!(v1_unpacked, "{add_shown}");
             assert!(v1_lockfile.contains(&v1_digest), "{v1_lockfile}");
-            assert!(v1_policy.contains("allow = true"), "{v1_policy}");
+            assert_ne!(
+                v1_policy, policy_before_add,
+                "plugin add must write approved permissions to Operator policy"
+            );
+            assert!(v1_policy.contains("approved"), "{v1_policy}");
+            assert!(v1_policy.contains("api.shop.test"), "{v1_policy}");
             assert!(v1_policy.contains("effects"), "{v1_policy}");
-            assert!(v1_policy.contains(&v1_digest), "{v1_policy}");
             assert!(
                 add_shown.contains("Approved the Plugin kettle"),
                 "{add_shown}"
@@ -420,7 +455,11 @@ pub(super) fn run_plugin_journey_add_and_run<C>(run: &mut JourneyRun<C>) {
                 "{update_shown}"
             );
             assert!(lockfile.contains(&v2_digest), "{lockfile}");
-            assert!(policy.contains(&v2_digest), "{policy}");
+            assert_ne!(
+                policy, policy_before_update,
+                "plugin update must write the widened permission diff to Operator policy"
+            );
+            assert!(policy.contains("*.shop.test"), "{policy}");
             assert!(policy.contains("extra.shop.test"), "{policy}");
         },
     );

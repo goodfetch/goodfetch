@@ -15,7 +15,6 @@
     reason = "store and lockfile IO run on the tasks module's blocking policy, never on an async worker"
 )]
 
-use std::io;
 use std::path::{Path, PathBuf};
 
 use goodfetch_protocol::checkpoint::{FILE_WRITE_FAILED, FileWriteFailedDetails, WriteSide};
@@ -66,20 +65,6 @@ fn lockfile_path(
         .join(LOCKFILE_NAME)
 }
 
-fn load_lockfile_or_empty(path: &Path) -> Result<PluginLockfile, CallError> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => plugin_lockfile::read(&text),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(PluginLockfile::empty()),
-        Err(error) => Err(CallError::protocol(
-            ProtocolFailure::InternalError,
-            format!(
-                "the Plugin lockfile {} cannot be read: {error}",
-                path.display()
-            ),
-        )),
-    }
-}
-
 fn approvals_of(resolved: &Resolved, name: &str) -> Option<InstalledPluginApprovals> {
     let entry = match &resolved.value(&PLUGINS)[name] {
         Value::Null => return None,
@@ -127,8 +112,8 @@ async fn list_operation(
                         format!("the Plugin store cannot be listed: {error}"),
                     )
                 })?;
-            let pins =
-                load_lockfile_or_empty(&lockfile).unwrap_or_else(|_| PluginLockfile::empty());
+            let pins = crate::plugin_add::read_lockfile(&lockfile)
+                .unwrap_or_else(|_| PluginLockfile::empty());
             let index = PluginIndexStore::new(index_folder)
                 .status(now)
                 .ok()
@@ -222,7 +207,7 @@ async fn remove_operation(
     let name_for_lock = name.clone();
     let removed_from_lockfile = blocking
         .run(move || -> Result<bool, CallError> {
-            let mut pins = load_lockfile_or_empty(&lockfile_for_io)?;
+            let mut pins = crate::plugin_add::read_lockfile(&lockfile_for_io)?;
             if pins.remove(&name_for_lock).is_none() {
                 return Ok(false);
             }

@@ -89,11 +89,12 @@ fn record_plugins_contribution() -> Contribution {
                             serde_json::to_string(&plugin.confinement_missing).unwrap();
                         connection.execute(
                             "INSERT OR REPLACE INTO run_plugins \
-                             (name, form, origin, digest, network_level, confinement, confinement_missing) \
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                             (name, form, kind, origin, digest, network_level, confinement, confinement_missing) \
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                             (
                                 &plugin.name,
                                 plugin.form.as_str(),
+                                &plugin.kind,
                                 plugin.origin.map(Origin::as_str),
                                 &plugin.digest,
                                 &plugin.network_level,
@@ -107,7 +108,8 @@ fn record_plugins_contribution() -> Contribution {
                 .await
                 .unwrap();
             if let Some(handler) = params["sdk_handler"].as_str() {
-                parts.plugins.record_sdk_handler(handler).await;
+                let kind = params["sdk_handler_kind"].as_str().unwrap_or("extract");
+                parts.plugins.record_sdk_handler(kind, handler).await;
             }
             Ok::<_, crate::CallError>(json!({ "ok": true }))
         },
@@ -646,6 +648,32 @@ fn resume_without_recorded_sdk_handler_is_refused_before_work_and_resumes_when_r
             "{refused}"
         );
     }
+    assert_eq!(run_epoch_of(env.home(), "sdk-res-1"), 1);
+
+    // Reconnect with `inline-extract` registered under a DIFFERENT kind (`notification`) ->
+    // still refused before any work because the Run recorded it under `extract` (D31).
+    let wrong_kind_refused = attached_on(&engine, &env, |mut client| async move {
+        client
+            .send(&[hello_with_handlers(
+                "rust",
+                &json!({ "notification": ["inline-extract"] }),
+                &json!({}),
+            )])
+            .await;
+        let greeted = client.next().await.unwrap();
+        assert!(greeted.get("result").is_some(), "hello: {greeted}");
+        call(
+            &mut client,
+            1,
+            "run.start",
+            json!({ "run_id": "sdk-res-1" }),
+        )
+        .await
+    });
+    assert_eq!(
+        wrong_kind_refused["error"]["data"]["code"], "setting_invalid",
+        "{wrong_kind_refused}"
+    );
     assert_eq!(run_epoch_of(env.home(), "sdk-res-1"), 1);
 
     // Reconnect WITH `inline-extract` registered -> resumes cleanly!

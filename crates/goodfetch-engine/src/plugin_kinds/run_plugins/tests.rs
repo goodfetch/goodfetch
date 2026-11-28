@@ -624,6 +624,7 @@ fn a_first_party_direct_plugin_runs_by_default_receives_cloud_credentials_as_sec
         Some(vec![PluginRun {
             name: "cloud-notify".to_owned(),
             form: goodfetch_protocol::run::PluginForm::Process,
+            kind: None,
             origin: Some(Origin::FirstParty),
             digest: Some(DIGEST.to_owned()),
             network_level: "direct".to_owned(),
@@ -690,6 +691,7 @@ fn an_approved_third_party_direct_plugin_is_marked_in_audit_and_run_report() {
         Some(vec![PluginRun {
             name: "pager".to_owned(),
             form: goodfetch_protocol::run::PluginForm::Process,
+            kind: None,
             origin: Some(goodfetch_protocol::plugin::approvals::Origin::ThirdParty),
             digest: Some(DIGEST.to_owned()),
             network_level: "direct".to_owned(),
@@ -908,6 +910,7 @@ fn assert_reduced_confinement_recorded(
         &[PluginRun {
             name: "first-party-reduced".to_owned(),
             form: PluginForm::Process,
+            kind: None,
             origin: Some(Origin::FirstParty),
             digest: Some(DIGEST.to_owned()),
             network_level: "direct".to_owned(),
@@ -932,5 +935,95 @@ fn assert_reduced_confinement_recorded(
             "digest": DIGEST,
             "confinement_missing": ["signal_scope", "user_namespace"],
         })
+    );
+}
+
+/// A first-party `direct` Plugin receives cloud credentials as Secrets from
+/// the engine without requiring `approved.secret_values` in Operator policy
+/// (ADR 0033, issue 855).
+///
+/// Covers: story:7-56, story:7-111
+#[test]
+fn first_party_direct_plugin_receives_cloud_secret_without_approved_secret_values() {
+    use goodfetch_protocol::plugin::approvals::Origin;
+
+    let env = TestEnv::new();
+    let home = Home::new(env.home().to_path_buf());
+    let bundle = home.plugins().join("cloud-sink").join("1.0.0");
+    std::fs::create_dir_all(&bundle).unwrap();
+    let script = bundle.join("run.sh");
+    std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::write(
+        bundle.join("goodfetch-plugin.json"),
+        json!({
+            "manifest_version": "0.1",
+            "name": "cloud-sink",
+            "version": "1.0.0",
+            "kinds": ["notification"],
+            "protocol": { "min": "0.1", "max": "0.1" },
+            "entrypoint": "run.sh",
+            "network_level": "direct",
+            "settings_schema": {
+                "type": "object",
+                "properties": {
+                    "endpoint": { "type": "string" },
+                    "cloud_token": { "type": "string", "secret": true },
+                },
+                "required": ["endpoint", "cloud_token"],
+            },
+            "permissions": {
+                "env": ["CLOUD_TOKEN"],
+                "needs_secret_value": ["cloud_token"],
+            },
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        home.plugins().join("cloud-sink").join("1.0.0.digest"),
+        DIGEST,
+    )
+    .unwrap();
+    write_index_with_origin(
+        &home,
+        "cloud-sink",
+        Origin::FirstParty,
+        jiff::Timestamp::try_from(env.start_time()).unwrap(),
+    );
+
+    let (started, _entries, report_plugins) = start_direct(
+        &env,
+        &home,
+        "cloud-sink",
+        // Operator policy sets no `approved.secret_values` and no `allow` for first-party.
+        json!({}),
+        json!({
+            "network": { "resolve": { "cloud.example": ["93.184.216.34"] } },
+            "plugins": {
+                "cloud-sink": {
+                    "settings": {
+                        "endpoint": "https://cloud.example/ingest",
+                        "cloud_token": "env:TEST_CLOUD_TOKEN",
+                    }
+                }
+            }
+        }),
+        json!({}),
+        BTreeMap::from([(
+            OsString::from("TEST_CLOUD_TOKEN"),
+            OsString::from("fake-cloud-cred-0001"),
+        )]),
+    );
+
+    assert!(started.is_ok(), "{started:?}");
+    assert_eq!(
+        report_plugins.as_ref().map(Vec::len),
+        Some(1),
+        "{report_plugins:?}"
     );
 }

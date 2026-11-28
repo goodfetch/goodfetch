@@ -270,7 +270,7 @@ form = "runtime"
 [[member]]
 crate = "goodfetch-collie-client"
 receiver = "ClientConnection"
-member = "extractor_requests"
+member = "extract_requests"
 entry = "none"
 reason = "Opens the EventStream of `extract.content` calls for a declared Extractor SDK handler by name (ADRs 0081 and 0104)."
 words = ["extractor", "requests"]

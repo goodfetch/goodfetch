@@ -226,8 +226,9 @@ pub fn is_link_local_or_metadata(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let [a, b, _, _] = v4.octets();
-            // 169.254.0.0/16 covers both IPv4 link-local and AWS/GCP/Azure IMDS (169.254.169.254).
-            a == 169 && b == 254
+            // 169.254.0.0/16 covers IPv4 link-local and AWS/GCP/Azure IMDS (169.254.169.254);
+            // 100.100.100.200 is Alibaba Cloud IMDS.
+            (a == 169 && b == 254) || v4 == Ipv4Addr::new(100, 100, 100, 200)
         }
         IpAddr::V6(v6) => {
             if let Some(mapped) = v6.to_ipv4_mapped() {
@@ -423,6 +424,31 @@ const DIRECT_PRIVATE_V6: &[(&str, Ipv6Addr, u8)] = &[
         8,
     ),
     (
+        "block.nat64_v6",
+        Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0),
+        96,
+    ),
+    (
+        "block.6to4_v6",
+        Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 0),
+        16,
+    ),
+    (
+        "block.teredo_v6",
+        Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0),
+        32,
+    ),
+    (
+        "block.v4mapped_this_net_v6",
+        Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x0000, 0),
+        104,
+    ),
+    (
+        "block.v4mapped_cgnat_v6",
+        Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x6440, 0),
+        106,
+    ),
+    (
         "block.v4mapped_loopback_v6",
         Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x7f00, 0),
         104,
@@ -433,11 +459,6 @@ const DIRECT_PRIVATE_V6: &[(&str, Ipv6Addr, u8)] = &[
         104,
     ),
     (
-        "block.v4mapped_link_local_v6",
-        Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xa9fe, 0),
-        112,
-    ),
-    (
         "block.v4mapped_rfc1918_172_v6",
         Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xac10, 0),
         108,
@@ -446,6 +467,16 @@ const DIRECT_PRIVATE_V6: &[(&str, Ipv6Addr, u8)] = &[
         "block.v4mapped_rfc1918_192_v6",
         Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc0a8, 0),
         112,
+    ),
+    (
+        "block.v4mapped_multicast_v6",
+        Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xe000, 0),
+        100,
+    ),
+    (
+        "block.v4mapped_reserved_v6",
+        Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xf000, 0),
+        100,
     ),
 ];
 
@@ -462,6 +493,22 @@ fn push_metadata_blocks(rules: &mut Vec<WfpRule>, app_container: &str, instance_
             Some(IpRange::V4 {
                 addr: Ipv4Addr::new(169, 254, 0, 0),
                 mask: Ipv4Addr::new(255, 255, 0, 0),
+            }),
+            None,
+        ),
+    ));
+    rules.push(make_rule(
+        app_container,
+        instance_id,
+        "block.metadata_alibaba_v4",
+        FilterLayer::AleAuthConnectV4,
+        FilterAction::Block,
+        100,
+        (
+            None,
+            Some(IpRange::V4 {
+                addr: Ipv4Addr::new(100, 100, 100, 200),
+                mask: Ipv4Addr::BROADCAST,
             }),
             None,
         ),
@@ -493,6 +540,38 @@ fn push_metadata_blocks(rules: &mut Vec<WfpRule>, app_container: &str, instance_
             None,
             Some(IpRange::V6 {
                 addr: Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254),
+                prefix_len: 128,
+            }),
+            None,
+        ),
+    ));
+    rules.push(make_rule(
+        app_container,
+        instance_id,
+        "block.v4mapped_link_local_v6",
+        FilterLayer::AleAuthConnectV6,
+        FilterAction::Block,
+        100,
+        (
+            None,
+            Some(IpRange::V6 {
+                addr: Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xa9fe, 0),
+                prefix_len: 112,
+            }),
+            None,
+        ),
+    ));
+    rules.push(make_rule(
+        app_container,
+        instance_id,
+        "block.v4mapped_metadata_alibaba_v6",
+        FilterLayer::AleAuthConnectV6,
+        FilterAction::Block,
+        100,
+        (
+            None,
+            Some(IpRange::V6 {
+                addr: Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x6464, 0x64c8),
                 prefix_len: 128,
             }),
             None,

@@ -14,6 +14,7 @@ use goodfetch_protocol::plugin::extractor::{
     ExtractContentResult, ExtractHandlerFailedDetails, ExtractorUnavailableDetails,
     is_metadata_key,
 };
+use goodfetch_protocol::run::PluginConfinement;
 use url::Url;
 
 use super::{Accounts, Failure, PluginCall, Primitive};
@@ -55,13 +56,31 @@ pub trait ExtractPrimitives: Send + Sync {
 pub struct ProcessExtractor {
     name: String,
     instance: PluginInstance,
+    confinement: PluginConfinement,
 }
 
 impl ProcessExtractor {
     /// The Extractor `name`, which `instance` answers for.
     #[must_use]
     pub fn new(name: String, instance: PluginInstance) -> Self {
-        Self { name, instance }
+        Self {
+            name,
+            instance,
+            confinement: PluginConfinement::Full,
+        }
+    }
+
+    /// Records how this Extractor instance was confined (`full` or `reduced`).
+    #[must_use]
+    pub const fn with_confinement(mut self, confinement: PluginConfinement) -> Self {
+        self.confinement = confinement;
+        self
+    }
+
+    /// How this process Extractor instance was confined.
+    #[must_use]
+    pub const fn confinement(&self) -> PluginConfinement {
+        self.confinement
     }
 }
 
@@ -204,6 +223,15 @@ impl RunExtractor {
     #[must_use]
     pub const fn is_sdk_handler(&self) -> bool {
         matches!(self, Self::Sdk(_))
+    }
+
+    /// How this Extractor is confined (`full`, `reduced` or `unconfined`).
+    #[must_use]
+    pub const fn confinement(&self) -> PluginConfinement {
+        match self {
+            Self::Process(extractor) => extractor.confinement(),
+            Self::Sdk(_) => PluginConfinement::Unconfined,
+        }
     }
 }
 

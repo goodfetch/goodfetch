@@ -13,6 +13,7 @@
 //! ([`LaunchError::status`]).
 
 use std::ffi::OsStr;
+use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -31,7 +32,7 @@ pub const SHIM_COMMAND: &str = "plugin-shim";
 /// Parameters for the `plugin-shim` loopback relay at `proxy_tcp` (ADR 0033,
 /// issue 833): carries the inherited control FD and per-instance proxy
 /// credentials injected into the Plugin's proxy environment variables.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyRelay {
     /// Inherited `AF_UNIX` control socket file descriptor (on Linux, FD 3).
     pub control_fd: i32,
@@ -41,10 +42,21 @@ pub struct ProxyRelay {
     pub password: String,
 }
 
+impl fmt::Debug for ProxyRelay {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProxyRelay")
+            .field("control_fd", &self.control_fd)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// Parameters for a direct loopback TCP proxy at `proxy_tcp` on hosts whose
 /// confinement restricts outgoing network to one loopback port (macOS Seatbelt,
 /// ADR 0033, issue 867).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyLoopback {
     /// Bound `127.0.0.1` port of the engine's per-instance proxy.
     pub port: u16,
@@ -52,6 +64,17 @@ pub struct ProxyLoopback {
     pub username: String,
     /// Per-instance proxy password.
     pub password: String,
+}
+
+impl fmt::Debug for ProxyLoopback {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProxyLoopback")
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// What the launcher starts, and under which policy.

@@ -601,15 +601,15 @@ fn named_sdk_handler_streams_route_reject_duplicates_and_fail_unavailable_on_dro
             .unwrap();
 
             // Undeclared name -> setting_invalid.
-            let undeclared = connection.extractor_requests("unknown").unwrap_err();
+            let undeclared = connection.extract_requests("unknown").unwrap_err();
             assert_eq!(undeclared.code(), ErrorCode::SETTING_INVALID);
 
-            let mut alpha = connection.extractor_requests("alpha").unwrap();
+            let mut alpha = connection.extract_requests("alpha").unwrap();
             // Duplicate stream -> setting_invalid.
-            let dup = connection.extractor_requests("alpha").unwrap_err();
+            let dup = connection.extract_requests("alpha").unwrap_err();
             assert_eq!(dup.code(), ErrorCode::SETTING_INVALID);
 
-            let mut beta = connection.extractor_requests("beta").unwrap();
+            let mut beta = connection.extract_requests("beta").unwrap();
             let mut pager = connection.notification_requests("pager").unwrap();
             let mut vault = connection.secret_provider_requests("vault").unwrap();
             ready_tx.send(()).unwrap();

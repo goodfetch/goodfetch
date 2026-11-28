@@ -8,7 +8,6 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
-use goodfetch_protocol::connection::WaitedFor;
 use goodfetch_protocol::hook::{HOOK_FAILED, HookFailedDetails, ReportedHookStage};
 use goodfetch_protocol::plugin::HookStageName;
 use goodfetch_protocol::plugin::hook::{HOOK_CALL, HookCallParams, HookCallResult};
@@ -221,13 +220,7 @@ impl<'a> HookDriver<'a> {
 
     fn map_failure(&self, stage: &HookStageName, failure: CallFailure) -> CallError {
         match failure {
-            CallFailure::DeadlineExceeded(error) => {
-                // Ensure the waited_for context reflects the Hook stage when
-                // `PluginInstance` timed out under `timeout.hook`.
-                let _ = WaitedFor::PLUGIN_ANSWER;
-                error
-            }
-            CallFailure::Refused(error) => error,
+            CallFailure::DeadlineExceeded(error) | CallFailure::Refused(error) => error,
             CallFailure::Answered(answer) => {
                 let wrapped = goodfetch_protocol::entries::error_code(&answer.data.code)
                     .map(|definition| definition.name.to_owned());

@@ -594,10 +594,7 @@ fn start_restarting(
     limits: &Value,
     scope: Scope,
     hooks: InstanceHooks,
-) -> (
-    PluginInstance,
-    tokio::sync::mpsc::UnboundedReceiver<InMemoryPeer>,
-) {
+) -> (PluginInstance, tokio::sync::mpsc::Receiver<InMemoryPeer>) {
     let manifest_json = json!({
         "manifest_version": "0.1",
         "name": "in-memory",
@@ -625,7 +622,7 @@ fn start_restarting(
     )
 }
 
-async fn next_peer(rx: &mut tokio::sync::mpsc::UnboundedReceiver<InMemoryPeer>) -> Peer {
+async fn next_peer(rx: &mut tokio::sync::mpsc::Receiver<InMemoryPeer>) -> Peer {
     Peer::new(rx.recv().await.expect("expected next in-memory peer"))
 }
 

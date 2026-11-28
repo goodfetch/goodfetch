@@ -199,8 +199,11 @@ fn spend_contribution(
                     PluginFetch::of(&resolved, &manifest.name, clock, owner.blocking_threads())
                         .unwrap(),
                 );
-                let accountant =
-                    RunSpendAccountant::new(parts.charging.clone(), parts.warnings.clone());
+                let accountant = RunSpendAccountant::new(
+                    crate::tasks::TaskStarter::clone(owner),
+                    parts.charging.clone(),
+                    parts.warnings.clone(),
+                );
                 let (instance, peer) = PluginInstance::start_in_memory(
                     owner,
                     InMemoryPlugin {
@@ -810,6 +813,7 @@ async fn seed_run_report_plugins(parts: &crate::runs::RunParts) {
         PluginRun {
             name: "first-party-notify".to_owned(),
             form: PluginForm::Process,
+            kind: None,
             origin: Some(Origin::FirstParty),
             digest: Some(
                 "sha256:1111111111111111111111111111111111111111111111111111111111111111"
@@ -822,6 +826,7 @@ async fn seed_run_report_plugins(parts: &crate::runs::RunParts) {
         PluginRun {
             name: "third-party-extract".to_owned(),
             form: PluginForm::Process,
+            kind: None,
             origin: Some(Origin::ThirdParty),
             digest: Some(
                 "sha256:2222222222222222222222222222222222222222222222222222222222222222"
@@ -834,6 +839,7 @@ async fn seed_run_report_plugins(parts: &crate::runs::RunParts) {
         PluginRun {
             name: "reduced-first-party".to_owned(),
             form: PluginForm::Process,
+            kind: None,
             origin: Some(Origin::FirstParty),
             digest: Some(
                 "sha256:3333333333333333333333333333333333333333333333333333333333333333"
@@ -851,11 +857,12 @@ async fn seed_run_report_plugins(parts: &crate::runs::RunParts) {
                 let missing = serde_json::to_string(&plugin.confinement_missing).unwrap();
                 connection.execute(
                     "INSERT OR REPLACE INTO run_plugins \
-                     (name, form, origin, digest, network_level, confinement, confinement_missing) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                     (name, form, kind, origin, digest, network_level, confinement, confinement_missing) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                     (
                         &plugin.name,
                         plugin.form.as_str(),
+                        &plugin.kind,
                         plugin.origin.map(Origin::as_str),
                         &plugin.digest,
                         &plugin.network_level,
@@ -868,10 +875,16 @@ async fn seed_run_report_plugins(parts: &crate::runs::RunParts) {
         })
         .await
         .unwrap();
-    parts.plugins.record_sdk_handler("my-sdk-hook").await;
+    parts
+        .plugins
+        .record_sdk_handler("hook", "my-sdk-hook")
+        .await;
 }
 
-async fn seed_run_report_plugins_and_usage(parts: crate::runs::RunParts) {
+async fn seed_run_report_plugins_and_usage(
+    owner: &crate::tasks::TaskOwner,
+    parts: crate::runs::RunParts,
+) {
     use crate::plugin_gate::proxy::{StreamAccountant as _, StreamRecord, StreamTransport};
     use crate::plugin_kinds::{
         Accounts as _, DeclaredUnit, PluginCall, ReportedSpend, SpendAccountant as _,
@@ -908,7 +921,11 @@ async fn seed_run_report_plugins_and_usage(parts: crate::runs::RunParts) {
         })
         .await;
 
-    let spend = RunSpendAccountant::new(parts.charging.clone(), parts.warnings.clone());
+    let spend = RunSpendAccountant::new(
+        crate::tasks::TaskStarter::clone(owner),
+        parts.charging.clone(),
+        parts.warnings.clone(),
+    );
     let ticket = spend
         .reserve(
             "third-party-extract",
@@ -951,7 +968,7 @@ fn run_report_plugins_contribution() -> Contribution {
         |params: Value, context| async move {
             let id: RunId = serde_json::from_value(params["run_id"].clone()).unwrap();
             let parts = context.runs().live(id).await.unwrap();
-            seed_run_report_plugins_and_usage(parts).await;
+            seed_run_report_plugins_and_usage(context.engine().owner(), parts).await;
             Ok::<_, crate::CallError>(json!({ "ok": true }))
         },
     ))

@@ -173,8 +173,11 @@ fn wfp_rule_compiler_orders_blocks_first_and_forbids_metadata() {
     // Link-local and cloud-metadata addresses are always refused.
     for forbidden in [
         IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)),
+        IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
         IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
         IpAddr::V6(Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)),
+        IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xa9fe, 0xa9fe)),
+        IpAddr::V6(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x6464, 0x64c8)),
     ] {
         assert!(is_link_local_or_metadata(forbidden));
         let err = compile_rules(
@@ -191,6 +194,35 @@ fn wfp_rule_compiler_orders_blocks_first_and_forbids_metadata() {
         assert_eq!(
             err,
             BrokerProtocolError::LinkLocalOrMetadataForbidden(forbidden)
+        );
+    }
+
+    // IPv4-mapped IMDS blocks carry weight 100 (above configured permit weight 80),
+    // and transition / v4-mapped private IPv6 ranges are blocked in direct mode.
+    for metadata_rule in [
+        "block.v4mapped_link_local_v6",
+        "block.v4mapped_metadata_alibaba_v6",
+        "block.metadata_alibaba_v4",
+    ] {
+        let rule = direct_rules
+            .iter()
+            .find(|r| r.rule_name == metadata_rule)
+            .unwrap_or_else(|| panic!("missing metadata rule {metadata_rule}"));
+        assert_eq!(rule.weight, 100);
+        assert_eq!(rule.action, FilterAction::Block);
+    }
+    for transition_rule in [
+        "block.nat64_v6",
+        "block.6to4_v6",
+        "block.teredo_v6",
+        "block.v4mapped_this_net_v6",
+        "block.v4mapped_cgnat_v6",
+        "block.v4mapped_multicast_v6",
+        "block.v4mapped_reserved_v6",
+    ] {
+        assert!(
+            direct_rules.iter().any(|r| r.rule_name == transition_rule),
+            "missing IPv6 block rule {transition_rule}"
         );
     }
 

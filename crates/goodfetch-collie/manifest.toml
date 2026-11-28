@@ -122,7 +122,7 @@ form = "round_trip"
 [[member]]
 crate = "goodfetch-collie"
 receiver = "Collie"
-member = "extractor_requests"
+member = "extract_requests"
 entry = "none"
 reason = "Opens the EventStream of `extract.content` calls for a declared Extractor SDK handler by name (ADRs 0081 and 0104)."
 only = "TypeScript and Python pass handler callbacks on connect(); Rust's async API spawns no tasks and reads declared handler calls from an EventStream (ADRs 0081 and 0104)."

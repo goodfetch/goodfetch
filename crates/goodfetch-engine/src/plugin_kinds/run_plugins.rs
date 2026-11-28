@@ -98,6 +98,7 @@ pub struct RunPlugins {
     instances: PathBuf,
     places: Option<Arc<Places>>,
     product: Product,
+    product_version: ProductVersion,
     run_id: RunId,
     owner: Arc<TaskOwner>,
     /// How this Run locates its `plugin-shim` launcher executable (ADR 0051,
@@ -135,9 +136,9 @@ pub struct RunPlugins {
     /// The SDK handlers declared by the Connection that owns this Run (ADR
     /// 0104): only this Run's Connection's handlers are visible here.
     sdk_handlers: Option<SdkHandlers>,
-    /// SDK handler names already recorded via [`Self::record_sdk_handler`] so
-    /// each name is recorded once per Run.
-    recorded_sdk_handlers: tokio::sync::Mutex<BTreeSet<String>>,
+    /// SDK handler `(kind, name)` pairs already recorded via
+    /// [`Self::record_sdk_handler`] so each is recorded once per Run.
+    recorded_sdk_handlers: tokio::sync::Mutex<BTreeSet<(String, String)>>,
     /// The engine's shared confinement probe, set once when the Run opens.
     sandbox_probe: Option<SandboxProbe>,
 }
@@ -176,6 +177,8 @@ impl RunPlugins {
             instances: home.plugin_instances(),
             places,
             product,
+            product_version: ProductVersion::parse(env!("CARGO_PKG_VERSION"))
+                .expect("invariant: crate version is a valid ProductVersion"),
             run_id,
             owner,
             shim: PluginShim::CurrentExecutable,
@@ -528,13 +531,14 @@ impl RunPlugins {
         if let Some(handlers) = &self.sdk_handlers
             && handlers.has(goodfetch_protocol::plugin::extractor::EXTRACTOR.name, name)
         {
+            let kind = goodfetch_protocol::plugin::extractor::EXTRACTOR.name;
             if self
                 .recorded_sdk_handlers
                 .lock()
                 .await
-                .insert(name.to_owned())
+                .insert((kind.to_owned(), name.to_owned()))
             {
-                self.record_sdk_handler(name).await;
+                self.record_sdk_handler(kind, name).await;
             }
             return Ok(RunExtractor::Sdk(SdkExtractor::new(
                 name.to_owned(),
@@ -595,16 +599,12 @@ impl RunPlugins {
                 tracing::warn!(extractor = name, %error, "an Extractor's Plugin cannot start");
                 Err(StartError::Refused(unavailable(name)))
             }
-            Err(Err(kinds)) => {
-                let version = ProductVersion::parse("0.1.0")
-                    .expect("invariant: valid ProductVersion literal");
-                Err(StartError::Refused(plugin_not_in_product(
-                    self.product,
-                    &version,
-                    name,
-                    &kinds,
-                )))
-            }
+            Err(Err(kinds)) => Err(StartError::Refused(plugin_not_in_product(
+                self.product,
+                &self.product_version,
+                name,
+                &kinds,
+            ))),
         }
     }
 
@@ -662,7 +662,7 @@ impl RunPlugins {
                 }
             })?;
         let name = installed.manifest.name.clone();
-        let (instance, _) = self
+        let (instance, _, _) = self
             .start_instance(
                 installed,
                 settings,
@@ -749,7 +749,7 @@ impl RunPlugins {
         let stages = installed.manifest.hook_stages.clone();
         let stage_for_err = *stage;
         let hook_name_owned = hook_name.to_owned();
-        let (instance, effects) = self
+        let (instance, effects, _) = self
             .start_instance(installed, settings, secrets, probe, move |name| {
                 hook_failed(
                     &stage_for_err,
@@ -826,7 +826,7 @@ impl RunPlugins {
                 StartError::Refused(notification_unavailable(channel_name))
             })?;
         let channel_for_err = channel_name.to_owned();
-        let (instance, _) = self
+        let (instance, _, _) = self
             .start_instance(installed, settings, secrets, probe, move |_| {
                 notification_unavailable(&channel_for_err)
             })
@@ -849,10 +849,10 @@ impl RunPlugins {
         probe: &SandboxProbe,
     ) -> Result<ProcessExtractor, StartError> {
         let installed = self.resolve_extractor(name).await?;
-        let (instance, _) = self
+        let (instance, _, confinement) = self
             .start_instance(installed, settings, secrets, probe, unavailable)
             .await?;
-        Ok(ProcessExtractor::new(name.to_owned(), instance))
+        Ok(ProcessExtractor::new(name.to_owned(), instance).with_confinement(confinement))
     }
 
     /// Shared instance startup path for any installed process Plugin: checks
@@ -866,7 +866,7 @@ impl RunPlugins {
         secrets: &RunSecrets,
         probe: &SandboxProbe,
         unavailable_error: impl Fn(&str) -> CallError,
-    ) -> Result<(PluginInstance, Option<EffectsGate>), StartError> {
+    ) -> Result<(PluginInstance, Option<EffectsGate>, PluginConfinement), StartError> {
         Box::pin(self.start_instance_inner(installed, settings, secrets, probe, unavailable_error))
             .await
     }
@@ -878,7 +878,7 @@ impl RunPlugins {
         secrets: &RunSecrets,
         probe: &SandboxProbe,
         unavailable_error: impl Fn(&str) -> CallError,
-    ) -> Result<(PluginInstance, Option<EffectsGate>), StartError> {
+    ) -> Result<(PluginInstance, Option<EffectsGate>, PluginConfinement), StartError> {
         let name = installed.manifest.name.clone();
         let cannot_start = |reason: &dyn std::fmt::Display| {
             tracing::warn!(plugin = %name, %reason, "a Plugin cannot start");
@@ -972,7 +972,7 @@ impl RunPlugins {
             instance.clone(),
         )
         .await;
-        Ok((instance, effects))
+        Ok((instance, effects, confinement))
     }
 
     async fn build_launch(
@@ -1121,6 +1121,7 @@ impl RunPlugins {
                 .record(PluginRun {
                     name: started.name.clone(),
                     form: PluginForm::Process,
+                    kind: None,
                     origin: Some(started.origin),
                     digest: started.digest.clone(),
                     network_level: started.network_level.as_str().to_owned(),
@@ -1134,14 +1135,15 @@ impl RunPlugins {
     }
 
     /// Records an SDK handler used by this Run so `RunReport::plugins` lists
-    /// it with form `sdk_handler` and `confinement: unconfined` (ADRs 0016,
-    /// 0033 and 0104).
-    pub async fn record_sdk_handler(&self, name: &str) {
+    /// it with form `sdk_handler`, its declared `kind`, and
+    /// `confinement: unconfined` (ADRs 0016, 0033 and 0104).
+    pub async fn record_sdk_handler(&self, kind: &str, name: &str) {
         if let Some(recorder) = &self.run_recorder {
             recorder
                 .record(PluginRun {
                     name: name.to_owned(),
                     form: PluginForm::SdkHandler,
+                    kind: Some(kind.to_owned()),
                     origin: None,
                     digest: None,
                     network_level: "unconfined".to_owned(),
@@ -1240,14 +1242,21 @@ impl RunPlugins {
             layer,
             run_id: Some(self.run_id.clone()),
         };
-        let _ = audit
+        if let Err(error) = audit
             .record(
                 &audit_origin,
                 &PLUGIN_DIRECT_STARTED,
                 details,
                 self.clock.timestamp(),
             )
-            .await;
+            .await
+        {
+            tracing::warn!(
+                plugin = name,
+                %error,
+                "could not record `plugin_direct_started` in the Audit log"
+            );
+        }
     }
 
     /// Records `plugin_reduced_confinement` in the Audit log when a first-party
@@ -1279,14 +1288,21 @@ impl RunPlugins {
             layer,
             run_id: Some(self.run_id.clone()),
         };
-        let _ = audit
+        if let Err(error) = audit
             .record(
                 &audit_origin,
                 &PLUGIN_REDUCED_CONFINEMENT,
                 details,
                 self.clock.timestamp(),
             )
-            .await;
+            .await
+        {
+            tracing::warn!(
+                plugin = name,
+                %error,
+                "could not record `plugin_reduced_confinement` in the Audit log"
+            );
+        }
     }
 
     /// Builds a Plugin's [`PluginFetch`] wired with Secret insertion and the

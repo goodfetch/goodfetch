@@ -1371,11 +1371,12 @@ impl Opening {
             return Ok(Vec::new());
         }
         // Check that every SDK handler recorded in `run_plugins` is still
-        // registered on the resuming Connection before any work runs (ADR 0104).
-        let recorded_sdk: Vec<String> = recorded
+        // registered under its recorded kind on the resuming Connection before
+        // any work runs (ADR 0104).
+        let recorded_sdk: Vec<(String, Option<String>)> = recorded
             .iter()
             .filter(|plugin| plugin.form == goodfetch_protocol::run::PluginForm::SdkHandler)
-            .map(|plugin| plugin.name.clone())
+            .map(|plugin| (plugin.name.clone(), plugin.kind.clone()))
             .collect();
         if !recorded_sdk.is_empty() {
             let connection = self.connection;
@@ -1383,12 +1384,13 @@ impl Opening {
                 .decisions
                 .decide(move |registry| registry.sdk_handlers.get(&connection).cloned())
                 .await?;
-            for handler in recorded_sdk {
-                let is_registered = registered.as_ref().is_some_and(|handlers| {
-                    handlers
+            for (handler, kind) in recorded_sdk {
+                let is_registered = registered.as_ref().is_some_and(|handlers| match &kind {
+                    Some(kind) => handlers.has(kind, &handler),
+                    None => handlers
                         .declared()
                         .values()
-                        .any(|names| names.contains(&handler))
+                        .any(|names| names.contains(&handler)),
                 });
                 if !is_registered {
                     return Err(RunError::MissingSdkHandler {

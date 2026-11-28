@@ -163,6 +163,8 @@ fn collect_destinations(
                             host: stripped.to_owned(),
                             port: url.port_or_known_default().unwrap_or(1),
                         });
+                    } else {
+                        out.push(DirectDestination::ForbiddenScheme(trimmed.to_owned()));
                     }
                 } else {
                     out.push(DirectDestination::InvalidUrl(trimmed.to_owned()));
@@ -184,6 +186,8 @@ fn collect_destinations(
                         port,
                     });
                 }
+            } else if let Some(bare) = extract_bare_destination(trimmed) {
+                out.push(bare);
             }
         }
         Value::Array(items) => {
@@ -203,26 +207,104 @@ fn collect_destinations(
 }
 
 fn is_destination_key(key: &str) -> bool {
-    matches!(
-        key.to_ascii_lowercase().as_str(),
-        "host"
-            | "hosts"
-            | "hostname"
-            | "endpoint"
-            | "endpoints"
-            | "broker"
-            | "brokers"
-            | "bootstrap_servers"
-            | "server"
-            | "servers"
-            | "address"
-            | "addresses"
-            | "destination"
-            | "destinations"
-            | "dsn"
-            | "url"
-            | "uri"
-    )
+    const TOKENS: &[&str] = &[
+        "host",
+        "hosts",
+        "hostname",
+        "endpoint",
+        "endpoints",
+        "broker",
+        "brokers",
+        "bootstrap_servers",
+        "server",
+        "servers",
+        "address",
+        "addresses",
+        "addr",
+        "addrs",
+        "destination",
+        "destinations",
+        "dsn",
+        "url",
+        "urls",
+        "uri",
+        "uris",
+        "target",
+        "targets",
+    ];
+    let normalized = key.to_ascii_lowercase().replace('-', "_");
+    TOKENS.iter().any(|token| {
+        normalized == *token
+            || normalized
+                .strip_suffix(token)
+                .is_some_and(|prefix| prefix.ends_with('_'))
+    })
+}
+
+fn extract_bare_destination(trimmed: &str) -> Option<DirectDestination> {
+    if trimmed.contains(char::is_whitespace) {
+        return None;
+    }
+    if looks_like_zone_id(trimmed) {
+        return Some(DirectDestination::ZoneId(trimmed.to_owned()));
+    }
+    if trimmed.parse::<std::net::IpAddr>().is_ok() {
+        return Some(DirectDestination::Host {
+            named: trimmed.to_owned(),
+            host: trimmed.to_owned(),
+            port: 1,
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some((addr, after)) = rest.split_once(']')
+        && addr.parse::<std::net::Ipv6Addr>().is_ok()
+    {
+        if after.is_empty() {
+            return Some(DirectDestination::Host {
+                named: trimmed.to_owned(),
+                host: addr.to_owned(),
+                port: 1,
+            });
+        }
+        if let Some(port) = after
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .filter(|&p| p != 0)
+        {
+            return Some(DirectDestination::Host {
+                named: trimmed.to_owned(),
+                host: addr.to_owned(),
+                port,
+            });
+        }
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':')
+        && let Ok(port) = port_str.parse::<u16>()
+        && port != 0
+        && is_bare_host(host)
+    {
+        return Some(DirectDestination::Host {
+            named: trimmed.to_owned(),
+            host: host.to_owned(),
+            port,
+        });
+    }
+    None
+}
+
+fn is_bare_host(host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    if host.parse::<std::net::IpAddr>().is_ok() || host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.contains('.')
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
 }
 
 fn looks_like_zone_id(text: &str) -> bool {

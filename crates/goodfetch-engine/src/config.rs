@@ -15,10 +15,11 @@
 //! in the Audit log.
 
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
-use goodfetch_protocol::plugin::settings::PLUGINS;
+use goodfetch_protocol::plugin::settings::{PLUGINS, PluginEntry};
 use goodfetch_protocol::settings::edit::{
     CONFIG_POLICY_READ, CONFIG_POLICY_WRITE, CONFIG_USER_WRITE, OPERATOR_POLICY_WRITTEN,
     OperatorPolicyRead, POLICY_CONFLICT, PolicyConflictDetails, PolicyEntry, PolicyReadParams,
@@ -33,6 +34,7 @@ use serde_json::{Value, json};
 use crate::audit::AuditError;
 use crate::call_error::CallError;
 use crate::composition::{CallContext, Handler};
+use crate::plugin_host::settings::{InvalidSettings, PluginSettings};
 use crate::plugin_store::PluginStore;
 use crate::run::{run_error, run_id, settings_error};
 use crate::settings::{
@@ -154,6 +156,9 @@ enum Refused {
     /// A setting's refusal, such as an unknown key or an Operator policy's
     /// lock.
     Settings(SettingsError),
+    /// A Plugin's settings under `plugins.<name>.settings` failed its
+    /// installed manifest's `settings_schema`.
+    InvalidPluginSettings(InvalidSettings),
     /// The Operator policy's digest is no longer the one read: it is this.
     Conflict { read: String, current: String },
     /// A file could not be read or written.
@@ -210,6 +215,7 @@ fn call_error(refused: Refused, context: &CallContext) -> CallError {
         Refused::Settings(error) => {
             settings_error(&engine.settings().files().named_in(error), context)
         }
+        Refused::InvalidPluginSettings(invalid) => invalid.into(),
         Refused::Conflict { read, current } => CallError::new(
             &POLICY_CONFLICT,
             format!(
@@ -261,19 +267,28 @@ async fn policy_write(
     context: CallContext,
 ) -> Result<PolicyWritten, CallError> {
     let editor = SettingsEditor::of(&context);
+    let plugins_folder = context.engine().home().plugins();
     editor
         .edit(move |draft| {
             let layer = SettingsLayer::OperatorPolicy;
             let current = policy_version(draft.found(layer)?.unwrap_or_default());
             let stale = current != params.digest;
-            let applied = |draft: &mut settings_editor::Draft<'_>| {
-                let before = draft.operator_policy()?;
-                for change in &params.changes {
-                    draft.set(layer, change.table.as_str(), &change.key, &change.value)?;
-                }
-                let after = draft.operator_policy()?;
-                Ok::<_, settings_editor::Refused>((before, after))
-            };
+            let applied =
+                |draft: &mut settings_editor::Draft<'_>| -> Result<(Policy, Policy), Refused> {
+                    let before = draft.operator_policy()?;
+                    for change in &params.changes {
+                        draft.set(layer, change.table.as_str(), &change.key, &change.value)?;
+                    }
+                    let after = draft.operator_policy()?;
+                    let touched_keys = params
+                        .changes
+                        .iter()
+                        .filter(|change| change.table == PolicyTable::Settings)
+                        .map(|change| change.key.as_str());
+                    validate_plugin_settings(&plugins_folder, &after.settings, layer, touched_keys)
+                        .map_err(Refused::InvalidPluginSettings)?;
+                    Ok((before, after))
+                };
             let (before, after) = match applied(draft) {
                 Ok(applied) => applied,
                 Err(_) if stale => {
@@ -282,7 +297,7 @@ async fn policy_write(
                         current,
                     });
                 }
-                Err(refused) => return Err(refused.into()),
+                Err(refused) => return Err(refused),
             };
             let diff = diff(
                 params
@@ -324,6 +339,7 @@ async fn user_write(
     context: CallContext,
 ) -> Result<UserConfigurationWritten, CallError> {
     let editor = SettingsEditor::resolving(&context).await;
+    let plugins_folder = context.engine().home().plugins();
     editor
         .edit(move |draft| {
             let layer = SettingsLayer::UserConfiguration;
@@ -333,6 +349,9 @@ async fn user_write(
                 draft.set(layer, "settings", &change.key, &change.value)?;
             }
             let after = draft.user_configuration()?;
+            let touched_keys = params.changes.iter().map(|change| change.key.as_str());
+            validate_plugin_settings(&plugins_folder, &after, layer, touched_keys)
+                .map_err(Refused::InvalidPluginSettings)?;
             let diff = diff(
                 params.changes.iter().map(|change| (None, &change.key)),
                 |_, key| value_of(&before, key),
@@ -347,6 +366,61 @@ async fn user_write(
         })
         .await
         .map_err(|refused| call_error(refused, &context))
+}
+
+/// Validates any changed `plugins.<name>.settings` values against the
+/// installed Plugin's `settings_schema` (ADR 0033, issue 861).
+fn validate_plugin_settings<'a>(
+    plugins_folder: &Path,
+    values: &Values,
+    layer: SettingsLayer,
+    changed_keys: impl Iterator<Item = &'a str>,
+) -> Result<(), InvalidSettings> {
+    let mut all_plugins = false;
+    let mut touched = std::collections::BTreeSet::new();
+    for key in changed_keys {
+        if key == PLUGINS.name {
+            all_plugins = true;
+            break;
+        }
+        if let Some(rest) = key.strip_prefix("plugins.")
+            && let Some(plugin) = rest.split('.').next()
+            && !plugin.is_empty()
+        {
+            touched.insert(plugin);
+        }
+    }
+    if !all_plugins && touched.is_empty() {
+        return Ok(());
+    }
+    let Some(Value::Object(plugins)) = values.value(PLUGINS.name) else {
+        return Ok(());
+    };
+    let store = PluginStore::new(plugins_folder.to_path_buf());
+    for (plugin_name, entry_value) in plugins {
+        if !all_plugins && !touched.contains(plugin_name.as_str()) {
+            continue;
+        }
+        let has_settings = entry_value
+            .as_object()
+            .is_some_and(|obj| obj.contains_key("settings"));
+        if !has_settings {
+            continue;
+        }
+        let Ok(entry) = PluginEntry::read(entry_value) else {
+            continue;
+        };
+        let Ok(installed) = store.installed(plugin_name) else {
+            continue;
+        };
+        PluginSettings::checked(
+            plugin_name,
+            &installed.manifest,
+            entry.settings,
+            Some(layer),
+        )?;
+    }
+    Ok(())
 }
 
 /// Each changed key once, in the order first changed, with its values

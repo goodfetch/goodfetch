@@ -314,8 +314,8 @@ impl Collie {
     ///
     /// `setting_invalid` when `name` was not declared or another stream is
     /// open for `name`, and `closed` once the connection is closed.
-    pub fn extractor_requests(&self, name: &str) -> Result<EventStream<HandlerCall>, Error> {
-        self.linked.connection().extractor_requests(name)
+    pub fn extract_requests(&self, name: &str) -> Result<EventStream<HandlerCall>, Error> {
+        self.linked.connection().extract_requests(name)
     }
 
     /// Opens the [`EventStream`] of `notification.send` calls for the

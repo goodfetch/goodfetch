@@ -699,14 +699,16 @@ fn plugin_index_refreshes_over_https_and_refuses_stale_replay() {
         let url_v2 = format!("https://{}/plugin-index/v2.json", stand_in.authority());
         let url_v1 = format!("https://{}/plugin-index/v1.json", stand_in.authority());
 
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let blocking = owner.blocking_threads();
         let applied = index_store
-            .refresh(&url_v2, &fetching, &trust, now)
+            .refresh(&url_v2, &fetching, &trust, now, &blocking)
             .await
             .unwrap();
         assert_eq!(applied.version, 2);
 
         let err = index_store
-            .refresh(&url_v1, &fetching, &trust, now)
+            .refresh(&url_v1, &fetching, &trust, now, &blocking)
             .await
             .unwrap_err()
             .into_call_error();

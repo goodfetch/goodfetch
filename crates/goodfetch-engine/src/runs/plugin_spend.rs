@@ -27,6 +27,7 @@ use crate::plugin_kinds::{
     plugin_price_unknown,
 };
 use crate::run_trace::RunTrace;
+use crate::tasks::TaskStarter;
 
 /// `limit_reached`, naming the Limit's scope, Usage kind and period.
 pub fn limit_reached(reached: &ReachedLimit) -> CallError {
@@ -60,6 +61,7 @@ pub fn limit_not_understood(limit: Limit) -> CallError {
 /// Live-Run spend accountant backed by [`RunCharging`] and [`ReportWarnings`].
 #[derive(Clone)]
 pub struct RunSpendAccountant {
+    owner: TaskStarter,
     charging: RunCharging,
     warnings: ReportWarnings,
 }
@@ -75,8 +77,12 @@ impl fmt::Debug for RunSpendAccountant {
 impl RunSpendAccountant {
     /// Creates an accountant backed by `charging` and `warnings`.
     #[must_use]
-    pub fn new(charging: RunCharging, warnings: ReportWarnings) -> Arc<Self> {
-        Arc::new(Self { charging, warnings })
+    pub fn new(owner: TaskStarter, charging: RunCharging, warnings: ReportWarnings) -> Arc<Self> {
+        Arc::new(Self {
+            owner,
+            charging,
+            warnings,
+        })
     }
 }
 
@@ -105,8 +111,10 @@ impl SpendAccountant for RunSpendAccountant {
                     plugin: plugin.to_owned(),
                     units,
                     reservations,
+                    owner: self.owner.clone(),
                     charging: self.charging.clone(),
                     warnings: self.warnings.clone(),
+                    settled: false,
                 }) as Box<dyn SpendTicket>),
                 Err(unit) => Err(plugin_price_unknown(plugin, &unit)),
             }
@@ -118,20 +126,42 @@ struct RunSpendTicket {
     plugin: String,
     units: Vec<DeclaredUnit>,
     reservations: Vec<PluginUnitReservation>,
+    owner: TaskStarter,
     charging: RunCharging,
     warnings: ReportWarnings,
+    settled: bool,
+}
+
+impl Drop for RunSpendTicket {
+    fn drop(&mut self) {
+        if self.settled || self.reservations.is_empty() {
+            return;
+        }
+        let plugin = std::mem::take(&mut self.plugin);
+        let reservations = std::mem::take(&mut self.reservations);
+        let charging = self.charging.clone();
+        self.owner.spawn(async move {
+            if let Err(error) = charging.cancel_plugin_spend(&plugin, reservations).await {
+                tracing::warn!(
+                    plugin = %plugin,
+                    %error,
+                    "a dropped Plugin call's spend reservation could not be refunded"
+                );
+            }
+        });
+    }
 }
 
 impl SpendTicket for RunSpendTicket {
-    fn cancel(self: Box<Self>) -> BoxFuture<'static, ()> {
+    fn cancel(mut self: Box<Self>) -> BoxFuture<'static, ()> {
+        self.settled = true;
+        let plugin = std::mem::take(&mut self.plugin);
+        let reservations = std::mem::take(&mut self.reservations);
+        let charging = self.charging.clone();
         Box::pin(async move {
-            if let Err(error) = self
-                .charging
-                .cancel_plugin_spend(&self.plugin, self.reservations)
-                .await
-            {
+            if let Err(error) = charging.cancel_plugin_spend(&plugin, reservations).await {
                 tracing::warn!(
-                    plugin = %self.plugin,
+                    plugin = %plugin,
                     %error,
                     "a cancelled Plugin call's spend reservation could not be refunded"
                 );
@@ -140,14 +170,19 @@ impl SpendTicket for RunSpendTicket {
     }
 
     fn finish(
-        self: Box<Self>,
+        mut self: Box<Self>,
         answered: bool,
         reported: ReportedSpend,
     ) -> BoxFuture<'static, Result<(), CallError>> {
+        self.settled = true;
+        let plugin = std::mem::take(&mut self.plugin);
+        let units = std::mem::take(&mut self.units);
+        let reservations = std::mem::take(&mut self.reservations);
+        let charging = self.charging.clone();
+        let warnings = self.warnings.clone();
         Box::pin(async move {
             if reported.any
-                && let Err(error) = self
-                    .warnings
+                && let Err(error) = warnings
                     .warn_once(RunWarning {
                         code: PLUGIN_FIGURES.to_owned(),
                         message: "Usage figures come from a Plugin.".to_owned(),
@@ -157,21 +192,20 @@ impl SpendTicket for RunSpendTicket {
                     .await
             {
                 tracing::warn!(
-                    plugin = %self.plugin,
+                    plugin = %plugin,
                     %error,
                     "could not record `plugin_figures` warning"
                 );
             }
 
-            for unit in &self.units {
+            for unit in &units {
                 let quantity = reported.units.get(&unit.unit).copied().unwrap_or(0);
                 if quantity > unit.max_per_call {
                     let message = format!(
                         "Plugin `{}` reported {} `{}` in one call, above its declared maximum of {}.",
-                        self.plugin, quantity, unit.unit, unit.max_per_call
+                        plugin, quantity, unit.unit, unit.max_per_call
                     );
-                    if let Err(error) = self
-                        .warnings
+                    if let Err(error) = warnings
                         .warn(RunWarning {
                             code: PLUGIN_QUANTITY_ABOVE_MAXIMUM.to_owned(),
                             message,
@@ -181,7 +215,7 @@ impl SpendTicket for RunSpendTicket {
                         .await
                     {
                         tracing::warn!(
-                            plugin = %self.plugin,
+                            plugin = %plugin,
                             unit = %unit.unit,
                             %error,
                             "could not record `plugin_quantity_above_maximum` warning"
@@ -193,7 +227,7 @@ impl SpendTicket for RunSpendTicket {
             if !answered {
                 let mut has_overrun = false;
                 let mut raw_only = Vec::new();
-                for unit in &self.units {
+                for unit in &units {
                     let quantity = reported.units.get(&unit.unit).copied().unwrap_or(0);
                     if quantity > unit.max_per_call {
                         has_overrun = true;
@@ -203,26 +237,24 @@ impl SpendTicket for RunSpendTicket {
                             usage_kind: PLUGIN_UNITS.to_owned(),
                             currency: None,
                             delta: i64::try_from(quantity).unwrap_or(i64::MAX),
-                            part: Some(plugin_unit_qty_part(&self.plugin, &unit.unit)),
+                            part: Some(plugin_unit_qty_part(&plugin, &unit.unit)),
                         });
                     }
                 }
                 if !has_overrun {
                     if !raw_only.is_empty() {
-                        let _ = self.charging.record_plugin_spend_counts(raw_only).await;
+                        let _ = charging.record_plugin_spend_counts(raw_only).await;
                     }
-                    drop(self.reservations);
+                    drop(reservations);
                     return Ok(());
                 }
             }
 
-            let mut reservations: BTreeMap<String, PluginUnitReservation> = self
-                .reservations
+            let mut reservations: BTreeMap<String, PluginUnitReservation> = reservations
                 .into_iter()
                 .map(|entry| (entry.unit.clone(), entry))
                 .collect();
-            let outcomes: Vec<PluginUnitOutcome> = self
-                .units
+            let outcomes: Vec<PluginUnitOutcome> = units
                 .into_iter()
                 .map(|unit| {
                     let quantity = reported.units.get(&unit.unit).copied().unwrap_or(0);
@@ -241,8 +273,8 @@ impl SpendTicket for RunSpendTicket {
                     }
                 })
                 .collect();
-            self.charging
-                .settle_plugin_spend(&self.plugin, outcomes)
+            charging
+                .settle_plugin_spend(&plugin, outcomes)
                 .await
                 .map_err(charge_error)
         })

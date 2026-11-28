@@ -116,7 +116,7 @@ function hooksOf(api: unknown): TraceContextHooks {
   };
   const run: TraceContextRunner =
     typeof withContext === "function" && typeof setSpanContext === "function"
-      ? (received, work) => {
+      ? <T>(received: TraceContext | undefined, work: () => Promise<T>): Promise<T> => {
           const parsed =
             received === undefined ? undefined : parseTraceparent(received.traceparent);
           if (parsed === undefined) {
@@ -139,8 +139,15 @@ function hooksOf(api: unknown): TraceContextHooks {
             Reflect.apply(active, contextApi, []),
             spanContext,
           ]);
-          // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- `context.with` returns the callback's return value unchanged.
-          return Reflect.apply(withContext, contextApi, [parent, work]) as Promise<never>;
+          let outcome: Promise<T> | undefined;
+          Reflect.apply(withContext, contextApi, [
+            parent,
+            () => {
+              outcome = work();
+              return outcome;
+            },
+          ]);
+          return outcome ?? work();
         }
       : PASSTHROUGH_RUNNER;
   return { source, run };

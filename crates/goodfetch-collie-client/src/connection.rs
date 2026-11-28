@@ -534,7 +534,7 @@ impl ClientConnection {
     /// `setting_invalid` when `name` was not declared for the `extract` kind
     /// or another stream is already open for `name`, and `closed` once the
     /// Connection has ended.
-    pub fn extractor_requests(&self, name: &str) -> Result<EventStream<HandlerCall>, Error> {
+    pub fn extract_requests(&self, name: &str) -> Result<EventStream<HandlerCall>, Error> {
         let stream = self
             .0
             .0

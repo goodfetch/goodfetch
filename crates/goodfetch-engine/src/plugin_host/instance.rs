@@ -90,7 +90,7 @@ use super::lifecycle::{
 };
 use super::limits::{self, ResourceMonitor};
 use super::process::{Ended, Pipes, PluginProcess};
-use super::spend::{DeclaredSpend, PluginSpend, ReportedSpend};
+use super::spend::{CallSpend, DeclaredSpend, PluginSpend, ReportedSpend};
 use super::streams::{INITIAL_CREDITS, STREAM_EVENTS, StreamEvent, StreamRegistry};
 use crate::audit::{self, AuditLog};
 use crate::call_error::CallError;
@@ -101,7 +101,7 @@ use crate::framing::{self, Frame, Framer, Incoming, MAX_MESSAGE_BYTES, decode};
 use crate::governor::{GovernedPlugin, Governor};
 use crate::lease::LeaseCheck;
 use crate::plugin_gate::{CALL_BACKS, OpenStreams, PluginFetch, admit_call_back};
-use crate::tasks::TaskOwner;
+use crate::tasks::{TaskOwner, TaskStarter};
 use crate::transition::Refusal;
 use crate::wire::{self, Received};
 
@@ -462,7 +462,8 @@ impl fmt::Display for Malformed {
 #[derive(Clone, Debug)]
 pub struct PluginInstance {
     calls: mpsc::Sender<Call>,
-    cancels: mpsc::UnboundedSender<Cancel>,
+    cancels: mpsc::Sender<Cancel>,
+    owner: TaskStarter,
     next: Arc<AtomicI64>,
     clock: Clock,
     spend: Option<DeclaredSpend>,
@@ -492,11 +493,12 @@ struct Cancel {
     ack: Option<oneshot::Sender<()>>,
 }
 
-/// Cancels a call on drop if it neither completed nor was explicitly
-/// cancelled at its deadline.
+/// Cancels a call on drop if it was enqueued and neither completed nor was
+/// explicitly cancelled at its deadline.
 struct CancelGuard {
     id: RequestId,
-    cancels: mpsc::UnboundedSender<Cancel>,
+    cancels: mpsc::Sender<Cancel>,
+    enqueued: Arc<AtomicBool>,
     armed: bool,
 }
 
@@ -508,11 +510,42 @@ impl CancelGuard {
 
 impl Drop for CancelGuard {
     fn drop(&mut self) {
-        if self.armed {
-            let _ = self.cancels.send(Cancel {
+        if self.armed && self.enqueued.load(Ordering::Acquire) {
+            let _ = self.cancels.try_send(Cancel {
                 id: self.id.clone(),
                 deadline: false,
                 ack: None,
+            });
+        }
+    }
+}
+
+/// Settles or refunds a reserved [`CallSpend`] if `call_under` is dropped
+/// before finishing normally.
+struct SpendDropGuard {
+    spend: Option<CallSpend>,
+    sent: Arc<AtomicBool>,
+    reported: Arc<std::sync::Mutex<ReportedSpend>>,
+    owner: TaskStarter,
+}
+
+impl SpendDropGuard {
+    fn take(&mut self) -> Option<CallSpend> {
+        self.spend.take()
+    }
+}
+
+impl Drop for SpendDropGuard {
+    fn drop(&mut self) {
+        if let Some(spend) = self.spend.take() {
+            let was_sent = self.sent.load(Ordering::Acquire);
+            let reported = self
+                .reported
+                .lock()
+                .map(|slot| slot.clone())
+                .unwrap_or_default();
+            self.owner.spawn(async move {
+                let _ = spend.finish(was_sent, false, reported).await;
             });
         }
     }
@@ -607,8 +640,8 @@ impl PluginInstance {
         plugin: InMemoryPlugin,
         scope: Scope,
         hooks: InstanceHooks,
-    ) -> (Self, mpsc::UnboundedReceiver<InMemoryPeer>) {
-        let (peers_tx, peers_rx) = mpsc::unbounded_channel();
+    ) -> (Self, mpsc::Receiver<InMemoryPeer>) {
+        let (peers_tx, peers_rx) = mpsc::channel(16);
         let config = Config {
             manifest: plugin.manifest,
             product: plugin.product,
@@ -634,8 +667,15 @@ impl PluginInstance {
         spend: Option<PluginSpend>,
         hooks: InstanceHooks,
     ) -> (Self, Running, tracing::Span) {
+        let max_concurrency = usize::try_from(config.manifest.limits.concurrency)
+            .unwrap_or(usize::MAX)
+            .max(1);
         let (calls, mailbox) = mpsc::channel(MAILBOX);
-        let (cancels, cancelled_calls) = mpsc::unbounded_channel();
+        let cancel_capacity = max_concurrency
+            .saturating_add(MAILBOX.saturating_mul(2))
+            .saturating_add(16)
+            .min(4096);
+        let (cancels, cancelled_calls) = mpsc::channel(cancel_capacity);
         let (ending, ended) = watch::channel(None);
         let stop_reason = Arc::new(std::sync::Mutex::new(None));
         let declared_spend =
@@ -649,9 +689,6 @@ impl PluginInstance {
         );
         let (dummy_answers, _) = mpsc::channel(CALL_BACKS);
         let (dummy_streams, _) = mpsc::channel(STREAM_EVENTS);
-        let max_concurrency = usize::try_from(config.manifest.limits.concurrency)
-            .unwrap_or(usize::MAX)
-            .max(1);
         let running = Running {
             owner: own,
             stopping: stopping.clone(),
@@ -685,6 +722,7 @@ impl PluginInstance {
         let handle = Self {
             calls,
             cancels,
+            owner: TaskStarter::clone(owner),
             next: Arc::new(AtomicI64::new(HELLO_ID + 1)),
             clock,
             spend: declared_spend,
@@ -748,18 +786,25 @@ impl PluginInstance {
         {
             return Err(CallFailure::Unavailable(lease.withheld(ended, method)));
         }
-        let call_spend = match &self.spend {
-            Some(declared) => Some(declared.reserve().await.map_err(CallFailure::Refused)?),
-            None => None,
-        };
         let id = RequestId::Number(self.next.fetch_add(1, Ordering::Relaxed));
         let line = wire::request_line(&id, method, params).map_err(|error| {
             CallFailure::Unavailable(internal(&format!(
                 "the params of `{method}` encode: {error}"
             )))
         })?;
+        let call_spend = match &self.spend {
+            Some(declared) => Some(declared.reserve().await.map_err(CallFailure::Refused)?),
+            None => None,
+        };
         let sent = Arc::new(AtomicBool::new(false));
+        let enqueued = Arc::new(AtomicBool::new(false));
         let reported = Arc::new(std::sync::Mutex::new(ReportedSpend::default()));
+        let mut spend_guard = SpendDropGuard {
+            spend: call_spend,
+            sent: Arc::clone(&sent),
+            reported: Arc::clone(&reported),
+            owner: self.owner.clone(),
+        };
         let (answer, answered) = oneshot::channel();
         let call = Call {
             id: id.clone(),
@@ -775,6 +820,7 @@ impl PluginInstance {
         let mut guard = CancelGuard {
             id: id.clone(),
             cancels: self.cancels.clone(),
+            enqueued: Arc::clone(&enqueued),
             armed: true,
         };
         let enclosing = options
@@ -784,6 +830,7 @@ impl PluginInstance {
             if self.calls.send(call).await.is_err() {
                 return Err(self.end());
             }
+            enqueued.store(true, Ordering::Release);
             answered.await.unwrap_or_else(|_| Err(self.end()))
         };
         let timed = bounded(
@@ -797,22 +844,25 @@ impl PluginInstance {
         let outcome = match timed {
             Ok(result) => result,
             Err(deadline_error) => {
-                let (ack_tx, ack_rx) = oneshot::channel();
-                if self
-                    .cancels
-                    .send(Cancel {
-                        id,
-                        deadline: true,
-                        ack: Some(ack_tx),
-                    })
-                    .is_ok()
-                {
-                    let _ = ack_rx.await;
+                if enqueued.load(Ordering::Acquire) {
+                    let (ack_tx, ack_rx) = oneshot::channel();
+                    if self
+                        .cancels
+                        .send(Cancel {
+                            id,
+                            deadline: true,
+                            ack: Some(ack_tx),
+                        })
+                        .await
+                        .is_ok()
+                    {
+                        let _ = ack_rx.await;
+                    }
                 }
                 Err(CallFailure::DeadlineExceeded(deadline_error))
             }
         };
-        if let Some(spend) = call_spend {
+        if let Some(spend) = spend_guard.take() {
             let was_sent = sent.load(Ordering::Acquire);
             let answered = matches!(
                 outcome,
@@ -972,7 +1022,7 @@ impl Backend {
 enum TransportFactory {
     Process(Box<ProcessStart>),
     InMemorySingle(Option<(DuplexStream, DuplexStream)>),
-    InMemoryRestarting(mpsc::UnboundedSender<InMemoryPeer>),
+    InMemoryRestarting(mpsc::Sender<InMemoryPeer>),
 }
 
 impl TransportFactory {
@@ -1005,7 +1055,7 @@ struct Running {
     quarantine_notified: bool,
     next_ping_id: i64,
     mailbox: mpsc::Receiver<Call>,
-    cancels: mpsc::UnboundedReceiver<Cancel>,
+    cancels: mpsc::Receiver<Cancel>,
     ending: watch::Sender<Option<CallError>>,
     state: InstanceState,
     /// The maximum number of concurrent calls the Plugin may hold at once.
@@ -1285,6 +1335,7 @@ impl Running {
                             from_engine,
                             to_engine,
                         })
+                        .await
                         .is_err()
                     {
                         break cancelled();
@@ -1875,7 +1926,7 @@ impl Running {
                     next_ping = Some(clock.now() + PING_INTERVAL);
                 }
                 () = clock.sleep_until(sample_at), if next_sample.is_some() => {
-                    if let Some(exit) = self.check_resource_limits(guards) {
+                    if let Some(exit) = self.check_resource_limits(guards).await {
                         return exit;
                     }
                     next_sample = Some(clock.now() + RESOURCE_POLL_INTERVAL);
@@ -1900,7 +1951,7 @@ impl Running {
                         write(&self.stopping, stdin, &frame).await;
                     }
                 }
-                call = self.mailbox.recv() => {
+                call = self.mailbox.recv(), if self.queued.len() < MAILBOX => {
                     let Some(call) = call else {
                         return Exit::Stopped(InstanceEvent::Stop);
                     };
@@ -1934,11 +1985,16 @@ impl Running {
         None
     }
 
-    /// Samples the attached resource monitor and returns a `plugin_limit_exceeded`
-    /// crash exit if any manifest limit is exceeded.
-    fn check_resource_limits(&self, guards: &GenerationGuards) -> Option<Exit> {
-        let monitor = guards.monitor.as_ref()?;
-        let sample = monitor.sample()?;
+    /// Samples the attached resource monitor off the Tokio async worker and
+    /// returns a `plugin_limit_exceeded` crash exit if any manifest limit is
+    /// exceeded.
+    async fn check_resource_limits(&self, guards: &GenerationGuards) -> Option<Exit> {
+        let monitor = Arc::clone(guards.monitor.as_ref()?);
+        let sample = self
+            .owner
+            .blocking_threads()
+            .run(move || monitor.sample())
+            .await?;
         let (resource, limit) = limits::exceeded(&self.config.manifest.limits, &sample)?;
         Some(Exit::Crashed {
             ping_missed: false,

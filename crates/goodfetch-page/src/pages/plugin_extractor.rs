@@ -149,10 +149,11 @@ pub(super) async fn answered(
             .content(&url, cleaned)
             .await
             .map_err(Failure::into_error)?;
-    let (form, confined, confinement) = if extractor.is_sdk_handler() {
-        ("sdk_handler", false, "unconfined")
+    let confinement = extractor.confinement();
+    let (form, confined) = if extractor.is_sdk_handler() {
+        ("sdk_handler", false)
     } else {
-        ("process", true, "confined")
+        ("process", true)
     };
     crate::trace::provenance(
         &run.trace,
@@ -161,7 +162,7 @@ pub(super) async fn answered(
             "extractor": name,
             "form": form,
             "confined": confined,
-            "confinement": confinement,
+            "confinement": confinement.as_str(),
             "url": url.as_str(),
         }),
     )

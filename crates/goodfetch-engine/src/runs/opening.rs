@@ -1028,6 +1028,7 @@ impl Opening {
                     warned_low: std::collections::BTreeSet::new(),
                     sampled_after: registry.setup.governor.storage_samples_begun(),
                     raw_endings: Vec::new(),
+                    closing_endings: None,
                 }
             })
             .await?;
@@ -1322,6 +1323,7 @@ impl Opening {
                     warned_low: std::collections::BTreeSet::new(),
                     sampled_after: registry.setup.governor.storage_samples_begun(),
                     raw_endings: Vec::new(),
+                    closing_endings: None,
                 }
             })
             .await?;

@@ -27,11 +27,13 @@
 //! or the Run's end writes, so the file holds for sure only the Records
 //! answered before the last such barrier the model knows of, the abort,
 //! and the others it shows are each Dataset's next ones in commit order.
-//! 16 cases in the Quick suite and 256 in the Pre-merge suite
-//! (`proptest_config`).
+//! 4 cases in the Quick suite (plus the persisted regression seeds) and 256 in
+//! the Pre-merge suite (`model_proptest_config`, keeping the deterministic seed
+//! of `proptest_config`).
 //! Each case's folder lies in memory (`TestEnv::in_memory`): on a busy
 //! disk its files' syncs passed the Quick kill (fix-queue 123).
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use goodfetch_engine::run_state::RunStateOptions;
@@ -289,9 +291,15 @@ struct Subject {
     finished: bool,
     /// Whether the Client aborted the Run.
     aborted: bool,
+    /// Whether the last transition interacted with the engine (skipping
+    /// redundant invariant queries after no-op transitions).
+    changed: bool,
     /// The requests left unanswered, with the Records each answers once
     /// the engine cancels it.
     silent: Vec<(Value, Vec<Value>)>,
+    /// Reusable read-only connection beside the writer, dropped before a
+    /// simulated crash so recovery opens the crashed file cleanly.
+    reader: RefCell<Option<Connection>>,
 }
 
 impl Subject {
@@ -373,24 +381,29 @@ impl Subject {
 
     /// The Records the run file holds now, read beside the writer.
     fn records(&self) -> Vec<Stored> {
-        let connection = Connection::open_with_flags_and_vfs(
-            self.path(),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            self.vfs.name(),
-        )
-        .unwrap();
-        stored_records(&connection)
+        self.with_reader(stored_records)
     }
 
     /// Each work item the run file holds now, read beside the writer.
     fn work_items(&self) -> Vec<(String, String, i64, Option<String>)> {
-        let connection = Connection::open_with_flags_and_vfs(
-            self.path(),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            self.vfs.name(),
-        )
-        .unwrap();
-        work_items(&connection)
+        self.with_reader(work_items)
+    }
+
+    fn with_reader<T>(&self, read: impl FnOnce(&Connection) -> T) -> T {
+        let mut reader = self.reader.borrow_mut();
+        let connection = reader.get_or_insert_with(|| {
+            Connection::open_with_flags_and_vfs(
+                self.path(),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                self.vfs.name(),
+            )
+            .unwrap()
+        });
+        read(connection)
+    }
+
+    fn close_reader(&self) {
+        self.reader.borrow_mut().take();
     }
 }
 
@@ -399,7 +412,7 @@ type Stored = (String, i64, Value);
 
 fn stored_records(connection: &Connection) -> Vec<Stored> {
     let mut statement = connection
-        .prepare("SELECT dataset, number, data FROM records ORDER BY dataset, number")
+        .prepare_cached("SELECT dataset, number, data FROM records ORDER BY dataset, number")
         .unwrap();
     statement
         .query_map([], |row| {
@@ -495,7 +508,9 @@ impl StateMachineTest for Subject {
             delivered: 0,
             finished: false,
             aborted: false,
+            changed: true,
             silent: Vec::new(),
+            reader: RefCell::new(None),
         };
         let seeds: Vec<Value> = (1..=model.items.len())
             .map(|page| {
@@ -529,10 +544,13 @@ impl StateMachineTest for Subject {
 
     fn apply(mut subject: Self, model: &Model, transition: Transition) -> Self {
         if subject.finished {
+            subject.changed = false;
             return subject;
         }
         match transition {
             Transition::Crash(kind) => {
+                subject.changed = true;
+                subject.close_reader();
                 subject.vfs.crash(kind);
                 subject.client.stop();
                 let connection = after_crash(&subject.vfs, &subject.path()).unwrap();
@@ -551,13 +569,16 @@ impl StateMachineTest for Subject {
                     "{report}"
                 );
                 check(&subject.records(), model);
+                subject.close_reader();
                 subject.client.stop();
                 subject.finished = true;
             }
             Transition::Abort => {
                 if subject.aborted {
+                    subject.changed = false;
                     return subject;
                 }
+                subject.changed = true;
                 subject.aborted = true;
                 let report = subject.call("abort", "run.abort");
                 assert_eq!(
@@ -575,8 +596,10 @@ impl StateMachineTest for Subject {
             Transition::Deliver(behaviour) => {
                 if model.delivered == subject.delivered {
                     // Every work item is done: the engine asks nothing more.
+                    subject.changed = false;
                     return subject;
                 }
+                subject.changed = true;
                 subject.delivered = model.delivered;
                 let request = next_request(&mut subject);
                 let index: usize = request["params"]["crawl_request"]["id"]
@@ -625,7 +648,7 @@ impl StateMachineTest for Subject {
     }
 
     fn check_invariants(subject: &Self, model: &Model) {
-        if !subject.finished {
+        if !subject.finished && subject.changed {
             check(&subject.records(), model);
         }
     }
@@ -674,6 +697,7 @@ impl StateMachineTest for Subject {
                 "{panicked:?}"
             );
         }
+        subject.close_reader();
         subject.client.stop();
     }
 }
@@ -710,8 +734,19 @@ fn next_from_engine(subject: &mut Subject) -> Value {
     }
 }
 
+/// Runs 4 novel cases in the Quick suite (plus the persisted regression seeds,
+/// keeping this full engine + SQLite + crash-VFS state-machine test comfortably
+/// under the 1 s Quick slow mark without sharing `Engine` state) and preserves
+/// the full 256 cases in the Pre-merge and Release suites, on the test's
+/// deterministic fixed seed (issue 3815).
+fn model_proptest_config() -> proptest::test_runner::Config {
+    let config = goodfetch_test_support::proptest_config();
+    let cases = if config.cases == 16 { 4 } else { config.cases };
+    proptest::test_runner::Config { cases, ..config }
+}
+
 prop_state_machine! {
-    #![proptest_config(goodfetch_test_support::proptest_config())]
+    #![proptest_config(model_proptest_config())]
 
     /// Covers: story:3-41, story:3-26, story:3-151, story:6-268,
     /// setting:run_state.memory.budget

@@ -831,3 +831,107 @@ fn a_resume_of_a_crawl_with_hooks_waits_for_a_start_to_declare_them() {
         "{refused}\n{stopped}"
     );
 }
+
+/// A crawl with a `before_record_commit` Hook in code, checkpointed, resumes
+/// from that Checkpoint on a second engine through `crawl.start` declaring
+/// the Hook, and every Record committed after the resume goes through the
+/// Hook; `run.resume` and a `crawl.start` without Hooks on the same
+/// Checkpoint still answer `hook_undeclared`, and `crawl.start` with
+/// `checkpoint` but no `run_id` answers `invalid_params` (#3541).
+///
+/// Covers: error:hook_undeclared, operation:crawl.start, operation:run.resume
+#[test]
+fn a_crawl_with_hooks_resumes_from_a_checkpoint_on_a_second_engine_through_start() {
+    let first_engine = TestEnv::new();
+    let second_engine = TestEnv::new();
+
+    let checkpoint_path = crawl(
+        || dependencies(&first_engine, RunStateOptions::default()),
+        async |client| {
+            let run = json!({ "run_id": "migrated" });
+            client
+                .call("crawl.start", stamped_start("migrated"), &mut |_| {
+                    Reply::Silent
+                })
+                .await;
+            let report = client
+                .call("run.migrate", run, &mut |_| Reply::Silent)
+                .await;
+            report["result"]["checkpoint"]["location"]
+                .as_str()
+                .expect("migration writes a Checkpoint")
+                .to_owned()
+        },
+    );
+
+    let (no_run_id, resume_refused, start_without_hooks, resumed, finished, hooked) = crawl(
+        || dependencies(&second_engine, RunStateOptions::default()),
+        async |client| {
+            let no_run_id = client
+                .call(
+                    "crawl.start",
+                    json!({ "seeds": seeds(1), "labels": { "page": {} }, "hooks": stamp(), "checkpoint": checkpoint_path }),
+                    &mut answer_hooked,
+                )
+                .await;
+            let resume_refused = client
+                .call(
+                    "run.resume",
+                    json!({ "run_id": "migrated", "checkpoint": checkpoint_path }),
+                    &mut answer_hooked,
+                )
+                .await;
+            let start_without_hooks = client
+                .call(
+                    "crawl.start",
+                    json!({ "run_id": "migrated", "seeds": seeds(1), "labels": { "page": {} }, "checkpoint": checkpoint_path }),
+                    &mut answer_hooked,
+                )
+                .await;
+            let mut with_checkpoint = stamped_start("migrated");
+            with_checkpoint["checkpoint"] = json!(checkpoint_path);
+            let resumed = client
+                .call("crawl.start", with_checkpoint, &mut answer_hooked)
+                .await;
+            let finished = client
+                .call(
+                    "run.finish",
+                    json!({ "run_id": "migrated" }),
+                    &mut answer_hooked,
+                )
+                .await;
+            let hooked: Vec<_> = client.hooked.iter().map(|p| p["hook"].clone()).collect();
+            (
+                no_run_id,
+                resume_refused,
+                start_without_hooks,
+                resumed,
+                finished,
+                hooked,
+            )
+        },
+    );
+
+    let committed = records(&run_file(&second_engine, "migrated"));
+    assert_eq!(
+        (
+            refusal(&no_run_id).0,
+            refusal(&resume_refused),
+            refusal(&start_without_hooks),
+            resumed["result"]["started_as"].clone(),
+            finished["result"]["lifecycle"].clone(),
+            hooked,
+            committed.len(),
+        ),
+        (
+            json!("invalid_params"),
+            stamp_undeclared("migrated"),
+            stamp_undeclared("migrated"),
+            json!("resumed"),
+            json!("finished"),
+            vec![json!("stamp")],
+            1,
+        ),
+        "no_run_id={no_run_id}\nresume_refused={resume_refused}\nstart_without_hooks={start_without_hooks}\nresumed={resumed}\nfinished={finished}"
+    );
+}

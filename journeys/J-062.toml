@@ -15,7 +15,9 @@ covers = ["story:11-259", "row:CL-03"]
 
 [proving_ground]
 seed = 62
-tasks = []
+tasks = [
+  { id = "catalog/2", digest = "f9093b6b000ef4c5efbfb2dac56d8e9579444c60e655f1cc60281778ba5816e4" },
+]
 
 [surfaces]
 http-listener = "M4"

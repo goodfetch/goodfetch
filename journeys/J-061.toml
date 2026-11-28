@@ -15,7 +15,9 @@ covers = ["story:11-249", "story:11-252"]
 
 [proving_ground]
 seed = 61
-tasks = []
+tasks = [
+  { id = "catalog/2", digest = "6f6189d3dc4f227ca3f0b7ce870919e6672546f6871fd4da86fabe88516e2f6d" },
+]
 
 [surfaces]
 integration-n8n = "M4"

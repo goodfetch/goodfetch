@@ -21,20 +21,22 @@ covers = [
 
 [proving_ground]
 seed = 58
-tasks = []
+tasks = [
+  { id = "rendered/2", digest = "807abb66d4c90406b53fa411e2fc87903f470512bec60bd23efd02f1727303be" },
+]
 
 [surfaces]
 mcp-stdio = "M3"
 mcp-http = "M3"
 
 [[steps]]
-text = "Configure the Proving ground's Fake model and host resolution so the MCP server reaches only the local Proving ground"
+text = "Configure local Proving ground host resolution (including the Fake model host) with no external model credentials"
 
 [[steps]]
 text = "Connect an MCP client to Collie's MCP server with one config line and list the offered tools"
 
 [[steps]]
-text = "Start a Run, open a rendered page on the Proving ground, read its content, and finish the Run over MCP"
+text = "Start a Run, open a rendered page on the Proving ground, read its script-rendered fields, and finish the Run over MCP"
 
 [[steps]]
 on = "cli"
@@ -44,7 +46,8 @@ text = "List Runs through Collie's CLI to see the finished Run"
 text = "The MCP client connects with one config line and receives the browser profile's tools"
 
 [[expect]]
-text = "The MCP server navigates to the rendered page, reads its content, and finishes the Run"
+text = "The MCP server reads the script-rendered item fields (shadow DOM name, AJAX price, and iframe description) accurately"
+task = "rendered/2"
 
 [[expect]]
 text = "The finished Run is visible in the CLI's run list"

@@ -5,70 +5,18 @@
 // a real Attached Collie engine serving the Proving ground.
 import { Collie } from "@goodfetch/collie";
 import { judgeTask, taskStartUrl, test } from "@goodfetch/test-support";
-import { AIMessage, HumanMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages";
-import type { ChatResult } from "@langchain/core/outputs";
-import { FakeStreamingChatModel } from "@langchain/core/utils/testing";
+import { AIMessage, HumanMessage } from "@langchain/core/messages";
 import { MessagesAnnotation, StateGraph } from "@langchain/langgraph";
 import { ToolNode, toolsCondition } from "@langchain/langgraph/prebuilt";
 import { createAgent } from "langchain";
 import { describe, expect } from "vitest";
 import { collieTools } from "../src/index.ts";
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function parseLastToolPayload(
-  messages: readonly BaseMessage[],
-): Record<string, unknown> | undefined {
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const message = messages[i];
-    if (message instanceof ToolMessage && typeof message.content === "string") {
-      const parsed: unknown = JSON.parse(message.content);
-      if (isRecord(parsed)) {
-        return parsed;
-      }
-    }
-  }
-  return undefined;
-}
-
-function requireResultString(payload: Record<string, unknown> | undefined, key: string): string {
-  const result = payload?.["result"];
-  if (!isRecord(result) || typeof result[key] !== "string") {
-    throw new TypeError(`expected string field result.${key}`);
-  }
-  return result[key];
-}
-
-class ScriptedToolChatModel extends FakeStreamingChatModel {
-  private readonly decide: (messages: BaseMessage[]) => AIMessage;
-
-  constructor(decide: (messages: BaseMessage[]) => AIMessage) {
-    super({ responses: [] });
-    this.decide = decide;
-  }
-
-  override bindTools(tools: Parameters<FakeStreamingChatModel["bindTools"]>[0]) {
-    // Run `FakeStreamingChatModel.bindTools` to validate tool schema conversion,
-    // then return a `ScriptedToolChatModel` copy so `decide` stays active
-    // inside `createAgent` / `StateGraph`.
-    super.bindTools(tools);
-    return new ScriptedToolChatModel(this.decide);
-  }
-
-  override async _generate(messages: BaseMessage[]): Promise<ChatResult> {
-    const message = this.decide(messages);
-    return {
-      generations: [
-        {
-          text: typeof message.content === "string" ? message.content : "",
-          message,
-        },
-      ],
-    };
-  }
-}
+import {
+  isRecord,
+  parseLastToolPayload,
+  requireResultString,
+  ScriptedToolChatModel,
+} from "./helpers.ts";
 
 describe("@goodfetch/collie-langchain against a real Attached Collie engine", () => {
   test.override("provingGroundSeed", 2402);

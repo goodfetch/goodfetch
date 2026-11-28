@@ -2,74 +2,26 @@
 // and a failing call", on the `adapter-langchain` surface (ADRs 0011, 0063,
 // 0070; spec #609, issue 1458).
 import { Collie } from "@goodfetch/collie";
-import { journey, judgeTask, taskStartUrl, test } from "@goodfetch/test-support";
-import { AIMessage, HumanMessage, ToolMessage, type BaseMessage } from "@langchain/core/messages";
-import type { ChatResult } from "@langchain/core/outputs";
-import { FakeStreamingChatModel } from "@langchain/core/utils/testing";
+import { journey, taskStartUrl, test } from "@goodfetch/test-support";
+import { AIMessage, HumanMessage } from "@langchain/core/messages";
 import { createAgent } from "langchain";
 import { expect } from "vitest";
 import { collieTools } from "../../src/index.ts";
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function parseLastToolPayload(
-  messages: readonly BaseMessage[],
-): Record<string, unknown> | undefined {
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    const message = messages[i];
-    if (message instanceof ToolMessage && typeof message.content === "string") {
-      const parsed: unknown = JSON.parse(message.content);
-      if (isRecord(parsed)) {
-        return parsed;
-      }
-    }
-  }
-  return undefined;
-}
-
-function requireResultString(payload: Record<string, unknown> | undefined, key: string): string {
-  const result = payload?.["result"];
-  if (!isRecord(result) || typeof result[key] !== "string") {
-    throw new TypeError(`expected string field result.${key}`);
-  }
-  return result[key];
-}
-
-class ScriptedToolChatModel extends FakeStreamingChatModel {
-  private readonly decide: (messages: BaseMessage[]) => AIMessage;
-
-  constructor(decide: (messages: BaseMessage[]) => AIMessage) {
-    super({ responses: [] });
-    this.decide = decide;
-  }
-
-  override bindTools(tools: Parameters<FakeStreamingChatModel["bindTools"]>[0]) {
-    super.bindTools(tools);
-    return new ScriptedToolChatModel(this.decide);
-  }
-
-  override async _generate(messages: BaseMessage[]): Promise<ChatResult> {
-    const message = this.decide(messages);
-    return {
-      generations: [
-        {
-          text: typeof message.content === "string" ? message.content : "",
-          message,
-        },
-      ],
-    };
-  }
-}
+import {
+  isRecord,
+  parseLastToolPayload,
+  requireResultString,
+  ScriptedToolChatModel,
+} from "../helpers.ts";
 
 const STEP_SETUP =
-  "Configure the Proving ground's Fake model and host resolution and give the framework agent Collie's browser tools";
+  "Wire Collie's browser tools to the framework's scripted model with the Proving ground's Fake model host isolated locally and no external model credentials";
 const STEP_READ_EFFECT =
-  "Run the agent to perform an Effect once and read structured fields from the Proving ground page";
+  "Run the agent to read structured fields from the Proving ground catalog page and perform the interactive click Effect once";
 const STEP_FAIL_RECOVER =
   "Have the agent issue a failing tool call, receive its Error code and fix, recover, and finish the Run";
-const CHECK_READ_EFFECT = "The agent reads the page's fields and performs the Effect once";
+const CHECK_READ = "The agent reads the Proving ground product page's structured fields accurately";
+const CHECK_EFFECT = "The agent performs the interactive button click Effect exactly once";
 const CHECK_FAIL_RECOVER =
   "The failing call returns a typed Error code with a non-empty fix, and the agent recovers to finish the Run";
 
@@ -83,6 +35,7 @@ test(
         throw new TypeError("J-060 has a Proving ground");
       }
       const productUrl = await taskStartUrl(provingGround, "catalog/2");
+      const interactiveUrl = await taskStartUrl(provingGround, "actionability/1");
       let collie: Collie | undefined;
       let tools: ReturnType<typeof collieTools> | undefined;
       let runId = "";
@@ -178,17 +131,47 @@ test(
                 ],
               });
             }
-            const result = payload?.["result"];
-            const values = isRecord(result) ? result["values"] : undefined;
-            if (isRecord(values)) {
-              observedRecord = values;
+            if (turn === 6) {
+              const result = payload?.["result"];
+              const values = isRecord(result) ? result["values"] : undefined;
+              if (isRecord(values)) {
+                observedRecord = values;
+              }
+              return new AIMessage({
+                content: "",
+                tool_calls: [
+                  {
+                    id: "lc6",
+                    name: "page_goto",
+                    args: { page_id: pageId, url: interactiveUrl },
+                    type: "tool_call",
+                  },
+                ],
+              });
             }
-            return new AIMessage({ content: "read-ok" });
+            if (turn === 7) {
+              return new AIMessage({
+                content: "",
+                tool_calls: [
+                  {
+                    id: "lc7",
+                    name: "locator_click",
+                    args: { locator: { page_id: pageId, selector: "#target" } },
+                    type: "tool_call",
+                  },
+                ],
+              });
+            }
+            return new AIMessage({ content: "read-and-effect-ok" });
           });
 
           const agent = createAgent({ model, tools });
           await agent.invoke({
-            messages: [new HumanMessage("Navigate to the product page and read its fields.")],
+            messages: [
+              new HumanMessage(
+                "Read the product page fields and click #target once on the interactive page.",
+              ),
+            ],
           });
         });
 
@@ -205,7 +188,7 @@ test(
                 content: "",
                 tool_calls: [
                   {
-                    id: "lc6",
+                    id: "lc9",
                     name: "run_start",
                     args: { settings: { "mcp.oauth.issuer": "https://example.test" } },
                     type: "tool_call",
@@ -219,7 +202,7 @@ test(
                 content: "",
                 tool_calls: [
                   {
-                    id: "lc7",
+                    id: "lc10",
                     name: "run_finish",
                     args: { run_id: runId },
                     type: "tool_call",
@@ -229,21 +212,17 @@ test(
             }
             return new AIMessage({ content: "recovered" });
           });
+
           const agent = createAgent({ model, tools });
-          const finalState = await agent.invoke({
+          const state = await agent.invoke({
             messages: [new HumanMessage("Attempt an invalid call, read its fix, and finish.")],
           });
-          const last = finalState.messages[finalState.messages.length - 1];
+          const last = state.messages[state.messages.length - 1];
           recoveredText = typeof last?.content === "string" ? last.content : "";
         });
 
-        await run.check(CHECK_READ_EFFECT, async () => {
-          const answer = await judgeTask(provingGround, {
-            task: "catalog/2",
-            records: [observedRecord],
-          });
-          expect(answer.outcome).toBe("verified");
-        });
+        await run.expectTask(CHECK_READ, { records: [observedRecord] });
+        await run.expectTask(CHECK_EFFECT, { status: "success" });
 
         await run.check(CHECK_FAIL_RECOVER, () => {
           expect(recoveredText).toBe("recovered");

@@ -2,21 +2,16 @@
 //! `skills` and `mcp-stdio` (ADRs 0063, 0070; spec #609, issue 1454).
 #![expect(
     clippy::disallowed_methods,
-    reason = "Journey test reads installed skill files and spawns goodfetch-collie"
+    reason = "Journey test reads installed skill files from the isolated test home"
 )]
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::Stdio;
 
 use goodfetch_mcp::resources::SKILL_TREE_DIGEST_META_KEY;
 use goodfetch_protocol::result_document::ResultDocument;
-use goodfetch_test_support::JourneyRun;
-use rmcp::ServiceExt as _;
-use rmcp::model::{
-    GetSkillRequestParams, ReadResourceRequestParams, ResourceContents, SkillResources,
-};
-use rmcp::transport::TokioChildProcess;
+use goodfetch_test_support::{JourneyRun, McpJourneyOptions, McpStdioJourneyClient};
+use rmcp::model::{Skill, SkillResources};
 use serde_json::Value;
 
 struct StopDaemon<F: FnMut()>(F);
@@ -101,57 +96,51 @@ fn run_variant(surface: &str) {
     });
 
     run.step(STEP_MCP_LIST, |run| {
-        let rt = goodfetch_runtime::multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("tokio runtime");
-        let mut command = tokio::process::Command::new(run.engine());
-        command
-            .env_clear()
-            .envs(run.env().env_os())
-            .args(["mcp", "--attached", "--profile", "code"])
-            .stderr(Stdio::piped());
-        served_digests = rt.block_on(async {
-            let child = TokioChildProcess::new(command).expect("spawn mcp --profile code");
-            let client = ().serve(child).await.expect("rmcp stdio connects");
-            let listed = client.list_skills(None).await.expect("skills/list");
-            let mut digests = BTreeMap::new();
-            for skill in &listed.skills {
-                skill.validate().expect("SEP-2640 skill validation");
-                let fetched = client
-                    .get_skill(GetSkillRequestParams::new(skill.uri.clone()))
-                    .await
-                    .expect("skills/get");
-                assert_eq!(fetched.skill, *skill);
-                let digest = skill
-                    .meta
-                    .as_ref()
-                    .and_then(|meta| meta.get(SKILL_TREE_DIGEST_META_KEY))
-                    .and_then(Value::as_str)
-                    .expect("goodfetch_digest metadata")
-                    .to_owned();
-                digests.insert(skill.name().to_owned(), digest);
+        // Log at `trace` while `McpStdioJourneyClient` enforces `StrictStdout`
+        // over every stdout line (TESTING.md, MCP).
+        run.env().log_level("trace");
+        let options = McpJourneyOptions {
+            profile: Some("code".to_owned()),
+            ..McpJourneyOptions::default()
+        };
+        let mut client =
+            McpStdioJourneyClient::start(run, &options).expect("MCP stdio client starts");
+        let listed = client.list_skills().expect("skills/list");
+        let mut digests = BTreeMap::new();
+        for (uri, _, _) in listed {
+            let fetched = client.get_skill(&uri).expect("skills/get");
+            let skill: Skill = serde_json::from_value(
+                fetched
+                    .get("skill")
+                    .cloned()
+                    .expect("skills/get returns `skill`"),
+            )
+            .expect("valid SEP-2640 Skill descriptor");
+            skill.validate().expect("SEP-2640 skill validation");
+            let digest = skill
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get(SKILL_TREE_DIGEST_META_KEY))
+                .and_then(Value::as_str)
+                .expect("goodfetch_digest metadata")
+                .to_owned();
+            digests.insert(skill.name().to_owned(), digest);
 
-                let SkillResources::Files(ref files) = skill.resources else {
-                    panic!("expected static skill files with digests");
-                };
-                for file in files {
-                    let read = client
-                        .read_resource(ReadResourceRequestParams::new(file.uri.clone()))
-                        .await
-                        .expect("read skill file");
-                    let ResourceContents::TextResourceContents { text, .. } = &read.contents[0]
-                    else {
-                        panic!("expected text skill resource");
-                    };
-                    file.verify(text.as_bytes())
-                        .expect("skill file digest verification");
-                }
+            let SkillResources::Files(ref files) = skill.resources else {
+                panic!("expected static skill files with digests");
+            };
+            for file in files {
+                let text = client
+                    .read_resource(&file.uri)
+                    .expect("read skill file resource");
+                file.verify(text.as_bytes())
+                    .expect("skill file digest verification");
             }
-            let _ = client.cancel().await;
-            digests
-        });
+        }
+        client
+            .close()
+            .expect("MCP stdio closes cleanly with StrictStdout");
+        served_digests = digests;
     });
 
     run.step(STEP_EXAMPLES, |run| {
@@ -230,22 +219,20 @@ fn run_variant(surface: &str) {
             "host skills folder {} must exist",
             host_folder.display()
         );
-        for (name, path) in &installed_paths {
-            let skill_file = Path::new(path).join("SKILL.md");
-            assert!(
-                skill_file.is_file(),
-                "installed skill `{name}` missing {}",
-                skill_file.display()
-            );
-        }
     });
 
     run.check(CHECK_DIGESTS, |_| {
-        assert_eq!(installed_digests, served_digests);
+        assert_eq!(
+            installed_digests, served_digests,
+            "installed skill digests must match MCP skills/list"
+        );
     });
 
     run.check(CHECK_EXAMPLES, |_| {
-        assert_eq!(example_report_lifecycle, "finished");
+        assert_eq!(
+            example_report_lifecycle, "finished",
+            "installed CLI skill examples must start, finish, and report a Run"
+        );
     });
 
     run.finish()

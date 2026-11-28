@@ -15,7 +15,10 @@ covers = ["story:11-241", "story:11-242", "story:11-243", "row:AI-06"]
 
 [proving_ground]
 seed = 60
-tasks = []
+tasks = [
+  { id = "catalog/2", digest = "d7897440b3fe78b225482bd32bd8dab440606f666dd6e797e0ba6aa8663cee42" },
+  { id = "actionability/1", digest = "70da26ae4e36de6acb66a1d2fe1e291c9c4983834f759f2ddf7c5f3e491ff76c" },
+]
 
 [surfaces]
 adapter-ai-sdk = "M4"
@@ -23,16 +26,21 @@ adapter-langchain = "M4"
 adapter-mastra = "M4"
 
 [[steps]]
-text = "Configure the Proving ground's Fake model and host resolution and give the framework agent Collie's browser tools"
+text = "Wire Collie's browser tools to the framework's scripted model with the Proving ground's Fake model host isolated locally and no external model credentials"
 
 [[steps]]
-text = "Run the agent to perform an Effect once and read structured fields from the Proving ground page"
+text = "Run the agent to read structured fields from the Proving ground catalog page and perform the interactive click Effect once"
 
 [[steps]]
 text = "Have the agent issue a failing tool call, receive its Error code and fix, recover, and finish the Run"
 
 [[expect]]
-text = "The agent reads the page's fields and performs the Effect once"
+text = "The agent reads the Proving ground product page's structured fields accurately"
+task = "catalog/2"
+
+[[expect]]
+text = "The agent performs the interactive button click Effect exactly once"
+task = "actionability/1"
 
 [[expect]]
 text = "The failing call returns a typed Error code with a non-empty fix, and the agent recovers to finish the Run"

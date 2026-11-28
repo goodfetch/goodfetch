@@ -381,7 +381,7 @@ impl McpHttpJourneyClient {
                 &args,
                 Stdio::null(),
                 Stdio::piped(),
-                Stdio::piped(),
+                Stdio::null(),
             )
             .map_err(|err| JourneySurfaceError::Setup(format!("spawn MCP HTTP: {err}")))?;
         let stdout =
@@ -407,6 +407,7 @@ impl McpHttpJourneyClient {
 
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(60)))
             .build()
             .into();
         let mut client = Self {

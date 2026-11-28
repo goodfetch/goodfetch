@@ -1,17 +1,17 @@
 #:schema ./journey.schema.json
 id = "J-061"
-title = "Start a Recipe run and read its report from a workflow tool"
+title = "Start a run and follow its events over the HTTP listener with a token"
 goal = """
-A workflow-tool user (n8n or Activepieces) connects to Collie's Daemon HTTP \
-listener with its bearer token, subscribes to Run-finished notifications, \
-runs a browser read on the Proving ground's catalog page, reads progress and \
-the finished Run report through the workflow tool's actions, receives the \
-signed completion webhook, and receives a typed Error with fix when calling \
-startRecipe (ADRs 0027, 0063, 0070, 0095; spec #609, issue 1459)."""
+A plain HTTP client enables Collie's Daemon HTTP listener on port 0, fetches \
+its bearer token, starts a Run via `POST /v1/rpc`, navigates to and reads a \
+Proving ground `catalog` product page, follows the Run's Server-Sent Events on \
+`GET /v1/events` (resuming with `Last-Event-ID`), finishes the Run, and \
+confirms missing or wrong tokens are refused with HTTP 401 carrying a JSON-RPC \
+error (ADRs 0027, 0063, 0099; spec #609, issue 1460)."""
 area = 11
 product = "collie"
 status = "active"
-covers = ["story:11-249", "story:11-252"]
+covers = ["story:11-259", "row:CL-03"]
 
 [proving_ground]
 seed = 61
@@ -20,21 +20,20 @@ tasks = [
 ]
 
 [surfaces]
-integration-n8n = "M4"
-integration-activepieces = "M4"
+http-listener = "M4"
 
 [[steps]]
-text = "Connect the workflow tool to Collie's Daemon HTTP listener and subscribe to run_finished notifications"
+text = "Configure the Proving ground host resolution and enable Collie's Daemon HTTP listener on port 0, then start the Daemon and read its HTTP listener address and bearer token"
 
 [[steps]]
-text = "Start a Run, read the Proving ground catalog page, check progress through the workflow tool, and finish the Run"
+text = "Start a Run over POST /v1/rpc with the bearer token, read the Proving ground catalog product page, and observe the running lifecycle event on GET /v1/events"
 
 [[steps]]
-text = "Read the finished Run report, verify the signed webhook delivery, and call startRecipe to verify typed Error handling"
+text = "Finish the Run over POST /v1/rpc, resume GET /v1/events with Last-Event-ID to observe the finished lifecycle event, and verify missing or wrong bearer tokens are refused with HTTP 401"
 
 [[expect]]
 text = "The Run reads the Proving ground catalog product fields accurately"
 task = "catalog/2"
 
 [[expect]]
-text = "The workflow tool reads Run progress and the finished Run report, verifies the signed webhook once, and surfaces startRecipe's typed Error with fix"
+text = "POST /v1/rpc starts and finishes the Run, GET /v1/events streams running and finished events across Last-Event-ID resume, and unauthorized requests are refused with HTTP 401 carrying a JSON-RPC error"

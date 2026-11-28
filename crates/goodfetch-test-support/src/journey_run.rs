@@ -39,7 +39,7 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -427,35 +427,16 @@ impl<C> JourneyRun<C> {
         command(&self.env, &self.engine)
     }
 
-    /// Writes `0.0/configuration.toml` inside the run's home with
-    /// `egress.private_ranges` and `network.resolve` for the Proving ground.
+    /// Merges `egress.private_ranges` and `network.resolve` for the Proving
+    /// ground into `0.0/configuration.toml` inside the run's home, preserving
+    /// any settings already configured (such as `log.level = "trace"`).
     pub(crate) fn write_proving_ground_configuration(&self) -> io::Result<()> {
         let Some(pg) = &self.proving_ground else {
             return Ok(());
         };
-        let config_dir = self.env.home().join("0.0");
-        std::fs::create_dir_all(&config_dir)?;
-        let resolve = &pg.description().resolve;
-        let ranges: Vec<String> = resolve
-            .keys()
-            .map(|h| serde_json::to_string(h).expect("invariant: string serializes"))
-            .collect();
-        let mut text = String::from("version = \"0.1\"\n\n");
-        let _ = writeln!(
-            text,
-            "[settings.egress]\nprivate_ranges = [{}]\n",
-            ranges.join(", ")
-        );
-        text.push_str("[settings.network.resolve]\n");
-        for (host, addr) in resolve {
-            let _ = writeln!(
-                text,
-                "{} = [{}]",
-                serde_json::to_string(host).expect("invariant: string serializes"),
-                serde_json::to_string(addr).expect("invariant: string serializes"),
-            );
-        }
-        std::fs::write(config_dir.join("configuration.toml"), text)
+        self.env
+            .append_user_configuration(&pg.description().reaching());
+        Ok(())
     }
 
     /// Spawns `program` (or the Journey's own engine when `None`) in a clean

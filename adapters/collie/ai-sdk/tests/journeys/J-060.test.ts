@@ -2,80 +2,27 @@
 // and a failing call", on the `adapter-ai-sdk` surface (ADRs 0011, 0063, 0070;
 // spec #609, issue 1458).
 import { Collie } from "@goodfetch/collie";
-import { journey, judgeTask, taskStartUrl, test } from "@goodfetch/test-support";
+import { journey, taskStartUrl, test } from "@goodfetch/test-support";
 import { generateText, stepCountIs } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
 import { expect } from "vitest";
 import { collieTools } from "../../src/index.ts";
-
-const EMPTY_USAGE = {
-  inputTokens: { total: 10, noCache: 10, cacheRead: undefined, cacheWrite: undefined },
-  outputTokens: { total: 5, text: 5, reasoning: undefined },
-} as const;
-
-function toolCallResponse(toolCallId: string, toolName: string, input: Record<string, unknown>) {
-  return {
-    content: [
-      {
-        type: "tool-call" as const,
-        toolCallId,
-        toolName,
-        input: JSON.stringify(input),
-      },
-    ],
-    finishReason: { unified: "tool-calls" as const, raw: undefined },
-    usage: EMPTY_USAGE,
-    warnings: [],
-  };
-}
-
-function textResponse(text: string) {
-  return {
-    content: [{ type: "text" as const, text }],
-    finishReason: { unified: "stop" as const, raw: undefined },
-    usage: EMPTY_USAGE,
-    warnings: [],
-  };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function requireString(record: unknown, key: string): string {
-  if (!isRecord(record) || typeof record[key] !== "string") {
-    throw new TypeError(`expected string field ${key}`);
-  }
-  return record[key];
-}
-
-function extractLastToolResult(
-  prompt: readonly { role: string; content: unknown }[],
-): { type: string; value: unknown } | undefined {
-  for (let i = prompt.length - 1; i >= 0; i -= 1) {
-    const message = prompt[i];
-    if (message?.role === "tool" && Array.isArray(message.content)) {
-      const part: unknown = message.content[message.content.length - 1];
-      if (
-        isRecord(part) &&
-        part["type"] === "tool-result" &&
-        isRecord(part["output"]) &&
-        typeof part["output"]["type"] === "string"
-      ) {
-        return { type: part["output"]["type"], value: part["output"]["value"] };
-      }
-    }
-  }
-  return undefined;
-}
+import {
+  extractLastToolResult,
+  isRecord,
+  requireString,
+  textResponse,
+  toolCallResponse,
+} from "../helpers.ts";
 
 const STEP_SETUP =
-  "Configure the Proving ground's Fake model and host resolution and give the framework agent Collie's browser tools";
+  "Wire Collie's browser tools to the framework's scripted model with the Proving ground's Fake model host isolated locally and no external model credentials";
 const STEP_READ_EFFECT =
-  "Run the agent to perform an Effect once and read structured fields from the Proving ground page";
+  "Run the agent to read structured fields from the Proving ground catalog page and perform the interactive click Effect once";
 const STEP_FAIL_RECOVER =
   "Have the agent issue a failing tool call, receive its Error code and fix, recover, and finish the Run";
-const CHECK_READ_EFFECT = "The agent reads the page's fields and performs the Effect once";
+const CHECK_READ = "The agent reads the Proving ground product page's structured fields accurately";
+const CHECK_EFFECT = "The agent performs the interactive button click Effect exactly once";
 const CHECK_FAIL_RECOVER =
   "The failing call returns a typed Error code with a non-empty fix, and the agent recovers to finish the Run";
 
@@ -89,6 +36,7 @@ test(
         throw new TypeError("J-060 has a Proving ground");
       }
       const productUrl = await taskStartUrl(provingGround, "catalog/2");
+      const interactiveUrl = await taskStartUrl(provingGround, "actionability/1");
       let collie: Collie | undefined;
       let tools: ReturnType<typeof collieTools> | undefined;
       let runId = "";
@@ -142,18 +90,29 @@ test(
                   },
                 });
               }
-              const values = isRecord(lastResult?.value) ? lastResult.value["values"] : undefined;
-              if (isRecord(values)) {
-                observedRecord = values;
+              if (turn === 6) {
+                const values = isRecord(lastResult?.value) ? lastResult.value["values"] : undefined;
+                if (isRecord(values)) {
+                  observedRecord = values;
+                }
+                return toolCallResponse("j6", "page_goto", {
+                  page_id: pageId,
+                  url: interactiveUrl,
+                });
               }
-              return textResponse("read-ok");
+              if (turn === 7) {
+                return toolCallResponse("j7", "locator_click", {
+                  locator: { page_id: pageId, selector: "#target" },
+                });
+              }
+              return textResponse("read-and-effect-ok");
             },
           });
           await generateText({
             model,
             tools,
-            prompt: "Navigate to the product page and read its fields.",
-            stopWhen: stepCountIs(8),
+            prompt: "Read the product page fields and click #target once on the interactive page.",
+            stopWhen: stepCountIs(12),
           });
         });
 
@@ -167,13 +126,13 @@ test(
               turn += 1;
               const lastResult = extractLastToolResult(prompt);
               if (turn === 1) {
-                return toolCallResponse("j6", "run_start", {
+                return toolCallResponse("j9", "run_start", {
                   settings: { "mcp.oauth.issuer": "https://example.test" },
                 });
               }
               if (turn === 2) {
                 observedErrorOutput = lastResult;
-                return toolCallResponse("j7", "run_finish", { run_id: runId });
+                return toolCallResponse("j10", "run_finish", { run_id: runId });
               }
               return textResponse("recovered");
             },
@@ -187,13 +146,8 @@ test(
           recoveredText = result.text;
         });
 
-        await run.check(CHECK_READ_EFFECT, async () => {
-          const answer = await judgeTask(provingGround, {
-            task: "catalog/2",
-            records: [observedRecord],
-          });
-          expect(answer.outcome).toBe("verified");
-        });
+        await run.expectTask(CHECK_READ, { records: [observedRecord] });
+        await run.expectTask(CHECK_EFFECT, { status: "success" });
 
         await run.check(CHECK_FAIL_RECOVER, () => {
           expect(recoveredText).toBe("recovered");

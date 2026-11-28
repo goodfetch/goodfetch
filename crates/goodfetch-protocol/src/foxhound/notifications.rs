@@ -56,7 +56,7 @@ pub fn channel_receives(
     channel: &crate::notifications::ChannelSettings,
     event: NotificationEvent,
 ) -> bool {
-    channel.receives(event) || (channel.events.is_none() && ATTENTION.contains(&event))
+    channel.receives_for(event, crate::catalog::Product::Foxhound)
 }
 
 /// Every entry this module defines.

@@ -579,6 +579,10 @@ async fn step_collie_not_in_product(home: &Path) -> (bool, ErrorCode) {
 ///
 /// Covers: story:11-1142, setting:notifications.channels, error:not_in_product
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "Journey J-054 drives all five sequential Journey steps in one run"
+)]
 fn sdk_rust() {
     let mut run = JourneyRun::start(
         "J-054",

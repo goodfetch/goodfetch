@@ -28,7 +28,6 @@ use goodfetch_protocol::foxhound::sink::{
     CRAWL_MIN_SINK_GUARANTEE, CRAWL_ON_SINK_FAILURE, DeliveredAs, OnSinkFailure, SINK_DELIVER,
     SINK_LIST, SINK_PROBE, SINKS, SinkSettings, SinkType,
 };
-use goodfetch_protocol::notifications::ChannelSettings;
 use goodfetch_protocol::run::{Lifecycle, Presence, RunKind, RunListParams};
 use goodfetch_protocol::settings::{
     CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SettingsLayer, TIMEOUT_SINK_WRITE,
@@ -168,7 +167,7 @@ impl Sinks {
                     }
                 }
                 Arc::new(Sink {
-                    name,
+                    name: name.clone(),
                     settings,
                     layer,
                     write_timeout,
@@ -185,10 +184,17 @@ impl Sinks {
                     on_failure,
                     stop_requested: Arc::clone(&stop_requested),
                     inactive_undeclared,
-                    notification_channels: Arc::clone(&notification_channels),
-                    notification_rate_limit: Arc::clone(&notification_rate_limit),
-                    daemon: daemon.clone(),
-                    pending_notifications: Arc::new(watch::Sender::new(0)),
+                    notifier: notify::Notifier {
+                        sink_name: name,
+                        identity: run.identity.clone(),
+                        state: run.state.clone(),
+                        keys: run.keys.clone(),
+                        endpoint: endpoint.clone(),
+                        channels: Arc::clone(&notification_channels),
+                        rate_limit: Arc::clone(&notification_rate_limit),
+                        daemon: daemon.clone(),
+                        pending: Arc::new(watch::Sender::new(0)),
+                    },
                 })
             })
             .collect();
@@ -305,8 +311,8 @@ impl Delivery {
                             vec![note],
                         )
                         .await;
-                    notify::spawn(sink, persisted, run_tags);
-                    notify::wait_pending(sink).await;
+                    sink.notifier.spawn(persisted, run_tags);
+                    sink.notifier.wait_pending().await;
                 }
                 for sink in &self.sinks {
                     sink.stopped.send_replace(true);
@@ -337,7 +343,7 @@ impl Delivery {
             let notifications: Vec<SinkNotification> = probe_notification.into_iter().collect();
             let (persisted, run_tags) =
                 sink.persist_state(initial, Vec::new(), notifications).await;
-            notify::spawn(sink, persisted, run_tags);
+            sink.notifier.spawn(persisted, run_tags);
         }
         for sink in &self.sinks {
             if !*sink.stopped.borrow() {
@@ -386,7 +392,7 @@ impl Delivery {
             }
         }
         for sink in &self.sinks {
-            notify::wait_pending(sink).await;
+            sink.notifier.wait_pending().await;
         }
     }
 }
@@ -442,16 +448,8 @@ struct Sink {
     /// Non-empty when this inherited Sink names none of the crawl's Datasets
     /// and is therefore inactive for the Run (ADR 0103).
     inactive_undeclared: Vec<String>,
-    /// Configured `notifications.channels` entries for delivering Sink
-    /// Notifications (ADR 0027; issue 1527).
-    notification_channels: Arc<Vec<(String, ChannelSettings)>>,
-    /// Shared per-destination rate limiter for Notification channel delivery.
-    notification_rate_limit: Arc<NotificationRateLimit>,
-    /// The Daemon's task owner, when running on a Daemon, for async Sink
-    /// Notification deliveries outside `delivering` (falls back to `identity`).
-    daemon: Option<Arc<TaskOwner>>,
-    /// Number of in-flight Sink Notification delivery tasks for this Sink.
-    pending_notifications: Arc<watch::Sender<usize>>,
+    /// Asynchronous Sink Notification dispatcher (ADR 0027; issue 1527).
+    notifier: notify::Notifier,
 }
 
 /// Outcome of a failed Sink probe, preserving whether the failure was an auth
@@ -608,7 +606,7 @@ impl Sink {
                 }
             }
         };
-        notify::spawn(self, pending_notes.0, pending_notes.1);
+        self.notifier.spawn(pending_notes.0, pending_notes.1);
         next
     }
 

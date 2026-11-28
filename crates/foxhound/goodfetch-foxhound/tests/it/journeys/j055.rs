@@ -456,6 +456,10 @@ fn provision_ops_token(env: &TestEnv, canaries: &mut Canaries) -> String {
     token
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "stop-and-resume thin-webhook crawl helper sets up both epoch 1 and epoch 2 crawls sequentially"
+)]
 async fn run_resumed_thin_crawl(
     env: &TestEnv,
     page_addr: SocketAddr,

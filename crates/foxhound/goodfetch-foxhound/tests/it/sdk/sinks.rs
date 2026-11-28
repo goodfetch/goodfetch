@@ -140,6 +140,98 @@ fn xml_escape(input: &str) -> String {
         .replace('>', "&gt;")
 }
 
+fn build_s3_response(
+    method: &str,
+    target: &str,
+    headers: &BTreeMap<String, String>,
+    body: Vec<u8>,
+    store: &S3Store,
+    etag_seq: &AtomicU64,
+) -> Vec<u8> {
+    let (raw_path, query) = target.split_once('?').unwrap_or((target, ""));
+    let path = raw_path.trim_start_matches('/');
+    let (bucket, key) = path.split_once('/').unwrap_or((path, ""));
+
+    if method == "GET" && key.is_empty() {
+        let prefix = url::form_urlencoded::parse(query.as_bytes())
+            .find(|(k, _)| k == "prefix")
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_default();
+        let mut xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+             <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
+             <Name>{}</Name><IsTruncated>false</IsTruncated>",
+            xml_escape(bucket)
+        );
+        let guard = store.lock().unwrap();
+        for (obj_key, (bytes, etag)) in guard.iter() {
+            if obj_key.starts_with(&prefix) {
+                let _ = write!(
+                    xml,
+                    "<Contents><Key>{}</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>&quot;{etag}&quot;</ETag><Size>{}</Size></Contents>",
+                    xml_escape(obj_key),
+                    bytes.len()
+                );
+            }
+        }
+        xml.push_str("</ListBucketResult>");
+        return format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
+            xml.len()
+        )
+        .into_bytes();
+    }
+
+    if method == "GET" || method == "HEAD" {
+        let found = store.lock().unwrap().get(key).cloned();
+        return if let Some((bytes, etag)) = found {
+            let mut out = format!(
+                "HTTP/1.1 200 OK\r\nETag: \"{etag}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            )
+            .into_bytes();
+            if method == "GET" {
+                out.extend_from_slice(&bytes);
+            }
+            out
+        } else {
+            let err = "<Error><Code>NoSuchKey</Code></Error>";
+            format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+                err.len()
+            )
+            .into_bytes()
+        };
+    }
+
+    if method == "PUT" {
+        let if_none_match = headers.get("if-none-match").map(String::as_str);
+        let if_match = headers.get("if-match").map(|v| v.trim().trim_matches('"'));
+        let mut guard = store.lock().unwrap();
+        let conflict = (if_none_match == Some("*") && guard.contains_key(key))
+            || if_match.is_some_and(|expected| {
+                guard.get(key).map(|(_, etag)| etag.as_str()) != Some(expected)
+            });
+        return if conflict {
+            let err = "<Error><Code>PreconditionFailed</Code></Error>";
+            format!(
+                "HTTP/1.1 412 Precondition Failed\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
+                err.len()
+            )
+            .into_bytes()
+        } else {
+            let etag = format!("etag-{}", etag_seq.fetch_add(1, Ordering::Relaxed));
+            guard.insert(key.to_owned(), (body, etag.clone()));
+            format!(
+                "HTTP/1.1 200 OK\r\nETag: \"{etag}\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .into_bytes()
+        };
+    }
+
+    b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+}
+
 async fn start_s3_server() -> (SocketAddr, S3Store, oneshot::Sender<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -195,89 +287,8 @@ async fn start_s3_server() -> (SocketAddr, S3Store, oneshot::Sender<()>) {
                             buf.extend_from_slice(&tmp[..n]);
                         }
                         let body = buf[header_end..buf.len().min(header_end + content_length)].to_vec();
-                        let (raw_path, query) = target.split_once('?').unwrap_or((target, ""));
-                        let path = raw_path.trim_start_matches('/');
-                        let (bucket, key) = path.split_once('/').unwrap_or((path, ""));
-
-                        let response = if method == "GET" && key.is_empty() {
-                            let prefix = url::form_urlencoded::parse(query.as_bytes())
-                                .find(|(k, _)| k == "prefix")
-                                .map(|(_, v)| v.into_owned())
-                                .unwrap_or_default();
-                            let mut xml = format!(
-                                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
-                                 <ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\
-                                 <Name>{}</Name><IsTruncated>false</IsTruncated>",
-                                xml_escape(bucket)
-                            );
-                            let guard = store.lock().unwrap();
-                            for (obj_key, (bytes, etag)) in guard.iter() {
-                                if obj_key.starts_with(&prefix) {
-                                    let _ = write!(
-                                        xml,
-                                        "<Contents><Key>{}</Key><LastModified>2026-01-01T00:00:00.000Z</LastModified><ETag>&quot;{etag}&quot;</ETag><Size>{}</Size></Contents>",
-                                        xml_escape(obj_key),
-                                        bytes.len()
-                                    );
-                                }
-                            }
-                            xml.push_str("</ListBucketResult>");
-                            format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}",
-                                xml.len()
-                            )
-                            .into_bytes()
-                        } else if method == "GET" || method == "HEAD" {
-                            let found = store.lock().unwrap().get(key).cloned();
-                            match found {
-                                Some((bytes, etag)) => {
-                                    let mut out = format!(
-                                        "HTTP/1.1 200 OK\r\nETag: \"{etag}\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                        bytes.len()
-                                    )
-                                    .into_bytes();
-                                    if method == "GET" {
-                                        out.extend_from_slice(&bytes);
-                                    }
-                                    out
-                                }
-                                None => {
-                                    let err = "<Error><Code>NoSuchKey</Code></Error>";
-                                    format!(
-                                        "HTTP/1.1 404 Not Found\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
-                                        err.len()
-                                    )
-                                    .into_bytes()
-                                }
-                            }
-                        } else if method == "PUT" {
-                            let if_none_match = headers.get("if-none-match").map(String::as_str);
-                            let if_match = headers
-                                .get("if-match")
-                                .map(|v| v.trim().trim_matches('"'));
-                            let mut guard = store.lock().unwrap();
-                            let conflict = (if_none_match == Some("*") && guard.contains_key(key))
-                                || if_match.is_some_and(|expected| {
-                                    guard.get(key).map(|(_, etag)| etag.as_str()) != Some(expected)
-                                });
-                            if conflict {
-                                let err = "<Error><Code>PreconditionFailed</Code></Error>";
-                                format!(
-                                    "HTTP/1.1 412 Precondition Failed\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{err}",
-                                    err.len()
-                                )
-                                .into_bytes()
-                            } else {
-                                let etag = format!("etag-{}", etag_seq.fetch_add(1, Ordering::Relaxed));
-                                guard.insert(key.to_owned(), (body, etag.clone()));
-                                format!(
-                                    "HTTP/1.1 200 OK\r\nETag: \"{etag}\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                                )
-                                .into_bytes()
-                            }
-                        } else {
-                            b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
-                        };
+                        let response =
+                            build_s3_response(method, target, &headers, body, &store, &etag_seq);
                         let _ = stream.write_all(&response).await;
                     });
                 }
@@ -338,6 +349,10 @@ fn delivery_sinks_settings() -> Settings {
 ///
 /// Covers: story:11-1065, setting:sinks, setting:datasets, setting:crawl.on_sink_failure, setting:crawl.min_sink_guarantee
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end delivery test sets up files-mode S3 and webhook Sinks, runs a crawl, and checks both outputs plus report.sinks"
+)]
 fn a_crawl_delivers_to_files_and_webhook_sinks_and_reports_status_class_and_dead_letters() {
     let env = TestEnv::new();
     let site = ProvingGround::start(&env, SEED).unwrap();
@@ -412,7 +427,11 @@ fn a_crawl_delivers_to_files_and_webhook_sinks_and_reports_status_class_and_dead
             .lock()
             .unwrap()
             .iter()
-            .filter(|(key, _)| key.ends_with(".jsonl"))
+            .filter(|(key, _)| {
+                std::path::Path::new(key)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"))
+            })
             .flat_map(|(_, (bytes, _))| {
                 String::from_utf8_lossy(bytes)
                     .lines()
@@ -717,6 +736,10 @@ fn inherited_sink_with_no_matching_dataset_is_inactive_in_explain_settings_and_r
 ///
 /// Covers: story:11-1065, setting:sinks
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "stop-and-resume test sets up both the initial crawl and resumed crawl to verify inherited inactive Sink preservation"
+)]
 fn resumed_crawl_keeps_inherited_inactive_sink_inactive() {
     let env = TestEnv::new();
     let site = ProvingGround::start(&env, SEED).unwrap();

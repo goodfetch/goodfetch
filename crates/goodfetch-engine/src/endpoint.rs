@@ -163,6 +163,13 @@ impl Authorities {
     /// prefers an explicit non-loopback hostname, then a non-loopback IP, and
     /// avoids unspecified wildcard bind addresses (`0.0.0.0`, `[::]`).
     pub(crate) fn advertised(&self, bound: SocketAddr) -> String {
+        fn host_part(name: &str) -> &str {
+            if let Some(rest) = name.strip_prefix('[') {
+                rest.split(']').next().unwrap_or(name)
+            } else {
+                name.split(':').next().unwrap_or(name)
+            }
+        }
         let is_unspecified = |name: &str| {
             name == "0.0.0.0"
                 || name.starts_with("0.0.0.0:")
@@ -176,13 +183,6 @@ impl Authorities {
                 || name == "localhost"
                 || name.starts_with("localhost:")
         };
-        fn host_part(name: &str) -> &str {
-            if let Some(rest) = name.strip_prefix('[') {
-                rest.split(']').next().unwrap_or(name)
-            } else {
-                name.split(':').next().unwrap_or(name)
-            }
-        }
         if let Some(hostname) = self.names.iter().find(|name| {
             !is_unspecified(name)
                 && !is_loopback_name(name)

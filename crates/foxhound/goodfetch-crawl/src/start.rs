@@ -92,6 +92,65 @@ use crate::serving::Crawls;
 use crate::tier_choice::{self, TierChoices};
 use crate::work_items::{self, CheckedSeed};
 
+async fn drive_resumed_crawl(
+    run: goodfetch_engine::runs::RunParts,
+    context: CallContext,
+    settings: RunSettings,
+    sinks: Sinks,
+    redeclared: Redeclared,
+    crawls: Crawls,
+    tiers: FetchTiers,
+) {
+    // A resumed copy probes its Sinks again (ADR 0026): one that no longer
+    // meets the Run's minimum ends it. Read the Run's declared Datasets so
+    // inherited Sinks that were inactive for undeclared Datasets stay inactive
+    // on resume (ADR 0103).
+    let declared_datasets: Option<BTreeSet<String>> = match run
+        .state
+        .read(goodfetch_dataset::Declarations::read)
+        .await
+    {
+        Ok(declarations) => Some(
+            declarations
+                .declarations()
+                .iter()
+                .map(|declaration| declaration.name.clone())
+                .collect(),
+        ),
+        Err(error) => {
+            tracing::warn!(%error, run_id = %run.identity.id(), "resumed crawl could not read declared Datasets before starting Sinks");
+            None
+        }
+    };
+    let empty_sinks = BTreeSet::new();
+    let run = match CrawlRun::started(
+        &run,
+        &context,
+        (sinks, settings.resolved()),
+        declared_datasets.as_ref(),
+        &empty_sinks,
+    )
+    .await
+    {
+        Ok(started) => started,
+        Err(error) => {
+            redeclared.restore_delivering(run.identity.id());
+            tracing::warn!(%error, run_id = %run.identity.id(), "the resumed crawl's Sinks were refused");
+            return;
+        }
+    };
+    let hooks = redeclared.record(run.identity.id(), &run.state).await;
+    // Boxed: the resumed delivery's future is large.
+    Box::pin(delivery::resume(
+        run,
+        context,
+        settings,
+        (crawls, tiers),
+        hooks,
+    ))
+    .await;
+}
+
 /// What Foxhound's crawl adds to the engine: `crawl.start`, `crawl.serve`,
 /// a handler's enqueue and push, the seeds added to a running crawl, the reads of
 /// its outcomes, the re-admission of its failures, the work items', Records' and outcomes' tables of every
@@ -165,57 +224,9 @@ pub fn contribution(tiers: FetchTiers, sinks: Sinks) -> Contribution {
             Arc::new(move |run, context, settings| {
                 let (redeclared, crawls, tiers) =
                     (redeclaring.clone(), resuming.clone(), tiers.clone());
-                Box::pin(async move {
-                    // A resumed copy probes its Sinks again (ADR 0026): one
-                    // that no longer meets the Run's minimum ends it. Read the
-                    // Run's declared Datasets so inherited Sinks that were
-                    // inactive for undeclared Datasets stay inactive on resume
-                    // (ADR 0103).
-                    let declared_datasets: Option<BTreeSet<String>> = match run
-                        .state
-                        .read(goodfetch_dataset::Declarations::read)
-                        .await
-                    {
-                        Ok(declarations) => Some(
-                            declarations
-                                .declarations()
-                                .iter()
-                                .map(|declaration| declaration.name.clone())
-                                .collect(),
-                        ),
-                        Err(error) => {
-                            tracing::warn!(%error, run_id = %run.identity.id(), "resumed crawl could not read declared Datasets before starting Sinks");
-                            None
-                        }
-                    };
-                    let empty_sinks = BTreeSet::new();
-                    let run = match CrawlRun::started(
-                        &run,
-                        &context,
-                        (sinks, settings.resolved()),
-                        declared_datasets.as_ref(),
-                        &empty_sinks,
-                    )
-                    .await
-                    {
-                            Ok(started) => started,
-                            Err(error) => {
-                                redeclared.restore_delivering(run.identity.id());
-                                tracing::warn!(%error, run_id = %run.identity.id(), "the resumed crawl's Sinks were refused");
-                                return;
-                            }
-                        };
-                    let hooks = redeclared.record(run.identity.id(), &run.state).await;
-                    // Boxed: the resumed delivery's future is large.
-                    Box::pin(delivery::resume(
-                        run,
-                        context,
-                        settings,
-                        (crawls, tiers),
-                        hooks,
-                    ))
-                    .await;
-                })
+                Box::pin(drive_resumed_crawl(
+                    run, context, settings, sinks, redeclared, crawls, tiers,
+                ))
             }),
             DRIVING,
         )

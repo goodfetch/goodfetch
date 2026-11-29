@@ -308,8 +308,6 @@ field-leak xtask::size::files::Entry::path
 field-leak xtask::size::files::Entry::target
 module-cycle goodfetch_cdp::generated::browser,goodfetch_cdp::generated::target
 module-cycle goodfetch_cdp::generated::dom,goodfetch_cdp::generated::emulation,goodfetch_cdp::generated::network,goodfetch_cdp::generated::page,goodfetch_cdp::generated::security
-module-cycle goodfetch_collie::executable::catalog_commands,goodfetch_collie::executable::certs,goodfetch_collie::executable::needs_you,goodfetch_collie::executable::prompts,goodfetch_collie::executable::usage
-module-cycle goodfetch_collie::executable::daemon,goodfetch_collie::executable::engine_choice,goodfetch_collie::executable::service
 module-cycle goodfetch_collie_client::blocking,goodfetch_collie_client::generated,goodfetch_collie_client::handlerless,goodfetch_collie_client::key_value_store,goodfetch_collie_client::run,goodfetch_collie_client::schedules
 module-cycle goodfetch_collie_client::generated::events,goodfetch_collie_client::generated::handles
 module-cycle goodfetch_conformance::protocol::cases::blocking_off,goodfetch_conformance::protocol::cases::clean_up

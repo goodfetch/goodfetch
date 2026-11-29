@@ -48,6 +48,11 @@ pub enum ListenerKind {
     /// loopback HTTP proxy of the Session's own, which tunnels only for the
     /// Session's per-Session credentials (ADR 0037 / SA-22; spec #577).
     ProxyRelay,
+    /// A Session's egress relay (`goodfetch-page`'s `egress_relay`): a
+    /// loopback HTTP proxy of the Session's own, which tunnels and relays
+    /// only for the Session's per-Session credentials (ADRs 0017, 0042, 0044
+    /// and 0067; spec #564).
+    EgressRelay,
     /// A Daemon's Live view channels (ADR 0031): a WebSocket at the
     /// channel's path of `daemon.address`, its handshake held to the
     /// Daemon's `Host` and `Origin`, opened by an `open` carrying the
@@ -69,7 +74,7 @@ pub enum ListenerKind {
 
 impl ListenerKind {
     /// Every listener, each of which must have a row.
-    pub(super) const ALL: [Self; 11] = [
+    pub(super) const ALL: [Self; 12] = [
         Self::DaemonSocket,
         Self::PrivateEndpoint,
         Self::OpsListener,
@@ -77,6 +82,7 @@ impl ListenerKind {
         Self::DaemonWebsocket,
         Self::ExposedDaemon,
         Self::ProxyRelay,
+        Self::EgressRelay,
         Self::LiveView,
         Self::PeerLink,
         Self::McpHttp,
@@ -94,7 +100,7 @@ impl ListenerKind {
             },
             Self::HttpListener => Transport::HttpRpc { path: "/v1/rpc" },
             Self::DaemonWebsocket => Transport::WebSocket,
-            Self::ProxyRelay => Transport::HttpProxy,
+            Self::ProxyRelay | Self::EgressRelay => Transport::HttpProxy,
             Self::LiveView => Transport::LiveViewChannel,
             Self::PeerLink => Transport::PeerMutualTls,
             Self::McpHttp => Transport::McpHttp { path: "/mcp" },

@@ -136,6 +136,11 @@
           "type": "string"
         },
         {
+          "const": "egress_relay",
+          "description": "A Session's egress relay (`goodfetch-page`'s `egress_relay`): a\nloopback HTTP proxy of the Session's own, which tunnels and relays\nonly for the Session's per-Session credentials (ADRs 0017, 0042, 0044\nand 0067; spec #564).",
+          "type": "string"
+        },
+        {
           "const": "live_view",
           "description": "A Daemon's Live view channels (ADR 0031): a WebSocket at the\nchannel's path of `daemon.address`, its handshake held to the\nDaemon's `Host` and `Origin`, opened by an `open` carrying the\nDaemon's token.",
           "type": "string"

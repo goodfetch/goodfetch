@@ -230,6 +230,80 @@ fn deploy_directive(line: &str) -> Option<&str> {
     (kind.trim() == "deploy").then(|| value.trim())
 }
 
+/// Whether `line` is the standalone release-sizes directive `{/* release-sizes */}`.
+fn is_release_sizes_directive(line: &str) -> bool {
+    line.trim()
+        .strip_prefix("{/*")
+        .and_then(|rest| rest.strip_suffix("*/}"))
+        .is_some_and(|inner| inner.trim() == "release-sizes")
+}
+
+#[derive(serde::Deserialize)]
+struct ReleaseSizeReport {
+    files: Vec<ReleaseSizeFile>,
+}
+
+#[derive(serde::Deserialize)]
+struct ReleaseSizeFile {
+    product: String,
+    #[serde(default)]
+    target: Option<String>,
+    name: String,
+    bytes: u64,
+}
+
+fn format_megabytes(bytes: u64) -> String {
+    let hundredths = bytes.div_ceil(10_000);
+    format!("{}.{:02} MB", hundredths / 100, hundredths % 100)
+}
+
+/// Renders the measured download sizes table for `product` from the release
+/// size report artifact (ADR 0097), never quoting size ceilings.
+fn render_release_sizes(root: &Path, product: Product) -> Result<String> {
+    let report_path = match std::env::var_os("GOODFETCH_RELEASE_SIZE_REPORT") {
+        Some(path) => Some(Path::new(&path).to_path_buf()),
+        None => {
+            let default = root.join("target/release-sizes.json");
+            default.is_file().then_some(default)
+        }
+    };
+    let Some(path) = report_path else {
+        return Ok(
+            "Measured download sizes are populated from the release's artifacts at build time \
+             (ADR 0097); no size ceiling is quoted here."
+                .to_owned(),
+        );
+    };
+    let raw =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let report: ReleaseSizeReport =
+        serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
+    let mut rows: Vec<&ReleaseSizeFile> = report
+        .files
+        .iter()
+        .filter(|file| file.product == product.key())
+        .collect();
+    rows.sort_by(|left, right| {
+        left.target
+            .cmp(&right.target)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    if rows.is_empty() {
+        return Ok(
+            "Measured download sizes are populated from the release's artifacts at build time \
+             (ADR 0097); no size ceiling is quoted here."
+                .to_owned(),
+        );
+    }
+    let mut out = String::from("| Target | Artifact | Size |\n|---|---|---:|\n");
+    for file in rows {
+        let target = file.target.as_deref().unwrap_or("—");
+        let size = format_megabytes(file.bytes);
+        out.push_str(&format!("| `{target}` | `{}` | {size} |\n", file.name));
+    }
+    Ok(out)
+}
+
 fn protocol_product(product: Product) -> ProtocolProduct {
     match product {
         Product::Collie => ProtocolProduct::Collie,
@@ -272,6 +346,11 @@ fn rendered(
         }
         if fenced {
             lines.push(text.clone());
+            continue;
+        }
+        if is_release_sizes_directive(text) {
+            let block = render_release_sizes(root, rendering.product)?;
+            lines.extend(block.trim_end_matches('\n').lines().map(str::to_owned));
             continue;
         }
         if let Some(target_name) = deploy_directive(text) {

@@ -1,6 +1,10 @@
 # @goodfetch/collie
 
-Collie's TypeScript SDK package and its `goodfetch-collie` bin (ADRs 0090 and 0095). It re-exports [`@goodfetch/collie-client`](../collie-client/README.md) and adds `Collie`, the Connection.
+Goodfetch Collie is the Product that drives one browser page at a time: the CDP driver and its guard, the page API, AI actions, and Extraction from the page it is on. This package is Collie's TypeScript SDK and its `goodfetch-collie` bin (ADRs 0090 and 0095). It re-exports [`@goodfetch/collie-client`](../collie-client/README.md) and adds `Collie`, the Connection.
+
+```sh
+npm install @goodfetch/collie
+```
 
 ```ts
 import { Collie } from "@goodfetch/collie";
@@ -10,6 +14,8 @@ const run = await collie.start();
 const report = await run.finish();
 await collie.close();
 ```
+
+Read [Goodfetch Collie's docs](https://goodfetch.dev/docs/collie/), or [choose between Goodfetch Collie and Goodfetch Foxhound](https://goodfetch.dev/docs/).
 
 - `Collie.connect({ env, logger, signal, settings })` starts Collie's executable as an Attached engine and finishes `hello` before it returns: a missing executable fails with `engine_not_found`, a refused Product with `not_in_product` and a refused protocol version with `protocol_version_unsupported`, each with a `fix`. It reads `GOODFETCH_COLLIE_ENGINE_PATH` from `env` (the process's environment when left out), else the platform package `@goodfetch/collie-<platform>-<arch>`, and gives the engine exactly `env` as its environment; Foxhound's variable is never read. An aborted `signal` fails it with the signal's reason once the engine it started has stopped.
 - The Connection's own bounds are settings of `connect()`'s own `settings`, and of no other scope or configuration (issue 2518). They apply from the first call, `hello` included. Past `connection.maxPendingCalls` calls waiting for their answer (10,000) or `connection.maxQueuedWriteBytes` bytes waiting to be written (64 MiB), a new call fails at once with `connection_overloaded`. A Session's listener holding `connection.maxListenerQueue` events it has not yet got (1,024) loses those that follow and, once it has got the ones it held, is removed and ends with `listener_events_lost`, logged at error level; the other listeners go on. Events come up to 16 at a time, so a `connection.maxListenerQueue` below 16 can end even a listener that returns at once. A bound that is no whole number of 1 or more fails with `setting_invalid`, and `explainSettings()` names each bound's value, layer and origin.

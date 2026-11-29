@@ -36,6 +36,10 @@
 //! temporary Goodfetch home (ADR 0105).
 #![warn(missing_docs)]
 
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme_doctests {}
+
 #[cfg_attr(
     not(test),
     expect(

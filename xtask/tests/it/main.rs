@@ -106,6 +106,7 @@ mod order_seed;
 mod os_services;
 mod output_scans;
 mod package_dependencies;
+mod package_readmes;
 mod perf;
 mod perf_build;
 mod perf_ceilings;

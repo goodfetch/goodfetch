@@ -6,6 +6,20 @@ products: [collie]
 
 # Install
 
+Goodfetch Collie is the Product that drives one browser page at a time.
+
+## TypeScript
+
+```sh
+npm install @goodfetch/collie
+```
+
+## Python
+
+```sh
+uv add goodfetch-collie
+```
+
 ## Rust
 
 The Rust SDK is the `goodfetch-collie` crate:
@@ -63,3 +77,9 @@ for your version and target, from the GitHub Release, and verify it:
 gh release download v<version> --repo goodfetch/goodfetch --pattern 'goodfetch-collie-<target>.tar.xz'
 gh attestation verify goodfetch-collie-<target>.tar.xz --repo goodfetch/goodfetch
 ```
+
+## Download sizes
+
+Each release measures every published archive and package from the release artifacts; Goodfetch Browser's download sits beside the executable (ADRs 0087 and 0097).
+
+{/* release-sizes */}

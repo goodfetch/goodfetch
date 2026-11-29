@@ -1,6 +1,28 @@
 # goodfetch-collie-client
 
-The Python Collie client package, which both Products' SDKs share (ADR 0095). Area 11 fills it.
+Goodfetch Collie is the Product that drives one browser page at a time: the CDP driver and its guard, the page API, AI actions, and Extraction from the page it is on. This is the Python Collie client package, which both Products' SDKs share (ADR 0095). It has no executable.
+
+A program installs a Product's package (`goodfetch-collie` or `goodfetch-foxhound`). Only a library serving both Products installs `goodfetch-collie-client` directly.
+
+```sh
+uv add goodfetch-collie-client
+```
+
+```python
+from goodfetch_collie import Collie
+from goodfetch_collie_client import Connection
+
+
+def finish_run(connection: Connection) -> None:
+    run = connection.start()
+    run.finish()
+
+
+with Collie.connect() as collie:
+    finish_run(collie)
+```
+
+Read [Goodfetch Collie's docs](https://goodfetch.dev/docs/collie/), or [choose between Goodfetch Collie and Goodfetch Foxhound](https://goodfetch.dev/docs/).
 
 ## Schemas
 

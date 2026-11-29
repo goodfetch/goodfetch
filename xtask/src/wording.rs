@@ -122,6 +122,9 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
                 if is_docs_page(&file) {
                     scan_goodfetch_cloud(&prose, &file, &mut findings);
                 }
+                if is_opening_checked(&file) {
+                    scan_opening_lead(&text, &file, &mut findings);
+                }
             }
             Kind::Contract => {
                 let value: Value =
@@ -328,6 +331,91 @@ fn scan_goodfetch_cloud(prose: &str, file: &str, findings: &mut Vec<Finding>) {
                 "wording",
                 format!("{file}:{}", window[0].line),
                 "\"Goodfetch Cloud\" must stay absent from docs until it exists (ADRs 0027 and 0097)",
+            ));
+        }
+    }
+}
+
+/// Whether `file` has an opening subject to ADR 0097's rule against leading
+/// with stealth, blocks, challenges or access: published package READMEs, the
+/// repository README, and the docs home.
+fn is_opening_checked(file: &str) -> bool {
+    file == "README.md"
+        || file == "docs/index.md"
+        || (file.ends_with("/README.md")
+            && ["sdks/", "adapters/", "integrations/", "crates/"]
+                .iter()
+                .any(|folder| file.starts_with(folder)))
+}
+
+/// The opening of a Markdown document: every line before the first `## `
+/// heading (keeping original 1-based line numbers by blanking front matter and
+/// everything from the first `## ` onward).
+fn markdown_opening(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut output = Vec::with_capacity(lines.len());
+    let mut index = 0;
+    if lines.first() == Some(&"---")
+        && let Some(end) = lines.iter().skip(1).position(|line| *line == "---")
+    {
+        for _ in 0..=(end + 1) {
+            output.push("");
+        }
+        index = end + 2;
+    }
+    let mut in_fence = false;
+    for &line in &lines[index..] {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+        }
+        if !in_fence && line.starts_with("## ") {
+            break;
+        }
+        output.push(line);
+    }
+    output.join("\n")
+}
+
+/// Fails when a README or docs-home opening leads with stealth, blocks,
+/// challenges or access (ADR 0097).
+fn scan_opening_lead(text: &str, file: &str, findings: &mut Vec<Finding>) {
+    const SINGLE_EXACT: [&str; 7] = [
+        "stealth",
+        "access",
+        "blocks",
+        "blocked",
+        "antibot",
+        "challenge",
+        "challenges",
+    ];
+    const SINGLE_PREFIX: [&str; 3] = ["unblock", "circumvent", "evade"];
+
+    let opening_prose = markdown_prose(&markdown_opening(text));
+    let tokens = tokens(&opening_prose);
+    for (index, token) in tokens.iter().enumerate() {
+        let matched = SINGLE_EXACT
+            .iter()
+            .copied()
+            .find(|&word| token.word == word)
+            .or_else(|| {
+                SINGLE_PREFIX
+                    .iter()
+                    .copied()
+                    .find(|&prefix| token.word.starts_with(prefix))
+            })
+            .or_else(|| {
+                (token.word == "anti"
+                    && tokens.get(index + 1).is_some_and(|next| next.word == "bot"))
+                .then_some("anti-bot")
+            });
+        if let Some(word) = matched {
+            findings.push(Finding::new(
+                "wording",
+                format!("{file}:{}", token.line),
+                format!(
+                    "\"{word}\" in the opening leads with stealth, blocks or access (ADR 0097); lead with what the Product guarantees"
+                ),
             ));
         }
     }

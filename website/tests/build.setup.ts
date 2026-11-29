@@ -8,8 +8,31 @@ import { test as setup } from "@playwright/test";
 
 setup("build the docs site", () => {
   setup.setTimeout(300_000);
+  const root = `${import.meta.dirname}/../..`;
   execFileSync("pnpm", ["--filter", "@goodfetch/website", "run", "build"], {
-    cwd: `${import.meta.dirname}/../..`,
+    cwd: root,
     stdio: "inherit",
   });
+  execFileSync("cargo", ["run", "--quiet", "--bin", "xtask", "--", "docs-samples", "extract"], {
+    cwd: root,
+    stdio: "inherit",
+  });
+  execFileSync(
+    "cargo",
+    [
+      "run",
+      "--quiet",
+      "--bin",
+      "xtask",
+      "--",
+      "docs-samples",
+      "check",
+      "--language-check",
+      "target/docs-site/language-check.json",
+    ],
+    {
+      cwd: root,
+      stdio: "inherit",
+    },
+  );
 });

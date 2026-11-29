@@ -159,6 +159,14 @@ const XTASK: [&Fact; 5] = [
     &COMMAND_TARGET,
 ];
 
+/// Every source file read by the generated facts (for `xtask codegen --matching-inputs`).
+pub(super) fn source_paths() -> impl Iterator<Item = &'static str> {
+    TEST_SUPPORT
+        .iter()
+        .chain(XTASK.iter())
+        .map(|fact| fact.source.path())
+}
+
 /// Every file the facts are written to, by path relative to the root.
 pub(super) fn files(cargo: &OsStr, root: &Path) -> Result<Vec<(String, Vec<u8>)>> {
     let secret_kinds = super::test_support::secret_kinds(cargo, root)?;

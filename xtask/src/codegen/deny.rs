@@ -34,10 +34,13 @@ const BUILD_TOOL: &str = "xtask";
 /// Collie's cargo-deny configuration, rooted at its executable crate.
 pub(super) const COLLIE: &str = "ci/deny/collie.toml";
 
+/// The folder holding Foxhound's crates (ADR 0087).
+pub(super) const FOXHOUND_CRATES: &str = "crates/foxhound";
+
 /// Foxhound's crates, by folder name, sorted.
 pub(super) fn foxhound_crates(root: &Path) -> Result<Vec<String>> {
     let mut crates = Vec::new();
-    let mut pending = vec![root.join("crates/foxhound")];
+    let mut pending = vec![root.join(FOXHOUND_CRATES)];
     while let Some(folder) = pending.pop() {
         let Ok(entries) = std::fs::read_dir(&folder) else {
             continue;

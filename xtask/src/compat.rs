@@ -51,7 +51,7 @@ use writer::Writers;
 const COMPAT: &str = "compat";
 
 /// What each release shipped (ADR 0066).
-const RELEASES: &str = "compat/releases.toml";
+pub(crate) const RELEASES: &str = "compat/releases.toml";
 
 /// The folder of a format's current version.
 const HEAD: &str = "head";

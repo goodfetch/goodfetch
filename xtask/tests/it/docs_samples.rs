@@ -385,3 +385,130 @@ fn page_the_rendering_cannot_read_fails(#[case] case: &str, #[case] subject: &st
     assert_eq!(outcome.code, 1);
     assert_eq!(workspace.read(&format!("{OUTPUT}/manifest.json")), None);
 }
+
+#[test]
+fn check_passes_when_language_check_and_runner_counts_match_manifest() {
+    let workspace = Workspace::from_fixture("docs-samples");
+    let extract = workspace.xtask(&["docs-samples", "extract"]);
+    assert_eq!(extract.code, 0, "{}", extract.stdout);
+
+    // Docs-only language-check list (the docs build does not see package READMEs;
+    // `xtask docs-samples check` counts published package READMEs alongside it).
+    let language_check = workspace.path().join("target/language-check.json");
+    std::fs::write(
+        &language_check,
+        serde_json::to_string_pretty(&json!({
+            "samples": [
+                {"page": "docs/guide.mdx", "rendering": "collie", "line": 7, "language": "ts"},
+                {"page": "docs/guide.mdx", "rendering": "collie", "line": 14, "language": "tsx"},
+                {"page": "docs/guide.mdx", "rendering": "collie", "line": 18, "language": "python"},
+                {"page": "docs/guide.mdx", "rendering": "collie", "line": 25, "language": "rust"},
+                {"page": "docs/guide.mdx", "rendering": "collie", "line": 30, "language": "console"},
+                {"page": "docs/guide.mdx", "rendering": "collie", "line": 35, "language": "json"},
+                {"page": "docs/guide.mdx", "rendering": "foxhound", "line": 13, "language": "ts"},
+                {"page": "docs/guide.mdx", "rendering": "foxhound", "line": 20, "language": "tsx"},
+                {"page": "docs/guide.mdx", "rendering": "foxhound", "line": 24, "language": "python"},
+                {"page": "docs/guide.mdx", "rendering": "foxhound", "line": 31, "language": "rust"},
+                {"page": "docs/guide.mdx", "rendering": "foxhound", "line": 36, "language": "console"},
+                {"page": "docs/guide.mdx", "rendering": "foxhound", "line": 41, "language": "json"},
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let runner_counts = workspace.path().join("target/runner-counts.json");
+    std::fs::write(
+        &runner_counts,
+        serde_json::to_string_pretty(&json!({
+            "counts": [
+                {"runner": "vitest", "product": "collie", "count": 2},
+                {"runner": "vitest", "product": "foxhound", "count": 1},
+                {"runner": "pytest", "product": "collie", "count": 2},
+                {"runner": "rustdoc", "product": "collie", "count": 1},
+                {"runner": "rustdoc", "product": "foxhound", "count": 1},
+                {"runner": "trycmd", "product": "collie", "count": 1},
+                {"runner": "rmcp", "product": "collie", "count": 1},
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let outcome = workspace.xtask(&[
+        "docs-samples",
+        "check",
+        "--language-check",
+        language_check.to_str().unwrap(),
+        "--runner-counts",
+        runner_counts.to_str().unwrap(),
+    ]);
+    assert_eq!(outcome.findings(), vec![]);
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+}
+
+#[test]
+fn check_fails_when_manifest_misses_a_block_language_check_saw() {
+    let workspace = Workspace::from_fixture("docs-samples");
+    let extract = workspace.xtask(&["docs-samples", "extract"]);
+    assert_eq!(extract.code, 0, "{}", extract.stdout);
+
+    let language_check = workspace.path().join("target/language-check.json");
+    std::fs::write(
+        &language_check,
+        serde_json::to_string_pretty(&json!({
+            "samples": [
+                {"page": "docs/guide.mdx", "rendering": "collie", "line": 7, "language": "ts"},
+                {"page": "docs/guide.mdx", "rendering": "collie", "line": 99, "language": "ts"},
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let outcome = workspace.xtask(&[
+        "docs-samples",
+        "check",
+        "--language-check",
+        language_check.to_str().unwrap(),
+    ]);
+    assert_eq!(outcome.code, 1);
+    assert!(
+        outcome
+            .findings()
+            .contains(&finding("docs-samples-count", "docs/guide.mdx:collie")),
+        "expected docs-samples-count finding, got {:?}",
+        outcome.findings()
+    );
+}
+
+#[test]
+fn check_fails_when_a_runner_count_differs_from_manifest() {
+    let workspace = Workspace::from_fixture("docs-samples");
+    let extract = workspace.xtask(&["docs-samples", "extract"]);
+    assert_eq!(extract.code, 0, "{}", extract.stdout);
+
+    let runner_counts = workspace.path().join("target/runner-counts.json");
+    std::fs::write(
+        &runner_counts,
+        serde_json::to_string_pretty(&json!({
+            "runner": "vitest",
+            "product": "collie",
+            "count": 99
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let outcome = workspace.xtask(&[
+        "docs-samples",
+        "check",
+        "--runner-counts",
+        runner_counts.to_str().unwrap(),
+    ]);
+    assert_eq!(outcome.code, 1);
+    assert_eq!(
+        outcome.findings(),
+        vec![finding("docs-samples-runner-count", "vitest:collie")]
+    );
+}

@@ -6,19 +6,7 @@
 //   admonition, which Docusaurus 3.10 logs and prints as text. It runs among
 //   the `remarkPlugins`, after the admonitions plugin.
 
-interface MarkdownNode {
-  type: string;
-  lang?: string | null | undefined;
-  name?: string | undefined;
-  attributes?: Record<string, unknown> | null | undefined;
-  data?: unknown;
-  position?: { start: { line: number } } | undefined;
-  children?: MarkdownNode[] | undefined;
-}
-
-interface MarkdownFile {
-  path: string;
-}
+import { createLanguageCheck, type MarkdownFile, type MarkdownNode } from "./language-check.ts";
 
 type Transformer = (tree: MarkdownNode, file: MarkdownFile) => void;
 
@@ -35,15 +23,7 @@ function where(file: MarkdownFile, node: MarkdownNode): string {
 
 /** Throws on the first fenced block that names no language. */
 export function fenceLanguage(): Transformer {
-  return (tree, file) => {
-    visit(tree, (node) => {
-      if (node.type === "code" && (node.lang ?? "") === "") {
-        throw new Error(
-          `${where(file, node)}: a fenced block names no language; use \`text\` for output and prose`,
-        );
-      }
-    });
-  };
+  return createLanguageCheck().remarkPlugin();
 }
 
 const markers: Record<string, string> = {

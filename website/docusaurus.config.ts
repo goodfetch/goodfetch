@@ -9,9 +9,11 @@ import type { Options as DocsOptions } from "@docusaurus/plugin-content-docs";
 import type { Options as ClassicThemeOptions } from "@docusaurus/theme-classic";
 import type { Config, ThemeConfig } from "@docusaurus/types";
 import { codeThemes } from "./src/code-themes.ts";
+import { createLanguageCheck } from "./src/language-check.ts";
 import llmsPlugin from "./src/llms-plugin.ts";
 import { searchOptions } from "./src/search.ts";
-import { directivesUsed, fenceLanguage } from "./src/strict-markdown.ts";
+import { directivesUsed } from "./src/strict-markdown.ts";
+import { createTwoslashCheck } from "./src/twoslash-check.ts";
 import { readVersions, versionsConfig } from "./src/versions.ts";
 
 // The rendered tree, by its real path: webpack hands the Markdown loader each
@@ -23,6 +25,13 @@ if (!existsSync(rendered)) {
   throw new Error(`${rendered} is missing; run \`pnpm run render\` first`);
 }
 const source = realpathSync(rendered);
+const repoRoot = realpathSync(fileURLToPath(new URL("..", import.meta.url)));
+const docsDir = `${source}/docs`;
+const languageCheck = createLanguageCheck({
+  docsDir,
+  outputPath: fileURLToPath(new URL("../target/docs-site/language-check.json", import.meta.url)),
+});
+const twoslashCheck = createTwoslashCheck({ docsDir, repoRoot });
 
 const config: Config = {
   title: "Goodfetch",
@@ -43,11 +52,11 @@ const config: Config = {
     [
       "@docusaurus/plugin-content-docs",
       {
-        path: `${source}/docs`,
+        path: docsDir,
         sidebarPath: `${source}/sidebars.json`,
         routeBasePath: "/",
         ...versionsConfig(readVersions("versions.json")),
-        beforeDefaultRemarkPlugins: [fenceLanguage],
+        beforeDefaultRemarkPlugins: [languageCheck.remarkPlugin, twoslashCheck],
         remarkPlugins: [directivesUsed],
       } satisfies DocsOptions,
     ],

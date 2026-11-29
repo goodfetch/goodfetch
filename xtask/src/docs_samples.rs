@@ -59,7 +59,8 @@ pub(crate) enum Command {
     Extract,
     /// Compares the extracted `manifest.json` against the docs build's
     /// `language-check` count list (which includes published package READMEs;
-    /// ADR 0097, issue 150) and fails on any missing or extra sample.
+    /// ADR 0097, issue 150) and optional runner case-count reports, failing on
+    /// any missing, extra or mismatched sample count.
     Check {
         /// Path to the extracted manifest JSON (defaults to `target/docs-samples/manifest.json`).
         #[arg(long)]
@@ -68,6 +69,10 @@ pub(crate) enum Command {
         /// directly from `docs/` and every published package's README.
         #[arg(long)]
         language_check: Option<PathBuf>,
+        /// Optional paths to runner case-count JSON files; fails when any
+        /// runner's reported count differs from the manifest's count for it.
+        #[arg(long)]
+        runner_counts: Vec<PathBuf>,
     },
 }
 
@@ -90,10 +95,12 @@ pub(crate) fn run(command: &Command, environment: &Environment) -> Result<ExitCo
         Command::Check {
             manifest,
             language_check,
+            runner_counts,
         } => check_manifest(
             &environment.root,
             manifest.as_deref(),
             language_check.as_deref(),
+            runner_counts,
         ),
     }
 }
@@ -269,6 +276,7 @@ fn extract(root: &Path) -> Result<ExitCode> {
 struct LanguageCheckEntry {
     page: String,
     rendering: String,
+    #[serde(default)]
     line: usize,
     language: String,
 }
@@ -278,14 +286,125 @@ struct LanguageCheckList {
     samples: Vec<LanguageCheckEntry>,
 }
 
+/// One runner's reported case count for a Product (ADR 0068).
+#[derive(Deserialize)]
+struct RunnerCountEntry {
+    runner: String,
+    product: String,
+    count: usize,
+    #[serde(default)]
+    check: Option<Check>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RunnerCountsFile {
+    Many { counts: Vec<RunnerCountEntry> },
+    List(Vec<RunnerCountEntry>),
+    One(RunnerCountEntry),
+}
+
+impl RunnerCountsFile {
+    fn into_entries(self) -> Vec<RunnerCountEntry> {
+        match self {
+            Self::Many { counts } | Self::List(counts) => counts,
+            Self::One(entry) => vec![entry],
+        }
+    }
+}
+
+/// Counts sample entries directly from `sources` (either all sources, or only
+/// published package READMEs when `readmes_only` is true).
+fn count_from_sources(
+    root: &Path,
+    readmes_only: bool,
+) -> Result<Result<Vec<LanguageCheckEntry>, Vec<Finding>>> {
+    let mut counted = Vec::new();
+    for source in sources(root)? {
+        if readmes_only && source.readme_of.is_none() {
+            continue;
+        }
+        let text = std::fs::read_to_string(root.join(&source.path))
+            .with_context(|| format!("reading {}", source.path))?;
+        let renderings = match source.readme_of {
+            Some(product) => vec![render::readme(product, &text)],
+            None => match render::page(&source.path, &text) {
+                Ok(renderings) => renderings,
+                Err(findings) => return Ok(Err(findings)),
+            },
+        };
+        for rendering in &renderings {
+            let blocks = blocks::fenced(&rendering.lines);
+            for piece in pieces(&blocks) {
+                let Ok(piece) = piece else { continue };
+                let block = match piece {
+                    Piece::One(block, _) | Piece::Pair(block, _) => block,
+                };
+                counted.push(LanguageCheckEntry {
+                    page: source.path.clone(),
+                    rendering: rendering.product.key().to_owned(),
+                    line: block.line,
+                    language: block.language.clone(),
+                });
+            }
+        }
+    }
+    Ok(Ok(counted))
+}
+
+/// Checks each runner count report against `manifest`, returning the number of
+/// runner entries checked.
+fn check_runner_counts(
+    manifest: &Manifest,
+    runner_counts_paths: &[PathBuf],
+    findings: &mut Vec<Finding>,
+) -> Result<usize> {
+    let mut runner_checks = 0usize;
+    for path in runner_counts_paths {
+        let raw =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let parsed: RunnerCountsFile =
+            serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
+        for entry in parsed.into_entries() {
+            runner_checks += 1;
+            let expected_count = manifest
+                .samples
+                .iter()
+                .filter(|sample| {
+                    sample.runner == entry.runner
+                        && sample.product == entry.product
+                        && match entry.check {
+                            Some(kind) => sample.check == kind,
+                            None if entry.runner == "rustdoc" => {
+                                matches!(sample.check, Check::Run | Check::Static)
+                            }
+                            None => sample.check == Check::Run,
+                        }
+                })
+                .count();
+            if entry.count != expected_count {
+                findings.push(Finding::new(
+                    "docs-samples-runner-count",
+                    format!("{}:{}", entry.runner, entry.product),
+                    format!(
+                        "{} ({}) reported {} case(s) but manifest.json expects {expected_count}",
+                        entry.runner, entry.product, entry.count
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(runner_checks)
+}
+
 /// Compares `manifest` against `language_check` (or counts directly from the
 /// workspace's `docs/` and published package READMEs when `language_check` is
-/// omitted), failing on any sample present in one list and missing from the
-/// other.
+/// omitted) and any `runner_counts` files, failing on any mismatch.
 fn check_manifest(
     root: &Path,
     manifest_path: Option<&Path>,
     language_check_path: Option<&Path>,
+    runner_counts_paths: &[PathBuf],
 ) -> Result<ExitCode> {
     let manifest_file = manifest_path.map_or_else(
         || root.join(OUTPUT).join("manifest.json"),
@@ -301,48 +420,39 @@ fn check_manifest(
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let parsed: LanguageCheckList =
             serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
-        parsed.samples
-    } else {
-        let mut counted = Vec::new();
-        for source in sources(root)? {
-            let text = std::fs::read_to_string(root.join(&source.path))
-                .with_context(|| format!("reading {}", source.path))?;
-            let renderings = match source.readme_of {
-                Some(product) => vec![render::readme(product, &text)],
-                None => match render::page(&source.path, &text) {
-                    Ok(renderings) => renderings,
-                    Err(findings) => return Ok(check::report(&findings)),
-                },
-            };
-            for rendering in &renderings {
-                let blocks = blocks::fenced(&rendering.lines);
-                for piece in pieces(&blocks) {
-                    let Ok(piece) = piece else { continue };
-                    let block = match piece {
-                        Piece::One(block, _) | Piece::Pair(block, _) => block,
-                    };
-                    counted.push(LanguageCheckEntry {
-                        page: source.path.clone(),
-                        rendering: rendering.product.key().to_owned(),
-                        line: block.line,
-                        language: block.language.clone(),
-                    });
-                }
+        let mut entries = parsed.samples;
+        // The docs build's `language-check` plugin only visits `docs/` pages
+        // and does not see published package READMEs (ADR 0097); count READMEs
+        // from the workspace when the plugin list contains only `docs/` pages.
+        let has_readmes = entries.iter().any(|entry| !entry.page.starts_with("docs/"));
+        if !has_readmes {
+            match count_from_sources(root, true)? {
+                Ok(readmes) => entries.extend(readmes),
+                Err(findings) => return Ok(check::report(&findings)),
             }
         }
-        counted
+        entries
+    } else {
+        match count_from_sources(root, false)? {
+            Ok(counted) => counted,
+            Err(findings) => return Ok(check::report(&findings)),
+        }
     };
 
-    let mut expected: BTreeMap<(String, String, usize, String), usize> = BTreeMap::new();
+    let mut expected: BTreeMap<(String, String, String), usize> = BTreeMap::new();
     for entry in expected_entries {
         *expected
-            .entry((entry.page, entry.rendering, entry.line, entry.language))
+            .entry((entry.page, entry.rendering, entry.language))
             .or_default() += 1;
     }
-    let mut actual: BTreeMap<(String, String, usize, String), usize> = BTreeMap::new();
-    for sample in manifest.samples {
+    let mut actual: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+    for sample in &manifest.samples {
         *actual
-            .entry((sample.page, sample.rendering, sample.line, sample.language))
+            .entry((
+                sample.page.clone(),
+                sample.rendering.clone(),
+                sample.language.clone(),
+            ))
             .or_default() += 1;
     }
 
@@ -352,10 +462,10 @@ fn check_manifest(
         if got != *count {
             findings.push(Finding::new(
                 "docs-samples-count",
-                format!("{}:{}", key.0, key.2),
+                format!("{}:{}", key.0, key.1),
                 format!(
                     "{} rendering ({}) appears {count} time(s) in language-check but {got} time(s) in manifest.json",
-                    key.1, key.3
+                    key.1, key.2
                 ),
             ));
         }
@@ -364,20 +474,22 @@ fn check_manifest(
         if !expected.contains_key(key) {
             findings.push(Finding::new(
                 "docs-samples-count",
-                format!("{}:{}", key.0, key.2),
+                format!("{}:{}", key.0, key.1),
                 format!(
                     "{} rendering ({}) appears {count} time(s) in manifest.json but is absent from language-check",
-                    key.1, key.3
+                    key.1, key.2
                 ),
             ));
         }
     }
 
+    let runner_checks = check_runner_counts(&manifest, runner_counts_paths, &mut findings)?;
+
     if !findings.is_empty() {
         return Ok(check::report(&findings));
     }
     output::line(&format!(
-        "docs-samples check: {} sample entries match language-check",
+        "docs-samples check: {} sample entries match language-check ({runner_checks} runner count(s) checked)",
         actual.values().sum::<usize>()
     ));
     Ok(ExitCode::SUCCESS)

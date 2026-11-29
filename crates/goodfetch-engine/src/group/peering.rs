@@ -194,6 +194,9 @@ pub(super) struct Peering {
     epochs: AsyncMutex<LeadEpochs>,
     /// Lead Daemon confirmation and fencing state (ADR 0055).
     leadership: Mutex<Leadership>,
+    /// Monotonic deadline until which a Kubernetes Lead Daemon's `StatefulSet`
+    /// confirmation lease remains valid (`None` in VM mode or once self-fenced).
+    k8s_lease_deadline: Mutex<Option<tokio::time::Instant>>,
     /// Re-reporting gate blocking Slice grants after promotion until Group
     /// members have re-reported their kept state (ADR 0055).
     re_reporting: backup::ReReportingGate,
@@ -453,7 +456,16 @@ pub(super) async fn start_with_mode(
         Arc::clone(&peering),
         group.part("headroom push"),
     ));
-    if peering.is_unconfirmed() || peering.needs_previous_majority() {
+    let k8s_lead = kept.is_lead() && peering.kubernetes_client().await.is_some();
+    if k8s_lead {
+        let _ = peering.confirm_kubernetes_once().await;
+    }
+    if k8s_lead {
+        group.spawn(confirmation::confirm_kubernetes(
+            Arc::clone(&peering),
+            group.part("kubernetes lead lease"),
+        ));
+    } else if peering.is_unconfirmed() || peering.needs_previous_majority() {
         group.spawn(confirmation::confirm_majority(
             Arc::clone(&peering),
             group.part("lead confirmation"),
@@ -883,8 +895,70 @@ impl Peering {
     }
 
     pub(super) async fn handoff_after_drain(&self, deadline: tokio::time::Instant) {
-        if self.services.sigterm_is_removal {
+        let is_removal = if let Some(k8s) = self.kubernetes_client().await {
+            match k8s.read_statefulset().await {
+                Ok(state) => {
+                    let ordinal = crate::group::drain::pod_ordinal(&k8s.config().pod_name);
+                    crate::group::drain::classify_drain(false, ordinal, Some(state.replicas))
+                        == crate::group::drain::DrainMode::Removal
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "could not read Kubernetes StatefulSet on drain; falling back to environment classification"
+                    );
+                    self.services.sigterm_is_removal
+                }
+            }
+        } else {
+            self.services.sigterm_is_removal
+        };
+        if is_removal {
             let _ = self.handoff_local_runs(deadline).await;
+        }
+    }
+
+    /// Resolves a Kubernetes API client when `group.kubernetes.statefulset` is
+    /// configured on this engine (ADR 0055, issue 247).
+    pub(super) async fn kubernetes_client(
+        &self,
+    ) -> Option<crate::group::kubernetes::KubernetesClient> {
+        let engine = self.services.engine.as_ref()?;
+        let settings = self.services.settings.as_ref()?;
+        let snapshot = settings.snapshot().await;
+        let resolved = snapshot.resolved().ok()?;
+        let config = crate::group::kubernetes::KubernetesConfig::from_settings(
+            resolved,
+            engine.environment(),
+            &self.name,
+        )?;
+        Some(crate::group::kubernetes::KubernetesClient::new(
+            config,
+            self.clock,
+            engine.owner().blocking_threads(),
+        ))
+    }
+
+    /// Synchronously enforces the Kubernetes `StatefulSet` lease deadline so a
+    /// cut-off Lead Daemon stops acting immediately when its lease expires even
+    /// between background renewal ticks (ADR 0055).
+    fn enforce_kubernetes_lease(&self) {
+        let expired = {
+            let mut guard = self.k8s_lease_deadline.lock();
+            if let Some(deadline) = *guard
+                && self.clock.now() >= deadline
+            {
+                *guard = None;
+                true
+            } else {
+                false
+            }
+        };
+        if expired {
+            let _ = self
+                .leadership
+                .lock()
+                .self_fence("Kubernetes StatefulSet lease period expired");
         }
     }
 
@@ -988,6 +1062,7 @@ impl Peering {
             clock,
             epochs: AsyncMutex::new(LeadEpochs::for_member(kept.name.clone(), lead_epoch)),
             leadership: Mutex::new(leadership),
+            k8s_lease_deadline: Mutex::new(None),
             re_reporting: backup::ReReportingGate::expecting(expected_re_report),
             control_state: AsyncMutex::new(control_state),
             control_wake: Arc::new(tokio::sync::Notify::new()),
@@ -1046,6 +1121,7 @@ impl Peering {
 
     /// Requires that this Daemon is a confirmed Lead Daemon before acting.
     pub(super) fn require_confirmed_lead(&self) -> Result<LeadEpoch, CallError> {
+        self.enforce_kubernetes_lease();
         self.leadership.lock().can_act().map_err(lead_refusal)
     }
 
@@ -1053,6 +1129,7 @@ impl Peering {
     /// that a strict majority of the previous membership has recorded its lead
     /// epoch before changing group membership (ADR 0055).
     pub(super) fn require_membership_change_allowed(&self) -> Result<LeadEpoch, CallError> {
+        self.enforce_kubernetes_lease();
         self.leadership
             .lock()
             .can_change_membership()
@@ -1069,6 +1146,7 @@ impl Peering {
 
     /// Current Lead Daemon confirmation status (`group lead`).
     pub(super) fn lead_status(&self) -> Result<LeadSnapshot, CallError> {
+        self.enforce_kubernetes_lease();
         self.leadership.lock().status().map_err(lead_refusal)
     }
 
@@ -1584,10 +1662,32 @@ impl Peering {
             peer_address: params.peer_address,
             certificate: Certified::from(&signed),
         };
-        match store::admit(&self.store, params.token.expose(), joining, now)
-            .await
-            .map_err(|error| store_failed(&error))?
-        {
+        let admission = if let Some(k8s_token) = params.kubernetes_token {
+            let Some(k8s) = self.kubernetes_client().await else {
+                return Err(CallError::new(
+                    &JOIN_TOKEN_REFUSED,
+                    "The Lead Daemon is not configured for Kubernetes TokenReview joins (`group.kubernetes.statefulset` is unset).",
+                    &(),
+                ));
+            };
+            k8s.verify_pod_join(k8s_token.expose(), name.as_str())
+                .await
+                .map_err(|error| CallError::new(&JOIN_TOKEN_REFUSED, error.to_string(), &()))?;
+            store::admit_kubernetes(&self.store, joining, now)
+                .await
+                .map_err(|error| store_failed(&error))?
+        } else if let Some(token) = params.token {
+            store::admit(&self.store, token.expose(), joining, now)
+                .await
+                .map_err(|error| store_failed(&error))?
+        } else {
+            return Err(CallError::new(
+                &JOIN_TOKEN_REFUSED,
+                "Neither a join token nor a projected Kubernetes ServiceAccount token was provided.",
+                &(),
+            ));
+        };
+        match admission {
             Admission::Admitted => {
                 self.on_member_added(name.as_str().to_owned());
                 self.notify_member_added(name.as_str().to_owned(), joined_peer_address);

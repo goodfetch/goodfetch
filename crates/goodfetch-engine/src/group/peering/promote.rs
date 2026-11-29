@@ -25,6 +25,7 @@ use crate::group::backup::{
 };
 use crate::group::errors::{former_lead_running, internal, store_failed};
 use crate::group::identity::KeptIdentity;
+use crate::group::kubernetes::{KubernetesClient, KubernetesConfig};
 use crate::group::leadership::OPERATOR_CONFIRM_WARNING;
 use crate::group::store;
 use crate::product::Identity;
@@ -39,11 +40,6 @@ pub(in crate::group) async fn promote_from_backup(
     store: UserStore,
     params: GroupPromoteParams,
 ) -> Result<GroupPromoted, CallError> {
-    if !params.former_lead_stopped {
-        return Err(former_lead_running(
-            "Promotion requires confirming that the former Lead Daemon is stopped (`--former-lead-stopped`).",
-        ));
-    }
     let Some((kept, current_epoch)) = store::identity(&store)
         .await
         .map_err(|error| store_failed(&error))?
@@ -61,12 +57,34 @@ pub(in crate::group) async fn promote_from_backup(
         .map_err(|error| internal(&error))?;
     let clock = engine.clock();
     let blocking = engine.owner().blocking_threads();
+    let k8s_cfg = KubernetesConfig::from_settings(resolved, engine.environment(), &kept.name);
+    if !params.former_lead_stopped && k8s_cfg.is_none() {
+        return Err(former_lead_running(
+            "Promotion requires confirming that the former Lead Daemon is stopped (`--former-lead-stopped`).",
+        ));
+    }
 
     // Read & validate the backup format version (ADR 0066).
-    let backup =
-        read_backup_location(&params.from_backup, engine, resolved, clock, blocking).await?;
+    let backup = read_backup_location(
+        &params.from_backup,
+        engine,
+        resolved,
+        clock,
+        blocking.clone(),
+    )
+    .await?;
     validate_backup_for_member(&backup, &identity, &kept)?;
-    ensure_former_lead_stopped(&backup, &identity, &kept, current_epoch, clock).await?;
+    verify_former_lead_before_promotion(
+        k8s_cfg,
+        &backup,
+        &identity,
+        &kept,
+        current_epoch,
+        params.former_lead_force_deleted,
+        clock,
+        blocking,
+    )
+    .await?;
     let (authority, revocations_der) = decode_backup_authority(engine, resolved, &backup).await?;
 
     let new_epoch = LeadEpoch::new(current_epoch.max(backup.lead_epoch).get() + 1);
@@ -117,19 +135,43 @@ pub(in crate::group) async fn promote_from_backup(
 
     let peering = super::running(engine)
         .ok_or_else(|| internal(&"promoted Lead Daemon peer listener did not start"))?;
-
-    apply_own_retained_and_volume_usage(engine, &store, &identity, clock).await;
-    notify_peers_of_promotion(
+    finish_promoted_lead(
+        engine,
+        &store,
         &peering,
-        &new_identity,
+        new_identity,
         &identity,
-        &backup,
+        backup,
         new_epoch,
+        params.confirm,
         clock,
     )
-    .await;
+    .await
+}
 
-    if params.confirm && peering.is_unconfirmed() {
+#[expect(
+    clippy::too_many_arguments,
+    reason = "applies local retained usage, notifies peers, confirms lead epoch, and builds GroupPromoted"
+)]
+async fn finish_promoted_lead(
+    engine: &EngineContext,
+    store: &UserStore,
+    peering: &Peering,
+    new_identity: KeptIdentity,
+    identity: &Identity,
+    backup: GroupBackupDocument,
+    new_epoch: LeadEpoch,
+    confirm: bool,
+    clock: Clock,
+) -> Result<GroupPromoted, CallError> {
+    apply_own_retained_and_volume_usage(engine, store, identity, clock).await;
+    notify_peers_of_promotion(peering, &new_identity, identity, &backup, new_epoch, clock).await;
+
+    if peering.kubernetes_client().await.is_some() {
+        let _ = peering.confirm_kubernetes_once().await;
+    }
+
+    if confirm && peering.is_unconfirmed() {
         let _ = peering.confirm_by_operator()?;
     }
 
@@ -147,6 +189,33 @@ pub(in crate::group) async fn promote_from_backup(
             .confirmed_by_operator
             .then(|| OPERATOR_CONFIRM_WARNING.to_owned()),
     })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "checks either Kubernetes pod clearance or non-Kubernetes former lead stop before promotion"
+)]
+async fn verify_former_lead_before_promotion(
+    k8s_cfg: Option<KubernetesConfig>,
+    backup: &GroupBackupDocument,
+    identity: &Identity,
+    kept: &KeptIdentity,
+    current_epoch: LeadEpoch,
+    force_deleted: bool,
+    clock: Clock,
+    blocking: crate::tasks::BlockingThreads,
+) -> Result<(), CallError> {
+    if let Some(cfg) = k8s_cfg {
+        if backup.lead_name != kept.name {
+            let client = KubernetesClient::new(cfg, clock, blocking);
+            client
+                .verify_former_lead_cleared(&backup.lead_name, force_deleted)
+                .await?;
+        }
+        Ok(())
+    } else {
+        ensure_former_lead_stopped(backup, identity, kept, current_epoch, clock).await
+    }
 }
 
 fn validate_backup_for_member(

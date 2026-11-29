@@ -588,6 +588,8 @@ pub(crate) struct Host {
     /// Whether a `SIGTERM` drain on this engine classifies as a Kubernetes
     /// `StatefulSet` scale-down removal rather than a restart (ADR 0055).
     pub(crate) sigterm_is_removal: bool,
+    /// Snapshot of the engine's injected environment map (ADR 0059).
+    pub(crate) environment: BTreeMap<OsString, OsString>,
     /// Contribution-registered peer-link extension handlers (ADR 0087).
     pub(crate) peer_extensions: Arc<BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>>,
     /// Contribution-registered Daemon group membership hooks (ADR 0087).
@@ -745,6 +747,7 @@ struct Held {
     metrics: Metrics,
     governor: Governor,
     sigterm_is_removal: bool,
+    environment: BTreeMap<OsString, OsString>,
     erasure: Mutex<Option<Arc<dyn ErasureBroadcaster>>>,
     has_group_router: AtomicBool,
     in_group: Arc<AtomicBool>,
@@ -808,6 +811,7 @@ impl EngineContext {
             metrics,
             governor,
             sigterm_is_removal,
+            environment,
             peer_extensions,
             group_membership_hooks,
             notifier,
@@ -841,6 +845,7 @@ impl EngineContext {
                 metrics,
                 governor,
                 sigterm_is_removal,
+                environment,
                 erasure: Mutex::owned(None, engine_owner.clone()),
                 has_group_router: AtomicBool::new(false),
                 in_group: Arc::new(AtomicBool::new(false)),
@@ -1255,6 +1260,11 @@ impl EngineContext {
     /// `StatefulSet` scale-down removal rather than a restart (ADR 0055).
     pub(crate) fn sigterm_is_removal(&self) -> bool {
         self.held.sigterm_is_removal
+    }
+
+    /// The engine's injected environment map (ADR 0059).
+    pub(crate) fn environment(&self) -> &BTreeMap<OsString, OsString> {
+        &self.held.environment
     }
 
     /// Fast lock-free check for whether this engine is currently routing calls

@@ -249,6 +249,13 @@ pub struct GroupPromoteParams {
     #[serde(default)]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub confirm: bool,
+    /// On Kubernetes, whether the former Lead Daemon's pod was force-deleted
+    /// because its node was unreachable; when set, the promoted pod waits one
+    /// lease period (`group.kubernetes.lease_period`) before taking the new
+    /// lead epoch (ADR 0055).
+    #[serde(default)]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub former_lead_force_deleted: bool,
 }
 
 /// What `group.promote` answers.

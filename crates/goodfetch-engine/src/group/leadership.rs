@@ -496,6 +496,92 @@ impl Leadership {
         }
     }
 
+    /// Confirms this Lead Daemon's lead epoch from its Kubernetes `StatefulSet`'s
+    /// `spec.template` (ADR 0055, issue 247).
+    pub fn confirm_from_kubernetes(&mut self) -> Result<LeadSnapshot, LeadRefusal> {
+        match &mut self.state {
+            State::NotLead => Err(LeadRefusal::NotLead),
+            State::Fenced { epoch, higher } => Err(LeadRefusal::Fenced(LeadEpochStaleDetails {
+                lead_epoch: *epoch,
+                highest_lead_epoch: *higher,
+            })),
+            State::Confirmed {
+                epoch,
+                by_operator,
+                previous_members,
+                ..
+            } => {
+                previous_members.clear();
+                Ok(LeadSnapshot {
+                    lead_epoch: *epoch,
+                    confirmed: true,
+                    confirmed_by_operator: *by_operator,
+                })
+            }
+            State::Unconfirmed { epoch, members, .. } => {
+                let epoch = *epoch;
+                let members = std::mem::take(members);
+                tracing::info!(
+                    target: TARGET,
+                    transition = "confirm_kubernetes",
+                    member = %self.self_name,
+                    lead_epoch = epoch.get(),
+                    "confirmed Lead Daemon from Kubernetes StatefulSet spec.template"
+                );
+                self.state = State::Confirmed {
+                    epoch,
+                    by_operator: false,
+                    members,
+                    previous_members: BTreeSet::new(),
+                    previous_recorded: BTreeSet::new(),
+                };
+                Ok(LeadSnapshot {
+                    lead_epoch: epoch,
+                    confirmed: true,
+                    confirmed_by_operator: false,
+                })
+            }
+        }
+    }
+
+    /// Stops this Lead Daemon from acting until a fresh Kubernetes
+    /// `StatefulSet` confirmation succeeds (ADR 0055, issue 247): called when
+    /// the Lead Daemon cannot re-read its `StatefulSet` within the lease period
+    /// or when a re-read no longer names it.
+    pub fn self_fence(&mut self, reason: &str) -> bool {
+        match &mut self.state {
+            State::Confirmed {
+                epoch,
+                members,
+                previous_members,
+                previous_recorded,
+                ..
+            } => {
+                let epoch = *epoch;
+                let members = std::mem::take(members);
+                let previous_members = std::mem::take(previous_members);
+                let previous_recorded = std::mem::take(previous_recorded);
+                tracing::warn!(
+                    target: TARGET,
+                    transition = "self_fence",
+                    member = %self.self_name,
+                    lead_epoch = epoch.get(),
+                    reason,
+                    "Lead Daemon self-fenced and stopped acting until fresh confirmation"
+                );
+                self.state = State::Unconfirmed {
+                    epoch,
+                    members,
+                    confirmed_by: BTreeSet::new(),
+                    previous_members,
+                    previous_recorded,
+                };
+                true
+            }
+            State::NotLead | State::Unconfirmed { .. } | State::Fenced { .. } => false,
+        }
+    }
+
     /// Checks whether this Lead Daemon may perform a single-writer action right
     /// now, returning its confirmed lead epoch or the reason it cannot.
     pub fn can_act(&self) -> Result<LeadEpoch, LeadRefusal> {

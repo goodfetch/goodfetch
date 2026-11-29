@@ -9676,6 +9676,14 @@
           "description": "The SHA-256 of the group's certificate authority's public key, as\n`group token` answered it: `sha256/` and its standard base64.",
           "type": "string"
         },
+        "kubernetes_token_file": {
+          "arrived_in": "0.1",
+          "description": "Path to a projected Kubernetes `ServiceAccount` token file with audience\n`goodfetch-group` (ADR 0055); used when `token` is omitted.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "lead": {
           "arrived_in": "0.1",
           "description": "The `host:port` of the Lead Daemon's peer listener.",
@@ -9693,13 +9701,15 @@
         },
         "token": {
           "arrived_in": "0.1",
-          "description": "The join token `group token` minted on the Lead Daemon.",
-          "type": "string"
+          "description": "The join token `group token` minted on the Lead Daemon; omitted on\nKubernetes when joining with a projected `ServiceAccount` token\n(`kubernetes_token_file` or `group.kubernetes.join_token_path`).",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
         "lead",
-        "token",
         "authority_key",
         "name",
         "peer_address"
@@ -9900,6 +9910,12 @@
           "arrived_in": "0.1",
           "default": false,
           "description": "Hand confirmation when no strict majority of the previous membership\ncan be reached (ADR 0055); warns that the former Lead Daemon must not\nrestart with its lead configuration.",
+          "type": "boolean"
+        },
+        "former_lead_force_deleted": {
+          "arrived_in": "0.1",
+          "default": false,
+          "description": "On Kubernetes, whether the former Lead Daemon's pod was force-deleted\nbecause its node was unreachable; when set, the promoted pod waits one\nlease period (`group.kubernetes.lease_period`) before taking the new\nlead epoch (ADR 0055).",
           "type": "boolean"
         },
         "former_lead_stopped": {
@@ -44816,6 +44832,176 @@
           "description": "A duration in milliseconds.",
           "minimum": 0,
           "type": "integer"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "machine",
+        "clearable": true,
+        "default": null,
+        "deprecated": null,
+        "description": "Kubernetes API server base URL used by Daemon group pods for `TokenReview`, `StatefulSet` reads and pod checks (ADR 0055). Defaults to `https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT` when unset.",
+        "fixed_for_run": false,
+        "name": "group.kubernetes.api_url",
+        "product": "collie",
+        "products": [
+          "collie",
+          "foxhound"
+        ],
+        "scopes": [],
+        "value": {
+          "type": "string"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "machine",
+        "clearable": false,
+        "default": "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+        "deprecated": null,
+        "description": "Path to the Kubernetes cluster CA certificate PEM file used to verify the API server (ADR 0055).",
+        "fixed_for_run": false,
+        "name": "group.kubernetes.ca_path",
+        "product": "collie",
+        "products": [
+          "collie",
+          "foxhound"
+        ],
+        "scopes": [],
+        "value": {
+          "type": "string"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "machine",
+        "clearable": false,
+        "default": "/var/run/secrets/goodfetch-group/token",
+        "deprecated": null,
+        "description": "Path to the projected Kubernetes ServiceAccount token file with audience `goodfetch-group` used when joining a Daemon group without a join token (ADR 0055).",
+        "fixed_for_run": false,
+        "name": "group.kubernetes.join_token_path",
+        "product": "collie",
+        "products": [
+          "collie",
+          "foxhound"
+        ],
+        "scopes": [],
+        "value": {
+          "type": "string"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "machine",
+        "clearable": false,
+        "default": 30000,
+        "deprecated": null,
+        "description": "Lease period within which a Kubernetes Lead Daemon must re-read its `StatefulSet`'s `spec.template` and find itself named as lead, or stop acting as Lead Daemon (ADR 0055): 30 seconds by default.",
+        "fixed_for_run": false,
+        "name": "group.kubernetes.lease_period",
+        "product": "collie",
+        "products": [
+          "collie",
+          "foxhound"
+        ],
+        "scopes": [],
+        "value": {
+          "description": "A duration in milliseconds.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "machine",
+        "clearable": true,
+        "default": null,
+        "deprecated": null,
+        "description": "Kubernetes namespace of the Daemon group's `StatefulSet` (ADR 0055). Defaults to `/var/run/secrets/kubernetes.io/serviceaccount/namespace` when unset.",
+        "fixed_for_run": false,
+        "name": "group.kubernetes.namespace",
+        "product": "collie",
+        "products": [
+          "collie",
+          "foxhound"
+        ],
+        "scopes": [],
+        "value": {
+          "type": "string"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "machine",
+        "clearable": true,
+        "default": null,
+        "deprecated": null,
+        "description": "Name of this pod within its Kubernetes `StatefulSet` (e.g. `goodfetch-0`, ADR 0055). Defaults to the pod's Downward API name or Group member name when unset.",
+        "fixed_for_run": false,
+        "name": "group.kubernetes.pod_name",
+        "product": "collie",
+        "products": [
+          "collie",
+          "foxhound"
+        ],
+        "scopes": [],
+        "value": {
+          "type": "string"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "machine",
+        "clearable": true,
+        "default": null,
+        "deprecated": null,
+        "description": "Name of the Kubernetes `StatefulSet` owning this Daemon group's pods (ADR 0055). Setting it enables Kubernetes `TokenReview` join, `StatefulSet` drain classification, lead confirmation, and lease-period self-fencing.",
+        "fixed_for_run": false,
+        "name": "group.kubernetes.statefulset",
+        "product": "collie",
+        "products": [
+          "collie",
+          "foxhound"
+        ],
+        "scopes": [],
+        "value": {
+          "type": "string"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "machine",
+        "clearable": false,
+        "default": "/var/run/secrets/kubernetes.io/serviceaccount/token",
+        "deprecated": null,
+        "description": "Path to the Kubernetes ServiceAccount bearer token file used when calling the Kubernetes API (ADR 0055).",
+        "fixed_for_run": false,
+        "name": "group.kubernetes.token_path",
+        "product": "collie",
+        "products": [
+          "collie",
+          "foxhound"
+        ],
+        "scopes": [],
+        "value": {
+          "type": "string"
         },
         "weakening": null,
         "weakens": false

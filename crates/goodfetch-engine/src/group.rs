@@ -33,6 +33,7 @@ pub mod drain;
 mod errors;
 mod identity;
 mod join_tokens;
+pub mod kubernetes;
 mod leadership;
 mod operations;
 mod peer_tls;
@@ -56,6 +57,10 @@ pub use backup::{
 };
 pub use drain::{DrainMode, classify_drain, classify_sigterm_drain, pod_ordinal};
 pub use join_tokens::{JOIN_TOKEN_LIFETIME, JoinToken, JoinTokenRefused};
+pub use kubernetes::{
+    KubernetesClient, KubernetesConfig, KubernetesError, PodState, StatefulSetState,
+    VerifiedPodJoin,
+};
 pub use leadership::{ExchangeOutcome, LeadRefusal, LeadSnapshot, Leadership};
 pub use operations::contribution;
 pub use peer_tls::{

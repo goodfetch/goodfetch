@@ -1901,6 +1901,11 @@ class GroupJoinParams(BaseModel):
     The SHA-256 of the group's certificate authority's public key, as
     `group token` answered it: `sha256/` and its standard base64.
     """
+    kubernetes_token_file: str | None = None
+    """
+    Path to a projected Kubernetes `ServiceAccount` token file with audience
+    `goodfetch-group` (ADR 0055); used when `token` is omitted.
+    """
     lead: str
     """The `host:port` of the Lead Daemon's peer listener."""
     name: str
@@ -1913,8 +1918,12 @@ class GroupJoinParams(BaseModel):
     The `host:port` its own peer listener takes, which the other Group
     members dial; port 0 takes a free one, which the answer names.
     """
-    token: str
-    """The join token `group token` minted on the Lead Daemon."""
+    token: str | None = None
+    """
+    The join token `group token` minted on the Lead Daemon; omitted on
+    Kubernetes when joining with a projected `ServiceAccount` token
+    (`kubernetes_token_file` or `group.kubernetes.join_token_path`).
+    """
 
 
 class GroupLeadParams(BaseModel):
@@ -2001,6 +2010,13 @@ class GroupPromoteParams(BaseModel):
     Hand confirmation when no strict majority of the previous membership
     can be reached (ADR 0055); warns that the former Lead Daemon must not
     restart with its lead configuration.
+    """
+    former_lead_force_deleted: bool | None = False
+    """
+    On Kubernetes, whether the former Lead Daemon's pod was force-deleted
+    because its node was unreachable; when set, the promoted pod waits one
+    lease period (`group.kubernetes.lease_period`) before taking the new
+    lead epoch (ADR 0055).
     """
     former_lead_stopped: bool | None = False
     """

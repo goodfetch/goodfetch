@@ -118,6 +118,53 @@ async fn token(_: GroupTokenParams, context: CallContext) -> Result<JoinTokenMin
     })
 }
 
+async fn read_kubernetes_join_token(
+    params: &GroupJoinParams,
+    context: &CallContext,
+) -> Result<Option<DaemonToken>, CallError> {
+    if params.token.is_some() {
+        return Ok(None);
+    }
+    let token_path = match params.kubernetes_token_file.as_deref() {
+        Some(explicit) if !explicit.trim().is_empty() => std::path::PathBuf::from(explicit),
+        _ => {
+            let snap = context.engine().settings().snapshot().await;
+            let default_path = get_or_default::<&str>(
+                snap.resolved().ok(),
+                &goodfetch_protocol::group::GROUP_KUBERNETES_JOIN_TOKEN_PATH,
+            );
+            std::path::PathBuf::from(default_path)
+        }
+    };
+    let display = token_path.display().to_string();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "reads projected Kubernetes ServiceAccount token inside owner.blocking, never on an async worker"
+    )]
+    let raw = context
+        .engine()
+        .owner()
+        .blocking_threads()
+        .run(move || std::fs::read_to_string(&token_path))
+        .await
+        .map_err(|error| {
+            CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!(
+                    "No `--token` given and could not read projected Kubernetes ServiceAccount token at `{display}`: {error}"
+                ),
+            )
+        })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CallError::protocol(
+            ProtocolFailure::InvalidParams,
+            format!("Projected Kubernetes ServiceAccount token file `{display}` is empty."),
+        ));
+    }
+    Ok(Some(DaemonToken::new(trimmed.to_owned())))
+}
+
 async fn join(params: GroupJoinParams, context: CallContext) -> Result<GroupJoined, CallError> {
     let store = store_of(&context);
     if store::is_in_a_group(&store)
@@ -139,11 +186,13 @@ async fn join(params: GroupJoinParams, context: CallContext) -> Result<GroupJoin
     let (listener, peer_address) = listen(&params.peer_address).await?;
     let key = GroupMemberKey::generate().map_err(|error| internal(&error))?;
     let clock = context.engine().clock();
+    let kubernetes_token = read_kubernetes_join_token(&params, &context).await?;
     let admitted = peering::ask_to_join(
         &Asking {
             lead: &params.lead,
             pin,
-            token: &params.token,
+            token: params.token.as_ref(),
+            kubernetes_token: kubernetes_token.as_ref(),
             name: &name,
             public_key: &key.public_key(),
             peer_address: &peer_address,

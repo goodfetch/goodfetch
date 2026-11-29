@@ -426,6 +426,16 @@ max_crawl_delay = 30000
 destination = "example"
 interval = 30000
 
+[settings.group.kubernetes]
+api_url = "example"
+namespace = "example"
+statefulset = "example"
+pod_name = "example"
+token_path = "example"
+ca_path = "example"
+join_token_path = "example"
+lease_period = 30000
+
 [settings.plugin.index]
 url = "https://plugins.example/plugin-index/index.json"
 
@@ -1034,6 +1044,16 @@ max_crawl_delay = 30000
 destination = "example"
 interval = 30000
 
+[lock.group.kubernetes]
+api_url = "example"
+namespace = "example"
+statefulset = "example"
+pod_name = "example"
+token_path = "example"
+ca_path = "example"
+join_token_path = "example"
+lease_period = 30000
+
 [lock.plugin.index]
 url = "https://plugins.example/plugin-index/index.json"
 
@@ -1375,6 +1395,9 @@ max = 30000
 
 [cap.group.backup]
 interval = 30000
+
+[cap.group.kubernetes]
+lease_period = 30000
 
 [cap.crawl]
 sample_pages = 4

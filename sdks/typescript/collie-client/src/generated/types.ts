@@ -6285,6 +6285,11 @@ export interface GroupJoinParams {
    */
   authorityKey: string;
   /**
+   * Path to a projected Kubernetes `ServiceAccount` token file with audience
+   * `goodfetch-group` (ADR 0055); used when `token` is omitted.
+   */
+  kubernetesTokenFile?: string | null;
+  /**
    * The `host:port` of the Lead Daemon's peer listener.
    */
   lead: string;
@@ -6299,9 +6304,11 @@ export interface GroupJoinParams {
    */
   peerAddress: string;
   /**
-   * The join token `group token` minted on the Lead Daemon.
+   * The join token `group token` minted on the Lead Daemon; omitted on
+   * Kubernetes when joining with a projected `ServiceAccount` token
+   * (`kubernetes_token_file` or `group.kubernetes.join_token_path`).
    */
-  token: string;
+  token?: string | null;
 }
 /**
  * What `group.join` answers.
@@ -6450,6 +6457,13 @@ export interface GroupPromoteParams {
    * restart with its lead configuration.
    */
   confirm?: boolean;
+  /**
+   * On Kubernetes, whether the former Lead Daemon's pod was force-deleted
+   * because its node was unreachable; when set, the promoted pod waits one
+   * lease period (`group.kubernetes.lease_period`) before taking the new
+   * lead epoch (ADR 0055).
+   */
+  formerLeadForceDeleted?: boolean;
   /**
    * Operator confirmation that the former Lead Daemon has been stopped (or
    * demoted via `group demote`). Promotion refuses when false or when the

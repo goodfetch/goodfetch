@@ -427,6 +427,30 @@ pub(crate) async fn admit(
         .await
 }
 
+/// Admits a Kubernetes `StatefulSet` pod verified via `TokenReview` without
+/// touching or storing any join token (ADR 0055, issue 247).
+pub(crate) async fn admit_kubernetes(
+    store: &UserStore,
+    joining: Joining,
+    now: SystemTime,
+) -> Result<Admission, UserStoreError> {
+    store
+        .write(move |connection| {
+            if kept_authority(connection)?.is_none() {
+                return Ok(Admission::NotLead);
+            }
+            connection
+                .prepare_cached(
+                    "INSERT INTO members (name, peer_address, joined_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (name) DO UPDATE SET peer_address = excluded.peer_address",
+                )?
+                .execute(params![joining.name, joining.peer_address, StoredTime(now)])?;
+            record_certificate(connection, &joining.name, &joining.certificate, now)?;
+            Ok(Admission::Admitted)
+        })
+        .await
+}
+
 /// Whether a lead epoch is recorded, which forming or joining a group does.
 fn in_a_group(connection: &Connection) -> rusqlite::Result<bool> {
     connection

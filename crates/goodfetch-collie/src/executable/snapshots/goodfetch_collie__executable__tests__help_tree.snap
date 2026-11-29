@@ -2354,19 +2354,31 @@ Options:
 $ goodfetch-collie group join --help
 Joins this Daemon to the Daemon group whose Lead Daemon listens at `lead`: makes the Daemon's key from the OS generator, opens a peer link that checks the Lead Daemon's certificate authority against `authority_key`, sends the join token, the name and the public key, and keeps the certificate the Lead Daemon signs, then listens for peer links at `peer_address`. The token works once, so a refusal of anything but the token leaves it valid. A Daemon in a group already fails with `group_exists`; a token the Lead Daemon does not hold with `join_token_refused`; a name taken with `group_member_exists`; another authority with `authority_key_mismatch`; a Lead Daemon out of reach with `group_lead_unreachable`
 
-Usage: goodfetch-collie group join [OPTIONS] --authority-key <AUTHORITY_KEY> --lead <LEAD> --name <NAME> --peer-address <PEER_ADDRESS> --token <TOKEN>
+Usage: goodfetch-collie group join [OPTIONS] --authority-key <AUTHORITY_KEY> --lead <LEAD> --name <NAME> --peer-address <PEER_ADDRESS>
 
 Options:
-      --authority-key <AUTHORITY_KEY>  The SHA-256 of the group's certificate authority's public key, as `group token` answered it: `sha256/` and its standard base64
-      --lead <LEAD>                    The `host:port` of the Lead Daemon's peer listener
-      --name <NAME>                    The Group member name this Daemon takes: one lowercase DNS label, such as its host's or pod's name
-      --peer-address <PEER_ADDRESS>    The `host:port` its own peer listener takes, which the other Group members dial; port 0 takes a free one, which the answer names
-      --token <TOKEN>                  The join token `group token` minted on the Lead Daemon
-      --json                           Prints the result as JSON
-      --attached                       Runs the call on an Attached engine in this process, even when a Daemon runs
-      --color <WHEN>                   When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
-      --daemon                         Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
-  -h, --help                           Print help
+      --authority-key <AUTHORITY_KEY>
+          The SHA-256 of the group's certificate authority's public key, as `group token` answered it: `sha256/` and its standard base64
+      --kubernetes-token-file <KUBERNETES_TOKEN_FILE>
+          Path to a projected Kubernetes ServiceAccount token file with audience `goodfetch-group` (ADR 0055); used when `token` is omitted
+      --lead <LEAD>
+          The `host:port` of the Lead Daemon's peer listener
+      --name <NAME>
+          The Group member name this Daemon takes: one lowercase DNS label, such as its host's or pod's name
+      --peer-address <PEER_ADDRESS>
+          The `host:port` its own peer listener takes, which the other Group members dial; port 0 takes a free one, which the answer names
+      --token <TOKEN>
+          The join token `group token` minted on the Lead Daemon; omitted on Kubernetes when joining with a projected ServiceAccount token (`kubernetes_token_file` or `group.kubernetes.join_token_path`)
+      --color <WHEN>
+          When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --json
+          Prints the result as JSON
+      --attached
+          Runs the call on an Attached engine in this process, even when a Daemon runs
+      --daemon
+          Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
+  -h, --help
+          Print help
 
 $ goodfetch-collie group leave --help
 Takes this Daemon out of its Daemon group: opens a peer link to the Lead Daemon with its certificate and sends `group.leave`, after which the Lead Daemon revokes every certificate it signed for it and no Group member accepts it again; then forgets its group and closes its peer listener. A Daemon in no group fails with `not_in_a_group`; the Lead Daemon with `lead_cannot_leave`; a Lead Daemon out of reach with `group_lead_unreachable`, after which the Daemon is in its group still
@@ -2426,12 +2438,13 @@ Usage: goodfetch-collie group promote [OPTIONS] --from-backup <FROM_BACKUP>
 
 Options:
       --confirm                    Hand confirmation when no strict majority of the previous membership can be reached (ADR 0055); warns that the former Lead Daemon must not restart with its lead configuration
+      --former-lead-force-deleted  On Kubernetes, whether the former Lead Daemon's pod was force-deleted because its node was unreachable; when set, the promoted pod waits one lease period (`group.kubernetes.lease_period`) before taking the new lead epoch (ADR 0055)
       --former-lead-stopped        Operator confirmation that the former Lead Daemon has been stopped (or demoted via `group demote`). Promotion refuses when false or when the former Lead Daemon still answers as Lead Daemon
       --from-backup <FROM_BACKUP>  Path or object-storage URL (`s3://`, `gs://`, `az://`) of the Group backup to promote from
       --json                       Prints the result as JSON
       --attached                   Runs the call on an Attached engine in this process, even when a Daemon runs
-      --daemon                     Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
       --color <WHEN>               When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+      --daemon                     Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
   -h, --help                       Print help
 
 $ goodfetch-collie group demote --help

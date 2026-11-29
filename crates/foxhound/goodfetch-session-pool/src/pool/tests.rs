@@ -708,7 +708,7 @@ fn a_pool_read_again_from_run_state_keeps_its_sessions_and_revalidates_each_on_i
         &settings,
         start(),
     );
-    pool.changes().write(&file).unwrap();
+    pool.write_changes(&file).unwrap();
 
     let mut resumed = SessionPool::open(&file, Entropy::seeded(2))
         .unwrap()
@@ -880,12 +880,16 @@ fn a_retired_session_closes_once_no_attempt_holds_it() {
         &ONE,
         start(),
     );
-    let while_held = pool.closable();
+    let while_held = pool.drain_notices().closable;
 
     pool.settle(&also, "shop.test", Effect::Success, &ONE, start());
 
     assert_eq!(
-        (while_held, pool.closable(), pool.closable()),
+        (
+            while_held,
+            pool.drain_notices().closable,
+            pool.drain_notices().closable,
+        ),
         (
             Vec::new(),
             vec![SessionId("session-1".to_owned())],
@@ -927,7 +931,7 @@ fn the_pools_read_again_from_run_state_keep_each_labels_sessions_and_the_browser
         &ONE,
         start(),
     );
-    pool.changes().write(&file).unwrap();
+    pool.write_changes(&file).unwrap();
 
     let mut resumed = SessionPool::open(&file, Entropy::seeded(2)).unwrap();
     let served = [
@@ -1050,7 +1054,7 @@ fn a_replacement_after_a_block_takes_an_address_outside_every_block_blocked_on_i
     ];
 
     assert_eq!(
-        (addresses, pool.rotated_within_block()),
+        (addresses, pool.drain_notices().rotated),
         (
             [
                 [127, 0, 0, 2],
@@ -1079,7 +1083,7 @@ fn with_every_block_blocked_a_replacement_rotates_within_a_block_and_says_so() {
     ];
 
     assert_eq!(
-        (addresses, pool.rotated_within_block()),
+        (addresses, pool.drain_notices().rotated),
         (
             [[127, 0, 0, 2], [127, 0, 0, 4], [127, 0, 0, 2]],
             vec![Rotated {
@@ -1105,7 +1109,7 @@ fn with_a_proxy_the_replacement_keeps_the_retired_sessions_address() {
     ];
 
     assert_eq!(
-        (addresses, pool.rotated_within_block()),
+        (addresses, pool.drain_notices().rotated),
         ([[127, 0, 0, 2], [127, 0, 0, 2], [127, 0, 0, 4]], Vec::new())
     );
 }
@@ -1130,7 +1134,7 @@ fn a_pool_read_again_from_run_state_keeps_its_addresses_and_blocked_blocks() {
         start(),
     );
     let before = address_of(&pool, &open);
-    pool.changes().write(&file).unwrap();
+    pool.write_changes(&file).unwrap();
 
     let mut resumed = SessionPool::open(&file, Entropy::seeded(2))
         .unwrap()
@@ -1287,7 +1291,7 @@ fn the_pools_size_bounds_both_clients_together_and_a_full_pool_makes_room_for_th
             start(),
         ),
     ];
-    pool.changes().write(&file).unwrap();
+    pool.write_changes(&file).unwrap();
 
     let named = |name: &str| name.to_owned();
     assert_eq!(
@@ -1348,7 +1352,7 @@ fn a_sessions_client_reads_back_from_the_run_file_after_a_resume() {
         &settings,
         start(),
     );
-    pool.changes().write(&file).unwrap();
+    pool.write_changes(&file).unwrap();
 
     let mut resumed = SessionPool::open(&file, Entropy::seeded(2)).unwrap();
     let served = [

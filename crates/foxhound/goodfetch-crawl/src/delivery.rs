@@ -137,8 +137,8 @@ use goodfetch_protocol::foxhound::settings::{
 };
 use goodfetch_protocol::foxhound::sink::SINKS;
 use goodfetch_protocol::governor::WorkKind;
-use goodfetch_protocol::page::SITE_PREFERENCES_REFUSED;
 use goodfetch_protocol::page::proxy::{PROXY_KIND, ProxyKind};
+use goodfetch_protocol::page::{SITE_PREFERENCES_REFUSED, SessionId};
 use goodfetch_protocol::run::{
     EndingError, NothingDone, RUN_STATE_UNAVAILABLE, RunDetails, RunWarning, StopReason,
 };
@@ -1931,10 +1931,15 @@ impl Fetching<'_> {
             .ok()
     }
 
-    /// Closes the browser contexts of the retired Sessions of `pool` no
-    /// attempt holds any more, for the call `context`.
-    async fn retire(&self, run: &RunIdentity, pool: &mut SessionPool, context: &CallContext) {
-        for session in pool.closable() {
+    /// Closes the browser contexts and HTTP transports of retired Sessions
+    /// no attempt holds any more, for the call `context`.
+    async fn close_sessions(
+        &self,
+        run: &RunIdentity,
+        sessions: Vec<SessionId>,
+        context: &CallContext,
+    ) {
+        for session in sessions {
             if let Some(http) = self.http {
                 http.forget_session(&session).await;
             }
@@ -2041,13 +2046,13 @@ async fn lease_to_servers(
             return Ok(());
         }
         let served = served(run, admission, permits.len(), &mut pooled).await?;
-        let pool = pooled.state.pool();
-        for rotated in pool.rotated_within_block() {
+        let notices = pooled.state.pool().drain_notices();
+        for rotated in notices.rotated {
             warn_rotated(run, rotated).await;
         }
         pooled
             .fetching
-            .retire(&run.identity, pool, &server.context)
+            .close_sessions(&run.identity, notices.closable, &server.context)
             .await;
         for drawn in served {
             let Drawn {
@@ -2554,12 +2559,16 @@ async fn settled(
     ended: Vec<Attempt>,
 ) -> Settlement {
     let (attempts, settlings, scores) = scored(run, read, &mut *state, servers, ended);
-    for attempt in &attempts {
+    let notices = state.pool().drain_notices();
+    for rotated in notices.rotated {
+        warn_rotated(run, rotated).await;
+    }
+    if let Some(first) = attempts.first() {
         fetching
-            .retire(
+            .close_sessions(
                 &run.identity,
-                state.pool(),
-                &servers[attempt.server].context,
+                notices.closable,
+                &servers[first.server].context,
             )
             .await;
     }

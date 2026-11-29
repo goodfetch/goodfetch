@@ -377,18 +377,11 @@ impl ExportEncoder {
                 record: options.xml_record.clone(),
             }),
             ExportFormat::Parquet => Writer::Columnar(Box::new(Columnar::new(
-                columns.names(),
-                columns.kinds(),
+                &columns,
                 Some(options.parquet_codec),
             ))),
-            ExportFormat::ArrowIpc => Writer::Columnar(Box::new(Columnar::new(
-                columns.names(),
-                columns.kinds(),
-                None,
-            ))),
-            ExportFormat::Avro => {
-                Writer::Avro(Avro::new(&options.title, columns.names(), columns.kinds()))
-            }
+            ExportFormat::ArrowIpc => Writer::Columnar(Box::new(Columnar::new(&columns, None))),
+            ExportFormat::Avro => Writer::Avro(Avro::new(&options.title, &columns)),
             ExportFormat::Rss => feed(Flavor::Rss),
             ExportFormat::Atom => feed(Flavor::Atom),
         };

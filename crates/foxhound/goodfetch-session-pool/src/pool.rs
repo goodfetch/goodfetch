@@ -33,7 +33,7 @@
 //! met the block. Retiring is a pool Session's one transition: from open to
 //! retired, never back, in [`SessionPool::retire`]; a retired Session's
 //! browser context closes once no attempt holds it any more
-//! ([`SessionPool::closable`]).
+//! ([`SessionPool::drain_notices`]).
 //!
 //! **Local addresses (ADR 0044):** under `egress.local_addresses`, each
 //! Session takes, when it opens, the addresses of the next position of the
@@ -42,7 +42,7 @@
 //! addresses' blocks (`egress.rotation_block.ipv4` and `.ipv6`) are blocked
 //! on that domain for the rest of the run, and a Session opened for the
 //! domain takes the next position outside every one of them; with none
-//! left it rotates within a block, which [`SessionPool::rotated_within_block`]
+//! left it rotates within a block, which [`SessionPool::drain_notices`]
 //! hands the crawl for its Run report. With a proxy, whose exit rotates
 //! instead (ADR 0021), the replacement keeps the retired Session's
 //! addresses.
@@ -242,6 +242,27 @@ pub struct Rotated {
     pub domain_key: String,
 }
 
+/// Lifecycle notices recorded by pool transitions since the last call to
+/// [`SessionPool::drain_notices`]: retired Sessions ready to close, and
+/// Sessions that rotated within a blocked local-address block.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PoolNotices {
+    /// Retired Sessions no attempt holds any more, whose browser contexts
+    /// and HTTP transports may close.
+    pub closable: Vec<SessionId>,
+    /// Sessions that rotated within a blocked local-address block, for the
+    /// Run report.
+    pub rotated: Vec<Rotated>,
+}
+
+impl PoolNotices {
+    /// Whether no lifecycle notice is pending.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.closable.is_empty() && self.rotated.is_empty()
+    }
+}
+
 /// A crawl's Session pools: each pool's open Sessions, each domain's proxy
 /// tier and whether it moved to the browser tier, the attempts each
 /// Session serves, and what changed since run state last took it.
@@ -385,12 +406,6 @@ impl SessionPool {
             .get(&position)?
             .stored
             .address_ordinal
-    }
-
-    /// The Sessions that rotated within a block since the last call, each
-    /// once, for the Run report.
-    pub fn rotated_within_block(&mut self) -> Vec<Rotated> {
-        std::mem::take(&mut self.rotated)
     }
 
     /// The Session of `pool` that serves a request `wanted` at `now`, as
@@ -863,10 +878,33 @@ impl SessionPool {
             .is_some_and(|stored| stored.browser)
     }
 
-    /// The retired Sessions no attempt holds any more, each once: their
-    /// browser contexts may close.
-    pub fn closable(&mut self) -> Vec<SessionId> {
-        std::mem::take(&mut self.closable)
+    /// Drains every lifecycle notice recorded since the last call: retired
+    /// Sessions ready to close, and Sessions that rotated within a blocked
+    /// local-address block.
+    pub fn drain_notices(&mut self) -> PoolNotices {
+        if self.closable.is_empty() && self.rotated.is_empty() {
+            return PoolNotices::default();
+        }
+        PoolNotices {
+            closable: std::mem::take(&mut self.closable),
+            rotated: std::mem::take(&mut self.rotated),
+        }
+    }
+
+    /// Persists every pool change recorded since the last write or drain
+    /// into `connection`, clearing the pending delta only if the write
+    /// succeeds.
+    ///
+    /// # Errors
+    ///
+    /// When the run file cannot be written; pending changes stay buffered.
+    pub fn write_changes(&mut self, connection: &Connection) -> rusqlite::Result<()> {
+        if self.changes.is_empty() {
+            return Ok(());
+        }
+        self.changes.write(connection)?;
+        self.changes = Changes::default();
+        Ok(())
     }
 
     /// What changed since the last call, for the run-state writer.

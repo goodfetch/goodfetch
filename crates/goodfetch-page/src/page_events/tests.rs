@@ -472,6 +472,62 @@ fn human_pause_withholds_page_events_from_model_listeners_without_encoding() {
     });
 }
 
+fn frame_navigated_event(frame_id: &str, loader_id: &str, url: &str) -> Value {
+    event(
+        "Page.frameNavigated",
+        json!({
+            "frame": {
+                "id": frame_id,
+                "loaderId": loader_id,
+                "url": url,
+                "domainAndRegistry": "login.test",
+                "securityOrigin": "https://login.test",
+                "mimeType": "text/html",
+                "secureContextType": "Secure",
+                "crossOriginIsolatedContextType": "NotIsolated",
+                "gatedAPIFeatures": [],
+            },
+            "type": "Navigation",
+        }),
+    )
+}
+
+fn lifecycle_event(frame_id: &str, loader_id: &str, name: &str, timestamp: f64) -> Value {
+    event(
+        "Page.lifecycleEvent",
+        json!({
+            "frameId": frame_id,
+            "loaderId": loader_id,
+            "name": name,
+            "timestamp": timestamp,
+        }),
+    )
+}
+
+async fn commit_in_progress_navigation(
+    played: &mut replay::Played,
+    events: &PageEvents,
+    frame_id: &str,
+) {
+    assert!(
+        played
+            .send(&[
+                frame_navigated_event(frame_id, "loader-before-pause", "https://login.test/start"),
+                lifecycle_event(frame_id, "loader-before-pause", "DOMContentLoaded", 0.5),
+            ])
+            .await
+    );
+    let start_pattern =
+        UrlPattern::glob("https://login.test/start").expect("invariant: a valid glob");
+    let deadline = events
+        .wait_deadline(Some(Some(30_000)))
+        .expect("invariant: thirty seconds is a valid wait");
+    events
+        .wait_for_url_for(start_pattern, LoadState::DomContentLoaded, deadline, false)
+        .await
+        .expect("initial in-progress navigation commits before pause");
+}
+
 /// While a Human pause holds a page, `wait_for_load_state_for` (whether armed
 /// before or during the pause) and `wait_for_url_for` stay withheld from model
 /// callers (`for_model = true`), resolve normally for program callers
@@ -501,49 +557,7 @@ fn human_pause_withholds_model_load_state_and_url_waits_until_release() {
             // Commit an in-progress non-blank navigation first (without `load`)
             // so `Document::blank()`'s initial `load = true` is cleared before
             // arming `model_load_before`.
-            assert!(
-                played
-                    .send(&[
-                        event(
-                            "Page.frameNavigated",
-                            json!({
-                                "frame": {
-                                    "id": frame_id,
-                                    "loaderId": "loader-before-pause",
-                                    "url": "https://login.test/start",
-                                    "domainAndRegistry": "login.test",
-                                    "securityOrigin": "https://login.test",
-                                    "mimeType": "text/html",
-                                    "secureContextType": "Secure",
-                                    "crossOriginIsolatedContextType": "NotIsolated",
-                                    "gatedAPIFeatures": [],
-                                },
-                                "type": "Navigation",
-                            }),
-                        ),
-                        event(
-                            "Page.lifecycleEvent",
-                            json!({
-                                "frameId": frame_id,
-                                "loaderId": "loader-before-pause",
-                                "name": "DOMContentLoaded",
-                                "timestamp": 0.5,
-                            }),
-                        ),
-                    ])
-                    .await
-            );
-            let start_pattern =
-                UrlPattern::glob("https://login.test/start").expect("invariant: a valid glob");
-            events
-                .wait_for_url_for(
-                    start_pattern,
-                    LoadState::DomContentLoaded,
-                    deadline(),
-                    false,
-                )
-                .await
-                .expect("initial in-progress navigation commits before pause");
+            commit_in_progress_navigation(&mut played, &events, &frame_id).await;
 
             // Arm model waits BEFORE the Human pause starts (S2 & S3).
             let model_load_before =
@@ -565,41 +579,13 @@ fn human_pause_withholds_model_load_state_and_url_waits_until_release() {
             assert!(
                 played
                     .send(&[
-                        event(
-                            "Page.frameNavigated",
-                            json!({
-                                "frame": {
-                                    "id": frame_id,
-                                    "loaderId": "loader-pause-1",
-                                    "url": "https://login.test/done",
-                                    "domainAndRegistry": "login.test",
-                                    "securityOrigin": "https://login.test",
-                                    "mimeType": "text/html",
-                                    "secureContextType": "Secure",
-                                    "crossOriginIsolatedContextType": "NotIsolated",
-                                    "gatedAPIFeatures": [],
-                                },
-                                "type": "Navigation",
-                            }),
+                        frame_navigated_event(
+                            &frame_id,
+                            "loader-pause-1",
+                            "https://login.test/done"
                         ),
-                        event(
-                            "Page.lifecycleEvent",
-                            json!({
-                                "frameId": frame_id,
-                                "loaderId": "loader-pause-1",
-                                "name": "DOMContentLoaded",
-                                "timestamp": 1.0,
-                            }),
-                        ),
-                        event(
-                            "Page.lifecycleEvent",
-                            json!({
-                                "frameId": frame_id,
-                                "loaderId": "loader-pause-1",
-                                "name": "load",
-                                "timestamp": 2.0,
-                            }),
-                        ),
+                        lifecycle_event(&frame_id, "loader-pause-1", "DOMContentLoaded", 1.0),
+                        lifecycle_event(&frame_id, "loader-pause-1", "load", 2.0),
                     ])
                     .await
             );

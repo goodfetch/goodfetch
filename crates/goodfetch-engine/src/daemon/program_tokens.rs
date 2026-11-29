@@ -200,7 +200,7 @@ impl ProgramTokens {
 )]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::Ordering;
 
     use goodfetch_protocol::catalog::{
         Operation, OperationClass, OperationKind, Product, Reach, Stability, schema_of,
@@ -225,6 +225,7 @@ mod tests {
     use crate::product::{Channel, Identity};
     use crate::run_state::RunStateOptions;
     use crate::secrets::{ConfigProblem, Keychain, ProviderFailure, Resolving, SecretProvider};
+    use crate::sync::AtomicUsize;
     use crate::tasks::{BlockingPolicy, TaskOwner};
     use crate::transport::{self, Network};
 
@@ -280,123 +281,8 @@ mod tests {
         }
     }
 
-    /// Concurrent `ProgramTokens::authenticates` calls serialize reloads under
-    /// `reloading`, re-stat before reloading, never clobber a newer settings
-    /// file with an in-flight older reload, and avoid duplicate reloads once a
-    /// waiting caller observes the updated file stamp (ADR 0049; S7).
-    #[test]
-    fn concurrent_authenticates_serializes_reload_and_avoids_stale_clobber_or_duplicate_reload() {
-        let env = TestEnv::new();
-        let product_version = ProductVersion::parse("1.4.0").unwrap();
-        let home = Home::new(env.home().to_owned());
-        let per_major = home.per_major(&product_version);
-        std::fs::create_dir_all(&per_major).unwrap();
-        let config_path = per_major.join(USER_CONFIGURATION_FILE);
-        std::fs::write(
-            &config_path,
-            "version = \"0.1\"\n\n[settings]\ndaemon.program_tokens = [\"op://vault/t1/tok\"]\n",
-        )
-        .unwrap();
-
-        let v1_started = Arc::new(Notify::new());
-        let release_v1 = Arc::new(Notify::new());
-        let v1_resolves = Arc::new(AtomicUsize::new(0));
-        let v2_resolves = Arc::new(AtomicUsize::new(0));
-
-        let provider = Arc::new(GatedProvider {
-            v1_started: Arc::clone(&v1_started),
-            release_v1: Arc::clone(&release_v1),
-            v1_resolves: Arc::clone(&v1_resolves),
-            v2_resolves: Arc::clone(&v2_resolves),
-        });
-        let factory = Arc::new(move |_inputs: &crate::secrets::ProviderInputs<'_>| {
-            Arc::clone(&provider) as Arc<dyn SecretProvider>
-        });
-
-        let handler_per_major = per_major.clone();
-        let handler_config = config_path.clone();
-        let handler_started = Arc::clone(&v1_started);
-        let handler_release = Arc::clone(&release_v1);
-        let contribution = Contribution::new("test-program-tokens-race")
-            .with_secret_provider(Provider::OnePassword, factory)
-            .with_handler(Handler::new(
-                &RACE_OP,
-                move |_params: Value, context: CallContext| {
-                    let per_major = handler_per_major.clone();
-                    let config_path = handler_config.clone();
-                    let v1_started = Arc::clone(&handler_started);
-                    let release_v1 = Arc::clone(&handler_release);
-                    async move {
-                        let tokens = ProgramTokens::new(
-                            &per_major,
-                            context.engine().clone(),
-                            TaskOwner::root(BlockingPolicy::Inline),
-                            Masks::default().for_run(Redaction::On),
-                        );
-
-                        // 1. Start an initial reload on config v1 and hold it
-                        //    mid-flight inside the Secret provider.
-                        let mut t1 = tokio::spawn({
-                            let tokens = tokens.clone();
-                            async move { tokens.authenticates(TOKEN_V1).await }
-                        });
-                        tokio::select! {
-                            () = v1_started.notified() => {}
-                            res = &mut t1 => {
-                                panic!("t1 finished early ({res:?}) before GatedProvider::resolve was called");
-                            }
-                        }
-
-                        // 2. Replace the config file with v2 (different length so
-                        //    `FileStamp` changes even on coarse mtime filesystems).
-                        std::fs::write(
-                            &config_path,
-                            "version = \"0.1\"\n\n[settings]\ndaemon.program_tokens = [\"op://vault/t2/tok\"]\n# updated-v2-stamp\n",
-                        )
-                        .unwrap();
-
-                        // 3. Launch two concurrent callers against v2; both must
-                        //    queue behind `reloading`.
-                        let t2 = tokio::spawn({
-                            let tokens = tokens.clone();
-                            async move { tokens.authenticates(TOKEN_V2).await }
-                        });
-                        let t3 = tokio::spawn({
-                            let tokens = tokens.clone();
-                            async move { tokens.authenticates(TOKEN_V2).await }
-                        });
-                        for _ in 0..4 {
-                            tokio::task::yield_now().await;
-                        }
-
-                        // 4. Release the v1 reload and await all three callers.
-                        release_v1.notify_one();
-                        let (r1, r2, r3) = tokio::join!(t1, t2, t3);
-                        let old_after = tokens.authenticates(TOKEN_V1).await;
-                        let new_after = tokens.authenticates(TOKEN_V2).await;
-
-                        Ok::<Value, CallError>(json!({
-                            "r1": r1.unwrap(),
-                            "r2": r2.unwrap(),
-                            "r3": r3.unwrap(),
-                            "old_after": old_after,
-                            "new_after": new_after,
-                        }))
-                    }
-                },
-            ));
-
-        let identity = Identity {
-            product: Product::Collie,
-            product_version,
-            channel: Channel::CratesIo,
-        };
-        let composition = Composition::default()
-            .with(crate::info::contribution())
-            .with(contribution);
-        let engine = Engine::new(identity, &composition).unwrap();
-
-        let reply = runtime().block_on(async {
+    fn run_race_op(engine: &Engine, env: &TestEnv, home: Home) -> Value {
+        runtime().block_on(async {
             let dependencies = Dependencies {
                 environment: std::collections::BTreeMap::new(),
                 keychain: Keychain::absent(),
@@ -445,7 +331,117 @@ mod tests {
             );
             served.unwrap();
             observed
+        })
+    }
+
+    fn race_contribution(
+        per_major: std::path::PathBuf,
+        config_path: std::path::PathBuf,
+        provider: Arc<GatedProvider>,
+        v1_started: Arc<Notify>,
+        release_v1: Arc<Notify>,
+    ) -> Contribution {
+        let factory = Arc::new(move |_inputs: &crate::secrets::ProviderInputs<'_>| {
+            Arc::clone(&provider) as Arc<dyn SecretProvider>
         });
+        Contribution::new("test-program-tokens-race")
+            .with_secret_provider(Provider::OnePassword, factory)
+            .with_handler(Handler::new(
+                &RACE_OP,
+                move |_params: Value, context: CallContext| {
+                    let per_major = per_major.clone();
+                    let config_path = config_path.clone();
+                    let v1_started = Arc::clone(&v1_started);
+                    let release_v1 = Arc::clone(&release_v1);
+                    async move {
+                        let tokens = ProgramTokens::new(
+                            &per_major,
+                            context.engine().clone(),
+                            TaskOwner::root(BlockingPolicy::Inline),
+                            Masks::default().for_run(Redaction::On),
+                        );
+                        let mut t1 = tokio::spawn({
+                            let tokens = tokens.clone();
+                            async move { tokens.authenticates(TOKEN_V1).await }
+                        });
+                        tokio::select! {
+                            () = v1_started.notified() => {}
+                            res = &mut t1 => {
+                                panic!("t1 finished early ({res:?}) before GatedProvider::resolve was called");
+                            }
+                        }
+                        std::fs::write(
+                            &config_path,
+                            "version = \"0.1\"\n\n[settings]\ndaemon.program_tokens = [\"op://vault/t2/tok\"]\n# updated-v2-stamp\n",
+                        )
+                        .unwrap();
+                        let t2 = tokio::spawn({
+                            let tokens = tokens.clone();
+                            async move { tokens.authenticates(TOKEN_V2).await }
+                        });
+                        let t3 = tokio::spawn({
+                            let tokens = tokens.clone();
+                            async move { tokens.authenticates(TOKEN_V2).await }
+                        });
+                        for _ in 0..4 {
+                            tokio::task::yield_now().await;
+                        }
+                        release_v1.notify_one();
+                        let (r1, r2, r3) = tokio::join!(t1, t2, t3);
+                        Ok::<Value, CallError>(json!({
+                            "r1": r1.unwrap(),
+                            "r2": r2.unwrap(),
+                            "r3": r3.unwrap(),
+                            "old_after": tokens.authenticates(TOKEN_V1).await,
+                            "new_after": tokens.authenticates(TOKEN_V2).await,
+                        }))
+                    }
+                },
+            ))
+    }
+
+    /// Concurrent `ProgramTokens::authenticates` calls serialize reloads under
+    /// `reloading`, re-stat before reloading, never clobber a newer settings
+    /// file with an in-flight older reload, and avoid duplicate reloads once a
+    /// waiting caller observes the updated file stamp (ADR 0049; S7).
+    #[test]
+    fn concurrent_authenticates_serializes_reload_and_avoids_stale_clobber_or_duplicate_reload() {
+        let env = TestEnv::new();
+        let product_version = ProductVersion::parse("1.4.0").unwrap();
+        let home = Home::new(env.home().to_owned());
+        let per_major = home.per_major(&product_version);
+        std::fs::create_dir_all(&per_major).unwrap();
+        let config_path = per_major.join(USER_CONFIGURATION_FILE);
+        std::fs::write(
+            &config_path,
+            "version = \"0.1\"\n\n[settings]\ndaemon.program_tokens = [\"op://vault/t1/tok\"]\n",
+        )
+        .unwrap();
+
+        let v1_started = Arc::new(Notify::new());
+        let release_v1 = Arc::new(Notify::new());
+        let v1_resolves = Arc::new(AtomicUsize::new(0));
+        let v2_resolves = Arc::new(AtomicUsize::new(0));
+
+        let provider = Arc::new(GatedProvider {
+            v1_started: Arc::clone(&v1_started),
+            release_v1: Arc::clone(&release_v1),
+            v1_resolves: Arc::clone(&v1_resolves),
+            v2_resolves: Arc::clone(&v2_resolves),
+        });
+        let contribution =
+            race_contribution(per_major, config_path, provider, v1_started, release_v1);
+
+        let identity = Identity {
+            product: Product::Collie,
+            product_version,
+            channel: Channel::CratesIo,
+        };
+        let composition = Composition::default()
+            .with(crate::info::contribution())
+            .with(contribution);
+        let engine = Engine::new(identity, &composition).unwrap();
+        let reply = run_race_op(&engine, &env, home);
 
         assert_eq!(reply["result"]["r1"], json!(true), "{reply}");
         assert_eq!(reply["result"]["r2"], json!(true), "{reply}");

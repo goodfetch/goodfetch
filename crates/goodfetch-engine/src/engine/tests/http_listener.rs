@@ -1579,11 +1579,61 @@ const PUBLISH_DURING_HOLD: Operation = Operation {
 /// non-model SDK subscriber is active concurrently), while events published
 /// after the hold ends are delivered normally.
 ///
+async fn open_program_event_subscriber(
+    socket_dialer: &crate::transport::InMemoryDialer,
+    http_dialer: &crate::transport::InMemoryDialer,
+) -> super::Client {
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+    let (reader, writer) = socket_dialer.connect().await.unwrap().split();
+    let mut program = super::Client {
+        lines: BufReader::new(reader).lines(),
+        writer,
+    };
+    program
+        .send(&[super::daemon::hello_with(
+            "collie",
+            "0.1",
+            "sdk_typescript",
+            Some(TOKEN),
+        )])
+        .await;
+    let hello = program.next().await.expect("program hello reply");
+    assert!(hello.get("result").is_some(), "{hello}");
+    program
+        .send(&[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "events.subscribe",
+                "params": {}
+            }),
+            super::events::credit(10, 100),
+        ])
+        .await;
+
+    // Wait for a canary event on `program` so its subscription is live
+    // before publishing into the held scope.
+    assert_eq!(
+        rpc_run_call(http_dialer, 2, "run.start", "iso-ready").await,
+        200
+    );
+    loop {
+        let msg = program.next().await.expect("canary event");
+        if msg["method"] == "$/events"
+            && msg["params"]["events"].as_array().is_some_and(|list| {
+                list.iter()
+                    .any(|e| e["data"]["run_id"] == json!("iso-ready"))
+            })
+        {
+            return program;
+        }
+    }
+}
+
 /// Covers: story:11-260
 #[test]
 fn get_events_withholds_held_scope_telemetry_from_sse_as_model_surface() {
-    use tokio::io::{AsyncBufReadExt as _, BufReader};
-
     let contribution = Contribution::new("test-sse-model-isolation").with_handler(Handler::new(
         &PUBLISH_DURING_HOLD,
         |params: Value, context: CallContext| async move {
@@ -1639,50 +1689,7 @@ fn get_events_withholds_held_scope_telemetry_from_sse_as_model_surface() {
 
             // 2. With a non-model SDK subscriber also active, the event is
             // delivered to the SDK client but still filtered out of SSE.
-            let (reader, writer) = socket_dialer.connect().await.unwrap().split();
-            let mut program = super::Client {
-                lines: BufReader::new(reader).lines(),
-                writer,
-            };
-            program
-                .send(&[super::daemon::hello_with(
-                    "collie",
-                    "0.1",
-                    "sdk_typescript",
-                    Some(TOKEN),
-                )])
-                .await;
-            let hello = program.next().await.expect("program hello reply");
-            assert!(hello.get("result").is_some(), "{hello}");
-            program
-                .send(&[
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": 10,
-                        "method": "events.subscribe",
-                        "params": {}
-                    }),
-                    super::events::credit(10, 100),
-                ])
-                .await;
-
-            // Wait for a canary event on `program` so its subscription is live
-            // before publishing into the held scope.
-            assert_eq!(
-                rpc_run_call(&http_dialer, 2, "run.start", "iso-ready").await,
-                200
-            );
-            loop {
-                let msg = program.next().await.expect("canary event");
-                if msg["method"] == "$/events"
-                    && msg["params"]["events"].as_array().is_some_and(|list| {
-                        list.iter()
-                            .any(|e| e["data"]["run_id"] == json!("iso-ready"))
-                    })
-                {
-                    break;
-                }
-            }
+            let mut program = open_program_event_subscriber(&socket_dialer, &http_dialer).await;
 
             let (s2, _, mut sse2, driver2) =
                 open_sse(&http_dialer, &format!("{EVENTS_PATH}?run=iso-shared"), &[]).await;

@@ -1217,7 +1217,7 @@ fn client_certificates_for(host: &str, stores: &Stores) -> ClientCertificates {
         .unwrap()
         .self_signed(&client_key)
         .unwrap();
-    let cert_path = stores._env.folder().join("mtls-client.crt");
+    let cert_path = stores.home.root().join("mtls-client.crt");
     std::fs::write(&cert_path, client_cert.pem()).unwrap();
 
     let mut environment = std::collections::BTreeMap::new();

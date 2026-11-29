@@ -146,67 +146,42 @@ fn live_view_at(endpoint: &DaemonEndpoint, live_view: bool) -> Option<LiveViewAt
 /// Runs the foreground Daemon until it drains or `daemon.stop` stops it.
 pub(in crate::executable) fn run(
     engine: &Engine,
-    mut dependencies: Dependencies,
+    dependencies: Dependencies,
     machine: &Machine<'_>,
     json: bool,
 ) -> ExitCode {
+    match run_inner(engine, dependencies, machine, json) {
+        Ok(code) | Err(code) => code,
+    }
+}
+
+fn run_inner(
+    engine: &Engine,
+    mut dependencies: Dependencies,
+    machine: &Machine<'_>,
+    json: bool,
+) -> Result<ExitCode, ExitCode> {
     let identity = engine.identity();
-    let (configured, termination) = match opened(machine) {
-        Ok(opened) => opened,
-        Err(Refused(error)) => {
-            tracing::error!(code = error.code(), "{error}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let (configured, termination) = opened(machine).map_err(|Refused(error)| {
+        tracing::error!(code = error.code(), "{error}");
+        ExitCode::FAILURE
+    })?;
     let Stores { install, accounts } =
-        match Stores::open(machine, &dependencies, Some(&configured.settings), true) {
-            Ok(stores) => stores,
-            Err(failure) => return failure.report(),
-        };
+        Stores::open(machine, &dependencies, Some(&configured.settings), true)
+            .map_err(|failure| failure.report())?;
     let files = machine.files();
-    let Tokens { token, ops_token } = match tokens(&configured, &files) {
-        Ok(tokens) => tokens,
-        Err(exit) => return exit,
-    };
+    let Tokens { token, ops_token } = tokens(&configured, &files)?;
     let is_exposed = !matches!(termination, Termination::Plain)
         || !configured.address.ip().is_loopback()
         || configured.setup_token.is_some();
-    let setup_completed_at = if is_exposed {
-        match setup::read_marker(&files.setup_file()) {
-            Ok(completed_at) => completed_at,
-            Err(error) => {
-                tracing::error!(%error, "the Exposed Daemon's setup marker cannot be read");
-                return ExitCode::FAILURE;
-            }
-        }
-    } else {
-        None
-    };
-    let export = match export(&configured, engine, dependencies.clock) {
-        Ok(export) => export,
-        Err(exit) => return exit,
-    };
+    let setup_completed_at = read_setup_completed_at(is_exposed, &files)?;
+    let export = export(&configured, engine, dependencies.clock)?;
     let engine = engine.clone().with_metrics(export.metrics());
     let browsers = Arc::new(PinnedBrowser::of(identity, machine));
     let pid = std::process::id();
     let runtime = runtime::multi_thread(runtime::Threads::of(Some(&configured.settings)));
     let ended = runtime.block_on(async {
-        // Listening for the signals comes first, so one sent as soon as the
-        // Daemon reports that it serves is acted on.
-        let signalled = match Signals::listen() {
-            Ok(signals) => signals,
-            Err(error) => {
-                tracing::error!(%error, "the Daemon cannot listen for SIGTERM");
-                return Err(ExitCode::FAILURE);
-            }
-        };
-        let (listener, endpoint) = match Network::Os.listen_at(configured.address).await {
-            Ok(listening) => listening,
-            Err(error) => {
-                tracing::error!(address = %configured.address, %error, "the Daemon cannot listen at `daemon.address`");
-                return Err(ExitCode::FAILURE);
-            }
-        };
+        let (signalled, listener, endpoint) = bind_listener(configured.address).await?;
         let ops = ops_listener(configured.ops, ops_token, &export, &files).await?;
         let http_listener = super::http_listener::open(
             machine,
@@ -217,7 +192,10 @@ pub(in crate::executable) fn run(
         .await
         .map_err(|failure| failure.report())?;
         let asked = CancellationToken::new();
-        let live_view = live_view_at(&endpoint, configured.settings.get::<bool>(&LIVE_VIEW_ENABLED));
+        let live_view = live_view_at(
+            &endpoint,
+            configured.settings.get::<bool>(&LIVE_VIEW_ENABLED),
+        );
         let engine = prepare_setup(
             engine,
             &configured,
@@ -249,24 +227,92 @@ pub(in crate::executable) fn run(
             live_view,
             http_listener,
         };
-        announce_serving(json, machine, identity, pid, &endpoint, &files, configured.drain_grace);
-        let grace = configured.drain_grace;
-        let deadline = async move {
-            let signal = signalled.received().await;
-            tracing::info!(signal, "the foreground Daemon was asked to drain");
-            asked.cancel();
-            // The engine's drain ends within the grace; this bounds what
-            // follows it too.
-            tokio::time::sleep(grace).await;
-        };
-        tokio::select! {
-            ended = engine.run_daemon(listener, dependencies, options) => Ok(Some(ended)),
-            () = deadline => Ok(None),
-        }
+        announce_serving(
+            json,
+            machine,
+            identity,
+            pid,
+            &endpoint,
+            &files,
+            configured.drain_grace,
+        );
+        run_until_drained(
+            engine,
+            listener,
+            dependencies,
+            options,
+            signalled,
+            asked,
+            configured.drain_grace,
+        )
+        .await
     });
     runtime.shutdown_background();
     // Its last export, before the process exits.
     drop(export);
+    Ok(exit_code_for(&ended))
+}
+
+async fn run_until_drained(
+    engine: Engine,
+    listener: goodfetch_engine::transport::DaemonListener,
+    dependencies: Dependencies,
+    options: DaemonOptions,
+    signalled: Signals,
+    asked: CancellationToken,
+    grace: Duration,
+) -> Result<Option<DaemonEnd>, ExitCode> {
+    let deadline = async move {
+        let signal = signalled.received().await;
+        tracing::info!(signal, "the foreground Daemon was asked to drain");
+        asked.cancel();
+        // The engine's drain ends within the grace; this bounds what
+        // follows it too.
+        tokio::time::sleep(grace).await;
+    };
+    tokio::select! {
+        ended = engine.run_daemon(listener, dependencies, options) => Ok(Some(ended)),
+        () = deadline => Ok(None),
+    }
+}
+
+async fn bind_listener(
+    address: std::net::SocketAddr,
+) -> Result<
+    (
+        Signals,
+        goodfetch_engine::transport::DaemonListener,
+        DaemonEndpoint,
+    ),
+    ExitCode,
+> {
+    // Listening for the signals comes first, so one sent as soon as the
+    // Daemon reports that it serves is acted on.
+    let signalled = Signals::listen().map_err(|error| {
+        tracing::error!(%error, "the Daemon cannot listen for SIGTERM");
+        ExitCode::FAILURE
+    })?;
+    let (listener, endpoint) = Network::Os.listen_at(address).await.map_err(|error| {
+        tracing::error!(%address, %error, "the Daemon cannot listen at `daemon.address`");
+        ExitCode::FAILURE
+    })?;
+    Ok((signalled, listener, endpoint))
+}
+
+fn read_setup_completed_at(
+    is_exposed: bool,
+    files: &DaemonFiles,
+) -> Result<Option<std::time::SystemTime>, ExitCode> {
+    if !is_exposed {
+        return Ok(None);
+    }
+    setup::read_marker(&files.setup_file()).map_err(|error| {
+        tracing::error!(%error, "the Exposed Daemon's setup marker cannot be read");
+        ExitCode::FAILURE
+    })
+}
+
+fn exit_code_for(ended: &Result<Option<DaemonEnd>, ExitCode>) -> ExitCode {
     match ended {
         Ok(Some(DaemonEnd::ListenerFailed | DaemonEnd::Panicked)) => ExitCode::FAILURE,
         Ok(Some(_)) => ExitCode::SUCCESS,
@@ -274,7 +320,7 @@ pub(in crate::executable) fn run(
             tracing::warn!("the drain grace passed before the Daemon stopped: it exits now");
             ExitCode::FAILURE
         }
-        Err(exit) => exit,
+        Err(exit) => *exit,
     }
 }
 

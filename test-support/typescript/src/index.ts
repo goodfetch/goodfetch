@@ -68,7 +68,12 @@ export {
   type PlayedMessage,
   type PlayedScript,
 } from "./play-script.ts";
-export { protocolCounts, type ProtocolCounts } from "./protocol-counts.ts";
+export {
+  protocolCounts,
+  protocolCountsWithBytes,
+  type ProtocolByteCounts,
+  type ProtocolCounts,
+} from "./protocol-counts.ts";
 export { daemonOf, type DaemonDescription } from "./daemon.ts";
 export {
   readIntegrationImages,

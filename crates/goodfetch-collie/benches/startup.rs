@@ -1,6 +1,9 @@
 //! The startup of Collie's executable (ADRs 0071 and 0094), under gungraun's
 //! Callgrind: an Attached engine over stdio answering `hello` and exiting at
-//! the end of its input, and `goodfetch-collie --version`.
+//! the end of its input, `engine info` on the choice `engine: "auto"` makes
+//! (its Daemon probe counted), and `goodfetch-collie --version`. The probe,
+//! which reads the home's Daemon runtime file, is the one the Rust SDK's
+//! `EngineChoice::Auto` runs before it links its engine (ADR 0098).
 //!
 //! The Attached engine runs in gungraun's sandbox, on a Goodfetch home the
 //! benchmark's setup makes there. Its user configuration gives the engine one
@@ -69,9 +72,10 @@ fn pinned_home() {
         .expect("invariant: the sandbox takes a file");
 }
 
-#[binary_benchmark(
-    setup = pinned_home(),
-    config = BinaryBenchmarkConfig::default()
+/// Shared Callgrind options for engine-starting startup benchmarks.
+fn engine_bench_config() -> BinaryBenchmarkConfig {
+    let mut config = BinaryBenchmarkConfig::default();
+    config
         .sandbox(Sandbox::new(true))
         .tool(Callgrind::with_args([
             "--toggle-collect=_dl_start",
@@ -79,13 +83,33 @@ fn pinned_home() {
             "--toggle-collect=__libc_start_main*",
             "--toggle-collect=start_thread",
             "--toggle-collect=__nptl_deallocate_tsd",
-        ]))
+        ]));
+    config
+}
+
+#[binary_benchmark(
+    setup = pinned_home(),
+    config = engine_bench_config()
 )]
 fn attached_engine_answers_hello() -> gungraun::Command {
     gungraun::Command::new(env!("CARGO_BIN_EXE_goodfetch-collie"))
         .arg("attached-engine")
         .env(HOME_VARIABLE, HOME)
         .stdin(Stdin::from(Stdio::File(HELLO.into())))
+        .build()
+}
+
+// `engine info` without `--daemon` or `--attached` runs the `auto` Daemon
+// probe against the pinned home, finds no running Daemon, and runs on an
+// in-process Attached engine (ADR 0071; issue 1415).
+#[binary_benchmark(
+    setup = pinned_home(),
+    config = engine_bench_config()
+)]
+fn engine_info_on_auto() -> gungraun::Command {
+    gungraun::Command::new(env!("CARGO_BIN_EXE_goodfetch-collie"))
+        .args(["engine", "info", "--json"])
+        .env(HOME_VARIABLE, HOME)
         .build()
 }
 
@@ -98,7 +122,7 @@ fn version() -> gungraun::Command {
 
 binary_benchmark_group!(
     name = startup,
-    benchmarks = [attached_engine_answers_hello, version]
+    benchmarks = [attached_engine_answers_hello, engine_info_on_auto, version]
 );
 
 main!(binary_benchmark_groups = startup);

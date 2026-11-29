@@ -2,8 +2,8 @@
   "extends": "../../../tsconfig.base.json",
   "compilerOptions": {
     "noEmit": true,
-    "allowImportingTsExtensions": true,
     "skipLibCheck": false,
+    "allowImportingTsExtensions": true,
     "lib": ["es2024", "dom"],
     "types": ["node"]
   },

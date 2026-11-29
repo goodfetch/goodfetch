@@ -6,9 +6,14 @@
 //! stops its linked engine. The Scripted engine's Daemon plays the same
 //! cases, and a failed close, in `goodfetch-collie-client`'s tests.
 
-use goodfetch_collie::{Collie, ErrorCode, RunId, StartedAs};
+use goodfetch_collie::{
+    Collie, ConnectOptions, EngineChoice, EngineKind, ErrorCode, RunId, StartedAs,
+};
 use goodfetch_conformance::{ClientCaseRun, RustMode};
 use goodfetch_test_support::{TestEnv, browser_cache_in_home, case_logs, real_time_runtime};
+
+use crate::COLLIE;
+use crate::daemon::{StopsTheDaemon, json_of};
 
 use super::options;
 
@@ -161,6 +166,48 @@ fn a_connection_close_stops_its_run_and_its_linked_engine() {
             matches!(&finished, Err(error) if error.code() == ErrorCode::CLOSED),
             "{finished:?}"
         );
+        assert_eq!(resumed.started_as(), StartedAs::Resumed);
+    });
+}
+
+/// The `connection-close-stops-its-engine` case in `daemon` mode: closing a
+/// Connection only disconnects from the Daemon, which outlives the close and
+/// accepts a second Connection that resumes the stopped Run.
+/// Covers: story:11-19
+#[test]
+fn a_connection_close_only_disconnects_from_a_daemon() {
+    let _case = ClientCaseRun::start(
+        case_logs().as_deref(),
+        "connection-close-stops-its-engine",
+        RustMode::Daemon,
+    )
+    .unwrap();
+    let env = TestEnv::new();
+    let _daemon = StopsTheDaemon::of(&env, COLLIE);
+    json_of(COLLIE.as_ref(), &env, &["daemon", "start", "--json"]);
+    let nightly = RunId::parse("nightly").unwrap();
+    let daemon_options = || {
+        ConnectOptions::default()
+            .environment(env.env_os())
+            .engine(EngineChoice::Daemon)
+    };
+    real_time_runtime().block_on(async {
+        let collie = Collie::connect(daemon_options()).await.unwrap();
+        let run = collie.start().run_id(&nightly).await.unwrap();
+
+        collie.close().await.unwrap();
+        let finished = run.finish().await;
+        let again = Collie::connect(daemon_options()).await.unwrap();
+        let kind = again.engine().kind;
+        let resumed = again.start().run_id(&nightly).await.unwrap();
+        resumed.finish().await.unwrap();
+        again.close().await.unwrap();
+
+        assert!(
+            matches!(&finished, Err(error) if error.code() == ErrorCode::CLOSED),
+            "{finished:?}"
+        );
+        assert_eq!(kind, EngineKind::Daemon);
         assert_eq!(resumed.started_as(), StartedAs::Resumed);
     });
 }

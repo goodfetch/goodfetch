@@ -6,7 +6,7 @@
 // `Response`, whose body reads, decodes and fails as ADRs 0085, 0118 and 0119
 // say; Rust's `tests/it/sdk/page.rs` and Python's `test_page_attached.py` are
 // their twins.
-import { Collie } from "@goodfetch/collie";
+import { BlockedError, Collie } from "@goodfetch/collie";
 import {
   failure,
   goodfetchFailure,
@@ -430,6 +430,56 @@ describe("page.request through the page's Session on an Attached engine", () => 
             },
           }),
       );
+    },
+  );
+
+  test(
+    "raises BlockedError on a challenge page and a 429 with retryAfter without retiring the Session or Page",
+    { tags: ["story:8-63", "error:blocked", "operation:page.goto"] },
+    async ({ env, provingGround }) => {
+      const corpusBase = await taskStartUrl(provingGround, "access/5");
+      const interstitial = new URL("/corpus/interstitial", corpusBase).href;
+      const rateLimit = new URL("/corpus/rate-limit", corpusBase).href;
+      const article = new URL("/corpus/article", corpusBase).href;
+      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+      await using collie = await Collie.connect({ env });
+      const run = await collie.start();
+      const session = await run.newSession();
+      const page = await session.newPage();
+      const pagesBefore = await session.pages();
+      expect(pagesBefore).toHaveLength(1);
+
+      const challenge = await goodfetchFailure(page.goto(interstitial));
+      expect(challenge).toBeInstanceOf(BlockedError);
+      expect(challenge).toMatchObject({
+        code: "blocked",
+        url: interstitial,
+        retryAfter: null,
+        details: { cause: "challenge", status: 403, retry_after: null },
+      });
+      expect(page.session()).toBe(session);
+      expect(await session.pages()).toEqual(pagesBefore);
+
+      const before = Date.now();
+      const limited = await goodfetchFailure(page.goto(rateLimit));
+      expect(limited).toBeInstanceOf(BlockedError);
+      expect(limited).toMatchObject({
+        code: "blocked",
+        url: rateLimit,
+        details: { cause: "rate_limit", status: 429 },
+      });
+      if (!(limited instanceof BlockedError) || limited.retryAfter === null) {
+        throw new Error("expected BlockedError with retryAfter on /corpus/rate-limit");
+      }
+      const waitMs = limited.retryAfter.getTime() - before;
+      expect(waitMs).toBeGreaterThanOrEqual(110_000);
+      expect(waitMs).toBeLessThanOrEqual(150_000);
+      expect(page.session()).toBe(session);
+      expect(await session.pages()).toEqual(pagesBefore);
+
+      const recovered = await page.goto(article);
+      expect(recovered?.status()).toBe(200);
+      expect(await session.pages()).toEqual(pagesBefore);
     },
   );
 });

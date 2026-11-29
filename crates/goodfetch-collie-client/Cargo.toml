@@ -45,11 +45,14 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "
 tokio-util = { workspace = true, features = ["rt", "time"] }
 # The handshake and framing of an Exposed Daemon's WebSocket, as in the
 # engine (ADR 0049).
+rustls = { workspace = true, features = ["ring", "std", "tls12"] }
+tokio-rustls = { workspace = true, features = ["ring"] }
 tokio-tungstenite.workspace = true
 tracing.workspace = true
 # The callsites an engine's `$/log` events are re-emitted through, under
 # targets known only when they arrive (ADR 0078).
 tracing-core.workspace = true
+webpki-roots.workspace = true
 goodfetch-workspace-hack.workspace = true
 
 [target.'cfg(unix)'.dependencies]

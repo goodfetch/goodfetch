@@ -640,15 +640,9 @@ fn collie_plugin_test_refuses_foxhound_only_plugin_kinds(
 ///
 /// Covers: story:7-214, story:7-215
 #[cfg(unix)]
-#[test]
-fn bridge_sink_end_to_end_run_admits_audits_charges_and_reports() {
+fn install_fake_podman(env: &TestEnv) -> String {
     use std::os::unix::fs::PermissionsExt as _;
 
-    const BRIDGE_IMAGE: &str = "airbyte/destination-test@sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
-    const BRIDGE_SECRET: &str = "bridge-e2e-canary-secret-99";
-
-    let env = TestEnv::new();
-    let proving_ground = ProvingGround::start(&env, SEED + 7).unwrap();
     let shim_dir = env.folder().join("bin");
     fs::create_dir_all(&shim_dir).unwrap();
     let fake_podman = shim_dir.join("podman");
@@ -683,11 +677,66 @@ exit 3
     )
     .unwrap();
     fs::set_permissions(&fake_podman, fs::Permissions::from_mode(0o755)).unwrap();
-
-    let path_env = match std::env::var_os("PATH") {
+    match std::env::var_os("PATH") {
         Some(existing) => format!("{}:{}", shim_dir.display(), existing.to_string_lossy()),
         None => shim_dir.display().to_string(),
-    };
+    }
+}
+
+#[cfg(unix)]
+fn assert_bridge_sink_report_and_audit(env: &TestEnv, report: &Value, secret: &str) {
+    let plugins = report["plugins"].as_array().cloned().unwrap_or_default();
+    let bridge_entry = plugins
+        .iter()
+        .find(|entry| entry["name"] == json!("warehouse"))
+        .unwrap_or_else(|| panic!("expected warehouse in RunReport::plugins: {plugins:?}"));
+    assert_eq!(bridge_entry["form"], json!("bridge_sink"), "{bridge_entry}");
+    assert_eq!(
+        bridge_entry["confinement"],
+        json!("container"),
+        "{bridge_entry}"
+    );
+    assert_eq!(
+        bridge_entry["network_level"],
+        json!("direct"),
+        "{bridge_entry}"
+    );
+
+    let audit = audit_entries(env);
+    let released: Vec<&Value> = audit
+        .iter()
+        .filter(|entry| entry["kind"] == json!("plugin_secret_value_released"))
+        .collect();
+    assert!(
+        !released.is_empty(),
+        "expected plugin_secret_value_released in Audit log: {audit:?}"
+    );
+    assert!(
+        !format!("{audit:?}").contains(secret),
+        "Bridge Sink secret must never appear in Audit log"
+    );
+
+    let usage = &report["usage"];
+    let plugin_units = usage["plugin_units"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| item["plugin"] == json!("warehouse") && item["unit"] == json!("container_ms"));
+    assert!(
+        plugin_units.is_some(),
+        "expected plugin_units container_ms for warehouse in Run usage: {usage:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bridge_sink_end_to_end_run_admits_audits_charges_and_reports() {
+    const BRIDGE_IMAGE: &str = "airbyte/destination-test@sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+    const BRIDGE_SECRET: &str = "bridge-e2e-canary-secret-99";
+
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED + 7).unwrap();
+    let path_env = install_fake_podman(&env);
     let secret_json = format!(r#"{{"token":"{BRIDGE_SECRET}"}}"#);
     let page_url = format!(
         "http://1.catalog.test:{}/{MARKDOWN_TASK}",
@@ -720,19 +769,18 @@ exit 3
         }),
     );
 
-    let mut unapproved_engine = goodfetch_test_client::Attached::start(
-        env.process_command(FOXHOUND)
-            .env("PATH", &path_env)
-            .env("BRIDGE_E2E_CFG", &secret_json),
-    )
-    .unwrap();
-    let _ = unapproved_engine.hello("foxhound");
+    let mut unapproved_engine = crate::attached_with(&env, None, |cmd| {
+        cmd.env("PATH", &path_env)
+            .env("BRIDGE_E2E_CFG", &secret_json);
+    });
     let refused = unapproved_engine.call(
+        "probe-unapproved",
         "sink.probe",
-        json!({
+        &json!({
             "sink": "warehouse",
             "settings": sink_settings,
         }),
+        &mut |_| None,
     );
     assert_eq!(
         refused["error"]["data"]["code"],
@@ -761,13 +809,10 @@ exit 3
     )
     .unwrap();
 
-    let mut engine = goodfetch_test_client::Attached::start(
-        env.process_command(FOXHOUND)
-            .env("PATH", &path_env)
-            .env("BRIDGE_E2E_CFG", &secret_json),
-    )
-    .unwrap();
-    let _ = engine.hello("foxhound");
+    let mut engine = crate::attached_with(&env, None, |cmd| {
+        cmd.env("PATH", &path_env)
+            .env("BRIDGE_E2E_CFG", &secret_json);
+    });
 
     let run_id = "bridge-sink-e2e-run";
     let finished = crawl_declaring(
@@ -784,48 +829,5 @@ exit 3
         "crawl with approved Bridge Sink must finish cleanly: {finished}"
     );
 
-    let report = &finished["result"];
-    let plugins = report["plugins"].as_array().cloned().unwrap_or_default();
-    let bridge_entry = plugins
-        .iter()
-        .find(|entry| entry["name"] == json!("warehouse"))
-        .unwrap_or_else(|| panic!("expected warehouse in RunReport::plugins: {plugins:?}"));
-    assert_eq!(bridge_entry["form"], json!("bridge_sink"), "{bridge_entry}");
-    assert_eq!(
-        bridge_entry["confinement"],
-        json!("container"),
-        "{bridge_entry}"
-    );
-    assert_eq!(
-        bridge_entry["network_level"],
-        json!("direct"),
-        "{bridge_entry}"
-    );
-
-    // Audit log recorded `plugin_secret_value_released` without leaking the secret.
-    let audit = audit_entries(&env);
-    let released: Vec<&Value> = audit
-        .iter()
-        .filter(|entry| entry["kind"] == json!("plugin_secret_value_released"))
-        .collect();
-    assert!(
-        !released.is_empty(),
-        "expected plugin_secret_value_released in Audit log: {audit:?}"
-    );
-    assert!(
-        !format!("{audit:?}").contains(BRIDGE_SECRET),
-        "Bridge Sink secret must never appear in Audit log"
-    );
-
-    // Run usage recorded `plugin_units` container time.
-    let usage = &report["usage"];
-    let plugin_units = usage
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|item| item["kind"] == json!("plugin_units"));
-    assert!(
-        plugin_units.is_some(),
-        "expected plugin_units container time in Run usage: {usage:?}"
-    );
+    assert_bridge_sink_report_and_audit(&env, &finished["result"], BRIDGE_SECRET);
 }

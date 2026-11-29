@@ -2,6 +2,9 @@
 //! rootless container at `direct` network level (ADRs 0026, 0033 and 0127;
 //! spec #597, issue 1134).
 //!
+//! Size: cohesive Bridge Sink admission, secret release, container execution,
+//! and Airbyte/Singer `Sink` implementation sharing one private protocol flow.
+//!
 //! Each Bridge Sink:
 //! 1. Requires a digest-pinned image reference (`<image>@sha256:<64 hex>`)
 //!    named in Operator policy (`plugins.<name>` with `allow: true`, digest pin
@@ -448,10 +451,6 @@ fn create_private_dir(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt as _;
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "Bridge Sink creates a private 0700 directory atomically on a blocking thread"
-        )]
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(dir)

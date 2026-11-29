@@ -275,16 +275,7 @@ pub(crate) fn chosen_sdk_handler_key(
         if let Some(kind) = kinds.iter().find(|kind| kind.name == kind_name)
             && let Some(setting) = kind.chosen_by
         {
-            if !matches!(setting.kind, goodfetch_protocol::catalog::ValueKind::Map(_)) {
-                let effective = lookup_dotted(run_settings, setting.name)
-                    .or_else(|| lookup_dotted(connection_settings, setting.name))
-                    .or_else(|| registered.get(setting.name));
-                if let Some(name) = effective.and_then(Value::as_str)
-                    && names.contains(name)
-                {
-                    return Some(setting.name.to_owned());
-                }
-            } else {
+            if matches!(setting.kind, goodfetch_protocol::catalog::ValueKind::Map(_)) {
                 for map in [run_settings, connection_settings] {
                     if let Some(Value::Object(entries)) = lookup_dotted(map, setting.name) {
                         for (entry_name, entry) in entries {
@@ -302,6 +293,15 @@ pub(crate) fn chosen_sdk_handler_key(
                             }
                         }
                     }
+                }
+            } else {
+                let effective = lookup_dotted(run_settings, setting.name)
+                    .or_else(|| lookup_dotted(connection_settings, setting.name))
+                    .or_else(|| registered.get(setting.name));
+                if let Some(name) = effective.and_then(Value::as_str)
+                    && names.contains(name)
+                {
+                    return Some(setting.name.to_owned());
                 }
             }
         }

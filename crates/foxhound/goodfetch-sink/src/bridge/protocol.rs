@@ -14,11 +14,11 @@ use serde_json::{Map, Value, json};
 use crate::contract::Batch;
 
 /// Field carrying ADR 0008's delivery ID inside each Airbyte/Singer record.
-pub const DELIVERY_ID_FIELD: &str = "_goodfetch_delivery_id";
+pub(crate) const DELIVERY_ID_FIELD: &str = "_goodfetch_delivery_id";
 /// Field carrying ADR 0008's run epoch inside each Airbyte/Singer record.
-pub const RUN_EPOCH_FIELD: &str = "_goodfetch_run_epoch";
+pub(crate) const RUN_EPOCH_FIELD: &str = "_goodfetch_run_epoch";
 /// Field carrying the Dataset record number inside each Airbyte/Singer record.
-pub const RECORD_NUMBER_FIELD: &str = "_goodfetch_record_number";
+pub(crate) const RECORD_NUMBER_FIELD: &str = "_goodfetch_record_number";
 
 /// Which Bridge Sink wire protocol the container speaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,7 +32,11 @@ pub enum BridgeProtocol {
 /// Builds an Airbyte `ConfiguredAirbyteCatalog` JSON document for one batch's
 /// Dataset stream, declaring [`DELIVERY_ID_FIELD`] as primary key (ADR 0026).
 #[must_use]
-pub fn airbyte_catalog(dataset: &str, mode: WriteMode, key_fields: Option<&[String]>) -> Value {
+pub(crate) fn airbyte_catalog(
+    dataset: &str,
+    mode: WriteMode,
+    key_fields: Option<&[String]>,
+) -> Value {
     let destination_sync_mode = match mode {
         WriteMode::Append | WriteMode::History => "append",
         WriteMode::Upsert | WriteMode::InsertOnly => "append_dedup",
@@ -66,7 +70,7 @@ pub fn airbyte_catalog(dataset: &str, mode: WriteMode, key_fields: Option<&[Stri
 /// Encodes `batch` into Airbyte destination JSONL lines (`RECORD` messages
 /// followed by one `STATE` message carrying the delivery ID and run epoch).
 #[must_use]
-pub fn encode_airbyte_batch(batch: &Batch) -> String {
+pub(crate) fn encode_airbyte_batch(batch: &Batch) -> String {
     let mut out = String::new();
     for record in &batch.records {
         let emitted_at = millis_from_rfc3339(&record.committed_at);
@@ -110,7 +114,7 @@ pub fn encode_airbyte_batch(batch: &Batch) -> String {
 /// Encodes `batch` into Singer target JSONL lines (`SCHEMA`, `RECORD`s, then
 /// `STATE` carrying the delivery ID and run epoch).
 #[must_use]
-pub fn encode_singer_batch(batch: &Batch, key_fields: Option<&[String]>) -> String {
+pub(crate) fn encode_singer_batch(batch: &Batch, key_fields: Option<&[String]>) -> String {
     let mut out = String::new();
     let mut key_properties = vec![DELIVERY_ID_FIELD.to_owned()];
     if let Some(fields) = key_fields {
@@ -166,7 +170,7 @@ pub fn encode_singer_batch(batch: &Batch, key_fields: Option<&[String]>) -> Stri
 
 /// Encodes a probe-only Singer `STATE` handshake carrying the run epoch.
 #[must_use]
-pub fn encode_singer_probe(run_id: &str, run_epoch: u64) -> String {
+pub(crate) fn encode_singer_probe(run_id: &str, run_epoch: u64) -> String {
     let state = json!({
         "type": "STATE",
         "value": {
@@ -180,7 +184,7 @@ pub fn encode_singer_probe(run_id: &str, run_epoch: u64) -> String {
 
 /// Outcome parsed from an Airbyte `check` stdout stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AirbyteCheckOutcome {
+pub(crate) enum AirbyteCheckOutcome {
     /// `CONNECTION_STATUS` reported `SUCCEEDED`.
     Succeeded,
     /// `CONNECTION_STATUS` reported `FAILED` with a message.
@@ -191,7 +195,7 @@ pub enum AirbyteCheckOutcome {
 
 /// Parses stdout lines of an Airbyte `check` invocation.
 #[must_use]
-pub fn parse_airbyte_check(stdout: &str) -> AirbyteCheckOutcome {
+pub(crate) fn parse_airbyte_check(stdout: &str) -> AirbyteCheckOutcome {
     for line in stdout.lines().filter(|line| !line.trim().is_empty()) {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -221,7 +225,7 @@ pub fn parse_airbyte_check(stdout: &str) -> AirbyteCheckOutcome {
 
 /// Outcome parsed from an Airbyte `write` stdout stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AirbyteWriteOutcome {
+pub(crate) enum AirbyteWriteOutcome {
     /// A `STATE` message confirmed the batch was flushed.
     StateConfirmed,
     /// A `TRACE` `ERROR` message reported a connector failure.
@@ -232,7 +236,7 @@ pub enum AirbyteWriteOutcome {
 
 /// Parses stdout lines of an Airbyte `write` invocation.
 #[must_use]
-pub fn parse_airbyte_write(stdout: &str) -> AirbyteWriteOutcome {
+pub(crate) fn parse_airbyte_write(stdout: &str) -> AirbyteWriteOutcome {
     let mut confirmed = false;
     for line in stdout.lines().filter(|line| !line.trim().is_empty()) {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
@@ -262,7 +266,7 @@ pub fn parse_airbyte_write(stdout: &str) -> AirbyteWriteOutcome {
 
 /// Whether Singer target stdout emitted a JSON state line confirming flush.
 #[must_use]
-pub fn singer_state_confirmed(stdout: &str, expected_delivery_id: Option<&str>) -> bool {
+pub(crate) fn singer_state_confirmed(stdout: &str, expected_delivery_id: Option<&str>) -> bool {
     stdout
         .lines()
         .filter(|line| !line.trim().is_empty())

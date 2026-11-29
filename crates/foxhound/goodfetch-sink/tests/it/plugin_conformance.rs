@@ -97,6 +97,138 @@ fn sink_manifest() -> PluginManifest {
     .unwrap()
 }
 
+fn handle_plugin_request(msg: &Value, state: &Mutex<PluginDestinationState>) -> Option<Value> {
+    let id = msg["id"].clone();
+    let reply = match msg["method"].as_str() {
+        Some("hello") => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocol_version": "0.1",
+                "name": SINK,
+                "version": "1.0.0",
+                "kinds": [{ "kind": "sink", "capabilities": ["deliver"] }],
+                "network_level": "none",
+            }
+        }),
+        Some("sink.probe") => {
+            let params: SinkPluginProbeParams =
+                serde_json::from_value(msg["params"].clone()).unwrap();
+            let delivered = state.lock().unwrap().watermarks(params.run_epoch);
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "guarantee_class": "fenced",
+                    "delivered": delivered,
+                }
+            })
+        }
+        Some("sink.deliver") => handle_plugin_deliver(&id, &msg["params"], state),
+        Some("sink.finish") => handle_plugin_finish(&id, &msg["params"], state),
+        _ => return None,
+    };
+    Some(reply)
+}
+
+fn handle_plugin_deliver(
+    id: &Value,
+    raw_params: &Value,
+    state: &Mutex<PluginDestinationState>,
+) -> Value {
+    let params: SinkPluginDeliverParams = serde_json::from_value(raw_params.clone()).unwrap();
+    let mut store = state.lock().unwrap();
+    if params.run_epoch < store.highest_epoch {
+        return json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "delivered": false,
+                "superseded_run_epoch": store.highest_epoch,
+                "rejected": [],
+            }
+        });
+    }
+    if params.run_epoch > store.highest_epoch {
+        store.highest_epoch = params.run_epoch;
+        store.rows.clear();
+    }
+    let mut rejected = Vec::new();
+    let mut accepted = Vec::new();
+    for rec in params.records {
+        let is_bad = store
+            .reject_item
+            .as_deref()
+            .is_some_and(|bad| rec.value.get("item").and_then(Value::as_str) == Some(bad));
+        if is_bad {
+            rejected.push(json!({
+                "delivery_id": rec.delivery_id,
+                "number": rec.number,
+                "reason": "destination rejected record",
+            }));
+        } else {
+            accepted.push(rec);
+        }
+    }
+    if rejected.is_empty() {
+        for rec in accepted {
+            store
+                .rows
+                .entry((params.dataset.clone(), rec.number))
+                .or_insert(StoredRow {
+                    delivery_id: rec.delivery_id,
+                    dataset: params.dataset.clone(),
+                    number: rec.number,
+                    run_epoch: params.run_epoch,
+                    value: rec.value,
+                });
+        }
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "delivered": true,
+                "rejected": [],
+            }
+        })
+    } else {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "delivered": false,
+                "rejected": rejected,
+            }
+        })
+    }
+}
+
+fn handle_plugin_finish(
+    id: &Value,
+    raw_params: &Value,
+    state: &Mutex<PluginDestinationState>,
+) -> Value {
+    let params: SinkPluginFinishParams = serde_json::from_value(raw_params.clone()).unwrap();
+    let mut store = state.lock().unwrap();
+    if params.run_epoch < store.highest_epoch {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "delivered": false,
+                "superseded_run_epoch": store.highest_epoch,
+            }
+        })
+    } else {
+        store.finished_epochs.push(params.run_epoch);
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": { "delivered": true }
+        })
+    }
+}
+
 /// Starts a process-protocol `PluginSink` backed by `state`, speaking the full
 /// JSON-RPC stdio wire protocol (`hello`, `sink.probe`, `sink.deliver`,
 /// `sink.finish`).
@@ -125,123 +257,8 @@ fn start_plugin_sink(
             let Ok(msg) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            let id = msg["id"].clone();
-            let reply = match msg["method"].as_str() {
-                Some("hello") => json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "protocol_version": "0.1",
-                        "name": SINK,
-                        "version": "1.0.0",
-                        "kinds": [{ "kind": "sink", "capabilities": ["deliver"] }],
-                        "network_level": "none",
-                    }
-                }),
-                Some("sink.probe") => {
-                    let params: SinkPluginProbeParams =
-                        serde_json::from_value(msg["params"].clone()).unwrap();
-                    let delivered = state.lock().unwrap().watermarks(params.run_epoch);
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "guarantee_class": "fenced",
-                            "delivered": delivered,
-                        }
-                    })
-                }
-                Some("sink.deliver") => {
-                    let params: SinkPluginDeliverParams =
-                        serde_json::from_value(msg["params"].clone()).unwrap();
-                    let mut store = state.lock().unwrap();
-                    if params.run_epoch < store.highest_epoch {
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "delivered": false,
-                                "superseded_run_epoch": store.highest_epoch,
-                                "rejected": [],
-                            }
-                        })
-                    } else {
-                        if params.run_epoch > store.highest_epoch {
-                            store.highest_epoch = params.run_epoch;
-                            store.rows.clear();
-                        }
-                        let mut rejected = Vec::new();
-                        let mut accepted = Vec::new();
-                        for rec in params.records {
-                            let is_bad = store.reject_item.as_deref().is_some_and(|bad| {
-                                rec.value.get("item").and_then(Value::as_str) == Some(bad)
-                            });
-                            if is_bad {
-                                rejected.push(json!({
-                                    "delivery_id": rec.delivery_id,
-                                    "number": rec.number,
-                                    "reason": "destination rejected record",
-                                }));
-                            } else {
-                                accepted.push(rec);
-                            }
-                        }
-                        if rejected.is_empty() {
-                            for rec in accepted {
-                                store
-                                    .rows
-                                    .entry((params.dataset.clone(), rec.number))
-                                    .or_insert(StoredRow {
-                                        delivery_id: rec.delivery_id,
-                                        dataset: params.dataset.clone(),
-                                        number: rec.number,
-                                        run_epoch: params.run_epoch,
-                                        value: rec.value,
-                                    });
-                            }
-                            json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": {
-                                    "delivered": true,
-                                    "rejected": [],
-                                }
-                            })
-                        } else {
-                            json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": {
-                                    "delivered": false,
-                                    "rejected": rejected,
-                                }
-                            })
-                        }
-                    }
-                }
-                Some("sink.finish") => {
-                    let params: SinkPluginFinishParams =
-                        serde_json::from_value(msg["params"].clone()).unwrap();
-                    let mut store = state.lock().unwrap();
-                    if params.run_epoch < store.highest_epoch {
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "delivered": false,
-                                "superseded_run_epoch": store.highest_epoch,
-                            }
-                        })
-                    } else {
-                        store.finished_epochs.push(params.run_epoch);
-                        json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": { "delivered": true }
-                        })
-                    }
-                }
-                _ => continue,
+            let Some(reply) = handle_plugin_request(&msg, &state) else {
+                continue;
             };
             let mut line = serde_json::to_string(&reply).unwrap();
             line.push('\n');
@@ -296,14 +313,15 @@ async fn plugin_sink_conformance_ordered_multi_dataset_and_finish() {
     assert_eq!(class, Some(GuaranteeClass::Fenced));
     assert_eq!(finish_status, Status::Complete);
 
-    let store = state.lock().unwrap();
-    let expected: Vec<(String, u64)> = (1..=7)
-        .map(|n| ("products".to_owned(), n))
-        .chain((1..=4).map(|n| ("reviews".to_owned(), n)))
-        .collect();
-    assert_eq!(store.numbers(), expected);
-    assert_eq!(store.finished_epochs, vec![1]);
-    drop(store);
+    {
+        let store = state.lock().unwrap();
+        let expected: Vec<(String, u64)> = (1..=7)
+            .map(|n| ("products".to_owned(), n))
+            .chain((1..=4).map(|n| ("reviews".to_owned(), n)))
+            .collect();
+        assert_eq!(store.numbers(), expected);
+        assert_eq!(store.finished_epochs, vec![1]);
+    }
     owner.stop().await;
 }
 
@@ -351,21 +369,22 @@ async fn plugin_sink_conformance_kill_retry_and_resume_across_epochs(
     );
     assert_eq!(resumed_status, Status::Complete);
 
-    let store = state.lock().unwrap();
-    let expected: Vec<(String, u64)> = (1..=8)
-        .map(|n| ("products".to_owned(), n))
-        .chain((1..=5).map(|n| ("reviews".to_owned(), n)))
-        .collect();
-    assert_eq!(store.numbers(), expected);
-    assert!(
-        store
-            .rows
-            .values()
-            .all(|row| row.run_epoch == restart_epoch),
-        "{:?}",
-        store.rows
-    );
-    drop(store);
+    {
+        let store = state.lock().unwrap();
+        let expected: Vec<(String, u64)> = (1..=8)
+            .map(|n| ("products".to_owned(), n))
+            .chain((1..=5).map(|n| ("reviews".to_owned(), n)))
+            .collect();
+        assert_eq!(store.numbers(), expected);
+        assert!(
+            store
+                .rows
+                .values()
+                .all(|row| row.run_epoch == restart_epoch),
+            "{:?}",
+            store.rows
+        );
+    }
     owner.stop().await;
 }
 
@@ -407,17 +426,18 @@ async fn plugin_sink_conformance_zombie_suppression(#[case] zombie_count: u32) {
     assert_eq!(c1, Status::Complete);
     assert_eq!(z2, Status::Superseded { run_epoch: 2 });
 
-    let store = state.lock().unwrap();
-    let actual: Vec<(u64, u64, Value)> = store
-        .rows
-        .values()
-        .map(|row| (row.number, row.run_epoch, row.value.clone()))
-        .collect();
-    let expected: Vec<(u64, u64, Value)> = (1..=6)
-        .map(|n| (n, 2, json!({ "item": format!("current-{n}") })))
-        .collect();
-    assert_eq!(actual, expected);
-    drop(store);
+    {
+        let store = state.lock().unwrap();
+        let actual: Vec<(u64, u64, Value)> = store
+            .rows
+            .values()
+            .map(|row| (row.number, row.run_epoch, row.value.clone()))
+            .collect();
+        let expected: Vec<(u64, u64, Value)> = (1..=6)
+            .map(|n| (n, 2, json!({ "item": format!("current-{n}") })))
+            .collect();
+        assert_eq!(actual, expected);
+    }
     owner.stop().await;
 }
 
@@ -440,6 +460,11 @@ async fn plugin_sink_conformance_rejections_land_in_dead_letters() {
         .blocking(move || {
             let mut delivering = driver(sink, 1, &["products"]).with_batch_records(1);
             let status = delivering.deliver(&records).unwrap();
+            dead_letters::ensure_table(&records).unwrap();
+            let masks = goodfetch_engine::mask::Masks::new();
+            for entry in &delivering.drain_side_effects().dead_letters {
+                dead_letters::record(&records, entry, &masks).unwrap();
+            }
             let dead = dead_letters::list(&records, SINK).unwrap();
             (status, dead)
         })
@@ -449,11 +474,12 @@ async fn plugin_sink_conformance_rejections_land_in_dead_letters() {
     assert_eq!(dead.len(), 1, "{dead:?}");
     assert_eq!(dead[0].number, 2);
 
-    let store = state.lock().unwrap();
-    assert_eq!(
-        store.numbers(),
-        vec![("products".to_owned(), 1), ("products".to_owned(), 3)]
-    );
-    drop(store);
+    {
+        let store = state.lock().unwrap();
+        assert_eq!(
+            store.numbers(),
+            vec![("products".to_owned(), 1), ("products".to_owned(), 3)]
+        );
+    }
     owner.stop().await;
 }

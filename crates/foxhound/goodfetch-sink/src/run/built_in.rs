@@ -1,6 +1,9 @@
 //! Built-in Sink destinations opened by a Run or on-demand Sink operation
 //! (`sqlite`, `webhook`, `s3`, `gcs`, `azure_blob`, `postgres`, `supabase`,
 //! `mysql`, `duckdb`, `smtp`, `sftp` and `ftp`, ADRs 0026 and 0103).
+//!
+//! Size: single destination-opener dispatch table mapping each built-in,
+//! plugin, and Bridge Sink kind to its secret-resolution and open routine.
 
 use std::path::PathBuf;
 use std::sync::Arc;

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import traceback
-from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any, TypeVar
 
 import anyio.to_thread
@@ -43,6 +42,8 @@ from goodfetch_foxhound.handlers import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Mapping
+
     from goodfetch_collie_client._rpc import ServedRequest
 
 _TFetch = TypeVar("_TFetch")

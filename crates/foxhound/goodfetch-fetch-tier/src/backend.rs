@@ -1830,29 +1830,29 @@ mod tests {
     ///
     /// Covers: story:7-205, story:7-207
     #[rstest]
-    #[case::plain("http://proxy.test:8080", None, super::BackendProxy::Plain("http://proxy.test:8080/".to_owned()))]
-    #[case::route_credentials("http://proxy.test:8080", Some(("alice", "secret")), super::BackendProxy::Credentialed)]
+    #[case::plain("http://proxy.test:8080", None, crate::proxied::BackendProxy::Plain("http://proxy.test:8080/".to_owned()))]
+    #[case::route_credentials("http://proxy.test:8080", Some(("alice", "secret")), crate::proxied::BackendProxy::Credentialed)]
     #[case::url_userinfo(
         "http://alice:secret@proxy.test:8080",
         None,
-        super::BackendProxy::Credentialed
+        crate::proxied::BackendProxy::Credentialed
     )]
     #[case::url_user_only(
         "http://alice@proxy.test:8080",
         None,
-        super::BackendProxy::Credentialed
+        crate::proxied::BackendProxy::Credentialed
     )]
     fn backend_proxy_classifies_plain_vs_credentialed_routes(
         #[case] url: &str,
         #[case] credentials: Option<(&str, &str)>,
-        #[case] expected: super::BackendProxy,
+        #[case] expected: crate::proxied::BackendProxy,
     ) {
         let route = goodfetch_page::ProxyRoute {
             url: url.to_owned(),
             credentials: credentials
                 .map(|(user, pass)| (user.to_owned(), secrecy::SecretString::from(pass))),
         };
-        assert_eq!(super::BackendProxy::from_route(&route), expected);
+        assert_eq!(crate::proxied::BackendProxy::from_route(&route), expected);
     }
 
     /// Logged-in (`session.source`) and `session.http_credentials` Sessions are
@@ -1873,7 +1873,7 @@ mod tests {
         let mut source_map = Map::new();
         source_map.insert(
             "session".to_owned(),
-            json!({ "source": { "kind": "saved", "name": "member" } }),
+            json!({ "source": { "kind": "saved_identity", "name": "member" } }),
         );
         let source_values =
             Values::read(SettingsLayer::Run, &source_map, Product::Foxhound).unwrap();
@@ -1894,7 +1894,7 @@ mod tests {
             "session".to_owned(),
             json!({
                 "http_credentials": [{
-                    "origin": "https://private.test",
+                    "domains": ["private.test"],
                     "username": "alice",
                     "password": "env:TEST_PASS"
                 }]

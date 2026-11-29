@@ -4,7 +4,7 @@
 // issue 1140).
 //
 // Covers: story:7-209, story:7-216
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   Crawl,
@@ -188,8 +188,13 @@ test(
         expect(first?.key).toBeUndefined();
 
         const home = run.env["GOODFETCH_HOME"] ?? "";
-        const tracePath = join(home, "runs", report?.runId ?? "", "trace", "plugin-calls.jsonl");
-        const finishCalls = readFileSync(tracePath, "utf8")
+        const tracePath = readdirSync(home)
+          .map((major) =>
+            join(home, major, "runs", report?.runId ?? "", "trace", "plugin-calls.jsonl"),
+          )
+          .find((candidate) => existsSync(candidate));
+        expect(tracePath).toBeDefined();
+        const finishCalls = readFileSync(tracePath ?? "", "utf8")
           .split("\n")
           .filter((line) => line.trim().length > 0)
           .map((line): unknown => JSON.parse(line))
@@ -202,7 +207,7 @@ test(
           );
         expect(finishCalls.length).toBeGreaterThanOrEqual(1);
         for (const call of finishCalls) {
-          expect(call["failed"]).toBeUndefined();
+          expect(call["failed"] ?? null).toBeNull();
         }
 
         const skus = [...deduped.values()]

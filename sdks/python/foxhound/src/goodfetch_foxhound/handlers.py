@@ -74,7 +74,8 @@ class SinkDelivery:
     dataset: str
     """The Dataset's name."""
     write_mode: WriteMode
-    """The Sink's write mode (`append`, `upsert`, `insert_only`, `replace` or `history`)."""
+    """The Sink's write mode (`append`, `upsert`, `insert_only`, `replace` or
+    `history`)."""
     key: Sequence[str] | None
     """The Sink's key field names under a keyed write mode, when configured."""
     records: Sequence[SinkPluginRecord]

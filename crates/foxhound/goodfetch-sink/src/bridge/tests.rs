@@ -517,10 +517,10 @@ fn airbyte_and_singer_protocol_framing_carries_delivery_id_and_run_epoch() {
 fn bridge_sink_protocol_error_redacts_secrets_and_unrecognized_arg_is_container_exit() {
     let masks = Masks::new();
     let run_mask = masks.for_run(Redaction::On);
-    run_mask.register(
+    run_mask.join(
         "bridge_secret",
         &SecretString::from(CANARY_PASSWORD),
-        Reach::Global,
+        Reach::Value,
     );
     let err = super::BridgeSinkError::Protocol(PartyText::new(
         format!("destination failed with password={CANARY_PASSWORD}"),

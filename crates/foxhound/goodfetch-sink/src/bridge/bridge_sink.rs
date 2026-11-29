@@ -34,8 +34,8 @@ fn probe_alpine_image(runtime: &ContainerRuntime) -> ImageRef {
         )),
     ] {
         let pin: toml::Table = toml::from_str(image_toml).expect("valid image.toml");
-        let repo = pin["repository"].as_str().unwrap();
-        let digest = pin["digest"].as_str().unwrap();
+        let repo = pin["repository"].as_str().expect("image.toml repository");
+        let digest = pin["digest"].as_str().expect("image.toml digest");
         let candidate = format!("{repo}@{digest}");
         if Command::new(&runtime.program)
             .args(["image", "exists", &candidate])
@@ -84,7 +84,10 @@ async fn run_sh_probe(
     config_file: PathBuf,
     script: &str,
 ) -> (bool, String, String) {
-    let dir = config_file.parent().unwrap().to_path_buf();
+    let dir = config_file
+        .parent()
+        .expect("config file has parent dir")
+        .to_path_buf();
     let invocation = ContainerInvocation {
         image: image.as_str().to_owned(),
         mounts: vec![ReadOnlyMount {
@@ -115,9 +118,9 @@ async fn run_sh_probe(
         pipes.stdout.read_to_end(&mut stdout),
         pipes.stderr.read_to_end(&mut stderr),
     );
-    o.unwrap();
-    e.unwrap();
-    let ended = process.ended().await.unwrap();
+    o.expect("read probe stdout");
+    e.expect("read probe stderr");
+    let ended = process.ended().await.expect("probe process exit");
     let ok = matches!(ended, Ended::Exited(Some(0)));
     (
         ok,
@@ -128,8 +131,9 @@ async fn run_sh_probe(
 
 fn write_probe_config(dir: &Path) -> PathBuf {
     let path = dir.join("config.json");
-    std::fs::write(&path, r#"{"probe":"ok"}"#).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    std::fs::write(&path, r#"{"probe":"ok"}"#).expect("write probe config");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444))
+        .expect("chmod probe config");
     path
 }
 

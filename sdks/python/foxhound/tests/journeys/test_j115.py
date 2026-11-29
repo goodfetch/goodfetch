@@ -31,6 +31,17 @@ if TYPE_CHECKING:
     from goodfetch_foxhound.generated.models import CrawlRunReport
     from goodfetch_foxhound.generated.settings import CrawlSettings, SinksEntry
 
+
+def _read_plugin_calls(home: str, run_id: str) -> list[dict[str, Any]]:
+    trace_paths = list(Path(home).glob(f"*/runs/{run_id}/trace/plugin-calls.jsonl"))
+    assert len(trace_paths) == 1, trace_paths
+    return [
+        json.loads(line)
+        for line in trace_paths[0].read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
 HOST = "own-site.test"
 FETCH_NAME = "own-http"
 SINK_NAME = "own-sink"
@@ -196,18 +207,7 @@ async def test_j115(run: JourneyRun) -> None:
         assert attempts[0].write_mode == WriteMode.append
         assert attempts[0].key is None
 
-        trace_path = (
-            Path(run.env["GOODFETCH_HOME"])
-            / "runs"
-            / report.run_id
-            / "trace"
-            / "plugin-calls.jsonl"
-        )
-        finish_calls = [
-            json.loads(line)
-            for line in trace_path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+        finish_calls = _read_plugin_calls(run.env["GOODFETCH_HOME"], report.run_id.root)
         sink_finish = [c for c in finish_calls if c.get("method") == "sink.finish"]
         assert len(sink_finish) >= 1, finish_calls
         assert all(c.get("failed") is None for c in sink_finish), sink_finish

@@ -257,7 +257,7 @@ pub struct ContainerRuntime {
 
 /// One candidate runtime executable probed during detection.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RuntimeCandidate {
+pub(crate) struct RuntimeCandidate {
     /// Podman or Docker semantics.
     pub kind: RuntimeKind,
     /// Program name or path.
@@ -266,7 +266,7 @@ pub struct RuntimeCandidate {
 
 /// Default runtime detection order: Podman first, then Docker.
 #[must_use]
-pub fn default_candidates() -> Vec<RuntimeCandidate> {
+pub(crate) fn default_candidates() -> Vec<RuntimeCandidate> {
     vec![
         RuntimeCandidate {
             kind: RuntimeKind::Podman,
@@ -281,7 +281,7 @@ pub fn default_candidates() -> Vec<RuntimeCandidate> {
 
 /// Read-only bind mount requested for a Bridge Sink container.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReadOnlyMount {
+pub(crate) struct ReadOnlyMount {
     /// Host file path.
     pub source: PathBuf,
     /// Absolute path inside the container.
@@ -435,7 +435,7 @@ pub(crate) async fn detect_runtime(
 /// # Errors
 ///
 /// [`RuntimeFailure`] if the runtime executable cannot be started.
-pub fn start_container(
+pub(crate) fn start_container(
     runtime: &ContainerRuntime,
     invocation: &ContainerInvocation,
     folder: &Path,
@@ -455,7 +455,7 @@ pub fn start_container(
 ///
 /// [`RuntimeFailure::RootfulRuntime`] when the runtime runs as root on the
 /// host, or [`RuntimeFailure::Unrecognized`] when the JSON cannot be read.
-pub fn verify_rootless_info(
+pub(crate) fn verify_rootless_info(
     kind: RuntimeKind,
     host_os: HostOs,
     info_json: &str,
@@ -536,7 +536,7 @@ fn docker_is_desktop(value: &Value) -> bool {
 /// Translates an `io::Error` from spawning the container runtime executable
 /// into a typed [`RuntimeFailure`].
 #[must_use]
-pub fn translate_spawn_error(error: &io::Error, masks: &Masks) -> RuntimeFailure {
+pub(crate) fn translate_spawn_error(error: &io::Error, masks: &Masks) -> RuntimeFailure {
     let detail = PartyText::new(error.to_string(), masks.clone());
     match error.kind() {
         io::ErrorKind::NotFound => RuntimeFailure::RuntimeAbsent(detail),
@@ -550,7 +550,7 @@ pub fn translate_spawn_error(error: &io::Error, masks: &Masks) -> RuntimeFailure
 /// Translates a non-zero `<runtime> info` failure into a typed
 /// [`RuntimeFailure`].
 #[must_use]
-pub fn translate_info_error(kind: RuntimeKind, text: &str, masks: &Masks) -> RuntimeFailure {
+pub(crate) fn translate_info_error(kind: RuntimeKind, text: &str, masks: &Masks) -> RuntimeFailure {
     let lower = text.to_ascii_lowercase();
     let detail = PartyText::new(text.trim(), masks.clone());
     if matches_any(&lower, ROOTFUL_MARKERS) {
@@ -568,7 +568,7 @@ pub fn translate_info_error(kind: RuntimeKind, text: &str, masks: &Masks) -> Run
 /// Translates a non-zero `<runtime> run` exit into a typed [`RuntimeFailure`]
 /// (ADR 0127 translation point).
 #[must_use]
-pub fn translate_run_exit(
+pub(crate) fn translate_run_exit(
     kind: RuntimeKind,
     image: &str,
     status: ExitStatus,
@@ -581,7 +581,7 @@ pub fn translate_run_exit(
 /// Pure translation point over exit code and stderr text (tested directly by
 /// the ADR 0127 translation table).
 #[must_use]
-pub fn translate_run_exit_code(
+pub(crate) fn translate_run_exit_code(
     kind: RuntimeKind,
     image: &str,
     code: Option<i32>,

@@ -26,7 +26,7 @@ use goodfetch_foxhound::{
     LabelDeclaration, Seed, SinkSettings,
 };
 use goodfetch_protocol::foxhound::sink::SinkPluginDeliverParams;
-use goodfetch_protocol::home::{HomeLayout, RUN_TRACE_PLUGIN_CALLS};
+use goodfetch_protocol::home::RUN_TRACE_PLUGIN_CALLS;
 use goodfetch_protocol::plugin::net::NetFetchBody;
 use goodfetch_protocol::result_document::ResultDocument;
 use goodfetch_protocol::run::Lifecycle;
@@ -340,7 +340,7 @@ fn sdk_rust() {
                 )
             });
             let (run_id, urls, attempts, store) = step_out;
-            finished_run_id = Some(run_id);
+            finished_run_id = Some(run_id.to_string());
             fetched_urls = urls;
             delivery_attempts = attempts;
             deduped = store;
@@ -385,7 +385,8 @@ fn sdk_rust() {
             assert_eq!(delivery_attempts[0].dataset, "items");
 
             let run_id = finished_run_id.as_deref().expect("crawl returned run_id");
-            let trace_path = HomeLayout::of(env.home()).run_trace(run_id, RUN_TRACE_PLUGIN_CALLS);
+            let trace_path = goodfetch_test_client::HomeLayout::of(env.env().home())
+                .run_trace(run_id, RUN_TRACE_PLUGIN_CALLS);
             let trace_content = std::fs::read_to_string(&trace_path).unwrap_or_default();
             let finish_calls: Vec<Value> = trace_content
                 .lines()

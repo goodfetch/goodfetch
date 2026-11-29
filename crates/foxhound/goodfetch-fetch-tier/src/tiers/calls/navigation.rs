@@ -66,6 +66,20 @@ pub(super) enum Step {
 /// hop once the attempt's lease ended or a Challenge under `auto`, and the
 /// chain's `too_many_redirects`, `response_unavailable` and
 /// `response_truncated`.
+fn resolve_step(page: &ServedPage, step: Step) -> Option<(String, History)> {
+    let entry = |index: usize| {
+        page.history
+            .get(index)
+            .map(|url| (url.clone(), History::At(index)))
+    };
+    match step {
+        Step::To(url) => Some((url, History::Pushed)),
+        Step::Reload => entry(page.at),
+        Step::Back => page.at.checked_sub(1).and_then(entry),
+        Step::Forward => entry(page.at + 1),
+    }
+}
+
 pub(super) async fn navigate(
     tiers: &FetchTiers,
     page_id: &PageId,
@@ -73,18 +87,7 @@ pub(super) async fn navigate(
     step: Step,
     operation: &'static str,
 ) -> Result<Navigated, CallError> {
-    let entry = |entry: usize| {
-        page.history
-            .get(entry)
-            .map(|url| (url.clone(), History::At(entry)))
-    };
-    let target = match step {
-        Step::To(url) => Some((url, History::Pushed)),
-        Step::Reload => entry(page.at),
-        Step::Back => page.at.checked_sub(1).and_then(entry),
-        Step::Forward => entry(page.at + 1),
-    };
-    let Some((url, at)) = target else {
+    let Some((url, at)) = resolve_step(&page, step) else {
         return Ok(Navigated { response: None });
     };
     let url = Url::parse(&url).map_err(|error| failed(&url, &error))?;

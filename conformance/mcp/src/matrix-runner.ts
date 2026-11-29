@@ -675,7 +675,7 @@ async function exerciseSession(
     throw new MatrixCellError(cell, "resources/list missing `goodfetch://docs/llms.txt`");
   }
   const docsText = await client.readResource("goodfetch://docs/llms.txt");
-  if (!docsText.includes("Goodfetch Collie")) {
+  if (!docsText.includes("Goodfetch Collie") && !docsText.includes("Goodfetch Foxhound")) {
     throw new MatrixCellError(
       cell,
       `docs resource missing expected title: ${docsText.slice(0, 120)}`,

@@ -22,6 +22,13 @@ pub const DOCS_URI_PREFIX: &str = "goodfetch://docs/";
 /// URI prefix of embedded Product skill files.
 pub const SKILLS_URI_PREFIX: &str = "goodfetch://skills/";
 
+/// URI of the profile-trimmed Code mode TypeScript declarations resource
+/// (ADRs 0011, 0051; issues 1375 and 1516).
+pub const CODE_MODE_DECLARATIONS_URI: &str = "goodfetch://code-mode/declarations";
+
+/// URI prefix of `run_export` byte resources (spec #611, issue 1516).
+pub const EXPORTS_URI_PREFIX: &str = "goodfetch://exports/";
+
 /// `_meta` key on each [`Skill`] carrying the `skill install` tree digest
 /// (`sha256:<hex>` over sorted `<rel_path>\0<file_sha256_hex>\n`).
 pub const SKILL_TREE_DIGEST_META_KEY: &str = "goodfetch_digest";
@@ -70,6 +77,26 @@ impl ResourceStore {
     pub fn insert_static_resource(&mut self, resource: Resource, contents: ResourceContents) {
         self.static_resources
             .insert(resource.uri.clone(), (resource, contents));
+    }
+
+    /// Registers the profile-trimmed Code mode TypeScript declarations resource
+    /// at [`CODE_MODE_DECLARATIONS_URI`] (ADRs 0011, 0051; issue 1516).
+    pub fn insert_code_mode_declarations(&mut self, declarations: String) {
+        let size = u64::try_from(declarations.len()).unwrap_or(u64::MAX);
+        let resource = Resource::new(CODE_MODE_DECLARATIONS_URI, "code-mode-declarations")
+            .with_title("Code mode TypeScript declarations")
+            .with_description(
+                "TypeScript ambient declarations trimmed strictly to the active MCP profile.",
+            )
+            .with_mime_type("text/typescript")
+            .with_size(size);
+        let contents = ResourceContents::TextResourceContents {
+            uri: CODE_MODE_DECLARATIONS_URI.to_owned(),
+            mime_type: Some("text/typescript".to_owned()),
+            text: declarations,
+            meta: None,
+        };
+        self.insert_static_resource(resource, contents);
     }
 
     /// Adds a pre-built [`Skill`] and its file contents to this store

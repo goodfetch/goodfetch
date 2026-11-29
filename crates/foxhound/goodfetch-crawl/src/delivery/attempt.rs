@@ -447,7 +447,7 @@ impl Tiering {
     pub(super) fn tier(&self) -> Option<FetchTier> {
         match &self.plan {
             AttemptPlan::Sitemap | AttemptPlan::Syndication => None,
-            AttemptPlan::On(choice) => Some(choice.tier),
+            AttemptPlan::On(choice) => Some(choice.tier.clone()),
             AttemptPlan::Replayed(_) => Some(FetchTier::DiscoveredApi),
             AttemptPlan::Sample(_) | AttemptPlan::Race(_) => Some(FetchTier::Http),
         }
@@ -994,7 +994,7 @@ impl On<'_> {
     /// an escalation's or a race's.
     fn met(&self, choice: &TierChoice, how: Chosen) -> Met {
         Met {
-            tier: Some(choice.tier),
+            tier: Some(choice.tier.clone()),
             forced: choice.forced.is_some(),
             from_transport: self.sends_from == SendsFrom::Transport && how == Chosen::AsChosen,
         }
@@ -1007,7 +1007,7 @@ impl On<'_> {
     /// learn, and a refusal of its transport, for its Label to be sampled
     /// again.
     fn on_block(&self, cause: &BlockCause, choice: &TierChoice, how: Chosen) -> Action {
-        let action = escalation::on_block(cause, self.met(choice, how));
+        let action = escalation::on_block(cause, &self.met(choice, how));
         // Set once: a second move or refusal says nothing more.
         match action {
             Action::MoveToBrowser => {
@@ -1392,8 +1392,8 @@ impl On<'_> {
                     // escalated at a call only it serves: a network wait.
                     let replayed = match run.escalated {
                         Some(call)
-                            if tier_serves(call, FetchTier::DiscoveredApi)
-                                && !tier_serves(call, FetchTier::Http) =>
+                            if tier_serves(call, &FetchTier::DiscoveredApi)
+                                && !tier_serves(call, &FetchTier::Http) =>
                         {
                             Box::pin(self.replays(
                                 tiering,
@@ -1621,7 +1621,7 @@ impl On<'_> {
             calls_sent_on: plan.map(|_| http.sent_on(FetchTier::Http)),
             ..tier_provenance(
                 &TierChoice {
-                    tier: http.sent_on(choice.tier),
+                    tier: http.sent_on(choice.tier.clone()),
                     ..choice.clone()
                 },
                 how,
@@ -1633,7 +1633,10 @@ impl On<'_> {
         {
             return ended;
         }
-        if let Some(ended) = self.http_revisit_ending(&facts, choice.tier, how).await {
+        if let Some(ended) = self
+            .http_revisit_ending(&facts, choice.tier.clone(), how)
+            .await
+        {
             let _ = served.close();
             return Err(ended);
         }
@@ -1650,7 +1653,7 @@ impl On<'_> {
             ..
         } = facts;
         let url = response.as_ref().map(|response| response.url.clone());
-        let params = self.params(Some(choice.tier), Some(page_id.clone()), response);
+        let params = self.params(Some(choice.tier.clone()), Some(page_id.clone()), response);
         let handed_over = tiers.hand_over(Arc::clone(hand_over));
         let answer = self.page_ready(&params).await;
         drop(handed_over);
@@ -1795,7 +1798,7 @@ impl On<'_> {
                         | BlockCause::ConsentRequired
                         | BlockCause::Decoy
                 )
-                || escalation::on_block(&cause, self.met(choice, how)) == Action::Sample
+                || escalation::on_block(&cause, &self.met(choice, how)) == Action::Sample
             {
                 return Found::Blocked(cause, error);
             }
@@ -1879,7 +1882,9 @@ impl On<'_> {
                         .serve(http, &run.browser, &request, &requester, choice, &hand_over)
                         .await
                 };
-                served.map_err(|unfollowed| self.unfollowed_to_unserved(unfollowed, choice.tier))
+                served.map_err(|unfollowed| {
+                    self.unfollowed_to_unserved(unfollowed, choice.tier.clone())
+                })
             } => document,
             _ = lease.ended() => Err(Answer::LeaseEnded.into()),
         };
@@ -2218,7 +2223,7 @@ impl On<'_> {
         how: Chosen,
     ) -> Option<Answer> {
         if let Some(ended) = self
-            .revisit_gone(facts.response.as_ref().map(|r| r.status), tier, how)
+            .revisit_gone(facts.response.as_ref().map(|r| r.status), tier.clone(), how)
             .await
         {
             return Some(ended);

@@ -15,7 +15,9 @@
 use std::path::Path;
 
 use goodfetch_protocol::result_document::ResultDocument;
-use goodfetch_test_support::{JourneyRun, ReceivedRequests, cli as command_line};
+use goodfetch_test_support::{
+    JourneyRun, ReceivedRequests, browser_cache_in_home, cli as command_line,
+};
 use serde_json::{Value, json};
 
 use crate::crawl_commands::short_idle;
@@ -131,9 +133,14 @@ fn assert_avoid_off_report(hp_count: usize, report: &Value) {
 
 /// Covers: story:8-226, story:8-227, story:8-230, row:CO-11, block-cause:decoy
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "a Journey variant is one test of its every step and check, in its file's order (TESTING.md, Journeys)"
+)]
 fn cli() {
     let mut run = JourneyRun::start("J-050", "cli", Path::new(FOXHOUND), ResultDocument::journey)
         .expect("J-050's cli variant starts");
+    browser_cache_in_home(run.env()).expect("Playwright's Chrome for Testing is installed");
     short_idle(run.env());
     let mut hp_count_with_avoid = 0usize;
     let mut fetched_items_with_avoid: Vec<String> = Vec::new();

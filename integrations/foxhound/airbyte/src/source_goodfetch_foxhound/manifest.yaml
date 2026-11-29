@@ -1,0 +1,164 @@
+version: "7.49.0"
+type: DeclarativeSource
+
+check:
+  type: CheckStream
+  dynamic_streams_check_configs:
+    - type: DynamicStreamCheckConfig
+      dynamic_stream_name: datasets
+
+spec:
+  type: Spec
+  documentation_url: https://goodfetch.dev/docs/integrations/airbyte
+  connection_specification:
+    $schema: http://json-schema.org/draft-07/schema#
+    title: Goodfetch Foxhound Source Spec
+    type: object
+    required:
+      - url
+      - token
+      - run_id
+      - datasets
+    additionalProperties: false
+    properties:
+      url:
+        type: string
+        title: Daemon HTTP Listener URL
+        description: Base URL of the Foxhound Daemon HTTP listener (e.g. http://127.0.0.1:7801).
+        format: uri
+        pattern: "^https?://.+"
+        order: 0
+      token:
+        type: string
+        title: Bearer Token
+        description: HTTP listener Bearer token from `goodfetch-foxhound daemon http-listener-token`.
+        airbyte_secret: true
+        minLength: 1
+        order: 1
+      run_id:
+        type: string
+        title: Run ID
+        description: The Foxhound Run ID whose committed Dataset Records to sync.
+        minLength: 1
+        order: 2
+      datasets:
+        type: array
+        title: Datasets
+        description: Dataset names to expose as Airbyte streams (one stream per named Dataset).
+        minItems: 1
+        uniqueItems: true
+        items:
+          type: string
+          minLength: 1
+        order: 3
+
+definitions:
+  base_requester:
+    type: HttpRequester
+    url: ""
+    http_method: GET
+    authenticator:
+      type: BearerAuthenticator
+      api_token: "{{ config['token'] }}"
+    request_headers:
+      Goodfetch-Product: foxhound
+      Goodfetch-Protocol: "0.1"
+    request_parameters:
+      from: "{{ next_page_token['next_page_token'] if next_page_token else ((stream_slice or {}).get('start', 0) | int) + 1 }}"
+
+  dataset_paginator:
+    type: DefaultPaginator
+    pagination_strategy:
+      type: CursorPagination
+      cursor_value: "{{ response.get('next') }}"
+      stop_condition: "{{ response.get('next') is none }}"
+
+  dataset_selector:
+    type: RecordSelector
+    extractor:
+      type: DpathExtractor
+      field_path:
+        - records
+    record_filter:
+      type: RecordFilter
+      condition: "{{ record.get('number') is not none and (record.get('number') | int) > ((stream_slice or {}).get('start', 0) | int) }}"
+
+  dataset_incremental_sync:
+    type: IncrementingCountCursor
+    cursor_field: number
+    start_value: 0
+
+  dataset_stream_template:
+    type: DeclarativeStream
+    name: ""
+    primary_key:
+      - number
+    retriever:
+      type: SimpleRetriever
+      requester:
+        $ref: "#/definitions/base_requester"
+      record_selector:
+        $ref: "#/definitions/dataset_selector"
+      paginator:
+        $ref: "#/definitions/dataset_paginator"
+    incremental_sync:
+      $ref: "#/definitions/dataset_incremental_sync"
+    transformations:
+      - type: RemoveFields
+        field_pointers:
+          - [value, number]
+          - [value, request_id]
+          - [value, url]
+          - [value, committed_at]
+          - [value, provenance]
+      - type: DpathFlattenFields
+        field_path:
+          - value
+        delete_origin_value: true
+    schema_loader:
+      type: InlineSchemaLoader
+      schema:
+        $schema: http://json-schema.org/draft-07/schema#
+        type: object
+        required:
+          - number
+        additionalProperties: true
+        properties:
+          number:
+            type: integer
+          request_id:
+            type: string
+          url:
+            type: string
+          committed_at:
+            type: string
+            format: date-time
+          provenance:
+            type: object
+
+dynamic_streams:
+  - type: DynamicDeclarativeStream
+    name: datasets
+    components_resolver:
+      type: ConfigComponentsResolver
+      stream_config:
+        type: StreamConfig
+        configs_pointer:
+          - datasets
+      components_mapping:
+        - type: ComponentMappingDefinition
+          field_path:
+            - name
+          value: "{{ components_values['source_config_0'][1] }}"
+          value_type: string
+        - type: ComponentMappingDefinition
+          field_path:
+            - retriever
+            - requester
+            - url
+          value: "{{ config['url'].rstrip('/') }}/v1/runs/{{ config['run_id'] | urlencode }}/datasets/{{ components_values['source_config_0'][1] | urlencode }}/records"
+          value_type: string
+    stream_template:
+      $ref: "#/definitions/dataset_stream_template"
+
+streams: []

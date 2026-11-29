@@ -58,7 +58,7 @@ async def run_program(
     return dict(read.values), report
 
 
-@journey("J-046", "sdk-python")
+@journey("J-046", "sdk-python", browser=True)
 async def test_j046(run: JourneyRun) -> None:
     """Develop against cache replay, then record and replay offline."""
     proving_ground = run.proving_ground
@@ -129,6 +129,7 @@ async def test_j046(run: JourneyRun) -> None:
             offline_values, offline_report = await run_program(
                 collie,
                 product_url,
+                settings={"network": {"resolve": {}}},
                 recording=Recording(mode=RecordingMode.replay, path=warc_path),
             )
             requests_after_offline = await request_count()

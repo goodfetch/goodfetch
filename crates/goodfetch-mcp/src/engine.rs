@@ -4,6 +4,9 @@
 //! `traceparent`/`tracestate` without `baggage`, translates cancellation to
 //! `$/cancel`, and streams `run.progress`, Human pauses (with credential-free
 //! links) and `warning`s to active MCP `progressToken`s.
+//!
+//! Size: one concern, the single JSON-RPC actor owning an MCP session's engine
+//! connection (unary calls, credit-backed sequence streams, progress and cancel).
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
@@ -38,6 +41,19 @@ const COMMAND_BUFFER: usize = 64;
 
 /// Initial credits granted to `events.subscribe`.
 const EVENT_CREDITS: u32 = 16;
+
+/// Initial credits granted to sequence calls (`run.records`, `export.stream`).
+const SEQUENCE_CREDITS: u32 = 32;
+
+/// Maximum Records collected in a single MCP `run_records` call so a huge
+/// Dataset cannot exhaust server memory (STYLE.md).
+pub const MAX_RECORDS_PER_CALL: usize = 10_000;
+
+/// Wire notification carrying one Record for `run.records`.
+const RECORD_NOTIFICATION: &str = "$/record";
+
+/// Wire notification carrying one chunk for `export.stream`.
+const CHUNK_NOTIFICATION: &str = goodfetch_protocol::page::CHUNK;
 
 /// Progress update forwarded from the engine to an MCP `notifications/progress`.
 #[derive(Clone, Debug, PartialEq)]
@@ -138,7 +154,8 @@ enum Command {
         params: Value,
         run_id: Option<String>,
         progress: Option<mpsc::Sender<ProgressUpdate>>,
-        reply: oneshot::Sender<Result<Value, ErrorObject>>,
+        sequence: Option<SequenceSpec>,
+        reply: oneshot::Sender<Result<CallOutcome, ErrorObject>>,
         id_out: oneshot::Sender<i64>,
     },
     Cancel {
@@ -147,10 +164,29 @@ enum Command {
     Close,
 }
 
+struct SequenceSpec {
+    item_method: &'static str,
+    max_items: usize,
+}
+
+struct SequenceState {
+    item_method: &'static str,
+    max_items: usize,
+    items: Vec<Value>,
+    truncated: bool,
+}
+
+struct CallOutcome {
+    result: Value,
+    items: Vec<Value>,
+    truncated: bool,
+}
+
 struct InFlight {
-    reply: oneshot::Sender<Result<Value, ErrorObject>>,
+    reply: oneshot::Sender<Result<CallOutcome, ErrorObject>>,
     run_id: Option<String>,
     progress: Option<mpsc::Sender<ProgressUpdate>>,
+    sequence: Option<SequenceState>,
     seq: u64,
 }
 
@@ -244,6 +280,161 @@ impl EngineLink {
         progress: Option<mpsc::Sender<ProgressUpdate>>,
         cancel: CancellationToken,
     ) -> Result<Value, ErrorObject> {
+        let outcome = self
+            .call_inner(method, arguments, trace, progress, None, cancel)
+            .await?;
+        Ok(outcome.result)
+    }
+
+    /// Invokes `run.records`, granting credits for `$/record` notifications and
+    /// collecting committed Records into `{ records, count, last }` (with
+    /// `truncated: true` if [`MAX_RECORDS_PER_CALL`] was reached).
+    ///
+    /// # Errors
+    ///
+    /// Returns the engine's JSON-RPC [`ErrorObject`], or an internal error
+    /// object if the engine link closed unexpectedly.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping this future leaves the actor intact; cancelling via `cancel`
+    /// sends `$/cancel` to the engine.
+    pub async fn call_records(
+        &self,
+        arguments: Map<String, Value>,
+        trace: TraceContext,
+        progress: Option<mpsc::Sender<ProgressUpdate>>,
+        cancel: CancellationToken,
+    ) -> Result<Value, ErrorObject> {
+        let outcome = self
+            .call_inner(
+                "run.records",
+                arguments,
+                trace,
+                progress,
+                Some(SequenceSpec {
+                    item_method: RECORD_NOTIFICATION,
+                    max_items: MAX_RECORDS_PER_CALL,
+                }),
+                cancel,
+            )
+            .await?;
+        let mut object = match outcome.result {
+            Value::Object(map) => map,
+            other => {
+                let mut map = Map::new();
+                map.insert("result".to_owned(), other);
+                map
+            }
+        };
+        if !object.contains_key("records") {
+            let records: Vec<Value> = outcome
+                .items
+                .into_iter()
+                .filter_map(|mut item| {
+                    item.as_object_mut()
+                        .and_then(|map| map.remove("record"))
+                        .or(Some(item))
+                })
+                .collect();
+            if !object.contains_key("count") {
+                object.insert("count".to_owned(), json!(records.len()));
+            }
+            object.insert("records".to_owned(), Value::Array(records));
+        }
+        if outcome.truncated {
+            object.insert("truncated".to_owned(), Value::Bool(true));
+        }
+        Ok(Value::Object(object))
+    }
+
+    /// Streams an Export's bytes via `export.stream`, enforcing `max_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`ErrorObject`] if the engine refuses `export.stream`, if a
+    /// chunk is invalid Base64, or if the stream exceeds `max_bytes`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping this future leaves the actor intact; cancelling via `cancel`
+    /// sends `$/cancel` to the engine.
+    pub async fn stream_export(
+        &self,
+        export_id: &str,
+        max_bytes: u64,
+        trace: TraceContext,
+        cancel: CancellationToken,
+    ) -> Result<Vec<u8>, ErrorObject> {
+        let max_chunks = usize::try_from(
+            max_bytes
+                .div_ceil(goodfetch_protocol::page::CHUNK_BYTES as u64)
+                .saturating_add(4),
+        )
+        .unwrap_or(1024);
+        let mut arguments = Map::new();
+        arguments.insert("export_id".to_owned(), Value::String(export_id.to_owned()));
+        let outcome = self
+            .call_inner(
+                "export.stream",
+                arguments,
+                trace,
+                None,
+                Some(SequenceSpec {
+                    item_method: CHUNK_NOTIFICATION,
+                    max_items: max_chunks,
+                }),
+                cancel,
+            )
+            .await?;
+        let mut bytes = Vec::new();
+        for item in outcome.items {
+            let Some(data) = item.get("data").and_then(Value::as_str) else {
+                continue;
+            };
+            let decoded = data_encoding::BASE64
+                .decode(data.as_bytes())
+                .map_err(|err| {
+                    connection_closed_error(&format!("invalid base64 in export chunk: {err}"))
+                })?;
+            let next_len =
+                u64::try_from(bytes.len().saturating_add(decoded.len())).unwrap_or(u64::MAX);
+            if next_len > max_bytes {
+                return Err(ErrorObject {
+                    code: -32001,
+                    message: format!("Export exceeds MCP resource size cap ({max_bytes} bytes)."),
+                    data: ErrorData {
+                        code: "invalid_params".to_owned(),
+                        retryable: false,
+                        details: Map::new(),
+                    },
+                });
+            }
+            bytes.extend_from_slice(&decoded);
+        }
+        if outcome.truncated {
+            return Err(ErrorObject {
+                code: -32001,
+                message: format!("Export exceeds MCP resource size cap ({max_bytes} bytes)."),
+                data: ErrorData {
+                    code: "invalid_params".to_owned(),
+                    retryable: false,
+                    details: Map::new(),
+                },
+            });
+        }
+        Ok(bytes)
+    }
+
+    async fn call_inner(
+        &self,
+        method: &str,
+        arguments: Map<String, Value>,
+        trace: TraceContext,
+        progress: Option<mpsc::Sender<ProgressUpdate>>,
+        sequence: Option<SequenceSpec>,
+        cancel: CancellationToken,
+    ) -> Result<CallOutcome, ErrorObject> {
         let run_id = arguments
             .get("run_id")
             .and_then(Value::as_str)
@@ -259,6 +450,7 @@ impl EngineLink {
                 params,
                 run_id,
                 progress,
+                sequence,
                 reply: reply_tx,
                 id_out: id_tx,
             })
@@ -387,28 +579,22 @@ impl Actor {
             tokio::select! {
                 cmd = self.commands.recv() => {
                     match cmd {
-                        Some(Command::Call { method, params, run_id, progress, reply, id_out }) => {
-                            if progress.is_some() && !self.subscription_attempted {
-                                self.subscription_attempted = true;
-                                let sub_id = self.alloc_id();
-                                let sub_params = serde_json::to_value(EventsSubscribeParams::default())
-                                    .expect("invariant: EventsSubscribeParams serializes");
-                                if write_request(&mut write_half, sub_id, EVENTS_SUBSCRIBE.name, sub_params).await.is_ok() {
-                                    let credit = serde_json::to_value(CreditParams {
-                                        id: RequestId::Number(sub_id),
-                                        credits: EVENT_CREDITS,
-                                    }).expect("invariant: CreditParams serializes");
-                                    let _ = write_notification(&mut write_half, CREDIT, credit).await;
-                                    self.subscription_id = Some(sub_id);
-                                }
-                            }
-                            let id = self.alloc_id();
-                            let _ = id_out.send(id);
-                            if let Err(err) = write_request(&mut write_half, id, &method, params).await {
-                                let _ = reply.send(Err(connection_closed_error(&err)));
+                        Some(Command::Call { method, params, run_id, progress, sequence, reply, id_out }) => {
+                            if !self
+                                .start_call(
+                                    &mut write_half,
+                                    method,
+                                    params,
+                                    run_id,
+                                    progress,
+                                    sequence,
+                                    reply,
+                                    id_out,
+                                )
+                                .await
+                            {
                                 break;
                             }
-                            self.in_flight.insert(id, InFlight { reply, run_id, progress, seq: 0 });
                         }
                         Some(Command::Cancel { id }) => {
                             let cancel_params = serde_json::to_value(CancelParams {
@@ -452,6 +638,74 @@ impl Actor {
         let _ = write_half.shutdown().await;
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards unpacked Command::Call fields into the single actor task"
+    )]
+    async fn start_call<W: AsyncWrite + Unpin>(
+        &mut self,
+        write_half: &mut W,
+        method: String,
+        params: Value,
+        run_id: Option<String>,
+        progress: Option<mpsc::Sender<ProgressUpdate>>,
+        sequence: Option<SequenceSpec>,
+        reply: oneshot::Sender<Result<CallOutcome, ErrorObject>>,
+        id_out: oneshot::Sender<i64>,
+    ) -> bool {
+        if progress.is_some() && !self.subscription_attempted {
+            self.subscription_attempted = true;
+            let sub_id = self.alloc_id();
+            let sub_params = serde_json::to_value(EventsSubscribeParams::default())
+                .expect("invariant: EventsSubscribeParams serializes");
+            if write_request(write_half, sub_id, EVENTS_SUBSCRIBE.name, sub_params)
+                .await
+                .is_ok()
+            {
+                let credit = serde_json::to_value(CreditParams {
+                    id: RequestId::Number(sub_id),
+                    credits: EVENT_CREDITS,
+                })
+                .expect("invariant: CreditParams serializes");
+                let _ = write_notification(write_half, CREDIT, credit).await;
+                self.subscription_id = Some(sub_id);
+            }
+        }
+        let id = self.alloc_id();
+        let _ = id_out.send(id);
+        if let Err(err) = write_request(write_half, id, &method, params).await {
+            let _ = reply.send(Err(connection_closed_error(&err)));
+            return false;
+        }
+        let sequence_state = if let Some(spec) = sequence {
+            let credit = serde_json::to_value(CreditParams {
+                id: RequestId::Number(id),
+                credits: SEQUENCE_CREDITS,
+            })
+            .expect("invariant: CreditParams serializes");
+            let _ = write_notification(write_half, CREDIT, credit).await;
+            Some(SequenceState {
+                item_method: spec.item_method,
+                max_items: spec.max_items,
+                items: Vec::new(),
+                truncated: false,
+            })
+        } else {
+            None
+        };
+        self.in_flight.insert(
+            id,
+            InFlight {
+                reply,
+                run_id,
+                progress,
+                sequence: sequence_state,
+                seq: 0,
+            },
+        );
+        true
+    }
+
     fn alloc_id(&mut self) -> i64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -467,7 +721,15 @@ impl Actor {
                         return;
                     }
                     if let Some(pending) = self.in_flight.remove(&id) {
-                        let _ = pending.reply.send(Ok(response.result));
+                        let (items, truncated) = match pending.sequence {
+                            Some(state) => (state.items, state.truncated),
+                            None => (Vec::new(), false),
+                        };
+                        let _ = pending.reply.send(Ok(CallOutcome {
+                            result: response.result,
+                            items,
+                            truncated,
+                        }));
                     }
                 }
             }
@@ -500,6 +762,31 @@ impl Actor {
         let Some(params) = notification.params else {
             return;
         };
+        if notification.method == RECORD_NOTIFICATION || notification.method == CHUNK_NOTIFICATION {
+            if let Some(id) = params.get("id").and_then(Value::as_i64)
+                && let Some(pending) = self.in_flight.get_mut(&id)
+                && let Some(sequence) = pending.sequence.as_mut()
+                && sequence.item_method == notification.method
+            {
+                if sequence.items.len() < sequence.max_items {
+                    sequence.items.push(params);
+                    let credit = serde_json::to_value(CreditParams {
+                        id: RequestId::Number(id),
+                        credits: 1,
+                    })
+                    .expect("invariant: CreditParams serializes");
+                    let _ = write_notification(writer, CREDIT, credit).await;
+                } else if !sequence.truncated {
+                    sequence.truncated = true;
+                    let cancel = serde_json::to_value(CancelParams {
+                        id: RequestId::Number(id),
+                    })
+                    .expect("invariant: CancelParams serializes");
+                    let _ = write_notification(writer, CANCEL, cancel).await;
+                }
+            }
+            return;
+        }
         if notification.method == EVENTS {
             if let Ok(batch) = serde_json::from_value::<EventBatch>(params) {
                 if let RequestId::Number(id) = batch.id

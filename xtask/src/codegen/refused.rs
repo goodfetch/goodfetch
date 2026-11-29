@@ -300,10 +300,11 @@ fn refusals(names: &Names) -> BTreeSet<String> {
 fn mcp_projection_refusals(operations: &[OperationEntry], refused: &mut BTreeSet<String>) {
     for op in operations {
         let is_mcp_candidate = op.reach.as_deref() == Some("all_surfaces")
-            && matches!(
-                op.kind.as_deref(),
-                None | Some("round_trip" | "query" | "opener" | "followed")
-            );
+            && (op.name == "run.records"
+                || matches!(
+                    op.kind.as_deref(),
+                    None | Some("round_trip" | "query" | "opener" | "followed")
+                ));
         if !is_mcp_candidate {
             continue;
         }

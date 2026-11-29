@@ -2460,6 +2460,11 @@ number = 11
 kind = "error"
 prefix = "skill_"
 
+[[area]]
+number = 11
+kind = "command"
+prefix = "auth"
+
 # Sample Plugin kinds (area 1) and the real Plugin kinds (area 7, spec #596).
 [[area]]
 number = 1

@@ -119,7 +119,7 @@ pub(super) fn answer(
         return Some(ready(Err(tiers.unserved(page_id, call, false))));
     }
     let forced = page.choice.forced.is_some();
-    match verdict(operation, page.choice.tier, forced) {
+    match verdict(operation, &page.choice.tier, forced) {
         Some(Verdict::Serve(_)) => {}
         Some(Verdict::Escalate | Verdict::BrowserRequired) | None => {
             drop(page);

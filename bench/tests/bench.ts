@@ -21,9 +21,13 @@ export interface Ran {
 }
 
 /** Runs `bench run <campaign>` against `address`, writing under a new folder. */
-export async function bench(campaign: string, address: string): Promise<Ran> {
+export async function bench(
+  campaign: string,
+  address: string,
+  extraEnv?: Readonly<Record<string, string>>,
+): Promise<Ran> {
   const out = await mkdtemp(join(tmpdir(), "goodfetch-bench-"));
-  const env = { ...process.env, GOODFETCH_BENCH_STUB_STATE: out };
+  const env = { ...process.env, ...extraEnv, GOODFETCH_BENCH_STUB_STATE: out };
   const args = [cli, "run", join(campaigns, campaign), "--proving-ground", address, "--out", out];
   try {
     const { stderr } = await exec(process.execPath, args, { env });

@@ -2713,6 +2713,14 @@ mcp-inspector artifact="all":
 bench-release-gate-patch input:
     node bench/src/cli.ts release-gate "{{ input }}" --mode patch-correctness-only
 
+# Builds the pinned Spider competitor adapter from xtask/compare-spider (issue 181).
+bench-build-spider:
+    cargo build --manifest-path xtask/compare-spider/Cargo.toml --locked --release --target-dir "{{ compare_spider_builds }}"
+
+# Builds the pinned Colly (Go, async mode) competitor adapter (issue 181).
+bench-build-colly:
+    cd bench/adapters/colly && go build -o ../../../target/bench-colly .
+
 _skips-report:
     #!/usr/bin/env bash
     if [[ -s target/skipped.txt ]]; then

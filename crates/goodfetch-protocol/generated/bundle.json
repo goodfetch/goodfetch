@@ -618,6 +618,11 @@
           "const": "plugin_runtime",
           "description": "A Plugin's language runtime (Node.js or Python, ADR 0033), kept in\nthe shared per-user cache and pinned by the installed Plugins that\ndeclare it.",
           "type": "string"
+        },
+        {
+          "const": "proving_ground",
+          "description": "The Proving ground binary and seed downloaded on first use by `plugin\ntest` or prepared beforehand with `browser install proving-ground`\n(ADRs 0025, 0033, 0043 and 0098).",
+          "type": "string"
         }
       ]
     },
@@ -3522,8 +3527,16 @@
     },
     "ConformanceResult": {
       "additionalProperties": false,
-      "description": "One conformance suite outcome recorded for a Plugin in the index.",
+      "description": "One conformance suite outcome recorded for a Plugin in the index or by a\nlocal `plugin test` run.",
       "properties": {
+        "capabilities": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Outcome"
+          },
+          "arrived_in": "0.1",
+          "description": "Outcome of each capability the suite declares (`proved`, `unproved` or\n`failed`), in capability name order (ADR 0033).",
+          "type": "object"
+        },
         "engine_version": {
           "arrived_in": "0.1",
           "description": "The engine version the suite ran against.",
@@ -57540,6 +57553,9 @@
     },
     "init.deploy": {
       "$ref": "#/$defs/InitDeployResult"
+    },
+    "plugin.test": {
+      "$ref": "#/$defs/ResultDocument"
     },
     "recipe.digest": {
       "$ref": "#/$defs/RecipeDigestOutput"

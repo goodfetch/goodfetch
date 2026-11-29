@@ -158,6 +158,11 @@ count = 4
 how = "masked: the CLI prints what the engine's replies hold, masked by the RPC layer as `Scope::Returned`, and its own messages"
 
 [[writer]]
+path = "crates/goodfetch-collie/src/executable/plugin_test.rs"
+count = 1
+how = "holds no value: unit-test shell fixture for Proving ground startup timeout/stderr (`plugin test --out` writes via `durable::replace`), no Run's value"
+
+[[writer]]
 path = "crates/goodfetch-collie/src/executable/service.rs"
 count = 1
 how = "holds no value: the service manager's definitions and the Daemon's token record, no Run's value"
@@ -190,7 +195,7 @@ how = "holds no value: unpacks a Plugin's OCI tar bundle files into a staging fo
 [[writer]]
 path = "crates/goodfetch-engine/src/plugin_store.rs"
 count = 4
-how = "holds no value: writes a Plugin's pinned OCI image index digest marker and verified signer identity marker beside its unpacked bundle in the Plugin store, never a Run's value"
+how = "holds no value: writes a Plugin's pinned OCI image index digest marker, verified signer identity marker and latest conformance result sidecar beside its unpacked bundle in the Plugin store, never a Run's value"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/accounts/store.rs"

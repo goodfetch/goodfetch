@@ -1,0 +1,18 @@
+{
+  "tool": "Firecrawl (self-hosted)",
+  "version": "1.14.0",
+  "language": "typescript",
+  "mode": "self-hosted",
+  "cloud_only_anti_bot_engine": "absent",
+  "configuration": {
+    "scrape_endpoint": "POST /v1/scrape (formats: [\"html\"])",
+    "crawl_endpoint": "POST /v1/crawl (scrapeOptions.formats: [\"html\"])",
+    "base_url_env": "FIRECRAWL_BASE_URL",
+    "ci_mode": "local Firecrawl v1 HTTP stand-in passed via FIRECRAWL_BASE_URL; fails explicitly when unset"
+  },
+  "defaults": {
+    "filter_list_blocking": false,
+    "consent_prompt_handling": false
+  },
+  "notes": "Self-hosted Firecrawl excludes Firecrawl Cloud's proprietary anti-bot engine; noted as absent per #180."
+}

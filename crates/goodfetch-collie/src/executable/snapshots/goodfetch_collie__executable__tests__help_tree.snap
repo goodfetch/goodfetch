@@ -80,7 +80,7 @@ Downloads the builds this version pins into the Browser cache (`GOODFETCH_BROWSE
 Usage: goodfetch-collie browser install [OPTIONS] [NAMES]...
 
 Arguments:
-  [NAMES]...  The builds to download, by the name they are pinned under [possible values: chrome-for-testing, chrome-headless-shell]
+  [NAMES]...  The builds to download, by the name they are pinned under [possible values: chrome-for-testing, chrome-headless-shell, proving-ground]
 
 Options:
       --json          Prints the result as JSON
@@ -205,6 +205,7 @@ Commands:
   remove  Removes an installed Plugin from the Plugin store, its lockfile entry and its approvals in the Operator policy: a person's answer, asked at the terminal, and refused with `person_required` under `--json` or when stdin is no terminal
   update  Updates an installed Plugin to a new digest-pinned release after printing the new digest, signer and permission diff once: a person's answer, asked at the terminal, and refused with `person_required` under `--json` or when stdin is no terminal
   setup   Installs the host's attested confinement helper (`goodfetch-sandbox` and its AppArmor profile on Ubuntu 23.10+, or `goodfetch-filter-broker` and its Windows service on Windows) after verifying its Sigstore provenance attestation: a person's answer, asked at the terminal, and refused with `person_required` under `--json` or when stdin is no terminal
+  test    Runs a Plugin kind's embedded conformance suite against a process Plugin and prints the conformance result document (ADRs 0033, 0043 and 0094)
 
 Options:
       --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
@@ -333,6 +334,22 @@ Options:
           Runs the call on the Daemon of the major, starting it if none runs; its refusal ends the command
   -h, --help
           Print help
+
+$ goodfetch-collie plugin test --help
+Runs a Plugin kind's embedded conformance suite against a process Plugin and prints the conformance result document (ADRs 0033, 0043 and 0094)
+
+Usage: goodfetch-collie plugin test [OPTIONS] <TARGET> [-- <ARGUMENTS>...]
+
+Arguments:
+  <TARGET>        Installed Plugin name in the Plugin store, or path to a local Plugin bundle folder or `goodfetch-plugin.json` manifest file
+  [ARGUMENTS]...  Optional extra arguments passed to the Plugin executable
+
+Options:
+      --kind <KIND>   Plugin kind whose suite to run (inferred when the manifest declares a single kind)
+      --out <OUT>     Optional path where the conformance result document JSON is written
+      --json          Prints the conformance result document as JSON
+      --color <WHEN>  When to colour human output; `auto` colours on a terminal unless `NO_COLOR` is set and not empty [default: auto] [possible values: auto, always, never]
+  -h, --help          Print help
 
 $ goodfetch-collie config --help
 Shows the settings and where each value comes from

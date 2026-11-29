@@ -1,0 +1,18 @@
+{
+  "tool": "Scrapling",
+  "version": "0.5.1",
+  "language": "python",
+  "packages": {
+    "scrapling": "0.5.1"
+  },
+  "configuration": {
+    "http_crawl": "Fetcher with adaptive selector parsing",
+    "rendered_crawl": "StealthyFetcher / DynamicFetcher",
+    "extraction": "Scrapling Selector CSS extraction"
+  },
+  "defaults": {
+    "filter_list_blocking": false,
+    "consent_prompt_handling": false
+  },
+  "notes": "Joins the uv workspace as goodfetch-bench-scrapling and executes pinned scrapling==0.5.1 in its isolated runtime uv environment; fails explicitly when the runtime is absent."
+}

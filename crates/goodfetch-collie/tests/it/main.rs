@@ -131,6 +131,7 @@ mod plugin_host;
 mod plugin_kinds;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod plugin_shim;
+mod plugin_test;
 mod private_endpoint;
 mod private_ranges;
 mod protocol_counts;

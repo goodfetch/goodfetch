@@ -1,8 +1,5 @@
 # Existing architectural debt suppressed by `deslop-please --allow`.
 # Fixing an entry here never fails CI; new issues not listed here fail.
-field-leak goodfetch_cdp::connection::event::Event::method
-field-leak goodfetch_cdp::connection::event::Event::session
-field-leak goodfetch_cdp::framing::Framer::buffer
 field-leak goodfetch_clean_up_rules::generic::Generic::index
 field-leak goodfetch_clean_up_rules::removal::hosts::Host::exceptions
 field-leak goodfetch_clean_up_rules::removal::hosts::Host::generic

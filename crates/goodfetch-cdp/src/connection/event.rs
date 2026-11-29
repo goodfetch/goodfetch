@@ -2,6 +2,8 @@
 //! all its readers share (ADR 0140's `C1.event_decodes`).
 
 use std::any::Any;
+use std::collections::BTreeMap;
+use std::collections::btree_map::{Entry, OccupiedEntry};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
@@ -78,9 +80,33 @@ impl Event {
         }
     }
 
-    /// The target's session it came on; `None` for the browser's own.
-    pub fn session(&self) -> Option<&SessionId> {
-        self.session.as_ref()
+    /// Whether this event belongs to CDP `domain` (e.g. `"Network"` for
+    /// `"Network.requestWillBeSent"`).
+    pub fn in_domain(&self, domain: &str) -> bool {
+        self.method
+            .strip_prefix(domain)
+            .is_some_and(|rest| rest.starts_with('.'))
+    }
+
+    /// Whether this event's method is one of `methods`.
+    pub fn is_any(&self, methods: &[&str]) -> bool {
+        methods.contains(&self.method.as_str())
+    }
+
+    /// Whether this event came on `session`.
+    pub fn is_on(&self, session: &SessionId) -> bool {
+        self.session.as_ref() == Some(session)
+    }
+
+    /// Looks up this event's session in `by_session`.
+    pub(super) fn session_entry<'a, V>(
+        &self,
+        by_session: &'a mut BTreeMap<Option<SessionId>, V>,
+    ) -> Option<OccupiedEntry<'a, Option<SessionId>, V>> {
+        match by_session.entry(self.session.clone()) {
+            Entry::Occupied(entry) => Some(entry),
+            Entry::Vacant(_) => None,
+        }
     }
 
     /// Its number among the events the connection took in.

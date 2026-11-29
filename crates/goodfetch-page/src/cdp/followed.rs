@@ -322,9 +322,6 @@ pub(crate) struct FollowedEvents {
     frame: bool,
 }
 
-/// The prefix of the `Network` domain's events.
-const NETWORK: &str = "Network.";
-
 /// The events of the `Runtime` domain a frame's own console and uncaught
 /// exceptions come as.
 const FRAME_RUNTIME: [&str; 2] = ["Runtime.consoleAPICalled", "Runtime.exceptionThrown"];
@@ -338,10 +335,7 @@ impl FollowedEvents {
     /// Dropping the future loses no event.
     pub(crate) async fn next(&mut self) -> Option<FollowedEvent> {
         while let Some(event) = self.events.next().await {
-            if self.frame
-                && !event.method.starts_with(NETWORK)
-                && !FRAME_RUNTIME.contains(&event.method.as_str())
-            {
+            if self.frame && !event.in_domain("Network") && !event.is_any(&FRAME_RUNTIME) {
                 continue;
             }
             if let Some(followed) = FollowedEvent::of(&event) {

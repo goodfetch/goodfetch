@@ -304,9 +304,7 @@ impl Readers {
         work: Option<&CountedWork>,
         joining: &Shared,
     ) {
-        let std::collections::btree_map::Entry::Occupied(mut entry) =
-            self.by_session.entry(event.session().cloned())
-        else {
+        let Some(mut entry) = event.session_entry(&mut self.by_session) else {
             return;
         };
         let bytes = event.bytes();

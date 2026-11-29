@@ -194,6 +194,14 @@ struct Journal {
     learned_read: bool,
 }
 
+/// What a failed writer job's journal gives back to undo.
+struct Undone {
+    rules_from: Option<i64>,
+    learned_read: bool,
+    counts: CountsBefore,
+    changes: Vec<(Id, Before)>,
+}
+
 impl Journal {
     /// Forgets what a job of an earlier batch noted, which ended, once a
     /// job notes a change under `tag`.
@@ -205,6 +213,54 @@ impl Journal {
             };
         }
         self
+    }
+
+    /// Notes an entry change under `tag`.
+    fn record_change(&mut self, tag: u64, id: Id, before: Before) {
+        self.under(tag).changes.push((id, before));
+    }
+
+    /// Notes that every learned identity was read under `tag`.
+    fn record_learned_read(&mut self, tag: u64) {
+        self.under(tag).learned_read = true;
+    }
+
+    /// Notes the lowest learned rule ID read under `tag`.
+    fn record_rules_from(&mut self, tag: u64, from: i64) {
+        let journal = self.under(tag);
+        journal.rules_from = Some(journal.rules_from.map_or(from, |earlier| earlier.min(from)));
+    }
+
+    /// Notes that counts were previously unread before loading under `tag`.
+    fn record_counts_unread(&mut self, tag: u64) {
+        let journal = self.under(tag);
+        if matches!(journal.counts, CountsBefore::Unchanged) {
+            journal.counts = CountsBefore::Unread;
+        }
+    }
+
+    /// Snapshots `counts` before its first modification under `tag`.
+    fn record_counts_before(&mut self, tag: u64, counts: &Counts) {
+        let journal = self.under(tag);
+        if matches!(journal.counts, CountsBefore::Unchanged) {
+            journal.counts = CountsBefore::Held(counts.clone());
+        }
+    }
+
+    /// Shrinks `entries`, updating any recorded journal IDs.
+    fn shrink_entries(&mut self, entries: &mut Entries) {
+        entries.shrink(&mut self.changes);
+    }
+
+    /// Takes everything noted for the current job so [`Held::undo`] can roll
+    /// it back.
+    fn take_undo(&mut self) -> Undone {
+        Undone {
+            rules_from: self.rules_from.take(),
+            learned_read: std::mem::take(&mut self.learned_read),
+            counts: std::mem::take(&mut self.counts),
+            changes: std::mem::take(&mut self.changes),
+        }
     }
 
     /// Forgets what the job that ran before noted.
@@ -252,26 +308,26 @@ impl Held {
             ),
         };
         self.entries.push_written(id, tag);
-        self.journal.changes.push((id, before));
+        self.journal.record_change(tag, id, before);
     }
 
     /// Takes back what the writer job running now changed: its work
     /// failed, so the file holds none of it.
     fn undo(&mut self) {
-        if let Some(from) = self.journal.rules_from.take() {
+        let undone = self.journal.take_undo();
+        if let Some(from) = undone.rules_from {
             self.rules_changed.fetch_min(from, Ordering::SeqCst);
         }
-        if std::mem::take(&mut self.journal.learned_read) {
+        if undone.learned_read {
             self.learned_read = false;
             self.every_learned = Whole::default();
         }
-        match std::mem::take(&mut self.journal.counts) {
+        match undone.counts {
             CountsBefore::Unchanged => {}
             CountsBefore::Unread => self.counts = None,
             CountsBefore::Held(counts) => self.counts = Some(counts),
         }
-        let changes = std::mem::take(&mut self.journal.changes);
-        for (id, before) in changes.into_iter().rev() {
+        for (id, before) in undone.changes.into_iter().rev() {
             match before {
                 // Added by the job, or a chain's end its job visited: the
                 // file holds neither, and the chain's job is over.
@@ -302,7 +358,7 @@ impl Held {
         }
         self.evict();
         if self.bytes() > self.budget.room() {
-            self.entries.shrink(&mut self.journal.changes);
+            self.journal.shrink_entries(&mut self.entries);
         }
     }
 
@@ -430,8 +486,10 @@ const VISITS: &str = "SELECT identity, crawl_request FROM visited";
 /// The visits the run file does not hold yet, and those memory keeps,
 /// locked for one duplicate check and the visit it decides.
 pub(crate) struct Holding<'a> {
-    visits: &'a UnwrittenVisits,
+    held_owner: &'a Arc<Mutex<Held>>,
     held: MutexGuard<'a, Held>,
+    spilled_lookups: &'a Occurrences,
+    work: &'a CountedWork,
     committed: u64,
     /// Whether an admission holds it, whose reads of the file count in
     /// `F3.state_reads`; the crawl's opening's count in none.
@@ -448,7 +506,15 @@ impl Holding<'_> {
     /// Counts one read of the file for the Frontier's state an admission
     /// makes (`F3.state_reads`).
     pub(crate) fn reads_state(&self) {
-        self.visits.reads_state(self.admitting);
+        if self.admitting {
+            self.work.count(Row::StateReads);
+        }
+    }
+
+    /// Counts one lookup that fell through memory to the run file
+    /// (`goodfetch.run_state.spilled_lookups`).
+    pub(crate) fn spilled_lookup(&self) {
+        self.spilled_lookups.add(1);
     }
 
     /// The crawl request `identity` was visited for: memory's answer when
@@ -475,7 +541,7 @@ impl Holding<'_> {
         if let Some(answer) = self.held.lookups.answer(identity) {
             return Ok(answer.map(String::from));
         }
-        self.visits.spilled_lookups.add(1);
+        self.spilled_lookup();
         self.reads_state();
         read()
     }
@@ -522,7 +588,7 @@ impl Holding<'_> {
             }
         }
         Pending {
-            held: Arc::clone(&self.visits.held),
+            held: Arc::clone(self.held_owner),
             inserted,
             done: false,
         }
@@ -560,7 +626,7 @@ impl Holding<'_> {
         if self.held.every_seed.holds() {
             return Ok(false);
         }
-        self.visits.spilled_lookups.add(1);
+        self.spilled_lookup();
         self.reads_state();
         read()
     }
@@ -659,12 +725,10 @@ impl UnwrittenVisits {
         Ok(())
     }
 
-    /// Counts one read of the file for the Frontier's state, when an
-    /// admission makes it (`F3.state_reads`).
-    fn reads_state(&self, admitting: bool) {
-        if admitting {
-            self.work.count(Row::StateReads);
-        }
+    /// Counts one read of the file for the Frontier's state
+    /// (`F3.state_reads`).
+    fn reads_state(&self) {
+        self.work.count(Row::StateReads);
     }
 
     /// The visits held, the ones the file holds by now forgotten or kept
@@ -675,8 +739,10 @@ impl UnwrittenVisits {
         let mut held = self.held.lock();
         held.prune(committed);
         Holding {
-            visits: self,
+            held_owner: &self.held,
             held,
+            spilled_lookups: &self.spilled_lookups,
+            work: &self.work,
             committed,
             admitting: true,
         }

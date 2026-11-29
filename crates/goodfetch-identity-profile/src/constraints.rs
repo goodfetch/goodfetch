@@ -86,9 +86,9 @@ impl Constraints {
         let mut kept = whole.clone();
         Ok(Self {
             family,
-            os: narrow(family, os, &whole, &mut kept)?,
-            device: narrow(family, device, &whole, &mut kept)?,
-            brand: narrow(family, brand, &whole, &mut kept)?,
+            os: narrow(family, os, &whole, &mut kept, |kind| kind.os)?,
+            device: narrow(family, device, &whole, &mut kept, |kind| kind.device)?,
+            brand: narrow(family, brand, &whole, &mut kept, |kind| kind.brand)?,
         })
     }
 
@@ -104,15 +104,11 @@ impl Constraints {
 /// One `stealth.identity.*` setting's values.
 trait Facet: Copy + Ord {
     const KEY: NarrowingKey;
-    fn of(kind: Kind) -> Self;
     fn word(self) -> &'static str;
 }
 
 impl Facet for Os {
     const KEY: NarrowingKey = NarrowingKey::Os;
-    fn of(kind: Kind) -> Self {
-        kind.os
-    }
     fn word(self) -> &'static str {
         self.as_str()
     }
@@ -120,9 +116,6 @@ impl Facet for Os {
 
 impl Facet for Device {
     const KEY: NarrowingKey = NarrowingKey::Device;
-    fn of(kind: Kind) -> Self {
-        kind.device
-    }
     fn word(self) -> &'static str {
         self.as_str()
     }
@@ -130,9 +123,6 @@ impl Facet for Device {
 
 impl Facet for Brand {
     const KEY: NarrowingKey = NarrowingKey::Brand;
-    fn of(kind: Kind) -> Self {
-        kind.brand
-    }
     fn word(self) -> &'static str {
         self.as_str()
     }
@@ -145,8 +135,9 @@ fn narrow<F: Facet>(
     requested: &[String],
     whole: &[Kind],
     kept: &mut Vec<Kind>,
+    of: fn(Kind) -> F,
 ) -> Result<Vec<F>, NarrowingError> {
-    let population: BTreeSet<F> = whole.iter().map(|&kind| F::of(kind)).collect();
+    let population: BTreeSet<F> = whole.iter().map(|&kind| of(kind)).collect();
     let chosen = if requested.is_empty() {
         population.into_iter().collect()
     } else {
@@ -166,7 +157,7 @@ fn narrow<F: Facet>(
             })
             .collect::<Result<Vec<F>, _>>()?
     };
-    kept.retain(|&kind| chosen.contains(&F::of(kind)));
+    kept.retain(|&kind| chosen.contains(&of(kind)));
     if kept.is_empty() {
         return Err(NarrowingError::Empty {
             family,

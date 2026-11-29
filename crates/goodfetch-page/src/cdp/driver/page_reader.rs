@@ -176,7 +176,7 @@ async fn read(
         }
         handing.hand(&event);
         if let Some(watcher) = &origins
-            && event.session() == Some(&shared.page)
+            && event.is_on(&shared.page)
         {
             watcher.read(&event);
         }

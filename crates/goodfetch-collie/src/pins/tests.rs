@@ -71,6 +71,10 @@ fn each_platform_pins_the_full_build_and_the_headless_shell_of_one_release() {
 }
 
 #[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous unit test writes a temporary fixture file to verify content_digest"
+)]
 fn proving_ground_pins_uses_release_digest_when_pinned_and_stays_unpinned_otherwise() {
     let version = ProductVersion::parse("1.2.3").expect("valid version");
     let unpinned = proving_ground_pins_with_digest(&version, None);

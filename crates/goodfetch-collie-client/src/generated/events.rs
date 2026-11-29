@@ -23,8 +23,6 @@ pub(crate) mod sealed {
 
         /// What a stream hands of the event.
         type Built: Send + 'static;
-        /// What a blocking iterator hands of it.
-        type BlockingBuilt: Send + 'static;
 
         /// What a stream of `host`'s events hands of the event's
         /// `data`.
@@ -36,9 +34,6 @@ pub(crate) mod sealed {
             host: &crate::host::Host<::goodfetch_protocol::page::SessionId>,
             data: ::serde_json::Value,
         ) -> Result<Self::Built, crate::Error>;
-
-        /// The blocking twin of what a stream hands.
-        fn blocking(data: Self::Built) -> Self::BlockingBuilt;
     }
 
     /// What a `PageEvent` names its event by.
@@ -53,8 +48,6 @@ pub(crate) mod sealed {
 
         /// What a stream hands of the event.
         type Built: Send + 'static;
-        /// What a blocking iterator hands of it.
-        type BlockingBuilt: Send + 'static;
 
         /// The stream of what `host`'s call with `params`, sent now,
         /// hands of the event.
@@ -62,30 +55,17 @@ pub(crate) mod sealed {
             host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
             params: ::goodfetch_protocol::page::events::PageOnParams,
         ) -> crate::EventStream<Self::Built>;
-
-        /// The blocking twin of what a stream hands, whose own events are
-        /// read on `runtime`.
-        fn blocking(
-            data: Self::Built,
-            runtime: &crate::connection::BlockingRuntime,
-        ) -> Self::BlockingBuilt;
     }
 }
 
 /// An event a handle's `events` reads by its marker, such as
 /// [`Page`]; only this module's markers implement it.
 pub trait SessionEvent:
-    sealed::SessionEvent<Built = Self::Data, BlockingBuilt = Self::BlockingData>
-    + Copy
-    + Send
-    + Sync
-    + 'static
+    sealed::SessionEvent<Built = Self::Data> + Copy + Send + Sync + 'static
 {
     /// What a stream hands of the event: the handle it tells of, or
     /// its payload.
     type Data: Send + 'static;
-    /// What a blocking iterator hands of it.
-    type BlockingData: Send + 'static;
 }
 
 /// A page opened in the Session: one `session.new_page` or `run.new_page` opened, or a popup one of its pages opened. Published while `session.on` listens to `page`.
@@ -94,7 +74,6 @@ pub struct Page;
 
 impl SessionEvent for Page {
     type Data = crate::Page;
-    type BlockingData = crate::blocking::Page;
 }
 
 impl sealed::SessionEvent for Page {
@@ -107,7 +86,6 @@ impl sealed::SessionEvent for Page {
     }
 
     type Built = crate::Page;
-    type BlockingBuilt = crate::blocking::Page;
 
     fn build(
         host: &crate::host::Host<::goodfetch_protocol::page::SessionId>,
@@ -120,26 +98,14 @@ impl sealed::SessionEvent for Page {
             session: crate::Session { host: host.clone() },
         })
     }
-
-    fn blocking(data: crate::Page) -> crate::blocking::Page {
-        crate::blocking::Page { inner: data }
-    }
 }
 
 /// An event a handle's `events` reads by its marker, such as
 /// [`Console`]; only this module's markers implement it.
-pub trait PageEvent:
-    sealed::PageEvent<Built = Self::Data, BlockingBuilt = Self::BlockingData>
-    + Copy
-    + Send
-    + Sync
-    + 'static
-{
+pub trait PageEvent: sealed::PageEvent<Built = Self::Data> + Copy + Send + Sync + 'static {
     /// What a stream hands of the event: the value it opens, or its
     /// payload.
     type Data: Send + 'static;
-    /// What a blocking iterator hands of it.
-    type BlockingData: Send + 'static;
 }
 
 /// The page wrote a message to its console, `ConsoleMessage`: its type, text and location. Sent on each `page.on` call that listens to `console`, the only time the engine reads the page's console.
@@ -148,7 +114,6 @@ pub struct Console;
 
 impl PageEvent for Console {
     type Data = ::goodfetch_protocol::page::events::ConsoleMessage;
-    type BlockingData = ::goodfetch_protocol::page::events::ConsoleMessage;
 }
 
 impl sealed::PageEvent for Console {
@@ -161,20 +126,12 @@ impl sealed::PageEvent for Console {
     }
 
     type Built = ::goodfetch_protocol::page::events::ConsoleMessage;
-    type BlockingBuilt = ::goodfetch_protocol::page::events::ConsoleMessage;
 
     fn listen(
         host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
         params: ::goodfetch_protocol::page::events::PageOnParams,
     ) -> crate::EventStream<::goodfetch_protocol::page::events::ConsoleMessage> {
         host.listen("page.on", params, Self::NAME)
-    }
-
-    fn blocking(
-        data: ::goodfetch_protocol::page::events::ConsoleMessage,
-        _runtime: &crate::connection::BlockingRuntime,
-    ) -> ::goodfetch_protocol::page::events::ConsoleMessage {
-        data
     }
 }
 
@@ -184,7 +141,6 @@ pub struct WebError;
 
 impl PageEvent for WebError {
     type Data = ::goodfetch_protocol::page::events::WebError;
-    type BlockingData = ::goodfetch_protocol::page::events::WebError;
 }
 
 impl sealed::PageEvent for WebError {
@@ -197,20 +153,12 @@ impl sealed::PageEvent for WebError {
     }
 
     type Built = ::goodfetch_protocol::page::events::WebError;
-    type BlockingBuilt = ::goodfetch_protocol::page::events::WebError;
 
     fn listen(
         host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
         params: ::goodfetch_protocol::page::events::PageOnParams,
     ) -> crate::EventStream<::goodfetch_protocol::page::events::WebError> {
         host.listen("page.on", params, Self::NAME)
-    }
-
-    fn blocking(
-        data: ::goodfetch_protocol::page::events::WebError,
-        _runtime: &crate::connection::BlockingRuntime,
-    ) -> ::goodfetch_protocol::page::events::WebError {
-        data
     }
 }
 
@@ -220,7 +168,6 @@ pub struct Request;
 
 impl PageEvent for Request {
     type Data = ::goodfetch_protocol::page::events::PageRequest;
-    type BlockingData = ::goodfetch_protocol::page::events::PageRequest;
 }
 
 impl sealed::PageEvent for Request {
@@ -233,20 +180,12 @@ impl sealed::PageEvent for Request {
     }
 
     type Built = ::goodfetch_protocol::page::events::PageRequest;
-    type BlockingBuilt = ::goodfetch_protocol::page::events::PageRequest;
 
     fn listen(
         host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
         params: ::goodfetch_protocol::page::events::PageOnParams,
     ) -> crate::EventStream<::goodfetch_protocol::page::events::PageRequest> {
         host.listen("page.on", params, Self::NAME)
-    }
-
-    fn blocking(
-        data: ::goodfetch_protocol::page::events::PageRequest,
-        _runtime: &crate::connection::BlockingRuntime,
-    ) -> ::goodfetch_protocol::page::events::PageRequest {
-        data
     }
 }
 
@@ -256,7 +195,6 @@ pub struct RequestFinished;
 
 impl PageEvent for RequestFinished {
     type Data = ::goodfetch_protocol::page::events::PageRequest;
-    type BlockingData = ::goodfetch_protocol::page::events::PageRequest;
 }
 
 impl sealed::PageEvent for RequestFinished {
@@ -269,20 +207,12 @@ impl sealed::PageEvent for RequestFinished {
     }
 
     type Built = ::goodfetch_protocol::page::events::PageRequest;
-    type BlockingBuilt = ::goodfetch_protocol::page::events::PageRequest;
 
     fn listen(
         host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
         params: ::goodfetch_protocol::page::events::PageOnParams,
     ) -> crate::EventStream<::goodfetch_protocol::page::events::PageRequest> {
         host.listen("page.on", params, Self::NAME)
-    }
-
-    fn blocking(
-        data: ::goodfetch_protocol::page::events::PageRequest,
-        _runtime: &crate::connection::BlockingRuntime,
-    ) -> ::goodfetch_protocol::page::events::PageRequest {
-        data
     }
 }
 
@@ -292,7 +222,6 @@ pub struct RequestFailed;
 
 impl PageEvent for RequestFailed {
     type Data = ::goodfetch_protocol::page::events::PageRequest;
-    type BlockingData = ::goodfetch_protocol::page::events::PageRequest;
 }
 
 impl sealed::PageEvent for RequestFailed {
@@ -305,20 +234,12 @@ impl sealed::PageEvent for RequestFailed {
     }
 
     type Built = ::goodfetch_protocol::page::events::PageRequest;
-    type BlockingBuilt = ::goodfetch_protocol::page::events::PageRequest;
 
     fn listen(
         host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
         params: ::goodfetch_protocol::page::events::PageOnParams,
     ) -> crate::EventStream<::goodfetch_protocol::page::events::PageRequest> {
         host.listen("page.on", params, Self::NAME)
-    }
-
-    fn blocking(
-        data: ::goodfetch_protocol::page::events::PageRequest,
-        _runtime: &crate::connection::BlockingRuntime,
-    ) -> ::goodfetch_protocol::page::events::PageRequest {
-        data
     }
 }
 
@@ -328,7 +249,6 @@ pub struct Response;
 
 impl PageEvent for Response {
     type Data = ::goodfetch_protocol::page::events::PageExchange;
-    type BlockingData = ::goodfetch_protocol::page::events::PageExchange;
 }
 
 impl sealed::PageEvent for Response {
@@ -341,20 +261,12 @@ impl sealed::PageEvent for Response {
     }
 
     type Built = ::goodfetch_protocol::page::events::PageExchange;
-    type BlockingBuilt = ::goodfetch_protocol::page::events::PageExchange;
 
     fn listen(
         host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
         params: ::goodfetch_protocol::page::events::PageOnParams,
     ) -> crate::EventStream<::goodfetch_protocol::page::events::PageExchange> {
         host.listen("page.on", params, Self::NAME)
-    }
-
-    fn blocking(
-        data: ::goodfetch_protocol::page::events::PageExchange,
-        _runtime: &crate::connection::BlockingRuntime,
-    ) -> ::goodfetch_protocol::page::events::PageExchange {
-        data
     }
 }
 
@@ -364,7 +276,6 @@ pub struct WebSocket;
 
 impl PageEvent for WebSocket {
     type Data = crate::WebSocket;
-    type BlockingData = crate::blocking::WebSocket;
 }
 
 impl sealed::PageEvent for WebSocket {
@@ -377,7 +288,6 @@ impl sealed::PageEvent for WebSocket {
     }
 
     type Built = crate::WebSocket;
-    type BlockingBuilt = crate::blocking::WebSocket;
 
     fn listen(
         host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
@@ -404,13 +314,6 @@ impl sealed::PageEvent for WebSocket {
             },
         )
     }
-
-    fn blocking(
-        data: crate::WebSocket,
-        runtime: &crate::connection::BlockingRuntime,
-    ) -> crate::blocking::WebSocket {
-        crate::blocking::WebSocket::new(data, runtime)
-    }
 }
 
 /// The document of the page's main frame fired `load`. Sent on each `page.on` call that listens to `load`.
@@ -419,7 +322,6 @@ pub struct Load;
 
 impl PageEvent for Load {
     type Data = ::goodfetch_protocol::page::events::PageFired;
-    type BlockingData = ::goodfetch_protocol::page::events::PageFired;
 }
 
 impl sealed::PageEvent for Load {
@@ -432,20 +334,12 @@ impl sealed::PageEvent for Load {
     }
 
     type Built = ::goodfetch_protocol::page::events::PageFired;
-    type BlockingBuilt = ::goodfetch_protocol::page::events::PageFired;
 
     fn listen(
         host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
         params: ::goodfetch_protocol::page::events::PageOnParams,
     ) -> crate::EventStream<::goodfetch_protocol::page::events::PageFired> {
         host.listen("page.on", params, Self::NAME)
-    }
-
-    fn blocking(
-        data: ::goodfetch_protocol::page::events::PageFired,
-        _runtime: &crate::connection::BlockingRuntime,
-    ) -> ::goodfetch_protocol::page::events::PageFired {
-        data
     }
 }
 
@@ -455,7 +349,6 @@ pub struct DomContentLoaded;
 
 impl PageEvent for DomContentLoaded {
     type Data = ::goodfetch_protocol::page::events::PageFired;
-    type BlockingData = ::goodfetch_protocol::page::events::PageFired;
 }
 
 impl sealed::PageEvent for DomContentLoaded {
@@ -468,20 +361,12 @@ impl sealed::PageEvent for DomContentLoaded {
     }
 
     type Built = ::goodfetch_protocol::page::events::PageFired;
-    type BlockingBuilt = ::goodfetch_protocol::page::events::PageFired;
 
     fn listen(
         host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
         params: ::goodfetch_protocol::page::events::PageOnParams,
     ) -> crate::EventStream<::goodfetch_protocol::page::events::PageFired> {
         host.listen("page.on", params, Self::NAME)
-    }
-
-    fn blocking(
-        data: ::goodfetch_protocol::page::events::PageFired,
-        _runtime: &crate::connection::BlockingRuntime,
-    ) -> ::goodfetch_protocol::page::events::PageFired {
-        data
     }
 }
 
@@ -491,7 +376,6 @@ pub struct Crash;
 
 impl PageEvent for Crash {
     type Data = ::goodfetch_protocol::page::events::PageFired;
-    type BlockingData = ::goodfetch_protocol::page::events::PageFired;
 }
 
 impl sealed::PageEvent for Crash {
@@ -504,20 +388,12 @@ impl sealed::PageEvent for Crash {
     }
 
     type Built = ::goodfetch_protocol::page::events::PageFired;
-    type BlockingBuilt = ::goodfetch_protocol::page::events::PageFired;
 
     fn listen(
         host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
         params: ::goodfetch_protocol::page::events::PageOnParams,
     ) -> crate::EventStream<::goodfetch_protocol::page::events::PageFired> {
         host.listen("page.on", params, Self::NAME)
-    }
-
-    fn blocking(
-        data: ::goodfetch_protocol::page::events::PageFired,
-        _runtime: &crate::connection::BlockingRuntime,
-    ) -> ::goodfetch_protocol::page::events::PageFired {
-        data
     }
 }
 
@@ -527,7 +403,6 @@ pub struct Close;
 
 impl PageEvent for Close {
     type Data = ::goodfetch_protocol::page::events::PageFired;
-    type BlockingData = ::goodfetch_protocol::page::events::PageFired;
 }
 
 impl sealed::PageEvent for Close {
@@ -540,20 +415,12 @@ impl sealed::PageEvent for Close {
     }
 
     type Built = ::goodfetch_protocol::page::events::PageFired;
-    type BlockingBuilt = ::goodfetch_protocol::page::events::PageFired;
 
     fn listen(
         host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
         params: ::goodfetch_protocol::page::events::PageOnParams,
     ) -> crate::EventStream<::goodfetch_protocol::page::events::PageFired> {
         host.listen("page.on", params, Self::NAME)
-    }
-
-    fn blocking(
-        data: ::goodfetch_protocol::page::events::PageFired,
-        _runtime: &crate::connection::BlockingRuntime,
-    ) -> ::goodfetch_protocol::page::events::PageFired {
-        data
     }
 }
 
@@ -563,7 +430,6 @@ pub struct Popup;
 
 impl PageEvent for Popup {
     type Data = ::goodfetch_protocol::page::session_pages::PagePopup;
-    type BlockingData = ::goodfetch_protocol::page::session_pages::PagePopup;
 }
 
 impl sealed::PageEvent for Popup {
@@ -576,19 +442,11 @@ impl sealed::PageEvent for Popup {
     }
 
     type Built = ::goodfetch_protocol::page::session_pages::PagePopup;
-    type BlockingBuilt = ::goodfetch_protocol::page::session_pages::PagePopup;
 
     fn listen(
         host: &crate::host::Host<::goodfetch_protocol::page::PageId>,
         params: ::goodfetch_protocol::page::events::PageOnParams,
     ) -> crate::EventStream<::goodfetch_protocol::page::session_pages::PagePopup> {
         host.listen("page.on", params, Self::NAME)
-    }
-
-    fn blocking(
-        data: ::goodfetch_protocol::page::session_pages::PagePopup,
-        _runtime: &crate::connection::BlockingRuntime,
-    ) -> ::goodfetch_protocol::page::session_pages::PagePopup {
-        data
     }
 }

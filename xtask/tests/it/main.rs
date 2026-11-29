@@ -95,6 +95,8 @@ mod minute_ceiling;
 mod mocking_lockfile;
 mod models;
 mod modules;
+#[cfg(unix)]
+mod mutants;
 mod mutants_typescript;
 mod no_retry;
 mod notices;

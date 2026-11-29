@@ -450,8 +450,13 @@ mod macos {
                 }
             }
             SeatbeltOperation::MachLookupDns => match ("localhost", 80).to_socket_addrs() {
-                Ok(mut addrs) if addrs.next().is_some() => Report::Outcome(Outcome::Ok),
-                Ok(_) => Report::Outcome(Outcome::Errno(Errno::Eperm)),
+                Ok(mut addrs) => {
+                    if addrs.next().is_some() {
+                        Report::Outcome(Outcome::Ok)
+                    } else {
+                        Report::Outcome(Outcome::Errno(Errno::Eperm))
+                    }
+                }
                 Err(_) => Report::Outcome(Outcome::Errno(Errno::Eperm)),
             },
             SeatbeltOperation::ProcessFork => {

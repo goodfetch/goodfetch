@@ -623,6 +623,7 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
         .with_handler(crate::dataset_list::handler())
         .with_handler(crate::report::handler())
         .with_run_state_tables(work_items::TABLES)
+        .with_run_state_tables(crate::warc::TABLES)
         .with_run_state_tables(labels::TABLES)
         .with_run_state_tables(code_free::TABLES)
         .with_run_state_tables(hooks::TABLES)

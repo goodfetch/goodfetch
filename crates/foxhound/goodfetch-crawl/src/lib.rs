@@ -49,6 +49,7 @@ mod start;
 mod sync;
 mod tier_choice;
 mod tier_race;
+mod warc;
 mod work_items;
 
 pub use start::{CrawlRuntime, contribution, contribution_with};

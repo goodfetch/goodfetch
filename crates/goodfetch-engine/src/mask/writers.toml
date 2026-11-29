@@ -28,6 +28,11 @@ count = 1
 how = "holds no value: each Label's tier on each domain key, its samples' path segments and whether they matched"
 
 [[writer]]
+path = "crates/foxhound/goodfetch-crawl/src/warc.rs"
+count = 1
+how = "holds no value: each WARC file's sequence number, filename and committed byte length"
+
+[[writer]]
 path = "crates/foxhound/goodfetch-crawl/src/work_items.rs"
 count = 6
 how = "masked: a handler's failure is masked as `Scope::Kept` where the delivery receives it, a refused Record's `record_invalid` too; work items and outcomes hold URLs and the program's own data, and the reserved positions only a number; the request and Record counts hold an outcome's kind, its skip reason, Error code or Block cause (a code, never its message) and numbers"
@@ -326,6 +331,11 @@ how = "holds no value: the per-install layout's copies of run files, masked when
 path = "crates/goodfetch-engine/src/run_trace.rs"
 count = 1
 how = "masked: the Run trace's one writer: the request log's lines and the Provenance log's pass through the Run's `Mask`, `Scope::KeptOutput`; the CDP command log's hold each command's method alone"
+
+[[writer]]
+path = "crates/goodfetch-engine/src/run_trace/warc.rs"
+count = 4
+how = "masked: every WARC exchange passes through `SanitizedExchange::from_raw`, redacting credential headers (`Authorization`, `Cookie`, `Proxy-Authorization`, `Set-Cookie` values) and masking every resolved Secret value with `Scope::Kept` before reaching disk; rollback and cut-back opens only truncate uncommitted tails"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/saved_identities.rs"

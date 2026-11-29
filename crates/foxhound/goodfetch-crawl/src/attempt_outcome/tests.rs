@@ -196,6 +196,7 @@ fn committing(
         touch_visited: false,
         claim_judgement: None,
         discovered_feeds: None,
+        warc_files: Vec::new(),
         ending: Ending::Commit {
             commit: lease
                 .committing(state, &Masks::new(), records, ended_at())
@@ -295,6 +296,7 @@ fn a_failed_attempt_still_commits_what_it_learned() {
             touch_visited: false,
             claim_judgement: None,
             discovered_feeds: None,
+            warc_files: Vec::new(),
             ending: Ending::End {
                 work_item: leased.crawl_request.id.clone(),
                 lease_epoch: leased.lease_epoch,

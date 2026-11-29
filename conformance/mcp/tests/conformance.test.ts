@@ -100,20 +100,29 @@ rl.on("close", () => {
     }
   });
 
-  test("passes MCP conformance on Collie and the fixture server on Linux", async ({ testEnv }) => {
-    if (process.platform !== "linux") {
-      return;
-    }
-    const collieBin = toolPath(testEnv.tools, "collie");
-    const fixtureBin = buildFixtureServerIfMissing(collieBin);
-    const target = fs.existsSync(fixtureBin) ? "both" : "collie";
-    const res = await runNodeScript([
-      "--target",
-      target,
-      "--collie-bin",
-      collieBin,
-      ...(target === "both" ? ["--fixture-bin", fixtureBin] : []),
-    ]);
-    expect(res.code, `stdout:\n${res.stdout}\nstderr:\n${res.stderr}`).toBe(0);
-  });
+  test(
+    "passes MCP conformance on Collie and the fixture server on Linux",
+    { tags: ["story:11-233"] },
+    async ({ testEnv }) => {
+      if (process.platform !== "linux") {
+        return;
+      }
+      const collieBin = toolPath(testEnv.tools, "collie");
+      const fixtureBin = buildFixtureServerIfMissing(collieBin);
+      const target = fs.existsSync(fixtureBin) ? "both" : "collie";
+      // Pre-merge runs the newest revision (and its extensions at 2026-07-28);
+      // Release (and direct runs) run every supported revision (ADR 0070, #1369).
+      const revisionArgs =
+        process.env["GOODFETCH_TEST_SUITE"] === "pre-merge" ? ["2026-07-28"] : [];
+      const res = await runNodeScript([
+        ...revisionArgs,
+        "--target",
+        target,
+        "--collie-bin",
+        collieBin,
+        ...(target === "both" ? ["--fixture-bin", fixtureBin] : []),
+      ]);
+      expect(res.code, `stdout:\n${res.stdout}\nstderr:\n${res.stderr}`).toBe(0);
+    },
+  );
 });

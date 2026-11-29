@@ -227,11 +227,34 @@ fn release_nightly_workflow_enforces_fixed_order_oidc_and_channel_exclusions() {
     assert!(!raw.contains("twine upload"));
     assert!(!raw.contains("uv publish"));
     assert!(!raw.contains("homebrew-tap"));
+    assert!(
+        raw.contains("target/release-attested/wheels/*.whl.sigstore.json"),
+        "nightly pre-release must upload wheel Sigstore bundles so python-index links provenance (issues 143, 205)"
+    );
+    assert!(
+        raw.contains("goodfetch-${product}${variant}.tar"),
+        "nightly Linux channel smoke must stage all five OCI tags using unified tar names (issues 143, 202)"
+    );
+    let release_raw =
+        std::fs::read_to_string(root().join(".github/workflows/release.yml")).unwrap();
+    assert!(
+        release_raw.contains("goodfetch-${product}${variant}.tar")
+            && release_raw.contains("for variant in \"\" -slim -full -node -python; do"),
+        "release Linux channel smoke must stage all five OCI tags using unified tar names"
+    );
 
-    // 5. verify-bytes.sh checks --version, attached-engine hello handshake, wheels and npm.
+    // 5. verify-bytes.sh checks --version, attached-engine hello handshake, wheels and npm;
+    //    smoke-channel.sh checks all five OCI tags offline, Clean-up rules, and turn-by-turn RPC.
     let verify_script = std::fs::read_to_string(root().join("ci/release/verify-bytes.sh")).unwrap();
     assert!(verify_script.contains("attached-engine"));
     assert!(verify_script.contains("method:\"hello\""));
     assert!(verify_script.contains("goodfetch-collie"));
     assert!(verify_script.contains("goodfetch-foxhound"));
+
+    let smoke_script = std::fs::read_to_string(root().join("ci/release/smoke-channel.sh")).unwrap();
+    assert!(smoke_script.contains("clean-up-rules/manifest.json"));
+    assert!(smoke_script.contains("goodfetch-${product}${variant}.tar"));
+    assert!(smoke_script.contains("missing staged OCI image"));
+    assert!(smoke_script.contains("run.new_page"));
+    assert!(smoke_script.contains("browser_not_installed"));
 }

@@ -1,7 +1,8 @@
-# Area 9's user stories (specs #601 and #602, AI and agent, Collie, parts 1
-# and 2: stories 1 to 118), the declared `story:9-<id>` Features of ADR 0072,
-# every story of spec #601's User Stories: each story is Collie's and due at
-# M4 (ADRs 0058, 0094), and a story without a Journey carries ADR 0075's
+# Area 9's user stories: specs #601 and #602 (AI and agent, Collie, parts 1
+# and 2: stories 1 to 118) and spec #603 (AI and agent, Foxhound: stories
+# 201 to 222), the declared `story:9-<id>` Features of ADR 0072. Each story
+# is due at M4 (ADRs 0058, 0094); Foxhound's stories carry
+# `product = "foxhound"`. A story without a Journey carries ADR 0075's
 # reason (`actor`, `part` or `reach`). The specs' issues keep the full text;
 # this copy is the one the Feature check reads. Never renumber or reuse an
 # ID: a removed story stays with `status = "retired"` and a `reason`.
@@ -943,3 +944,196 @@ milestone = "M4 Everything else"
 journey = false
 not_journey = "actor"
 status = "active"
+
+[[story]]
+id = 201
+title = "As a crawl developer, I want `ctx.page.extract(instruction, schema)` in a handler, on every fetch tier, journaled, fenced by the work item's lease and counted in the crawl's Run, so that AI extraction is one line inside my crawl (V3-01, P20)."
+milestone = "M4 Everything else"
+journey = true
+status = "active"
+product = "foxhound"
+
+[[story]]
+id = 202
+title = "As a crawl developer, I want a reading verb on an HTTP-tier page to run on the fetched document with no browser, so that learned extraction costs no browser time."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+status = "active"
+product = "foxhound"
+
+[[story]]
+id = 203
+title = "As a crawl developer, I want an acting verb or an Agent's task on an HTTP-tier page to escalate to the browser under `fetch.tier: auto`, and to fail with `browser_required` under a forced tier, so that a Label never silently switches tiers against my setting (ADR 0093)."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+status = "active"
+product = "foxhound"
+
+[[story]]
+id = 204
+title = "As a crawl developer, I want the crawl's Run to name its Plan file at its start, so that what was learned on page layouts is a file I commit (K02)."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+status = "active"
+product = "foxhound"
+
+[[story]]
+id = 205
+title = "As a crawl developer, I want `extract` to compile once per page layout and replay with no model call on every later page of that layout, concurrent handlers waiting for the first compile, so that a thousand books cost one compile (golden scenario 08, P03)."
+milestone = "M4 Everything else"
+journey = true
+status = "active"
+product = "foxhound"
+
+[[story]]
+id = 206
+title = "As a crawl developer, I want a page whose layout no longer matches what was learned to get one Repair, and a Drift that remains to end the request `failed` with `plan_drift`, so that a changed layout is never extracted silently (pitfall S09)."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+status = "active"
+product = "foxhound"
+
+[[story]]
+id = 207
+title = "As a crawl developer, I want an extraction whose model never answers validly to end its request `failed` with `extraction_invalid` carrying each field's issue, the model and the strategy, so that one bad book is visible and the crawl goes on."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+status = "active"
+product = "foxhound"
+
+[[story]]
+id = 208
+title = "As a crawl developer, I want a model provider outage to raise the retryable `model_unavailable`, retried under `crawl.retry.max`, then recorded as the request's `failed` outcome, so that a blip does not lose a book."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+status = "active"
+product = "foxhound"
+
+[[story]]
+id = 209
+title = "As a crawl developer, I want `ai.allowance.price` (or `tokens`, `calls`) set where the crawl's Run starts to refuse every model call once a call's worst case does not fit, while learned steps keep replaying, so that model use stops at my figure and the crawl finishes (ADR 0107, P42)."
+milestone = "M4 Everything else"
+journey = true
+status = "active"
+product = "foxhound"
+
+[[story]]
+id = 210
+title = "As a crawl developer, I want a refusal that escapes my handler to end its request `skipped` with `model_allowance` and the error's message, and one I catch to let me push a Record marking the book unextracted, so that I decide what an unextracted book leaves behind."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+status = "active"
+product = "foxhound"
+
+[[story]]
+id = 211
+title = "As a crawl developer, I want the Run to end `finished` and `incomplete`, its Completeness naming the allowance and the count of requests it skipped, and `run.outcomes({ kinds: [\"skipped\"] })` to list them, so that I report which books were left and why."
+milestone = "M4 Everything else"
+journey = true
+status = "active"
+product = "foxhound"
+
+[[story]]
+id = 212
+title = "As a crawl developer, I want the allowance counted once for a Partitioned crawl across its Partitions, so that splitting a crawl never multiplies my figure (ADR 0107)."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+status = "active"
+product = "foxhound"
+
+[[story]]
+id = 213
+title = "As a crawl developer, I want an Agent's task in a handler bounded by `timeout.handler`, its navigation governed by Politeness and robots.txt, and a refused navigation given back to the model, so that an Agent inside a crawl stays polite (ADR 0100)."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+status = "active"
+product = "foxhound"
+
+[[story]]
+id = 214
+title = "As a crawl developer, I want the model calls of a discarded attempt counted in Usage and the allowance, so that a retried request never hides spend (ADR 0107)."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+status = "active"
+product = "foxhound"
+
+[[story]]
+id = 215
+title = "As a crawl developer, I want `runHandler` with the testing kit's `scriptedExtraction(data)` to run a Label's handler on a saved page with the locators and Value transforms that read `data` in compiled mode, a value not on the page leaving its field to `extraction_incomplete`, and to return `skipped` with `model_allowance` for an escaping refusal, so that I test AI handlers offline (ADRs 0105, 0117)."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+status = "active"
+product = "foxhound"
+
+[[story]]
+id = 216
+title = "As a crawl developer, I want a crawl started with its Plan, `plan.frozen` and a Response recording to replay every AI step with neither a request nor a model call, so that my CI never calls a model."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+status = "active"
+product = "foxhound"
+
+[[story]]
+id = 217
+title = "As a person, I want `run.crawl_from_prompt(\"collect every book's title and price from books.example\")` to return a crawl declaration (seeds, Labels with link patterns and Payload schemas, a Dataset schema, each Label's extraction instruction, and settings) without starting anything, so that I review what will run before it runs."
+milestone = "M4 Everything else"
+journey = true
+status = "active"
+product = "foxhound"
+
+[[story]]
+id = 218
+title = "As a person, I want the compile to read at most a few sample pages, through Politeness and robots.txt, and to report for each Label's link pattern how many sampled links it matched, so that a pattern that matches nothing is visible before the crawl."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+status = "active"
+product = "foxhound"
+
+[[story]]
+id = 219
+title = "As a person, I want the declaration's extraction instructions to be ordinary `extract` calls that the crawl's Plan learns on its first pages, so that a prompt-made crawl replays like a hand-written one."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+status = "active"
+product = "foxhound"
+
+[[story]]
+id = 220
+title = "As a person, I want starting the reviewed declaration to be an explicit separate call, so that a prompt never starts a crawl by itself."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+status = "active"
+product = "foxhound"
+
+[[story]]
+id = 221
+title = "As a program author, I want a crawl seeded from `search.web` results, so that a research crawl starts from a query."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "reach"
+status = "active"
+product = "foxhound"
+
+[[story]]
+id = 222
+title = "As a program author, I want seeds from a provider whose results may not be kept refused with `search_results_not_keepable`, and a Model provider's built-in search never a source of seeds, so that search terms are respected (ADR 0011)."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+status = "active"
+product = "foxhound"

@@ -64,7 +64,7 @@ fn seed_index_for_kettle(env: &TestEnv) {
     let (signer, trust) = SignedSetSigner::for_root(
         "k1",
         "https://token.actions.githubusercontent.com",
-        "https://github.com/goodfetch/goodfetch/.github/workflows/plugin-index.yml@refs/heads/main",
+        "https://github.com/goodfetch/goodfetch/.github/workflows/plugin-index-publish.yml@refs/heads/main",
         [0x77; 32],
     );
     let now: Timestamp = "2026-01-05T09:00:00Z".parse().unwrap();

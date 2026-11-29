@@ -184,10 +184,20 @@ jobs:
         uses: ./.github/actions/xtask # zizmor: ignore[self-repository] actionlint lacks the $/ form
       - name: Install gitleaks
         run: ci/host/gitleaks.sh
-      - name: Stage release installers into assets
+      - name: Stage release installers and Clean-up rules into assets
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.validate-version.outputs.version }}
         run: |
           cp install/collie.sh install/collie.ps1 install/foxhound.sh install/foxhound.ps1 \
             target/release-packaged/assets/
+          release_line="${RELEASE_VERSION%%-*}"
+          release_line="${release_line%.*}"
+          cargo run --quiet --locked --bin xtask -- release pin-clean-up-rules \
+            --line "$release_line" \
+            --registry https://ghcr.io \
+            --out-assets target/release-packaged/assets \
+            --out-notes target/release-packaged/clean-up-rules-notes.md
           cargo run --quiet --locked --bin xtask -- release assets \
             --folder target/release-packaged/assets
       - name: Install cosign for keyless Sigstore signatures
@@ -521,6 +531,10 @@ jobs:
           fi
           {
             printf 'Goodfetch Collie and Goodfetch Foxhound v%s.\n\n' "$RELEASE_VERSION"
+            if [[ -f target/release-attested/clean-up-rules-notes.md ]]; then
+              cat target/release-attested/clean-up-rules-notes.md
+              printf '\n'
+            fi
             printf '## Sizes\n\n'
             cat target/release-size-table/release-size-table.md
             if [[ -f target/cloud-run-notes/candidate-notes.md ]]; then
@@ -539,7 +553,8 @@ jobs:
             --title "v${RELEASE_VERSION}" \
             --notes-file target/release-notes.md \
             target/release-attested/assets/* \
-            target/release-attested/wheels/*.whl
+            target/release-attested/wheels/*.whl \
+            target/release-attested/wheels/*.whl.sigstore.json
 
   publish-crates:
     name: publish-crates
@@ -694,24 +709,26 @@ jobs:
           for product in collie foxhound; do
             for variant in "" -slim -full -node -python; do
               oci_tar="target/release-attested/oci/images/${product}-${RELEASE_VERSION}${variant}.oci.tar"
-              if [[ -f "$oci_tar" ]]; then
-                digest_file="target/oci-digests/${product}${variant}.digest"
+              if [[ ! -f "$oci_tar" ]]; then
+                echo "error: missing required OCI image tar: $oci_tar" >&2
+                exit 1
+              fi
+              digest_file="target/oci-digests/${product}${variant}.digest"
+              cargo run --quiet --locked --bin xtask -- release oci-push \
+                --layout "$oci_tar" \
+                --registry "https://${OCI_REGISTRY}" \
+                --repository "goodfetch/${product}" \
+                --tag "${RELEASE_VERSION}${variant}" \
+                --digest-out "$digest_file"
+              if [[ -n "$OCI_MOVING_TAG" && -z "$variant" ]]; then
                 cargo run --quiet --locked --bin xtask -- release oci-push \
                   --layout "$oci_tar" \
                   --registry "https://${OCI_REGISTRY}" \
                   --repository "goodfetch/${product}" \
-                  --tag "${RELEASE_VERSION}${variant}" \
-                  --digest-out "$digest_file"
-                if [[ -n "$OCI_MOVING_TAG" && -z "$variant" ]]; then
-                  cargo run --quiet --locked --bin xtask -- release oci-push \
-                    --layout "$oci_tar" \
-                    --registry "https://${OCI_REGISTRY}" \
-                    --repository "goodfetch/${product}" \
-                    --tag "$OCI_MOVING_TAG"
-                fi
-                digest=$(cat "$digest_file")
-                cosign sign --yes "${OCI_REGISTRY}/goodfetch/${product}@${digest}"
+                  --tag "$OCI_MOVING_TAG"
               fi
+              digest=$(cat "$digest_file")
+              cosign sign --yes "${OCI_REGISTRY}/goodfetch/${product}@${digest}"
             done
             chart_dir="target/release-attested/oci/charts/${product}"
             if [[ -d "$chart_dir" ]]; then
@@ -743,7 +760,7 @@ jobs:
         with:
           name: release-oci-digests
           path: target/oci-digests
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   publish-github-release:
     name: publish-github-release
@@ -893,10 +910,17 @@ jobs:
             "@goodfetch/foxhound-linux-x64@${RELEASE_VERSION}" \
             "@goodfetch/foxhound@${RELEASE_VERSION}"
           for product in collie foxhound; do
-            digest=$(cat "target/smoke-staged/oci-digests/${product}.digest")
-            image_ref="ghcr.io/goodfetch/${product}@${digest}"
-            docker pull "$image_ref"
-            docker save -o "target/smoke-staged/oci/goodfetch-${product}.tar" "$image_ref"
+            for variant in "" -slim -full -node -python; do
+              digest_file="target/smoke-staged/oci-digests/${product}${variant}.digest"
+              if [[ ! -f "$digest_file" ]]; then
+                echo "error: missing required OCI digest file: $digest_file" >&2
+                exit 1
+              fi
+              digest=$(cat "$digest_file")
+              image_ref="ghcr.io/goodfetch/${product}@${digest}"
+              docker pull "$image_ref"
+              docker save -o "target/smoke-staged/oci/goodfetch-${product}${variant}.tar" "$image_ref"
+            done
           done
       - name: Set up the OS services the tests use
         run: ci/os-services.sh setup

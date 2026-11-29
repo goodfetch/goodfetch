@@ -367,6 +367,13 @@ fn change_everything<'a>(workspace: &'a Workspace, products: Products, changed: 
         .collect();
 }
 
+fn is_package_readme(path: &RepoPath) -> bool {
+    path.as_str().ends_with("/README.md")
+        && ["sdks", "adapters", "integrations", "crates"]
+            .iter()
+            .any(|folder| path.is_in(folder))
+}
+
 fn changed<'a>(workspace: &'a Workspace, paths: &[RepoPath], products: Products) -> Changed<'a> {
     let mut changed = Changed {
         jobs: BTreeSet::new(),
@@ -376,7 +383,11 @@ fn changed<'a>(workspace: &'a Workspace, paths: &[RepoPath], products: Products)
     };
     let mut everything = false;
     for path in paths {
-        if path.is_in("docs") || path.is_in("website") || path.is_in(CATALOG_CRATE) {
+        if path.is_in("docs")
+            || path.is_in("website")
+            || path.is_in(CATALOG_CRATE)
+            || is_package_readme(path)
+        {
             changed.jobs.insert(Job::Docs);
         }
         if is_prompt_affecting(path) {

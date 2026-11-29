@@ -45,8 +45,7 @@ const ATT_SEED: [u8; 32] = [0x61; 32];
 const IDX_KEY_ID: &str = "index-update-key-1";
 const IDX_SEED: [u8; 32] = [0x62; 32];
 const IDX_ISSUER: &str = "https://token.actions.githubusercontent.com";
-const IDX_WORKFLOW: &str =
-    "https://github.com/goodfetch/goodfetch/.github/workflows/plugin-index.yml@refs/heads/main";
+const IDX_WORKFLOW: &str = "https://github.com/goodfetch/goodfetch/.github/workflows/plugin-index-publish.yml@refs/heads/main";
 
 fn original_signer() -> SignerIdentity {
     SignerIdentity {

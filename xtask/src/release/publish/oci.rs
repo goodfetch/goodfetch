@@ -16,12 +16,23 @@
 //!   the registry makes it on the first push, so no first publish by hand.
 
 use std::collections::BTreeSet;
+use std::net::{IpAddr, ToSocketAddrs as _};
 use std::path::Path;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
 use ureq::http::Response;
 use ureq::{Agent, Body};
+
+/// Maximum response body size for OCI manifests and image indices (4 MiB).
+pub(in crate::release) const MAX_OCI_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum response body size for OCI bundle layers and Clean-up rules blobs (256 MiB).
+pub(in crate::release) const MAX_OCI_LAYER_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum response body size for OCI bearer token exchanges (256 KiB).
+const MAX_OCI_TOKEN_BYTES: u64 = 256 * 1024;
+/// Maximum redirect hops followed by [`OciPullClient`].
+const MAX_REDIRECTS: usize = 5;
 
 use super::super::{ProductVersion, Stage, assets};
 use super::{PackageState, Step};
@@ -349,23 +360,364 @@ impl<'a> Registry<'a> {
             repository,
             &format!("repository:{repository}:pull"),
             self.token,
+            is_loopback_base_url(self.url),
         )
+    }
+}
+
+/// Validates that `digest` has the strict `sha256:<64-hex>` form and returns
+/// the 64-character hex slice.
+pub(in crate::release) fn validate_sha256_digest(digest: &str) -> Result<&str> {
+    let hex = digest
+        .strip_prefix("sha256:")
+        .with_context(|| format!("unsupported OCI digest {digest:?} (expected sha256:<64-hex>)"))?;
+    ensure!(
+        hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        "invalid OCI sha256 digest {digest:?}"
+    );
+    Ok(hex)
+}
+
+/// Returns whether `base_url` names a loopback HTTP/HTTPS registry
+/// (`127.0.0.1`, `localhost`, or `[::1]`).
+pub(in crate::release) fn is_loopback_base_url(base_url: &str) -> bool {
+    let Some(rest) = base_url
+        .strip_prefix("http://")
+        .or_else(|| base_url.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let Ok((host, _)) = split_authority_host_port(authority) else {
+        return false;
+    };
+    is_loopback_host(host)
+}
+
+/// Validates an OCI registry, blob redirect, or bearer-token `realm` URL
+/// against SSRF and plaintext downgrade attacks.
+pub(in crate::release) fn validate_remote_url(raw_url: &str, allow_loopback: bool) -> Result<()> {
+    ensure!(
+        !raw_url.is_empty()
+            && !raw_url
+                .bytes()
+                .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control()),
+        "invalid OCI URL {raw_url:?}"
+    );
+    let (is_https, rest) = if let Some(rest) = raw_url.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = raw_url.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        bail!("refusing OCI URL with unsupported scheme: {raw_url:?}");
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    ensure!(
+        !authority.is_empty() && !authority.contains('@'),
+        "refusing OCI URL with missing host or embedded credentials: {raw_url:?}"
+    );
+    let (host, port) = split_authority_host_port(authority)?;
+    if is_loopback_host(host) {
+        ensure!(
+            allow_loopback,
+            "refusing loopback OCI URL {raw_url:?} without explicit loopback override"
+        );
+        return Ok(());
+    }
+    ensure!(
+        is_https,
+        "refusing plaintext HTTP OCI URL {raw_url:?} for non-loopback host"
+    );
+    validate_public_host(host, port.unwrap_or(443), raw_url)
+}
+
+fn split_authority_host_port(authority: &str) -> Result<(&str, Option<u16>)> {
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let (host, rest) = after_open
+            .split_once(']')
+            .with_context(|| format!("invalid bracketed IPv6 authority {authority:?}"))?;
+        let port = if rest.is_empty() {
+            None
+        } else {
+            let raw_port = rest
+                .strip_prefix(':')
+                .with_context(|| format!("invalid port suffix in authority {authority:?}"))?;
+            let parsed: u16 = raw_port
+                .parse()
+                .with_context(|| format!("invalid port in authority {authority:?}"))?;
+            ensure!(parsed != 0, "port 0 is not allowed in {authority:?}");
+            Some(parsed)
+        };
+        ensure!(!host.is_empty(), "empty IPv6 host in {authority:?}");
+        return Ok((host, port));
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, raw_port)) => {
+            let parsed: u16 = raw_port
+                .parse()
+                .with_context(|| format!("invalid port in authority {authority:?}"))?;
+            ensure!(parsed != 0, "port 0 is not allowed in {authority:?}");
+            (host, Some(parsed))
+        }
+        None => (authority, None),
+    };
+    ensure!(!host.is_empty(), "empty host in {authority:?}");
+    Ok((host, port))
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            let cgnat = a == 100 && (b & 0b1100_0000) == 64;
+            let benchmark = a == 198 && (b == 18 || b == 19);
+            let reserved = a >= 240;
+            let this_net = a == 0;
+            !v4.is_loopback()
+                && !v4.is_private()
+                && !v4.is_link_local()
+                && !v4.is_broadcast()
+                && !v4.is_documentation()
+                && !v4.is_multicast()
+                && !v4.is_unspecified()
+                && !cgnat
+                && !benchmark
+                && !reserved
+                && !this_net
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let segments = v6.segments();
+            let unique_local = (segments[0] & 0xfe00) == 0xfc00;
+            let link_local = (segments[0] & 0xffc0) == 0xfe80;
+            let documentation = segments[0] == 0x2001 && segments[1] == 0x0db8;
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !unique_local
+                && !link_local
+                && !documentation
+        }
+    }
+}
+
+fn validate_public_host(host: &str, port: u16, raw_url: &str) -> Result<()> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        ensure!(
+            is_public_ip(ip),
+            "refusing non-public IP {ip} in OCI URL {raw_url:?}"
+        );
+        return Ok(());
+    }
+    let lowered = host.to_ascii_lowercase();
+    let trimmed = lowered.trim_end_matches('.');
+    let last_label = trimmed.rsplit('.').next().unwrap_or("");
+    ensure!(
+        !trimmed.is_empty()
+            && trimmed.len() <= 253
+            && trimmed.contains('.')
+            && !matches!(last_label, "localhost" | "local" | "internal")
+            && trimmed
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+            && !trimmed.starts_with(['.', '-'])
+            && !trimmed.ends_with(['.', '-']),
+        "refusing unsafe or internal host {host:?} in OCI URL {raw_url:?}"
+    );
+    // Reject octal/hex/decimal IPv4 obfuscations such as `0177.0.0.1` or `2130706433`.
+    ensure!(
+        !last_label.bytes().all(|byte| byte.is_ascii_digit()) && !last_label.starts_with("0x"),
+        "refusing numeric host {host:?} in OCI URL {raw_url:?}"
+    );
+    if let Ok(addrs) = (trimmed, port).to_socket_addrs() {
+        for addr in addrs {
+            ensure!(
+                is_public_ip(addr.ip()),
+                "refusing OCI host {host:?} resolving to non-public IP {}",
+                addr.ip()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn url_origin(raw_url: &str) -> Option<&str> {
+    let scheme_end = raw_url.find("://")?;
+    let after_scheme = &raw_url[scheme_end + 3..];
+    let authority_len = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    Some(&raw_url[..scheme_end + 3 + authority_len])
+}
+
+/// Authenticated OCI pull client shared by Clean-up rules pinning and Plugin
+/// index validation (ADRs 0033 and 0047).
+pub(in crate::release) struct OciPullClient<'a> {
+    agent: &'a Agent,
+    repository: &'a str,
+    github_token: Option<&'a str>,
+    bearer: Option<String>,
+    allow_loopback: bool,
+}
+
+impl<'a> OciPullClient<'a> {
+    pub(in crate::release) fn new(
+        agent: &'a Agent,
+        repository: &'a str,
+        github_token: Option<&'a str>,
+        allow_loopback: bool,
+    ) -> Self {
+        Self {
+            agent,
+            repository,
+            github_token,
+            bearer: None,
+            allow_loopback,
+        }
+    }
+
+    /// GETs `url`, handling one `401` Bearer token exchange and up to
+    /// [`MAX_REDIRECTS`] SSRF-validated redirects (stripping `Authorization`
+    /// when a redirect changes origin).
+    pub(in crate::release) fn get(
+        &mut self,
+        url: &str,
+        accept: Option<&str>,
+    ) -> Result<Response<Body>> {
+        validate_remote_url(url, self.allow_loopback)?;
+        let initial_origin = url_origin(url).map(str::to_owned);
+        let mut current_url = url.to_owned();
+        let mut send_auth = true;
+        let mut exchanged_once = false;
+
+        for _ in 0..=MAX_REDIRECTS {
+            let token = if send_auth {
+                self.bearer.as_deref().or(self.github_token)
+            } else {
+                None
+            };
+            let mut req = self.agent.get(&current_url);
+            if let Some(accept) = accept {
+                req = req.header("Accept", accept);
+            }
+            if let Some(token) = token.filter(|t| !t.is_empty()) {
+                req = req.header("Authorization", &format!("Bearer {token}"));
+            }
+            let resp = req
+                .call()
+                .with_context(|| format!("requesting {current_url}"))?;
+
+            if resp.status() == 401
+                && send_auth
+                && !exchanged_once
+                && let Some(header) = resp
+                    .headers()
+                    .get("www-authenticate")
+                    .and_then(|value| value.to_str().ok())
+            {
+                let scope = format!("repository:{}:pull", self.repository);
+                let exchanged = exchange_bearer_token(
+                    self.agent,
+                    header,
+                    self.repository,
+                    &scope,
+                    self.github_token,
+                    self.allow_loopback,
+                )?;
+                self.bearer = Some(exchanged);
+                exchanged_once = true;
+                continue;
+            }
+
+            if matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308)
+                && let Some(location) = resp
+                    .headers()
+                    .get("location")
+                    .and_then(|value| value.to_str().ok())
+            {
+                let next_url =
+                    if location.starts_with("http://") || location.starts_with("https://") {
+                        location.to_owned()
+                    } else if location.starts_with('/') {
+                        let origin = url_origin(&current_url).with_context(|| {
+                            format!("resolving relative redirect from {current_url}")
+                        })?;
+                        format!("{origin}{location}")
+                    } else {
+                        bail!("refusing relative OCI redirect {location:?} from {current_url}");
+                    };
+                validate_remote_url(&next_url, self.allow_loopback)?;
+                if url_origin(&next_url) != initial_origin.as_deref() {
+                    send_auth = false;
+                }
+                current_url = next_url;
+                continue;
+            }
+
+            return Ok(resp);
+        }
+        bail!("too many redirects fetching {url}")
+    }
+
+    /// GETs `url`, enforces `max_bytes`, and verifies the body matches
+    /// `expected_digest` (`sha256:<64-hex>`), validating `expected_digest`
+    /// before any network request is made.
+    pub(in crate::release) fn get_verified(
+        &mut self,
+        url: &str,
+        accept: Option<&str>,
+        expected_digest: &str,
+        max_bytes: u64,
+    ) -> Result<Vec<u8>> {
+        let expected_hex = validate_sha256_digest(expected_digest)?;
+        let mut resp = self.get(url, accept)?;
+        ensure!(resp.status() == 200, "{url} answered {}", resp.status());
+        let bytes = resp
+            .body_mut()
+            .with_config()
+            .limit(max_bytes)
+            .read_to_vec()
+            .with_context(|| format!("reading {url} (limit {max_bytes} bytes)"))?;
+        let actual_hex = format!("{:x}", Sha256::digest(&bytes));
+        ensure!(
+            actual_hex.eq_ignore_ascii_case(expected_hex),
+            "OCI digest mismatch for {url}: expected {expected_digest}, got sha256:{actual_hex}"
+        );
+        Ok(bytes)
     }
 }
 
 /// Exchanges a `401` response's `WWW-Authenticate: Bearer ...` challenge for
 /// an OCI registry bearer token (pull or push), authenticating with `token`
-/// (e.g. `GITHUB_TOKEN`) via Basic auth when supplied.
+/// (e.g. `GITHUB_TOKEN`) via Basic auth when supplied, and validating
+/// `challenge.realm` against SSRF rules.
 pub(in crate::release) fn exchange_bearer_token(
     agent: &Agent,
     www_authenticate: &str,
     repository: &str,
     default_scope: &str,
     token: Option<&str>,
+    allow_loopback: bool,
 ) -> Result<String> {
     let challenge = bearer_challenge(www_authenticate)
         .with_context(|| format!("401 with no Bearer challenge ({www_authenticate:?})"))?;
-    request_bearer_token(agent, &challenge, repository, default_scope, token)
+    request_bearer_token(
+        agent,
+        &challenge,
+        repository,
+        default_scope,
+        token,
+        allow_loopback,
+    )
 }
 
 fn request_bearer_token(
@@ -374,7 +726,9 @@ fn request_bearer_token(
     repository: &str,
     default_scope: &str,
     token: Option<&str>,
+    allow_loopback: bool,
 ) -> Result<String> {
+    validate_remote_url(&challenge.realm, allow_loopback)?;
     let scope = challenge.scope.as_deref().unwrap_or(default_scope);
     let request = agent
         .get(&challenge.realm)
@@ -406,6 +760,8 @@ fn request_bearer_token(
     }
     let answer: PullToken = response
         .body_mut()
+        .with_config()
+        .limit(MAX_OCI_TOKEN_BYTES)
         .read_json()
         .with_context(|| format!("reading {}'s OCI token", challenge.realm))?;
     answer

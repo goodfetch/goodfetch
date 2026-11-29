@@ -3,18 +3,19 @@
 # `foxhound`) against the local Proving ground under ADR 0043's outbound deny
 # (ADRs 0049, 0061, 0069, 0076 and 0094; issue 206).
 #
-# Required deployment targets (all five of ADR 0049 minus Cloud Run #209 run for
-# both Products; any skipped or failed target fails the job):
-#   1. compose  Docker Compose with each Product's OCI image
-#   2. kind     kind cluster installing each Product's Helm chart + drain on pod delete
-#   3. systemd  systemd system unit running each Product executable's `daemon run`
-#   4. lambda   AWS Lambda container image under AWS Runtime Interface Emulator
-#   5. edge     TypeScript SDK across edge runtimes against local Daemon / Proving ground
-# Optional opt-in targets: `cloud-run`, `browser-host`.
+# Required deployment targets (all seven of ADR 0049 + issue 206's 2026-10-17
+# amendment run for both Products; any skipped or failed target fails the job):
+#   1. compose      Docker Compose with each Product's OCI image
+#   2. kind         kind cluster installing each Product's Helm chart + drain on pod delete
+#   3. systemd      systemd system unit running each Product executable's `daemon run`
+#   4. lambda       AWS Lambda container image under AWS Runtime Interface Emulator
+#   5. edge         TypeScript SDK across edge runtimes against local Daemon / Proving ground
+#   6. cloud-run    Cloud Run contract (PORT, plain HTTP behind TLS-terminating proxy, K_SERVICE, SIGTERM -> SIGKILL 10s)
+#   7. browser-host Browser host (`browser-host --listen`) readiness + clean shutdown
 #
 # Usage:
 #   ci/release/deploy-smoke/run.sh [--junit <path>] [--products collie,foxhound]
-#                                  [--targets compose,kind,systemd,lambda,edge]
+#                                  [--targets compose,kind,systemd,lambda,edge,cloud-run,browser-host]
 #                                  [--runner <executable>]
 set -euo pipefail
 
@@ -23,7 +24,7 @@ cd "$root"
 
 junit_out="target/junit/deploy-smoke.xml"
 products_csv="collie,foxhound"
-targets_csv="compose,kind,systemd,lambda,edge"
+targets_csv="compose,kind,systemd,lambda,edge,cloud-run,browser-host"
 custom_runner=""
 
 while [[ $# -gt 0 ]]; do
@@ -76,8 +77,8 @@ start_proving_ground() {
 IFS=',' read -r -a products <<<"$products_csv"
 IFS=',' read -r -a targets <<<"$targets_csv"
 
-# All five targets of issue 206 must be present; omitting any fails the job.
-required_targets=(compose kind systemd lambda edge)
+# All seven targets of issue 206 must be present; omitting any fails the job.
+required_targets=(compose kind systemd lambda edge cloud-run browser-host)
 
 run_compose() {
   local product=$1
@@ -189,31 +190,118 @@ run_edge() {
 
 run_cloud_run() {
   local product=$1
-  # Opt-in Cloud Run contract check (ADR 0076 / issue 209): PORT, K_SERVICE,
-  # SIGTERM followed by SIGKILL after 10s.
+  # Cloud Run contract check (ADR 0049, ADR 0076; issue 206 amendment):
+  # PORT, plain HTTP behind a TLS-terminating proxy (`daemon.tls.upstream`),
+  # K_SERVICE, `/livez` readiness, and SIGTERM followed by SIGKILL after 10s.
   command -v docker >/dev/null 2>&1 || return 77
   local image="goodfetch/${product}:deploy-smoke"
   docker image inspect "$image" >/dev/null 2>&1 || return 77
+  start_proving_ground
+  local version major major_folder rest
+  version=$(awk -F'"' '/^version = / {print $2; exit}' "$root/Cargo.toml")
+  major="${version%%.*}"
+  if [[ "$major" == "0" ]]; then
+    rest="${version#0.}"
+    major_folder="0.${rest%%.*}"
+  else
+    major_folder="$major"
+  fi
+  local policy="$scratch/cloud-run-${product}-policy.toml"
+  cat >"$policy" <<EOF
+version = "0.1"
+
+[settings.daemon]
+address = "0.0.0.0:8080"
+
+[settings.daemon.tls]
+upstream = true
+
+[settings.ops]
+address = "0.0.0.0:8081"
+EOF
+  chmod 644 "$policy"
   local k_service="goodfetch-${product}-smoke"
   local k_revision="goodfetch-${product}-smoke-00001"
   local cid
   cid=$(docker run -d \
+    --network host \
+    -v "${policy}:/home/goodfetch/.goodfetch/${major_folder}/operator-policy.toml:ro" \
     -e PORT=8080 \
     -e "K_SERVICE=${k_service}" \
     -e "K_REVISION=${k_revision}" \
+    -e "GOODFETCH_DAEMON_ADDRESS=0.0.0.0:8080" \
+    -e "GOODFETCH_OPS_ADDRESS=0.0.0.0:8081" \
+    -e "GOODFETCH_PROVING_GROUND_URL=${pg_url}" \
     "$image" daemon run)
   trap 'docker rm -f "'"$cid"'" >/dev/null 2>&1 || true' RETURN
+  local ready=0
+  local daemon_code=""
+  for _ in $(seq 40); do
+    if curl -fsS -H "X-Forwarded-Proto: https" "http://127.0.0.1:8081/livez" >/dev/null 2>&1; then
+      daemon_code=$(curl -sS -o /dev/null -w '%{http_code}' \
+        -H "X-Forwarded-Proto: https" \
+        -H "X-Forwarded-Host: 127.0.0.1:8080" \
+        "http://127.0.0.1:8080/" 2>/dev/null || true)
+      if [[ "$daemon_code" =~ ^(101|200|400|403|404|426)$ ]]; then
+        ready=1
+        break
+      fi
+    fi
+    sleep 0.25
+  done
+  if [[ $ready -ne 1 ]]; then
+    echo "cloud-run ${product}: readiness probe failed (ops /livez or daemon PORT=8080, daemon_code=${daemon_code:-none})" >&2
+    docker logs "$cid" >&2 || true
+    return 1
+  fi
   docker stop --signal SIGTERM --time 10 "$cid" >/dev/null
   local exit_code
   exit_code=$(docker inspect -f '{{.State.ExitCode}}' "$cid")
-  [[ "$exit_code" == "0" || "$exit_code" == "143" ]]
+  if [[ "$exit_code" != "0" && "$exit_code" != "143" ]]; then
+    echo "cloud-run ${product}: unexpected SIGTERM exit code ${exit_code}" >&2
+    return 1
+  fi
 }
 
 run_browser_host() {
   local product=$1
-  local exe="$root/target/x86_64-unknown-linux-gnu/ci/goodfetch-${product}"
+  local bin_dir="${GOODFETCH_DEPLOY_SMOKE_BIN_DIR:-$root/target/x86_64-unknown-linux-gnu/ci}"
+  local exe="${bin_dir}/goodfetch-${product}"
   [[ -x "$exe" ]] || return 77
-  "$exe" --version >/dev/null
+  local token_file="$scratch/browser-host-${product}.token"
+  printf 'deploy-smoke-token-%s\n' "$product" >"$token_file"
+  chmod 600 "$token_file"
+  local ready_json="$scratch/browser-host-${product}.json"
+  local bh_log="$scratch/browser-host-${product}.log"
+  "$exe" browser-host --listen ws://127.0.0.1:0 --token-file "$token_file" \
+    >"$ready_json" 2>"$bh_log" &
+  local bh_pid=$!
+  trap 'if [[ -n "${bh_pid:-}" ]]; then kill "$bh_pid" 2>/dev/null || true; wait "$bh_pid" 2>/dev/null || true; fi' RETURN
+  local listening=0
+  for _ in $(seq 40); do
+    if [[ -s "$ready_json" ]] && jq -e '.address | type == "string" and length > 0' "$ready_json" >/dev/null 2>&1; then
+      listening=1
+      break
+    fi
+    if ! kill -0 "$bh_pid" 2>/dev/null; then
+      break
+    fi
+    sleep 0.25
+  done
+  if [[ $listening -ne 1 ]]; then
+    echo "browser-host ${product}: did not report a listening address" >&2
+    [[ -s "$bh_log" ]] && cat "$bh_log" >&2
+    return 1
+  fi
+  kill -TERM "$bh_pid"
+  local bh_rc=0
+  wait "$bh_pid" || bh_rc=$?
+  bh_pid=""
+  if [[ "$bh_rc" -ne 0 && "$bh_rc" -ne 143 ]]; then
+    echo "browser-host ${product}: unclean shutdown (exit ${bh_rc})" >&2
+    [[ -s "$bh_log" ]] && cat "$bh_log" >&2
+    return 1
+  fi
 }
 
 run_target() {
@@ -265,7 +353,7 @@ for product in "${products[@]}"; do
   for target in "${targets[@]}"; do
     total=$((total + 1))
     set +e
-    out=$(run_target "$product" "$target" 2>&1)
+    out=$(set -euo pipefail; run_target "$product" "$target" 2>&1)
     rc=$?
     set -e
     if [[ $rc -eq 0 ]]; then

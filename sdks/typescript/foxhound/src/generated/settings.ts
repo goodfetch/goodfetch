@@ -4387,6 +4387,7 @@ const SPELLING: Spelling = {
     echoRepeats: "echo_repeats",
   }],
   savedIdentity: ["saved_identity", {
+    cookieExpiryWindow: "cookie_expiry_window",
     maxUnusedAge: "max_unused_age",
   }],
   schedule: ["schedule", {

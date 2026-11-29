@@ -20,8 +20,8 @@ use anyhow::{Context as _, Result, bail};
 use super::entry::{Carriers, Entry};
 use super::files::{Kind, Status};
 
-const ADAPTERS: &str = "adapters";
-const MANIFESTS: [&str; 2] = ["package.json", "pyproject.toml"];
+pub(crate) const ADAPTERS: &str = "adapters";
+pub(crate) const MANIFESTS: [&str; 2] = ["package.json", "pyproject.toml"];
 
 pub(super) fn entries(root: &Path) -> Result<Vec<Entry>> {
     let base = root.join(ADAPTERS);

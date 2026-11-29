@@ -122,3 +122,8 @@ pub use goodfetch_protocol::schedule::{
 pub use goodfetch_protocol::settings::{
     ExplainedSetting, RunOrigin, SettingsExplanation, SettingsLayer,
 };
+
+#[cfg(doctest)]
+mod docs_samples {
+    include!(concat!(env!("OUT_DIR"), "/docs_samples.rs"));
+}

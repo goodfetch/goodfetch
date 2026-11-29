@@ -98,3 +98,8 @@ pub use goodfetch_protocol::settings::{
 };
 pub use linked::ConnectOptions;
 pub use pins::pinned_artifacts;
+
+#[cfg(doctest)]
+mod docs_samples {
+    include!(concat!(env!("OUT_DIR"), "/docs_samples.rs"));
+}

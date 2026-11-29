@@ -193,6 +193,24 @@ fn render_fails_on_a_page_the_rendering_cannot_read_and_writes_nothing() {
     assert_eq!(workspace.read(&format!("{SOURCE}/sidebars.json")), None);
 }
 
+#[test]
+fn render_propagates_names_part_product_onto_fenced_blocks() {
+    let workspace = Workspace::from_fixture("docs-site");
+    workspace.append(
+        "docs/runs.md",
+        "\n{/* names: collie */}\n```ts\nimport { Collie } from \"@goodfetch/collie\";\n```\n{/* end names */}\n",
+    );
+
+    let outcome = workspace.xtask(&["docs-site", "render"]);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let foxhound_page = workspace.read_text(&format!("{SOURCE}/docs/foxhound/runs.md"));
+    assert!(
+        foxhound_page.contains("```ts goodfetch-names=collie\n"),
+        "expected goodfetch-names=collie fence metadata in Foxhound rendering:\n{foxhound_page}"
+    );
+}
+
 /// Every file under `folder`, relative to it, with `/` between its parts.
 fn walk(folder: &std::path::Path) -> Vec<String> {
     let mut files = Vec::new();

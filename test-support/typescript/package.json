@@ -8,6 +8,7 @@
     ".": "./src/index.ts",
     "./canaries": "./src/canaries.ts",
     "./case-log": "./src/case-log.ts",
+    "./docs-samples": "./src/docs-samples.ts",
     "./features": "./src/features.ts",
     "./install": "./src/install.ts",
     "./playwright": "./src/playwright.ts",

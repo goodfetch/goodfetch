@@ -1492,6 +1492,13 @@ export type LimitStanding = "held" | "foxhound" | "not_understood";
  */
 export type ListEnded = "end_of_list" | "max_rows" | (string & {});
 /**
+ * A tier a Session is captured by.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "LiveViewTier".
+ */
+export type LiveViewTier = "window" | "screencast";
+/**
  * A state the page's document reaches (Playwright's `LoadState`).
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -10039,6 +10046,20 @@ export interface PatternUnsupportedDetails {
   pattern: string;
 }
 /**
+ * What `permission_denied` details: the role, scope, or holder requirement
+ * that the caller did not meet (ADRs 0031, 0079 and 0149).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "PermissionDeniedDetails".
+ */
+export interface PermissionDeniedDetails {
+  /**
+   * The role, Named token scope, or control-holder requirement that the
+   * call needs.
+   */
+  required: string;
+}
+/**
  * The diff of permissions between an installed Plugin manifest and a target
  * release manifest (ADR 0033, issue 924).
  *
@@ -13996,6 +14017,27 @@ export interface SessionBoundToMachineDetails {}
  * via the `definition` "SessionClosed".
  */
 export interface SessionClosed {}
+/**
+ * What `session.control` answers once the headful browser window is brought
+ * to the front (ADR 0031, `window` tier).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SessionControlled".
+ */
+export interface SessionControlled {
+  /**
+   * The tab brought to the front.
+   */
+  pageId: PageId;
+  /**
+   * The Session whose window was brought to the front.
+   */
+  sessionId: SessionId;
+  /**
+   * The Live view tier used (`window`).
+   */
+  tier: LiveViewTier;
+}
 /**
  * What `session.add_cookies` and `session.clear_cookies` answer once applied.
  *

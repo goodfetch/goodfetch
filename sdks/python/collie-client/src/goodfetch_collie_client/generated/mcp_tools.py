@@ -75,6 +75,7 @@ KEPT_OFF_OPERATIONS: tuple[str, ...] = (
     "step_up.verify",
     "live_view.grant",
     "live_view.revoke",
+    "session.control",
     "config.user_write",
     "config.policy_write",
     "cert.accept",

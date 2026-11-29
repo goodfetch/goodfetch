@@ -63,6 +63,7 @@ use goodfetch_engine::{
 use goodfetch_extractor::{BuiltIn, Serialization};
 use goodfetch_protocol::connection::{Form, WaitedFor};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use goodfetch_protocol::live_view::SESSION_CONTROL;
 use goodfetch_protocol::page::dialog::{
     DIALOG_ACCEPT, DIALOG_DISMISS, DialogAcceptParams, DialogAnswered, DialogDismissParams,
     PAGE_ON_DIALOG, PageOnDialogParams,
@@ -772,18 +773,27 @@ fn with_session_handlers(
 
 fn with_save_identity_handler(contribution: Contribution, sessions: &Sessions) -> Contribution {
     let saving = sessions.clone();
-    contribution.with_handler(Handler::new(
-        &goodfetch_protocol::page::session::SESSION_SAVE_IDENTITY,
-        move |params: goodfetch_protocol::page::session::SaveIdentityParams,
-              context: CallContext| {
-            let sessions = saving.clone();
-            async move {
-                sessions
-                    .save_identity(&params.session_id, &params.name, &context)
-                    .await
-            }
-        },
-    ))
+    let controlling = sessions.clone();
+    contribution
+        .with_handler(Handler::new(
+            &goodfetch_protocol::page::session::SESSION_SAVE_IDENTITY,
+            move |params: goodfetch_protocol::page::session::SaveIdentityParams,
+                  context: CallContext| {
+                let sessions = saving.clone();
+                async move {
+                    sessions
+                        .save_identity(&params.session_id, &params.name, &context)
+                        .await
+                }
+            },
+        ))
+        .with_handler(Handler::new(
+            &SESSION_CONTROL,
+            move |params: SessionParams, context: CallContext| {
+                let sessions = controlling.clone();
+                async move { sessions.control(&params.session_id, &context).await }
+            },
+        ))
 }
 
 /// Adds the handlers of `page.route` and `session.route`, each arming its

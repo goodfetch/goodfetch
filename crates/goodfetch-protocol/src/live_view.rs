@@ -23,10 +23,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{
-    Authority, Entries, ErrorCodeDefinition, ErrorGroup, ProtocolVersion, Setting, ValueKind,
+    Authority, Entries, ErrorCodeDefinition, ErrorGroup, Operation, OperationClass, OperationKind,
+    ProtocolVersion, Reach, Setting, SharedType, SharedTypeValue, Stability, ValueKind, schema_of,
 };
 use crate::daemon::DaemonToken;
 use crate::jsonrpc::ErrorObject;
+use crate::page::session::SessionParams;
 use crate::page::{PageId, SessionId};
 use crate::point_in_time::PointInTime;
 use crate::run::PauseOrigin;
@@ -90,6 +92,63 @@ pub const MAX_VIEWERS: Setting = Setting {
     default: ten,
     clearable: false,
     authority: Authority::Machine,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+fn two_minutes() -> serde_json::Value {
+    serde_json::json!(2_u64 * 60 * 1000)
+}
+
+/// `live_view.control.idle_warning` (ADR 0031).
+pub const CONTROL_IDLE_WARNING: Setting = Setting {
+    name: "live_view.control.idle_warning",
+    description: "How long a person in control of a Session may go without sending input before the Live view sends an `idle_warning`: 2 minutes. Settable at every layer.",
+    kind: ValueKind::Duration,
+    default: two_minutes,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+fn three_minutes() -> serde_json::Value {
+    serde_json::json!(3_u64 * 60 * 1000)
+}
+
+/// `live_view.control.idle_release` (ADR 0031).
+pub const CONTROL_IDLE_RELEASE: Setting = Setting {
+    name: "live_view.control.idle_release",
+    description: "How long a person in control of a Session may go without sending input before losing control back to `waiting`, never to `automation`: 3 minutes. Settable at every layer.",
+    kind: ValueKind::Duration,
+    default: three_minutes,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+fn thirty_seconds() -> serde_json::Value {
+    serde_json::json!(30_u64 * 1000)
+}
+
+/// `live_view.control.request_timeout` (ADR 0031).
+pub const CONTROL_REQUEST_TIMEOUT: Setting = Setting {
+    name: "live_view.control.request_timeout",
+    description: "How long a queued control request waits for the current holder's answer before control passes to the requester automatically: 30 seconds. Settable at every layer.",
+    kind: ValueKind::Duration,
+    default: thirty_seconds,
+    clearable: false,
+    authority: Authority::Every,
     weakens: None,
     fixed_for_run: false,
     unbuilt: None,
@@ -278,10 +337,64 @@ pub struct LiveViewPoint {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LiveViewControlAct {
-    /// Takes it, or asks its holder for it.
+    /// Takes control, or queues a request when another viewer holds it.
     Take,
-    /// Hands it back.
+    /// Hands control back.
     HandBack,
+    /// Forces control as an operator, releasing any current holder and
+    /// dropping any pending request.
+    Force,
+    /// Grants a pending control request (sent by the current holder).
+    Grant,
+    /// Denies a pending control request (sent by the current holder).
+    Deny,
+}
+
+/// The value returned by a viewer's `take` control act (ADR 0079): taking
+/// control returns a value, never an error, when another viewer holds it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum LiveViewControlOutcome {
+    /// Control is held by this viewer.
+    Granted,
+    /// Another viewer holds control; this viewer's request is queued (or
+    /// another request is already pending).
+    Queued {
+        /// The principal currently holding control.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        holder: String,
+        /// The principal of an already-pending request, if another viewer
+        /// requested control before this one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("arrived_in" = "0.1"))]
+        pending_requester: Option<String>,
+    },
+}
+
+/// Why a viewer lost control of a Session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveViewReleaseReason {
+    /// No input arrived before `live_view.control.idle_release`.
+    Idle,
+    /// An operator forced control.
+    Forced,
+    /// Control passed to a requester (granted by holder or after
+    /// `live_view.control.request_timeout`).
+    Granted,
+    /// The Session's Human pause resolved.
+    PauseResolved,
+}
+
+/// Why a requester's pending control request ended without granting control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveViewControlRequestEnd {
+    /// The holder denied the request.
+    Denied,
+    /// The request was dropped (the holder handed back, an operator forced
+    /// control, or the pause resolved).
+    Dropped,
 }
 
 /// A viewer's answer to a native dialog or a basic-auth prompt.
@@ -450,6 +563,8 @@ pub struct LiveViewTab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LiveViewTier {
+    /// The real desktop browser window brought to the front (`session control`).
+    Window,
     /// The browser's own screencast of the shown page.
     Screencast,
 }
@@ -555,6 +670,38 @@ pub enum LiveViewEngineMessage {
         /// The holder.
         #[schemars(extend("arrived_in" = "0.1"))]
         holder: LiveViewControl,
+        /// The holder's principal name when `holder` is `another` or `you`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("arrived_in" = "0.1"))]
+        holder_name: Option<String>,
+    },
+    /// The value returned for a viewer's `take` control act (`granted` or
+    /// `queued`, never an error, ADR 0079).
+    ControlResult {
+        /// Whether control was granted or queued.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        outcome: LiveViewControlOutcome,
+    },
+    /// Shown to the current holder when another viewer requests control.
+    ControlRequest {
+        /// The principal requesting control.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        requester: String,
+    },
+    /// Sent to a pending requester when their request was denied or dropped.
+    ControlRequestEnded {
+        /// Why the request ended.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        reason: LiveViewControlRequestEnd,
+    },
+    /// Sent to the current holder after `live_view.control.idle_warning`
+    /// without input.
+    IdleWarning,
+    /// Sent to the former holder when they lose control.
+    Released {
+        /// Why control was released.
+        #[schemars(extend("arrived_in" = "0.1"))]
+        reason: LiveViewReleaseReason,
     },
     /// A native dialog or a basic-auth prompt opened in the shown page.
     Dialog {
@@ -662,16 +809,95 @@ pub enum LiveViewEngineMessage {
     },
 }
 
+/// Audit log kind: a person took or forced control of a Session (ADR 0031).
+pub const LIVE_VIEW_CONTROL_TAKEN: SharedTypeValue = SharedTypeValue {
+    shared_type: SharedType::AuditKind,
+    name: "live_view_control_taken",
+    description: "A person took or forced control of a Session through the Live view or `session control` (ADR 0031).",
+    arrived_in: ARRIVED_IN,
+};
+
+/// Audit log kind: a person handed back or lost control of a Session (ADR 0031).
+pub const LIVE_VIEW_CONTROL_HANDED_BACK: SharedTypeValue = SharedTypeValue {
+    shared_type: SharedType::AuditKind,
+    name: "live_view_control_handed_back",
+    description: "A person handed back or lost control of a Session in the Live view (ADR 0031).",
+    arrived_in: ARRIVED_IN,
+};
+
+/// Audit log kind: a person started sending input to a controlled Session
+/// (never recording keystrokes or typed text, ADRs 0031 and 0113).
+pub const LIVE_VIEW_INPUT_STARTED: SharedTypeValue = SharedTypeValue {
+    shared_type: SharedType::AuditKind,
+    name: "live_view_input_started",
+    description: "A person in control of a Session sent their first input event; keystrokes and typed text are never recorded (ADRs 0031 and 0113).",
+    arrived_in: ARRIVED_IN,
+};
+
+/// Audit log kind: a person's input session on a controlled Session ended
+/// (never recording keystrokes or typed text, ADRs 0031 and 0113).
+pub const LIVE_VIEW_INPUT_ENDED: SharedTypeValue = SharedTypeValue {
+    shared_type: SharedType::AuditKind,
+    name: "live_view_input_ended",
+    description: "A person's input on a controlled Session ended when control was released or the Session ended; keystrokes and typed text are never recorded (ADRs 0031 and 0113).",
+    arrived_in: ARRIVED_IN,
+};
+
+/// What `session.control` answers once the headful browser window is brought
+/// to the front (ADR 0031, `window` tier).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionControlled {
+    /// The Session whose window was brought to the front.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub session_id: SessionId,
+    /// The tab brought to the front.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub page_id: PageId,
+    /// The Live view tier used (`window`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub tier: LiveViewTier,
+}
+
+/// `session.control`.
+pub const SESSION_CONTROL: Operation = Operation {
+    name: "session.control",
+    description: "Brings a headful desktop browser Session's real window to the front (the Live view `window` tier, ADR 0031) and records the takeover in the Audit log. Refused on a headless Session or a Session with no open page.",
+    class: OperationClass::Effect,
+    kind: OperationKind::RoundTrip,
+    reach: Reach::AllSurfaces,
+    params: schema_of::<SessionParams>,
+    result: schema_of::<SessionControlled>,
+    events: &[],
+    cancellable: false,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// The Live view's entries.
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
-    operations: &[],
+    operations: &[SESSION_CONTROL],
     events: &[],
     handler_requests: &[],
     error_codes: &[LIVE_VIEW_VIEWER_LIMIT],
     plugin_kinds: &[],
     metrics: &[],
-    settings: &[ENABLED, TIER, MAX_VIEWERS],
+    settings: &[
+        ENABLED,
+        TIER,
+        MAX_VIEWERS,
+        CONTROL_IDLE_WARNING,
+        CONTROL_IDLE_RELEASE,
+        CONTROL_REQUEST_TIMEOUT,
+    ],
     hook_stages: &[],
-    shared_type_values: &[],
+    shared_type_values: &[
+        LIVE_VIEW_CONTROL_TAKEN,
+        LIVE_VIEW_CONTROL_HANDED_BACK,
+        LIVE_VIEW_INPUT_STARTED,
+        LIVE_VIEW_INPUT_ENDED,
+    ],
 };

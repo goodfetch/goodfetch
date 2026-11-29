@@ -253,8 +253,56 @@ not_journey = "part"
 status = "active"
 
 [[story]]
+id = 37
+title = "As a person on my own desktop with a headful browser, I want taking control from the CLI to bring the real window to the front, so that I act in the browser itself (ADR 0031)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "reach"
+status = "active"
+
+[[story]]
 id = 38
 title = "As a person watching a headless browser, I want frames sized to my screen under acknowledgement-based flow control, every viewer counting against a limit, so that the view keeps up without flooding my connection and a Session cannot be flooded (ADR 0031)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 50
+title = "As a person, I want any number of people to watch a Session while taking control locks it for one, so that two people never type into one page (ADR 0031)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 52
+title = "As a person in control, I want to be warned after 2 minutes without input and to lose control after 3, back to *waiting*, never to automation, so that an abandoned takeover frees the page safely (ADR 0031)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 53
+title = "As a person who needs control another holds, I want to ask for it and get it after 30 s without an answer, and as an operator to force it, so that nobody blocks a page for good (ADR 0031)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 54
+title = "As a user, I want those timings as settings, so that a slow MFA flow gets more time (ADR 0031)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 56
+title = "As an operator, I want taking control, handing back, the start and end of input, and each pause a person's answer or a closed page ended recorded in the Audit log, never keystrokes, so that who acted is known without what they typed (ADRs 0031, 0113)."
 milestone = "M3 Browser automation"
 journey = false
 not_journey = "part"

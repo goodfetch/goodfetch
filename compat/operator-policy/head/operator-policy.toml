@@ -184,6 +184,11 @@ enabled = true
 tier = "auto"
 max_viewers = 4
 
+[settings.live_view.control]
+idle_warning = 30000
+idle_release = 30000
+request_timeout = 30000
+
 [settings.content]
 extractor = "dom_smoothie"
 
@@ -788,6 +793,11 @@ enabled = true
 tier = "auto"
 max_viewers = 4
 
+[lock.live_view.control]
+idle_warning = 30000
+idle_release = 30000
+request_timeout = 30000
+
 [lock.content]
 extractor = "dom_smoothie"
 
@@ -1294,6 +1304,11 @@ sticky_lifetime = 30000
 
 [cap.saved_identity]
 max_unused_age = 30000
+
+[cap.live_view.control]
+idle_warning = 30000
+idle_release = 30000
+request_timeout = 30000
 
 [cap.run_state]
 commit_interval = 30000

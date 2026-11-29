@@ -487,6 +487,26 @@ export interface Settings {
     readonly signingKey?: string | null;
   };
   readonly liveView?: {
+    readonly control?: {
+      /**
+       * How long a person in control of a Session may go without sending input before losing control back to `waiting`, never to `automation`: 3 minutes. Settable at every layer.
+       *
+       * `live_view.control.idle_release`.
+       */
+      readonly idleRelease?: number;
+      /**
+       * How long a person in control of a Session may go without sending input before the Live view sends an `idle_warning`: 2 minutes. Settable at every layer.
+       *
+       * `live_view.control.idle_warning`.
+       */
+      readonly idleWarning?: number;
+      /**
+       * How long a queued control request waits for the current holder's answer before control passes to the requester automatically: 30 seconds. Settable at every layer.
+       *
+       * `live_view.control.request_timeout`.
+       */
+      readonly requestTimeout?: number;
+    };
     /**
      * Whether a Session's pages hide, on the live page, the elements the Filter lists' cosmetic rules match: `auto` (the default) and `always` hide them through a style sheet the site cannot see on Chromium, in every frame and every new document; `off` leaves the live page as served. When the guard finds an action's target hidden, it lifts the rule for the Session and acts. Extracted content has the elements removed whatever this says.
      *
@@ -1505,6 +1525,26 @@ export interface RunSettings {
     readonly signingKey?: string | null;
   };
   readonly liveView?: {
+    readonly control?: {
+      /**
+       * How long a person in control of a Session may go without sending input before losing control back to `waiting`, never to `automation`: 3 minutes. Settable at every layer.
+       *
+       * `live_view.control.idle_release`.
+       */
+      readonly idleRelease?: number;
+      /**
+       * How long a person in control of a Session may go without sending input before the Live view sends an `idle_warning`: 2 minutes. Settable at every layer.
+       *
+       * `live_view.control.idle_warning`.
+       */
+      readonly idleWarning?: number;
+      /**
+       * How long a queued control request waits for the current holder's answer before control passes to the requester automatically: 30 seconds. Settable at every layer.
+       *
+       * `live_view.control.request_timeout`.
+       */
+      readonly requestTimeout?: number;
+    };
     /**
      * Whether a Session's pages hide, on the live page, the elements the Filter lists' cosmetic rules match: `auto` (the default) and `always` hide them through a style sheet the site cannot see on Chromium, in every frame and every new document; `off` leaves the live page as served. When the guard finds an action's target hidden, it lifts the rule for the Session and acts. Extracted content has the elements removed whatever this says.
      *
@@ -2223,6 +2263,26 @@ export interface SessionSettings {
     readonly signingKey?: string | null;
   };
   readonly liveView?: {
+    readonly control?: {
+      /**
+       * How long a person in control of a Session may go without sending input before losing control back to `waiting`, never to `automation`: 3 minutes. Settable at every layer.
+       *
+       * `live_view.control.idle_release`.
+       */
+      readonly idleRelease?: number;
+      /**
+       * How long a person in control of a Session may go without sending input before the Live view sends an `idle_warning`: 2 minutes. Settable at every layer.
+       *
+       * `live_view.control.idle_warning`.
+       */
+      readonly idleWarning?: number;
+      /**
+       * How long a queued control request waits for the current holder's answer before control passes to the requester automatically: 30 seconds. Settable at every layer.
+       *
+       * `live_view.control.request_timeout`.
+       */
+      readonly requestTimeout?: number;
+    };
     /**
      * Whether a Session's pages hide, on the live page, the elements the Filter lists' cosmetic rules match: `auto` (the default) and `always` hide them through a style sheet the site cannot see on Chromium, in every frame and every new document; `off` leaves the live page as served. When the guard finds an action's target hidden, it lifts the rule for the Session and acts. Extracted content has the elements removed whatever this says.
      *
@@ -2579,6 +2639,11 @@ const SPELLING: Spelling = {
     signingKey: "signing_key",
   }],
   liveView: ["live_view", {
+    control: ["control", {
+      idleRelease: "idle_release",
+      idleWarning: "idle_warning",
+      requestTimeout: "request_timeout",
+    }],
     enabled: "enabled",
     hiding: "hiding",
     maxViewers: "max_viewers",

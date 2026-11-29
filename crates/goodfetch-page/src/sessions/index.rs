@@ -15,10 +15,16 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use goodfetch_engine::CallError;
+use goodfetch_engine::live_view::ControlTimings;
+use goodfetch_engine::settings::{RunSettings, value_as};
+use goodfetch_protocol::live_view::{
+    CONTROL_IDLE_RELEASE, CONTROL_IDLE_WARNING, CONTROL_REQUEST_TIMEOUT,
+};
 use goodfetch_protocol::page::{PageId, SessionId};
 use goodfetch_protocol::run::RunId;
 
 use super::{OpenPage, Session};
+use crate::access_mode::SessionSettings;
 use crate::cdp::live_view::WatchedTabs;
 
 /// The engine's Sessions and their pages, each by its ID, to the Session's
@@ -67,8 +73,28 @@ impl Index {
 
     /// Names the Session `open` `session`.
     pub(super) fn opened(&self, session: &SessionId, open: Arc<Session>) {
+        let run_id = open.run.identity.id().clone();
+        let settings = SessionSettings::new(
+            &open.settings,
+            open.run.identity.settings().map(RunSettings::resolved),
+        );
+        let timings = ControlTimings {
+            idle_warning: value_as(
+                &CONTROL_IDLE_WARNING,
+                settings.scoped(&CONTROL_IDLE_WARNING).0,
+            ),
+            idle_release: value_as(
+                &CONTROL_IDLE_RELEASE,
+                settings.scoped(&CONTROL_IDLE_RELEASE).0,
+            ),
+            request_timeout: value_as(
+                &CONTROL_REQUEST_TIMEOUT,
+                settings.scoped(&CONTROL_REQUEST_TIMEOUT).0,
+            ),
+        };
         self.entries().sessions.insert(session.clone(), open);
-        self.watched.session_opened(session);
+        self.watched
+            .session_opened_with(session, Some(run_id), Some(timings));
     }
 
     /// A panic of one of the Session `session`'s owner's tasks closes it:

@@ -184,6 +184,11 @@ enabled = true
 tier = "auto"
 max_viewers = 4
 
+[settings.live_view.control]
+idle_warning = 30000
+idle_release = 30000
+request_timeout = 30000
+
 [settings.content]
 extractor = "dom_smoothie"
 

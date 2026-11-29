@@ -1144,7 +1144,8 @@ fn live_view_of(
         Arc::clone(&serving.dispatch.watched_sessions),
         &owner.part("Live view"),
         clock,
-    );
+    )
+    .with_audit(serving.engine.audit().clone());
     serving
         .engine
         .set_live_view_handle(Some(Arc::new(live_view.clone())));

@@ -2668,6 +2668,15 @@ class ListenerEventsLostDetails(BaseModel):
     """How many of its events the listener lost."""
 
 
+class LiveViewTier(StrEnum):
+    """A tier a Session is captured by."""
+
+    window = "window"
+    """The real desktop browser window brought to the front (`session control`)."""
+    screencast = "screencast"
+    """The browser's own screencast of the shown page."""
+
+
 class LiveViewViewerLimitDetails(BaseModel):
     """What `live_view_viewer_limit` details."""
 
@@ -4096,6 +4105,22 @@ class Permission(
     """
     One permission a Plugin's manifest asks for, which the Operator policy
     approves on its own.
+    """
+
+
+class PermissionDeniedDetails(BaseModel):
+    """
+    What `permission_denied` details: the role, scope, or holder requirement
+    that the caller did not meet (ADRs 0031, 0079 and 0149).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    required: str
+    """
+    The role, Named token scope, or control-holder requirement that the
+    call needs.
     """
 
 
@@ -12258,6 +12283,23 @@ class SeedBatch(BaseModel):
     """The id of the `run.add_seeds` call."""
     seeds: Annotated[list[Seed] | None, Field(validate_default=True)] = []
     """The seeds, in order."""
+
+
+class SessionControlled(BaseModel):
+    """
+    What `session.control` answers once the headful browser window is brought
+    to the front (ADR 0031, `window` tier).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    page_id: PageId
+    """The tab brought to the front."""
+    session_id: SessionId
+    """The Session whose window was brought to the front."""
+    tier: LiveViewTier
+    """The Live view tier used (`window`)."""
 
 
 class SessionCookiesParams(BaseModel):

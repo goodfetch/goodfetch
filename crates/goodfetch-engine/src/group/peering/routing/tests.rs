@@ -218,6 +218,9 @@ impl WatchedSessions for StubSessions {
             sources: vec![Box::new(StubSource::new())],
             pause,
             pause_responder: None,
+            input_dispatcher: None,
+            control_timings: None,
+            run_id: None,
         })
     }
 }

@@ -14588,12 +14588,87 @@
       "oneOf": [
         {
           "const": "take",
-          "description": "Takes it, or asks its holder for it.",
+          "description": "Takes control, or queues a request when another viewer holds it.",
           "type": "string"
         },
         {
           "const": "hand_back",
-          "description": "Hands it back.",
+          "description": "Hands control back.",
+          "type": "string"
+        },
+        {
+          "const": "force",
+          "description": "Forces control as an operator, releasing any current holder and\ndropping any pending request.",
+          "type": "string"
+        },
+        {
+          "const": "grant",
+          "description": "Grants a pending control request (sent by the current holder).",
+          "type": "string"
+        },
+        {
+          "const": "deny",
+          "description": "Denies a pending control request (sent by the current holder).",
+          "type": "string"
+        }
+      ]
+    },
+    "LiveViewControlOutcome": {
+      "description": "The value returned by a viewer's `take` control act (ADR 0079): taking\ncontrol returns a value, never an error, when another viewer holds it.",
+      "oneOf": [
+        {
+          "description": "Control is held by this viewer.",
+          "properties": {
+            "status": {
+              "const": "granted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Another viewer holds control; this viewer's request is queued (or\nanother request is already pending).",
+          "properties": {
+            "holder": {
+              "arrived_in": "0.1",
+              "description": "The principal currently holding control.",
+              "type": "string"
+            },
+            "pending_requester": {
+              "arrived_in": "0.1",
+              "description": "The principal of an already-pending request, if another viewer\nrequested control before this one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "const": "queued",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "holder"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "LiveViewControlRequestEnd": {
+      "description": "Why a requester's pending control request ended without granting control.",
+      "oneOf": [
+        {
+          "const": "denied",
+          "description": "The holder denied the request.",
+          "type": "string"
+        },
+        {
+          "const": "dropped",
+          "description": "The request was dropped (the holder handed back, an operator forced\ncontrol, or the pause resolved).",
           "type": "string"
         }
       ]
@@ -14867,6 +14942,14 @@
               "arrived_in": "0.1",
               "description": "The holder."
             },
+            "holder_name": {
+              "arrived_in": "0.1",
+              "description": "The holder's principal name when `holder` is `another` or `you`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "kind": {
               "const": "control",
               "type": "string"
@@ -14875,6 +14958,95 @@
           "required": [
             "kind",
             "holder"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The value returned for a viewer's `take` control act (`granted` or\n`queued`, never an error, ADR 0079).",
+          "properties": {
+            "kind": {
+              "const": "control_result",
+              "type": "string"
+            },
+            "outcome": {
+              "$ref": "#/$defs/LiveViewControlOutcome",
+              "arrived_in": "0.1",
+              "description": "Whether control was granted or queued."
+            }
+          },
+          "required": [
+            "kind",
+            "outcome"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Shown to the current holder when another viewer requests control.",
+          "properties": {
+            "kind": {
+              "const": "control_request",
+              "type": "string"
+            },
+            "requester": {
+              "arrived_in": "0.1",
+              "description": "The principal requesting control.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "requester"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Sent to a pending requester when their request was denied or dropped.",
+          "properties": {
+            "kind": {
+              "const": "control_request_ended",
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/$defs/LiveViewControlRequestEnd",
+              "arrived_in": "0.1",
+              "description": "Why the request ended."
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Sent to the current holder after `live_view.control.idle_warning`\nwithout input.",
+          "properties": {
+            "kind": {
+              "const": "idle_warning",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Sent to the former holder when they lose control.",
+          "properties": {
+            "kind": {
+              "const": "released",
+              "type": "string"
+            },
+            "reason": {
+              "$ref": "#/$defs/LiveViewReleaseReason",
+              "arrived_in": "0.1",
+              "description": "Why control was released."
+            }
+          },
+          "required": [
+            "kind",
+            "reason"
           ],
           "type": "object"
         },
@@ -15466,6 +15638,31 @@
         }
       ]
     },
+    "LiveViewReleaseReason": {
+      "description": "Why a viewer lost control of a Session.",
+      "oneOf": [
+        {
+          "const": "idle",
+          "description": "No input arrived before `live_view.control.idle_release`.",
+          "type": "string"
+        },
+        {
+          "const": "forced",
+          "description": "An operator forced control.",
+          "type": "string"
+        },
+        {
+          "const": "granted",
+          "description": "Control passed to a requester (granted by holder or after\n`live_view.control.request_timeout`).",
+          "type": "string"
+        },
+        {
+          "const": "pause_resolved",
+          "description": "The Session's Human pause resolved.",
+          "type": "string"
+        }
+      ]
+    },
     "LiveViewScreen": {
       "description": "A viewer's screen: the area its Live view fills.",
       "properties": {
@@ -15581,6 +15778,11 @@
     "LiveViewTier": {
       "description": "A tier a Session is captured by.",
       "oneOf": [
+        {
+          "const": "window",
+          "description": "The real desktop browser window brought to the front (`session control`).",
+          "type": "string"
+        },
         {
           "const": "screencast",
           "description": "The browser's own screencast of the shown page.",
@@ -21764,6 +21966,20 @@
           "type": "object"
         }
       ]
+    },
+    "PermissionDeniedDetails": {
+      "description": "What `permission_denied` details: the role, scope, or holder requirement\nthat the caller did not meet (ADRs 0031, 0079 and 0149).",
+      "properties": {
+        "required": {
+          "arrived_in": "0.1",
+          "description": "The role, Named token scope, or control-holder requirement that the\ncall needs.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "required"
+      ],
+      "type": "object"
     },
     "PermissionDiff": {
       "description": "The diff of permissions between an installed Plugin manifest and a target\nrelease manifest (ADR 0033, issue 924).",
@@ -32380,6 +32596,32 @@
       "description": "What `session.close` answers once the Session is closed.",
       "type": "object"
     },
+    "SessionControlled": {
+      "description": "What `session.control` answers once the headful browser window is brought\nto the front (ADR 0031, `window` tier).",
+      "properties": {
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The tab brought to the front."
+        },
+        "session_id": {
+          "$ref": "#/$defs/SessionId",
+          "arrived_in": "0.1",
+          "description": "The Session whose window was brought to the front."
+        },
+        "tier": {
+          "$ref": "#/$defs/LiveViewTier",
+          "arrived_in": "0.1",
+          "description": "The Live view tier used (`window`)."
+        }
+      },
+      "required": [
+        "session_id",
+        "page_id",
+        "tier"
+      ],
+      "type": "object"
+    },
     "SessionCookiesChanged": {
       "description": "What `session.add_cookies` and `session.clear_cookies` answer once applied.",
       "type": "object"
@@ -38715,6 +38957,33 @@
                 },
                 "type": "object"
               },
+              "live_view": {
+                "additionalProperties": false,
+                "properties": {
+                  "control": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "idle_release": {
+                        "description": "How long a person in control of a Session may go without sending input before losing control back to `waiting`, never to `automation`: 3 minutes. Settable at every layer.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "idle_warning": {
+                        "description": "How long a person in control of a Session may go without sending input before the Live view sends an `idle_warning`: 2 minutes. Settable at every layer.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "request_timeout": {
+                        "description": "How long a queued control request waits for the current holder's answer before control passes to the requester automatically: 30 seconds. Settable at every layer.",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
+                  }
+                },
+                "type": "object"
+              },
               "log": {
                 "additionalProperties": false,
                 "properties": {
@@ -42732,6 +43001,27 @@
               "live_view": {
                 "additionalProperties": false,
                 "properties": {
+                  "control": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "idle_release": {
+                        "description": "How long a person in control of a Session may go without sending input before losing control back to `waiting`, never to `automation`: 3 minutes. Settable at every layer.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "idle_warning": {
+                        "description": "How long a person in control of a Session may go without sending input before the Live view sends an `idle_warning`: 2 minutes. Settable at every layer.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "request_timeout": {
+                        "description": "How long a queued control request waits for the current holder's answer before control passes to the requester automatically: 30 seconds. Settable at every layer.",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
+                  },
                   "enabled": {
                     "description": "Whether a person may watch this machine's Sessions through a Daemon: on by default. A Daemon then accepts Live view channels on the loopback WebSocket of `daemon.address`, which it opens for them where nothing else did. Off, no channel opens, the Daemon listens there for none, and nothing is captured. A running Daemon reads it again for each channel, so turning it off through that Daemon refuses new viewers at once, while a hand edit of the files, or a write through another engine, is seen at the Daemon's next read of them; a listener it did not open at its start opens only at its next start, such as `daemon restart`. Set in user configuration or an Operator policy only.",
                     "type": "boolean"
@@ -49789,6 +50079,27 @@
               "live_view": {
                 "additionalProperties": false,
                 "properties": {
+                  "control": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "idle_release": {
+                        "description": "How long a person in control of a Session may go without sending input before losing control back to `waiting`, never to `automation`: 3 minutes. Settable at every layer.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "idle_warning": {
+                        "description": "How long a person in control of a Session may go without sending input before the Live view sends an `idle_warning`: 2 minutes. Settable at every layer.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "request_timeout": {
+                        "description": "How long a queued control request waits for the current holder's answer before control passes to the requester automatically: 30 seconds. Settable at every layer.",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
+                  },
                   "enabled": {
                     "description": "Whether a person may watch this machine's Sessions through a Daemon: on by default. A Daemon then accepts Live view channels on the loopback WebSocket of `daemon.address`, which it opens for them where nothing else did. Off, no channel opens, the Daemon listens there for none, and nothing is captured. A running Daemon reads it again for each channel, so turning it off through that Daemon refuses new viewers at once, while a hand edit of the files, or a write through another engine, is seen at the Daemon's next read of them; a listener it did not open at its start opens only at its next start, such as `daemon restart`. Set in user configuration or an Operator policy only.",
                     "type": "boolean"
@@ -57442,6 +57753,27 @@
               "live_view": {
                 "additionalProperties": false,
                 "properties": {
+                  "control": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "idle_release": {
+                        "description": "How long a person in control of a Session may go without sending input before losing control back to `waiting`, never to `automation`: 3 minutes. Settable at every layer.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "idle_warning": {
+                        "description": "How long a person in control of a Session may go without sending input before the Live view sends an `idle_warning`: 2 minutes. Settable at every layer.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      "request_timeout": {
+                        "description": "How long a queued control request waits for the current holder's answer before control passes to the requester automatically: 30 seconds. Settable at every layer.",
+                        "minimum": 0,
+                        "type": "integer"
+                      }
+                    },
+                    "type": "object"
+                  },
                   "enabled": {
                     "description": "Whether a person may watch this machine's Sessions through a Daemon: on by default. A Daemon then accepts Live view channels on the loopback WebSocket of `daemon.address`, which it opens for them where nothing else did. Off, no channel opens, the Daemon listens there for none, and nothing is captured. A running Daemon reads it again for each channel, so turning it off through that Daemon refuses new viewers at once, while a hand edit of the files, or a write through another engine, is seen at the Daemon's next read of them; a listener it did not open at its start opens only at its next start, such as `daemon restart`. Set in user configuration or an Operator policy only.",
                     "type": "boolean"

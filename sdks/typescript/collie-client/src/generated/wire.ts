@@ -290,6 +290,7 @@ export type CollieWireType =
   | "ScheduleTrigger"
   | "SchemaValidatorFailedDetails"
   | "SecretsResolveParams"
+  | "SessionControlled"
   | "SessionCookiesParams"
   | "SessionCookiesResult"
   | "SessionLoginHandleParams"
@@ -625,6 +626,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "ScheduleTrigger": { type: "EveryTrigger" },
     "SchemaValidatorFailedDetails": { fields: { "exception_message": "exceptionMessage", "exception_type": "exceptionType" } },
     "SecretsResolveParams": { fields: { "run_id": "runId" } },
+    "SessionControlled": { fields: { "page_id": "pageId", "session_id": "sessionId" } },
     "SessionCookiesParams": { fields: { "session_id": "sessionId" } },
     "SessionCookiesResult": { fields: { "cookies": ["cookies", { items: { type: "Cookie" } }] } },
     "SessionLoginHandleParams": { fields: { "page_id": "pageId", "session_id": "sessionId" } },
@@ -779,6 +781,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "session.add_cookies": { type: "AddCookiesParams" },
     "session.clear_cookies": { type: "ClearCookiesParams" },
     "session.close": { type: "SessionParams" },
+    "session.control": { type: "SessionParams" },
     "session.cookies": { type: "SessionCookiesParams" },
     "session.new_page": { type: "NewSessionPageParams" },
     "session.on": { type: "SessionOnParams" },
@@ -858,6 +861,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "schedule.info": { type: "ScheduleInfo" },
     "schedule.list": { type: "ScheduleList" },
     "schedule.preview": { type: "SchedulePreview" },
+    "session.control": { type: "SessionControlled" },
     "session.cookies": { type: "SessionCookiesResult" },
     "session.new_page": { type: "PageOpened" },
     "signing_key.create": { type: "SigningKeyCreated" },

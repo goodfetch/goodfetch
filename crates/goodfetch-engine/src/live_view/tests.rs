@@ -3,7 +3,8 @@
 #![expect(
     clippy::disallowed_methods,
     clippy::disallowed_types,
-    reason = "the tests run on the test Clock (ADR 0059), and the fakes' logs are read and written in one step each"
+    clippy::doc_markdown,
+    reason = "the tests run on the test Clock (ADR 0059), the fakes' logs are read and written in one step each, and Covers lines name Feature IDs"
 )]
 
 use std::collections::{BTreeMap, VecDeque};
@@ -27,8 +28,9 @@ use tokio_tungstenite::tungstenite::{Error, Message};
 
 use super::driver::{self, Frame};
 use super::{
-    Admission, Channel, Diagnosis, FrameSize, FrameSource, LiveView, NotWatched, SourceFrame,
-    Tiers, VideoOutput, Viewing, WatchFailure, WatchedSession, WatchedSessions, Watching,
+    Admission, Channel, ControlTimings, Diagnosis, FrameSize, FrameSource, LiveView, NotWatched,
+    SourceFrame, Tiers, VideoOutput, ViewerRole, Viewing, WatchFailure, WatchedSession,
+    WatchedSessions, Watching,
 };
 use crate::clock::Clock;
 use crate::mask::Masks;
@@ -182,7 +184,14 @@ impl Watched {
 
     fn viewer(&self, screen: LiveViewScreen) -> Viewing {
         self.live_view
-            .watch(&session(), screen, 10, Tiers::Any)
+            .watch(
+                &session(),
+                screen,
+                10,
+                Tiers::Any,
+                "tester".to_owned(),
+                ControlTimings::default(),
+            )
             .unwrap()
     }
 
@@ -312,9 +321,14 @@ fn a_viewer_past_the_limit_is_refused_until_one_leaves() {
     goodfetch_test_support::runtime().block_on(async {
         let watched = Watched::new(&[Start::Answers]);
         let watch = || {
-            watched
-                .live_view
-                .watch(&session(), screen(800, 600, 1.0), 2, Tiers::Any)
+            watched.live_view.watch(
+                &session(),
+                screen(800, 600, 1.0),
+                2,
+                Tiers::Any,
+                "tester".to_owned(),
+                ControlTimings::default(),
+            )
         };
         let first = watch().unwrap();
         let _second = watch().unwrap();
@@ -334,7 +348,14 @@ fn a_session_no_driver_offers_or_no_tier_takes_is_not_watched() {
         assert_eq!(
             watched
                 .live_view
-                .watch(&other, screen, 10, Tiers::Any)
+                .watch(
+                    &other,
+                    screen,
+                    10,
+                    Tiers::Any,
+                    "tester".to_owned(),
+                    ControlTimings::default(),
+                )
                 .err(),
             Some(NotWatched::UnknownSession)
         );
@@ -342,7 +363,14 @@ fn a_session_no_driver_offers_or_no_tier_takes_is_not_watched() {
         let none = Watched::new(&[]);
         assert_eq!(
             none.live_view
-                .watch(&session(), screen, 10, Tiers::Any)
+                .watch(
+                    &session(),
+                    screen,
+                    10,
+                    Tiers::Any,
+                    "tester".to_owned(),
+                    ControlTimings::default(),
+                )
                 .err(),
             Some(NotWatched::NoTier)
         );
@@ -367,7 +395,14 @@ fn the_capture_stops_once_the_last_viewer_left() {
         assert_eq!(
             watched
                 .live_view
-                .watch(&session(), screen(800, 600, 1.0), 10, Tiers::Any)
+                .watch(
+                    &session(),
+                    screen(800, 600, 1.0),
+                    10,
+                    Tiers::Any,
+                    "tester".to_owned(),
+                    ControlTimings::default(),
+                )
                 .err(),
             Some(NotWatched::UnknownSession),
             "a viewer after the end asks the driver of Sessions again"
@@ -529,7 +564,14 @@ fn a_session_closing_ends_the_watch() {
             frames: _frames,
         } = Watched::new(&[Start::Answers]);
         let mut viewing = live_view
-            .watch(&session(), screen(800, 600, 1.0), 10, Tiers::Any)
+            .watch(
+                &session(),
+                screen(800, 600, 1.0),
+                10,
+                Tiers::Any,
+                "tester".to_owned(),
+                ControlTimings::default(),
+            )
             .unwrap();
         let mut output = Collected::default();
         clock.sleep(Duration::from_millis(1)).await;
@@ -635,6 +677,7 @@ fn channel(watched: &Watched, admission: Admission) -> Channel {
         live_view: watched.live_view.clone(),
         token: Arc::from(TOKEN),
         person: Arc::from("tester"),
+        role: ViewerRole::Operator,
         masks: Masks::new(),
         clock: watched.clock,
         admission,
@@ -845,6 +888,9 @@ impl WatchedSessions for PauseSessions {
             })],
             pause: self.pause.subscribe(),
             pause_responder: Some(Arc::clone(&self.responder)),
+            input_dispatcher: None,
+            control_timings: None,
+            run_id: None,
         })
     }
 }
@@ -893,6 +939,7 @@ fn pause_channel(live_view: &LiveView, clock: Clock, person: &str) -> Channel {
         live_view: live_view.clone(),
         token: Arc::from(TOKEN),
         person: Arc::from(person),
+        role: ViewerRole::Operator,
         masks: Masks::new(),
         clock,
         admission: Admission::of(None),
@@ -1001,6 +1048,266 @@ fn channel_publishes_answers_and_survives_lost_viewer_for_human_pause() {
             assert_eq!(calls[1].1, "bob");
         }
         live_view.stop().await;
+    });
+}
+
+struct RecordingDispatcher(Arc<Mutex<Vec<(PageId, goodfetch_protocol::live_view::LiveViewInput)>>>);
+
+impl super::LiveViewInputDispatcher for RecordingDispatcher {
+    fn dispatch<'a>(
+        &'a self,
+        page: &'a PageId,
+        input: goodfetch_protocol::live_view::LiveViewInput,
+    ) -> Watching<'a, Result<(), crate::call_error::CallError>> {
+        self.0.lock().unwrap().push((page.clone(), input));
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct ControlSessions {
+    tabs: watch::Sender<Vec<PageId>>,
+    dispatcher: Arc<RecordingDispatcher>,
+    timings: ControlTimings,
+    frame_senders: Mutex<Vec<mpsc::UnboundedSender<Result<SourceFrame, WatchFailure>>>>,
+}
+
+impl WatchedSessions for ControlSessions {
+    fn watch(&self, id: &SessionId) -> Option<WatchedSession> {
+        if *id != session() {
+            return None;
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.frame_senders.lock().unwrap().push(tx);
+        let (_pause_tx, pause) = watch::channel(None);
+        Some(WatchedSession {
+            tabs: self.tabs.subscribe(),
+            sources: vec![Box::new(Source {
+                name: "s",
+                log: Arc::new(Mutex::new(Log::default())),
+                start: Start::Answers,
+                frames: rx,
+            })],
+            pause,
+            pause_responder: None,
+            input_dispatcher: Some(
+                Arc::clone(&self.dispatcher) as Arc<dyn super::LiveViewInputDispatcher>
+            ),
+            control_timings: Some(self.timings),
+            run_id: Some(serde_json::from_value(json!("run-control")).unwrap()),
+        })
+    }
+}
+
+fn viewer_channel(live_view: &LiveView, clock: Clock, person: &str, role: ViewerRole) -> Channel {
+    Channel {
+        live_view: live_view.clone(),
+        token: Arc::from(TOKEN),
+        person: Arc::from(person),
+        role,
+        masks: Masks::new(),
+        clock,
+        admission: Admission::of(None),
+        deadline: Some(clock.now() + Duration::from_secs(5)),
+        max_open_size: 4096,
+        group_router: None,
+    }
+}
+
+async fn hear_kind(viewer: &mut Viewer, expected: &str) -> Value {
+    for _ in 0..16 {
+        let msg = viewer.hear().await;
+        if msg["kind"] == expected {
+            return msg;
+        }
+    }
+    panic!("did not receive Live view message of kind `{expected}`");
+}
+
+/// Exercises the Live view control lock end to end over in-memory WebSocket
+/// channels on a paused `Clock` with a real `AuditLog`: `take` returning
+/// `granted` and `queued`, `hand_back` refused with `permission_denied`,
+/// `force` refused for non-operators (`Member`) and allowed for operators,
+/// non-holder input dropped, holder input dispatched and resetting idle timers,
+/// `idle_warning` then `idle_release` returning to `waiting` (never
+/// `automation`), `request_timeout`, `deny`, and Audit entries carrying no
+/// keystrokes.
+///
+/// Covers: story:12-50, story:12-52, story:12-53, story:12-54, story:12-56, error:permission_denied
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sequential end-to-end control-lock scenario across three viewers and audit assertions"
+)]
+fn control_lock_channel_lifecycle_roles_timers_input_and_audit() {
+    use crate::audit::AuditLog;
+    use crate::home::Home;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let env = goodfetch_test_support::TestEnv::new();
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+        let home = Home::new(env.home().to_path_buf());
+        let audit = AuditLog::of(&home, None, Arc::clone(&owner));
+
+        let dispatched = Arc::new(Mutex::new(Vec::new()));
+        let (tabs_tx, _) = watch::channel(vec![page("p1")]);
+        let timings = ControlTimings {
+            idle_warning: Duration::from_secs(2),
+            idle_release: Duration::from_secs(3),
+            request_timeout: Duration::from_secs(1),
+        };
+        let sessions: Arc<dyn WatchedSessions> = Arc::new(ControlSessions {
+            tabs: tabs_tx,
+            dispatcher: Arc::new(RecordingDispatcher(Arc::clone(&dispatched))),
+            timings,
+            frame_senders: Mutex::new(Vec::new()),
+        });
+        let live_view = LiveView::new(Arc::from([sessions]), &owner, clock).with_audit(audit.clone());
+
+        let (s1, mut v1) = socket();
+        let (s2, mut v2) = socket();
+        let (s3, mut v3) = socket();
+        let serve1 = super::serve(
+            viewer_channel(&live_view, clock, "alice", ViewerRole::Member),
+            s1,
+            std::future::pending(),
+        );
+        let serve2 = super::serve(
+            viewer_channel(&live_view, clock, "bob", ViewerRole::Operator),
+            s2,
+            std::future::pending(),
+        );
+        let serve3 = super::serve(
+            viewer_channel(&live_view, clock, "carol", ViewerRole::Viewer),
+            s3,
+            std::future::pending(),
+        );
+
+        let drive = async {
+            v1.say(&open(TOKEN));
+            assert_eq!(hear_kind(&mut v1, "opened").await["kind"], "opened");
+            assert_eq!(hear_kind(&mut v1, "tabs").await["kind"], "tabs");
+
+            v2.say(&open(TOKEN));
+            assert_eq!(hear_kind(&mut v2, "opened").await["kind"], "opened");
+            assert_eq!(hear_kind(&mut v2, "tabs").await["kind"], "tabs");
+
+            v3.say(&open(TOKEN));
+            assert_eq!(hear_kind(&mut v3, "opened").await["kind"], "opened");
+            assert_eq!(hear_kind(&mut v3, "tabs").await["kind"], "tabs");
+
+            // View-only viewer cannot take control.
+            v3.say(&json!({"kind": "control", "act": "take"}));
+            let viewer_err = hear_kind(&mut v3, "error").await;
+            assert_eq!(viewer_err["error"]["data"]["code"], "permission_denied");
+
+            // Alice (Member) takes control -> granted.
+            v1.say(&json!({"kind": "control", "act": "take"}));
+            let res = hear_kind(&mut v1, "control_result").await;
+            assert_eq!(res["outcome"]["status"], "granted");
+            assert_eq!(hear_kind(&mut v1, "control").await["holder"], "you");
+            let v2_ctrl = hear_kind(&mut v2, "control").await;
+            assert_eq!(v2_ctrl["holder"], "another");
+            assert_eq!(v2_ctrl["holder_name"], "alice");
+
+            // Non-holder hand_back refused with permission_denied.
+            v2.say(&json!({"kind": "control", "act": "hand_back"}));
+            let err = hear_kind(&mut v2, "error").await;
+            assert_eq!(err["error"]["data"]["code"], "permission_denied");
+
+            // Non-holder input dropped.
+            v2.say(&json!({
+                "kind": "input",
+                "input": { "device": "key", "press": "down", "code": "KeyX", "key": "x" }
+            }));
+            clock.sleep(Duration::from_millis(50)).await;
+            assert!(dispatched.lock().unwrap().is_empty());
+
+            // Holder sends input -> dispatched and restarts idle timers.
+            v1.say(&json!({
+                "kind": "input",
+                "input": { "device": "key", "press": "down", "code": "KeyS", "key": "secret-keystroke" }
+            }));
+            clock.sleep(Duration::from_millis(50)).await;
+            assert_eq!(dispatched.lock().unwrap().len(), 1);
+
+            // Idle warning then idle release -> waiting (never automation).
+            clock.sleep(Duration::from_secs(2)).await;
+            assert_eq!(hear_kind(&mut v1, "idle_warning").await["kind"], "idle_warning");
+            clock.sleep(Duration::from_secs(1)).await;
+            let rel = hear_kind(&mut v1, "released").await;
+            assert_eq!(rel["reason"], "idle");
+            let after_idle = hear_kind(&mut v1, "control").await;
+            assert_eq!(after_idle["holder"], "waiting");
+
+            // Alice takes again; Bob requests -> queued; Alice denies -> denied.
+            v1.say(&json!({"kind": "control", "act": "take"}));
+            assert_eq!(hear_kind(&mut v1, "control_result").await["outcome"]["status"], "granted");
+            let _ = hear_kind(&mut v1, "control").await;
+            let _ = hear_kind(&mut v2, "control").await;
+
+            v2.say(&json!({"kind": "control", "act": "take"}));
+            let queued = hear_kind(&mut v2, "control_result").await;
+            assert_eq!(queued["outcome"]["status"], "queued");
+            assert_eq!(queued["outcome"]["holder"], "alice");
+            let req = hear_kind(&mut v1, "control_request").await;
+            assert_eq!(req["requester"], "bob");
+
+            v1.say(&json!({"kind": "control", "act": "deny"}));
+            let denied = hear_kind(&mut v2, "control_request_ended").await;
+            assert_eq!(denied["reason"], "denied");
+
+            // Bob requests again and request_timeout passes control to Bob.
+            v2.say(&json!({"kind": "control", "act": "take"}));
+            assert_eq!(hear_kind(&mut v2, "control_result").await["outcome"]["status"], "queued");
+            let _ = hear_kind(&mut v1, "control_request").await;
+            clock.sleep(Duration::from_secs(1)).await;
+            assert_eq!(hear_kind(&mut v1, "released").await["reason"], "granted");
+            assert_eq!(hear_kind(&mut v2, "control").await["holder"], "you");
+            assert_eq!(hear_kind(&mut v1, "control").await["holder"], "another");
+
+            // Member Alice cannot force -> permission_denied.
+            v1.say(&json!({"kind": "control", "act": "force"}));
+            let force_err = hear_kind(&mut v1, "error").await;
+            assert_eq!(force_err["error"]["data"]["code"], "permission_denied");
+
+            // Bob hands back; Alice takes; Operator Bob forces -> forced.
+            v2.say(&json!({"kind": "control", "act": "hand_back"}));
+            assert_eq!(hear_kind(&mut v2, "control").await["holder"], "automation");
+            let _ = hear_kind(&mut v1, "control").await;
+
+            v1.say(&json!({"kind": "control", "act": "take"}));
+            assert_eq!(hear_kind(&mut v1, "control_result").await["outcome"]["status"], "granted");
+            let _ = hear_kind(&mut v1, "control").await;
+            let _ = hear_kind(&mut v2, "control").await;
+
+            v2.say(&json!({"kind": "control", "act": "force"}));
+            assert_eq!(hear_kind(&mut v1, "released").await["reason"], "forced");
+            assert_eq!(hear_kind(&mut v2, "control").await["holder"], "you");
+
+            v2.say(&json!({"kind": "control", "act": "hand_back"}));
+            assert_eq!(hear_kind(&mut v2, "control").await["holder"], "automation");
+
+            drop(v1);
+            drop(v2);
+            drop(v3);
+        };
+
+        let (r1, r2, r3, ()) = tokio::join!(serve1, serve2, serve3, drive);
+        assert_eq!((r1, r2, r3), (Ok(()), Ok(()), Ok(())));
+        live_view.stop().await;
+
+        let entries = audit.export().unwrap();
+        let kinds: Vec<&str> = entries.iter().map(|e| e.entry.kind.as_str()).collect();
+        assert!(kinds.contains(&"live_view_control_taken"), "{kinds:?}");
+        assert!(kinds.contains(&"live_view_input_started"), "{kinds:?}");
+        assert!(kinds.contains(&"live_view_input_ended"), "{kinds:?}");
+        assert!(kinds.contains(&"live_view_control_handed_back"), "{kinds:?}");
+        let serialized = serde_json::to_string(&entries).unwrap();
+        assert!(
+            !serialized.contains("secret-keystroke"),
+            "Audit log must never record keystrokes: {serialized}"
+        );
     });
 }
 

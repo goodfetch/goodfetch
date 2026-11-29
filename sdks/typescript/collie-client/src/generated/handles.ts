@@ -268,6 +268,16 @@ export class Session extends Handle implements AsyncDisposable {
   }
 
   /**
+   * Brings a headful desktop browser Session's real window to the front (the Live view `window` tier, ADR 0031) and records the takeover in the Audit log. Refused on a headless Session or a Session with no open page.
+   *
+   * @experimental
+   */
+  async control(): Promise<types.SessionControlled> {
+    warnExperimental("session.control");
+    return this.#host.call("session.control", { sessionId: this.#host.id }, {});
+  }
+
+  /**
    * Reads a Session's cookies carrying Playwright's fields with RFC 3339 UTC expiries (`null` for session cookies). Offered in the SDKs only so cookies never reach a model, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
    *
    * @experimental

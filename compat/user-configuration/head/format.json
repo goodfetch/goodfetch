@@ -3420,6 +3420,27 @@
           "live_view": {
             "additionalProperties": false,
             "properties": {
+              "control": {
+                "additionalProperties": false,
+                "properties": {
+                  "idle_release": {
+                    "description": "How long a person in control of a Session may go without sending input before losing control back to `waiting`, never to `automation`: 3 minutes. Settable at every layer.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "idle_warning": {
+                    "description": "How long a person in control of a Session may go without sending input before the Live view sends an `idle_warning`: 2 minutes. Settable at every layer.",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "request_timeout": {
+                    "description": "How long a queued control request waits for the current holder's answer before control passes to the requester automatically: 30 seconds. Settable at every layer.",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              },
               "enabled": {
                 "description": "Whether a person may watch this machine's Sessions through a Daemon: on by default. A Daemon then accepts Live view channels on the loopback WebSocket of `daemon.address`, which it opens for them where nothing else did. Off, no channel opens, the Daemon listens there for none, and nothing is captured. A running Daemon reads it again for each channel, so turning it off through that Daemon refuses new viewers at once, while a hand edit of the files, or a write through another engine, is seen at the Daemon's next read of them; a listener it did not open at its start opens only at its next start, such as `daemon restart`. Set in user configuration or an Operator policy only.",
                 "type": "boolean"

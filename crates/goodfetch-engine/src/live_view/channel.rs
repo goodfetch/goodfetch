@@ -15,10 +15,10 @@ use futures_util::stream::SplitSink;
 use futures_util::{Sink, SinkExt as _, Stream, StreamExt as _};
 use goodfetch_protocol::audit::RefusalReason;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
-use goodfetch_protocol::live_view::LiveViewScreen;
 use goodfetch_protocol::live_view::{
-    LIVE_VIEW_VIEWER_LIMIT, LiveViewEnd, LiveViewEngineMessage, LiveViewTier,
-    LiveViewViewerLimitDetails, LiveViewViewerMessage, MAX_VIEWERS, TIER,
+    CONTROL_IDLE_RELEASE, CONTROL_IDLE_WARNING, CONTROL_REQUEST_TIMEOUT, LIVE_VIEW_VIEWER_LIMIT,
+    LiveViewEnd, LiveViewEngineMessage, LiveViewScreen, LiveViewTier, LiveViewViewerLimitDetails,
+    LiveViewViewerMessage, MAX_VIEWERS, TIER,
 };
 use goodfetch_protocol::page::SessionId;
 use goodfetch_protocol::settings::{SettingLimit, SettingsLayer};
@@ -27,7 +27,10 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::{Error, Message};
 
-use super::{Frame, LiveView, NotWatched, Tiers, VideoOutput, Viewing, WatchFailure, Watching};
+use super::{
+    ControlTimings, Frame, LiveView, NotWatched, Tiers, VideoOutput, ViewerRole, Viewing,
+    WatchFailure, Watching,
+};
 use crate::call_error::CallError;
 use crate::clock::Clock;
 use crate::endpoint::same_token;
@@ -50,6 +53,9 @@ pub(crate) struct Admission {
     pub(super) limit: SettingLimit,
     /// `live_view.tier`.
     pub(super) tiers: Tiers,
+    /// `live_view.control.*` timings resolved from machine settings (fallback
+    /// when a Session provides no run/session-scoped timings).
+    pub(super) control_timings: ControlTimings,
 }
 
 impl Admission {
@@ -63,6 +69,11 @@ impl Admission {
                 (effective.layer, effective.origin)
             });
         let tier: &str = get_or_default(resolved, &TIER);
+        let control_timings = ControlTimings {
+            idle_warning: get_or_default(resolved, &CONTROL_IDLE_WARNING),
+            idle_release: get_or_default(resolved, &CONTROL_IDLE_RELEASE),
+            request_timeout: get_or_default(resolved, &CONTROL_REQUEST_TIMEOUT),
+        };
         Self {
             max_viewers,
             limit: SettingLimit {
@@ -75,6 +86,7 @@ impl Admission {
                 "screencast" => Tiers::Only(LiveViewTier::Screencast),
                 _ => Tiers::Any,
             },
+            control_timings,
         }
     }
 }
@@ -87,6 +99,8 @@ pub(crate) struct Channel {
     pub(crate) token: std::sync::Arc<str>,
     /// The person acting on this channel (the OS user on a single-user Daemon).
     pub(crate) person: std::sync::Arc<str>,
+    /// The control role of this viewer (`Operator`, `Member`, or `Viewer`).
+    pub(crate) role: ViewerRole,
     /// The live Runs' masks.
     pub(crate) masks: Masks,
     /// The Daemon's clock.
@@ -178,6 +192,8 @@ where
         screen,
         admission.max_viewers.get(),
         admission.tiers,
+        channel.person.to_string(),
+        admission.control_timings,
     );
     let mut viewing = match watched {
         Ok(viewing) => viewing,
@@ -209,6 +225,7 @@ where
             &mut stream,
             &channel.masks,
             &channel.person,
+            channel.role,
             opened,
         );
         tokio::select! {
@@ -334,6 +351,7 @@ async fn watch<S>(
     stream: &mut futures_util::stream::SplitStream<S>,
     masks: &Masks,
     person: &str,
+    role: ViewerRole,
     opened: LiveViewEngineMessage,
 ) -> Ending
 where
@@ -371,7 +389,7 @@ where
             },
         };
         if let Some(bytes) = incoming
-            && let Some(answer) = received(viewing, &bytes, person).await
+            && let Some(answer) = received(viewing, &bytes, person, role).await
             && send(sink, masks, &error_message(&answer)).await.is_err()
         {
             return Ending::Gone;
@@ -381,7 +399,12 @@ where
 
 /// Takes the viewer's message `bytes`: the error it is answered with, if
 /// any.
-async fn received(viewing: &mut Viewing, bytes: &[u8], person: &str) -> Option<CallError> {
+async fn received(
+    viewing: &mut Viewing,
+    bytes: &[u8],
+    person: &str,
+    role: ViewerRole,
+) -> Option<CallError> {
     match read(bytes) {
         Ok(LiveViewViewerMessage::Screen { screen }) => {
             viewing.set_screen(screen);
@@ -389,6 +412,11 @@ async fn received(viewing: &mut Viewing, bytes: &[u8], person: &str) -> Option<C
         }
         Ok(LiveViewViewerMessage::Acknowledge { frame }) => {
             viewing.acknowledge(frame);
+            None
+        }
+        Ok(LiveViewViewerMessage::Control { act }) => viewing.control(act, role).await,
+        Ok(LiveViewViewerMessage::Input { input }) => {
+            viewing.input(input, role).await;
             None
         }
         Ok(LiveViewViewerMessage::Pause { answer }) => {
@@ -618,6 +646,7 @@ pub(crate) struct RelayedChannel {
     pub(crate) admission: Admission,
     pub(crate) masks: Masks,
     pub(crate) person: Arc<str>,
+    pub(crate) role: ViewerRole,
 }
 
 /// Serves one Live view channel on the owning Group member for a peer-link
@@ -636,12 +665,15 @@ pub(crate) async fn serve_relayed(
         admission,
         masks,
         person,
+        role,
     } = channel;
     let mut viewing = match live_view.watch(
         &session,
         screen,
         admission.max_viewers.get(),
         admission.tiers,
+        person.to_string(),
+        admission.control_timings,
     ) {
         Ok(viewing) => viewing,
         Err(not_watched) => {
@@ -680,7 +712,7 @@ pub(crate) async fn serve_relayed(
             }
         };
         if let Some(text) = incoming
-            && let Some(answer) = received(&mut viewing, text.as_bytes(), &person).await
+            && let Some(answer) = received(&mut viewing, text.as_bytes(), &person, role).await
             && send_relayed(&to_peer, &masks, &error_message(&answer))
                 .await
                 .is_err()

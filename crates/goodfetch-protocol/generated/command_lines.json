@@ -388,6 +388,10 @@
           {
             "commands": [],
             "name": "save-identity"
+          },
+          {
+            "commands": [],
+            "name": "control"
           }
         ],
         "name": "session"
@@ -1065,6 +1069,10 @@
           {
             "commands": [],
             "name": "save-identity"
+          },
+          {
+            "commands": [],
+            "name": "control"
           }
         ],
         "name": "session"

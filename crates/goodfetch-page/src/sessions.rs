@@ -86,6 +86,7 @@ use goodfetch_protocol::connection::{CLOSED, CancelledBy, ClosedValue};
 use goodfetch_protocol::egress::{EGRESS_LOCAL_ADDRESSES, LocalAddressFailure};
 use goodfetch_protocol::governor::WorkKind;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use goodfetch_protocol::live_view::{LIVE_VIEW_CONTROL_TAKEN, LiveViewTier, SessionControlled};
 use goodfetch_protocol::page::access_mode::{IDENTIFIED_SIGNATURE_AGENT, IDENTIFIED_SIGNING_KEY};
 use goodfetch_protocol::page::proxy::PROXY_PROVIDER;
 use goodfetch_protocol::page::session::{NewSessionParams, SessionOpened};
@@ -2018,6 +2019,71 @@ async fn capture_session_carried(open: &Session) -> Carried {
 }
 
 impl Sessions {
+    /// Brings a headful desktop browser Session's real window to the front
+    /// (the Live view `window` tier, ADR 0031) and records the takeover in
+    /// the Audit log.
+    pub(crate) async fn control(
+        &self,
+        session_id: &SessionId,
+        context: &CallContext,
+    ) -> Result<SessionControlled, CallError> {
+        let open = self.session(session_id, context).await?;
+        let settings = SessionSettings::new(
+            &open.settings,
+            open.run.identity.settings().map(RunSettings::resolved),
+        );
+        let headless: bool = value_as(&BROWSER_HEADLESS, settings.scoped(&BROWSER_HEADLESS).0);
+        if headless {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!(
+                    "Session `{}` runs in a headless browser; `session control` brings a headful desktop browser window to the front",
+                    session_id.0
+                ),
+            ));
+        }
+        let Some((page_id, page)) = open.pages.all().into_iter().last() else {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                format!(
+                    "Session `{}` has no open page to bring to the front",
+                    session_id.0
+                ),
+            ));
+        };
+        page.driver.bring_to_front().await?;
+        let origin = goodfetch_engine::audit::Origin {
+            actor: goodfetch_protocol::audit::Actor::Person {
+                name: open.run.engine.person().to_owned(),
+            },
+            surface: Some(context.surface()),
+            layer: None,
+            run_id: Some(open.run.identity.id().clone()),
+        };
+        let now = jiff::Timestamp::try_from(open.run.identity.point_in_time())
+            .unwrap_or(jiff::Timestamp::UNIX_EPOCH);
+        let details = json!({
+            "session_id": session_id.0,
+            "page_id": page_id.0,
+            "tier": "window",
+            "forced": false,
+        });
+        if let Err(error) = open
+            .run
+            .engine
+            .audit()
+            .record(&origin, &LIVE_VIEW_CONTROL_TAKEN, details, now)
+            .await
+        {
+            tracing::warn!(%error, session_id = %session_id.0, "could not record window control takeover in Audit log");
+        }
+        Ok(SessionControlled {
+            session_id: session_id.clone(),
+            page_id,
+            tier: LiveViewTier::Window,
+        })
+    }
+
     pub(crate) async fn close(
         &self,
         session: &SessionId,

@@ -1752,6 +1752,7 @@ impl Peering {
                 admission,
                 masks,
                 person: Arc::from("group-peer"),
+                role: crate::live_view::ViewerRole::Operator,
             },
             to_peer,
             from_peer,

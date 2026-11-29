@@ -2074,6 +2074,23 @@ number = 12
 kind = "error"
 prefix = "live_view_viewer_limit"
 
+# Area 12's Live view control lock (#974, spec #1937): timings, headful
+# desktop window focus, and permission refusals.
+[[area]]
+number = 12
+kind = "setting"
+prefix = "live_view.control."
+
+[[area]]
+number = 12
+kind = "operation"
+prefix = "session.control"
+
+[[area]]
+number = 12
+kind = "error"
+prefix = "permission_denied"
+
 # The Error code a Client raises when its Connection drops (#817).
 [[area]]
 number = 12

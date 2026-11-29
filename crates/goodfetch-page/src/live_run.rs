@@ -186,34 +186,6 @@ fn line_of(message: &Value) -> Vec<u8> {
     line
 }
 
-/// Reads the stored body file that `handle` points to through `live`'s
-/// blocking policy.
-pub(crate) async fn read_body_handle(
-    live: &LiveRun,
-    handle: &goodfetch_protocol::page::BodyHandle,
-) -> Vec<u8> {
-    let path = std::path::PathBuf::from(&handle.path);
-    live.run
-        .identity
-        .owner()
-        .blocking(move || {
-            use std::io::Read as _;
-            let mut options = std::fs::OpenOptions::new();
-            options.read(true);
-            let mut file = goodfetch_counted_work::CountedWork::default()
-                .open_file(
-                    goodfetch_counted_work::Row::InterceptedFileOpens,
-                    &options,
-                    &path,
-                )
-                .expect("stored body file");
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes).expect("read stored body file");
-            bytes
-        })
-        .await
-}
-
 /// The page a played browser drives, the browser, and the future of the
 /// connection's driver and the page's reader, which the test polls beside
 /// its own work.

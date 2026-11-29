@@ -21,13 +21,41 @@ use crate::access_mode::runtime_under_stealth;
 use crate::cdp::TargetSession;
 use crate::cdp::driver::PageDriver;
 use crate::cdp::driver::replay::{self, answer, event};
-use crate::live_run::{LiveRun, played_page, read_body_handle};
+use crate::live_run::{LiveRun, played_page};
 use crate::page_children::{Child, ChildKind};
 use crate::page_value::{Kept, ObservedResponse, Observer, ResponseObserver};
 use crate::url_pattern::UrlPattern;
 
 /// The session of the page's out-of-process iframe.
 const IFRAME: &str = "iframe";
+
+/// Reads the stored body file that `handle` points to through `live`'s
+/// blocking policy.
+pub(crate) async fn read_body_handle(
+    live: &LiveRun,
+    handle: &goodfetch_protocol::page::BodyHandle,
+) -> Vec<u8> {
+    let path = std::path::PathBuf::from(&handle.path);
+    live.run
+        .identity
+        .owner()
+        .blocking(move || {
+            use std::io::Read as _;
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            let mut file = goodfetch_counted_work::CountedWork::default()
+                .open_file(
+                    goodfetch_counted_work::Row::InterceptedFileOpens,
+                    &options,
+                    &path,
+                )
+                .expect("stored body file");
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).expect("read stored body file");
+            bytes
+        })
+        .await
+}
 
 /// The events of the page whose request's Page ID `page_id` holds, which
 /// `driver` drives for the test's Run, read as its Session reads them.

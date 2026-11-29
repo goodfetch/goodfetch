@@ -136,9 +136,136 @@ impl CheckEntry {
                 .iter()
                 .any(|listed| listed == surface || (surface == FOXHOUND_CLI && listed == "cli"))
     }
+
+    fn is_plain(&self, wording: &str) -> bool {
+        self.text == wording && self.task.is_none()
+    }
+
+    fn task_if_worded(&self, wording: &str) -> Option<&str> {
+        (self.text == wording)
+            .then_some(self.task.as_deref())
+            .flatten()
+    }
+
+    fn matches_task(&self, task: &str) -> bool {
+        self.task.as_deref() == Some(task)
+    }
+
+    fn unreached_record(&self) -> Recorded {
+        Recorded {
+            text: self.text.clone(),
+            task: self.task.clone(),
+            outcome: "not_reached",
+        }
+    }
 }
 
 impl JourneyFile {
+    fn load(file: &Path, surface: &str) -> Result<Self, JourneyRunError> {
+        let text = std::fs::read_to_string(file).map_err(|source| JourneyRunError::Unreadable {
+            path: file.to_owned(),
+            source,
+        })?;
+        let mut journey: Self =
+            toml::from_str(&text).map_err(|source| JourneyRunError::Invalid {
+                path: file.to_owned(),
+                source: Box::new(source),
+            })?;
+        // The variant's own checks: those scoped to other variants' surfaces
+        // are not run, and not recorded.
+        journey.expect.retain(|check| check.belongs_to(surface));
+        if !journey.lists(surface) {
+            return Err(JourneyRunError::UnlistedSurface {
+                journey: journey.id,
+                surface: surface.to_owned(),
+            });
+        }
+        Ok(journey)
+    }
+
+    fn seed(&self) -> Option<u64> {
+        self.proving_ground.as_ref().map(|table| table.seed)
+    }
+
+    fn step_count(&self) -> usize {
+        self.steps.len()
+    }
+
+    fn check_count(&self) -> usize {
+        self.expect.len()
+    }
+
+    fn step_is_manual(&self, index: usize) -> bool {
+        self.steps[index].manual.is_some()
+    }
+
+    fn step_text(&self, index: usize) -> &str {
+        &self.steps[index].text
+    }
+
+    fn has_step(&self, wording: &str) -> bool {
+        self.steps.iter().any(|step| step.text == wording)
+    }
+
+    fn untaken_step(&self, wording: &str, taken: &[bool]) -> Option<usize> {
+        self.steps
+            .iter()
+            .enumerate()
+            .position(|(index, step)| step.text == wording && !taken[index])
+    }
+
+    fn find_plain_check(&self, wording: &str) -> Option<usize> {
+        self.expect.iter().position(|check| check.is_plain(wording))
+    }
+
+    fn find_task_check(&self, wording: &str) -> Option<(usize, String)> {
+        self.expect
+            .iter()
+            .enumerate()
+            .find_map(|(index, entry)| Some((index, entry.task_if_worded(wording)?.to_owned())))
+    }
+
+    fn render_checks(
+        &self,
+        done: &[Option<Recorded>],
+        extra: &[Recorded],
+        render: impl Fn(&Recorded) -> Value,
+    ) -> Vec<Value> {
+        self.expect
+            .iter()
+            .zip(done)
+            .map(|(check, done)| match done {
+                Some(done) => render(done),
+                None => render(&check.unreached_record()),
+            })
+            .chain(extra.iter().map(&render))
+            .collect()
+    }
+
+    fn render_tasks(&self, answers: &BTreeMap<usize, Value>) -> Vec<Value> {
+        // Each named task, once per check naming it with that check's
+        // answer in the checks' order, or once when no check names it.
+        self.tasks()
+            .flat_map(|task| {
+                let judged: Vec<Value> = self
+                    .expect
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, check)| check.matches_task(task))
+                    .map(|(index, _)| match answers.get(&index) {
+                        Some(answer) => json!({ "id": task, "answer": answer }),
+                        None => json!({ "id": task }),
+                    })
+                    .collect();
+                if judged.is_empty() {
+                    vec![json!({ "id": task })]
+                } else {
+                    judged
+                }
+            })
+            .collect()
+    }
+
     fn tasks(&self) -> impl Iterator<Item = &str> {
         self.proving_ground
             .iter()
@@ -332,26 +459,9 @@ impl<C> JourneyRun<C> {
         construct: C,
         browser: Browser,
     ) -> Result<Self, JourneyRunError> {
-        let text = std::fs::read_to_string(file).map_err(|source| JourneyRunError::Unreadable {
-            path: file.to_owned(),
-            source,
-        })?;
-        let mut journey: JourneyFile =
-            toml::from_str(&text).map_err(|source| JourneyRunError::Invalid {
-                path: file.to_owned(),
-                source: Box::new(source),
-            })?;
-        // The variant's own checks: those scoped to other variants' surfaces
-        // are not run, and not recorded.
-        journey.expect.retain(|check| check.belongs_to(surface));
-        if !journey.lists(surface) {
-            return Err(JourneyRunError::UnlistedSurface {
-                journey: journey.id,
-                surface: surface.to_owned(),
-            });
-        }
+        let journey = JourneyFile::load(file, surface)?;
         let engine = &journey_engine(engine);
-        let seed = journey.proving_ground.as_ref().map(|table| table.seed);
+        let seed = journey.seed();
         let env = TestEnv::new();
         let (product, version) = reported_version(&env, engine)?;
         // The Journey's own seed, never the test's (ADR 0063).
@@ -371,8 +481,7 @@ impl<C> JourneyRun<C> {
                 let (env, cache) = empty_browser_cache(env)?;
                 let proving_ground =
                     ProvingGround::start_serving_builds(&env, seed, &browser_builds(&env)?)?;
-                let reached = proving_ground.description();
-                env.user_configuration(&format!("{}{}", reached.reaching(), reached.mirroring()));
+                env.user_configuration(&proving_ground.mirroring_configuration());
                 (env, Some(cache), Some(proving_ground))
             }
         };
@@ -385,8 +494,8 @@ impl<C> JourneyRun<C> {
                 variant: format!("{}@{surface}", journey.id),
                 armed: true,
             },
-            taken: vec![false; journey.steps.len()],
-            checks: journey.expect.iter().map(|_| None).collect(),
+            taken: vec![false; journey.step_count()],
+            checks: (0..journey.check_count()).map(|_| None).collect(),
             journey,
             surface: surface.to_owned(),
             engine: engine.to_owned(),
@@ -435,7 +544,7 @@ impl<C> JourneyRun<C> {
             return;
         };
         self.env
-            .append_user_configuration(&pg.description().reaching());
+            .append_user_configuration(&pg.reaching_configuration());
     }
 
     /// Spawns `program` (or the Journey's own engine when `None`) in a clean
@@ -448,15 +557,7 @@ impl<C> JourneyRun<C> {
         stdout: Stdio,
         stderr: Stdio,
     ) -> io::Result<Process> {
-        let mut cmd = std::process::Command::new(program.unwrap_or(&self.engine));
-        cmd.env_clear();
-        for (key, value) in self.env.env() {
-            if !key.starts_with("GOODFETCH_") || key == "GOODFETCH_HOME" {
-                cmd.env(key, value);
-            }
-        }
-        cmd.env("GOODFETCH_HOME", self.env.home());
-        cmd.current_dir(self.env.folder());
+        let mut cmd = self.env.clean_command(program.unwrap_or(&self.engine));
         cmd.args(args).stdin(stdin).stdout(stdout).stderr(stderr);
         self.env.spawn(&mut cmd)
     }
@@ -481,8 +582,7 @@ impl<C> JourneyRun<C> {
     pub fn step<R: BodyResult>(&mut self, wording: &str, body: impl FnOnce(&Self) -> R) {
         let found = self.untaken_step(wording);
         let manual_reached = found.is_some_and(|index| {
-            (0..=index)
-                .all(|before| self.taken[before] || self.journey.steps[before].manual.is_some())
+            (0..=index).all(|before| self.taken[before] || self.journey.step_is_manual(before))
         });
         self.take_manual_steps();
         if manual_reached {
@@ -497,10 +597,10 @@ impl<C> JourneyRun<C> {
                 Some(format!(
                     "is called before step {} `{}`",
                     next.map_or(0, |next| next + 1),
-                    next.map_or("", |next| self.journey.steps[next].text.as_str())
+                    next.map_or("", |next| self.journey.step_text(next))
                 ))
             }
-            (None, _) if self.journey.steps.iter().any(|step| step.text == wording) => {
+            (None, _) if self.journey.has_step(wording) => {
                 Some("is called a second time".to_owned())
             }
             (None, _) => Some(format!("is not a step of {}", self.journey.id)),
@@ -527,11 +627,7 @@ impl<C> JourneyRun<C> {
     /// `body` panics or returns an error. A check that names a task is
     /// recorded by [`JourneyRun::expect_task`].
     pub fn check<R: BodyResult>(&mut self, wording: &str, body: impl FnOnce(&Self) -> R) {
-        let index = self
-            .journey
-            .expect
-            .iter()
-            .position(|check| check.text == wording && check.task.is_none());
+        let index = self.journey.find_plain_check(wording);
         let Some(index) = index.filter(|index| self.checks[*index].is_none()) else {
             let misuse = if index.is_some() {
                 "is called a second time".to_owned()
@@ -570,13 +666,10 @@ impl<C> JourneyRun<C> {
     /// submission without its `task`: the tool's `status`, its `records`
     /// and any `files`. Returns the answer.
     pub fn expect_task(&mut self, check: &str, submission: &Value) -> Option<&Value> {
-        let index = self
-            .journey
-            .expect
-            .iter()
-            .position(|entry| entry.text == check && entry.task.is_some());
-        let Some(index) = index.filter(|index| self.checks[*index].is_none()) else {
-            let misuse = if index.is_some() {
+        let found = self.journey.find_task_check(check);
+        let existed = found.is_some();
+        let Some((index, task)) = found.filter(|(index, _)| self.checks[*index].is_none()) else {
+            let misuse = if existed {
                 "is judged a second time".to_owned()
             } else {
                 format!("is not a check of {} that names a task", self.journey.id)
@@ -592,10 +685,6 @@ impl<C> JourneyRun<C> {
         if self.failed() {
             return None;
         }
-        let task = self.journey.expect[index]
-            .task
-            .clone()
-            .expect("invariant: the check found names a task");
         let answer = match self.judge(&task, submission) {
             Ok(answer) => answer,
             Err(failure) => {
@@ -642,15 +731,15 @@ impl<C> JourneyRun<C> {
     {
         let mut run = self;
         run.take_manual_steps();
-        for index in 0..run.journey.steps.len() {
+        for index in 0..run.journey.step_count() {
             if !run.taken[index] {
-                let outcome = if run.journey.steps[index].manual.is_some() {
+                let outcome = if run.journey.step_is_manual(index) {
                     "manual"
                 } else {
                     "not_reached"
                 };
                 run.taken[index] = true;
-                let text = run.journey.steps[index].text.clone();
+                let text = run.journey.step_text(index).to_owned();
                 run.record_step(&text, outcome);
             }
         }
@@ -703,11 +792,7 @@ impl<C> JourneyRun<C> {
 
     /// The first step of the file worded `wording` that is not recorded yet.
     fn untaken_step(&self, wording: &str) -> Option<usize> {
-        self.journey
-            .steps
-            .iter()
-            .enumerate()
-            .position(|(index, step)| step.text == wording && !self.taken[index])
+        self.journey.untaken_step(wording, &self.taken)
     }
 
     fn failed(&self) -> bool {
@@ -730,11 +815,11 @@ impl<C> JourneyRun<C> {
     /// automated step not yet recorded.
     fn take_manual_steps(&mut self) {
         while let Some(index) = self.taken.iter().position(|taken| !taken) {
-            if self.journey.steps[index].manual.is_none() {
+            if !self.journey.step_is_manual(index) {
                 break;
             }
             self.taken[index] = true;
-            let text = self.journey.steps[index].text.clone();
+            let text = self.journey.step_text(index).to_owned();
             self.record_step(&text, "manual");
         }
     }
@@ -782,45 +867,10 @@ impl<C> JourneyRun<C> {
             }
             entry
         };
-        let checks: Vec<Value> = self
+        let checks = self
             .journey
-            .expect
-            .iter()
-            .zip(&self.checks)
-            .map(|(check, done)| match done {
-                Some(done) => recorded(done),
-                None => recorded(&Recorded {
-                    text: check.text.clone(),
-                    task: check.task.clone(),
-                    outcome: "not_reached",
-                }),
-            })
-            .chain(self.extra_checks.iter().map(recorded))
-            .collect();
-        // Each named task, once per check naming it with that check's
-        // answer in the checks' order, or once when no check names it.
-        let tasks: Vec<Value> = self
-            .journey
-            .tasks()
-            .flat_map(|task| {
-                let judged: Vec<Value> = self
-                    .journey
-                    .expect
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, check)| check.task.as_deref() == Some(task))
-                    .map(|(index, _)| match self.answers.get(&index) {
-                        Some(answer) => json!({ "id": task, "answer": answer }),
-                        None => json!({ "id": task }),
-                    })
-                    .collect();
-                if judged.is_empty() {
-                    vec![json!({ "id": task })]
-                } else {
-                    judged
-                }
-            })
-            .collect();
+            .render_checks(&self.checks, &self.extra_checks, recorded);
+        let tasks = self.journey.render_tasks(&self.answers);
         let mut facts = json!({
             "journey_id": self.journey.id,
             "surface": self.surface,
@@ -835,9 +885,8 @@ impl<C> JourneyRun<C> {
             facts["surface_package"] = json!({ "name": name, "version": version });
         }
         if let Some(proving_ground) = &self.proving_ground {
-            let description = proving_ground.description();
-            facts["proving_ground"] =
-                json!({ "version": description.version, "seed": description.seed });
+            let (version, seed) = proving_ground.version_and_seed();
+            facts["proving_ground"] = json!({ "version": version, "seed": seed });
         }
         facts
     }

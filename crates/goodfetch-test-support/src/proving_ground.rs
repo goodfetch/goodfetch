@@ -314,6 +314,27 @@ impl ProvingGround {
         &self.description
     }
 
+    /// User-configuration lines that route this Proving ground's hosts to its
+    /// loopback address.
+    pub fn reaching_configuration(&self) -> String {
+        self.description.reaching()
+    }
+
+    /// User-configuration lines that route this Proving ground's hosts and
+    /// configure `browser.mirror` to download builds from it.
+    pub fn mirroring_configuration(&self) -> String {
+        format!(
+            "{}{}",
+            self.description.reaching(),
+            self.description.mirroring()
+        )
+    }
+
+    /// The version and seed recorded in a Journey result document.
+    pub(crate) fn version_and_seed(&self) -> (&str, u64) {
+        (&self.description.version, self.description.seed)
+    }
+
     /// The address it answers on.
     pub fn address(&self) -> SocketAddr {
         self.address

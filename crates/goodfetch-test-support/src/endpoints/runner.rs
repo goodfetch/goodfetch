@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 
 use serde_json::{Map, Value};
 
-use super::connection::{ListenerAddress, ListenerTls};
+use super::connection::{ListenerAddress, ListenerTls, Observed};
 use super::table::{EndpointTable, Expected, ListenerKind, Row, Rule, Transport};
 use super::{http, http_proxy, json_rpc, websocket};
 
@@ -327,58 +327,20 @@ impl AuditUnreadable {
     }
 }
 
-/// What the listener did with an attempt.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Observed {
-    /// A JSON-RPC stream listener replied with a `result`, or a Live view
-    /// channel with `opened`.
-    Replied,
-    /// The listener closed the connection without answering.
-    Closed,
-    /// The listener neither answered nor closed before the deadline.
-    StayedOpen,
-    /// An HTTP listener answered with this status and body length.
-    Answered {
-        /// The status.
-        status: u16,
-        /// The body's length in bytes.
-        body_length: usize,
-    },
-    /// The answer was no JSON-RPC line or HTTP response.
-    Malformed,
-    /// The runner could not reach the listener.
-    Unreachable {
-        /// The connection's error.
-        error: std::io::ErrorKind,
-    },
-}
-
-impl Observed {
-    /// Whether this answer is the cell's.
-    fn meets(self, expected: Expected) -> bool {
-        match (expected, self) {
-            (Expected::Closed, Self::Closed) => true,
-            (
-                Expected::Status { status },
-                Self::Answered {
-                    status: observed, ..
-                },
-            ) => observed == status,
-            (Expected::StatusOnly, Self::Answered { body_length, .. }) => body_length == 0,
-            (Expected::Accepted, observed) => observed.accepts(),
-            (Expected::Challenge, Self::Answered { status, .. }) => status == 407,
-            _ => false,
-        }
-    }
-
-    /// Whether this answer accepts the valid `hello` or request.
-    fn accepts(self) -> bool {
-        match self {
-            Self::Replied => true,
-            Self::Answered { status, .. } => (200..300).contains(&status),
-            _ => false,
-        }
+/// Whether `observed` is the cell's `expected` answer.
+fn observed_meets(observed: Observed, expected: Expected) -> bool {
+    match (expected, observed) {
+        (Expected::Closed, Observed::Closed) => true,
+        (
+            Expected::Status { status },
+            Observed::Answered {
+                status: observed, ..
+            },
+        ) => observed == status,
+        (Expected::StatusOnly, Observed::Answered { body_length, .. }) => body_length == 0,
+        (Expected::Accepted, observed) => observed.accepts(),
+        (Expected::Challenge, Observed::Answered { status, .. }) => status == 407,
+        _ => false,
     }
 }
 
@@ -670,11 +632,11 @@ fn apply(
             return PROBES
                 .iter()
                 .map(|path| reach.attempt(token, Attempt::Probe(path), tls))
-                .find(|observed| !observed.meets(expected))
+                .find(|observed| !observed_meets(*observed, expected))
                 .map(|observed| Failure::Unexpected { expected, observed });
         }
     };
-    if !observed.meets(expected) {
+    if !observed_meets(observed, expected) {
         return Some(Failure::Unexpected { expected, observed });
     }
     if !expected.is_refusal() {

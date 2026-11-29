@@ -6,8 +6,7 @@ use std::io::{BufRead as _, BufReader, ErrorKind, Write as _};
 
 use serde_json::Value;
 
-use super::connection::{Connection, ListenerAddress, ListenerTls, is_closed, is_silent};
-use super::runner::Observed;
+use super::connection::{Connection, ListenerAddress, ListenerTls, Observed, is_closed, is_silent};
 
 /// Opens a connection to `address`, over `tls` if any, sends `message` as
 /// its first line, and reads until the listener replies with a `result`,

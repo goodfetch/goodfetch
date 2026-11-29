@@ -144,9 +144,30 @@ impl Server {
         })
     }
 
-    /// The site it serves.
-    pub(crate) fn site(&self) -> &Site {
-        &self.site
+    /// Returns the local chain and facilitator handles used by the network
+    /// fixtures.
+    pub(crate) fn payment_fixtures(
+        &self,
+    ) -> (
+        crate::payments::chain::Chain,
+        crate::payments::facilitator::Facilitator,
+    ) {
+        self.site.payment_fixtures()
+    }
+
+    /// Records the bound facilitator URL so x402 `402` challenges advertise it.
+    pub(crate) fn set_facilitator_url(&self, url: String) {
+        self.site.set_facilitator_url(url);
+    }
+
+    /// Every host name the site serves, in order.
+    pub(crate) fn host_names(&self) -> impl Iterator<Item = &str> {
+        self.site.host_names()
+    }
+
+    /// The seed's certificate authority, as PEM.
+    pub(crate) fn certificate_authority(&self) -> &str {
+        self.site.certificate_authority()
     }
 
     /// What the server observes, which the network fixtures record into

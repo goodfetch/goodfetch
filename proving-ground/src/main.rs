@@ -225,7 +225,7 @@ async fn serve(
 ) -> Result<()> {
     let upstream = server.address();
     let reached = network.proxy_address().unwrap_or(upstream);
-    let (chain, facilitator) = server.site().payment_fixtures();
+    let (chain, facilitator) = server.payment_fixtures();
     let fixtures = NetworkFixtures::bind(
         reached.ip(),
         seed,
@@ -236,9 +236,7 @@ async fn serve(
     )
     .await?;
     let addresses = fixtures.report()?;
-    server
-        .site()
-        .set_facilitator_url(addresses.facilitator.clone());
+    server.set_facilitator_url(addresses.facilitator.clone());
     server.observations().set_network_fixtures(
         serde_json::to_value(&addresses).context("reporting the network fixtures")?,
     );
@@ -246,8 +244,8 @@ async fn serve(
         address: reached,
         version: version::VERSION.to_owned(),
         seed,
-        hosts: server.site().host_names().map(str::to_owned).collect(),
-        certificate_authority: server.site().certificate_authority().to_owned(),
+        hosts: server.host_names().map(str::to_owned).collect(),
+        certificate_authority: server.certificate_authority().to_owned(),
         fixtures: addresses,
         network: serde_json::to_value(network.report()).context("reporting the network profile")?,
     };

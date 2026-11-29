@@ -1,17 +1,26 @@
 //! Shared container lifecycle guard, Unicode fixture and zstd-JSONL decoder
 //! helpers for Sink conformance integration tests (ADR 0026; issues 1152,
 //! 1156, 1159, 1162 and 1163).
-#![expect(
-    clippy::disallowed_methods,
-    reason = "integration test container harness runs docker/podman and binds ephemeral loopback ports"
+#![cfg_attr(
+    target_os = "linux",
+    expect(
+        clippy::disallowed_methods,
+        reason = "integration test container harness runs docker/podman and binds ephemeral loopback ports"
+    )
 )]
-#![expect(
-    clippy::disallowed_types,
-    reason = "integration test binds ephemeral loopback TCP port"
+#![cfg_attr(
+    target_os = "linux",
+    expect(
+        clippy::disallowed_types,
+        reason = "integration test binds ephemeral loopback TCP port"
+    )
 )]
 
+#[cfg(target_os = "linux")]
 use std::io::Read as _;
+#[cfg(target_os = "linux")]
 use std::net::TcpListener;
+#[cfg(target_os = "linux")]
 use std::process::Command;
 
 use goodfetch_test_support::unicode_record;
@@ -38,6 +47,7 @@ pub(crate) fn unicode_value() -> Value {
 }
 
 /// Decodes a zstd-compressed JSONL Export part into JSON values.
+#[cfg(target_os = "linux")]
 pub(crate) fn decode_zstd_jsonl(bytes: &[u8]) -> Vec<Value> {
     let mut decoder = zstd::stream::read::Decoder::new(bytes).unwrap();
     let mut text = String::new();

@@ -8,31 +8,47 @@
 //! Live checks.
 #![expect(
     clippy::disallowed_methods,
-    reason = "container test helper spawns podman/docker and polls loopback TCP on the real clock"
+    reason = "container test helper spawns podman/docker and polls loopback TCP on the real clock, and live checks read env vars"
 )]
-#![expect(
-    clippy::disallowed_types,
-    reason = "loopback TCP readiness probe for Postgres container"
+#![cfg_attr(
+    target_os = "linux",
+    expect(
+        clippy::disallowed_types,
+        reason = "loopback TCP readiness probe for Postgres container"
+    )
 )]
 
+#[cfg(target_os = "linux")]
 use std::net::TcpStream;
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
 use goodfetch_engine::clock::Clock;
+#[cfg(target_os = "linux")]
 use goodfetch_engine::mask::{Masks, Reach, Redaction};
-use goodfetch_protocol::foxhound::sink::{SchemaContract, SinkType, WriteMode};
-use goodfetch_sink::{
-    Driver, FailureKind, GuaranteeClass, PostgresError, PostgresSink, Primitives as _, RunCopy,
-    Status, map_postgres_error,
-};
+#[cfg(target_os = "linux")]
+use goodfetch_protocol::foxhound::sink::SinkType;
+use goodfetch_protocol::foxhound::sink::{SchemaContract, WriteMode};
+use goodfetch_sink::{Driver, GuaranteeClass, PostgresSink, Status};
+#[cfg(target_os = "linux")]
+use goodfetch_sink::{FailureKind, PostgresError, Primitives as _, RunCopy, map_postgres_error};
+#[cfg(target_os = "linux")]
 use goodfetch_test_support::{Canaries, Output, SecretKind};
+#[cfg(target_os = "linux")]
 use secrecy::SecretString;
-use serde_json::{Value, json};
+#[cfg(target_os = "linux")]
+use serde_json::Value;
+use serde_json::json;
+#[cfg(target_os = "linux")]
 use tokio_postgres::NoTls;
 
+#[cfg(target_os = "linux")]
 use crate::containers::{ContainerGuard, unicode_value, url_with_credentials};
+#[cfg(target_os = "linux")]
 use crate::faults::{Fault, Faulty};
-use crate::run_files::{commit, copy, items, run_file};
+#[cfg(target_os = "linux")]
+use crate::run_files::{commit, items};
+use crate::run_files::{copy, run_file};
 
 const SINK: &str = "pg_sink";
 

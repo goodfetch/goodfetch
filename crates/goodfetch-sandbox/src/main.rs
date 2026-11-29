@@ -11,11 +11,16 @@
 //!
 //! It links `goodfetch-confinement` and never `goodfetch-engine`.
 
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use goodfetch_confinement::launch::{LAUNCH_VARIABLE, LaunchError, allowed_roots, sandbox_shim};
+use goodfetch_confinement::launch::LaunchError;
+#[cfg(target_os = "linux")]
+use goodfetch_confinement::launch::{LAUNCH_VARIABLE, allowed_roots, sandbox_shim};
+#[cfg(target_os = "linux")]
 use goodfetch_protocol::home::HOME_FOLDER;
+#[cfg(target_os = "linux")]
 use goodfetch_protocol::settings::{BROWSERS_PATH_VARIABLE, HOME_VARIABLE};
 
 fn main() -> ExitCode {

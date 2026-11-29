@@ -58,6 +58,7 @@ mod daemon_commands;
 mod daemon_kills;
 mod daemon_log;
 mod daemon_run;
+mod docs_samples;
 mod doctor;
 mod domain_narrowing;
 mod egress_relay;

@@ -41,7 +41,7 @@ _SECTION_RE = re.compile(
     r"^## (?P<title>.+?)\n(?P<body>.*?)(?=^## |\Z)",
     re.MULTILINE | re.DOTALL,
 )
-_PYTHON_BLOCK_RE = re.compile(r"```python\n(?P<code>.*?)\n```", re.DOTALL)
+_PYTHON_BLOCK_RE = re.compile(r"```python(?:[^\n]*)\n(?P<code>.*?)\n```", re.DOTALL)
 
 
 def _extract_framework_examples() -> dict[str, str]:

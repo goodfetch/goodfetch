@@ -3,6 +3,11 @@
 //! type, with the markers and versions ADRs 0030, 0038, 0050 and 0095 give
 //! it. Each module that defines entries lists them in one
 //! `Entries` value, which the emitter reads.
+//!
+//! Size: one concern, the catalog schema types (`Entries`, `Operation`,
+//! `Event`, `ErrorCodeDefinition`, `PluginKind`, `HookStage`, `Metric`,
+//! `Setting` metadata and `Product`/`Stability` markers) kept in one module
+//! so every protocol module imports the catalog vocabulary from one path.
 
 use std::borrow::Cow;
 use std::fmt;

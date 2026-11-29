@@ -10,7 +10,7 @@ from typing import Final, TypeAlias
 
 from goodfetch_collie_client.generated.plugins import AsyncSdkHandlerOptions, SdkHandlerOptions, SdkHandlerSpec
 
-from .models import FetchRequestParams, FetchRequestResult, SamplePageFilterAdmitParams, SamplePageFilterAdmitResult, SinkPluginDeliverParams, SinkPluginDeliverResult, SinkPluginFinishParams, SinkPluginFinishResult, SinkPluginProbeParams, SinkPluginProbeResult
+from .models import FetchRequestParams, FetchRequestResult, SamplePageFilterAdmitParams, SamplePageFilterAdmitResult
 
 AsyncFetchHandler: TypeAlias = Callable[[FetchRequestParams], Awaitable[FetchRequestResult]]
 """Carries the HTTP tiers' requests of a crawl, each hop checked under the page class and the Run's domain policy before the backend receives it.

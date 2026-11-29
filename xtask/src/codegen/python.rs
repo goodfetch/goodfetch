@@ -954,6 +954,7 @@ pub(super) fn plugins(layer: &Layer) -> String {
     let types: BTreeSet<String> = layer
         .plugin_kinds
         .iter()
+        .filter(|kind| kind.methods.len() == 1)
         .flat_map(|kind| &kind.methods)
         .flat_map(|method| [method.params.0.clone(), method.result.0.clone()])
         .collect();

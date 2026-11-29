@@ -1249,11 +1249,28 @@ mod tests {
         root.stop().await;
     }
 
-    async fn read_sdk_line(
-        lines: &mut tokio::io::Lines<
-            tokio::io::BufReader<goodfetch_engine::transport::ConnectionReader>,
-        >,
-    ) -> Value {
+    type SdkLines =
+        tokio::io::Lines<tokio::io::BufReader<goodfetch_engine::transport::ConnectionReader>>;
+
+    const CAPTURE_CLIENT: goodfetch_protocol::catalog::Operation =
+        goodfetch_protocol::catalog::Operation {
+            name: "test.capture_client",
+            description: "Captures the Connection's Client handle.",
+            class: goodfetch_protocol::catalog::OperationClass::Read,
+            kind: goodfetch_protocol::catalog::OperationKind::RoundTrip,
+            reach: goodfetch_protocol::catalog::Reach::AllSurfaces,
+            params: goodfetch_protocol::catalog::schema_of::<Value>,
+            result: goodfetch_protocol::catalog::schema_of::<Value>,
+            events: &[],
+            cancellable: true,
+            input: None,
+            bound: None,
+            stability: goodfetch_protocol::catalog::Stability::Experimental,
+            deprecated: None,
+            arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
+        };
+
+    async fn read_sdk_line(lines: &mut SdkLines) -> Value {
         let line = lines
             .next_line()
             .await
@@ -1273,128 +1290,134 @@ mod tests {
         writer.flush().await.unwrap();
     }
 
-    /// `SdkFetchBackend` dispatches `fetch.request` with `handler` set,
-    /// backfills `backend`/`handler`/`url` on `fetch_handler_failed`, bounds
-    /// calls by the enclosing lease (sending `$/cancel` when it elapses), and
-    /// withholds calls once the lease has ended (ADRs 0080 and 0104).
-    #[tokio::test(start_paused = true)]
-    async fn sdk_fetch_backend_dispatches_backfills_error_bounds_lease_and_withholds_after_end() {
-        use goodfetch_engine::entropy::Entropy;
-        use goodfetch_engine::home::{Home, RunStateLocation};
-        use goodfetch_engine::politeness::PolitenessOptions;
-        use goodfetch_engine::run_state::RunStateOptions;
-        use goodfetch_engine::secrets::Keychain;
-        use goodfetch_engine::tasks::BlockingPolicy;
-        use goodfetch_engine::transport::{self, Network};
-        use goodfetch_engine::{
-            CallContext, Channel, Composition, Contribution, Dependencies, Engine, Handler,
-            Identity,
-        };
-        use goodfetch_protocol::catalog::{
-            Operation, OperationClass, OperationKind, Product, Reach, Stability, schema_of,
-        };
-        use goodfetch_protocol::connection::ProductVersion;
+    struct SdkTestPeer {
+        _env: goodfetch_test_support::TestEnv,
+        client: goodfetch_engine::client::Client,
+        lines: SdkLines,
+        writer: goodfetch_engine::transport::ConnectionWriter,
+        server: tokio::task::JoinHandle<()>,
+    }
 
-        const CAPTURE_CLIENT: Operation = Operation {
-            name: "test.capture_client",
-            description: "Captures the Connection's Client handle.",
-            class: OperationClass::Read,
-            kind: OperationKind::RoundTrip,
-            reach: Reach::AllSurfaces,
-            params: schema_of::<Value>,
-            result: schema_of::<Value>,
-            events: &[],
-            cancellable: true,
-            input: None,
-            bound: None,
-            stability: Stability::Experimental,
-            deprecated: None,
-            arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
-        };
+    impl SdkTestPeer {
+        async fn start(clock: Clock) -> Self {
+            use goodfetch_engine::entropy::Entropy;
+            use goodfetch_engine::home::{Home, RunStateLocation};
+            use goodfetch_engine::politeness::PolitenessOptions;
+            use goodfetch_engine::run_state::RunStateOptions;
+            use goodfetch_engine::secrets::Keychain;
+            use goodfetch_engine::tasks::BlockingPolicy;
+            use goodfetch_engine::transport::{self, Network};
+            use goodfetch_engine::{
+                CallContext, Channel, Composition, Contribution, Dependencies, Engine, Handler,
+                Identity,
+            };
+            use goodfetch_protocol::catalog::Product;
+            use goodfetch_protocol::connection::ProductVersion;
+            use tokio::io::AsyncBufReadExt as _;
 
-        let env = goodfetch_test_support::TestEnv::new();
-        let clock = Clock::paused(std::time::SystemTime::UNIX_EPOCH);
-        let (client_tx, client_rx) = tokio::sync::oneshot::channel();
-        let slot = super::Arc::new(Mutex::new(Some(client_tx)));
-        let capture = Contribution::new("test").with_handler(Handler::new(
-            &CAPTURE_CLIENT,
-            move |_: Value, context: CallContext| {
-                let slot = super::Arc::clone(&slot);
-                async move {
-                    if let Some(tx) = slot.lock().unwrap().take() {
-                        let _ = tx.send(context.client().clone());
+            let env = goodfetch_test_support::TestEnv::new();
+            let (client_tx, client_rx) = tokio::sync::oneshot::channel();
+            let slot = super::Arc::new(Mutex::new(Some(client_tx)));
+            let capture = Contribution::new("test").with_handler(Handler::new(
+                &CAPTURE_CLIENT,
+                move |_: Value, context: CallContext| {
+                    let slot = super::Arc::clone(&slot);
+                    async move {
+                        if let Some(tx) = slot.lock().unwrap().take() {
+                            let _ = tx.send(context.client().clone());
+                        }
+                        Ok::<Value, CallError>(json!({ "ok": true }))
                     }
-                    Ok::<Value, CallError>(json!({ "ok": true }))
-                }
-            },
-        ));
-        let identity = Identity {
-            product: Product::Foxhound,
-            product_version: ProductVersion::parse("1.4.0").unwrap(),
-            channel: Channel::CratesIo,
-        };
-        let composition = Composition::default()
-            .with(goodfetch_engine::contribution())
-            .with(capture);
-        let engine = Engine::new(identity, &composition).unwrap();
-        let dependencies = Dependencies {
-            environment: std::collections::BTreeMap::new(),
-            keychain: Keychain::absent(),
-            home: Home::new(env.home().to_path_buf()),
-            clock,
-            entropy: Entropy::seeded(1),
-            blocking: BlockingPolicy::Inline,
-            run_state_location: RunStateLocation::PerMajor,
-            run_state: RunStateOptions::default(),
-            politeness: PolitenessOptions::default(),
-        };
-        let (network, dialer) = transport::in_memory();
-        let server = tokio::spawn(async move {
-            engine
-                .run_attached(Network::InMemory(network), dependencies)
-                .await
-                .unwrap();
-        });
-
-        let (reader, mut writer) = dialer.connect().await.unwrap().split();
-        use tokio::io::AsyncBufReadExt as _;
-        let mut lines = tokio::io::BufReader::new(reader).lines();
-
-        write_sdk_line(
-            &mut writer,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "hello",
-                "params": {
-                    "protocol_version": "0.1",
-                    "surface": "rust",
-                    "needs": "foxhound",
-                    "product_version": "1.4.0",
-                    "handlers": { "fetch": ["sdk-fetch"] },
                 },
-            }),
-        )
-        .await;
-        let hello_reply = read_sdk_line(&mut lines).await;
-        assert!(hello_reply.get("result").is_some(), "{hello_reply}");
+            ));
+            let identity = Identity {
+                product: Product::Foxhound,
+                product_version: ProductVersion::parse("1.4.0").unwrap(),
+                channel: Channel::CratesIo,
+            };
+            let composition = Composition::default()
+                .with(goodfetch_engine::contribution())
+                .with(capture);
+            let engine = Engine::new(identity, &composition).unwrap();
+            let dependencies = Dependencies {
+                environment: std::collections::BTreeMap::new(),
+                keychain: Keychain::absent(),
+                home: Home::new(env.home().to_path_buf()),
+                clock,
+                entropy: Entropy::seeded(1),
+                blocking: BlockingPolicy::Inline,
+                run_state_location: RunStateLocation::PerMajor,
+                run_state: RunStateOptions::default(),
+                politeness: PolitenessOptions::default(),
+            };
+            let (network, dialer) = transport::in_memory();
+            let server = tokio::spawn(async move {
+                engine
+                    .run_attached(Network::InMemory(network), dependencies)
+                    .await
+                    .unwrap();
+            });
 
-        write_sdk_line(
-            &mut writer,
-            &json!({ "jsonrpc": "2.0", "id": 2, "method": "test.capture_client", "params": {} }),
-        )
-        .await;
-        let capture_reply = read_sdk_line(&mut lines).await;
-        assert_eq!(
-            capture_reply["result"]["ok"],
-            json!(true),
-            "{capture_reply}"
-        );
-        let client = client_rx.await.unwrap();
+            let (reader, mut writer) = dialer.connect().await.unwrap().split();
+            let mut lines = tokio::io::BufReader::new(reader).lines();
 
-        // 1. Dispatches `fetch.request` with `handler: "sdk-fetch"` and decodes the response.
+            write_sdk_line(
+                &mut writer,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "hello",
+                    "params": {
+                        "protocol_version": "0.1",
+                        "surface": "rust",
+                        "needs": "foxhound",
+                        "product_version": "1.4.0",
+                        "handlers": { "fetch": ["sdk-fetch"] },
+                    },
+                }),
+            )
+            .await;
+            let hello_reply = read_sdk_line(&mut lines).await;
+            assert!(hello_reply.get("result").is_some(), "{hello_reply}");
+
+            write_sdk_line(
+                &mut writer,
+                &json!({ "jsonrpc": "2.0", "id": 2, "method": "test.capture_client", "params": {} }),
+            )
+            .await;
+            let capture_reply = read_sdk_line(&mut lines).await;
+            assert_eq!(
+                capture_reply["result"]["ok"],
+                json!(true),
+                "{capture_reply}"
+            );
+            let client = client_rx.await.unwrap();
+
+            Self {
+                _env: env,
+                client,
+                lines,
+                writer,
+                server,
+            }
+        }
+
+        async fn finish(self) {
+            drop(self.writer);
+            drop(self.lines);
+            self.server.await.unwrap();
+        }
+    }
+
+    /// `SdkFetchBackend` dispatches `fetch.request` with `handler` set and
+    /// backfills `backend`/`handler`/`url` on `fetch_handler_failed` (ADR 0104).
+    #[tokio::test(start_paused = true)]
+    async fn sdk_fetch_backend_dispatches_handler_and_backfills_fetch_handler_failed() {
+        let clock = Clock::paused(std::time::SystemTime::UNIX_EPOCH);
+        let mut peer = SdkTestPeer::start(clock).await;
         let sdk_backend =
-            super::SdkFetchBackend::new("sdk-fetch".to_owned(), client.clone(), clock);
+            super::SdkFetchBackend::new("sdk-fetch".to_owned(), peer.client.clone(), clock);
+
         let accounts = RecordedAccounts::default();
         let deadline = Deadline::given(&TIMEOUT_NAVIGATION, 5_000, SettingsLayer::Run);
         let req_task = {
@@ -1405,7 +1428,7 @@ mod tests {
                     .await
             })
         };
-        let sent = read_sdk_line(&mut lines).await;
+        let sent = read_sdk_line(&mut peer.lines).await;
         assert_eq!(sent["method"], json!("fetch.request"), "{sent}");
         assert_eq!(sent["params"]["handler"], json!("sdk-fetch"), "{sent}");
         assert_eq!(
@@ -1415,7 +1438,7 @@ mod tests {
         );
         let body = NetFetchBody::new(b"<h1>SDK</h1>".to_vec());
         write_sdk_line(
-            &mut writer,
+            &mut peer.writer,
             &json!({
                 "jsonrpc": "2.0",
                 "id": sent["id"],
@@ -1431,7 +1454,6 @@ mod tests {
         assert_eq!(ok.status, 200);
         assert_eq!(ok.body.bytes(), b"<h1>SDK</h1>");
 
-        // 2. Backfills `backend`, `handler`, and `url` on `fetch_handler_failed`.
         let err_accounts = RecordedAccounts::default();
         let err_deadline = Deadline::given(&TIMEOUT_NAVIGATION, 5_000, SettingsLayer::Run);
         let err_task = {
@@ -1442,9 +1464,9 @@ mod tests {
                     .await
             })
         };
-        let sent_err = read_sdk_line(&mut lines).await;
+        let sent_err = read_sdk_line(&mut peer.lines).await;
         write_sdk_line(
-            &mut writer,
+            &mut peer.writer,
             &json!({
                 "jsonrpc": "2.0",
                 "id": sent_err["id"],
@@ -1473,7 +1495,16 @@ mod tests {
             "{details:?}"
         );
 
-        // 3. Enclosing lease bounds a hung SDK call and sends `$/cancel`.
+        peer.finish().await;
+    }
+
+    /// `SdkFetchBackend` bounds hung calls by the enclosing lease (sending
+    /// `$/cancel` when it elapses) and withholds calls once the lease has ended
+    /// (ADRs 0080 and 0104).
+    #[tokio::test(start_paused = true)]
+    async fn sdk_fetch_backend_bounds_enclosing_lease_and_withholds_after_end() {
+        let clock = Clock::paused(std::time::SystemTime::UNIX_EPOCH);
+        let mut peer = SdkTestPeer::start(clock).await;
         let lease_end = clock.now() + std::time::Duration::from_millis(2_000);
         let enclosing = goodfetch_engine::deadline::Enclosing::new(
             &Deadline::given(
@@ -1491,7 +1522,10 @@ mod tests {
             enclosing,
             ended: std::sync::atomic::AtomicBool::new(false),
         });
-        let leased_backend = sdk_backend.with_lease(super::Arc::clone(&lease) as _);
+        let leased_backend =
+            super::SdkFetchBackend::new("sdk-fetch".to_owned(), peer.client.clone(), clock)
+                .with_lease(super::Arc::clone(&lease) as _);
+
         let lease_accounts = RecordedAccounts::default();
         let long_deadline = Deadline::given(&TIMEOUT_NAVIGATION, 30_000, SettingsLayer::Default);
         let hung_task = {
@@ -1502,7 +1536,7 @@ mod tests {
                     .await
             })
         };
-        let sent_hung = read_sdk_line(&mut lines).await;
+        let sent_hung = read_sdk_line(&mut peer.lines).await;
         assert_eq!(sent_hung["method"], json!("fetch.request"));
 
         tokio::time::advance(std::time::Duration::from_millis(2_001)).await;
@@ -1519,11 +1553,10 @@ mod tests {
             "{timeout_err:?}"
         );
 
-        let cancel = read_sdk_line(&mut lines).await;
+        let cancel = read_sdk_line(&mut peer.lines).await;
         assert_eq!(cancel["method"], json!("$/cancel"), "{cancel}");
         assert_eq!(cancel["params"]["id"], sent_hung["id"], "{cancel}");
 
-        // 4. Once the lease ends, a new call is withheld immediately without sending.
         lease
             .ended
             .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1538,8 +1571,6 @@ mod tests {
             "expected withheld call after lease ended, got {withheld:?}"
         );
 
-        drop(writer);
-        drop(lines);
-        server.await.unwrap();
+        peer.finish().await;
     }
 }

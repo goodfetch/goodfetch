@@ -110,6 +110,9 @@ pub enum RunKindPlugin {
 /// with its confinement level.
 type StartedKindCell = Arc<tokio::sync::OnceCell<(PluginInstance, PluginConfinement)>>;
 
+/// One lazily computed target-connections fallback flag for a `(kind, name)`.
+type LacksTargetCell = Arc<tokio::sync::OnceCell<bool>>;
+
 /// One Run's process Plugins, started as its calls name them.
 pub struct RunPlugins {
     store: PluginStore,
@@ -168,9 +171,8 @@ pub struct RunPlugins {
     /// `(kind, plugin_name)`. Every input (bundle manifest, index origin, and
     /// the Run's `plugins` setting) is fixed for the Run; entries for a
     /// revoked Plugin are removed in [`Self::stop_revoked`].
-    lacks_target_connections: crate::sync::AsyncMutex<
-        BTreeMap<(PluginKindName, String), Arc<tokio::sync::OnceCell<bool>>>,
-    >,
+    lacks_target_connections:
+        crate::sync::AsyncMutex<BTreeMap<(PluginKindName, String), LacksTargetCell>>,
     /// The SDK handlers declared by the Connection that owns this Run (ADR
     /// 0104): only this Run's Connection's handlers are visible here.
     sdk_handlers: Option<SdkHandlers>,

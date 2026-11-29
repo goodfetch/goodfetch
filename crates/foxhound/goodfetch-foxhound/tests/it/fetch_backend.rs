@@ -624,6 +624,42 @@ fn crawl_connect_reply(
     (headers[0].clone(), reply)
 }
 
+fn install_target_connect_suite(
+    home: &Path,
+    ok_html: &Value,
+    target_port: u16,
+    endpoint_port: u16,
+    other_port: u16,
+    endpoint_url: &str,
+) {
+    let spec = |endpoint, approved| FetchPluginSpec {
+        endpoint,
+        grants: &["target_connections"],
+        approved_target_connections: approved,
+        approved_unblocker: false,
+        spend: None,
+    };
+    install_fetch_plugin_with(home, "unapproved-tls", ok_html, &spec(None, false));
+    install_fetch_plugin_with(
+        home,
+        "approved-target",
+        &connect_answer("catalog.test", target_port, ok_html),
+        &spec(None, true),
+    );
+    install_fetch_plugin_with(
+        home,
+        "approved-endpoint",
+        &connect_answer("127.0.0.1", endpoint_port, ok_html),
+        &spec(Some(endpoint_url), true),
+    );
+    install_fetch_plugin_with(
+        home,
+        "approved-other",
+        &connect_answer("127.0.0.1", other_port, ok_html),
+        &spec(Some(endpoint_url), true),
+    );
+}
+
 /// Without `target_connections` approved in Operator policy, the engine fetches
 /// the target itself (zero backend calls); with `target_connections` approved,
 /// a third-party Fetch backend carries the call and its `net.connect` reaches
@@ -654,52 +690,13 @@ fn third_party_fetch_backend_target_connections_and_net_connect_scope() {
             ),
         }
     });
-
-    install_fetch_plugin_with(
+    install_target_connect_suite(
         env.home(),
-        "unapproved-tls",
         &ok_html,
-        &FetchPluginSpec {
-            grants: &["target_connections"],
-            approved_target_connections: false,
-            approved_unblocker: false,
-            ..FetchPluginSpec::default()
-        },
-    );
-    install_fetch_plugin_with(
-        env.home(),
-        "approved-target",
-        &connect_answer("catalog.test", target_port, &ok_html),
-        &FetchPluginSpec {
-            grants: &["target_connections"],
-            approved_target_connections: true,
-            approved_unblocker: false,
-            ..FetchPluginSpec::default()
-        },
-    );
-    install_fetch_plugin_with(
-        env.home(),
-        "approved-endpoint",
-        &connect_answer("127.0.0.1", endpoint_port, &ok_html),
-        &FetchPluginSpec {
-            endpoint: Some(&endpoint_url),
-            grants: &["target_connections"],
-            approved_target_connections: true,
-            approved_unblocker: false,
-            ..FetchPluginSpec::default()
-        },
-    );
-    install_fetch_plugin_with(
-        env.home(),
-        "approved-other",
-        &connect_answer("127.0.0.1", other_port, &ok_html),
-        &FetchPluginSpec {
-            endpoint: Some(&endpoint_url),
-            grants: &["target_connections"],
-            approved_target_connections: true,
-            approved_unblocker: false,
-            ..FetchPluginSpec::default()
-        },
+        target_port,
+        endpoint_port,
+        other_port,
+        &endpoint_url,
     );
 
     let mut engine = attached(&env);
@@ -1474,6 +1471,35 @@ fn unapproved_unblocker_fetch_backend_is_refused_with_plugin_permission_denied()
     }
 }
 
+fn secret_hop_crawl_params(proving_ground: &ProvingGround, url: &str, secret_env: &str) -> Value {
+    json!({
+        "run_id": "fetch-secret-hop-bypass",
+        "seeds": [{ "url": url, "label": "authed" }],
+        "labels": {
+            "authed": {
+                "settings": {
+                    "secrets": {
+                        "placeholders": {
+                            "api_token": {
+                                "reference": format!("env:{secret_env}"),
+                                "domains": ["catalog.test"],
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "settings": settings(
+            proving_ground,
+            &json!({
+                "fetch": { "tier": "http", "backend": "secret-sentinel" },
+                "site_preferences": { "respect_robots_txt": false },
+            }),
+        ),
+        "hooks": [{ "name": "sign", "stage": "before_request" }],
+    })
+}
+
 /// A crawl request carrying before-request Hook Secret placeholder headers
 /// never routes through `fetch.backend`: the engine's own uncached transport
 /// resolves and sends the Secret to the bound domain so plaintext Secrets
@@ -1493,8 +1519,6 @@ fn secret_placeholder_hop_never_calls_fetch_backend() {
         .value()
         .to_owned();
 
-    // If the Fetch backend were ever called, it would return a marker header
-    // and record a `fetch.request` call in trace/plugin-calls.jsonl.
     install_fetch_plugin(
         env.home(),
         "secret-sentinel",
@@ -1515,36 +1539,12 @@ fn secret_placeholder_hop_never_calls_fetch_backend() {
         command.env(SECRET_ENV, &secret);
     });
     let mut page_headers = Value::Null;
+    let params = secret_hop_crawl_params(&proving_ground, &url, SECRET_ENV);
     let finished = crawl_from(
         &mut engine,
-        &json!({
-            "run_id": "fetch-secret-hop-bypass",
-            "seeds": [{ "url": url, "label": "authed" }],
-            "labels": {
-                "authed": {
-                    "settings": {
-                        "secrets": {
-                            "placeholders": {
-                                "api_token": {
-                                    "reference": format!("env:{SECRET_ENV}"),
-                                    "domains": ["catalog.test"],
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            "settings": settings(
-                &proving_ground,
-                &json!({
-                    "fetch": { "tier": "http", "backend": "secret-sentinel" },
-                    "site_preferences": { "respect_robots_txt": false },
-                }),
-            ),
-            "hooks": [{ "name": "sign", "stage": "before_request" }],
-        }),
-        &mut |inside: &mut Inside<'_>, params: &Value| {
-            if params.get("hook").and_then(Value::as_str) == Some("sign") {
+        &params,
+        &mut |inside: &mut Inside<'_>, msg: &Value| {
+            if msg.get("hook").and_then(Value::as_str) == Some("sign") {
                 return json!({
                     "result": {
                         "secret_headers": {
@@ -1557,7 +1557,7 @@ fn secret_placeholder_hop_never_calls_fetch_backend() {
                     }
                 });
             }
-            let head = inside.call("page.response", &json!({ "page_id": params["page_id"] }));
+            let head = inside.call("page.response", &json!({ "page_id": msg["page_id"] }));
             page_headers = head["result"]["headers"].clone();
             json!({ "result": { "records": [] } })
         },

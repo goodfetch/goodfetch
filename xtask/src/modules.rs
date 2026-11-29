@@ -101,68 +101,14 @@ fn check_crate(
         toml::from_str(&text).with_context(|| format!("parsing {}", modules_path.display()))?;
 
     let (top_level, roots) = top_level(root, package, crate_folder, findings)?;
-    let modules = &top_level.modules;
-    walled_crates(name, &rules.crates, modules, &roots, findings);
+    top_level.check_walled_crates(name, &rules.crates, &roots, findings);
     top_level.glob_re_exports(&format!("{name}/"), "the root", findings);
-
-    for (source, _) in modules.values().flatten() {
-        oversized(root, source, findings);
-    }
-    for (module, files) in modules {
-        let Some(allowed) = rules.modules.get(module) else {
-            findings.push(Finding::new(
-                "module-not-listed",
-                format!("{name}/{module}"),
-                format!("the module is missing from {MODULES_FILE}"),
-            ));
-            continue;
-        };
-        let mut imported = BTreeSet::new();
-        for (source, depth) in files {
-            for item in non_test_items(&source.syntax.items) {
-                scan_item(item, *depth, Scope::Crate, &mut imported);
-            }
-        }
-        let siblings = top_level.modules_of(imported);
-        for sibling in siblings {
-            if sibling != *module && modules.contains_key(&sibling) && !allowed.contains(&sibling) {
-                findings.push(Finding::new(
-                    "forbidden-import",
-                    format!("{name}/{module}->{sibling}"),
-                    format!("{MODULES_FILE} does not allow `{module}` to import `{sibling}`"),
-                ));
-            }
-        }
-    }
-
-    let named: BTreeSet<&String> = rules
-        .modules
-        .iter()
-        .flat_map(|(module, allowed)| std::iter::once(module).chain(allowed))
-        .chain(rules.crates.values().flatten())
-        .collect();
-    for unknown in named
-        .into_iter()
-        .filter(|name| !modules.contains_key(*name))
-    {
-        findings.push(Finding::new(
-            "unknown-module",
-            format!("{name}/{unknown}"),
-            format!("{MODULES_FILE} names a module the crate does not have"),
-        ));
-    }
-
-    if has_cycle(&rules.modules) {
-        findings.push(Finding::new(
-            "import-cycle",
-            name,
-            format!("the imports {MODULES_FILE} allows form a cycle"),
-        ));
-    }
+    top_level.check_oversized(root, findings);
+    top_level.check_top_level_rules(name, &rules, findings);
 
     for (module, table) in &rules.submodules {
         let path: Vec<&str> = module.split("::").collect();
-        let Some(source) = nested_source(modules, &path)? else {
+        let Some(source) = top_level.nested_source(&path)? else {
             findings.push(Finding::new(
                 "unknown-module",
                 format!("{name}/{module}"),
@@ -175,42 +121,6 @@ fn check_crate(
         check_submodules(name, &path, &source, table, findings)?;
     }
     Ok(())
-}
-
-/// The first file of the module `path` names from the crate's root, each
-/// name after the first a submodule of the one before, if the crate has it
-/// in a file of its own.
-fn nested_source(
-    modules: &BTreeMap<String, Vec<(Source, usize)>>,
-    path: &[&str],
-) -> Result<Option<Source>> {
-    let Some(((top, _), rest)) = path
-        .split_first()
-        .and_then(|(top, rest)| Some((modules.get(*top)?.first()?, rest)))
-    else {
-        return Ok(None);
-    };
-    // The top-level module's file read again, where its modules' files are kept.
-    let mut source = Source {
-        syntax: rust_source::parse(&top.path)?,
-        path: top.path.clone(),
-        folders: top.folders.clone(),
-    };
-    for (index, name) in rest.iter().enumerate() {
-        let child = non_test_items(&source.syntax.items).find_map(|item| match item {
-            syn::Item::Mod(child) if child.ident == name => Some(child),
-            _ => None,
-        });
-        let Some(child) = child else {
-            return Ok(None);
-        };
-        let files = module_files(child, &source, index + 2)?;
-        let Some((next, _)) = files.into_iter().next() else {
-            return Ok(None);
-        };
-        source = next;
-    }
-    Ok(Some(source))
 }
 
 /// What a parent holds: the modules it declares and the names its `use`
@@ -228,12 +138,221 @@ struct Level {
 }
 
 impl Level {
+    /// Adds the parsed files of a declared module at this level.
+    fn record_module(&mut self, name: String, files: Vec<(Source, usize)>) {
+        self.modules.entry(name).or_default().extend(files);
+    }
+
     /// Records the names a parent's `use` item brings to it; `::name` is
     /// another crate, whatever the modules are called.
     fn record_use(&mut self, item: &syn::ItemUse, scope: Scope<'_>) {
         if item.leading_colon.is_none() {
             record_re_exports(&item.tree, Walk::Lead, scope, self);
         }
+    }
+
+    /// Checks every parsed file at this level against ADR 0126's size alarm.
+    fn check_oversized(&self, root: &Path, findings: &mut Vec<Finding>) {
+        for (source, _) in self.modules.values().flatten() {
+            oversized(root, source, findings);
+        }
+    }
+
+    /// ADR 0146's boundary: a crate `crates` names is named by the top-level
+    /// modules it lists alone, never by another module's non-test code nor by a
+    /// root's items other than its module declarations.
+    fn check_walled_crates(
+        &self,
+        name: &str,
+        crates: &BTreeMap<String, Vec<String>>,
+        roots: &[Source],
+        findings: &mut Vec<Finding>,
+    ) {
+        for (walled, allowed) in crates {
+            let message = format!(
+                "{MODULES_FILE}'s [crates] lets only {} name `{walled}`",
+                allowed.join(", ")
+            );
+            for (module, files) in &self.modules {
+                let names = files.iter().any(|(source, _)| {
+                    non_test_items(&source.syntax.items).any(|item| names_crate(item, walled))
+                });
+                if names && !allowed.contains(module) {
+                    findings.push(Finding::new(
+                        "forbidden-crate",
+                        format!("{name}/{module}->{walled}"),
+                        message.clone(),
+                    ));
+                }
+            }
+            for source in roots {
+                let names = non_test_items(&source.syntax.items)
+                    .filter(|item| !matches!(item, syn::Item::Mod(_)))
+                    .any(|item| names_crate(item, walled));
+                if names {
+                    let file = source
+                        .path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy();
+                    findings.push(Finding::new(
+                        "forbidden-crate",
+                        format!("{name}/{file}->{walled}"),
+                        message.clone(),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Checks a crate's top-level modules against its `modules.toml` rules.
+    fn check_top_level_rules(&self, name: &str, rules: &ModulesFile, findings: &mut Vec<Finding>) {
+        for (module, files) in &self.modules {
+            let Some(allowed) = rules.modules.get(module) else {
+                findings.push(Finding::new(
+                    "module-not-listed",
+                    format!("{name}/{module}"),
+                    format!("the module is missing from {MODULES_FILE}"),
+                ));
+                continue;
+            };
+            let mut imported = BTreeSet::new();
+            for (source, depth) in files {
+                for item in non_test_items(&source.syntax.items) {
+                    scan_item(item, *depth, Scope::Crate, &mut imported);
+                }
+            }
+            for sibling in self.modules_of(imported) {
+                if sibling != *module
+                    && self.modules.contains_key(&sibling)
+                    && !allowed.contains(&sibling)
+                {
+                    findings.push(Finding::new(
+                        "forbidden-import",
+                        format!("{name}/{module}->{sibling}"),
+                        format!("{MODULES_FILE} does not allow `{module}` to import `{sibling}`"),
+                    ));
+                }
+            }
+        }
+
+        let named: BTreeSet<&String> = rules
+            .modules
+            .iter()
+            .flat_map(|(module, allowed)| std::iter::once(module).chain(allowed))
+            .chain(rules.crates.values().flatten())
+            .collect();
+        for unknown in named
+            .into_iter()
+            .filter(|name| !self.modules.contains_key(*name))
+        {
+            findings.push(Finding::new(
+                "unknown-module",
+                format!("{name}/{unknown}"),
+                format!("{MODULES_FILE} names a module the crate does not have"),
+            ));
+        }
+
+        if has_cycle(&rules.modules) {
+            findings.push(Finding::new(
+                "import-cycle",
+                name,
+                format!("the imports {MODULES_FILE} allows form a cycle"),
+            ));
+        }
+    }
+
+    /// Checks a module's direct submodules against its `[submodules.<module>]`
+    /// table.
+    fn check_submodule_rules(
+        &self,
+        name: &str,
+        path: &[&str],
+        module: &str,
+        table: &BTreeMap<String, Vec<String>>,
+        findings: &mut Vec<Finding>,
+    ) {
+        for (child, files) in &self.modules {
+            let Some(allowed) = table.get(child) else {
+                findings.push(Finding::new(
+                    "module-not-listed",
+                    format!("{name}/{module}::{child}"),
+                    format!("the submodule is missing from {MODULES_FILE}'s [submodules.{module}]"),
+                ));
+                continue;
+            };
+            let mut imported = BTreeSet::new();
+            for (file, depth) in files {
+                for item in non_test_items(&file.syntax.items) {
+                    scan_item(item, *depth, Scope::Within(path), &mut imported);
+                }
+            }
+            for sibling in self.modules_of(imported) {
+                if sibling != *child && !allowed.contains(&sibling) {
+                    findings.push(Finding::new(
+                        "forbidden-import",
+                        format!("{name}/{module}::{child}->{sibling}"),
+                        format!("{MODULES_FILE}'s [submodules.{module}] does not allow `{child}` to import `{sibling}`"),
+                    ));
+                }
+            }
+        }
+        let named: BTreeSet<&String> = table
+            .iter()
+            .flat_map(|(child, allowed)| std::iter::once(child).chain(allowed))
+            .collect();
+        for unknown in named
+            .into_iter()
+            .filter(|child| !self.modules.contains_key(*child))
+        {
+            findings.push(Finding::new(
+                "unknown-module",
+                format!("{name}/{module}::{unknown}"),
+                format!(
+                    "{MODULES_FILE}'s [submodules.{module}] names a submodule `{module}` does not have"
+                ),
+            ));
+        }
+        if has_cycle(table) {
+            findings.push(Finding::new(
+                "import-cycle",
+                format!("{name}/{module}"),
+                format!("the imports {MODULES_FILE}'s [submodules.{module}] allows form a cycle"),
+            ));
+        }
+    }
+
+    /// The first file of the module `path` names from the crate's root, each
+    /// name after the first a submodule of the one before, if the crate has it
+    /// in a file of its own.
+    fn nested_source(&self, path: &[&str]) -> Result<Option<Source>> {
+        let Some(((top, _), rest)) = path
+            .split_first()
+            .and_then(|(top, rest)| Some((self.modules.get(*top)?.first()?, rest)))
+        else {
+            return Ok(None);
+        };
+        // The top-level module's file read again, where its modules' files are kept.
+        let mut source = Source {
+            syntax: rust_source::parse(&top.path)?,
+            path: top.path.clone(),
+            folders: top.folders.clone(),
+        };
+        for (index, name) in rest.iter().enumerate() {
+            let child = non_test_items(&source.syntax.items).find_map(|item| match item {
+                syn::Item::Mod(child) if child.ident == name => Some(child),
+                _ => None,
+            });
+            let Some(child) = child else {
+                return Ok(None);
+            };
+            let files = module_files(child, &source, index + 2)?;
+            let Some((next, _)) = files.into_iter().next() else {
+                return Ok(None);
+            };
+            source = next;
+        }
+        Ok(Some(source))
     }
 
     /// A glob names nothing the check can read, so a parent may not take a
@@ -293,11 +412,7 @@ fn top_level(
             match item {
                 syn::Item::Mod(module) => {
                     let files = module_files(module, &source, 1)?;
-                    top_level
-                        .modules
-                        .entry(module.ident.to_string())
-                        .or_default()
-                        .extend(files);
+                    top_level.record_module(module.ident.to_string(), files);
                 }
                 syn::Item::Use(re_export) => top_level.record_use(re_export, Scope::Crate),
                 _ => {}
@@ -306,53 +421,6 @@ fn top_level(
         roots.push(source);
     }
     Ok((top_level, roots))
-}
-
-/// ADR 0146's boundary: a crate `crates` names is named by the top-level
-/// modules it lists alone, never by another module's non-test code nor by a
-/// root's items other than its module declarations.
-fn walled_crates(
-    name: &str,
-    crates: &BTreeMap<String, Vec<String>>,
-    modules: &BTreeMap<String, Vec<(Source, usize)>>,
-    roots: &[Source],
-    findings: &mut Vec<Finding>,
-) {
-    for (walled, allowed) in crates {
-        let message = format!(
-            "{MODULES_FILE}'s [crates] lets only {} name `{walled}`",
-            allowed.join(", ")
-        );
-        for (module, files) in modules {
-            let names = files.iter().any(|(source, _)| {
-                non_test_items(&source.syntax.items).any(|item| names_crate(item, walled))
-            });
-            if names && !allowed.contains(module) {
-                findings.push(Finding::new(
-                    "forbidden-crate",
-                    format!("{name}/{module}->{walled}"),
-                    message.clone(),
-                ));
-            }
-        }
-        for source in roots {
-            let names = non_test_items(&source.syntax.items)
-                .filter(|item| !matches!(item, syn::Item::Mod(_)))
-                .any(|item| names_crate(item, walled));
-            if names {
-                let file = source
-                    .path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy();
-                findings.push(Finding::new(
-                    "forbidden-crate",
-                    format!("{name}/{file}->{walled}"),
-                    message.clone(),
-                ));
-            }
-        }
-    }
 }
 
 /// Whether an item's non-test code, macro invocations' included, names the
@@ -392,7 +460,7 @@ fn check_submodules(
     for item in non_test_items(&source.syntax.items) {
         match item {
             syn::Item::Mod(child) => {
-                level.modules.insert(
+                level.record_module(
                     child.ident.to_string(),
                     module_files(child, source, path.len() + 1)?,
                 );
@@ -406,55 +474,7 @@ fn check_submodules(
         &format!("`{module}`"),
         findings,
     );
-    let children = &level.modules;
-    for (child, files) in children {
-        let Some(allowed) = table.get(child) else {
-            findings.push(Finding::new(
-                "module-not-listed",
-                format!("{name}/{module}::{child}"),
-                format!("the submodule is missing from {MODULES_FILE}'s [submodules.{module}]"),
-            ));
-            continue;
-        };
-        let mut imported = BTreeSet::new();
-        for (file, depth) in files {
-            for item in non_test_items(&file.syntax.items) {
-                scan_item(item, *depth, Scope::Within(path), &mut imported);
-            }
-        }
-        for sibling in level.modules_of(imported) {
-            if sibling != *child && !allowed.contains(&sibling) {
-                findings.push(Finding::new(
-                    "forbidden-import",
-                    format!("{name}/{module}::{child}->{sibling}"),
-                    format!("{MODULES_FILE}'s [submodules.{module}] does not allow `{child}` to import `{sibling}`"),
-                ));
-            }
-        }
-    }
-    let named: BTreeSet<&String> = table
-        .iter()
-        .flat_map(|(child, allowed)| std::iter::once(child).chain(allowed))
-        .collect();
-    for unknown in named
-        .into_iter()
-        .filter(|child| !children.contains_key(*child))
-    {
-        findings.push(Finding::new(
-            "unknown-module",
-            format!("{name}/{module}::{unknown}"),
-            format!(
-                "{MODULES_FILE}'s [submodules.{module}] names a submodule `{module}` does not have"
-            ),
-        ));
-    }
-    if has_cycle(table) {
-        findings.push(Finding::new(
-            "import-cycle",
-            format!("{name}/{module}"),
-            format!("the imports {MODULES_FILE}'s [submodules.{module}] allows form a cycle"),
-        ));
-    }
+    level.check_submodule_rules(name, path, module, table, findings);
     Ok(())
 }
 

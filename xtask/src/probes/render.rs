@@ -189,7 +189,11 @@ fn call_template(rule: &SeccompRule) -> Result<CallTemplate> {
         }
         "getsockopt" | "setsockopt" => tpl([num(-1), num(0), num(0), num(0), num(0)], "EBADF"),
         "ioctl.tiocsti" => tpl([num(-1), num(0x5412), num(0)], "EBADF"),
-        "io_uring_register" => tpl([num(-1), num(0), num(0), num(0)], "EINVAL"),
+        // Linux 6.13+ special-cases `fd == -1` for blind opcodes (`EINVAL`),
+        // whereas older kernels (e.g. Ubuntu 22.04) go straight to `fdget`
+        // (`EBADF`). Passing `fd = -2` with opcode `0` (`IORING_REGISTER_BUFFERS`)
+        // avoids blind-opcode dispatch and returns `EBADF` on every Linux kernel.
+        "io_uring_register" => tpl([num(-2), num(0), num(0), num(0)], "EBADF"),
         "ptrace" => tpl([num(16), num(0), num(0), num(0)], "ESRCH"),
         "process_vm_readv" | "process_vm_writev" => tpl(
             [text("self"), num(0), num(0), num(0), num(0), num(1)],

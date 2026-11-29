@@ -18,8 +18,8 @@ covers = [
 [proving_ground]
 seed = 56
 tasks = [
-  { id = "rendered/1", digest = "fbe6cee05f944b27aaf5d560aeed6b8feecabfda8942f203ad03e2e6f4a13ccb" },
-  { id = "rendered/2", digest = "4f6e7127caea2dafd211eebf551b9c2825b1a3bef28bde6b42b72dc316e42c34" },
+  { id = "rendered/1", digest = "b60cd83e59c8dcb3240ea5a3c5442a085a15b96df553421e6d3e6b181d924e4f" },
+  { id = "rendered/2", digest = "9e541b332b0b7fd5146343656d177e8347b49e7faa5a8e0daf3c44d854e8a1f8" },
 ]
 
 [surfaces]

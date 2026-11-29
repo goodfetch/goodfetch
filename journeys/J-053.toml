@@ -30,7 +30,7 @@ covers = [
 [proving_ground]
 seed = 53
 tasks = [
-  { id = "login/3", digest = "918f89c6175e742b1594bf1d7140011f785431aeaa5d0c104b0d67b1fcd8e312" },
+  { id = "login/3", digest = "0760e0c545aa6e88107484575f605177e717cef8835d781493a0b47e49e0e164" },
 ]
 
 [surfaces]

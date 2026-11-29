@@ -1,0 +1,17 @@
+{
+  "tool": "Playwright",
+  "version": "1.64.1",
+  "language": "typescript",
+  "packages": {
+    "playwright": "1.64.1"
+  },
+  "configuration": {
+    "browser": "chromium headless via Playwright launch/connectOverCDP",
+    "families": ["portal", "scripted-actions", "remote-browser"]
+  },
+  "defaults": {
+    "filter_list_blocking": false,
+    "consent_prompt_handling": false
+  },
+  "notes": "Pinned to the workspace catalog Playwright 1.64.1."
+}

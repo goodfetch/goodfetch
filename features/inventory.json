@@ -295,6 +295,16 @@
       ]
     },
     {
+      "id": "command:crawl-request.kept-responses",
+      "kind": "command",
+      "area": null,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "command:crawl.start",
       "kind": "command",
       "area": 11,
@@ -3540,6 +3550,16 @@
       ]
     },
     {
+      "id": "error:responses_not_kept",
+      "kind": "error",
+      "area": null,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:retry_requested",
       "kind": "error",
       "area": 3,
@@ -5488,6 +5508,26 @@
     },
     {
       "id": "operation:crawl_request.enqueue_links_by_clicking_elements",
+      "kind": "operation",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:crawl_request.kept_response",
+      "kind": "operation",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:crawl_request.kept_responses",
       "kind": "operation",
       "area": 6,
       "milestone": null,
@@ -12728,6 +12768,16 @@
       "id": "setting:fetch.http_from",
       "kind": "setting",
       "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:fetch.kept_responses.max_size",
+      "kind": "setting",
+      "area": 6,
       "milestone": null,
       "status": "active",
       "products": [

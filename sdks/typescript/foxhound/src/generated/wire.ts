@@ -18,6 +18,9 @@ export type FoxhoundWireType =
   | "CrawlRequestEnqueueParams"
   | "CrawlRequestHandleParams"
   | "CrawlRequestHandled"
+  | "CrawlRequestKeptResponseParams"
+  | "CrawlRequestKeptResponses"
+  | "CrawlRequestKeptResponsesParams"
   | "CrawlRequestLinksParams"
   | "CrawlRequestOutcome"
   | "CrawlRequestOutcomes"
@@ -108,6 +111,9 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
     "CrawlRequestEnqueueParams": { fields: { "crawl_request_id": "crawlRequestId", "lease_epoch": "leaseEpoch", "page_id": "pageId", "run_id": "runId", "secret_headers": "secretHeaders" } },
     "CrawlRequestHandleParams": { fields: { "crawl_request": "crawlRequest", "lease_epoch": "leaseEpoch", "page_id": "pageId", "response": ["response", { type: "PageResponse" }], "run_id": "runId", "session": ["session", { type: "ServingSession" }] } },
     "CrawlRequestHandled": { fields: { "expected_records": "expectedRecords" } },
+    "CrawlRequestKeptResponseParams": { fields: { "crawl_request_id": "crawlRequestId", "lease_epoch": "leaseEpoch", "run_id": "runId" } },
+    "CrawlRequestKeptResponses": { fields: { "responses": ["responses", { items: { type: "PageResponse" } }] } },
+    "CrawlRequestKeptResponsesParams": { fields: { "crawl_request_id": "crawlRequestId", "lease_epoch": "leaseEpoch", "run_id": "runId" } },
     "CrawlRequestLinksParams": { fields: { "crawl_request_id": "crawlRequestId", "lease_epoch": "leaseEpoch", "locator": ["locator", { type: "Locator" }], "run_id": "runId" } },
     "CrawlRequestOutcome": { union: { tag: "kind", known: ["succeeded", "failed", "skipped", "blocked", "unchanged", "gone"], path: { fields: { "ended_at": ["endedAt", "time"], "not_added": ["notAdded", { items: { type: "NotAddedAtCommit" } }], "nothing_committed": "nothingCommitted" } }, common: { fields: { "ended_at": ["endedAt", "time"] } } } },
     "CrawlRequestOutcomes": { fields: { "outcomes": ["outcomes", { items: { type: "CrawlRequestOutcome" } }] } },
@@ -189,6 +195,8 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
     "crawl_request.enqueue": { type: "CrawlRequestEnqueueParams" },
     "crawl_request.enqueue_links": { type: "CrawlRequestEnqueueLinksParams" },
     "crawl_request.enqueue_links_by_clicking_elements": { type: "CrawlRequestEnqueueLinksByClickingElementsParams" },
+    "crawl_request.kept_response": { type: "CrawlRequestKeptResponseParams" },
+    "crawl_request.kept_responses": { type: "CrawlRequestKeptResponsesParams" },
     "crawl_request.links": { type: "CrawlRequestLinksParams" },
     "crawl_request.push": { type: "CrawlRequestPushParams" },
     "dataset.list": { type: "DatasetListParams" },
@@ -212,6 +220,8 @@ export const foxhoundWire: Wire<keyof FoxhoundOperationTypes & string, keyof Fox
   results: {
     "crawl.serve": { type: "CrawlRunReport" },
     "crawl.start": { type: "CrawlStarted" },
+    "crawl_request.kept_response": { type: "PageResponse" },
+    "crawl_request.kept_responses": { type: "CrawlRequestKeptResponses" },
     "dataset.page": { type: "DatasetPage" },
     "dataset.search": { type: "DatasetSearchPage" },
     "export.save_as": { type: "ExportSaved" },

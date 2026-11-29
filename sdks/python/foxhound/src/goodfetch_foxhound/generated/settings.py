@@ -1370,11 +1370,35 @@ class ConnectionFetchHedgeSettings(TypedDict):
     """
 
 
+class FetchKeptResponsesUrlsGlob(TypedDict):
+    """A glob, such as `**/*.png`."""
+
+    kind: Literal["glob"]
+
+    pattern: str
+    """The glob."""
+
+
+class FetchKeptResponsesUrlsRegex(TypedDict):
+    """A regular expression, matched anywhere in the URL."""
+
+    kind: Literal["regex"]
+
+    pattern: str
+    """The expression's source."""
+
+
 class ConnectionFetchKeptResponsesSettings(TypedDict):
     """The `fetch.kept_responses` settings of `FoxhoundSettings`."""
 
-    urls: NotRequired[list[str]]
-    """URL patterns, each a glob or a regular expression matched in the engine, naming the responses of a crawl request's own navigation kept for its handler's `keptResponse` and `keptResponses`, set for the Run or for one of its Labels, whose own list wins for its requests. None by default: nothing is kept. Only a tier that runs the page's scripts, or `discovered_api`, can keep them: forcing `http` or `browser_fetch` where a list is set fails the crawl's start with `setting_not_applicable`; any other list set is refused at the start with `capability_unavailable` until the engine keeps responses.
+    max_size: NotRequired[int]
+    """The most bytes of kept response bodies one crawl attempt holds for its handler's `keptResponse` and `keptResponses`, 16 MiB (16777216) by default; set for the Run or for one of its Labels, whose own value wins for its requests. A matching response past it is still kept and listed, but reading its body raises `body_unavailable` naming this setting, and the Run trace records it.
+
+    `fetch.kept_responses.max_size`.
+    """
+
+    urls: NotRequired[list[str | FetchKeptResponsesUrlsGlob | FetchKeptResponsesUrlsRegex]]
+    """URL patterns, each a glob or a regular expression matched in the engine, naming the responses of a crawl request's own navigation kept for its handler's `keptResponse` and `keptResponses`, set for the Run or for one of its Labels, whose own list wins for its requests. None by default: nothing is kept. Only a tier that runs the page's scripts, or `discovered_api`, can keep them: forcing `http` or `browser_fetch` where a list is set fails the crawl's start with `setting_not_applicable`.
 
     `fetch.kept_responses.urls`.
     """
@@ -4183,8 +4207,14 @@ class RunFetchHedgeSettings(TypedDict):
 class RunFetchKeptResponsesSettings(TypedDict):
     """The `fetch.kept_responses` settings of `CrawlSettings`."""
 
-    urls: NotRequired[list[str]]
-    """URL patterns, each a glob or a regular expression matched in the engine, naming the responses of a crawl request's own navigation kept for its handler's `keptResponse` and `keptResponses`, set for the Run or for one of its Labels, whose own list wins for its requests. None by default: nothing is kept. Only a tier that runs the page's scripts, or `discovered_api`, can keep them: forcing `http` or `browser_fetch` where a list is set fails the crawl's start with `setting_not_applicable`; any other list set is refused at the start with `capability_unavailable` until the engine keeps responses.
+    max_size: NotRequired[int]
+    """The most bytes of kept response bodies one crawl attempt holds for its handler's `keptResponse` and `keptResponses`, 16 MiB (16777216) by default; set for the Run or for one of its Labels, whose own value wins for its requests. A matching response past it is still kept and listed, but reading its body raises `body_unavailable` naming this setting, and the Run trace records it.
+
+    `fetch.kept_responses.max_size`.
+    """
+
+    urls: NotRequired[list[str | FetchKeptResponsesUrlsGlob | FetchKeptResponsesUrlsRegex]]
+    """URL patterns, each a glob or a regular expression matched in the engine, naming the responses of a crawl request's own navigation kept for its handler's `keptResponse` and `keptResponses`, set for the Run or for one of its Labels, whose own list wins for its requests. None by default: nothing is kept. Only a tier that runs the page's scripts, or `discovered_api`, can keep them: forcing `http` or `browser_fetch` where a list is set fails the crawl's start with `setting_not_applicable`.
 
     `fetch.kept_responses.urls`.
     """
@@ -5529,8 +5559,14 @@ class LabelCrawlSettings(TypedDict):
 class LabelFetchKeptResponsesSettings(TypedDict):
     """The `fetch.kept_responses` settings of `LabelSettings`."""
 
-    urls: NotRequired[list[str]]
-    """URL patterns, each a glob or a regular expression matched in the engine, naming the responses of a crawl request's own navigation kept for its handler's `keptResponse` and `keptResponses`, set for the Run or for one of its Labels, whose own list wins for its requests. None by default: nothing is kept. Only a tier that runs the page's scripts, or `discovered_api`, can keep them: forcing `http` or `browser_fetch` where a list is set fails the crawl's start with `setting_not_applicable`; any other list set is refused at the start with `capability_unavailable` until the engine keeps responses.
+    max_size: NotRequired[int]
+    """The most bytes of kept response bodies one crawl attempt holds for its handler's `keptResponse` and `keptResponses`, 16 MiB (16777216) by default; set for the Run or for one of its Labels, whose own value wins for its requests. A matching response past it is still kept and listed, but reading its body raises `body_unavailable` naming this setting, and the Run trace records it.
+
+    `fetch.kept_responses.max_size`.
+    """
+
+    urls: NotRequired[list[str | FetchKeptResponsesUrlsGlob | FetchKeptResponsesUrlsRegex]]
+    """URL patterns, each a glob or a regular expression matched in the engine, naming the responses of a crawl request's own navigation kept for its handler's `keptResponse` and `keptResponses`, set for the Run or for one of its Labels, whose own list wins for its requests. None by default: nothing is kept. Only a tier that runs the page's scripts, or `discovered_api`, can keep them: forcing `http` or `browser_fetch` where a list is set fails the crawl's start with `setting_not_applicable`.
 
     `fetch.kept_responses.urls`.
     """

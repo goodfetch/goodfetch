@@ -7,6 +7,7 @@
 //! crawl's requests are fetched by a tier.
 
 use schemars::JsonSchema;
+use schemars::generate::SchemaSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -16,6 +17,7 @@ use crate::catalog::{
 };
 use crate::open_value::UnknownValue;
 use crate::page::access_mode::BROWSER_ACCESS_MODE;
+use crate::page::route::UrlMatcher;
 use crate::plugin::PluginKindName;
 use crate::plugin::net::{NetFetchBody, NetFetchHeader};
 use crate::settings::SESSION_SOURCE;
@@ -207,11 +209,83 @@ pub const FETCH_ENCODING: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// One entry of `fetch.kept_responses.urls` (ADR 0110): a glob string such as
+/// `**/api/**`, or an explicit [`UrlMatcher`] (glob or `regex`-crate
+/// expression).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum KeptResponseUrl {
+    /// A glob, read as Playwright reads one.
+    Glob(String),
+    /// An explicit glob or `regex`-crate expression.
+    Matcher(UrlMatcher),
+}
+
+impl From<String> for KeptResponseUrl {
+    fn from(pattern: String) -> Self {
+        Self::Glob(pattern)
+    }
+}
+
+impl From<&str> for KeptResponseUrl {
+    fn from(pattern: &str) -> Self {
+        Self::Glob(pattern.to_owned())
+    }
+}
+
+impl From<UrlMatcher> for KeptResponseUrl {
+    fn from(matcher: UrlMatcher) -> Self {
+        Self::Matcher(matcher)
+    }
+}
+
+impl crate::catalog::SettingJson for KeptResponseUrl {
+    fn into_setting_json(self) -> Value {
+        crate::catalog::shape_json(self)
+    }
+}
+
+/// `fetch.kept_responses.urls`'s item shape: a [`KeptResponseUrl`].
+pub const KEPT_RESPONSE_URL_SHAPE: ValueShape = ValueShape {
+    name: "KeptResponseUrl",
+    check: |value| {
+        serde_json::from_value::<KeptResponseUrl>(value.clone())
+            .map(|_| ())
+            .map_err(|error| {
+                format!(
+                    "expected a URL glob string or a URL matcher (`{{\"kind\": \"glob\" | \"regex\", \"pattern\": \"...\"}}`): {error}"
+                )
+            })
+    },
+    schema: || {
+        let schema = SchemaSettings::draft2020_12()
+            .with(|settings| settings.inline_subschemas = true)
+            .into_generator()
+            .into_root_schema_for::<KeptResponseUrl>();
+        let mut schema = serde_json::to_value(schema).expect("invariant: a JSON Schema is JSON");
+        if let Some(object) = schema.as_object_mut() {
+            object.remove("$schema");
+            object.remove("title");
+        }
+        schema
+    },
+    examples: || {
+        vec![
+            json!("**/api/**"),
+            json!({ "kind": "regex", "pattern": "/api/quotes\\?page=\\d+" }),
+            json!({ "kind": "glob", "pattern": "**/api/*.json" }),
+        ]
+    },
+};
+
+/// `fetch.kept_responses.max_size`'s default: 16 MiB (ADR 0110).
+pub const DEFAULT_KEPT_RESPONSES_MAX_SIZE: u64 = 16 * 1024 * 1024;
+
 /// `fetch.kept_responses.urls` (ADR 0110).
 pub const FETCH_KEPT_RESPONSES_URLS: Setting = Setting {
     name: "fetch.kept_responses.urls",
-    description: "URL patterns, each a glob or a regular expression matched in the engine, naming the responses of a crawl request's own navigation kept for its handler's `keptResponse` and `keptResponses`, set for the Run or for one of its Labels, whose own list wins for its requests. None by default: nothing is kept. Only a tier that runs the page's scripts, or `discovered_api`, can keep them: forcing `http` or `browser_fetch` where a list is set fails the crawl's start with `setting_not_applicable`; any other list set is refused at the start with `capability_unavailable` until the engine keeps responses.",
-    kind: ValueKind::List(&ValueKind::Text),
+    description: "URL patterns, each a glob or a regular expression matched in the engine, naming the responses of a crawl request's own navigation kept for its handler's `keptResponse` and `keptResponses`, set for the Run or for one of its Labels, whose own list wins for its requests. None by default: nothing is kept. Only a tier that runs the page's scripts, or `discovered_api`, can keep them: forcing `http` or `browser_fetch` where a list is set fails the crawl's start with `setting_not_applicable`.",
+    kind: ValueKind::List(&ValueKind::Shape(&KEPT_RESPONSE_URL_SHAPE)),
     default: no_patterns,
     clearable: false,
     authority: Authority::Every,
@@ -221,6 +295,25 @@ pub const FETCH_KEPT_RESPONSES_URLS: Setting = Setting {
     deprecated: None,
     arrived_in: ARRIVED_IN,
 };
+
+/// `fetch.kept_responses.max_size` (ADR 0110).
+pub const FETCH_KEPT_RESPONSES_MAX_SIZE: Setting = Setting {
+    name: "fetch.kept_responses.max_size",
+    description: "The most bytes of kept response bodies one crawl attempt holds for its handler's `keptResponse` and `keptResponses`, 16 MiB (16777216) by default; set for the Run or for one of its Labels, whose own value wins for its requests. A matching response past it is still kept and listed, but reading its body raises `body_unavailable` naming this setting, and the Run trace records it.",
+    kind: ValueKind::Count,
+    default: sixteen_mebibytes,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+fn sixteen_mebibytes() -> Value {
+    Value::from(DEFAULT_KEPT_RESPONSES_MAX_SIZE)
+}
 
 fn no_patterns() -> Value {
     Value::Array(Vec::new())
@@ -775,6 +868,7 @@ pub const ENTRIES: Entries = Entries {
         FETCH_REDIRECT_MAX,
         FETCH_REFRESH_MAX_DELAY,
         FETCH_KEPT_RESPONSES_URLS,
+        FETCH_KEPT_RESPONSES_MAX_SIZE,
         IDENTIFIED_CONTACT,
     ],
     hook_stages: &[],

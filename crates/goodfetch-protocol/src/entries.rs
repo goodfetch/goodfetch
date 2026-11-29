@@ -685,6 +685,8 @@ mod tests {
                     "sample.crawl",
                     "crawl.start",
                     "crawl.serve",
+                    "crawl_request.kept_response",
+                    "crawl_request.kept_responses",
                     "run.seeds",
                     "run.add_seed",
                     "run.add_seeds",

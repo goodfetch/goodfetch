@@ -92,8 +92,8 @@ use goodfetch_engine::runs::outcome::record_outcome;
 use goodfetch_engine::settings::{Resolved, RunSettings};
 use goodfetch_fetch_tier::{
     ConditionalRevisit, ContentTypes, FetchAdmission, FetchTiers, HandOver, HopChecks, HttpFrom,
-    HttpTier, LocalSource, ReservedSend, RunHandOver, RunTier, TierChoice, UntouchedDemand,
-    UntouchedReaders,
+    HttpTier, KeptResponsesConfig, LocalSource, ReservedSend, RunHandOver, RunTier, TierChoice,
+    UntouchedDemand, UntouchedReaders,
 };
 use goodfetch_frontier::Bounds;
 use goodfetch_frontier::lastmod_trust::TrustThresholds;
@@ -120,8 +120,9 @@ use goodfetch_protocol::foxhound::crawl::{
     LEASE_LOST, TIMEOUT_HANDLER, WORK_ITEM_QUEUED, WORK_ITEM_RETRIED,
 };
 use goodfetch_protocol::foxhound::fetch::{
-    FETCH_ENCODING, FETCH_SAMPLE_COUNT, FETCH_SAMPLE_REFRESH_AFTER, FETCH_TIER_RACE, FetchTier,
-    SampleRefresh,
+    DEFAULT_KEPT_RESPONSES_MAX_SIZE, FETCH_ENCODING, FETCH_KEPT_RESPONSES_MAX_SIZE,
+    FETCH_KEPT_RESPONSES_URLS, FETCH_SAMPLE_COUNT, FETCH_SAMPLE_REFRESH_AFTER, FETCH_TIER_RACE,
+    FetchTier, KeptResponseUrl, SampleRefresh,
 };
 use goodfetch_protocol::foxhound::frontier::FRONTIER_LEARNING;
 use goodfetch_protocol::foxhound::hook::CrawlHookDeclaration;
@@ -228,6 +229,51 @@ impl Serving {
     }
 }
 
+/// Compiles `fetch.kept_responses.*` for the Run and each declared Label once
+/// at crawl start (ADRs 0110 and 0140).
+fn kept_responses_for_run(
+    settings: &Resolved,
+    labels: &goodfetch_fetch_tier::LabelSettings,
+) -> (KeptResponsesConfig, BTreeMap<String, KeptResponsesConfig>) {
+    let run_urls: Vec<KeptResponseUrl> = settings
+        .effective(&FETCH_KEPT_RESPONSES_URLS)
+        .and_then(|effective| effective.value.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| serde_json::from_value(item.clone()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let run_max_size = settings
+        .effective(&FETCH_KEPT_RESPONSES_MAX_SIZE)
+        .and_then(|effective| effective.value.as_u64())
+        .unwrap_or(DEFAULT_KEPT_RESPONSES_MAX_SIZE);
+    labels
+        .compile_kept_responses(&run_urls, run_max_size)
+        .unwrap_or_else(|_| {
+            (
+                KeptResponsesConfig::compile(&[], run_max_size)
+                    .expect("invariant: empty kept responses config compiles"),
+                BTreeMap::new(),
+            )
+        })
+}
+
+/// Builds the Run's shared HTTP tier on `interface`, returning `Err` with the
+/// built error when the tier cannot start.
+async fn build_http_tier(
+    tiers: &FetchTiers,
+    run: &CrawlRun,
+    context: &CallContext,
+    settings: &Resolved,
+    interface: Option<&String>,
+) -> Result<HttpTier, goodfetch_fetch_tier::BuiltError> {
+    let local =
+        run_source(settings, interface).map_err(goodfetch_fetch_tier::BuiltError::Unavailable)?;
+    tiers.built(&run.browser, context, settings, local).await
+}
+
 /// Drives `run`'s work items to the handler of `client`, and of each
 /// Connection that `arrivals` brings, keying the seeds added since whenever
 /// it says so, until each is done or the Run stops; then closes the crawl
@@ -271,20 +317,15 @@ pub(crate) async fn drive(
     // navigation gate fetches robots.txt on it too, from the first
     // Session's local addresses under `egress.local_addresses` (ADR 0044).
     let interface = local_interface(settings.resolved());
-    let built = match run_source(settings.resolved(), interface.as_ref()) {
-        Ok(local) => {
-            tiers
-                .built(
-                    &run.browser,
-                    &servers[0].context,
-                    settings.resolved(),
-                    local,
-                )
-                .await
-        }
-        Err(error) => Err(goodfetch_fetch_tier::BuiltError::Unavailable(error)),
-    };
-    let http = match built {
+    let http = match build_http_tier(
+        &tiers,
+        &run,
+        &servers[0].context,
+        settings.resolved(),
+        interface.as_ref(),
+    )
+    .await
+    {
         Ok(http) => Some(http),
         // Every request may take the `http` tier, forced or by the engine's
         // choice: the Run cannot go on.
@@ -296,6 +337,8 @@ pub(crate) async fn drive(
     };
     let untouched = Untouched::of(&run, &labels, code_free.as_ref());
     let wall_test = forced_wall_test(settings.resolved(), &tiers, &run, &servers[0].context).await;
+    let (run_kept_responses, label_kept_responses) =
+        kept_responses_for_run(settings.resolved(), &labels.settings);
     let fetching = Fetching {
         tiers: &tiers,
         http: http.as_ref(),
@@ -333,6 +376,8 @@ pub(crate) async fn drive(
         run_gone_after: parse_gone_after(settings.resolved()),
         browser_signature_warned: std::sync::OnceLock::new(),
         sitemap: std::sync::Arc::new(SitemapReadConfig::of(settings.resolved())),
+        run_kept_responses,
+        label_kept_responses,
     };
     warn_all_switched_off(&run, settings.resolved(), &fetching.labels.settings).await;
     arrivals
@@ -1768,6 +1813,10 @@ struct Fetching<'a> {
     browser_signature_warned: std::sync::OnceLock<()>,
     /// Sitemap date, standing revisit, and hint settings (ADR 0139).
     sitemap: std::sync::Arc<SitemapReadConfig>,
+    /// Compiled kept-response config for the Run (ADR 0110, compiled once).
+    run_kept_responses: KeptResponsesConfig,
+    /// Compiled kept-response config per Label overriding the Run's (ADR 0110).
+    label_kept_responses: BTreeMap<String, KeptResponsesConfig>,
 }
 
 /// The readers of the untouched page a Run's documents are read by (ADR
@@ -1917,6 +1966,14 @@ impl Fetching<'_> {
                 .content_types(label, &self.run_content_types),
             untouched: std::sync::Arc::clone(self.untouched.of_label(label)),
             capture: None,
+            kept_config: {
+                let config = self
+                    .label_kept_responses
+                    .get(label)
+                    .unwrap_or(&self.run_kept_responses);
+                (!config.is_empty()).then(|| config.clone())
+            },
+            kept_responses: None,
             site_files: site_files.map(HttpTier::robots_txt_fetch),
             conditional_revisit,
             label_settings: self.labels.settings.session_values(label),

@@ -807,6 +807,7 @@ impl Sessions {
         page.life.renamed(next.clone(), value.lease().cloned());
         // Every clone of the page's driver, its frames' and workers'
         // included, serves the next request under its value.
+        session.interception.replace_worker_value(value.clone());
         page.driver.replace_value(value);
         Ok(next)
     }

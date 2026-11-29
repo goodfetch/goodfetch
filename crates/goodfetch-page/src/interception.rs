@@ -413,6 +413,10 @@ pub(crate) struct SessionInterception {
     /// The one init script registered once per page on a replaying Run to fix
     /// `Date` and seed `Math.random` (ADR 0105, issue 801).
     replay_script: Option<Arc<str>>,
+    /// The latest [`PageValue`] for this Session's pages, carried by its
+    /// service and shared workers so pooled Sessions reused across crawl
+    /// attempts never hold a prior attempt's ended lease.
+    worker_value: crate::cdp::driver::RequestValue,
 }
 
 impl SessionInterception {
@@ -445,7 +449,16 @@ impl SessionInterception {
             source_domains: None,
             approvals: None,
             replay_script: None,
+            worker_value: crate::cdp::driver::RequestValue::new(
+                crate::page_value::PageValue::empty(),
+            ),
         }
+    }
+
+    /// Updates the [`PageValue`] carried by this Session's service and shared
+    /// workers to the live page's value.
+    pub(crate) fn replace_worker_value(&self, value: crate::page_value::PageValue) {
+        self.worker_value.replace(value);
     }
 
     /// The same, its requests answered from `caching` before they leave and
@@ -1466,6 +1479,7 @@ impl Interception {
         (policy, lookups): (Policy, Option<Arc<Lookups>>),
         blocking: steps::Blocking,
     ) -> Result<(), CallError> {
+        session.replace_worker_value(crate::page_value::PageValue::clone(&driver.value()));
         let workers = match clean_up::effective(resolved, own, &BROWSER_SERVICE_WORKERS).as_str() {
             Some(BLOCK) => ServiceWorkers::Block,
             _ => ServiceWorkers::Allow(self.workers_of(
@@ -1644,11 +1658,11 @@ impl Interception {
         // browser and nothing that must end with the Run before the
         // browser does, nor the Session's side, which goes with it.
         let shared = Arc::clone(&self.shared);
+        // A worker's requests take its Session's latest live page value so a
+        // pooled Session reused across crawl attempts carries the current
+        // attempt's lease and navigation gate.
+        let value = session.worker_value.clone();
         let (session, egress, run) = (Arc::downgrade(session), page.egress_handle(), run.clone());
-        // A worker's requests take its Session's pages' value, that of the
-        // request the page serves now: their gate admits the navigations
-        // the worker carries.
-        let value = page.carried();
         Arc::new(
             move |driver: PageDriver, gone: CancellationToken, browser: RunIdentity| {
                 let (shared, session, egress, run, value) = (

@@ -21,6 +21,7 @@ use crate::catalog::{
     Operation, OperationClass, OperationKind, ProtocolVersion, Reach, Setting, Stability,
     ValueKind, schema_of,
 };
+use crate::connection::WaitedFor;
 use crate::foxhound::dataset::{DatasetDeclaration, RecordData};
 use crate::foxhound::declaration::CrawlDeclaration;
 use crate::foxhound::fetch::FetchTier;
@@ -30,6 +31,7 @@ use crate::foxhound::report::CrawlRunReport;
 use crate::foxhound::session_pool::ServingSession;
 use crate::page::read::PageField;
 use crate::page::request::SecretHeader;
+use crate::page::route::UrlMatcher;
 use crate::page::{FormatsRequest, PageId, PageResponse};
 use crate::run::{RUN_ID_PATTERN, RunId, RunLimit, RunParams, RunStarted, Tags};
 use crate::settings::ProjectSettings;
@@ -305,6 +307,155 @@ pub const CODE_FREE_DATASET: &str = "pages";
 /// The name the Run trace's request log notes a `Retry-After` that does
 /// not parse under (ADR 0118): no page's event reports it.
 pub const RETRY_AFTER_UNPARSABLE: &str = "crawl.retry_after_unparsable";
+
+/// The name the Run trace's request log notes a kept response whose body
+/// passed `fetch.kept_responses.max_size` under (ADR 0110).
+pub const KEPT_RESPONSE_BODY_DROPPED: &str = "crawl.kept_response_body_dropped";
+
+/// What the Run trace notes when a kept response's body is dropped because it
+/// passed `fetch.kept_responses.max_size` (ADR 0110).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KeptResponseBodyDropped {
+    /// The crawl request whose attempt dropped the body.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub crawl_request_id: String,
+    /// The response's URL.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub url: String,
+    /// The engine's ID for the request's hop.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub request_id: String,
+    /// The response's whole decoded body length in bytes.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub body_length: u64,
+    /// The attempt's `fetch.kept_responses.max_size` cap in bytes.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub max_size: u64,
+    /// The setting that capped the body (`fetch.kept_responses.max_size`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub setting: String,
+}
+
+/// What `crawl_request.kept_response` waited for when its timeout passed
+/// (ADR 0110).
+pub const WAITED_FOR_KEPT_RESPONSE: WaitedFor = WaitedFor::named("kept_response");
+
+/// What `crawl_request.kept_response` takes: the attempt and the URL matcher
+/// to wait for among the responses kept for the request's navigation
+/// (ADR 0110).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CrawlRequestKeptResponseParams {
+    /// The crawl's Run.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub run_id: RunId,
+    /// The ID of the crawl request whose attempt reads the response.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub crawl_request_id: String,
+    /// The attempt's lease epoch, as `crawl_request.handle` gave it.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub lease_epoch: u64,
+    /// The URL matcher to wait for.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub url: UrlMatcher,
+    /// How long the wait may take, in milliseconds, at least 1: absent for
+    /// `timeout.wait`, `null` for none, though an enclosing timeout still
+    /// applies (ADR 0080).
+    #[serde(
+        default,
+        deserialize_with = "crate::settings::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(extend("arrived_in" = "0.1", "setting" = "timeout.wait"))]
+    pub timeout: Option<Option<u64>>,
+}
+
+/// What `crawl_request.kept_responses` takes: the attempt and an optional URL
+/// matcher filtering the responses kept so far (ADR 0110).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CrawlRequestKeptResponsesParams {
+    /// The crawl's Run.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub run_id: RunId,
+    /// The ID of the crawl request whose attempt lists the responses.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub crawl_request_id: String,
+    /// The attempt's lease epoch, as `crawl_request.handle` gave it.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub lease_epoch: u64,
+    /// Optional URL matcher; when absent, every kept response so far is
+    /// returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub url: Option<UrlMatcher>,
+}
+
+/// What `crawl_request.kept_responses` answers: the matching responses kept
+/// so far for the attempt, in arrival order (ADR 0110).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CrawlRequestKeptResponses {
+    /// The kept responses, in arrival order.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub responses: Vec<PageResponse>,
+}
+
+/// `crawl_request.kept_response` (ADR 0110).
+pub const CRAWL_REQUEST_KEPT_RESPONSE: Operation = Operation {
+    name: "crawl_request.kept_response",
+    description: "Returns the first kept response of the crawl request's own page whose URL matches `url`, in arrival order, waiting under `timeout.wait` for one to arrive from the start of the request's navigation (redirects and service workers included) until its attempt ends (ADRs 0110 and 0121). The response's body is read with `response.body`, raising `body_unavailable` naming `fetch.kept_responses.max_size` when it passed the cap. On a Label that sets no `fetch.kept_responses.urls`, fails at once with `responses_not_kept`. On `http` or `browser_fetch`, escalates under `fetch.tier: auto` and fails with `browser_required` under a forced tier. Past `timeout`, raises `deadline_exceeded` naming `timeout.wait` and the matcher, with a fix naming `fetch.kept_responses.urls`. Fails with `attempt_ended` once the attempt ends.",
+    class: OperationClass::Read,
+    kind: OperationKind::Waiter,
+    reach: Reach::AllSurfaces,
+    params: schema_of::<CrawlRequestKeptResponseParams>,
+    result: schema_of::<PageResponse>,
+    events: &[],
+    cancellable: true,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `crawl_request.kept_responses` (ADR 0110).
+pub const CRAWL_REQUEST_KEPT_RESPONSES: Operation = Operation {
+    name: "crawl_request.kept_responses",
+    description: "Lists the kept responses of the crawl request's own page kept so far, optionally filtered by `url`, in arrival order and without waiting (ADRs 0110 and 0121). Each response's body is read with `response.body`, raising `body_unavailable` naming `fetch.kept_responses.max_size` when it passed the cap. On a Label that sets no `fetch.kept_responses.urls`, fails at once with `responses_not_kept`. On `http` or `browser_fetch`, escalates under `fetch.tier: auto` and fails with `browser_required` under a forced tier. Fails with `attempt_ended` once the attempt ends.",
+    class: OperationClass::Read,
+    kind: OperationKind::RoundTrip,
+    reach: Reach::AllSurfaces,
+    params: schema_of::<CrawlRequestKeptResponsesParams>,
+    result: schema_of::<CrawlRequestKeptResponses>,
+    events: &[],
+    cancellable: true,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// A handler asked for kept responses on a Label that keeps none (ADR 0110).
+pub const RESPONSES_NOT_KEPT: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "responses_not_kept",
+    description: "The handler called `keptResponse` or `keptResponses` on a crawl request whose Label keeps no responses (`fetch.kept_responses.urls` is empty). Set `fetch.kept_responses.urls` on the Label or the Run.",
+    group: ErrorGroup::Program,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// What `responses_not_kept` details (ADR 0110).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ResponsesNotKeptDetails {
+    /// The crawl request's Label.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub label: String,
+    /// What fixes it, naming `fetch.kept_responses.urls`.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub fix: String,
+}
 
 /// What the Run trace notes of a `Retry-After` the engine read and could
 /// not parse, which adds no wait beyond its domain's backoff (ADR 0118).
@@ -1245,7 +1396,12 @@ pub struct PartitionsExceedGroupMembersDetails {
 /// Every entry this module defines.
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
-    operations: &[CRAWL_START, CRAWL_SERVE],
+    operations: &[
+        CRAWL_START,
+        CRAWL_SERVE,
+        CRAWL_REQUEST_KEPT_RESPONSE,
+        CRAWL_REQUEST_KEPT_RESPONSES,
+    ],
     events: &[],
     handler_requests: &[CRAWL_REQUEST_HANDLE],
     error_codes: &[
@@ -1257,6 +1413,7 @@ pub const ENTRIES: Entries = Entries {
         CLIENT_GONE,
         LEASE_LOST,
         ATTEMPT_ENDED,
+        RESPONSES_NOT_KEPT,
         LABEL_DUPLICATE,
         LABEL_UNHANDLED,
         LABEL_UNKNOWN,

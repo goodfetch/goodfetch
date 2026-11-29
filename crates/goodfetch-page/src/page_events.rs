@@ -266,8 +266,15 @@ struct Shared {
     /// The main frame's document and the load states it reached.
     document: watch::Sender<Document>,
     /// The response observer its Session registered, and what it keeps,
-    /// read once when the page opened.
-    observing: Option<(Observer, Kept)>,
+    /// read once when the page opened; matching responses enqueue onto its
+    /// single reader task without spawning a task per response (ADR 0140).
+    observing: Option<(Kept, Mutex<Option<mpsc::UnboundedSender<ObserveJob>>>)>,
+}
+
+/// One matching response queued for the page's single observer reader task.
+struct ObserveJob {
+    response: PageResponse,
+    received: Option<u64>,
 }
 
 impl Shared {
@@ -553,6 +560,18 @@ impl PageEvents {
         let cdp = CdpPage::of(&driver);
         let followed = cdp.followed_events();
         let state_owner = run.identity.owner().state_owner();
+        let (observing, observer_task) = match observer {
+            Some(observer) => {
+                let kept = observer.kept();
+                let byte_cap = kept.byte_cap;
+                let (tx, rx) = mpsc::unbounded_channel();
+                (
+                    Some((kept, Mutex::owned(Some(tx), state_owner.clone()))),
+                    Some((observer, byte_cap, rx)),
+                )
+            }
+            None => (None, None),
+        };
         let shared = Arc::new(Shared {
             page_id,
             cdp,
@@ -577,12 +596,12 @@ impl PageEvents {
             runtime_refused: std::sync::OnceLock::new(),
             lost: watch::Sender::new(false),
             document: watch::Sender::new(Document::blank()),
-            observing: observer.map(|observer| {
-                let kept = observer.kept();
-                (observer, kept)
-            }),
+            observing,
             run,
         });
+        if let Some((observer, byte_cap, rx)) = observer_task {
+            shared.spawn(run_observer(Arc::clone(&shared), observer, byte_cap, rx));
+        }
         shared.spawn(read(followed, Arc::clone(&shared)));
         shared.spawn(document::watch_idle(Arc::clone(&shared)));
         Self { shared }
@@ -1025,14 +1044,11 @@ async fn body_bytes(shared: &Shared, request_id: &str) -> Option<Vec<u8>> {
     shared.cdp.response_body(browser, session.as_ref()).await
 }
 
-/// Passes `response` to the page's response observer when it keeps its URL
-/// (ADR 0110): once the request finished, with its body read from the
-/// browser within the Run's limits from the `received` decoded bytes the
-/// browser counted, and cut at the observer's byte cap, or as unavailable;
-/// and with an empty one for a redirect's, which has no body (`received`
-/// none).
+/// Queues `response` for the page's response observer when it keeps its URL
+/// (ADR 0110): handled sequentially on the page's single observer task with
+/// no task spawned per response (ADR 0140).
 fn observe(shared: &Arc<Shared>, response: &PageResponse, received: Option<u64>) {
-    let Some((_, kept)) = &shared.observing else {
+    let Some((kept, sender)) = &shared.observing else {
         return;
     };
     if !kept
@@ -1042,9 +1058,23 @@ fn observe(shared: &Arc<Shared>, response: &PageResponse, received: Option<u64>)
     {
         return;
     }
-    let (shared, response) = (Arc::clone(shared), response.clone());
-    let identity = shared.run.identity.clone();
-    identity.spawn(async move {
+    if let Some(tx) = lock(sender).as_ref() {
+        let _ = tx.send(ObserveJob {
+            response: response.clone(),
+            received,
+        });
+    }
+}
+
+/// Reads the body of each matching response queued for `observer` in arrival
+/// order, cutting at `byte_cap`, without spawning a task per response.
+async fn run_observer(
+    shared: Arc<Shared>,
+    observer: Observer,
+    byte_cap: usize,
+    mut rx: mpsc::UnboundedReceiver<ObserveJob>,
+) {
+    while let Some(ObserveJob { response, received }) = rx.recv().await {
         let body = match received {
             Some(received) => {
                 let counted = (received, declared_length(&response.headers));
@@ -1054,27 +1084,27 @@ fn observe(shared: &Arc<Shared>, response: &PageResponse, received: Option<u64>)
             }
             None => Some(Vec::new()),
         };
-        let Some((observer, kept)) = &shared.observing else {
-            return;
-        };
         let headers: Vec<(String, String)> = response
             .headers
             .iter()
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect();
+        let page_id = shared.page_id();
         let passed = ObservedResponse {
-            page_id: &shared.page_id(),
+            page_id: &page_id,
+            request_id: &response.request_id,
             url: &response.url,
             body_length: body.as_ref().map_or(0, Vec::len),
             status: response.status,
+            status_text: &response.status_text,
             headers: &headers,
             from_service_worker: response.from_service_worker,
         };
         let cut = body
             .as_deref()
-            .map(|body| &body[..body.len().min(kept.byte_cap)]);
+            .map(|body| &body[..body.len().min(byte_cap)]);
         observer.on_response(&passed, cut);
-    });
+    }
 }
 
 /// `body_unavailable` for the request `request_id` to `url`, its fix
@@ -1213,6 +1243,9 @@ async fn read(mut followed: FollowedEvents, shared: Arc<Shared>) {
             break;
         };
         take_in(&shared, event, None);
+    }
+    if let Some((_, sender)) = &shared.observing {
+        lock(sender).take();
     }
     let lost = followed.fell_behind() && !*closed.borrow();
     if lost {

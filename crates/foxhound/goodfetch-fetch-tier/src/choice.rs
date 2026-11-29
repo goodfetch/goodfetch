@@ -10,6 +10,10 @@
 //! lists, and is refused any other. A call the request's tier cannot serve exactly
 //! escalates the request to the browser under `auto`, and fails with
 //! `browser_required` under a forced tier, which nothing escalates.
+//!
+//! Size: one concern, parsing and resolving per-Label settings and tier
+//! choices from `LABEL_SETTINGS`, kept together so every Label-scoped key
+//! follows one validation and inheritance rule.
 
 use std::collections::BTreeMap;
 
@@ -30,8 +34,8 @@ use goodfetch_protocol::foxhound::crawl::{
 };
 use goodfetch_protocol::foxhound::fetch::{
     BROWSER_REQUIRED, BrowserRequiredDetails, FETCH_ENCODING, FETCH_HTTP_FROM,
-    FETCH_KEPT_RESPONSES_URLS, FETCH_TIER, FETCH_TIER_RACE, FETCH_TIERS, FetchTier,
-    HTTP_FROM_VALUES,
+    FETCH_KEPT_RESPONSES_MAX_SIZE, FETCH_KEPT_RESPONSES_URLS, FETCH_TIER, FETCH_TIER_RACE,
+    FETCH_TIERS, FetchTier, HTTP_FROM_VALUES, KeptResponseUrl,
 };
 use goodfetch_protocol::foxhound::frontier::{CRAWL_KEEP_URL_FRAGMENT, CRAWL_TRAP_LINKS_AVOID};
 use goodfetch_protocol::page::{CONTENT_EXTRACTOR, CONTENT_EXTRACTORS};
@@ -72,7 +76,8 @@ pub struct LabelSettings {
     page_checks: BTreeMap<String, PageCheck>,
     fragments: BTreeMap<String, bool>,
     avoid_trap_links: BTreeMap<String, bool>,
-    kept_responses: BTreeMap<String, bool>,
+    kept_responses: BTreeMap<String, Vec<KeptResponseUrl>>,
+    kept_responses_max_size: BTreeMap<String, u64>,
     extractors: BTreeMap<String, BuiltIn>,
     hook_timeouts: BTreeMap<String, u64>,
     retries_handler_failed: BTreeMap<String, bool>,
@@ -198,6 +203,7 @@ impl LabelSettings {
             fragments: BTreeMap::new(),
             avoid_trap_links: BTreeMap::new(),
             kept_responses: BTreeMap::new(),
+            kept_responses_max_size: BTreeMap::new(),
             extractors: BTreeMap::new(),
             hook_timeouts: BTreeMap::new(),
             retries_handler_failed: BTreeMap::new(),
@@ -257,6 +263,9 @@ impl LabelSettings {
         } else if key == FETCH_KEPT_RESPONSES_URLS.name {
             self.kept_responses
                 .insert(name.to_owned(), kept_responses_of(name, &key, value)?);
+        } else if key == FETCH_KEPT_RESPONSES_MAX_SIZE.name {
+            self.kept_responses_max_size
+                .insert(name.to_owned(), count(name, &key, value)?);
         } else if key == CONTENT_EXTRACTOR.name {
             self.extractors
                 .insert(name.to_owned(), extractor_of(name, &key, value)?);
@@ -516,7 +525,61 @@ impl LabelSettings {
     /// Whether the Label `label` sets `fetch.kept_responses.urls`, and to
     /// a list that keeps any: `None` when it leaves it to the Run.
     pub fn keeps_responses(&self, label: &str) -> Option<bool> {
-        self.kept_responses.get(label).copied()
+        self.kept_responses
+            .get(label)
+            .map(|patterns| !patterns.is_empty())
+    }
+
+    /// The `fetch.kept_responses.urls` patterns declared by `label`, if any.
+    pub fn kept_response_urls(&self, label: &str) -> Option<&[KeptResponseUrl]> {
+        self.kept_responses.get(label).map(Vec::as_slice)
+    }
+
+    /// The `fetch.kept_responses.max_size` declared by `label`, if any.
+    pub fn kept_response_max_size(&self, label: &str) -> Option<u64> {
+        self.kept_responses_max_size.get(label).copied()
+    }
+
+    /// Compiles each declared Label's kept-response config against the Run's
+    /// defaults (`run_urls`, `run_max_size`), once per crawl start (ADR 0140).
+    ///
+    /// # Errors
+    ///
+    /// `pattern_unsupported` if any pattern is unsupported.
+    pub fn compile_kept_responses(
+        &self,
+        run_urls: &[KeptResponseUrl],
+        run_max_size: u64,
+    ) -> Result<
+        (
+            crate::kept_responses::KeptResponsesConfig,
+            BTreeMap<String, crate::kept_responses::KeptResponsesConfig>,
+        ),
+        CallError,
+    > {
+        let run_config =
+            crate::kept_responses::KeptResponsesConfig::compile(run_urls, run_max_size)?;
+        let mut by_label = BTreeMap::new();
+        let labels: std::collections::BTreeSet<&str> = self
+            .kept_responses
+            .keys()
+            .chain(self.kept_responses_max_size.keys())
+            .map(String::as_str)
+            .collect();
+        for label in labels {
+            let urls = self
+                .kept_responses
+                .get(label)
+                .map_or(run_urls, Vec::as_slice);
+            let max_size = self
+                .kept_responses_max_size
+                .get(label)
+                .copied()
+                .unwrap_or(run_max_size);
+            let compiled = crate::kept_responses::KeptResponsesConfig::compile(urls, max_size)?;
+            by_label.insert(label.to_owned(), compiled);
+        }
+        Ok((run_config, by_label))
     }
 
     /// Each declared Label that sets `fetch.http_from`, with its value.
@@ -950,14 +1013,29 @@ pub(crate) fn undeclared(tier: FetchTier, forced: &Forced, url: &str) -> CallErr
     )
 }
 
-fn kept_responses_of(label: &str, key: &str, value: &Value) -> Result<bool, CallError> {
-    let Some(patterns) = value
-        .as_array()
-        .filter(|patterns| patterns.iter().all(Value::is_string))
-    else {
+fn kept_responses_of(
+    label: &str,
+    key: &str,
+    value: &Value,
+) -> Result<Vec<KeptResponseUrl>, CallError> {
+    let Some(items) = value.as_array() else {
         return Err(invalid(label, key, value, "is no list of URL patterns"));
     };
-    Ok(!patterns.is_empty())
+    let mut patterns = Vec::with_capacity(items.len());
+    for item in items {
+        let parsed: KeptResponseUrl = serde_json::from_value(item.clone())
+            .map_err(|_| invalid(label, key, value, "is no list of URL patterns"))?;
+        patterns.push(parsed);
+    }
+    // Validate that every pattern compiles when the crawl starts.
+    let _ = crate::kept_responses::KeptResponsesConfig::compile(&patterns, 0)?;
+    Ok(patterns)
+}
+
+fn count(label: &str, key: &str, value: &Value) -> Result<u64, CallError> {
+    value
+        .as_u64()
+        .ok_or_else(|| invalid(label, key, value, "is no whole number from 0"))
 }
 
 fn extractor_of(label: &str, key: &str, value: &Value) -> Result<BuiltIn, CallError> {

@@ -1271,9 +1271,27 @@ impl On<'_> {
     /// The attempt's handler request `params`, once its page-ready Hooks
     /// returned ([`handled`]); else how the first that did not ended it.
     async fn page_ready(&self, params: &CrawlRequestHandleParams) -> Answer {
+        struct ActiveGuard<'a>(&'a WorkItemLease);
+        impl Drop for ActiveGuard<'_> {
+            fn drop(&mut self) {
+                self.0.clear_active_page();
+            }
+        }
         if let Some(ended) = self.ended_in(&[CrawlHookStage::PageReady]).await {
             return ended;
         }
+        let keeps_responses = self
+            .hand_over
+            .kept_config
+            .as_ref()
+            .is_some_and(|config| !config.is_empty());
+        self.lease.set_active_page(
+            params.page_id.clone(),
+            params.tier.clone(),
+            params.crawl_request.label.clone(),
+            keeps_responses,
+        );
+        let _active = ActiveGuard(self.lease);
         handled(
             self.run,
             self.context,

@@ -953,6 +953,9 @@ pub struct ObservedResponse<'a> {
     /// The page whose request got it, so a page a handler opened in its
     /// Session is told from the handler's own (ADR 0110).
     pub page_id: &'a PageId,
+    /// The engine's ID for its request's hop, as `PageResponse::request_id`
+    /// and `response.body` name it.
+    pub request_id: &'a str,
     /// The URL that answered.
     pub url: &'a str,
     /// The length of its whole body, after any content coding: more than
@@ -961,6 +964,8 @@ pub struct ObservedResponse<'a> {
     pub body_length: usize,
     /// Its status.
     pub status: u16,
+    /// Its HTTP status text.
+    pub status_text: &'a str,
     /// Its headers, as the browser gives them.
     pub headers: &'a [(String, String)],
     /// Whether a service worker's fetch handler answered it, from its cache

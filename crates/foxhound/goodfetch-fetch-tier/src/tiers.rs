@@ -2539,6 +2539,11 @@ impl FetchTiers {
                 "the engine's composition handed the fetch tiers no browser pages",
             ));
         };
+        let hand_over = if hand_over.kept_responses.is_none() && hand_over.kept_config.is_some() {
+            Arc::new(hand_over.with_fresh_kept_responses())
+        } else {
+            Arc::clone(hand_over)
+        };
         let run_id = hand_over.run().identity.id();
         let own = OwnFetch {
             url: &request.url,
@@ -2548,12 +2553,24 @@ impl FetchTiers {
             bypass_cache,
             filter_lists_off,
         };
-        OPENING
+        let opened = OPENING
             .scope(
-                Arc::clone(hand_over),
+                Arc::clone(&hand_over),
                 pages.open(run_id, pooled, own, context),
             )
-            .await
+            .await?;
+        if let Some(kept) = &hand_over.kept_responses {
+            kept.bind_page(&opened.0);
+            if let Some(response) = &opened.1.response {
+                kept.exclude_own_document(&response.request_id);
+            }
+            lock(&self.served.pages)
+                .browser
+                .entry(opened.0.clone())
+                .or_default()
+                .kept_responses = Some((kept.clone(), Arc::clone(hand_over.run())));
+        }
+        Ok(opened)
     }
 
     /// The invalid-certificate exception the browser page `page_id`
@@ -2728,12 +2745,34 @@ impl FetchTiers {
     ///
     /// Dropping the future may leave the page open, until its Run ends.
     pub async fn close_browser(&self, page_id: &PageId) {
-        lock(&self.served.pages).browser.remove(page_id);
+        if let Some(read) = lock(&self.served.pages).browser.remove(page_id)
+            && let Some((kept, _)) = read.kept_responses
+        {
+            kept.end();
+        }
         let held_light = lock(&self.served.light_pages).remove(page_id);
         if let Some(pages) = self.served.browser.get() {
             pages.close(page_id).await;
         }
         drop(held_light);
+    }
+
+    /// The [`KeptResponses`] collector attached to the open browser or
+    /// `light_browser` page `page_id`, if any (ADR 0110).
+    pub fn browser_kept_responses(
+        &self,
+        page_id: &PageId,
+    ) -> Option<crate::kept_responses::KeptResponses> {
+        lock(&self.served.pages)
+            .browser
+            .get(page_id)
+            .and_then(|read| read.kept_responses.as_ref().map(|(kept, _)| kept.clone()))
+    }
+
+    /// Marks the served document-tier page `page_id` as escalated (under
+    /// `auto`) or returns `browser_required` (under a forced tier) for `call`.
+    pub fn unserved_call(&self, page_id: &PageId, call: &'static str) -> CallError {
+        self.unserved(page_id, call, false)
     }
 
     /// The served page `page_id`, while it is open.
@@ -2870,16 +2909,29 @@ impl HandlerPages for FetchTiers {
         }
     }
 
-    /// The capture of the attempt that handed its Run's pages over last,
-    /// while its handler runs, when it is a sample's browser run (the
-    /// `discovered_api` module); else a program's page's, none.
+    /// The response observer of the attempt opening its own crawl page
+    /// (`OPENING` scope): its kept-responses collector (ADR 0110) and/or a
+    /// sample's `discovered_api` capture. A page opened by a handler
+    /// (`session.new_page` / `run.new_page`) is outside `OPENING` and gets no
+    /// kept-responses observer (ADR 0110).
     fn observer(&self, run: &RunId, session: &SessionId) -> Option<Observer> {
-        match self
-            .handed_over(run)
-            .and_then(|hand_over| hand_over.capture.clone())
-        {
-            Some(capture) => Some(Observer::new(capture)),
-            None => ProgramPages.observer(run, session),
+        let opening = OPENING
+            .try_with(Arc::clone)
+            .ok()
+            .filter(|hand_over| hand_over.run().identity.id() == run);
+        let kept = opening
+            .as_ref()
+            .and_then(|hand_over| hand_over.kept_responses.clone());
+        let capture = opening
+            .or_else(|| self.handed_over(run))
+            .and_then(|hand_over| hand_over.capture.clone());
+        match (capture, kept) {
+            (Some(capture), Some(kept)) => Some(Observer::new(
+                crate::kept_responses::CombinedObserver::new(capture, kept),
+            )),
+            (Some(capture), None) => Some(Observer::new(capture)),
+            (None, Some(kept)) => Some(Observer::new(kept)),
+            (None, None) => ProgramPages.observer(run, session),
         }
     }
 

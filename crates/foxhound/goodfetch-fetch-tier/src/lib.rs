@@ -38,6 +38,7 @@ mod gate;
 mod headers;
 mod hedging;
 mod http_profile;
+mod kept_responses;
 mod light_browser;
 mod proxied;
 mod redirects;
@@ -88,6 +89,10 @@ pub use goodfetch_page::page_value::{
 pub use goodfetch_page::{OfferedProxyKind, offered_proxy_kinds};
 pub use headers::Headers;
 pub use http_profile::HttpProfile;
+pub use kept_responses::{
+    KeptResponses, KeptResponsesConfig, compile_matcher as compile_kept_matcher,
+    describe_matcher as describe_kept_matcher,
+};
 pub use light_browser::{
     LIGHTPANDA, Prepared as LightBrowserBuild, pins as light_browser_pins,
     prepare as prepare_light_browser, unsent as light_browser_unsent,

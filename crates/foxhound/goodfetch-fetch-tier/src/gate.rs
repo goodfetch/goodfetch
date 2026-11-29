@@ -209,6 +209,13 @@ pub struct HandOver {
     /// makes, for the `discovered_api` tier's plan (ADR 0020); none on
     /// any other run ([`HandOver::capturing`]).
     pub capture: Option<Capture>,
+    /// Kept-responses configuration compiled once for this request's scope
+    /// (ADRs 0110 and 0140); `None` when `fetch.kept_responses.urls` is empty.
+    pub kept_config: Option<crate::kept_responses::KeptResponsesConfig>,
+    /// Kept responses collected on this attempt's own page for the handler's
+    /// `keptResponse` / `keptResponses` (ADRs 0110 and 0121); created fresh
+    /// per `browser` or `light_browser` navigation from `kept_config`.
+    pub kept_responses: Option<crate::kept_responses::KeptResponses>,
     /// How the attempt fetches a site file, a robots.txt or an AI-use
     /// signal file, when the copy its Run reads has none: from the own
     /// HTTP transport of a Session of the Run's pool, never from a browser
@@ -427,6 +434,25 @@ impl HandOver {
     ) -> Self {
         Self {
             secret_headers,
+            ..self.clone()
+        }
+    }
+
+    /// A copy of this hand-over with a fresh per-navigation [`KeptResponses`]
+    /// collector built from [`HandOver::kept_config`] (ADR 0110).
+    #[must_use]
+    pub fn with_fresh_kept_responses(&self) -> Self {
+        let kept_responses = self.kept_config.as_ref().map(|config| {
+            crate::kept_responses::KeptResponses::new(
+                self.crawl_request.clone(),
+                config.clone(),
+                Some(goodfetch_engine::run_trace::RequestLog::new(
+                    &self.run().trace,
+                )),
+            )
+        });
+        Self {
+            kept_responses,
             ..self.clone()
         }
     }

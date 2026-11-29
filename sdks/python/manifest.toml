@@ -4005,6 +4005,10 @@ reason = "No member reads a Run's Datasets yet."
 entries = ["crawl_request.enqueue_links_by_clicking_elements"]
 reason = "Issue 1087 builds the engine operation; Foxhound's SDK surface adds `enqueue_links_by_clicking_elements` in area 11."
 
+[[unreached]]
+entries = ["crawl_request.kept_response", "crawl_request.kept_responses"]
+reason = "Issue 778 builds the engine operations; Foxhound's SDK surface adds `kept_response` and `kept_responses` in area 11 (issue 1476)."
+
 [[member]]
 package = "goodfetch_collie_client.run_copies"
 receiver = "(module)"

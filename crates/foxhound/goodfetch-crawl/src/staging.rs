@@ -61,11 +61,14 @@ use goodfetch_protocol::foxhound::crawl::{
     ATTEMPT_ENDED, CRAWL_MAX_STAGED_ENQUEUES, EFFECT_STAGING_REFUSED, STAGING_FULL,
     StagingFullDetails,
 };
+use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::outcomes::NotAddedAtCommit;
 use goodfetch_protocol::foxhound::provenance::RobotsTxtMark;
+use goodfetch_protocol::page::PageId;
 use goodfetch_protocol::run::CrawlRequestRef;
 use rusqlite::Connection;
 use serde_json::{Map, Value, json};
+use tokio::sync::watch;
 
 use crate::work_items::{AttemptKey, Changed, Decided, Fetched, FieldsRead, Positions};
 
@@ -96,6 +99,17 @@ struct Admitted {
     positions: BTreeMap<String, u64>,
 }
 
+/// The page an attempt's live handler is currently running on, read by
+/// `crawl_request.kept_response` and `crawl_request.kept_responses` (ADR 0110).
+#[derive(Clone)]
+pub(crate) struct ActivePage {
+    pub(crate) page_id: PageId,
+    pub(crate) tier: FetchTier,
+    pub(crate) label: String,
+    pub(crate) keeps_responses: bool,
+    pub(crate) ended: watch::Receiver<bool>,
+}
+
 /// What one attempt staged so far.
 struct Entry {
     /// The crawl request the attempt serves.
@@ -114,6 +128,8 @@ struct Entry {
     fields: FieldsRead,
     /// How many declared Effects' bodies run in it.
     effects: u32,
+    /// The page this attempt's handler is currently running on, if any.
+    active_page: Option<(ActivePage, watch::Sender<bool>)>,
 }
 
 impl Entry {
@@ -128,6 +144,7 @@ impl Entry {
             fetched: Fetched::default(),
             fields: FieldsRead::default(),
             effects: 0,
+            active_page: None,
         }
     }
 }
@@ -344,6 +361,53 @@ impl Staging {
         let request = request.into();
         let key = AttemptKey::of(&request.id, lease_epoch);
         self.entries().insert(key, Entry::new(request));
+    }
+
+    /// Registers the active handler page for the attempt `(work_item, lease_epoch)`.
+    pub(crate) fn set_active_page(
+        &self,
+        work_item: &str,
+        lease_epoch: u64,
+        page_id: PageId,
+        tier: FetchTier,
+        label: String,
+        keeps_responses: bool,
+    ) {
+        let mut entries = self.entries();
+        if let Some(entry) = entries.get_mut(&AttemptKey::of(work_item, lease_epoch)) {
+            if let Some((_, prev)) = entry.active_page.take() {
+                let _ = prev.send(true);
+            }
+            let (tx, rx) = watch::channel(false);
+            entry.active_page = Some((
+                ActivePage {
+                    page_id,
+                    tier,
+                    label,
+                    keeps_responses,
+                    ended: rx,
+                },
+                tx,
+            ));
+        }
+    }
+
+    /// Clears the active handler page for `(work_item, lease_epoch)` and wakes
+    /// any waiting `crawl_request.kept_response` call.
+    pub(crate) fn clear_active_page(&self, work_item: &str, lease_epoch: u64) {
+        let mut entries = self.entries();
+        if let Some(entry) = entries.get_mut(&AttemptKey::of(work_item, lease_epoch))
+            && let Some((_, tx)) = entry.active_page.take()
+        {
+            let _ = tx.send(true);
+        }
+    }
+
+    /// Returns the active handler page of `(work_item, lease_epoch)`, if any.
+    pub(crate) fn active_page(&self, work_item: &str, lease_epoch: u64) -> Option<ActivePage> {
+        self.entries()
+            .get(&AttemptKey::of(work_item, lease_epoch))
+            .and_then(|entry| entry.active_page.as_ref().map(|(page, _)| page.clone()))
     }
 
     /// Discards what the attempt staged, as it ends without committing,

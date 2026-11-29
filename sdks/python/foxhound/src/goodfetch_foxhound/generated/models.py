@@ -52,6 +52,7 @@ from goodfetch_collie_client.generated.models import (
     Tags,
     UncertainEffect,
     UnreadField,
+    UrlMatcher,
     WeakenedSetting,
 )
 from goodfetch_collie_client.generated.open_values import Verdict
@@ -376,6 +377,70 @@ class CrawlRequestEnqueueLinksParams(BaseModel):
     """
     run_id: RunId
     """The crawl's Run."""
+
+
+class CrawlRequestKeptResponseParams(BaseModel):
+    """
+    What `crawl_request.kept_response` takes: the attempt and the URL matcher
+    to wait for among the responses kept for the request's navigation
+    (ADR 0110).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    crawl_request_id: str
+    """The ID of the crawl request whose attempt reads the response."""
+    lease_epoch: Annotated[int, Field(ge=0)]
+    """The attempt's lease epoch, as `crawl_request.handle` gave it."""
+    run_id: RunId
+    """The crawl's Run."""
+    timeout: Annotated[int | None, Field(ge=0)] = None
+    """
+    How long the wait may take, in milliseconds, at least 1: absent for
+    `timeout.wait`, `null` for none, though an enclosing timeout still
+    applies (ADR 0080).
+    """
+    url: UrlMatcher
+    """The URL matcher to wait for."""
+
+
+class CrawlRequestKeptResponses(BaseModel):
+    """
+    What `crawl_request.kept_responses` answers: the matching responses kept
+    so far for the attempt, in arrival order (ADR 0110).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    responses: list[PageResponse]
+    """The kept responses, in arrival order."""
+
+
+class CrawlRequestKeptResponsesParams(BaseModel):
+    """
+    What `crawl_request.kept_responses` takes: the attempt and an optional URL
+    matcher filtering the responses kept so far (ADR 0110).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    crawl_request_id: str
+    """The ID of the crawl request whose attempt lists the responses."""
+    lease_epoch: Annotated[int, Field(ge=0)]
+    """The attempt's lease epoch, as `crawl_request.handle` gave it."""
+    run_id: RunId
+    """The crawl's Run."""
+    url: UrlMatcher | None = None
+    """
+    Optional URL matcher; when absent, every kept response so far is
+    returned.
+    """
 
 
 class CrawlRequestLinksParams(BaseModel):
@@ -1914,6 +1979,16 @@ class ResponseUnavailableDetails(BaseModel):
     """
     status: Annotated[int | None, Field(ge=0, le=65535)] = None
     """The response's HTTP status; `null` for a request held unsent."""
+
+
+class ResponsesNotKeptDetails(BaseModel):
+    """What `responses_not_kept` details (ADR 0110)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    label: str
+    """The crawl request's Label."""
 
 
 class RetriedFailed(BaseModel):

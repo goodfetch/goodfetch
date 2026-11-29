@@ -32,6 +32,18 @@ FoxhoundMcpProfile: TypeAlias = Literal[
 """Foxhound's seven MCP and Framework adapter tool profiles (ADRs 0011, 0095)."""
 
 _FOXHOUND_ONLY_MCP_TOOLS: dict[str, McpToolSpec] = {
+    "crawl_request_kept_responses": McpToolSpec(
+        name="crawl_request_kept_responses",
+        operation="crawl_request.kept_responses",
+        description="Lists the kept responses of the crawl request's own page kept so far, optionally filtered by `url`, in arrival order and without waiting (ADRs 0110 and 0121). Each response's body is read with `response.body`, raising `body_unavailable` naming `fetch.kept_responses.max_size` when it passed the cap. On a Label that sets no `fetch.kept_responses.urls`, fails at once with `responses_not_kept`. On `http` or `browser_fetch`, escalates under `fetch.tier: auto` and fails with `browser_required` under a forced tier. Fails with `attempt_ended` once the attempt ends.",
+        operation_class="read",
+        read_only=True,
+        destructive=False,
+        idempotent=False,
+        open_world=False,
+        cancellable=True,
+        input_schema={"$defs": {"CrawlRequestKeptResponsesParams": {"additionalProperties": False, "description": "What `crawl_request.kept_responses` takes: the attempt and an optional URL\nmatcher filtering the responses kept so far (ADR 0110).", "properties": {"crawl_request_id": {"arrived_in": "0.1", "description": "The ID of the crawl request whose attempt lists the responses.", "type": "string"}, "lease_epoch": {"arrived_in": "0.1", "description": "The attempt's lease epoch, as `crawl_request.handle` gave it.", "format": "uint64", "minimum": 0, "type": "integer"}, "run_id": {"$ref": "#/$defs/RunId", "arrived_in": "0.1", "description": "The crawl's Run."}, "url": {"anyOf": [{"$ref": "#/$defs/UrlMatcher"}, {"type": "null"}], "arrived_in": "0.1", "description": "Optional URL matcher; when absent, every kept response so far is\nreturned."}}, "required": ["run_id", "crawl_request_id", "lease_epoch"], "type": "object"}, "RunId": {"description": "A Run ID (ADR 0036): lowercase letters, digits, `.`, `_` and `-`, starting and ending with a letter or a digit, never a name Windows reserves for a device.", "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$", "type": "string"}, "UrlMatcher": {"description": "A URL pattern the engine matches (ADR 0081): a glob as Playwright reads\none, or a regular expression in the `regex` crate's syntax. A predicate\nruns in the program, which routes every URL and falls back for the\nrequests it does not match.", "oneOf": [{"additionalProperties": False, "description": "A glob, such as `**/*.png`.", "properties": {"kind": {"const": "glob", "type": "string"}, "pattern": {"arrived_in": "0.1", "description": "The glob.", "type": "string"}}, "required": ["kind", "pattern"], "type": "object"}, {"additionalProperties": False, "description": "A regular expression, matched anywhere in the URL.", "properties": {"kind": {"const": "regex", "type": "string"}, "pattern": {"arrived_in": "0.1", "description": "The expression's source.", "type": "string"}}, "required": ["kind", "pattern"], "type": "object"}]}}, "additionalProperties": False, "description": "What `crawl_request.kept_responses` takes: the attempt and an optional URL\nmatcher filtering the responses kept so far (ADR 0110).", "properties": {"crawl_request_id": {"arrived_in": "0.1", "description": "The ID of the crawl request whose attempt lists the responses.", "type": "string"}, "lease_epoch": {"arrived_in": "0.1", "description": "The attempt's lease epoch, as `crawl_request.handle` gave it.", "format": "uint64", "minimum": 0, "type": "integer"}, "run_id": {"$ref": "#/$defs/RunId", "arrived_in": "0.1", "description": "The crawl's Run."}, "url": {"anyOf": [{"$ref": "#/$defs/UrlMatcher"}, {"type": "null"}], "arrived_in": "0.1", "description": "Optional URL matcher; when absent, every kept response so far is\nreturned."}}, "required": ["run_id", "crawl_request_id", "lease_epoch"], "type": "object"},
+    ),
     "crawl_start": McpToolSpec(
         name="crawl_start",
         operation="crawl.start",
@@ -429,6 +441,7 @@ FOXHOUND_MCP_PROFILES: dict[FoxhoundMcpProfile, tuple[str, ...]] = {
         "catalog_run_start",
         "certs_list",
         "config_explain",
+        "crawl_request_kept_responses",
         "crawl_start",
         "daemon_health",
         "daemon_status",

@@ -12,13 +12,14 @@
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::settings::Resolved;
-use goodfetch_fetch_tier::{FetchTiers, LabelSettings, RunTier, SetTier};
+use goodfetch_fetch_tier::{FetchTiers, KeptResponsesConfig, LabelSettings, RunTier, SetTier};
 use goodfetch_protocol::catalog::Setting;
-use goodfetch_protocol::foxhound::fetch::{FETCH_KEPT_RESPONSES_URLS, FETCH_TIER, FetchTier};
+use goodfetch_protocol::foxhound::fetch::{
+    FETCH_KEPT_RESPONSES_URLS, FETCH_TIER, FetchTier, KeptResponseUrl,
+};
 use goodfetch_protocol::foxhound::frontier::CRAWL_KEEP_URL_FRAGMENT;
 use goodfetch_protocol::settings::{
-    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SETTING_NOT_APPLICABLE,
-    SettingNotApplicableDetails, SettingsLayer,
+    SETTING_NOT_APPLICABLE, SettingNotApplicableDetails, SettingsLayer,
 };
 use serde_json::Value;
 
@@ -104,21 +105,15 @@ pub(crate) fn check(settings: &Resolved, labels: &LabelSettings) -> Result<(), C
             ));
         }
     }
-    if let Some(scope) = scopes.iter().find(|scope| scope.keeps_responses) {
-        return Err(CallError::new(
-            &CAPABILITY_UNAVAILABLE,
-            format!(
-                "This engine does not keep a crawl request's responses for its handler yet, which `{}` asks for in {}: leave it empty.",
-                FETCH_KEPT_RESPONSES_URLS.name,
-                named(scope)
-            ),
-            &CapabilityUnavailableDetails {
-                key: FETCH_KEPT_RESPONSES_URLS.name.to_owned(),
-                layer: scope.layer,
-                kind: "kept_responses".to_owned(),
-                fix: format!("`{}: []`", FETCH_KEPT_RESPONSES_URLS.name),
-            },
-        ));
+    if let Some(effective) = settings.effective(&FETCH_KEPT_RESPONSES_URLS)
+        && let Some(items) = effective.value.as_array()
+        && !items.is_empty()
+    {
+        let patterns: Vec<KeptResponseUrl> = items
+            .iter()
+            .filter_map(|item| serde_json::from_value(item.clone()).ok())
+            .collect();
+        let _ = KeptResponsesConfig::compile(&patterns, 0)?;
     }
     Ok(())
 }

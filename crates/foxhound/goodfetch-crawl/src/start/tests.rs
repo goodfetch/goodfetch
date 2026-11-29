@@ -1722,12 +1722,6 @@ fn a_crawl_setting_a_fetch_key_it_cannot_apply_is_refused_before_it_begins(
     json!({}),
     json!(["setting_not_applicable", "crawl.keep_url_fragment", null])
 )]
-/// Covers: setting:fetch.kept_responses.urls, error:capability_unavailable
-#[case::responses_kept_on_the_browser(
-    json!({}),
-    json!({ "api": { "settings": { "fetch": { "tier": "browser", "kept_responses": { "urls": ["**/api/*"] } } } } }),
-    json!(["capability_unavailable", "fetch.kept_responses.urls", "kept_responses"])
-)]
 fn a_label_whose_settings_can_never_be_served_is_refused_at_the_runs_start(
     #[case] settings: Value,
     #[case] labels: Value,
@@ -1735,6 +1729,51 @@ fn a_label_whose_settings_can_never_be_served_is_refused_at_the_runs_start(
 ) {
     a_crawl_forcing_a_fetch_tier_not_built_is_refused_with_capability_unavailable(
         settings, labels, expected,
+    );
+}
+
+/// `fetch.kept_responses.urls` accepts globs and regex matchers alongside
+/// `fetch.kept_responses.max_size` on the browser tier, and rejects an
+/// unsupported regex at `crawl.start` with `pattern_unsupported` (ADR 0110).
+///
+/// Covers: story:5-141, setting:fetch.kept_responses.urls, setting:fetch.kept_responses.max_size
+#[test]
+fn a_label_keeping_responses_on_the_browser_starts_and_rejects_unsupported_patterns() {
+    let env = TestEnv::new();
+    let engine = engine();
+    let (refused, _) = crawl_on(
+        &engine,
+        || dependencies(&env, RunStateOptions::default()),
+        async |client| {
+            client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "seeds": [{ "url": "https://shop.test/", "label": "api" }],
+                        "labels": {
+                            "api": {
+                                "settings": {
+                                    "fetch": {
+                                        "tier": "browser",
+                                        "kept_responses": {
+                                            "urls": [{ "kind": "regex", "pattern": "a(?=b)" }],
+                                            "max_size": 1024
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }),
+                    &mut |_| Reply::Silent,
+                )
+                .await
+        },
+    );
+    let error = refused["error"].clone();
+    assert_eq!(
+        error["data"]["code"],
+        json!("pattern_unsupported"),
+        "{refused}"
     );
 }
 

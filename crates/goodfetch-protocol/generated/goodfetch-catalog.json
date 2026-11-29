@@ -4244,6 +4244,118 @@
       },
       "type": "object"
     },
+    "CrawlRequestKeptResponseParams": {
+      "additionalProperties": false,
+      "description": "What `crawl_request.kept_response` takes: the attempt and the URL matcher\nto wait for among the responses kept for the request's navigation\n(ADR 0110).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "crawl_request_id": {
+          "arrived_in": "0.1",
+          "description": "The ID of the crawl request whose attempt reads the response.",
+          "type": "string"
+        },
+        "lease_epoch": {
+          "arrived_in": "0.1",
+          "description": "The attempt's lease epoch, as `crawl_request.handle` gave it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The crawl's Run."
+        },
+        "timeout": {
+          "arrived_in": "0.1",
+          "description": "How long the wait may take, in milliseconds, at least 1: absent for\n`timeout.wait`, `null` for none, though an enclosing timeout still\napplies (ADR 0080).",
+          "format": "uint64",
+          "minimum": 0,
+          "setting": "timeout.wait",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "url": {
+          "$ref": "#/$defs/UrlMatcher",
+          "arrived_in": "0.1",
+          "description": "The URL matcher to wait for."
+        }
+      },
+      "required": [
+        "run_id",
+        "crawl_request_id",
+        "lease_epoch",
+        "url"
+      ],
+      "type": "object"
+    },
+    "CrawlRequestKeptResponses": {
+      "description": "What `crawl_request.kept_responses` answers: the matching responses kept\nso far for the attempt, in arrival order (ADR 0110).",
+      "properties": {
+        "responses": {
+          "arrived_in": "0.1",
+          "description": "The kept responses, in arrival order.",
+          "items": {
+            "$ref": "#/$defs/PageResponse"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "responses"
+      ],
+      "type": "object"
+    },
+    "CrawlRequestKeptResponsesParams": {
+      "additionalProperties": false,
+      "description": "What `crawl_request.kept_responses` takes: the attempt and an optional URL\nmatcher filtering the responses kept so far (ADR 0110).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "crawl_request_id": {
+          "arrived_in": "0.1",
+          "description": "The ID of the crawl request whose attempt lists the responses.",
+          "type": "string"
+        },
+        "lease_epoch": {
+          "arrived_in": "0.1",
+          "description": "The attempt's lease epoch, as `crawl_request.handle` gave it.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The crawl's Run."
+        },
+        "url": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UrlMatcher"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Optional URL matcher; when absent, every kept response so far is\nreturned."
+        }
+      },
+      "required": [
+        "run_id",
+        "crawl_request_id",
+        "lease_epoch"
+      ],
+      "type": "object"
+    },
     "CrawlRequestLinks": {
       "description": "What `crawl_request.links` answers: each element its locator matched,\nin document order.",
       "properties": {
@@ -21581,6 +21693,26 @@
       },
       "type": "object"
     },
+    "ResponsesNotKeptDetails": {
+      "description": "What `responses_not_kept` details (ADR 0110).",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What fixes it, naming `fetch.kept_responses.urls`.",
+          "type": "string"
+        },
+        "label": {
+          "arrived_in": "0.1",
+          "description": "The crawl request's Label.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "fix"
+      ],
+      "type": "object"
+    },
     "Resync": {
       "description": "What `events.resync` gives: the current state, from which the stream\ncontinues.",
       "properties": {
@@ -33149,6 +33281,19 @@
       },
       {
         "arrived_in": "0.1",
+        "description": "The handler called `keptResponse` or `keptResponses` on a crawl request whose Label keeps no responses (`fetch.kept_responses.urls` is empty). Set `fetch.kept_responses.urls` on the Label or the Run.",
+        "details": {
+          "$ref": "#/$defs/ResponsesNotKeptDetails"
+        },
+        "exit_code": null,
+        "group": "program",
+        "json_rpc_class": -32001,
+        "name": "responses_not_kept",
+        "product": "foxhound",
+        "retryable": false
+      },
+      {
+        "arrived_in": "0.1",
         "description": "The handler asked for its attempt to run again, with `ctx.retry(message)`, whose message this is; the attempt committed nothing, and its request is retried under `crawl.retry.max`. When the retries run out, the request ends `failed` with this error.",
         "exit_code": null,
         "group": "page",
@@ -35553,6 +35698,44 @@
         "reach": "sdk_only",
         "result": {
           "$ref": "#/$defs/EnqueuedLinksByClickingElements"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": true,
+        "class": "read",
+        "deprecated": null,
+        "description": "Returns the first kept response of the crawl request's own page whose URL matches `url`, in arrival order, waiting under `timeout.wait` for one to arrive from the start of the request's navigation (redirects and service workers included) until its attempt ends (ADRs 0110 and 0121). The response's body is read with `response.body`, raising `body_unavailable` naming `fetch.kept_responses.max_size` when it passed the cap. On a Label that sets no `fetch.kept_responses.urls`, fails at once with `responses_not_kept`. On `http` or `browser_fetch`, escalates under `fetch.tier: auto` and fails with `browser_required` under a forced tier. Past `timeout`, raises `deadline_exceeded` naming `timeout.wait` and the matcher, with a fix naming `fetch.kept_responses.urls`. Fails with `attempt_ended` once the attempt ends.",
+        "events": [],
+        "kind": "waiter",
+        "name": "crawl_request.kept_response",
+        "params": {
+          "$ref": "#/$defs/CrawlRequestKeptResponseParams"
+        },
+        "product": "foxhound",
+        "reach": "all_surfaces",
+        "result": {
+          "$ref": "#/$defs/PageResponse"
+        },
+        "stability": "experimental"
+      },
+      {
+        "arrived_in": "0.1",
+        "cancellable": true,
+        "class": "read",
+        "deprecated": null,
+        "description": "Lists the kept responses of the crawl request's own page kept so far, optionally filtered by `url`, in arrival order and without waiting (ADRs 0110 and 0121). Each response's body is read with `response.body`, raising `body_unavailable` naming `fetch.kept_responses.max_size` when it passed the cap. On a Label that sets no `fetch.kept_responses.urls`, fails at once with `responses_not_kept`. On `http` or `browser_fetch`, escalates under `fetch.tier: auto` and fails with `browser_required` under a forced tier. Fails with `attempt_ended` once the attempt ends.",
+        "events": [],
+        "kind": "round_trip",
+        "name": "crawl_request.kept_responses",
+        "params": {
+          "$ref": "#/$defs/CrawlRequestKeptResponsesParams"
+        },
+        "product": "foxhound",
+        "reach": "all_surfaces",
+        "result": {
+          "$ref": "#/$defs/CrawlRequestKeptResponses"
         },
         "stability": "experimental"
       },
@@ -43544,9 +43727,34 @@
         "arrived_in": "0.1",
         "authority": "every",
         "clearable": false,
+        "default": 16777216,
+        "deprecated": null,
+        "description": "The most bytes of kept response bodies one crawl attempt holds for its handler's `keptResponse` and `keptResponses`, 16 MiB (16777216) by default; set for the Run or for one of its Labels, whose own value wins for its requests. A matching response past it is still kept and listed, but reading its body raises `body_unavailable` naming this setting, and the Run trace records it.",
+        "fixed_for_run": false,
+        "name": "fetch.kept_responses.max_size",
+        "product": "foxhound",
+        "products": [
+          "foxhound"
+        ],
+        "scopes": [
+          "connection",
+          "run",
+          "label"
+        ],
+        "value": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "every",
+        "clearable": false,
         "default": [],
         "deprecated": null,
-        "description": "URL patterns, each a glob or a regular expression matched in the engine, naming the responses of a crawl request's own navigation kept for its handler's `keptResponse` and `keptResponses`, set for the Run or for one of its Labels, whose own list wins for its requests. None by default: nothing is kept. Only a tier that runs the page's scripts, or `discovered_api`, can keep them: forcing `http` or `browser_fetch` where a list is set fails the crawl's start with `setting_not_applicable`; any other list set is refused at the start with `capability_unavailable` until the engine keeps responses.",
+        "description": "URL patterns, each a glob or a regular expression matched in the engine, naming the responses of a crawl request's own navigation kept for its handler's `keptResponse` and `keptResponses`, set for the Run or for one of its Labels, whose own list wins for its requests. None by default: nothing is kept. Only a tier that runs the page's scripts, or `discovered_api`, can keep them: forcing `http` or `browser_fetch` where a list is set fails the crawl's start with `setting_not_applicable`.",
         "fixed_for_run": false,
         "name": "fetch.kept_responses.urls",
         "product": "foxhound",
@@ -43560,7 +43768,58 @@
         ],
         "value": {
           "items": {
-            "type": "string"
+            "anyOf": [
+              {
+                "description": "A glob, read as Playwright reads one.",
+                "type": "string"
+              },
+              {
+                "description": "An explicit glob or `regex`-crate expression.",
+                "oneOf": [
+                  {
+                    "additionalProperties": false,
+                    "description": "A glob, such as `**/*.png`.",
+                    "properties": {
+                      "kind": {
+                        "const": "glob",
+                        "type": "string"
+                      },
+                      "pattern": {
+                        "arrived_in": "0.1",
+                        "description": "The glob.",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "pattern"
+                    ],
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "description": "A regular expression, matched anywhere in the URL.",
+                    "properties": {
+                      "kind": {
+                        "const": "regex",
+                        "type": "string"
+                      },
+                      "pattern": {
+                        "arrived_in": "0.1",
+                        "description": "The expression's source.",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "kind",
+                      "pattern"
+                    ],
+                    "type": "object"
+                  }
+                ]
+              }
+            ],
+            "description": "One entry of `fetch.kept_responses.urls` (ADR 0110): a glob string such as\n`**/api/**`, or an explicit [`UrlMatcher`] (glob or `regex`-crate\nexpression)."
           },
           "type": "array"
         },

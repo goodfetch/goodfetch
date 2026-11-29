@@ -543,7 +543,8 @@ max = 4
 max_delay = 30000
 
 [settings.fetch.kept_responses]
-urls = ["example"]
+urls = ["**/api/**"]
+max_size = 4
 
 [settings.frontier]
 learning = true

@@ -1676,8 +1676,13 @@ pub(crate) struct PageDriver {
 pub(crate) struct RequestValue(Arc<watch::Sender<Arc<PageValue>>>);
 
 impl RequestValue {
-    fn new(value: PageValue) -> Self {
+    pub(crate) fn new(value: PageValue) -> Self {
         Self(Arc::new(watch::Sender::new(Arc::new(value))))
+    }
+
+    /// Replaces the carried value with `value`.
+    pub(crate) fn replace(&self, value: PageValue) {
+        self.0.send_replace(Arc::new(value));
     }
 
     /// The value now.
@@ -1926,12 +1931,6 @@ impl PageDriver {
     /// What the page carries for Foxhound for the request it serves now.
     pub(crate) fn value(&self) -> Arc<PageValue> {
         self.value.now()
-    }
-
-    /// Its value, which a page that follows it carries
-    /// ([`Self::carrying`]).
-    pub(crate) fn carried(&self) -> RequestValue {
-        self.value.clone()
     }
 
     /// Replaces its value with `value`, its next request's, as its request

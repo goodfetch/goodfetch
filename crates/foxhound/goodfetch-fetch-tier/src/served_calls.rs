@@ -33,6 +33,9 @@
 //! `response_not_document` instead, and never escalates.
 
 use goodfetch_protocol::catalog::Operation;
+use goodfetch_protocol::foxhound::crawl::{
+    CRAWL_REQUEST_KEPT_RESPONSE, CRAWL_REQUEST_KEPT_RESPONSES,
+};
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::frontier::CRAWL_REQUEST_ENQUEUE_LINKS_BY_CLICKING_ELEMENTS;
 use goodfetch_protocol::page::borrow::RUN_BORROW;
@@ -76,7 +79,7 @@ use goodfetch_protocol::page::{
 };
 
 /// The row of each call the catalog's page entries hold.
-const ROWS: [(&Operation, Row); 73] = [
+const ROWS: [(&Operation, Row); 75] = [
     (&PAGE_FORMATS, Row::Read),
     (&PAGE_READ, Row::Read),
     (&LOCATOR_WAIT_FOR, Row::StateWait),
@@ -86,6 +89,8 @@ const ROWS: [(&Operation, Row); 73] = [
     (&PAGE_WAIT_FOR_REQUEST, Row::NetworkWait),
     (&PAGE_WAIT_FOR_RESPONSE, Row::NetworkWait),
     (&PAGE_WAIT_FOR_REQUEST_FINISHED, Row::NetworkWait),
+    (&CRAWL_REQUEST_KEPT_RESPONSE, Row::NetworkWait),
+    (&CRAWL_REQUEST_KEPT_RESPONSES, Row::NetworkWait),
     (&PAGE_ON, Row::NetworkWait),
     (&SESSION_ON, Row::NetworkWait),
     (&PAGE_ROUTE, Row::NetworkWait),

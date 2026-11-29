@@ -308,29 +308,41 @@ pub(super) fn on_browser(
     operation: &'static str,
     params: ReadParams<'_>,
 ) -> Option<Served> {
-    let held = lock(&tiers.served.pages)
-        .browser
-        .get(page_id)
-        .and_then(|read| read.not_document.clone())?;
-    if Row::of(operation).is_some_and(Row::reads_document) {
-        return Some(ready(Err(not_document(&held.content_type, operation))));
+    let (held, kept) = {
+        let pages = lock(&tiers.served.pages);
+        let read = pages.browser.get(page_id)?;
+        (read.not_document.clone(), read.kept_responses.clone())
+    };
+    if let Some(held) = held {
+        if Row::of(operation).is_some_and(Row::reads_document) {
+            return Some(ready(Err(not_document(&held.content_type, operation))));
+        }
+        if operation == RESPONSE_BODY.name
+            && let Some(asked) = read::<ResponseBodyParams>(params)
+            && asked.request_id == held.request_id
+        {
+            return Some(Box::pin(async move {
+                let stored = held
+                    .run
+                    .files
+                    .store_body(held.body.clone())
+                    .await
+                    .map_err(|error| failed(&held.request_id, &error))?;
+                Ok(encoded(&stored))
+            }));
+        }
     }
-    if operation != RESPONSE_BODY.name {
-        return None;
+    if operation == RESPONSE_BODY.name
+        && let Some((kept, run)) = kept
+        && let Some(asked) = read::<ResponseBodyParams>(params)
+        && let Some(body) = kept.body(&asked.request_id, &run)
+    {
+        return Some(Box::pin(async move {
+            let stored = body.await?;
+            Ok(encoded(&stored))
+        }));
     }
-    let asked: &ResponseBodyParams = read(params)?;
-    if asked.request_id != held.request_id {
-        return None;
-    }
-    Some(Box::pin(async move {
-        let stored = held
-            .run
-            .files
-            .store_body(held.body.clone())
-            .await
-            .map_err(|error| failed(&held.request_id, &error))?;
-        Ok(encoded(&stored))
-    }))
+    None
 }
 
 /// `response_not_document` for the call `operation` on a page whose

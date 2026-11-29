@@ -543,7 +543,8 @@ max = 4
 max_delay = 30000
 
 [settings.fetch.kept_responses]
-urls = ["example"]
+urls = ["**/api/**"]
+max_size = 4
 
 [settings.frontier]
 learning = true
@@ -1148,7 +1149,8 @@ max = 4
 max_delay = 30000
 
 [lock.fetch.kept_responses]
-urls = ["example"]
+urls = ["**/api/**"]
+max_size = 4
 
 [lock.frontier]
 learning = true
@@ -1415,6 +1417,9 @@ max = 4
 
 [cap.fetch.refresh]
 max_delay = 30000
+
+[cap.fetch.kept_responses]
+max_size = 4
 
 [cap.export.json]
 indent = 4

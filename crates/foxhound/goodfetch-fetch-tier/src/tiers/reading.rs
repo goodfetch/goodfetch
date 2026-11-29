@@ -47,6 +47,9 @@ pub(super) struct BrowserRead {
     /// The URL of the last main-frame document it reached, its own or a
     /// later one a script or the handler navigated to.
     pub(super) ended_at: Option<String>,
+    /// Kept responses collected for this browser page's attempt, so
+    /// `response.body` serves them (ADRs 0110 and 0121).
+    pub(super) kept_responses: Option<(crate::kept_responses::KeptResponses, Arc<BrowserRun>)>,
 }
 
 /// A response a browser page holds instead of a document.
@@ -108,6 +111,9 @@ impl DocumentReader for BrowserReader {
             (None, Some(body)) => typed(None, body, &path),
         };
         if document.own {
+            if let Some(kept) = &self.hand_over.kept_responses {
+                kept.exclude_own_document(document.request_id);
+            }
             let accepts = Accepts {
                 types: self.hand_over.content_types.clone(),
                 handled: self.handled.clone(),

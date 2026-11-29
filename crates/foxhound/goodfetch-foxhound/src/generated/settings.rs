@@ -1196,10 +1196,24 @@ pub mod fetch {
     /// The `fetch.kept_responses.*` settings.
     pub mod kept_responses {
 
-        /// URL patterns, each a glob or a regular expression matched in the engine, naming the responses of a crawl request's own navigation kept for its handler's `keptResponse` and `keptResponses`, set for the Run or for one of its Labels, whose own list wins for its requests. None by default: nothing is kept. Only a tier that runs the page's scripts, or `discovered_api`, can keep them: forcing `http` or `browser_fetch` where a list is set fails the crawl's start with `setting_not_applicable`; any other list set is refused at the start with `capability_unavailable` until the engine keeps responses.
+        /// The most bytes of kept response bodies one crawl attempt holds for its handler's `keptResponse` and `keptResponses`, 16 MiB (16777216) by default; set for the Run or for one of its Labels, whose own value wins for its requests. A matching response past it is still kept and listed, but reading its body raises `body_unavailable` naming this setting, and the Run trace records it.
+        ///
+        /// `fetch.kept_responses.max_size`.
+        pub const MAX_SIZE: crate::settings::Setting<u64> = crate::settings::Setting::new(
+            "fetch.kept_responses.max_size",
+            &[
+                ::goodfetch_protocol::catalog::SettingScope::Connection,
+                ::goodfetch_protocol::catalog::SettingScope::Run,
+                ::goodfetch_protocol::catalog::SettingScope::Label,
+            ],
+        );
+
+        /// URL patterns, each a glob or a regular expression matched in the engine, naming the responses of a crawl request's own navigation kept for its handler's `keptResponse` and `keptResponses`, set for the Run or for one of its Labels, whose own list wins for its requests. None by default: nothing is kept. Only a tier that runs the page's scripts, or `discovered_api`, can keep them: forcing `http` or `browser_fetch` where a list is set fails the crawl's start with `setting_not_applicable`.
         ///
         /// `fetch.kept_responses.urls`.
-        pub const URLS: crate::settings::Setting<Vec<String>> = crate::settings::Setting::new(
+        pub const URLS: crate::settings::Setting<
+            Vec<::goodfetch_protocol::foxhound::fetch::KeptResponseUrl>,
+        > = crate::settings::Setting::new(
             "fetch.kept_responses.urls",
             &[
                 ::goodfetch_protocol::catalog::SettingScope::Connection,

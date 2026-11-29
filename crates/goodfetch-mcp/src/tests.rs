@@ -1388,6 +1388,81 @@ fn effect_open_and_close_never_appear_on_any_mcp_profile() {
     }
 }
 
+/// Cookies and page Web Storage operations are SDK-only (ADR 0092; issue 1317)
+/// and must never appear on any MCP profile (including Code mode), and
+/// `is_mcp_eligible` refuses them even if marked `Reach::AllSurfaces`.
+/// Covers: story:11-100
+#[test]
+fn cookies_and_storage_never_appear_on_any_mcp_profile_or_code_mode() {
+    use goodfetch_protocol::catalog::{Operation, OperationClass, OperationKind, Reach, Stability};
+    use goodfetch_protocol::mcp_projection::is_mcp_eligible;
+    use goodfetch_protocol::page::storage::{
+        PAGE_LOCAL_STORAGE, PAGE_SESSION_STORAGE, SESSION_ADD_COOKIES, SESSION_CLEAR_COOKIES,
+        SESSION_COOKIES,
+    };
+
+    const SDK_STORAGE_OPS: [&str; 5] = [
+        "session.cookies",
+        "session.add_cookies",
+        "session.clear_cookies",
+        "page.local_storage",
+        "page.session_storage",
+    ];
+
+    for op in [
+        &SESSION_COOKIES,
+        &SESSION_ADD_COOKIES,
+        &SESSION_CLEAR_COOKIES,
+        &PAGE_LOCAL_STORAGE,
+        &PAGE_SESSION_STORAGE,
+    ] {
+        assert!(
+            !is_mcp_eligible(op),
+            "`{}` must not be MCP-eligible",
+            op.name
+        );
+        let synthetic = Operation {
+            name: op.name,
+            description: op.description,
+            class: OperationClass::Read,
+            kind: OperationKind::RoundTrip,
+            reach: Reach::AllSurfaces,
+            params: op.params,
+            result: op.result,
+            events: &[],
+            cancellable: false,
+            input: None,
+            bound: None,
+            stability: Stability::Experimental,
+            deprecated: None,
+            arrived_in: op.arrived_in,
+        };
+        assert!(
+            !is_mcp_eligible(&synthetic),
+            "SDK_ONLY / KEPT_OFF_OPERATIONS guard must refuse `{}` even if marked AllSurfaces",
+            op.name
+        );
+    }
+
+    for product in [Product::Collie, Product::Foxhound] {
+        for profile_name in ProfileName::ALL {
+            let resolved = ResolvedProfile::for_product(product, profile_name);
+            for tool in resolved.list_tools() {
+                let projected = resolved
+                    .get(tool.name.as_ref())
+                    .expect("listed tool exists");
+                assert!(
+                    !SDK_STORAGE_OPS.contains(&projected.operation),
+                    "`{}` leaked into {:?} `{}` MCP profile",
+                    projected.operation,
+                    product,
+                    profile_name.as_str()
+                );
+            }
+        }
+    }
+}
+
 /// Covers: story:11-225, story:11-230, story:11-235
 #[test]
 fn no_kept_off_or_foxhound_operation_appears_and_classes_match_catalog() {

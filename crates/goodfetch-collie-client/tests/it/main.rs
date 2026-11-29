@@ -18,6 +18,7 @@ mod closing;
 mod compile_fail;
 mod complete_error_details;
 mod connection;
+mod cookies_and_storage;
 #[cfg(unix)]
 mod daemon;
 mod effects;

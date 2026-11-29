@@ -26,7 +26,7 @@
 
 [suite]
 name = "clients"
-version = "76"
+version = "77"
 
 [[capability]]
 name = "lifecycle"
@@ -300,6 +300,30 @@ covers = [
   "operation:identity.export",
   "error:session_not_savable",
   "error:human_pause_declined",
+]
+surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
+modes = { sdk-rust = ["daemon"] }
+
+# Cookies and page storage in the SDKs only (ADRs 0011, 0092 and 0099; issue
+# 1317): `session.cookies(urls?)`, `addCookies`, `clearCookies(filter?)`,
+# `page.localStorage` and `page.sessionStorage` (`items`, `get_item`,
+# `set_item`, `remove_item`, `clear`) are generated with the catalog's SDK-only
+# marker and never appear on the CLI, MCP profiles, skills, adapters or Code
+# mode; a session cookie's `expires` is null (never `-1`) while a persistent
+# one is the language's point in time; access outside a bound source's
+# `domains` fails with `domain_not_allowed`. Played by the Scripted engine:
+# attached and daemon in TypeScript and Python (asyncio, Trio and the sync
+# API), and as the Daemon Rust's client crate reaches.
+[[capability.case]]
+id = "cookies-and-page-storage-sdk-only"
+covers = [
+  "story:11-100",
+  "operation:session.cookies",
+  "operation:session.add_cookies",
+  "operation:session.clear_cookies",
+  "operation:page.local_storage",
+  "operation:page.session_storage",
+  "error:domain_not_allowed",
 ]
 surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
 modes = { sdk-rust = ["daemon"] }

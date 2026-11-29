@@ -468,7 +468,15 @@ impl Pages {
                 until: None,
                 timeout: None,
             };
-            match Box::pin(self.pause(pause_params, context.clone())).await {
+            match Box::pin(self.pause_with_origin(
+                pause_params,
+                context.form(),
+                goodfetch_protocol::run::PauseOrigin::Engine {
+                    step: goodfetch_protocol::run::EngineStep::LoginRecovery,
+                },
+            ))
+            .await
+            {
                 Ok(_) => {
                     match self
                         .rejudge_after_recovery(

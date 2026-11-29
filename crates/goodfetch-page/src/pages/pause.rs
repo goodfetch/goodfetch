@@ -35,7 +35,8 @@ use goodfetch_protocol::page::pause::{
 use goodfetch_protocol::page::waits::{ElementState, LoadState};
 use goodfetch_protocol::page::{PageId, SessionId};
 use goodfetch_protocol::run::{HumanPause, PauseOrigin};
-use goodfetch_protocol::settings::TIMEOUT_HUMAN_PAUSE;
+use goodfetch_protocol::schedule::{SCHEDULE_PAUSE_TIMEOUT, SchedulePauseTimeout};
+use goodfetch_protocol::settings::{SettingsLayer, TIMEOUT_HUMAN_PAUSE};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -167,6 +168,7 @@ impl CompiledUntil {
                         limit: page.action_timeout.0.clone(),
                         duration: Duration::from_millis(50),
                         spent: Duration::ZERO,
+                        progress: None,
                     }),
                     form,
                     owner: &page.owner,
@@ -285,15 +287,19 @@ impl Pages {
         params: PagePauseParams,
         context: CallContext,
     ) -> Result<HumanPauseResult, CallError> {
-        self.pause_with_form(params, context.form()).await
+        self.pause_with_origin(params, context.form(), PauseOrigin::Program)
+            .await
     }
 
-    /// Waits for a person on `params.page_id` using the caller's [`Form`],
-    /// shared by `page.pause` and `code_source` fallback pauses (#734).
-    pub(super) async fn pause_with_form(
+    /// Waits for a person on `params.page_id` using the caller's [`Form`] and
+    /// explicit [`PauseOrigin`], shared by `page.pause`, `code_source` fallback
+    /// pauses (#734), `consent.on_wall: ask` (#2380), and recovery ladder Step 5
+    /// (#747).
+    pub(super) async fn pause_with_origin(
         &self,
         params: PagePauseParams,
         form: Form,
+        raised_by: PauseOrigin,
     ) -> Result<HumanPauseResult, CallError> {
         let compiled_until = params.until.map(CompiledUntil::compile).transpose()?;
         let page = self.sessions.page(&params.page_id).await?;
@@ -337,6 +343,7 @@ impl Pages {
                 compiled_until.as_ref(),
                 deadline.as_ref(),
                 form,
+                raised_by,
             )),
         ))
         .await;
@@ -574,6 +581,7 @@ async fn wait_for_resolution(
     compiled_until: Option<&CompiledUntil>,
     deadline: Option<&Deadline>,
     form: Form,
+    raised_by: PauseOrigin,
 ) -> Result<PauseOutcome, CallError> {
     let _pool_hold = page.hold(PageHold::Held);
     let _lease_hold = page.lease().map(|lease| lease.pause_wait());
@@ -585,7 +593,7 @@ async fn wait_for_resolution(
         page: page_id.0.clone(),
         reason,
         until: until_for_progress,
-        raised_by: PauseOrigin::Program,
+        raised_by,
         since,
         deadline: deadline_at,
     });
@@ -668,8 +676,9 @@ async fn wait_for_resolution(
     }
 }
 
-/// Resolves the deadline for `page.pause` from the call's `timeout` argument
-/// or the Run's `timeout.human_pause` setting (ADR 0080 and 0092).
+/// Resolves the deadline for `page.pause` from the call's `timeout` argument,
+/// the Run's `timeout.human_pause` setting, and (when configured for a
+/// scheduled run) `schedule.pause_timeout` (ADRs 0036, 0080 and 0092).
 #[expect(
     clippy::option_option,
     reason = "three states (ADR 0080): absent for `timeout.human_pause`, `null` for none, a value"
@@ -678,28 +687,50 @@ fn pause_deadline(
     page: &OpenPage,
     timeout: Option<Option<u64>>,
 ) -> Result<Option<Deadline>, CallError> {
-    match timeout {
-        Some(None) => Ok(None),
-        Some(Some(ms)) => Deadline::argument(&TIMEOUT_HUMAN_PAUSE, ms).map(Some),
-        None => {
-            let resolved = page
-                .run
-                .identity
-                .settings()
-                .map(goodfetch_engine::settings::RunSettings::resolved);
-            let Some(resolved) = resolved else {
-                return Ok(Some(Deadline::declared(&TIMEOUT_HUMAN_PAUSE)));
-            };
-            // `timeout.human_pause` is clearable: `null` means wait without limit.
-            if let Some(effective) = resolved.effective(&TIMEOUT_HUMAN_PAUSE) {
-                if effective.value.is_null() {
-                    return Ok(None);
-                }
-                return Ok(Deadline::of(resolved, &TIMEOUT_HUMAN_PAUSE));
-            }
-            Ok(Some(Deadline::declared(&TIMEOUT_HUMAN_PAUSE)))
+    /// Fallback cap for `schedule.pause_timeout: "next_occurrence"` when the
+    /// Schedule does not supply a closer due timestamp (24 hours, ADR 0036).
+    const AFTER_RUN_PAUSE_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1_000;
+
+    let resolved = page
+        .run
+        .identity
+        .settings()
+        .map(goodfetch_engine::settings::RunSettings::resolved);
+    let base = match timeout {
+        Some(None) => None,
+        Some(Some(ms)) => Some(Deadline::argument(&TIMEOUT_HUMAN_PAUSE, ms)?),
+        None => match resolved {
+            None => Some(Deadline::declared(&TIMEOUT_HUMAN_PAUSE)),
+            Some(resolved) => match resolved.effective(&TIMEOUT_HUMAN_PAUSE) {
+                // `timeout.human_pause` is clearable: `null` means wait without limit.
+                Some(effective) if effective.value.is_null() => None,
+                Some(_) => Deadline::of(resolved, &TIMEOUT_HUMAN_PAUSE),
+                None => Some(Deadline::declared(&TIMEOUT_HUMAN_PAUSE)),
+            },
+        },
+    };
+    let schedule_cap = resolved.and_then(|resolved| {
+        let effective = resolved.effective(&SCHEDULE_PAUSE_TIMEOUT)?;
+        if effective.layer == SettingsLayer::Default || effective.value.is_null() {
+            return None;
         }
-    }
+        let parsed = SchedulePauseTimeout::read(&effective.value).ok()?;
+        let millis = match parsed {
+            SchedulePauseTimeout::Duration(ms) => ms.get(),
+            SchedulePauseTimeout::NextOccurrence => AFTER_RUN_PAUSE_TIMEOUT_MS,
+        };
+        Some(Deadline::given(
+            &SCHEDULE_PAUSE_TIMEOUT,
+            millis,
+            effective.layer,
+        ))
+    });
+    Ok(match (base, schedule_cap) {
+        (Some(a), Some(b)) => Some(if b.duration() < a.duration() { b } else { a }),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    })
 }
 
 fn declined(person: Option<String>, note: Option<String>) -> CallError {

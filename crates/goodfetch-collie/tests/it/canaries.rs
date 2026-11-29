@@ -852,14 +852,21 @@ fn a_one_time_code_from_a_code_source_is_in_no_output() {
         engine.ask(
             4,
             "locator.fill",
-            &json!({
-                "locator": { "page_id": page, "selector": "#otp" },
-                "value": "",
-                "secret": "otp",
-            }),
+            &json!({ "locator": { "page_id": page, "selector": "#otp" }, "value": "", "secret": "otp" }),
         ),
-        engine.ask(5, "run.finish", &json!({ "run_id": "one-time-code" })),
+        engine.ask(
+            5,
+            "locator.input_value",
+            &json!({ "locator": { "page_id": page, "selector": "#otp" } }),
+        ),
+        engine.ask(6, "run.finish", &json!({ "run_id": "one-time-code" })),
     ];
+    assert_eq!(
+        replies[2]["result"]["value"],
+        json!("%otp%"),
+        "{:?}",
+        replies[2]
+    );
     let (rest, _) = engine.finish();
     replies.extend(rest);
     done.store(true, std::sync::atomic::Ordering::Relaxed);

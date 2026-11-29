@@ -258,12 +258,7 @@ impl CodeSourceKind {
                 }
                 Ok(())
             }
-            Self::Webhook { path, .. } => {
-                if !path.starts_with('/') {
-                    return Err("`webhook.path` must start with `/`".to_owned());
-                }
-                Ok(())
-            }
+            Self::Webhook { path, listen } => check_webhook(path, listen.as_deref()),
             Self::Endpoint { url, headers } => {
                 check_http_url("endpoint.url", url)?;
                 for (name, value) in headers {
@@ -308,6 +303,45 @@ fn check_http_url(field: &str, url: &str) -> Result<(), String> {
     } else {
         Err(format!("`{field}` must be an `http://` or `https://` URL"))
     }
+}
+
+fn check_webhook(path: &str, listen: Option<&str>) -> Result<(), String> {
+    if !path.starts_with('/') {
+        return Err("`webhook.path` must start with `/`".to_owned());
+    }
+    if path.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return Err("`webhook.path` must not contain whitespace or control characters".to_owned());
+    }
+    if matches!(path, "/v1/rpc" | "/v1/events") {
+        return Err(format!(
+            "`webhook.path` must not collide with the Daemon HTTP listener route `{path}`"
+        ));
+    }
+    if let Some(addr) = listen {
+        check_loopback_listen(addr)?;
+    }
+    Ok(())
+}
+
+/// Validates that a `webhook.listen` address is a loopback `host:port`
+/// (`127.0.0.1:<port>`, `[::1]:<port>`, or `localhost:<port>`).
+fn check_loopback_listen(addr: &str) -> Result<(), String> {
+    if let Ok(socket) = addr.parse::<std::net::SocketAddr>() {
+        if socket.ip().is_loopback() {
+            return Ok(());
+        }
+        return Err(format!(
+            "`webhook.listen` (`{addr}`) must be a loopback address (`127.0.0.1:<port>`, `[::1]:<port>`, or `localhost:<port>`)"
+        ));
+    }
+    if let Some(port_str) = addr.strip_prefix("localhost:")
+        && port_str.parse::<u16>().is_ok()
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "`webhook.listen` (`{addr}`) must be a loopback `host:port` (`127.0.0.1:<port>`, `[::1]:<port>`, or `localhost:<port>`)"
+    ))
 }
 
 impl crate::catalog::SettingJson for CodeSource {

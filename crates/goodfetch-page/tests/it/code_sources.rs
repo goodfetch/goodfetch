@@ -975,8 +975,22 @@ fn out_of_window_or_wrong_sender_raises_human_pause_or_secret_unavailable() {
 
             // Wait until the short 150ms code_source window expires and the Human pause is active.
             let mut answered_pause = false;
+            let mut saw_engine_origin = false;
             for _ in 0..30 {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                let prog = h
+                    .call("run.progress", json!({ "run_id": RUN }))
+                    .await;
+                if let Some(pauses) = prog.pointer("/result/pauses").and_then(Value::as_array)
+                    && !pauses.is_empty()
+                {
+                    assert_eq!(
+                        pauses[0]["raised_by"],
+                        json!({ "by": "engine", "step": "login_recovery" }),
+                        "code_source pause must report engine login_recovery origin: {pauses:?}"
+                    );
+                    saw_engine_origin = true;
+                }
                 let ans = h
                     .call(
                         "page.pause_answer",
@@ -992,8 +1006,8 @@ fn out_of_window_or_wrong_sender_raises_human_pause_or_secret_unavailable() {
                 }
             }
             assert!(
-                answered_pause,
-                "expected Human pause to become active after code_source window expired"
+                answered_pause && saw_engine_origin,
+                "expected Human pause with engine login_recovery origin after code_source window expired"
             );
 
             let fill_reply = h.read_reply(fill_id).await;
@@ -1005,7 +1019,362 @@ fn out_of_window_or_wrong_sender_raises_human_pause_or_secret_unavailable() {
             h.finish().await;
         }
 
+        // Case C: session.recovery.human_pause = true and timeout.human_pause expires ->
+        // maps deadline_exceeded to secret_unavailable (no_code).
+        {
+            let env = TestEnv::new();
+            let mut h = Harness::start_with_surface(&env, BTreeMap::new(), "cli").await;
+            let _ = h
+                .call(
+                    "run.start",
+                    json!({
+                        "run_id": RUN,
+                        "settings": {
+                            "code_sources": {
+                                "inbox": {
+                                    "kind": { "type": "endpoint", "url": format!("{base}/codes") },
+                                    "from": "noreply@login.test",
+                                    "window": 80
+                                }
+                            },
+                            "secrets": {
+                                "placeholders": {
+                                    "otp": { "code_source": "inbox", "domains": ["login.test"] }
+                                }
+                            },
+                            "timeout": { "human_pause": 100 }
+                        }
+                    }),
+                )
+                .await;
+            let opened = h.call("run.new_page", json!({ "run_id": RUN })).await;
+            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+            let reply = h
+                .call(
+                    "locator.fill",
+                    json!({
+                        "locator": { "page_id": page_id, "selector": "#otp" },
+                        "value": "",
+                        "secret": "otp"
+                    }),
+                )
+                .await;
+            assert_eq!(
+                reply["error"]["data"]["code"],
+                json!("secret_unavailable"),
+                "expired code_source pause must return secret_unavailable, not raw deadline_exceeded: {reply}"
+            );
+            assert_eq!(reply["error"]["data"]["failure"], json!("no_code"));
+            h.finish().await;
+        }
+
         server.abort();
+    });
+}
+
+/// HTTPS code_source endpoints verify server certificates against Trust
+/// (Mozilla roots + `tls.trusted_cas`): untrusted certs fail and trusted CAs succeed.
+///
+/// Covers: story:5-85, setting:code_sources, setting:tls.trusted_cas
+#[test]
+fn tls_endpoint_verifies_ca_and_succeeds_with_trusted_cas() {
+    runtime().block_on(async {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let cert_pem = cert.cert.pem();
+        let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
+        let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()),
+        );
+        let server_config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap(),
+        );
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let now_rfc3339 = Timestamp::try_from(SystemTime::now())
+            .unwrap()
+            .to_string();
+        let body = json!({
+            "messages": [{
+                "id": "tls-msg-1",
+                "from": "auth@login.test",
+                "text": "Your code is 654321",
+                "received_at": now_rfc3339,
+            }]
+        })
+        .to_string();
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let mut req_buf = [0u8; 2048];
+                    let _ = tls.read(&mut req_buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = tls.write_all(resp.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+
+        let url = format!("https://localhost:{port}/codes");
+
+        // 1. Without tls.trusted_cas -> TLS verification refuses the self-signed cert.
+        {
+            let env = TestEnv::new();
+            let mut h = Harness::start(&env, BTreeMap::new()).await;
+            let _ = h
+                .call(
+                    "run.start",
+                    json!({
+                        "run_id": RUN,
+                        "settings": {
+                            "code_sources": {
+                                "tls_box": {
+                                    "kind": { "type": "endpoint", "url": url },
+                                    "from": "auth@login.test",
+                                    "window": 2000
+                                }
+                            },
+                            "secrets": {
+                                "placeholders": {
+                                    "otp": { "code_source": "tls_box", "domains": ["login.test"] }
+                                }
+                            }
+                        }
+                    }),
+                )
+                .await;
+            let opened = h.call("run.new_page", json!({ "run_id": RUN })).await;
+            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+            let reply = h
+                .call(
+                    "locator.fill",
+                    json!({
+                        "locator": { "page_id": page_id, "selector": "#otp" },
+                        "value": "",
+                        "secret": "otp"
+                    }),
+                )
+                .await;
+            assert_eq!(reply["error"]["data"]["code"], json!("secret_unavailable"));
+            assert_eq!(reply["error"]["data"]["failure"], json!("provider_failed"));
+            h.finish().await;
+        }
+
+        // 2. With tls.trusted_cas trusting our CA for localhost -> TLS succeeds and types code.
+        {
+            let env = TestEnv::new();
+            let ca_path = env.folder().join("code-source-ca.pem");
+            std::fs::write(&ca_path, &cert_pem).unwrap();
+            let config_dir = env.folder().join("0.0");
+            std::fs::create_dir_all(&config_dir).unwrap();
+            std::fs::write(
+                config_dir.join("configuration.toml"),
+                format!(
+                    "version = \"0.1\"\n\n[settings.tls.trusted_cas]\n\"localhost\" = [\"{}\"]\n",
+                    ca_path.display().to_string().replace('\\', "\\\\")
+                ),
+            )
+            .unwrap();
+            let mut h = Harness::start(&env, BTreeMap::new()).await;
+            let _ = h
+                .call(
+                    "run.start",
+                    json!({
+                        "run_id": RUN,
+                        "settings": {
+                            "code_sources": {
+                                "tls_box": {
+                                    "kind": { "type": "endpoint", "url": url },
+                                    "from": "auth@login.test",
+                                    "window": 2000
+                                }
+                            },
+                            "secrets": {
+                                "placeholders": {
+                                    "otp": { "code_source": "tls_box", "domains": ["login.test"] }
+                                }
+                            }
+                        }
+                    }),
+                )
+                .await;
+            let opened = h.call("run.new_page", json!({ "run_id": RUN })).await;
+            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+            let reply = h
+                .call(
+                    "locator.fill",
+                    json!({
+                        "locator": { "page_id": page_id, "selector": "#otp" },
+                        "value": "",
+                        "secret": "otp"
+                    }),
+                )
+                .await;
+            assert!(
+                reply.get("result").is_some(),
+                "expected TLS code_source to succeed with tls.trusted_cas: {reply}"
+            );
+            assert_eq!(
+                h.observed.inserted_text.lock().unwrap().as_slice(),
+                &["654321".to_owned()]
+            );
+            h.finish().await;
+        }
+
+        server.abort();
+    });
+}
+
+/// Validates webhook loopback enforcement, missing-listener refusal for
+/// `webhook { path }` without `listen`, HTTP header CRLF rejection, and IMAP
+/// CRLF injection rejection.
+///
+/// Covers: story:5-85, setting:code_sources
+#[test]
+fn code_sources_reject_non_loopback_webhook_unmounted_webhook_and_crlf_injection() {
+    runtime().block_on(async {
+        // 1. Non-loopback webhook.listen ("0.0.0.0:12345") is refused with setting_invalid.
+        {
+            let env = TestEnv::new();
+            let mut h = Harness::start(&env, BTreeMap::new()).await;
+            let reply = h
+                .call(
+                    "run.start",
+                    json!({
+                        "run_id": RUN,
+                        "settings": {
+                            "code_sources": {
+                                "hook": {
+                                    "kind": {
+                                        "type": "webhook",
+                                        "path": "/codes",
+                                        "listen": "0.0.0.0:12345"
+                                    }
+                                }
+                            }
+                        }
+                    }),
+                )
+                .await;
+            assert_eq!(
+                reply["error"]["data"]["code"],
+                json!("setting_invalid"),
+                "non-loopback webhook.listen must be refused: {reply}"
+            );
+            h.close().await;
+        }
+
+        // 2. webhook { path } without listen on an Attached engine (no Daemon HTTP listener)
+        // fails fast with secret_unavailable (not_configured) instead of dead-polling.
+        {
+            let env = TestEnv::new();
+            let mut h = Harness::start(&env, BTreeMap::new()).await;
+            let _ = h
+                .call(
+                    "run.start",
+                    json!({
+                        "run_id": RUN,
+                        "settings": {
+                            "code_sources": {
+                                "hook": {
+                                    "kind": { "type": "webhook", "path": "/codes" },
+                                    "window": 30_000
+                                }
+                            },
+                            "secrets": {
+                                "placeholders": {
+                                    "otp": { "code_source": "hook", "domains": ["login.test"] }
+                                }
+                            }
+                        }
+                    }),
+                )
+                .await;
+            let opened = h.call("run.new_page", json!({ "run_id": RUN })).await;
+            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+            let reply = h
+                .call(
+                    "locator.fill",
+                    json!({
+                        "locator": { "page_id": page_id, "selector": "#otp" },
+                        "value": "",
+                        "secret": "otp"
+                    }),
+                )
+                .await;
+            assert_eq!(reply["error"]["data"]["code"], json!("secret_unavailable"));
+            assert_eq!(reply["error"]["data"]["failure"], json!("not_configured"));
+            h.finish().await;
+        }
+
+        // 3. HTTP header CRLF injection is refused before sending.
+        {
+            let env = TestEnv::new();
+            let mut env_vars = BTreeMap::new();
+            env_vars.insert("BAD_HDR".to_owned(), "tok\r\nX-Injected: 1".to_owned());
+            let mut h = Harness::start(&env, env_vars).await;
+            let _ = h
+                .call(
+                    "run.start",
+                    json!({
+                        "run_id": RUN,
+                        "settings": {
+                            "code_sources": {
+                                "ep": {
+                                    "kind": {
+                                        "type": "endpoint",
+                                        "url": "http://127.0.0.1:1/codes",
+                                        "headers": { "X-Api-Key": "env:BAD_HDR" }
+                                    },
+                                    "window": 500
+                                }
+                            },
+                            "secrets": {
+                                "placeholders": {
+                                    "otp": { "code_source": "ep", "domains": ["login.test"] }
+                                }
+                            }
+                        }
+                    }),
+                )
+                .await;
+            let opened = h.call("run.new_page", json!({ "run_id": RUN })).await;
+            let page_id = opened["result"]["page_id"].as_str().unwrap().to_owned();
+            let reply = h
+                .call(
+                    "locator.fill",
+                    json!({
+                        "locator": { "page_id": page_id, "selector": "#otp" },
+                        "value": "",
+                        "secret": "otp"
+                    }),
+                )
+                .await;
+            assert_eq!(reply["error"]["data"]["code"], json!("secret_unavailable"));
+            assert!(
+                reply["error"]["data"]["fix"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("invalid HTTP header"),
+                "expected invalid HTTP header refusal: {reply}"
+            );
+            h.finish().await;
+        }
     });
 }
 

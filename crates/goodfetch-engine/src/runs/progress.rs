@@ -288,6 +288,20 @@ impl Progress {
         }
     }
 
+    /// Whether any Human pause is active on this Run right now.
+    pub fn is_paused(&self) -> bool {
+        !self.changes.borrow().pauses.is_empty()
+    }
+
+    /// Subscribes to Human-pause state changes on this Run, for enclosing
+    /// clocks (`timeout.navigation`, `timeout.wait`, `timeout.action`) that
+    /// suspend while a Human pause is active (ADRs 0080 and 0092).
+    pub fn pause_watcher(&self) -> PauseWatcher {
+        PauseWatcher {
+            changes: self.changes.subscribe(),
+        }
+    }
+
     /// Sleeps `remaining` on `clock`, counting only time when no Human pause
     /// is active on this Run (ADRs 0080 and 0092): every enclosing clock
     /// stops while a Human pause waits and resumes once it ends.
@@ -324,6 +338,29 @@ impl Progress {
                 }
             }
         }
+    }
+}
+
+/// Watches whether any Human pause is active on a Run (ADRs 0080 and 0092).
+pub struct PauseWatcher {
+    changes: watch::Receiver<Progressing>,
+}
+
+impl PauseWatcher {
+    /// Marks the current state seen and reports whether any Human pause is
+    /// currently active.
+    pub fn is_paused(&mut self) -> bool {
+        !self.changes.borrow_and_update().pauses.is_empty()
+    }
+
+    /// Waits until the Run's progress changes; returns `false` when the Run's
+    /// progress channel has closed.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe; delegates to `tokio::sync::watch::Receiver::changed`.
+    pub async fn changed(&mut self) -> bool {
+        self.changes.changed().await.is_ok()
     }
 }
 

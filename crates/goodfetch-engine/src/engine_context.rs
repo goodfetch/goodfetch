@@ -42,7 +42,7 @@ use crate::run_index::RunIndex;
 use crate::sandbox_probe::SandboxProbe;
 use crate::saved_identities::SavedIdentityStore;
 use crate::settings::{Resolved, Settings};
-use crate::sync::Mutex;
+use crate::sync::{AtomicBool, Mutex, Ordering};
 use crate::tasks::TaskOwner;
 use crate::user_store::{UserStore, UserStoreKind};
 
@@ -271,6 +271,13 @@ pub struct EngineContext {
     held: Arc<Held>,
 }
 
+/// Callback registered by `goodfetch-page` to receive inbound `POST`s on
+/// `code_sources.<name>` webhook paths mounted on the Daemon's HTTP listener
+/// when `webhook.listen` is omitted (ADR 0092). Returns `true` when `path`
+/// matched a registered webhook path and the payload was accepted.
+pub type CodeSourceWebhookHandler =
+    Arc<dyn Fn(&str, Option<String>, Option<String>, &[u8]) -> bool + Send + Sync>;
+
 /// What an engine's contexts share behind one pointer, which keeps every
 /// future that holds a context small (clippy's `large_futures`): its host.
 struct Held {
@@ -281,6 +288,8 @@ struct Held {
     places: Option<Arc<Places>>,
     daemon: Option<Arc<dyn ToTheDaemon>>,
     masks: Masks,
+    http_listener_active: AtomicBool,
+    code_source_webhook: Mutex<Option<CodeSourceWebhookHandler>>,
 }
 
 impl std::fmt::Debug for EngineContext {
@@ -338,6 +347,8 @@ impl EngineContext {
                 places: places.map(Arc::new),
                 daemon,
                 masks,
+                http_listener_active: AtomicBool::new(false),
+                code_source_webhook: Mutex::new(None),
             }),
         }
     }
@@ -593,6 +604,48 @@ impl EngineContext {
     /// minute (`endpoint`).
     pub fn refusals(&self) -> Refusals {
         self.refusals.clone()
+    }
+
+    /// Marks whether the Daemon's HTTP listener is currently serving requests.
+    pub(crate) fn set_http_listener_active(&self, active: bool) {
+        self.held
+            .http_listener_active
+            .store(active, Ordering::Release);
+    }
+
+    /// Whether this engine has a live Daemon HTTP listener accepting requests
+    /// (used by `code_sources` webhooks when `listen` is omitted).
+    pub fn http_listener_active(&self) -> bool {
+        self.held.http_listener_active.load(Ordering::Acquire)
+    }
+
+    /// Installs the `code_sources` webhook handler for paths mounted on the
+    /// Daemon's HTTP listener.
+    pub fn set_code_source_webhook(&self, handler: CodeSourceWebhookHandler) {
+        *self
+            .held
+            .code_source_webhook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(handler);
+    }
+
+    /// Delivers an inbound HTTP `POST` from the Daemon's HTTP listener to the
+    /// registered `code_sources` webhook handler, returning `true` when `path`
+    /// matched a registered webhook path.
+    pub(crate) fn deliver_code_source_webhook(
+        &self,
+        path: &str,
+        header_from: Option<String>,
+        header_id: Option<String>,
+        body: &[u8],
+    ) -> bool {
+        let handler = self
+            .held
+            .code_source_webhook
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        handler.is_some_and(|deliver| deliver(path, header_from, header_id, body))
     }
 }
 

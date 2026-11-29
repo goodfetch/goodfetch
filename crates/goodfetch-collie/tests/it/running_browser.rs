@@ -497,7 +497,8 @@ fn running_browser_borrows_once_via_file_watcher_protects_persons_tab_and_enforc
         "locator.fill",
         &json!({
             "locator": { "page_id": page1, "selector": "#token" },
-            "value": "%pw%",
+            "value": "",
+            "secret": "pw",
         }),
     );
     assert_eq!(

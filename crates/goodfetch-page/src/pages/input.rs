@@ -6,6 +6,7 @@
 use std::time::Duration;
 
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
+use goodfetch_protocol::connection::WaitedFor;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::input::{
     KeyboardInsertTextParams, KeyboardKeyParams, KeyboardPressParams, KeyboardTypeParams,
@@ -202,12 +203,14 @@ impl Pages {
         page_id: &PageId,
         input: Input,
     ) -> Result<Acted, CallError> {
-        let (page, _) = self
+        let (page, elapsed_open) = self
             .open(page_id, |page| {
                 Ok(Some(page.driver.action_deadline().clone()))
             })
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
+        let deadline = page.driver.action_deadline().clone();
+        let remaining = deadline.duration().saturating_sub(elapsed_open);
         trace::provenance(
             &page.run.trace,
             json!({
@@ -227,7 +230,13 @@ impl Pages {
             (operation, input),
             &page.clock,
         );
-        let sent = page.life.call(PageEvent::Gesture, input).await;
+        let sent = tokio::select! {
+            biased;
+            result = page.life.call(PageEvent::Gesture, input) => result,
+            () = page.run.progress.sleep_unpaused(&page.clock, remaining) => {
+                Err(deadline.exceeded(WaitedFor::BROWSER_ANSWER, deadline.duration()))
+            }
+        };
         // A dialog handler that failed on a dialog the input opened fails
         // the input, which the dialog blocked.
         if let Some(failure) = page.owner.dialogs().take_failure() {

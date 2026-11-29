@@ -102,13 +102,15 @@ impl Walls {
         page.ask_domain = Some(domain);
     }
 
-    /// Takes the domain pending a `consent.on_wall: ask` Human pause, if any,
-    /// clearing the pending wall so it is not also raised as `blocked`.
-    pub(crate) fn take_ask_domain(&self) -> Option<String> {
+    /// Takes the domain and wall pending a `consent.on_wall: ask` Human pause,
+    /// if any, clearing the pending wall so it is not also raised as `blocked`
+    /// while the pause runs; callers put `wall` back when the pause times out
+    /// or is declined so `blocked` (`consent_required`) is raised.
+    pub(crate) fn take_ask(&self) -> Option<(String, Option<Wall>)> {
         let mut page = self.lock();
         let domain = page.ask_domain.take()?;
-        page.wall = None;
-        Some(domain)
+        let wall = page.wall.take();
+        Some((domain, wall))
     }
 
     /// The wall the page showed, taken, so it is raised once.

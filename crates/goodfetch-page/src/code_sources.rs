@@ -10,26 +10,24 @@
 //! local webhook receiver, generic HTTP endpoint and Twilio) sharing one
 //! HTTP/1.1 client, timestamp parser, sender/pattern matcher and one-time-use
 //! table.
-#![expect(
-    clippy::disallowed_types,
-    reason = "ADR 0060: code_source connects to external endpoints outside the Simulation and locks short-lived in-memory tables never held across `.await`"
-)]
-#![expect(
-    clippy::disallowed_methods,
-    reason = "ADR 0060: code_source opens external sockets and reads wall-clock timestamps for message windows"
-)]
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::net::SocketAddr;
+use std::sync::{Arc, PoisonError};
+use std::time::Duration;
 
 use data_encoding::{BASE64, BASE64URL_NOPAD};
-use goodfetch_engine::CallError;
+use goodfetch_counted_work::Row;
+use goodfetch_engine::clock::Clock;
+use goodfetch_engine::egress::{EndpointPolicy, classify_socket};
+use goodfetch_engine::hostile_input::check_headers;
 use goodfetch_engine::run::secret_error;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::secrets::{Purpose, RunSecrets};
 use goodfetch_engine::settings::Resolved;
+use goodfetch_engine::tls::Trust;
+use goodfetch_engine::{CallError, EngineContext};
 use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::secrets::code_sources::{CODE_SOURCES, CodeSource, CodeSourceKind};
 use goodfetch_protocol::secrets::{SECRET_UNAVAILABLE, SecretFailure, SecretUnavailableDetails};
@@ -42,8 +40,7 @@ use serde_json::Value;
 use tokio::io::{
     AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
 };
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use tokio::time::Instant;
 use url::Url;
 
@@ -56,21 +53,87 @@ const MAX_HTTP_BODY_BYTES: usize = 1024 * 1024;
 /// Maximum webhook request body accepted (256 KiB).
 const MAX_WEBHOOK_BODY_BYTES: usize = 256 * 1024;
 
+/// Maximum single IMAP response line length (64 KiB).
+const MAX_IMAP_LINE_BYTES: usize = 64 * 1024;
+
+/// Maximum cumulative bytes accepted for one IMAP command response (1 MiB).
+const MAX_IMAP_RESPONSE_BYTES: usize = 1024 * 1024;
+
+/// Per-operation I/O timeout for code source network operations.
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Per-connection I/O timeout for inbound loopback webhook HTTP requests.
+const WEBHOOK_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum concurrent inbound webhook connections per loopback listener.
+const MAX_WEBHOOK_CONNECTIONS: usize = 16;
+
+/// Maximum remembered one-time-use message IDs before oldest are evicted.
+const MAX_USED_IDS: usize = 10_000;
+
+/// Maximum queued messages retained per webhook inbox before oldest are evicted.
+const MAX_WEBHOOK_MESSAGES: usize = 256;
+
+/// Bounded one-time-use message ID table (evicts oldest once at [`MAX_USED_IDS`]).
+#[derive(Default)]
+struct UsedIds {
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl UsedIds {
+    fn insert(&mut self, id: String) -> bool {
+        if !self.set.insert(id.clone()) {
+            return false;
+        }
+        self.order.push_back(id);
+        while self.order.len() > MAX_USED_IDS {
+            if let Some(evicted) = self.order.pop_front() {
+                self.set.remove(&evicted);
+            }
+        }
+        true
+    }
+}
+
 /// Shared state for all `code_sources` in an engine instance: tracks used
-/// message IDs (one-time use) and active loopback webhook listeners.
+/// message IDs (one-time use), active loopback webhook listeners, and
+/// Daemon HTTP listener webhook inboxes.
 #[derive(Clone, Default)]
 pub(crate) struct CodeSources(Arc<CodeSourcesInner>);
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "ADR 0060: short-lived in-memory tables never held across `.await`"
+)]
 #[derive(Default)]
 struct CodeSourcesInner {
-    used: Mutex<HashSet<String>>,
-    webhooks: Mutex<BTreeMap<String, Arc<WebhookInbox>>>,
+    used: std::sync::Mutex<UsedIds>,
+    webhooks: std::sync::Mutex<BTreeMap<String, Arc<WebhookInbox>>>,
+    daemon_webhooks: std::sync::Mutex<BTreeMap<String, Arc<WebhookInbox>>>,
+    next_daemon_seq: std::sync::atomic::AtomicU64,
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "ADR 0060: short-lived in-memory webhook inbox never held across `.await`"
+)]
 #[derive(Default)]
 struct WebhookInbox {
-    messages: Mutex<Vec<WebhookMessage>>,
+    messages: std::sync::Mutex<VecDeque<WebhookMessage>>,
     notify: Notify,
+}
+
+impl WebhookInbox {
+    fn push(&self, message: WebhookMessage) {
+        let mut guard = self.messages.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.push_back(message);
+        while guard.len() > MAX_WEBHOOK_MESSAGES {
+            guard.pop_front();
+        }
+        drop(guard);
+        self.notify.notify_waiters();
+    }
 }
 
 #[derive(Clone)]
@@ -97,26 +160,84 @@ pub(crate) struct CodeSourceRequest<'a> {
     pub(crate) source: &'a CodeSource,
     pub(crate) secrets: &'a RunSecrets,
     pub(crate) run: &'a RunIdentity,
+    pub(crate) engine: &'a EngineContext,
+    pub(crate) settings: Option<&'a Resolved>,
     pub(crate) layer: Option<SettingsLayer>,
 }
 
+/// Per-poll network policy, TLS trust, and clock context.
+struct NetContext<'a> {
+    trust: &'a Trust,
+    endpoint_policy: EndpointPolicy,
+    clock: Clock,
+    deadline: Instant,
+}
+
 impl CodeSources {
-    /// Ensures any `webhook` code sources with an explicit `listen` address in
-    /// `settings` are bound and ready to accept POSTs before a login triggers
-    /// a code delivery.
-    pub(crate) async fn ensure_webhooks(&self, run: &RunIdentity, settings: &Resolved) {
+    /// Ensures any `webhook` code sources in `settings` are bound (when
+    /// `listen` is set) or mounted on the Daemon HTTP listener (when `listen`
+    /// is omitted and `http_listener` is active) before a login triggers code
+    /// delivery.
+    pub(crate) async fn ensure_webhooks(&self, engine: &EngineContext, settings: &Resolved) {
         let Some(map) = settings.value(&CODE_SOURCES).as_object() else {
             return;
         };
         for value in map.values() {
             if let Ok(source) = CodeSource::read(value)
-                && let CodeSourceKind::Webhook {
-                    listen: Some(addr), ..
-                } = source.kind
+                && let CodeSourceKind::Webhook { path, listen } = source.kind
             {
-                let _ = self.ensure_webhook_listener(run, &addr).await;
+                if let Some(addr) = listen {
+                    let _ = self.ensure_webhook_listener(engine, &addr).await;
+                } else if engine.http_listener_active() {
+                    let _ = self.ensure_daemon_webhook(engine, &path);
+                }
             }
         }
+    }
+
+    /// Registers `path` to receive inbound `POST`s on the Daemon's HTTP
+    /// listener and installs the delivery callback on `engine`.
+    fn ensure_daemon_webhook(&self, engine: &EngineContext, path: &str) -> Arc<WebhookInbox> {
+        let inbox = {
+            let mut map = self
+                .0
+                .daemon_webhooks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let entry = map
+                .entry(path.to_owned())
+                .or_insert_with(|| Arc::new(WebhookInbox::default()));
+            Arc::clone(entry)
+        };
+        let inner = Arc::clone(&self.0);
+        let clock = engine.clock();
+        engine.set_code_source_webhook(Arc::new(move |req_path, header_from, header_id, body| {
+            let Some(target) = inner
+                .daemon_webhooks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(req_path)
+                .cloned()
+            else {
+                return false;
+            };
+            let seq = inner
+                .next_daemon_seq
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                .saturating_add(1);
+            let body_text = String::from_utf8_lossy(body);
+            let msg = parse_webhook_message(
+                req_path,
+                &body_text,
+                header_from,
+                header_id,
+                seq,
+                clock.timestamp(),
+            );
+            target.push(msg);
+            true
+        }));
+        inbox
     }
 
     /// Fetches one matching, unused code from `request.source` within its
@@ -133,47 +254,56 @@ impl CodeSources {
             .pattern
             .as_deref()
             .unwrap_or(DEFAULT_CODE_PATTERN);
-        let regex = Regex::new(pattern_str).map_err(|error| {
-            code_source_unavailable(
-                request.placeholder,
-                request.source_name,
-                kind_name(&request.source.kind),
-                SecretFailure::NotConfigured,
-                format!(
-                    "fix `code_sources.{}.pattern`: {error}",
-                    request.source_name
-                ),
-            )
-        })?;
+        let regex = request
+            .run
+            .metrics()
+            .counted_work()
+            .compile_regex(Row::PageSelectorCompilations, pattern_str)
+            .map_err(|error| {
+                code_source_unavailable(
+                    request.placeholder,
+                    request.source_name,
+                    kind_name(&request.source.kind),
+                    SecretFailure::NotConfigured,
+                    format!(
+                        "fix `code_sources.{}.pattern`: {error}",
+                        request.source_name
+                    ),
+                )
+            })?;
 
-        let webhook_inbox = if let CodeSourceKind::Webhook {
-            listen: Some(addr), ..
-        } = &request.source.kind
-        {
-            Some(
-                self.ensure_webhook_listener(request.run, addr)
-                    .await
-                    .map_err(|error| {
-                        code_source_unavailable(
-                            request.placeholder,
-                            request.source_name,
-                            "webhook",
-                            SecretFailure::ProviderFailed,
-                            format!("webhook listener on `{addr}` failed to bind: {error}"),
-                        )
-                    })?,
-            )
-        } else {
-            None
+        let webhook_inbox = self.resolve_webhook_inbox(request).await?;
+
+        let trust = match request.settings {
+            Some(settings) => Trust::of(settings, request.engine.tasks()).await,
+            None => Trust::default_roots(),
         };
+        let endpoint_policy = request
+            .settings
+            .map_or_else(|| EndpointPolicy::new(false), EndpointPolicy::of);
 
-        let attempt_started = now_timestamp();
+        let clock = request.run.clock();
+        let attempt_started = clock.timestamp();
         let window_duration = Duration::from_millis(request.source.window);
-        let deadline = Instant::now() + window_duration;
+        let deadline = clock.now() + window_duration;
         let poll_interval = Duration::from_millis((request.source.window / 4).clamp(25, 250));
 
         loop {
-            let candidates = self.poll_once(request, webhook_inbox.as_deref()).await?;
+            if clock.now() >= deadline {
+                return Ok(None);
+            }
+            let io_deadline = clock.now() + IO_TIMEOUT;
+            let net = NetContext {
+                trust: &trust,
+                endpoint_policy,
+                clock,
+                deadline: io_deadline,
+            };
+            let candidates = tokio::select! {
+                biased;
+                res = self.poll_once(request, webhook_inbox.as_deref(), &net) => res?,
+                () = clock.sleep_until(deadline) => return Ok(None),
+            };
 
             if let Some(code) = self.select_code(
                 request.source_name,
@@ -188,17 +318,60 @@ impl CodeSources {
                 return Ok(Some(code));
             }
 
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline.saturating_duration_since(clock.now());
             if remaining.is_zero() {
                 return Ok(None);
             }
 
             let wait = remaining.min(poll_interval);
             if let Some(inbox) = &webhook_inbox {
-                let _ = tokio::time::timeout(wait, inbox.notify.notified()).await;
+                tokio::select! {
+                    () = inbox.notify.notified() => {}
+                    () = clock.sleep(wait) => {}
+                }
             } else {
-                tokio::time::sleep(wait).await;
+                clock.sleep(wait).await;
             }
+        }
+    }
+
+    async fn resolve_webhook_inbox(
+        &self,
+        request: &CodeSourceRequest<'_>,
+    ) -> Result<Option<Arc<WebhookInbox>>, CallError> {
+        match &request.source.kind {
+            CodeSourceKind::Webhook {
+                listen: Some(addr), ..
+            } => self
+                .ensure_webhook_listener(request.engine, addr)
+                .await
+                .map(Some)
+                .map_err(|error| {
+                    code_source_unavailable(
+                        request.placeholder,
+                        request.source_name,
+                        "webhook",
+                        SecretFailure::ProviderFailed,
+                        format!("webhook listener on `{addr}` failed to bind: {error}"),
+                    )
+                }),
+            CodeSourceKind::Webhook { path, listen: None } => {
+                if request.engine.http_listener_active() {
+                    Ok(Some(self.ensure_daemon_webhook(request.engine, path)))
+                } else {
+                    Err(code_source_unavailable(
+                        request.placeholder,
+                        request.source_name,
+                        "webhook",
+                        SecretFailure::NotConfigured,
+                        format!(
+                            "webhook code source `{}` at `{path}` has no `listen` address and the Daemon HTTP listener is not active; set `code_sources.{}.kind.listen` to a loopback `host:port` or enable `http_listener.enabled`",
+                            request.source_name, request.source_name
+                        ),
+                    ))
+                }
+            }
+            _ => Ok(None),
         }
     }
 
@@ -206,6 +379,7 @@ impl CodeSources {
         &self,
         request: &CodeSourceRequest<'_>,
         webhook_inbox: Option<&WebhookInbox>,
+        net: &NetContext<'_>,
     ) -> Result<Vec<CandidateMessage>, CallError> {
         let provider = kind_name(&request.source.kind);
         let result = match &request.source.kind {
@@ -221,6 +395,7 @@ impl CodeSources {
                 let pass = resolve_ref(request, password).await?;
                 let use_tls = tls.unwrap_or_else(|| !is_loopback_host(host) || *port == 993);
                 fetch_imap(
+                    net,
                     host,
                     *port,
                     user.expose_secret(),
@@ -239,7 +414,7 @@ impl CodeSources {
                 let base = endpoint
                     .as_deref()
                     .unwrap_or("https://gmail.googleapis.com");
-                fetch_gmail(base, &token).await
+                fetch_gmail(net, base, &token).await
             }
             CodeSourceKind::MicrosoftGraph {
                 tenant,
@@ -256,6 +431,7 @@ impl CodeSources {
                     .unwrap_or("https://login.microsoftonline.com");
                 let graph_base = endpoint.as_deref().unwrap_or("https://graph.microsoft.com");
                 fetch_microsoft_graph(
+                    net,
                     auth_base,
                     graph_base,
                     tenant,
@@ -272,7 +448,7 @@ impl CodeSources {
                     let value = resolve_ref(request, reference).await?;
                     resolved_headers.push((name.clone(), value.expose_secret().to_owned()));
                 }
-                fetch_endpoint(url, &resolved_headers).await
+                fetch_endpoint(net, url, &resolved_headers).await
             }
             CodeSourceKind::Twilio {
                 account_sid,
@@ -283,7 +459,7 @@ impl CodeSources {
                 let sid = resolve_ref(request, account_sid).await?;
                 let tok = resolve_ref(request, auth_token).await?;
                 let base = endpoint.as_deref().unwrap_or("https://api.twilio.com");
-                fetch_twilio(base, sid.expose_secret(), tok.expose_secret(), to).await
+                fetch_twilio(net, base, sid.expose_secret(), tok.expose_secret(), to).await
             }
         };
         result.map_err(|error| {
@@ -353,9 +529,10 @@ impl CodeSources {
 
     async fn ensure_webhook_listener(
         &self,
-        run: &RunIdentity,
+        engine: &EngineContext,
         addr: &str,
     ) -> Result<Arc<WebhookInbox>, String> {
+        ensure_loopback_addr(addr)?;
         if let Some(existing) = self
             .0
             .webhooks
@@ -367,9 +544,7 @@ impl CodeSources {
             return Ok(existing);
         }
 
-        let listener = TcpListener::bind(addr)
-            .await
-            .map_err(|error| format!("bind `{addr}`: {error}"))?;
+        let listener = bind_loopback_listener(addr).await?;
         let inbox = Arc::new(WebhookInbox::default());
         {
             let mut map = self
@@ -384,10 +559,14 @@ impl CodeSources {
         }
 
         let inbox_task = Arc::clone(&inbox);
-        let cancel = run.owner().child_token();
+        let owner = Arc::clone(engine.owner());
+        let cancel = owner.token().clone();
+        let clock = engine.clock();
         let inner = Arc::clone(&self.0);
         let addr_owned = addr.to_owned();
-        run.spawn(async move {
+        let spawn_owner = Arc::clone(&owner);
+        owner.spawn(async move {
+            let permits = Arc::new(Semaphore::new(MAX_WEBHOOK_CONNECTIONS));
             let mut seq: u64 = 0;
             loop {
                 tokio::select! {
@@ -396,8 +575,22 @@ impl CodeSources {
                         let Ok((stream, _)) = accepted else {
                             break;
                         };
+                        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
                         seq = seq.saturating_add(1);
-                        let _ = handle_webhook_connection(stream, &inbox_task, seq).await;
+                        let inbox_conn = Arc::clone(&inbox_task);
+                        spawn_owner.spawn(async move {
+                            let _permit = permit;
+                            let deadline = clock.now() + WEBHOOK_IO_TIMEOUT;
+                            let _ = within_io_timeout(
+                                clock,
+                                deadline,
+                                handle_webhook_connection(stream, &inbox_conn, seq, clock),
+                            )
+                            .await;
+                        });
                     }
                 }
             }
@@ -408,6 +601,93 @@ impl CodeSources {
                 .remove(&addr_owned);
         });
         Ok(inbox)
+    }
+}
+
+fn ensure_loopback_addr(addr: &str) -> Result<(), String> {
+    if let Ok(socket) = addr.parse::<SocketAddr>() {
+        if socket.ip().is_loopback() {
+            return Ok(());
+        }
+        return Err(format!("`{addr}` is not a loopback address"));
+    }
+    if let Some(port_str) = addr.strip_prefix("localhost:")
+        && port_str.parse::<u16>().is_ok()
+    {
+        return Ok(());
+    }
+    Err(format!("`{addr}` is not a loopback `host:port`"))
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "ADR 0060: webhook code source binds a loopback TCP listener outside the Simulation"
+)]
+async fn bind_loopback_listener(addr: &str) -> Result<tokio::net::TcpListener, String> {
+    tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|error| format!("bind `{addr}`: {error}"))
+}
+
+#[expect(
+    clippy::disallowed_types,
+    reason = "ADR 0060: code_source connects to external email/SMS endpoints outside the Simulation"
+)]
+async fn connect_tcp(
+    host: &str,
+    port: u16,
+    net: &NetContext<'_>,
+) -> Result<tokio::net::TcpStream, String> {
+    let addrs: Vec<SocketAddr> = within_io_timeout(net.clock, net.deadline, async {
+        tokio::net::lookup_host((host, port))
+            .await
+            .map(Iterator::collect)
+            .map_err(|e| format!("resolve `{host}:{port}`: {e}"))
+    })
+    .await?;
+
+    if addrs.is_empty() {
+        return Err(format!("resolve `{host}:{port}` returned no addresses"));
+    }
+    if net.endpoint_policy.no_private_endpoints()
+        && let Some(private) = addrs
+            .iter()
+            .find(|address| !classify_socket(**address).is_global())
+    {
+        return Err(format!(
+            "`egress.no_private_endpoints` refused private address {} for `{host}:{port}`",
+            private.ip()
+        ));
+    }
+
+    let mut last_error = None;
+    for addr in addrs {
+        match within_io_timeout(net.clock, net.deadline, async {
+            tokio::net::TcpStream::connect(addr)
+                .await
+                .map_err(|e| format!("connect `{host}:{port}` ({addr}): {e}"))
+        })
+        .await
+        {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| format!("connect `{host}:{port}` failed")))
+}
+
+async fn within_io_timeout<T>(
+    clock: Clock,
+    deadline: Instant,
+    future: impl Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    if clock.now() >= deadline {
+        return Err("I/O operation timed out".to_owned());
+    }
+    tokio::select! {
+        biased;
+        result = future => result,
+        () = clock.sleep_until(deadline) => Err("I/O operation timed out".to_owned()),
     }
 }
 
@@ -492,10 +772,6 @@ async fn resolve_ref(
         .map_err(|error| secret_error(&error))
 }
 
-fn now_timestamp() -> Timestamp {
-    Timestamp::try_from(SystemTime::now()).unwrap_or(Timestamp::UNIX_EPOCH)
-}
-
 fn sender_matches(actual: &str, expected: &str) -> bool {
     actual
         .to_ascii_lowercase()
@@ -519,10 +795,15 @@ fn extract_bearer_token(raw: &str) -> String {
 // Webhook HTTP receiver
 // ---------------------------------------------------------------------------
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "ADR 0060: webhook code source reads from its loopback TCP stream"
+)]
 async fn handle_webhook_connection(
-    mut stream: TcpStream,
+    mut stream: tokio::net::TcpStream,
     inbox: &WebhookInbox,
     seq: u64,
+    clock: Clock,
 ) -> Result<(), String> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
@@ -585,15 +866,15 @@ async fn handle_webhook_connection(
     body.truncate(content_length);
 
     let body_text = String::from_utf8_lossy(&body).into_owned();
-    let msg = parse_webhook_message(&path, &body_text, header_from, header_id, seq);
-    {
-        let mut guard = inbox
-            .messages
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        guard.push(msg);
-    }
-    inbox.notify.notify_waiters();
+    let msg = parse_webhook_message(
+        &path,
+        &body_text,
+        header_from,
+        header_id,
+        seq,
+        clock.timestamp(),
+    );
+    inbox.push(msg);
 
     let _ = stream
         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
@@ -607,6 +888,7 @@ fn parse_webhook_message(
     header_from: Option<String>,
     header_id: Option<String>,
     seq: u64,
+    now: Timestamp,
 ) -> WebhookMessage {
     if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(body_text) {
         let id = map
@@ -625,7 +907,7 @@ fn parse_webhook_message(
             .get("received_at")
             .or_else(|| map.get("timestamp"))
             .and_then(parse_json_timestamp)
-            .unwrap_or_else(now_timestamp);
+            .unwrap_or(now);
         return WebhookMessage {
             path: path.to_owned(),
             id,
@@ -639,7 +921,7 @@ fn parse_webhook_message(
         id: header_id.unwrap_or_else(|| format!("webhook-{seq}")),
         from: header_from,
         text: body_text.to_owned(),
-        received_at: now_timestamp(),
+        received_at: now,
     }
 }
 
@@ -653,15 +935,22 @@ struct HttpResponse {
 }
 
 async fn http_request(
+    net: &NetContext<'_>,
     method: &str,
     raw_url: &str,
     headers: &[(String, String)],
     body: Option<(&str, &[u8])>,
 ) -> Result<HttpResponse, String> {
+    check_headers(headers.iter().map(|(n, v)| (n.as_str(), v.as_str())))
+        .map_err(|invalid| format!("invalid HTTP header `{}`", invalid.name))?;
+
     let url = Url::parse(raw_url).map_err(|e| format!("invalid URL `{raw_url}`: {e}"))?;
     let host = url
         .host_str()
         .ok_or_else(|| format!("URL `{raw_url}` has no host"))?;
+    if host.contains(['\r', '\n']) {
+        return Err(format!("invalid host in URL `{raw_url}`"));
+    }
     let is_https = match url.scheme() {
         "https" => true,
         "http" => false,
@@ -675,6 +964,9 @@ async fn http_request(
     if let Some(query) = url.query() {
         path_and_query.push('?');
         path_and_query.push_str(query);
+    }
+    if path_and_query.contains(['\r', '\n']) {
+        return Err(format!("invalid path in URL `{raw_url}`"));
     }
 
     let mut req_head = String::new();
@@ -694,32 +986,50 @@ async fn http_request(
     }
     req_head.push_str("\r\n");
 
-    let tcp = TcpStream::connect((host, port))
-        .await
-        .map_err(|e| format!("connect `{host}:{port}`: {e}"))?;
+    let tcp = connect_tcp(host, port, net).await?;
 
     if is_https {
-        let tls_stream = wrap_tls(tcp, host).await?;
-        send_and_read_http(tls_stream, req_head.as_bytes(), body.map(|(_, b)| b)).await
+        let tls_stream = wrap_tls(tcp, host, net, false).await?;
+        within_io_timeout(
+            net.clock,
+            net.deadline,
+            send_and_read_http(tls_stream, req_head.as_bytes(), body.map(|(_, b)| b)),
+        )
+        .await
     } else {
-        send_and_read_http(tcp, req_head.as_bytes(), body.map(|(_, b)| b)).await
+        within_io_timeout(
+            net.clock,
+            net.deadline,
+            send_and_read_http(tcp, req_head.as_bytes(), body.map(|(_, b)| b)),
+        )
+        .await
     }
 }
 
+#[expect(
+    clippy::disallowed_types,
+    reason = "ADR 0060: code_source wraps its outbound TCP stream in TLS using the engine's Trust"
+)]
 async fn wrap_tls(
-    tcp: TcpStream,
+    tcp: tokio::net::TcpStream,
     host: &str,
-) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(rustls::RootCertStore::empty())
-        .with_no_client_auth();
+    net: &NetContext<'_>,
+    is_imap: bool,
+) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, String> {
+    let mut config = net.trust.client_config(net.clock, None);
+    if is_imap {
+        config.alpn_protocols.clear();
+    }
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
     let server_name = rustls::pki_types::ServerName::try_from(host.to_owned())
         .map_err(|e| format!("invalid TLS server name `{host}`: {e}"))?;
-    connector
-        .connect(server_name, tcp)
-        .await
-        .map_err(|e| format!("TLS handshake with `{host}`: {e}"))
+    within_io_timeout(net.clock, net.deadline, async {
+        connector
+            .connect(server_name, tcp)
+            .await
+            .map_err(|e| format!("TLS handshake with `{host}`: {e}"))
+    })
+    .await
 }
 
 async fn send_and_read_http<S: AsyncRead + AsyncWrite + Unpin>(
@@ -820,6 +1130,7 @@ fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>, String> {
 // ---------------------------------------------------------------------------
 
 async fn fetch_imap(
+    net: &NetContext<'_>,
     host: &str,
     port: u16,
     username: &str,
@@ -827,14 +1138,22 @@ async fn fetch_imap(
     mailbox: &str,
     use_tls: bool,
 ) -> Result<Vec<CandidateMessage>, String> {
-    let tcp = TcpStream::connect((host, port))
-        .await
-        .map_err(|e| format!("connect: {e}"))?;
+    let tcp = connect_tcp(host, port, net).await?;
     if use_tls {
-        let tls = wrap_tls(tcp, host).await?;
-        run_imap_session(tls, username, password, mailbox).await
+        let tls = wrap_tls(tcp, host, net, true).await?;
+        within_io_timeout(
+            net.clock,
+            net.deadline,
+            run_imap_session(tls, username, password, mailbox),
+        )
+        .await
     } else {
-        run_imap_session(tcp, username, password, mailbox).await
+        within_io_timeout(
+            net.clock,
+            net.deadline,
+            run_imap_session(tcp, username, password, mailbox),
+        )
+        .await
     }
 }
 
@@ -845,36 +1164,29 @@ async fn run_imap_session<S: AsyncRead + AsyncWrite + Unpin>(
     mailbox: &str,
 ) -> Result<Vec<CandidateMessage>, String> {
     let mut reader = BufReader::new(stream);
-    let mut line = String::new();
     // Read greeting (* OK ...)
-    reader
-        .read_line(&mut line)
-        .await
-        .map_err(|e| format!("read greeting: {e}"))?;
+    let _greeting = read_imap_line_capped(&mut reader)
+        .await?
+        .ok_or_else(|| "unexpected EOF waiting for IMAP greeting".to_owned())?;
+
+    let escaped_user = imap_escape(username)?;
+    let escaped_pass = imap_escape(password)?;
+    let escaped_mailbox = imap_escape(mailbox)?;
 
     imap_command(
         &mut reader,
         "A1",
-        &format!(
-            "LOGIN \"{}\" \"{}\"",
-            imap_escape(username),
-            imap_escape(password)
-        ),
+        &format!("LOGIN \"{escaped_user}\" \"{escaped_pass}\""),
     )
     .await?;
-    imap_command(
-        &mut reader,
-        "A2",
-        &format!("EXAMINE \"{}\"", imap_escape(mailbox)),
-    )
-    .await?;
+    imap_command(&mut reader, "A2", &format!("EXAMINE \"{escaped_mailbox}\"")).await?;
     let search_lines = imap_command(&mut reader, "A3", "UID SEARCH ALL").await?;
 
     let mut uids: Vec<String> = Vec::new();
     for resp in &search_lines {
         if let Some(rest) = resp.strip_prefix("* SEARCH") {
             for token in rest.split_whitespace() {
-                if !token.is_empty() {
+                if !token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()) {
                     uids.push(token.to_owned());
                 }
             }
@@ -910,6 +1222,27 @@ async fn run_imap_session<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(messages)
 }
 
+async fn read_imap_line_capped<S: AsyncRead + Unpin>(
+    reader: &mut BufReader<S>,
+) -> Result<Option<String>, String> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take((MAX_IMAP_LINE_BYTES as u64) + 1);
+    let n = limited
+        .read_until(b'\n', &mut buf)
+        .await
+        .map_err(|e| format!("read IMAP line: {e}"))?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > MAX_IMAP_LINE_BYTES {
+        return Err(format!(
+            "IMAP response line exceeded {MAX_IMAP_LINE_BYTES} bytes"
+        ));
+    }
+    let text = String::from_utf8_lossy(&buf);
+    Ok(Some(text.trim_end_matches(['\r', '\n']).to_owned()))
+}
+
 async fn imap_command<S: AsyncRead + AsyncWrite + Unpin>(
     reader: &mut BufReader<S>,
     tag: &str,
@@ -931,28 +1264,32 @@ async fn imap_command<S: AsyncRead + AsyncWrite + Unpin>(
     let no_prefix = format!("{tag} NO");
     let bad_prefix = format!("{tag} BAD");
     let mut lines = Vec::new();
+    let mut total_bytes: usize = 0;
     loop {
-        let mut line = String::new();
-        let n = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| format!("read `{tag}`: {e}"))?;
-        if n == 0 {
+        let Some(trimmed) = read_imap_line_capped(reader).await? else {
             return Err(format!("unexpected EOF waiting for `{tag}`"));
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
+        };
         if trimmed.starts_with(&ok_prefix) {
             return Ok(lines);
         }
         if trimmed.starts_with(&no_prefix) || trimmed.starts_with(&bad_prefix) {
             return Err(format!("IMAP command rejected: {trimmed}"));
         }
+        total_bytes = total_bytes.saturating_add(trimmed.len() + 1);
+        if total_bytes > MAX_IMAP_RESPONSE_BYTES {
+            return Err(format!(
+                "IMAP response for `{tag}` exceeded {MAX_IMAP_RESPONSE_BYTES} bytes"
+            ));
+        }
         lines.push(trimmed);
     }
 }
 
-fn imap_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+fn imap_escape(s: &str) -> Result<String, String> {
+    if s.contains(['\r', '\n', '\0']) {
+        return Err("IMAP argument must not contain CR, LF, or NUL".to_owned());
+    }
+    Ok(s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 fn extract_email_header(text: &str, prefix: &str) -> Option<String> {
@@ -976,11 +1313,15 @@ fn extract_imap_internaldate(text: &str) -> Option<Timestamp> {
 // 2. Gmail API fetcher
 // ---------------------------------------------------------------------------
 
-async fn fetch_gmail(base: &str, token: &str) -> Result<Vec<CandidateMessage>, String> {
+async fn fetch_gmail(
+    net: &NetContext<'_>,
+    base: &str,
+    token: &str,
+) -> Result<Vec<CandidateMessage>, String> {
     let base = base.trim_end_matches('/');
     let auth = vec![("Authorization".to_owned(), format!("Bearer {token}"))];
     let list_url = format!("{base}/gmail/v1/users/me/messages?maxResults=10");
-    let list_resp = http_request("GET", &list_url, &auth, None).await?;
+    let list_resp = http_request(net, "GET", &list_url, &auth, None).await?;
     if list_resp.status != 200 {
         return Err(format!("list messages returned HTTP {}", list_resp.status));
     }
@@ -996,7 +1337,7 @@ async fn fetch_gmail(base: &str, token: &str) -> Result<Vec<CandidateMessage>, S
             continue;
         };
         let msg_url = format!("{base}/gmail/v1/users/me/messages/{id}?format=full");
-        let msg_resp = http_request("GET", &msg_url, &auth, None).await?;
+        let msg_resp = http_request(net, "GET", &msg_url, &auth, None).await?;
         if msg_resp.status != 200 {
             continue;
         }
@@ -1051,6 +1392,7 @@ async fn fetch_gmail(base: &str, token: &str) -> Result<Vec<CandidateMessage>, S
 // ---------------------------------------------------------------------------
 
 async fn fetch_microsoft_graph(
+    net: &NetContext<'_>,
     authority: &str,
     endpoint: &str,
     tenant: &str,
@@ -1066,6 +1408,7 @@ async fn fetch_microsoft_graph(
         percent_encode(client_secret)
     );
     let token_resp = http_request(
+        net,
         "POST",
         &token_url,
         &[],
@@ -1091,7 +1434,7 @@ async fn fetch_microsoft_graph(
         percent_encode(mailbox)
     );
     let auth = vec![("Authorization".to_owned(), format!("Bearer {access_token}"))];
-    let resp = http_request("GET", &messages_url, &auth, None).await?;
+    let resp = http_request(net, "GET", &messages_url, &auth, None).await?;
     if resp.status != 200 {
         return Err(format!("messages endpoint returned HTTP {}", resp.status));
     }
@@ -1141,10 +1484,11 @@ async fn fetch_microsoft_graph(
 // ---------------------------------------------------------------------------
 
 async fn fetch_endpoint(
+    net: &NetContext<'_>,
     url: &str,
     headers: &[(String, String)],
 ) -> Result<Vec<CandidateMessage>, String> {
-    let resp = http_request("GET", url, headers, None).await?;
+    let resp = http_request(net, "GET", url, headers, None).await?;
     if resp.status != 200 {
         return Err(format!("HTTP {}", resp.status));
     }
@@ -1190,6 +1534,7 @@ async fn fetch_endpoint(
 // ---------------------------------------------------------------------------
 
 async fn fetch_twilio(
+    net: &NetContext<'_>,
     base: &str,
     account_sid: &str,
     auth_token: &str,
@@ -1203,7 +1548,7 @@ async fn fetch_twilio(
     );
     let basic = BASE64.encode(format!("{account_sid}:{auth_token}").as_bytes());
     let headers = vec![("Authorization".to_owned(), format!("Basic {basic}"))];
-    let resp = http_request("GET", &url, &headers, None).await?;
+    let resp = http_request(net, "GET", &url, &headers, None).await?;
     if resp.status != 200 {
         return Err(format!("Twilio returned HTTP {}", resp.status));
     }

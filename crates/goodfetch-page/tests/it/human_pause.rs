@@ -60,6 +60,9 @@ enum BrowserAction {
     /// Emit `Target.targetDestroyed` for the opened page target (simulates
     /// closing the page's window outside every Client).
     DestroyPage,
+    /// Toggle stalling `Input.dispatchKeyEvent` responses (to verify
+    /// `timeout.action` fires when no pause is active).
+    StallKeyEvents(bool),
     /// Emit `Page.navigatedWithinDocument` to `url` on the main frame
     /// (simulates a person navigating / completing login in the headful window).
     NavigateTo(String),
@@ -80,6 +83,7 @@ async fn scripted_browser(
     let mut target_id = String::new();
     let mut session_id = String::new();
     let mut frame_id = String::new();
+    let mut stall_key_events = false;
     loop {
         tokio::select! {
             incoming = wire.next() => {
@@ -88,6 +92,9 @@ async fn scripted_browser(
                 };
                 let command: Value = serde_json::from_str(&text).expect("a command is JSON");
                 let method = command["method"].as_str().expect("it names its method");
+                if method == "Input.dispatchKeyEvent" && stall_key_events {
+                    continue;
+                }
                 let expr = command["params"]["expression"].as_str().unwrap_or("");
                 let mut answer = if method == "Runtime.evaluate"
                     && (expr.contains("window.location.href") || expr.contains("() => 1"))
@@ -163,6 +170,9 @@ async fn scripted_browser(
                             "params": { "targetId": target_id },
                         });
                         let _ = wire.send(event.to_string()).await;
+                    }
+                    BrowserAction::StallKeyEvents(stall) => {
+                        stall_key_events = stall;
                     }
                     BrowserAction::NavigateTo(url) => {
                         current_url.clone_from(&url);
@@ -977,4 +987,326 @@ fn human_pause_ends_with_call_cancelled_on_page_close_and_browser_quit() {
     assert_eq!(trace[0]["ended"], json!("stopped"));
     assert_eq!(trace[0]["by"], json!("program"));
     assert_eq!(trace[0]["closed"], json!("page"));
+}
+
+/// Verifies that:
+/// 1. `Pages::input` genuinely enforces `timeout.action` when NOT paused (non-tautological).
+/// 2. `timeout.wait` (`page.wait_for_url`) suspends during an active Human pause.
+/// 3. `schedule.pause_timeout` caps the Human pause deadline ahead of `timeout.human_pause`.
+/// 4. Browser quit during a Human pause ends it with `call_cancelled` (`by: browser`, `closed: browser`).
+///
+/// Covers: story:5-82, operation:page.pause, setting:timeout.action, setting:timeout.wait, setting:schedule.pause_timeout
+#[test]
+fn human_pause_suspends_wait_enforces_action_respects_schedule_cap_and_handles_browser_quit() {
+    // 1. Without a pause, stalled `page.keyboard.press` exceeds `timeout.action`.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let (launcher, browsers) = Launcher::scripted(None);
+        let engine = engine(Metrics::none(), launcher);
+        let (action_tx, action_rx) = mpsc::channel(8);
+        runtime().block_on(async {
+            let (network, dialer) = transport::in_memory();
+            let driver = async {
+                let mut client = RpcClient::connect(&dialer, "rust", Value::Null).await;
+                client
+                    .call(
+                        "run.start",
+                        &json!({ "run_id": RUN, "settings": { "timeout": { "action": 150 } } }),
+                    )
+                    .await;
+                let opened = client
+                    .call("run.new_page", &json!({ "run_id": RUN }))
+                    .await;
+                let page_id = opened["page_id"].clone();
+                action_tx.send(BrowserAction::StallKeyEvents(true)).await.unwrap();
+                let key_id = client
+                    .start(
+                        "page.keyboard.press",
+                        &json!({ "page_id": page_id, "key": "a" }),
+                    )
+                    .await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let reply = client.answer(key_id).await;
+                assert_eq!(
+                    reply["error"]["data"]["code"],
+                    json!("deadline_exceeded"),
+                    "stalled page.keyboard.press without pause must fail with deadline_exceeded: {reply}"
+                );
+                assert_eq!(
+                    reply["error"]["data"]["limit"]["key"],
+                    json!("timeout.action"),
+                    "expected timeout.action limit: {reply}"
+                );
+                action_tx.send(BrowserAction::StallKeyEvents(false)).await.unwrap();
+                client.call("run.finish", &json!({ "run_id": RUN })).await;
+                drop(action_tx);
+                client.close().await;
+            };
+            let dependencies = Dependencies {
+                clock: Clock::paused(SystemTime::UNIX_EPOCH),
+                ..dependencies(home.path())
+            };
+            let (ended, (), ()) = tokio::join!(
+                engine.run_attached(Network::InMemory(network), dependencies),
+                driver,
+                scripted_browser(browsers, action_rx),
+            );
+            ended.expect("the engine got its Connection");
+        });
+    }
+
+    // 2. `timeout.wait` (200ms) on `page.wait_for_url` suspends during a 600ms Human pause.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let (launcher, browsers) = Launcher::scripted(None);
+        let engine = engine(Metrics::none(), launcher);
+        let (action_tx, action_rx) = mpsc::channel(8);
+        runtime().block_on(async {
+            let (network, dialer) = transport::in_memory();
+            let driver = async {
+                let mut client = RpcClient::connect(&dialer, "cli", Value::Null).await;
+                client
+                    .call(
+                        "run.start",
+                        &json!({ "run_id": RUN, "settings": { "timeout": { "wait": 200 } } }),
+                    )
+                    .await;
+                let opened = client.call("run.new_page", &json!({ "run_id": RUN })).await;
+                let page_id = opened["page_id"].clone();
+
+                let before = client.call("run.progress", &json!({ "run_id": RUN })).await;
+                let pause_id = client
+                    .start(
+                        "page.pause",
+                        &json!({ "page_id": page_id, "timeout": null }),
+                    )
+                    .await;
+                let _ = client
+                    .call(
+                        "run.progress",
+                        &json!({ "run_id": RUN, "after": before["position"] }),
+                    )
+                    .await;
+
+                // Start page.wait_for_url with timeout.wait = 200ms while paused.
+                let wait_id = client
+                    .start(
+                        "page.wait_for_url",
+                        &json!({
+                            "page_id": page_id,
+                            "url": { "kind": "glob", "pattern": "https://example.test/dashboard" }
+                        }),
+                    )
+                    .await;
+
+                // Advance clock 600ms (> 200ms timeout.wait) while paused.
+                tokio::time::sleep(Duration::from_millis(600)).await;
+
+                // End pause, then navigate to /dashboard within 50ms -> wait succeeds!
+                let _ = client
+                    .call(
+                        "page.pause_answer",
+                        &json!({ "page_id": page_id, "answer": "done" }),
+                    )
+                    .await;
+                let p_reply = client.answer(pause_id).await;
+                assert_eq!(p_reply["result"]["resolved_by"], json!("person"));
+
+                action_tx
+                    .send(BrowserAction::NavigateTo(
+                        "https://example.test/dashboard".to_owned(),
+                    ))
+                    .await
+                    .unwrap();
+                let wait_reply = client.answer(wait_id).await;
+                assert!(
+                    wait_reply.get("result").is_some(),
+                    "page.wait_for_url must survive pause longer than timeout.wait: {wait_reply}"
+                );
+
+                client.call("run.finish", &json!({ "run_id": RUN })).await;
+                drop(action_tx);
+                client.close().await;
+            };
+            let dependencies = Dependencies {
+                clock: Clock::paused(SystemTime::UNIX_EPOCH),
+                ..dependencies(home.path())
+            };
+            let (ended, (), ()) = tokio::join!(
+                engine.run_attached(Network::InMemory(network), dependencies),
+                driver,
+                scripted_browser(browsers, action_rx),
+            );
+            ended.expect("the engine got its Connection");
+        });
+    }
+
+    // 3. `schedule.pause_timeout` (120ms) caps `page.pause` ahead of `timeout.human_pause` (5000ms).
+    {
+        let home = tempfile::tempdir().unwrap();
+        let (launcher, browsers) = Launcher::scripted(None);
+        let engine = engine(Metrics::none(), launcher);
+        let (action_tx, action_rx) = mpsc::channel(8);
+        runtime().block_on(async {
+            let (network, dialer) = transport::in_memory();
+            let driver = async {
+                let mut client = RpcClient::connect(&dialer, "rust", Value::Null).await;
+                client
+                    .call(
+                        "run.start",
+                        &json!({
+                            "run_id": RUN,
+                            "settings": {
+                                "timeout": { "human_pause": 5000 },
+                                "schedule": { "pause_timeout": 120 }
+                            }
+                        }),
+                    )
+                    .await;
+                let opened = client.call("run.new_page", &json!({ "run_id": RUN })).await;
+                let page_id = opened["page_id"].clone();
+                let pause_id = client
+                    .start("page.pause", &json!({ "page_id": page_id }))
+                    .await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let reply = client.answer(pause_id).await;
+                assert_eq!(reply["error"]["data"]["code"], json!("deadline_exceeded"));
+                assert_eq!(
+                    reply["error"]["data"]["limit"]["key"],
+                    json!("schedule.pause_timeout"),
+                    "expected schedule.pause_timeout to cap human pause: {reply}"
+                );
+                client.call("run.finish", &json!({ "run_id": RUN })).await;
+                drop(action_tx);
+                client.close().await;
+            };
+            let dependencies = Dependencies {
+                clock: Clock::paused(SystemTime::UNIX_EPOCH),
+                ..dependencies(home.path())
+            };
+            let (ended, (), ()) = tokio::join!(
+                engine.run_attached(Network::InMemory(network), dependencies),
+                driver,
+                scripted_browser(browsers, action_rx),
+            );
+            ended.expect("the engine got its Connection");
+        });
+    }
+
+    // 4. Browser quit during Human pause (Borrowed `cdp_url` browser closes its
+    // CDP WebSocket) -> `call_cancelled` (`by: browser`, `closed: browser`) + Audit log.
+    {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let home = tempfile::tempdir().unwrap();
+        let (launcher, _browsers) = Launcher::scripted(None);
+        let engine = engine(Metrics::none(), launcher);
+        let (quit_tx, mut quit_rx) = tokio::sync::oneshot::channel::<()>();
+
+        runtime().block_on(async {
+            #[expect(
+                clippy::disallowed_types,
+                reason = "in-process CDP WebSocket stand-in binds a loopback listener for BrowserQuit test"
+            )]
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/pause-quit");
+
+            let browser_server = tokio::spawn(async move {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                let mut page = Page::blank();
+                loop {
+                    tokio::select! {
+                        _ = &mut quit_rx => {
+                            let _ = ws.close(None).await;
+                            return;
+                        }
+                        incoming = ws.next() => {
+                            let Some(Ok(Message::Text(text))) = incoming else {
+                                return;
+                            };
+                            let command: Value = serde_json::from_str(text.as_str()).unwrap();
+                            let method = command["method"].as_str().unwrap();
+                            let mut answer = match answered(method, &command["params"], &mut page) {
+                                Ok((result, _)) => json!({ "result": result }),
+                                Err(error) => json!({ "error": error }),
+                            };
+                            answer["id"] = command["id"].clone();
+                            if let Some(session) = command.get("sessionId") {
+                                answer["sessionId"] = session.clone();
+                            }
+                            if ws.send(Message::Text(answer.to_string().into())).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+
+            let (network, dialer) = transport::in_memory();
+            let driver = async {
+                let mut client = RpcClient::connect(&dialer, "rust", Value::Null).await;
+                client
+                    .call("run.start", &json!({ "run_id": RUN, "settings": {} }))
+                    .await;
+                let session = client
+                    .call(
+                        "run.new_session",
+                        &json!({
+                            "run_id": RUN,
+                            "source": { "kind": "cdp_url", "url": ws_url }
+                        }),
+                    )
+                    .await;
+                let opened = client
+                    .call(
+                        "session.new_page",
+                        &json!({ "session_id": session["session_id"] }),
+                    )
+                    .await;
+                let page_id = opened["page_id"].clone();
+
+                let before = client.call("run.progress", &json!({ "run_id": RUN })).await;
+                let pause_id = client
+                    .start("page.pause", &json!({ "page_id": page_id, "timeout": null }))
+                    .await;
+                let _ = client
+                    .call("run.progress", &json!({ "run_id": RUN, "after": before["position"] }))
+                    .await;
+
+                let _ = quit_tx.send(());
+                let reply = client.answer(pause_id).await;
+                assert_eq!(
+                    reply["error"]["data"]["code"],
+                    json!("call_cancelled"),
+                    "browser quit during pause must raise call_cancelled: {reply}"
+                );
+                assert_eq!(reply["error"]["data"]["by"], json!("browser"));
+                assert_eq!(reply["error"]["data"]["closed"], json!("browser"));
+
+                client.call("run.finish", &json!({ "run_id": RUN })).await;
+                client.close().await;
+            };
+            let dependencies = Dependencies {
+                clock: Clock::paused(SystemTime::UNIX_EPOCH),
+                ..dependencies(home.path())
+            };
+            let (ended, (), _) = tokio::join!(
+                engine.run_attached(Network::InMemory(network), dependencies),
+                driver,
+                browser_server,
+            );
+            ended.expect("the engine got its Connection");
+        });
+        let audit = audit_pause_entries(home.path());
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0]["details"]["by"], json!("browser"));
+        assert_eq!(audit[0]["details"]["closed"], json!("browser"));
+    }
 }

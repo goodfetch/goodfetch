@@ -365,6 +365,7 @@ impl Pages {
                 limit: deadline.limit().clone(),
                 duration: deadline.duration(),
                 spent,
+                progress: Some(page.run.progress.clone()),
             }),
             form: context.form(),
             owner: &page.owner,

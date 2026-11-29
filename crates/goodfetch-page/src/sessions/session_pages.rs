@@ -589,6 +589,7 @@ impl Sessions {
                 PageValue::clone(&opener.driver.value()),
                 run.identity.clock(),
             )
+            .with_progress(run.progress.clone(), run.identity.clock())
             .with_reader(opener.driver.reader().map(Reader::for_page));
         let adopted = self
             .adopt(Adopting {

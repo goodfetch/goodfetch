@@ -310,7 +310,8 @@ pub fn contribution_with(
         &pages,
     );
     let contribution = with_page_read_handlers(contribution, &pages);
-    let contribution = with_session_handlers(contribution, &pages.sessions, &remote);
+    let contribution =
+        with_session_handlers(contribution, &pages.sessions, &pages.code_sources, &remote);
     let contribution = with_save_identity_handler(contribution, &pages.sessions);
     let contribution = storage::with_storage_handlers(contribution, &pages);
     let contribution = recovery_ladder::with_recovery_handlers(contribution, &pages);
@@ -593,6 +594,7 @@ async fn gesture(
             limit,
             duration,
             spent,
+            progress: Some(page.run.progress.clone()),
         },
         form,
         hiding: page
@@ -643,9 +645,11 @@ fn pattern_of(matcher: &UrlMatcher) -> Result<UrlPattern, CallError> {
 fn with_session_handlers(
     contribution: Contribution,
     sessions: &Sessions,
+    code_sources: &CodeSources,
     remote: &Arc<RemoteSessions>,
 ) -> Contribution {
     let (opening, paging, closing) = (sessions.clone(), sessions.clone(), sessions.clone());
+    let paging_sources = code_sources.clone();
     let opening_remote = Arc::clone(remote);
     let (listing, listening, closing_page) = (sessions.clone(), sessions.clone(), sessions.clone());
     contribution
@@ -711,14 +715,23 @@ fn with_session_handlers(
             &SESSION_NEW_PAGE,
             move |params: NewSessionPageParams, context: CallContext| {
                 let sessions = paging.clone();
+                let code_sources = paging_sources.clone();
                 async move {
-                    Box::pin(sessions.new_page(
+                    let opened = Box::pin(sessions.new_page(
                         &params.session_id,
                         &params.settings,
                         &HeldPlace::default(),
                         &context,
                     ))
-                    .await
+                    .await?;
+                    if let Ok(page) = sessions.page(&opened.page_id).await
+                        && let Some(settings) = page.run.identity.settings()
+                    {
+                        code_sources
+                            .ensure_webhooks(&page.run.engine, settings.resolved())
+                            .await;
+                    }
+                    Ok(opened)
                 }
             },
         ))
@@ -989,7 +1002,7 @@ async fn open_default_page(
     {
         pages
             .code_sources
-            .ensure_webhooks(&page.run.identity, settings.resolved())
+            .ensure_webhooks(&page.run.engine, settings.resolved())
             .await;
     }
     Ok(opened)
@@ -1804,7 +1817,10 @@ impl Pages {
         };
         // A consent wall the runner found on the navigation's document is
         // the navigation's, once the runner judged it (ADR 0048).
-        if let Err(error) = self.consent_verdict(page_id, &page, true).await {
+        if let Err(error) = self
+            .consent_verdict(page_id, &page, true, context.form())
+            .await
+        {
             page.owner.interception().discard_cached_navigation();
             return Err(error);
         }
@@ -1822,8 +1838,9 @@ impl Pages {
     }
 
     /// Fills `params.locator` with either a literal `value` or a bound
-    /// `secret` placeholder (explicit `secret` or `%name%` in `value`, ADR
-    /// 0092, ticket #733).
+    /// `secret` placeholder (ADR 0092, ticket #733). Literal strings such as
+    /// `"%PATH%"` are typed verbatim; Secret placeholders are always passed
+    /// through the typed `secret` field.
     async fn fill(&self, params: FillParams, context: &CallContext) -> Result<Acted, CallError> {
         let placeholder = if let Some(secret) = params.secret {
             if !params.value.is_empty() {
@@ -1834,17 +1851,7 @@ impl Pages {
             }
             Some(secret)
         } else {
-            params
-                .value
-                .strip_prefix('%')
-                .and_then(|rest| rest.strip_suffix('%'))
-                .filter(|name| {
-                    !name.is_empty()
-                        && name
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-                })
-                .map(str::to_owned)
+            None
         };
         let action = if let Some(placeholder) = placeholder {
             let (page, _) = self
@@ -1876,7 +1883,7 @@ impl Pages {
                 .expect("invariant: the Session's own settings opened beneath its Run's")
         });
         crate::placeholders::BoundSecret::bind(
-            (&page.run.identity, &page.run.keys),
+            (&page.run.identity, &page.run.engine, &page.run.keys),
             settings.as_ref(),
             placeholder,
             &self.code_sources,
@@ -1901,14 +1908,38 @@ impl Pages {
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         let outcome = gesture(&page, operation, &locator, action, spent, context.form()).await?;
-        if let Some(reason) = outcome.needs_human_pause {
+        if let Some(pending) = outcome.needs_human_pause {
             let pause_params = goodfetch_protocol::page::pause::PagePauseParams {
                 page_id: locator.page_id.clone(),
-                reason: Some(reason),
+                reason: Some(pending.reason),
                 until: None,
                 timeout: None,
             };
-            self.pause_with_form(pause_params, context.form()).await?;
+            if let Err(error) = self
+                .pause_with_origin(
+                    pause_params,
+                    context.form(),
+                    goodfetch_protocol::run::PauseOrigin::Engine {
+                        step: goodfetch_protocol::run::EngineStep::LoginRecovery,
+                    },
+                )
+                .await
+            {
+                if error.code() == goodfetch_protocol::connection::DEADLINE_EXCEEDED.name {
+                    return Err(crate::code_sources::code_source_unavailable(
+                        &pending.placeholder,
+                        &pending.source_name,
+                        pending.provider,
+                        goodfetch_protocol::secrets::SecretFailure::NoCode,
+                        format!(
+                            "Human pause for `{}` expired without a code: {}",
+                            pending.placeholder,
+                            error.message()
+                        ),
+                    ));
+                }
+                return Err(error);
+            }
         }
         if outcome.password_filled {
             page.page_check.login.note_password_filled();
@@ -2123,9 +2154,13 @@ impl Pages {
             let started = page.clock.now();
             match limit(&page)? {
                 Some(limit) => {
-                    limit
-                        .within(&page.clock, WaitedFor::BROWSER_ANSWER, arming)
-                        .await?;
+                    tokio::select! {
+                        biased;
+                        () = arming => {}
+                        () = page.run.progress.sleep_unpaused(&page.clock, limit.duration()) => {
+                            return Err(limit.exceeded(WaitedFor::BROWSER_ANSWER, limit.duration()));
+                        }
+                    }
                 }
                 None => arming.await,
             }
@@ -2143,7 +2178,8 @@ impl Pages {
         if let Some(failure) = Self::left_failure(&page) {
             return Err(failure);
         }
-        self.consent_verdict(page_id, &page, false).await?;
+        self.consent_verdict(page_id, &page, false, Form::Catalog)
+            .await?;
         self.judge_unjudged(&page, page_id, None).await?;
         Ok(page)
     }
@@ -2159,6 +2195,7 @@ impl Pages {
         page_id: &PageId,
         page: &OpenPage,
         navigated: bool,
+        form: Form,
     ) -> Result<(), CallError> {
         let walls = page.owner.consent_walls();
         // With `consent.handling: off` no runner looks, so there is nothing
@@ -2177,8 +2214,8 @@ impl Pages {
         if !walls.verdict(*limit, page.clock).await {
             tracing::debug!(page_id = %page_id.0, "the Consent prompt runner gave no verdict on a prompt it found within the action deadline");
         }
-        if let Some(domain) = walls.take_ask_domain() {
-            Box::pin(self.pause_with_form(
+        if let Some((domain, wall)) = walls.take_ask() {
+            if let Err(error) = Box::pin(self.pause_with_origin(
                 goodfetch_protocol::page::pause::PagePauseParams {
                     page_id: page_id.clone(),
                     reason: Some(format!(
@@ -2187,9 +2224,23 @@ impl Pages {
                     until: None,
                     timeout: None,
                 },
-                goodfetch_protocol::connection::Form::Rust,
+                form,
+                goodfetch_protocol::run::PauseOrigin::Engine {
+                    step: goodfetch_protocol::run::EngineStep::Approval,
+                },
             ))
-            .await?;
+            .await
+            {
+                if error.code() == goodfetch_protocol::connection::DEADLINE_EXCEEDED.name
+                    || error.code() == goodfetch_protocol::page::pause::HUMAN_PAUSE_DECLINED.name
+                {
+                    if let Some(wall) = wall {
+                        walls.put(wall);
+                    }
+                    self.consent_wall(page_id)?;
+                }
+                return Err(error);
+            }
             return Ok(());
         }
         self.consent_wall(page_id)

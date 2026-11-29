@@ -584,6 +584,7 @@ pub(crate) fn events_run(run: &BrowserRun) -> page_events::RunPowers {
         files: run.files.clone(),
         secrets: run.keys.secrets().clone(),
         trace: run.trace.clone(),
+        progress: Some(run.progress.clone()),
     }
 }
 
@@ -1372,6 +1373,7 @@ impl Sessions {
         };
         let driver = driver
             .with_value(value, run.identity.clock())
+            .with_progress(run.progress.clone(), run.identity.clock())
             .with_reader(self.handler_pages.reader(run.identity.id(), session));
         let open_session = Arc::clone(&open);
         // Its set-up is the rest of its opening (ADR 0140's C7).
@@ -1566,6 +1568,7 @@ impl Sessions {
         };
         let driver = driver
             .with_value(value, run.identity.clock())
+            .with_progress(run.progress.clone(), run.identity.clock())
             .with_reader(self.handler_pages.reader(run.identity.id(), session));
         let open_session = Arc::clone(&open);
         let page = counted_as_opening(
@@ -2340,7 +2343,9 @@ impl Sessions {
         lease_holds(value)?;
         let (driver, in_browser) = open.seat.new_engine_page(races).await?;
         Ok(EnginePage {
-            driver: driver.with_value(value.clone(), open.run.identity.clock()),
+            driver: driver
+                .with_value(value.clone(), open.run.identity.clock())
+                .with_progress(open.run.progress.clone(), open.run.identity.clock()),
             in_browser: Some(in_browser),
             owner: TaskStarter::clone(&open.owner),
         })

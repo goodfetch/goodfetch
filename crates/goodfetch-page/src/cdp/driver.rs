@@ -1897,6 +1897,18 @@ impl PageDriver {
         self
     }
 
+    /// Attaches the Run's [`goodfetch_engine::runs::Progress`] to this page's
+    /// waits so active Human pauses suspend enclosing navigation and request
+    /// deadlines (ADRs 0080 and 0092).
+    pub(crate) fn with_progress(
+        mut self,
+        progress: goodfetch_engine::runs::Progress,
+        clock: Clock,
+    ) -> Self {
+        self.waits = Some(PermitWaits::with_progress(clock, Some(progress)));
+        self
+    }
+
     /// What the page carries for Foxhound for the request it serves now.
     pub(crate) fn value(&self) -> Arc<PageValue> {
         self.value.now()

@@ -15,7 +15,7 @@ use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::runs::RunKeys;
 use goodfetch_engine::secrets::{self, Purpose, RunSecrets, SecretError};
 use goodfetch_engine::settings::Resolved;
-use goodfetch_engine::{CallError, named};
+use goodfetch_engine::{CallError, EngineContext, named};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::request::{JsonSecret, PageRequestParams, SecretHeader};
 use goodfetch_protocol::secret_reference::SecretReference;
@@ -254,12 +254,22 @@ pub(crate) struct Placeholders {
     json: Option<JsonBody>,
 }
 
+/// Context for a Human pause raised when a `code_source` produced no code
+/// within its window and `session.recovery.human_pause` is enabled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingCodePause {
+    pub(crate) placeholder: String,
+    pub(crate) source_name: String,
+    pub(crate) provider: &'static str,
+    pub(crate) reason: String,
+}
+
 /// Outcome of resolving a [`BoundSecret`]: either a value to type into the
 /// field, or a request to raise a Human pause when a `code_source` produced no
 /// code within its window and `session.recovery.human_pause` is enabled.
 pub(crate) enum ResolvedSecret {
     Value(SecretString),
-    NeedsHumanPause { reason: String },
+    NeedsHumanPause(PendingCodePause),
 }
 
 enum SecretTarget {
@@ -279,6 +289,8 @@ enum SecretTarget {
 /// ADR 0092, tickets #733 and #734).
 pub(crate) struct BoundSecret {
     run: RunIdentity,
+    engine: EngineContext,
+    settings: Option<Resolved>,
     secrets: RunSecrets,
     target: SecretTarget,
 }
@@ -292,7 +304,7 @@ impl BoundSecret {
     /// `secret_unbound` when no scope binds `placeholder`; `secret_unavailable`
     /// when `placeholder` names a `code_source` not configured in `code_sources`.
     pub(crate) fn bind(
-        (run, keys): (&RunIdentity, &RunKeys),
+        (run, engine, keys): (&RunIdentity, &EngineContext, &RunKeys),
         settings: Option<&Resolved>,
         placeholder: &str,
         sources: &CodeSources,
@@ -355,6 +367,8 @@ impl BoundSecret {
         };
         Ok(Self {
             run: run.clone(),
+            engine: engine.clone(),
+            settings: Some(settings.clone()),
             secrets: keys.secrets().clone(),
             target,
         })
@@ -452,17 +466,22 @@ impl BoundSecret {
                     source,
                     secrets: &self.secrets,
                     run: &self.run,
+                    engine: &self.engine,
+                    settings: self.settings.as_ref(),
                     layer: *layer,
                 };
                 if let Some(code) = sources.fetch_code(&request).await? {
                     return Ok(ResolvedSecret::Value(code));
                 }
                 if *human_pause {
-                    return Ok(ResolvedSecret::NeedsHumanPause {
+                    return Ok(ResolvedSecret::NeedsHumanPause(PendingCodePause {
+                        placeholder: placeholder.clone(),
+                        source_name: source_name.clone(),
+                        provider: kind_name(&source.kind),
                         reason: format!(
                             "No two-factor code arrived from code source `{source_name}` for `{placeholder}`"
                         ),
-                    });
+                    }));
                 }
                 Err(code_source_unavailable(
                     placeholder,

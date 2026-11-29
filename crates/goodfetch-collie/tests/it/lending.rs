@@ -181,7 +181,8 @@ fn lent_page_command_table_interception_cleanup_and_provenance() {
         "locator.fill",
         &json!({
             "locator": { "page_id": page.page_id, "selector": "#pw" },
-            "value": "%pw%"
+            "value": "",
+            "secret": "pw"
         }),
     );
     assert_eq!(

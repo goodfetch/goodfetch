@@ -23,6 +23,10 @@
 //! nothing, the locator waits (ADR 0080): a state of the locator's one
 //! element, or a count of its matches, under `timeout.wait`, outside any
 //! gesture's turn.
+//!
+//! Size: one concern — actionability checking, trusted input dispatch,
+//! unpaused deadline tracking, and locator wait polling sharing the guard's
+//! isolated-world protocol and error builders.
 
 mod check;
 mod human;
@@ -37,7 +41,7 @@ use goodfetch_counted_work::Row;
 use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::lease::LeaseCheck;
-use goodfetch_engine::runs::RunSendWindow;
+use goodfetch_engine::runs::{Progress, RunSendWindow};
 use goodfetch_protocol::connection::{DEADLINE_EXCEEDED, DeadlineExceededDetails, Form};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::waits::{Count, ElementState};
@@ -54,7 +58,7 @@ use crate::hiding::Hidden;
 use crate::human_input::{PageHumanInput, Point, Viewport};
 use crate::page_owner::PageOwner;
 use crate::page_reads::Turn;
-use crate::placeholders::{BoundSecret, ResolvedSecret};
+use crate::placeholders::{BoundSecret, PendingCodePause, ResolvedSecret};
 
 /// The disarm, which says where the gesture landed.
 const DISARM: &str = include_str!("guard/disarm.js");
@@ -146,6 +150,9 @@ pub(crate) struct Window {
     /// What the call spent of it before its work began, waiting for its
     /// page's `Runtime` (ADR 0019).
     pub(crate) spent: Duration,
+    /// The Run's progress, so active Human pauses suspend this window's clock
+    /// (ADRs 0080 and 0092); `None` for probes running inside a pause itself.
+    pub(crate) progress: Option<Progress>,
 }
 
 impl Window {
@@ -222,9 +229,16 @@ pub(crate) struct Acted {
     /// it a login (ADR 0006, ticket #2447).
     pub(crate) password_filled: bool,
     /// When a `code_source`-bound `fill` received no code within its window and
-    /// `session.recovery.human_pause` is enabled, the reason for the Human
+    /// `session.recovery.human_pause` is enabled, the details for the Human
     /// pause to raise after releasing the guard's turn (ADR 0092, ticket #734).
-    pub(crate) needs_human_pause: Option<String>,
+    pub(crate) needs_human_pause: Option<PendingCodePause>,
+}
+
+async fn sleep_window(clock: &Clock, progress: Option<&Progress>, duration: Duration) {
+    match progress {
+        Some(progress) => progress.sleep_unpaused(clock, duration).await,
+        None => clock.sleep(duration).await,
+    }
 }
 
 /// Performs `request` on `page`, through the guard, timed by `clock`. The
@@ -253,7 +267,6 @@ pub(crate) async fn act(
     request: Request<'_>,
     clock: &Clock,
 ) -> Result<Acted, CallError> {
-    let started = clock.now();
     let asked = Asked {
         selector: request.selector,
         form: request.form,
@@ -261,19 +274,20 @@ pub(crate) async fn act(
     };
     // A check answers within its slice of the deadline, so the guard's own
     // loop reports what it saw last; past that, the page is not answering.
-    let unanswered = started + request.window.left() + SLICE;
-    let spent = request.window.spent;
+    let left = request.window.left();
+    let total = request.window.duration;
+    let progress = request.window.progress.clone();
     tokio::select! {
         biased;
         acted = Box::pin(attempt(page, request, clock)) => acted,
-        () = clock.sleep_until(unanswered) => Err(at_deadline(
+        () = sleep_window(clock, progress.as_ref(), left + SLICE) => Err(at_deadline(
             asked,
             Seen::Waiting {
                 step: Step::Attached,
                 observed: "the page answered none of the action's checks in time: its main thread is busy, or another action holds its turn".to_owned(),
                 matches: Vec::new(),
             },
-            clock.now() - started + spent,
+            total + SLICE,
         )),
     }
 }
@@ -292,15 +306,21 @@ async fn attempt(
     // Every command the attempt sends counts on its kind's row: its checks,
     // its input, its disarm and its wait for a navigation it started alike.
     let page = &page.counting(request.action.commands(request.human_input.is_some()));
-    let started = clock.now();
-    let end = started + request.window.left();
+    let left = request.window.left();
+    let progress = request.window.progress.clone();
+    let mut expired = std::pin::pin!(sleep_window(clock, progress.as_ref(), left));
+    let mut last = Seen::waiting(Step::Attached, "the action waited its turn on the page");
+    let turn_guard = tokio::select! {
+        biased;
+        guard = request.owner.turn() => guard?,
+        () = &mut expired => return Err(deadline_error(&request, last, left)),
+    };
     let mut turn = Turn::granted(
         CdpPage::of(page),
         request.owner.worlds().clone(),
         request.operation,
-        request.owner.turn().await?,
+        turn_guard,
     );
-    let mut last = Seen::waiting(Step::Attached, "the action waited its turn on the page");
     let mut human_scrolled = false;
     // A scroll is made by the check that finds its target ready, so the
     // window is marked before the first check may make it.
@@ -312,9 +332,8 @@ async fn attempt(
         // to the disarm, and lent between two checks to the Consent prompt
         // runner's clicks.
         turn.lend_pointer().await;
-        let remaining = end.saturating_duration_since(clock.now());
-        if remaining.is_zero() {
-            return Err(deadline_error(&request, last, clock.now() - started));
+        if left.is_zero() {
+            return Err(deadline_error(&request, last, left));
         }
         let target = request
             .handle
@@ -322,17 +341,19 @@ async fn attempt(
         let human_scroll = request.human_input.is_some()
             && !human_scrolled
             && !matches!(request.action, Action::Scroll);
-        let argument = check::argument(
-            target,
-            request.action.kind(),
-            remaining.min(SLICE),
-            human_scroll,
-        );
-        let seen = match turn.check(CHECK, argument).await {
+        let argument =
+            check::argument(target, request.action.kind(), left.min(SLICE), human_scroll);
+        let check_result = tokio::select! {
+            biased;
+            res = turn.check(CHECK, argument) => res,
+            () = &mut expired => return Err(deadline_error(&request, last, left)),
+        };
+        let seen = match check_result {
             Ok(value) => Seen::read(&value).map_err(|error| unreadable(&value, &error))?,
             Err(Unanswered::WorldGone) => continue,
             Err(Unanswered::Failed(error)) => return Err(error),
         };
+        let step_end = clock.now() + left;
         match seen {
             Seen::Scroll {
                 dx,
@@ -349,7 +370,7 @@ async fn attempt(
                         input,
                         (dx, dy),
                         Viewport { width, height },
-                        (clock, end),
+                        (clock, step_end),
                     )
                     .await?;
                 }
@@ -361,8 +382,14 @@ async fn attempt(
                 height,
             } => {
                 let (target, viewport) = (Point { x, y }, Viewport { width, height });
-                match perform_pointer(page, &mut turn, &request, (target, viewport), (clock, end))
-                    .await?
+                match perform_pointer(
+                    page,
+                    &mut turn,
+                    &request,
+                    (target, viewport),
+                    (clock, step_end),
+                )
+                .await?
                 {
                     PointerOutcome::Landed(watch) => {
                         drop(turn);
@@ -387,7 +414,7 @@ async fn attempt(
                     &request,
                     (set_value, password),
                     frame_url,
-                    (clock, end),
+                    (clock, step_end),
                 )
                 .await?
                 {
@@ -473,9 +500,9 @@ async fn perform_focused(
                     )
                     .await
                 }
-                ResolvedSecret::NeedsHumanPause { reason } => Ok(FocusedOutcome::Done(Acted {
+                ResolvedSecret::NeedsHumanPause(pending) => Ok(FocusedOutcome::Done(Acted {
                     password_filled: false,
-                    needs_human_pause: Some(reason),
+                    needs_human_pause: Some(pending),
                 })),
             }
         }
@@ -812,8 +839,14 @@ pub(crate) async fn wait(
     wait: Wait<'_>,
     clock: &Clock,
 ) -> Result<Waited, CallError> {
-    let started = clock.now();
-    let end = wait.window.as_ref().map(|window| started + window.left());
+    let window_left = wait.window.as_ref().map(Window::left);
+    let window_progress = wait.window.as_ref().and_then(|w| w.progress.clone());
+    let mut expired = std::pin::pin!(async {
+        match window_left {
+            Some(left) => sleep_window(clock, window_progress.as_ref(), left).await,
+            None => std::future::pending::<()>().await,
+        }
+    });
     let (step, bounds) = match wait.awaited {
         Awaited::State(state) => (Step::waiting_for(state), (None, None)),
         Awaited::Count(count) => (Step::Count, (count.min, count.max)),
@@ -829,27 +862,50 @@ pub(crate) async fn wait(
         .reads(CdpPage::of(page))
         .await?
         .counting(Row::ActionCheckCommands);
+    let slice = window_left.map_or(SLICE, |left| left.min(SLICE));
     loop {
-        let remaining = end.map_or(SLICE, |end| end.saturating_duration_since(clock.now()));
-        if remaining.is_zero()
+        if window_left.is_some_and(|left| left.is_zero())
             && let Some(window) = wait.window
         {
-            let elapsed = clock.now() - started + window.spent;
             let asked = Asked {
                 selector: wait.selector,
                 form: wait.form,
                 limit: window.limit,
             };
-            return Err(at_deadline(asked, last, elapsed));
+            return Err(at_deadline(asked, last, window.duration));
         }
-        let argument =
-            check::wait_argument(wait.selector, step.as_str(), bounds, remaining.min(SLICE));
+        let argument = check::wait_argument(wait.selector, step.as_str(), bounds, slice);
         // Each of a wait's checks makes the guard's world again, a command of
         // its own (X11).
         page.work().count(Row::ActionScriptSends);
-        let Some(value) = checking.in_page(CHECK, argument, wait.operation).await? else {
+        let checked = tokio::select! {
+            biased;
+            res = checking.in_page(CHECK, argument, wait.operation) => res?,
+            () = &mut expired => {
+                let window = wait.window.expect("invariant: expired fires only with a window");
+                let asked = Asked {
+                    selector: wait.selector,
+                    form: wait.form,
+                    limit: window.limit,
+                };
+                return Err(at_deadline(asked, last, window.duration));
+            }
+        };
+        let Some(value) = checked else {
             // The document went, or is not yet: checked again in the next.
-            clock.sleep(remaining.min(RECHECK)).await;
+            tokio::select! {
+                biased;
+                () = clock.sleep(slice.min(RECHECK)) => {}
+                () = &mut expired => {
+                    let window = wait.window.expect("invariant: expired fires only with a window");
+                    let asked = Asked {
+                        selector: wait.selector,
+                        form: wait.form,
+                        limit: window.limit,
+                    };
+                    return Err(at_deadline(asked, last, window.duration));
+                }
+            }
             continue;
         };
         match Seen::read(&value).map_err(|error| unreadable(&value, &error))? {

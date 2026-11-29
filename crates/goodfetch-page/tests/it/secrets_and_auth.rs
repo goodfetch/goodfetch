@@ -408,13 +408,14 @@ fn secret_fill_types_on_bound_domain_and_refuses_other_origin_without_leaking_ca
                 .await;
             let page_id = page["page_id"].as_str().unwrap().to_owned();
 
-            // 1. Bound domain: types the resolved secret via `%name%` syntax.
+            // 1. Bound domain: types the resolved secret via typed `secret` field.
             let filled = client
                 .call(
                     "locator.fill",
                     &json!({
                         "locator": { "page_id": page_id, "selector": "#password" },
-                        "value": "%site_pw%",
+                        "value": "",
+                        "secret": "site_pw",
                     }),
                 )
                 .await;
@@ -828,4 +829,303 @@ fn model_surface_setting_http_credentials_gets_setting_locked() {
         );
         ended.unwrap();
     });
+}
+
+/// Literal strings shaped like `%NAME%` passed via `locator.fill`'s `value`
+/// are typed verbatim rather than intercepted as Secret placeholders (ADR 0092).
+///
+/// Covers: story:5-86, operation:locator.fill
+#[test]
+fn locator_fill_types_literal_percent_tokens_verbatim() {
+    let home = tempfile::tempdir().unwrap();
+    let (launcher, browsers) = Launcher::scripted(None);
+    let engine = engine(Metrics::none(), launcher);
+    let (_action_tx, action_rx) = mpsc::channel(8);
+    let observed = Observed::default();
+
+    runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let driver = async {
+            let mut client = RpcClient::connect(&dialer, "rust").await;
+            client
+                .call("run.start", &json!({ "run_id": RUN, "settings": {} }))
+                .await;
+            let page = client.call("run.new_page", &json!({ "run_id": RUN })).await;
+            let page_id = page["page_id"].as_str().unwrap().to_owned();
+
+            let filled = client
+                .call(
+                    "locator.fill",
+                    &json!({
+                        "locator": { "page_id": page_id, "selector": "#env" },
+                        "value": "%PATH%",
+                    }),
+                )
+                .await;
+            assert!(
+                filled.is_object(),
+                "expected literal %PATH% fill to succeed: {filled}"
+            );
+            assert_eq!(
+                observed.inserted_text.lock().unwrap().as_slice(),
+                &["%PATH%".to_owned()]
+            );
+
+            client.call("run.finish", &json!({ "run_id": RUN })).await;
+            client.close().await;
+        };
+        let deps = Dependencies {
+            clock: Clock::paused(SystemTime::UNIX_EPOCH),
+            ..dependencies(home.path())
+        };
+        let (ended, (), ()) = tokio::join!(
+            engine.run_attached(transport::Network::InMemory(network), deps),
+            scripted_browser(browsers, action_rx, observed.clone()),
+            driver,
+        );
+        ended.unwrap();
+    });
+}
+
+/// `session.http_credentials` validates registrable domains at settings load
+/// and refuses 401 challenges on hosts covered by `tls.accept_invalid_certs`
+/// or on pages other code may read (`secret_input_refused`, ADR 0092).
+///
+/// Covers: story:5-86, setting:session.http_credentials, error:setting_invalid, error:secret_input_refused
+#[test]
+fn http_credentials_validates_registrable_domains_and_refuses_tls_exception_and_other_code() {
+    // 1. Subdomain in `session.http_credentials.domains` is refused as non-registrable.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let (launcher, _browsers) = Launcher::scripted(None);
+        let engine = engine(Metrics::none(), launcher);
+        runtime().block_on(async {
+            let (network, dialer) = transport::in_memory();
+            let driver = async {
+                let mut client = RpcClient::connect(&dialer, "rust").await;
+                client
+                    .call("run.start", &json!({ "run_id": RUN, "settings": {} }))
+                    .await;
+                let id = client
+                    .start(
+                        "run.new_session",
+                        &json!({
+                            "run_id": RUN,
+                            "settings": {
+                                "session.http_credentials": [{
+                                    "username": "alice",
+                                    "password": "env:HTTP_PW",
+                                    "domains": ["sub.auth.test"],
+                                }]
+                            }
+                        }),
+                    )
+                    .await;
+                let refused = client.answer(id).await;
+                assert_eq!(
+                    refused["error"]["data"]["code"],
+                    json!("setting_invalid"),
+                    "expected setting_invalid for non-registrable subdomain: {refused}"
+                );
+                assert!(
+                    refused["error"]["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("auth.test"),
+                    "expected error to name registrable domain auth.test: {refused}"
+                );
+                client.call("run.finish", &json!({ "run_id": RUN })).await;
+                client.close().await;
+            };
+            let deps = Dependencies {
+                clock: Clock::paused(SystemTime::UNIX_EPOCH),
+                ..dependencies(home.path())
+            };
+            let (ended, ()) = tokio::join!(
+                engine.run_attached(transport::Network::InMemory(network), deps),
+                driver,
+            );
+            ended.unwrap();
+        });
+    }
+
+    // 2. Host under `tls.accept_invalid_certs` -> auth challenge cancelled without credentials.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let config_dir = home.path().join("0.0");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            config_dir.join("configuration.toml"),
+            "version = \"0.1\"\n\n[settings.tls.accept_invalid_certs]\n\"auth.test\" = \"any\"\n",
+        )
+        .unwrap();
+        let (launcher, browsers) = Launcher::scripted(None);
+        let engine = engine(Metrics::none(), launcher);
+        let (action_tx, action_rx) = mpsc::channel(8);
+        let observed = Observed::default();
+        runtime().block_on(async {
+            let (network, dialer) = transport::in_memory();
+            let driver = async {
+                let mut client = RpcClient::connect(&dialer, "rust").await;
+                client
+                    .call("run.start", &json!({ "run_id": RUN, "settings": {} }))
+                    .await;
+                let session = client
+                    .call(
+                        "run.new_session",
+                        &json!({
+                            "run_id": RUN,
+                            "settings": {
+                                "session.http_credentials": [{
+                                    "username": "alice",
+                                    "password": "env:HTTP_PW",
+                                    "domains": ["auth.test"],
+                                }]
+                            }
+                        }),
+                    )
+                    .await;
+                client
+                    .call(
+                        "session.new_page",
+                        &json!({ "session_id": session["session_id"] }),
+                    )
+                    .await;
+                action_tx
+                    .send(BrowserAction::AuthRequired {
+                        request_id: "tls-auth-1".to_owned(),
+                        url: "https://auth.test/secret".to_owned(),
+                        scheme: "Basic".to_owned(),
+                    })
+                    .await
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while observed.auth_answers.lock().unwrap().is_empty() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                let answers = observed.auth_answers.lock().unwrap().clone();
+                assert_eq!(
+                    answers[0]["authChallengeResponse"]["response"],
+                    json!("CancelAuth"),
+                    "expected CancelAuth on tls.accept_invalid_certs host: {answers:?}"
+                );
+                assert!(
+                    answers[0]["authChallengeResponse"]
+                        .get("password")
+                        .is_none()
+                );
+                client.call("run.finish", &json!({ "run_id": RUN })).await;
+                drop(action_tx);
+                client.close().await;
+            };
+            let mut deps = Dependencies {
+                clock: Clock::paused(SystemTime::UNIX_EPOCH),
+                ..dependencies(home.path())
+            };
+            deps.environment
+                .insert("HTTP_PW".into(), "super-secret-http-pw".into());
+            let (ended, (), ()) = tokio::join!(
+                engine.run_attached(transport::Network::InMemory(network), deps),
+                scripted_browser(browsers, action_rx, observed.clone()),
+                driver,
+            );
+            ended.unwrap();
+        });
+    }
+
+    // 3. Page lent to external CDP client (`other_code_may_read`) -> CancelAuth without credentials.
+    {
+        let home = tempfile::tempdir().unwrap();
+        let (launcher, browsers) = Launcher::scripted(None);
+        let engine = engine(Metrics::none(), launcher);
+        let (action_tx, action_rx) = mpsc::channel(8);
+        let observed = Observed::default();
+        runtime().block_on(async {
+            let (network, dialer) = transport::in_memory();
+            let driver = async {
+                let mut client = RpcClient::connect(&dialer, "rust").await;
+                client
+                    .call("run.start", &json!({ "run_id": RUN, "settings": {} }))
+                    .await;
+                let session = client
+                    .call(
+                        "run.new_session",
+                        &json!({
+                            "run_id": RUN,
+                            "settings": {
+                                "session.http_credentials": [{
+                                    "username": "alice",
+                                    "password": "env:HTTP_PW",
+                                    "domains": ["auth.test"],
+                                }]
+                            }
+                        }),
+                    )
+                    .await;
+                let page = client
+                    .call(
+                        "session.new_page",
+                        &json!({ "session_id": session["session_id"] }),
+                    )
+                    .await;
+                let page_id = page["page_id"].as_str().unwrap().to_owned();
+                let lend = client
+                    .call("page.lend", &json!({ "page_id": page_id }))
+                    .await;
+                let endpoint_id = lend["cdp_endpoint_id"].as_str().unwrap().to_owned();
+
+                action_tx
+                    .send(BrowserAction::AuthRequired {
+                        request_id: "lent-auth-1".to_owned(),
+                        url: "https://auth.test/secret".to_owned(),
+                        scheme: "Basic".to_owned(),
+                    })
+                    .await
+                    .unwrap();
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while observed.auth_answers.lock().unwrap().is_empty() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                let answers = observed.auth_answers.lock().unwrap().clone();
+                assert_eq!(
+                    answers[0]["authChallengeResponse"]["response"],
+                    json!("CancelAuth"),
+                    "expected CancelAuth when other_code_may_read: {answers:?}"
+                );
+                assert!(
+                    answers[0]["authChallengeResponse"]
+                        .get("password")
+                        .is_none()
+                );
+
+                let _ = client
+                    .call(
+                        "cdp_endpoint.close",
+                        &json!({ "cdp_endpoint_id": endpoint_id }),
+                    )
+                    .await;
+                client.call("run.finish", &json!({ "run_id": RUN })).await;
+                drop(action_tx);
+                client.close().await;
+            };
+            let mut deps = Dependencies {
+                clock: Clock::paused(SystemTime::UNIX_EPOCH),
+                ..dependencies(home.path())
+            };
+            deps.environment
+                .insert("HTTP_PW".into(), "super-secret-http-pw".into());
+            let (ended, (), ()) = tokio::join!(
+                engine.run_attached(transport::Network::InMemory(network), deps),
+                scripted_browser(browsers, action_rx, observed.clone()),
+                driver,
+            );
+            ended.unwrap();
+        });
+    }
 }

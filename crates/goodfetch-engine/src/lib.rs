@@ -126,7 +126,7 @@ pub use composition::{
     Driver, Enclose, Guard, GuardAnswer, Handler, Params, ReadParams, RunOfCall,
 };
 pub use engine::{AttachedFailure, Dependencies, Engine};
-pub use engine_context::{CALLER, EngineContext};
+pub use engine_context::{CALLER, CodeSourceWebhookHandler, EngineContext};
 pub use forward::DaemonReach;
 pub use info::{browser_host_contribution, contribution};
 pub use kept_by_the_daemon::kept_by_the_daemon;

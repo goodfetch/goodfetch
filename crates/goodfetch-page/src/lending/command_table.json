@@ -294,19 +294,19 @@
     "IO.close": { "class": "pass_browser", "note": "Closes a CDP stream handle." },
     "DOM.setFileInputFiles": {
       "class": "shared_host_restricted",
-      "note": "Refused with a path on a Daemon with accounts, an Exposed Daemon, a Daemon group, or Goodfetch Cloud."
+      "note": "Refused with a path on a Daemon with accounts, an Exposed Daemon, or a Daemon group."
     },
     "DOM.getFileInfo": {
       "class": "shared_host_restricted",
-      "note": "Reading local file metadata is refused on a Daemon with accounts, an Exposed Daemon, a Daemon group, or Goodfetch Cloud."
+      "note": "Reading local file metadata is refused on a Daemon with accounts, an Exposed Daemon, or a Daemon group."
     },
     "PWA.launchFilesInApp": {
       "class": "shared_host_restricted",
-      "note": "Launching local files is refused on a Daemon with accounts, an Exposed Daemon, a Daemon group, or Goodfetch Cloud."
+      "note": "Launching local files is refused on a Daemon with accounts, an Exposed Daemon, or a Daemon group."
     },
     "Page.navigate": {
       "class": "shared_host_restricted",
-      "note": "file: navigations are refused on a Daemon with accounts, an Exposed Daemon, a Daemon group, or Goodfetch Cloud."
+      "note": "file: navigations are refused on a Daemon with accounts, an Exposed Daemon, or a Daemon group."
     }
   }
 }

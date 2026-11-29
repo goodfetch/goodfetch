@@ -26,7 +26,7 @@ The cache keeps at most `cache.max_size` bytes, 10 GB by default, evicting the e
 
 The `http` tier and the browser read and write the same entries. A page the `http` tier stored is served to a browser page that loads it, and a script, stylesheet or frame a browser page stored is served to a later `http` request for it, wherever the key and the partition match.
 
-In a browser, the engine's interception serves the cache: a request the cache answers is fulfilled from the stored response with nothing sent to the site, and a stale entry is revalidated with the stored entry's conditions in place of the page's own. A page's scripts, stylesheets, images, calls and frames are served this way. In Collie a page's own navigations are too. In a Foxhound crawl, the navigation to the crawl request's own page always reaches the site, since the navigation gate and the page's checks judge it, and so does every request a site's service worker sends itself.
+In a browser, the engine's interception serves the cache: a request the cache answers is fulfilled from the stored response with nothing sent to the site, and a stale entry is revalidated with the stored entry's conditions in place of the page's own. A page's scripts, stylesheets, images, calls and frames are served this way. In Goodfetch Collie a page's own navigations are too. In a Foxhound crawl, the navigation to the crawl request's own page always reaches the site, since the navigation gate and the page's checks judge it, and so does every request a site's service worker sends itself.
 
 ## Service workers
 

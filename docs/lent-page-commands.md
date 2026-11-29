@@ -21,15 +21,15 @@ Every CDP command of the pinned Chromium revision (59 domains, 674 methods) is c
 | `Browser.setDownloadBehavior` | Answered without effect | Answered without effect; downloads stay the Run's. |
 | `Browser.setPermission` | Rescoped to Session context | Injects the lent Session's browserContextId; refuses another context. |
 | `Browser.setWindowBounds` | Handled against visible target tree | Window bounds adjustment restricted to windows of visible targets. |
-| `DOM.getFileInfo` | Passed locally; refused on shared hosts | Reading local file metadata is refused on a Daemon with accounts, an Exposed Daemon, a Daemon group, or Goodfetch Cloud. |
-| `DOM.setFileInputFiles` | Passed locally; refused on shared hosts | Refused with a path on a Daemon with accounts, an Exposed Daemon, a Daemon group, or Goodfetch Cloud. |
+| `DOM.getFileInfo` | Passed locally; refused on shared hosts | Reading local file metadata is refused on a Daemon with accounts, an Exposed Daemon, or a Daemon group. |
+| `DOM.setFileInputFiles` | Passed locally; refused on shared hosts | Refused with a path on a Daemon with accounts, an Exposed Daemon, or a Daemon group. |
 | `IO.close` | Passed (browser level) | Closes a CDP stream handle. |
 | `IO.read` | Passed (browser level) | Reads a CDP stream handle (e.g. PDF or screenshot stream). |
 | `Network.clearBrowserCache` | Refused (`cdp_command_refused`) | Browser-wide cache clearing affects other Sessions in the same browser and is refused (ADR 0089). |
 | `Network.clearBrowserCookies` | Refused (`cdp_command_refused`) | Browser-wide cookie clearing affects other Sessions; use Storage.clearCookies instead (ADR 0089). |
 | `Network.getAllCookies` | Refused (`cdp_command_refused`) | Browser-wide cookie reads cross Sessions; use Storage.getCookies instead (ADR 0089). |
-| `PWA.launchFilesInApp` | Passed locally; refused on shared hosts | Launching local files is refused on a Daemon with accounts, an Exposed Daemon, a Daemon group, or Goodfetch Cloud. |
-| `Page.navigate` | Passed locally; refused on shared hosts | file: navigations are refused on a Daemon with accounts, an Exposed Daemon, a Daemon group, or Goodfetch Cloud. |
+| `PWA.launchFilesInApp` | Passed locally; refused on shared hosts | Launching local files is refused on a Daemon with accounts, an Exposed Daemon, or a Daemon group. |
+| `Page.navigate` | Passed locally; refused on shared hosts | file: navigations are refused on a Daemon with accounts, an Exposed Daemon, or a Daemon group. |
 | `Page.setDownloadBehavior` | Answered without effect | Answered without effect; downloads stay the Run's. |
 | `Security.handleCertificateError` | Refused (`cdp_command_refused`) | Overriding certificate errors is refused on a Lent page. |
 | `Security.setIgnoreCertificateErrors` | Refused (`cdp_command_refused`) | Ignoring certificate errors is never switchable (ADRs 0016, 0042, 0089). |

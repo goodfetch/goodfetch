@@ -1456,12 +1456,19 @@ enum Command {
     ),
     Storage(Arc<StorageSample>),
     StorageFailed(PathBuf),
+    RunStorage(RunId, RunStorageAction),
     LastResort(LastResort),
     /// The disk work beside the registry of the Run it names, or of none,
     /// ended (`beside`).
     Done(Option<RunId>),
     /// A decision that work beside the registry hands it (`opening`).
     Decide(Box<dyn FnOnce(&mut Registry) + Send>),
+}
+
+/// Per-Run storage action on [`Command::RunStorage`] (ADR 0122).
+enum RunStorageAction {
+    WatchEssential(PathBuf, oneshot::Sender<bool>),
+    Failed(PathBuf, oneshot::Sender<()>),
 }
 
 impl Command {
@@ -1492,7 +1499,8 @@ impl Command {
             | Self::ReportSnapshot(run_id, _)
             | Self::Locate(run_id, _)
             | Self::Discard(run_id, _)
-            | Self::Edit(run_id, _) => Reach::Run(run_id.clone()),
+            | Self::Edit(run_id, _)
+            | Self::RunStorage(run_id, _) => Reach::Run(run_id.clone()),
             Self::Outlive(_) | Self::SetSdkHandlers(..) => Reach::InOrder,
             Self::Drain(..) | Self::StopAll(..) | Self::StopConnection(..) => Reach::Every,
             Self::Ended(..)
@@ -2669,6 +2677,41 @@ impl Runs {
                 Waiting::TakeOver(taken) => taken.await.map_err(|_| RunError::Stopped)?,
             }
         }
+    }
+
+    /// Registers `folder` as an additional essential folder for `run_id`
+    /// (such as a crawl's WARC output folder, ADR 0122): the governor samples
+    /// its filesystem while the Run lives, checks its current level before
+    /// returning, and stops the Run resumably if it is already `critical`.
+    /// Returns `true` when the filesystem is already at `critical`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting; once queued, the folder stays
+    /// watched for the Run's lifetime.
+    pub async fn watch_essential_folder(&self, run_id: RunId, folder: PathBuf) -> bool {
+        let (done, rx) = oneshot::channel();
+        self.send_now(Command::RunStorage(
+            run_id,
+            RunStorageAction::WatchEssential(folder, done),
+        ));
+        rx.await.unwrap_or(false)
+    }
+
+    /// Stops `run_id` resumably at its next safe point after an essential
+    /// write in `folder` (such as a WARC write, ADR 0122) failed, waiting
+    /// until the stop signal has been posted to the Run.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting; once queued, the Run still stops.
+    pub async fn run_storage_failed(&self, run_id: RunId, folder: PathBuf) {
+        let (done, rx) = oneshot::channel();
+        self.send_now(Command::RunStorage(
+            run_id,
+            RunStorageAction::Failed(folder, done),
+        ));
+        let _ = rx.await;
     }
 
     /// Hands `command` to the registry now, whatever becomes of the caller:
@@ -3921,6 +3964,10 @@ struct Live {
     /// Keeps the Run's `trace/` folder sampled by the governor while the Run
     /// lives (ADR 0122), deduplicated when on the same filesystem as `folder`.
     _trace_sampled: Held,
+    /// Additional essential folder (such as a crawl's WARC folder) sampled by
+    /// the governor while the Run lives; `critical` stops the Run resumably
+    /// (ADR 0122).
+    essential_folder: Option<(PathBuf, Held)>,
     /// Channel feeding raw ending entries that arrive after the Run's end is
     /// decided into `Closing::end` before the trace writer stops (issue 3183).
     closing_endings: Option<mpsc::Sender<ClosingEnding>>,
@@ -4409,6 +4456,7 @@ impl Registry {
             Command::Discarded(erased, answer) => self.discarded(*erased, answer),
             Command::Storage(sample) => self.storage(&sample),
             Command::StorageFailed(folder) => self.storage_failed(&folder),
+            Command::RunStorage(id, action) => self.run_storage(&id, action),
             Command::LastResort(last_resort) => self.last_resort(last_resort),
             // The loop takes it before any command waits.
             Command::Done(_) => {}
@@ -4577,9 +4625,11 @@ impl Registry {
                     }
                 });
             }
-            let essential = [run_state, home];
+            let extra_essential = live.essential_folder.as_ref().map(|(folder, _)| folder);
+            let essential = [Some(run_state), Some(home), extra_essential];
             if let Some(folder) = essential
                 .into_iter()
+                .flatten()
                 .find(|folder| sample.of(folder).is_some_and(Filesystem::is_critical))
             {
                 stop_at_safe_point(
@@ -4590,10 +4640,12 @@ impl Registry {
                     },
                 );
             }
-            let Some((folder, filesystem)) = worst(
-                sample,
-                &[&live.folder, &trace_folder, run_state, home, temporary],
-            ) else {
+            let mut watched: Vec<&PathBuf> =
+                vec![&live.folder, &trace_folder, run_state, home, temporary];
+            if let Some(folder) = extra_essential {
+                watched.push(folder);
+            }
+            let Some((folder, filesystem)) = worst(sample, &watched) else {
                 continue;
             };
             let storage = RunStorage {
@@ -4639,6 +4691,80 @@ impl Registry {
                 },
             );
         }
+    }
+
+    /// Dispatches a per-Run storage action (ADR 0122).
+    fn run_storage(&mut self, run_id: &RunId, action: RunStorageAction) {
+        match action {
+            RunStorageAction::WatchEssential(folder, done) => {
+                self.watch_essential_folder(run_id, folder, done);
+            }
+            RunStorageAction::Failed(folder, done) => {
+                self.run_storage_failed(run_id, &folder);
+                let _ = done.send(());
+            }
+        }
+    }
+
+    /// Registers an additional essential folder (such as a crawl's WARC
+    /// folder) on a live Run so the governor samples its filesystem, checks
+    /// its current level immediately on the Run's blocking pool, stops the Run
+    /// if already `critical`, and reports whether it was `critical` on `done`
+    /// (ADR 0122).
+    fn watch_essential_folder(
+        &mut self,
+        run_id: &RunId,
+        folder: PathBuf,
+        done: oneshot::Sender<bool>,
+    ) {
+        let Some(live) = self.live.get_mut(run_id) else {
+            let _ = done.send(false);
+            return;
+        };
+        let held = self.setup.governor.sample(folder.clone());
+        live.essential_folder = Some((folder.clone(), held));
+        let Some(run) = live.run.clone() else {
+            let _ = done.send(false);
+            return;
+        };
+        let governor = self.setup.governor.clone();
+        let owner = run.identity.owner().clone();
+        owner.clone().spawn(async move {
+            let check_folder = folder.clone();
+            let critical = owner
+                .blocking(move || {
+                    governor
+                        .storage_at(&check_folder)
+                        .is_some_and(|fs| fs.is_critical())
+                })
+                .await;
+            if critical {
+                stop_at_safe_point(
+                    &run,
+                    StopReason::Resources {
+                        resource: goodfetch_protocol::run::Resource::Storage,
+                        folder: Some(folder.display().to_string()),
+                    },
+                );
+            }
+            let _ = done.send(critical);
+        });
+    }
+
+    /// Stops one live Run at its next safe point, as at `critical`, after one
+    /// of its own essential writes (such as WARC output) met a full disk or an
+    /// I/O error (ADR 0122).
+    fn run_storage_failed(&self, run_id: &RunId, folder: &Path) {
+        let Some(run) = self.live.get(run_id).and_then(|live| live.run.as_ref()) else {
+            return;
+        };
+        stop_at_safe_point(
+            run,
+            StopReason::Resources {
+                resource: goodfetch_protocol::run::Resource::Storage,
+                folder: Some(folder.display().to_string()),
+            },
+        );
     }
 
     /// Takes no Run from now on, stops each live Run for the drain with a

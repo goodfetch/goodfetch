@@ -3,6 +3,10 @@
 //! it, so `xtask compat` reads its columns, but byte-stable: tables and
 //! indexes in name order, each table's rows in `rowid` order (or primary
 //! key order for a table without one), every value spelled one way.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test-support SQL dump reads arbitrary schemas with one-off dynamic queries (ADR 0138)"
+)]
 
 use std::fmt::Write as _;
 

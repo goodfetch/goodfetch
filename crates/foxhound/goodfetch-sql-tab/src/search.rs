@@ -263,7 +263,7 @@ fn best(connection: &Connection, matching: &Matching) -> rusqlite::Result<Vec<Ma
         serde_json::to_string(datasets).expect("invariant: Dataset names encode as JSON")
     });
     connection
-        .prepare(
+        .prepare_cached(
             "SELECT record_search.dataset, record_search.number, records.data, bm25(record_search)
              FROM record_search JOIN records
                  ON records.dataset = record_search.dataset AND records.number = record_search.number

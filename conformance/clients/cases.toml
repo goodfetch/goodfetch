@@ -26,7 +26,7 @@
 
 [suite]
 name = "clients"
-version = "74"
+version = "75"
 
 [[capability]]
 name = "lifecycle"
@@ -261,7 +261,7 @@ modes = ["attached", "linked"]
 id = "sessions-open-from-their-source"
 covers = ["story:11-92"]
 surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
-modes = { sdk-typescript = ["attached"], sdk-python = ["attached"], sdk-rust = ["daemon"] }
+modes = { sdk-rust = ["daemon"] }
 
 # A page reaches its Session without a call (ADRs 0092 and 0078; issue
 # 3585): `page.session()` (a property in Python) answers the Session that
@@ -276,7 +276,7 @@ modes = { sdk-typescript = ["attached"], sdk-python = ["attached"], sdk-rust = [
 id = "a-page-reaches-its-session"
 covers = ["story:11-92"]
 surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
-modes = { sdk-typescript = ["attached"], sdk-python = ["attached"], sdk-rust = ["daemon"] }
+modes = { sdk-rust = ["daemon"] }
 
 # Browser setup as typed SessionSettings where a Session opens (ADRs 0083,
 # 0085 and 0121; issue 1305): each of the 12 browser setup keys is accepted

@@ -1,0 +1,130 @@
+{
+  "description": "A Collie Client starts a detached Recipe Run on a Daemon and closes the Run's value: no `run.abort` is sent and the Run stays `running`, as a view opened by its Run ID confirms through `run.progress`; a second detached Recipe Run's `run.stop()` then sends `run.abort` and stops it with a Checkpoint (`stopped`, `incomplete`), and the Client disconnects.",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_typescript",
+          "form": "typescript",
+          "needs": "collie",
+          "product_version": "0.0.0",
+          "log_level": "off",
+          "token": "scripted-daemon-token"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "collie",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "recipe.start",
+        "params": {
+          "recipe": "shop-prices",
+          "run_id": "nightly-prices",
+          "detached": true
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "nightly-prices",
+          "lifecycle": "running",
+          "needs": "collie",
+          "started_as": "new"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.progress",
+        "params": {
+          "run_id": "nightly-prices"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "nightly-prices",
+          "position": 1,
+          "at": "2026-01-01T00:00:00Z",
+          "lifecycle": "running",
+          "writer": "live",
+          "epoch": 1,
+          "pauses": [],
+          "last": false
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "recipe.start",
+        "params": {
+          "recipe": "shop-prices",
+          "run_id": "weekly-prices",
+          "detached": true
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "weekly-prices",
+          "lifecycle": "running",
+          "needs": "collie",
+          "started_as": "new"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.stop",
+        "params": {
+          "run_id": "weekly-prices"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "weekly-prices",
+          "lifecycle": "stopped",
+          "verdict": "verified",
+          "completeness": "incomplete",
+          "stop_reason": {
+            "kind": "abort",
+            "by": "client"
+          },
+          "started_at": "2026-01-01T00:00:00Z",
+          "ended_at": "2026-01-01T00:00:01Z",
+          "usage": {
+            "model": {
+              "calls": 0,
+              "tokens": 0,
+              "input_tokens": 0,
+              "cache_read_tokens": 0,
+              "cache_write_tokens": 0,
+              "output_tokens": 0,
+              "reasoning_tokens": 0,
+              "price": null
+            },
+            "browser_time": 0,
+            "proxy_bytes": 0,
+            "requests": 0
+          }
+        }
+      }
+    }
+  ]
+}

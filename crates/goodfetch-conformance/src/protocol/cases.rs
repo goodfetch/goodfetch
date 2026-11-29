@@ -84,8 +84,8 @@ use super::connection::{Connection, Gone, code_of};
 use super::fabricated;
 use super::target::{DEADLINE, EngineTarget};
 use crate::proving_ground::{
-    Control, PlantedCanary, ProvingGround, ProvingGroundError, ProxyCredentials, ReceivedRequests,
-    Submission, TaskAccount, TaskList,
+    HarnessAnswer, HarnessCall, PlantedCanary, ProvingGround, ProvingGroundError, ProxyCredentials,
+    ReceivedRequests, SiteBootstrap, Submission, TaskAccount, TaskList,
 };
 
 /// A method no Product carries, which every target must refuse.
@@ -239,7 +239,11 @@ impl Site {
         task_list: &TaskList,
         proving_ground: &ProvingGround,
     ) -> Result<Self, ProvingGroundError> {
-        let (ip, port, fixtures) = proving_ground.site_bootstrap()?;
+        let HarnessAnswer::Bootstrap(SiteBootstrap { ip, port, fixtures }) =
+            proving_ground.harness(HarnessCall::Bootstrap)?
+        else {
+            unreachable!("invariant: Bootstrap answers with Bootstrap")
+        };
         let mut family_starts = BTreeMap::new();
         for task in &task_list.tasks {
             family_starts
@@ -336,27 +340,27 @@ impl Site {
     /// The requests the Proving ground's page hosts received; none when it
     /// cannot list them, which fails the case naming why.
     pub(crate) fn received_requests(&self) -> ReceivedRequests {
-        self.proving_ground
-            .received_requests()
-            .unwrap_or_else(|why| {
-                self.unread(format!(
-                    "the Proving ground lists the requests its page hosts received ({why})"
-                ));
-                ReceivedRequests::default()
-            })
+        self.try_received_requests().unwrap_or_else(|why| {
+            self.unread(format!(
+                "the Proving ground lists the requests its page hosts received ({why})"
+            ));
+            ReceivedRequests::default()
+        })
     }
 
     /// The requests the Proving ground's page hosts received, returning any
     /// Proving ground failure to callers that poll or report it themselves.
     fn try_received_requests(&self) -> Result<ReceivedRequests, ProvingGroundError> {
-        self.proving_ground.received_requests()
+        match self.proving_ground.harness(HarnessCall::ReceivedRequests)? {
+            HarnessAnswer::ReceivedRequests(requests) => Ok(requests),
+            _ => unreachable!("invariant: ReceivedRequests answers with ReceivedRequests"),
+        }
     }
 
     /// The Proving ground's own observations; none when it cannot serve
     /// them, which fails the case naming why.
     pub(crate) fn observations(&self) -> Option<Value> {
-        self.proving_ground
-            .observations(false)
+        self.try_observations()
             .map_err(|why| {
                 self.unread(format!(
                     "the Proving ground's observations can be read ({why})"
@@ -367,14 +371,24 @@ impl Site {
 
     /// The Proving ground's own observations, returning any failure directly.
     fn try_observations(&self) -> Result<Value, ProvingGroundError> {
-        self.proving_ground.observations(false)
+        match self
+            .proving_ground
+            .harness(HarnessCall::Observations { fresh: false })?
+        {
+            HarnessAnswer::Observations(value) => Ok(value),
+            _ => unreachable!("invariant: Observations answers with Observations"),
+        }
     }
 
     /// Observations read over a fresh HTTP client to the Proving ground, so
     /// its accepted-connections list carries a current timestamp.
     fn fresh_observations(&self) -> Option<Value> {
         self.proving_ground
-            .observations(true)
+            .harness(HarnessCall::Observations { fresh: true })
+            .map(|answer| match answer {
+                HarnessAnswer::Observations(value) => value,
+                _ => unreachable!("invariant: Observations answers with Observations"),
+            })
             .map_err(|why| {
                 self.unread(format!(
                     "the Proving ground's observations can be read ({why})"
@@ -390,12 +404,24 @@ impl Site {
 
     /// The Proving ground's seed certificate authority PEM.
     fn certificate_authority(&self) -> Result<String, ProvingGroundError> {
-        self.proving_ground.certificate_authority()
+        match self
+            .proving_ground
+            .harness(HarnessCall::CertificateAuthority)?
+        {
+            HarnessAnswer::CertificateAuthority(pem) => Ok(pem),
+            _ => unreachable!("invariant: CertificateAuthority answers with CertificateAuthority"),
+        }
     }
 
     /// Plants a Secret canary of `kind` on the Proving ground.
     fn plant_canary(&self, kind: &str) -> Result<PlantedCanary, ProvingGroundError> {
-        self.proving_ground.plant_canary(kind)
+        match self
+            .proving_ground
+            .harness(HarnessCall::PlantCanary(kind))?
+        {
+            HarnessAnswer::Canary(canary) => Ok(canary),
+            _ => unreachable!("invariant: PlantCanary answers with Canary"),
+        }
     }
 
     /// Submits `records` with `status` for `task` to the Proving ground's oracle.
@@ -423,7 +449,10 @@ impl Site {
         checks: &mut Checks,
         action: impl FnOnce() -> T,
     ) -> T {
-        let slowed = self.proving_ground.apply(Control::TimeStep(step)).is_ok();
+        let slowed = self
+            .proving_ground
+            .harness(HarnessCall::TimeStep(step))
+            .is_ok();
         let hold_check = match label {
             Some(method) => {
                 format!("the Proving ground holds its pacing pages' answers for `{method}`")
@@ -432,7 +461,10 @@ impl Site {
         };
         checks.check(hold_check, slowed);
         let outcome = action();
-        let restored = self.proving_ground.apply(Control::TimeStep(0)).is_ok();
+        let restored = self
+            .proving_ground
+            .harness(HarnessCall::TimeStep(0))
+            .is_ok();
         let restore_check = match label {
             Some(method) => {
                 format!("the Proving ground's time step is set back after `{method}`")
@@ -445,7 +477,9 @@ impl Site {
 
     /// Turns the `limited` proxy's hold on or off.
     fn set_limited_proxy_hold(&self, held: bool) -> Result<(), ProvingGroundError> {
-        self.proving_ground.apply(Control::LimitedProxyHold(held))
+        self.proving_ground
+            .harness(HarnessCall::LimitedProxyHold(held))
+            .map(drop)
     }
 
     /// Notes, once, that the case could not read `what` of the Proving

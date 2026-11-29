@@ -14,3 +14,7 @@ dependencies = [
 
 [tool.uv]
 package = false
+# `pymupdf>=2` pulls `onnxruntime`, which has no Intel macOS (`x86_64-apple-darwin`)
+# wheel or sdist (issue 4091). Keeping `pymupdf<2` avoids `onnxruntime` while
+# keeping `crewai-tools[mcp]` installable across macOS arm64, macOS x64 and Linux.
+constraint-dependencies = ["pymupdf<2"]

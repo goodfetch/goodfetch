@@ -94,6 +94,13 @@ impl Provider {
         }
     }
 
+    /// Whether this provider keeps secrets only on the local machine
+    /// (`keychain:` and `secretfile:`), which a Daemon group refuses for
+    /// `run_state.key_reference` and rotating credentials (ADR 0055).
+    pub fn is_local_only(self) -> bool {
+        matches!(self, Self::Keychain | Self::SecretFile)
+    }
+
     /// Whether `rest`, what follows the scheme, is of this provider's shape.
     fn takes(self, rest: &str) -> bool {
         match self {

@@ -271,7 +271,7 @@ pub(super) async fn start(
     )?);
     peering.set_self_peer(Arc::downgrade(&peering));
     peering.hydrate_control_state().await;
-    engine.settings().set_group_member(Some(kept.name.clone()));
+    engine.set_group_member(Some(kept.name.clone()));
     engine
         .ledger()
         .set_own_redirect_member(Some(kept.name.clone()));
@@ -374,7 +374,7 @@ pub(super) async fn stop(engine: &EngineContext) {
             .blocking(move || std::fs::remove_file(token_path))
             .await;
     }
-    engine.settings().set_group_member(None);
+    engine.set_group_member(None);
     engine.settings().refresh().await;
 }
 

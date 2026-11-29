@@ -1717,6 +1717,14 @@ class SecretInputRefusedError(RefusedError):
         self.typed_details = details_of(SecretInputRefusedDetails, self.details)
 
 
+class SecretProviderNotSharedError(RefusedError):
+    """A Daemon group refused a local-only Secret provider (`keychain:` or `secretfile:`) for `run_state.key_reference` or a rotating credential, because another Group member cannot reach it. The details name the placeholder or setting, the reference, the provider and the fix (a shared Secret provider such as Vault or `OpenBao`, a cloud secrets manager, or a Kubernetes Secret), never a value."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="secret_provider_not_shared", group="refused", retryable=False, **fields)
+
+
 class SecretUnavailableError(UnavailableError):
     """A Secret provider gave no value for a reference: a missing variable, a locked keychain, an unreachable vault, no one-time code (a TOTP seed the provider makes none from, or a code source's code that never arrived), the caller's `resolveSecret` missing or throwing, no answer within `timeout.secret`. `failure` says which, and the details name the placeholder or setting, the reference and the provider, never a value."""
 
@@ -2086,6 +2094,7 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "schema_validator_failed": SchemaValidatorFailedError,
     "secret_domain_not_allowed": SecretDomainNotAllowedError,
     "secret_input_refused": SecretInputRefusedError,
+    "secret_provider_not_shared": SecretProviderNotSharedError,
     "secret_unavailable": SecretUnavailableError,
     "secret_unbound": SecretUnboundError,
     "session_bound_to_machine": SessionBoundToMachineError,

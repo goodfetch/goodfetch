@@ -731,6 +731,7 @@ struct Held {
     sigterm_is_removal: bool,
     erasure: Mutex<Option<Arc<dyn ErasureBroadcaster>>>,
     has_group_router: AtomicBool,
+    in_group: Arc<AtomicBool>,
     group_router: Mutex<Option<Arc<dyn GroupRouter>>>,
     group_peer: Mutex<Option<Arc<dyn GroupPeer>>>,
     peer_extensions: Arc<BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>>,
@@ -824,6 +825,7 @@ impl EngineContext {
                 sigterm_is_removal,
                 erasure: Mutex::owned(None, engine_owner.clone()),
                 has_group_router: AtomicBool::new(false),
+                in_group: Arc::new(AtomicBool::new(false)),
                 group_router: Mutex::owned(None, engine_owner.clone()),
                 group_peer: Mutex::owned(None, engine_owner.clone()),
                 peer_extensions,
@@ -1214,7 +1216,35 @@ impl EngineContext {
 
     /// Registers or clears the public Daemon group peer handle (ADR 0054/0087).
     pub(crate) fn set_group_peer(&self, peer: Option<Arc<dyn GroupPeer>>) {
+        let has_peer = peer.is_some();
         *self.held.group_peer.lock() = peer;
+        self.held.in_group.store(
+            has_peer || self.settings.group_member().is_some(),
+            Ordering::Release,
+        );
+    }
+
+    /// Sets or clears this engine's Group member name in settings and updates
+    /// whether this engine belongs to a Daemon group (ADR 0055).
+    pub(crate) fn set_group_member(&self, member: Option<String>) {
+        let has_member = member.is_some();
+        self.settings.set_group_member(member);
+        self.held.in_group.store(
+            has_member || self.held.group_peer.lock().is_some(),
+            Ordering::Release,
+        );
+    }
+
+    /// Shared atomic flag indicating whether this engine belongs to a Daemon
+    /// group, passed to [`crate::secrets::Secrets`] (ADR 0055).
+    pub(crate) fn in_group_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.held.in_group)
+    }
+
+    /// Whether this engine currently belongs to a Daemon group (ADR 0055).
+    #[must_use]
+    pub fn in_group(&self) -> bool {
+        self.held.in_group.load(Ordering::Acquire)
     }
 
     /// The running Daemon group peer handle, if this engine belongs to a Daemon

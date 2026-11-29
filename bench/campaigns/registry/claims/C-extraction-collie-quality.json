@@ -1,0 +1,17 @@
+{
+  "id": "C-extraction-collie-quality",
+  "statement": "Collie matches or beats extraction competitors on field-level extraction quality (macro F1 against seeded ground truth).",
+  "decision": "D-extraction",
+  "metric": "extraction_macro_f1",
+  "comparator": {
+    "option": "collie-matched",
+    "against": ["crawlee-js", "crawlee-py", "scrapy", "scrapling", "firecrawl"]
+  },
+  "direction": "higher",
+  "delta": 0.01,
+  "publication_host_class": "local-controlled",
+  "status": "candidate",
+  "declared_at": "2026-11-28T00:00:00.000Z",
+  "evidence": [],
+  "notes": "Declared before measuring (ADR 0025, ADR 0094, issue 185); read beside #2191's extraction speed reading."
+}

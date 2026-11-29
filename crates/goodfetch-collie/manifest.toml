@@ -689,6 +689,69 @@ form = "read"
 [[member]]
 crate = "goodfetch-collie"
 receiver = "executable"
+member = "EmbeddedPluginSuite"
+entry = "none"
+reason = "One zstd-compressed Plugin conformance suite an executable embeds for `plugin test`."
+words = ["embedded", "plugin", "suite"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable"
+member = "PluginSuiteLoadError"
+entry = "none"
+reason = "Why decompressing or parsing an embedded Plugin conformance suite failed."
+words = ["plugin", "suite", "load", "error"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable"
+member = "PluginSuites"
+entry = "none"
+reason = "The zstd-compressed Plugin conformance suites a Product's executable embeds for `plugin test`."
+words = ["plugin", "suites"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::PluginSuites"
+member = "COLLIE"
+entry = "none"
+reason = "Collie's executable's embedded Plugin conformance suites (Collie kinds only, ADR 0087)."
+words = ["collie"]
+form = "constant"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::PluginSuites"
+member = "new"
+entry = "none"
+reason = "Builds a Product's embedded Plugin conformance suite set."
+words = ["new"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::PluginSuites"
+member = "suites"
+entry = "none"
+reason = "Every embedded Plugin conformance suite carried by this executable."
+words = ["suites"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::PluginSuites"
+member = "load"
+entry = "none"
+reason = "Decompresses and parses the embedded Plugin conformance suite for one Plugin kind."
+words = ["load"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable"
 member = "StarterFile"
 entry = "none"
 reason = "One file of a starter an executable embeds, which `init` writes: its path from the starters folder and its bytes."

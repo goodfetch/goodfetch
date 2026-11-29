@@ -1,0 +1,17 @@
+{
+  "id": "C-extraction-collie",
+  "statement": "Collie matches or beats extraction competitors on verified latency.",
+  "decision": "D-extraction",
+  "metric": "task_p50_ms_verified",
+  "comparator": {
+    "option": "collie-matched",
+    "against": ["crawlee-js", "crawlee-py", "scrapy", "scrapling", "firecrawl"]
+  },
+  "direction": "lower",
+  "delta": 0.1,
+  "publication_host_class": "local-controlled",
+  "status": "candidate",
+  "declared_at": "2026-11-28T00:00:00.000Z",
+  "evidence": [],
+  "notes": "Declared before measuring (ADR 0025, ADR 0094, issue 185)."
+}

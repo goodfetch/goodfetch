@@ -17,7 +17,7 @@ use std::process::ExitCode;
 use goodfetch_engine::Identity;
 use goodfetch_engine::browser_cache::{
     BrowserCache, CHROME_FOR_TESTING, CHROME_HEADLESS_SHELL, CacheError, CleanUp, MaxUnusedAge,
-    Pins, Platform, kept_artifacts,
+    PROVING_GROUND, PROVING_GROUND_SEED, Pins, Platform, kept_artifacts,
 };
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::home::Home;
@@ -67,14 +67,20 @@ fn pinned_by(identity: &Identity) -> PinnedBy {
     }
 }
 
-/// The names `browser install` takes: the builds Collie pins.
-pub(super) const INSTALLABLE: [&str; 2] = [CHROME_FOR_TESTING, CHROME_HEADLESS_SHELL];
+/// The names `browser install` takes: the builds Collie pins, plus the
+/// Proving ground (`proving-ground`, which installs both its executable and
+/// pinned seed for `plugin test`).
+pub(super) const INSTALLABLE: [&str; 3] =
+    [CHROME_FOR_TESTING, CHROME_HEADLESS_SHELL, PROVING_GROUND];
 
 /// The builds of `pins` that `browser install` downloads: those `names`
 /// names, else every browser build a Run launches by default, all but the
 /// headless shell (`browser.headless_shell`, #3224) and optional runtime
 /// data artifacts (such as Cursory's mouse-movement recordings, #1018).
+/// Naming `proving-ground` selects both the Proving ground executable and its
+/// pinned seed artifact (`proving-ground-seed`).
 fn to_install(pins: &Pins, names: &[String]) -> Pins {
+    let wants_proving_ground = names.iter().any(|name| name == PROVING_GROUND);
     Pins {
         pinned_by: pins.pinned_by.clone(),
         artifacts: pins
@@ -86,6 +92,7 @@ fn to_install(pins: &Pins, names: &[String]) -> Pins {
                         && artifact.id.name != CHROME_HEADLESS_SHELL
                 } else {
                     names.contains(&artifact.id.name)
+                        || (wants_proving_ground && artifact.id.name == PROVING_GROUND_SEED)
                 }
             })
             .cloned()

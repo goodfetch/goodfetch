@@ -145,6 +145,7 @@ pub(super) fn run_plugin_journey_add_and_run<C>(run: &mut JourneyRun<C>) {
                     suite: "extract".to_owned(),
                     passed: true,
                     engine_version: "0.1.0".to_owned(),
+                    capabilities: std::collections::BTreeMap::new(),
                 }],
             }],
             revocations: Vec::new(),

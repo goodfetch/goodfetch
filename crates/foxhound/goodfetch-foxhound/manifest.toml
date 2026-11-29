@@ -192,6 +192,15 @@ form = "constant"
 
 [[member]]
 crate = "goodfetch-foxhound"
+receiver = "executable"
+member = "PLUGIN_SUITES"
+entry = "none"
+reason = "The Plugin conformance suites Foxhound's executable embeds (Collie and Foxhound kinds), which its `main` passes to Collie's executable entry for `plugin test`, behind the `executable` feature."
+words = ["plugin", "suites"]
+form = "constant"
+
+[[member]]
+crate = "goodfetch-foxhound"
 receiver = "Foxhound"
 member = "connect"
 entry = "none"

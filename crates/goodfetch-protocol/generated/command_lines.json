@@ -111,6 +111,10 @@
           {
             "commands": [],
             "name": "setup"
+          },
+          {
+            "commands": [],
+            "name": "test"
           }
         ],
         "name": "plugin"
@@ -736,6 +740,10 @@
           {
             "commands": [],
             "name": "setup"
+          },
+          {
+            "commands": [],
+            "name": "test"
           }
         ],
         "name": "plugin"

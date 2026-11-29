@@ -1076,3 +1076,77 @@ fn each_chrome_for_testing_platform_has_its_name_and_its_executables(
         (expected, expected.map(|_| platform))
     );
 }
+
+#[test]
+fn find_prepared_returns_held_entry_for_valid_cache_and_rejects_corrupt_or_locked() {
+    let env = TestEnv::new();
+    let cache = cache_in(&env);
+    let runtime = goodfetch_test_support::runtime();
+
+    // 1. Valid self-consistent entry is returned and its `used_at` is updated.
+    let valid = artifact(ArtifactKind::ProvingGround, super::PROVING_GROUND, "valid");
+    let valid_folder = lay_out(&cache, &valid, days_before(&env, 10));
+    let held = runtime
+        .block_on(cache.find_prepared(&valid, now(&env)))
+        .unwrap()
+        .expect("valid prepared entry must be found");
+    assert_eq!(held.files(), valid_folder.join("files"));
+    let updated: serde_json::Value =
+        serde_json::from_slice(&fs::read(valid_folder.join("entry.json")).unwrap()).unwrap();
+    assert_ne!(
+        updated["used_at"],
+        serde_json::json!("2025-01-01T00:00:00Z"),
+        "find_prepared must update used_at on a writable cache"
+    );
+    drop(held);
+
+    // 2. Digest mismatch returns None.
+    let mismatched = artifact(
+        ArtifactKind::ProvingGround,
+        super::PROVING_GROUND,
+        "mismatch",
+    );
+    let mismatched_folder = lay_out(&cache, &mismatched, days_before(&env, 1));
+    fs::write(mismatched_folder.join("files/chrome"), b"tampered\n").unwrap();
+    assert!(
+        runtime
+            .block_on(cache.find_prepared(&mismatched, now(&env)))
+            .unwrap()
+            .is_none(),
+        "digest mismatch must return None"
+    );
+
+    // 3. Malformed entry.json returns None.
+    let malformed = artifact(
+        ArtifactKind::ProvingGround,
+        super::PROVING_GROUND,
+        "malformed",
+    );
+    let malformed_folder = lay_out(&cache, &malformed, days_before(&env, 1));
+    fs::write(malformed_folder.join("entry.json"), b"{not valid json").unwrap();
+    assert!(
+        runtime
+            .block_on(cache.find_prepared(&malformed, now(&env)))
+            .unwrap()
+            .is_none(),
+        "malformed entry.json must return None"
+    );
+
+    // 4. Held exclusive lock (deletion in progress) returns None.
+    let locked = artifact(ArtifactKind::ProvingGround, super::PROVING_GROUND, "locked");
+    let locked_folder = lay_out(&cache, &locked, days_before(&env, 1));
+    let exclusive = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(locked_folder.join("lock"))
+        .unwrap();
+    exclusive.try_lock().unwrap();
+    assert!(
+        runtime
+            .block_on(cache.find_prepared(&locked, now(&env)))
+            .unwrap()
+            .is_none(),
+        "exclusively locked entry must return None"
+    );
+    drop(exclusive);
+}

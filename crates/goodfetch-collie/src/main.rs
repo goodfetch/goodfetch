@@ -4,7 +4,7 @@
 use std::process::ExitCode;
 
 use goodfetch_collie::executable::{
-    DeployTemplates, OwnCommands, Skills, Start, Starters, main as start,
+    DeployTemplates, OwnCommands, PluginSuites, Skills, Start, Starters, main as start,
 };
 use goodfetch_engine::heap::Counting;
 use goodfetch_protocol::catalog::Product;
@@ -29,6 +29,7 @@ fn main() -> ExitCode {
         skills: Skills::COLLIE,
         starters: Starters::COLLIE,
         deploy_templates: DeployTemplates::COLLIE,
+        plugin_suites: PluginSuites::COLLIE,
         arguments: std::env::args_os().collect(),
         environment: std::env::vars_os().collect(),
     })

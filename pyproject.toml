@@ -22,6 +22,15 @@ dev = [
   # `v2a` vectors with (ADR 0017); the standard library has none.
   "cryptography>=50.0.2",
   "datamodel-code-generator==0.86.0",
+  "goodfetch-bench-browser-use",
+  "goodfetch-bench-changedetection",
+  "goodfetch-bench-crawl4ai",
+  "goodfetch-bench-crawlee-py",
+  "goodfetch-bench-py-common",
+  "goodfetch-bench-scrapegraphai",
+  "goodfetch-bench-scrapling",
+  "goodfetch-bench-scrapy",
+  "goodfetch-bench-skyvern",
   "goodfetch-collie",
   "goodfetch-collie-client",
   "goodfetch-foxhound",
@@ -69,6 +78,15 @@ default-groups = ["dev", "langchain"]
 [tool.uv.workspace]
 members = [
   "adapters/collie/langchain",
+  "bench/adapters/browser-use",
+  "bench/adapters/changedetection",
+  "bench/adapters/crawl4ai",
+  "bench/adapters/crawlee-py",
+  "bench/adapters/py-common",
+  "bench/adapters/scrapegraphai",
+  "bench/adapters/scrapling",
+  "bench/adapters/scrapy",
+  "bench/adapters/skyvern",
   "conformance/mcp/python",
   "sdks/python/collie",
   "sdks/python/collie-client",
@@ -81,6 +99,15 @@ members = [
 
 [tool.uv.sources]
 connection-library = { workspace = true }
+goodfetch-bench-browser-use = { workspace = true }
+goodfetch-bench-changedetection = { workspace = true }
+goodfetch-bench-crawl4ai = { workspace = true }
+goodfetch-bench-crawlee-py = { workspace = true }
+goodfetch-bench-py-common = { workspace = true }
+goodfetch-bench-scrapegraphai = { workspace = true }
+goodfetch-bench-scrapling = { workspace = true }
+goodfetch-bench-scrapy = { workspace = true }
+goodfetch-bench-skyvern = { workspace = true }
 goodfetch-collie = { workspace = true }
 goodfetch-collie-client = { workspace = true }
 goodfetch-collie-langchain = { workspace = true }
@@ -167,9 +194,9 @@ reportUnnecessaryTypeIgnoreComment = "error"
 # As pytest's `pythonpath`: the folder of programs both an SDK's unit and
 # integration tests run.
 extraPaths = ["sdks/python/collie/tests/programs"]
-exclude = ["rnd", "ci/proofs", "**/node_modules", "target", ".venv", "**/fixtures", "xtask/compare-scrapy"]
+exclude = ["rnd", "ci/proofs", "**/node_modules", "target", ".venv", "**/fixtures", "xtask/compare-scrapy", "bench/adapters/*/runtime"]
 
 [tool.mypy]
 strict = true
 enable_error_code = ["deprecated"]
-exclude = ["^rnd/", "^ci/proofs/", "^target/", "/fixtures/", "^xtask/compare-scrapy/"]
+exclude = ["^rnd/", "^ci/proofs/", "^target/", "/fixtures/", "^xtask/compare-scrapy/", "^bench/adapters/[^/]+/runtime/"]

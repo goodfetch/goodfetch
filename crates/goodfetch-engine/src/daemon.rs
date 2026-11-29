@@ -733,6 +733,11 @@ async fn start_auxiliaries(
             .await;
     }
     serve_ops(ops, serving, shared, owner);
+    owner.spawn(crate::notification::run_cookie_expiry_monitor(
+        serving.engine.clone(),
+        shared.identity.product,
+        owner.token().clone(),
+    ));
     let (http_opened, http_opened_rx) = mpsc::channel::<(ConnectionId, Closing)>(64);
     serve_http_listener(
         http_listener,

@@ -19,7 +19,7 @@ Each suite contains the one before, so the table gives the first suite that runs
 ### Components
 
 - **A test that renders or needs the DOM is a `.test.tsx` file** and runs in Vitest Browser Mode with the Playwright provider. A `.test.ts` file runs in Node and never touches the DOM. Never jsdom or happy-dom.
-  _Why:_ Base UI's positioning, focus and pointer handling need a real layout.
+  _Why:_ Web Components, Shadow DOM, positioning, focus and pointer handling need a real browser layout that jsdom and happy-dom do not implement.
 - **Mount with `vitest-browser-react`, find with `vitest/browser` locators, act with `vitest/browser`'s `userEvent`.** Never `@testing-library/user-event`.
   _Why:_ events are then real browser input sent by Playwright, and the locators are Playwright's.
 - **Use the shared Vitest fixture of `@goodfetch/test-support`; it resets hover in `beforeEach`** (`userEvent.unhover(document.body)`). It is the `component` project's setup file, `@goodfetch/test-support/vitest-browser/setup`, whose `hoverReset` the root `vitest.config.ts` runs before every `.test.tsx` test.

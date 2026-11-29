@@ -36,6 +36,7 @@ mod navigations;
 mod partial_results;
 mod points_in_time;
 mod product_and_provisioning;
+mod proxy_and_credentials;
 mod reconnect;
 mod response_recordings;
 mod results;

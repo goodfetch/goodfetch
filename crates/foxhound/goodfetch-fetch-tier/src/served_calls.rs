@@ -48,7 +48,9 @@ use goodfetch_protocol::page::input::{
     PAGE_MOUSE_UP, PAGE_MOUSE_WHEEL, PAGE_TOUCHSCREEN_TAP,
 };
 use goodfetch_protocol::page::lend::{CDP_ENDPOINT_CLOSE, PAGE_LEND};
-use goodfetch_protocol::page::pause::{NEEDS_YOU_ANSWER_APPROVAL, PAGE_PAUSE, PAGE_PAUSE_ANSWER};
+use goodfetch_protocol::page::pause::{
+    HUMAN_PAUSE_ANSWER, NEEDS_YOU_ANSWER_APPROVAL, PAGE_PAUSE, PAGE_PAUSE_ANSWER,
+};
 use goodfetch_protocol::page::read::PAGE_READ;
 use goodfetch_protocol::page::recovery::SESSION_ON_LOGIN;
 use goodfetch_protocol::page::request::PAGE_REQUEST;
@@ -74,7 +76,7 @@ use goodfetch_protocol::page::{
 };
 
 /// The row of each call the catalog's page entries hold.
-const ROWS: [(&Operation, Row); 73] = [
+const ROWS: [(&Operation, Row); 74] = [
     (&PAGE_FORMATS, Row::Read),
     (&PAGE_READ, Row::Read),
     (&LOCATOR_WAIT_FOR, Row::StateWait),
@@ -134,6 +136,7 @@ const ROWS: [(&Operation, Row); 73] = [
     (&PAGE_SESSION_STORAGE, Row::Script),
     (&SESSION_ON_LOGIN, Row::NetworkWait),
     (&NEEDS_YOU_ANSWER_APPROVAL, Row::Lifecycle),
+    (&HUMAN_PAUSE_ANSWER, Row::Lifecycle),
     (
         &CRAWL_REQUEST_ENQUEUE_LINKS_BY_CLICKING_ELEMENTS,
         Row::Gesture,

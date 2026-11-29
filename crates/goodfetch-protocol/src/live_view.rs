@@ -17,6 +17,8 @@
 //! Each field records the protocol minor that added it, as `arrived_in` in
 //! its schema (ADR 0096).
 
+use std::time::SystemTime;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +28,8 @@ use crate::catalog::{
 use crate::daemon::DaemonToken;
 use crate::jsonrpc::ErrorObject;
 use crate::page::{PageId, SessionId};
+use crate::point_in_time::PointInTime;
+use crate::run::PauseOrigin;
 use crate::settings::SettingLimit;
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
@@ -435,6 +439,11 @@ pub struct LiveViewTab {
     /// Its page.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub page: PageId,
+    /// Whether a Human pause holds this page, so the Live view offers "Done"
+    /// and "Decline" and never closes it (ADR 0113).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub paused: bool,
 }
 
 /// A tier a Session is captured by.
@@ -583,12 +592,45 @@ pub enum LiveViewEngineMessage {
         #[schemars(extend("arrived_in" = "0.1"))]
         text: String,
     },
-    /// The Human pause the Session waits in; none once it ended.
+    /// The Human pause the Session waits in; `pause` is absent once it ended.
     Pause {
+        /// The waiting pause's ID from `needs_you.list`; absent once no pause
+        /// waits on the Session.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("arrived_in" = "0.1"))]
+        pause: Option<String>,
+        /// The paused page.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("arrived_in" = "0.1"))]
+        page: Option<PageId>,
         /// Why it waits.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[schemars(extend("arrived_in" = "0.1"))]
         reason: Option<String>,
+        /// Its `until` condition, as text, when it has one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("arrived_in" = "0.1"))]
+        until: Option<String>,
+        /// Who raised the pause.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(extend("arrived_in" = "0.1"))]
+        raised_by: Option<PauseOrigin>,
+        /// Since when it waits.
+        #[serde(
+            with = "crate::point_in_time::nullable",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "Option<PointInTime>", extend("arrived_in" = "0.1"))]
+        since: Option<SystemTime>,
+        /// When it ends unanswered, if bounded.
+        #[serde(
+            with = "crate::point_in_time::nullable",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        #[schemars(with = "Option<PointInTime>", extend("arrived_in" = "0.1"))]
+        deadline: Option<SystemTime>,
     },
     /// The Session is owned by another Group member that advertises a
     /// reachable URL (ADRs 0055 and 0149): open a Live view channel at `url`

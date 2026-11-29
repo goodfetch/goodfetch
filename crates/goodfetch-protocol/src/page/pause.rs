@@ -191,6 +191,110 @@ pub const PAGE_PAUSE_ANSWER: Operation = Operation {
     arrived_in: ARRIVED_IN,
 };
 
+/// The "Needs you" kind for a waiting Human pause (ADRs 0031, 0092 and 0149).
+pub const HUMAN_PAUSE_KIND: &str = "human_pause";
+
+/// Shared-type registration for `human_pause` in `needs_you_kind`.
+pub const HUMAN_PAUSE: SharedTypeValue = SharedTypeValue {
+    shared_type: SharedType::NeedsYouKind,
+    name: HUMAN_PAUSE_KIND,
+    description: "A Session waits in a Human pause for a person to finish a step, answer a consent wall, or decline; details carry `session`, `page`, `raised_by`, `since`, optional `reason`, `until`, `deadline`, and `consent_domain` when raised for a consent wall (ADRs 0031, 0048, 0092 and 0113).",
+    arrived_in: ARRIVED_IN,
+};
+
+/// A person answered "Done" while the Human pause's `until` condition did not
+/// hold (ADR 0092).
+pub const HUMAN_PAUSE_CONDITION_UNMET: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "human_pause_condition_unmet",
+    description: "A person answered `done` (or `hand_back`) on a Human pause whose `until` condition does not hold yet. The pause stays waiting; finish the step until the condition holds, or answer `decline`.",
+    group: ErrorGroup::Refused,
+    retryable: true,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// What `human_pause_condition_unmet` details.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HumanPauseConditionUnmetDetails {
+    /// The waiting pause's ID from `needs_you.list`.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub pause: String,
+    /// The `until` condition that does not hold yet.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub until: String,
+}
+
+/// A person's answer to a waiting Human pause through `human_pause.answer`
+/// (ADRs 0048, 0056 and 0092).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HumanPauseAnswerChoice {
+    /// The person finished the step: accepted only while `until` holds (or
+    /// at once when the pause has no `until`), else `human_pause_condition_unmet`.
+    Done,
+    /// The person declined the step: ends a program's pause with
+    /// `human_pause_declined` carrying their note, or returns the decline to
+    /// an Agent's model.
+    Decline,
+    /// Accepts a consent-wall Human pause for this Run only, writing no user
+    /// configuration (ADR 0048).
+    ThisRun,
+    /// Accepts a consent-wall Human pause and adds its domain to
+    /// `consent.domains` in user configuration (ADR 0048).
+    Always,
+}
+
+/// What `human_pause.answer` takes: the waiting pause's ID, the person's
+/// answer, and an optional note for `decline` (ADRs 0048, 0056 and 0092).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HumanPauseAnswerParams {
+    /// The waiting Human pause's ID from `needs_you.list`.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub pause: String,
+    /// The person's answer.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub answer: HumanPauseAnswerChoice,
+    /// Optional note carried by `human_pause_declined` when declining.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub note: Option<String>,
+}
+
+/// What `human_pause.answer` answers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HumanPauseAnswered {
+    /// The pause ID that was answered.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub pause: String,
+    /// Whether the waiting pause accepted the answer.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub accepted: bool,
+    /// When `always` persisted a consent domain to user configuration, that
+    /// domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub persisted_domain: Option<String>,
+}
+
+/// `human_pause.answer` (ADRs 0048, 0056, 0092 and 0149).
+pub const HUMAN_PAUSE_ANSWER: Operation = Operation {
+    name: "human_pause.answer",
+    description: "Answers a waiting Human pause as a person: `done` (accepted only while `until` holds, else `human_pause_condition_unmet`), `decline` (carrying an optional note), or for a consent-wall pause `this_run` (accept for this run only) or `always` (accept and persist the domain to `consent.domains` in user configuration). Offered only on a person's Client.",
+    class: OperationClass::Effect,
+    kind: OperationKind::RoundTrip,
+    reach: Reach::PersonOnly,
+    params: schema_of::<HumanPauseAnswerParams>,
+    result: schema_of::<HumanPauseAnswered>,
+    events: &[&crate::needs_you::NEEDS_YOU_CHANGED],
+    cancellable: false,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// The "Needs you" kind for a Client acting for a model or a Recipe run
 /// waiting for a person's approval (ADR 0056; ticket #745).
 pub const APPROVAL_REQUESTED_KIND: &str = "approval_requested";

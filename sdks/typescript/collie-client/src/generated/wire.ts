@@ -100,6 +100,7 @@ export type CollieWireType =
   | "HelloResult"
   | "HookFailedDetails"
   | "HumanPause"
+  | "HumanPauseAnswered"
   | "HumanPauseResult"
   | "IdentityExportParams"
   | "IdentityExported"
@@ -434,6 +435,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "HelloResult": { fields: { "engine_instance": "engineInstance", "max_calls_in_flight": "maxCallsInFlight", "private_endpoint": ["privateEndpoint", { type: "PrivateEndpoint" }], "product_version": "productVersion", "protocol_version": "protocolVersion" } },
     "HookFailedDetails": { fields: { "exception_message": "exceptionMessage", "exception_stack": "exceptionStack", "exception_type": "exceptionType", "wrapped_code": "wrappedCode" } },
     "HumanPause": { fields: { "deadline": ["deadline", "time"], "raised_by": "raisedBy", "since": ["since", "time"] } },
+    "HumanPauseAnswered": { fields: { "persisted_domain": "persistedDomain" } },
     "HumanPauseResult": { fields: { "resolved_by": "resolvedBy" } },
     "IdentityExportParams": { fields: { "public_key": "publicKey" } },
     "IdentityExported": { fields: { "cookie_count": "cookieCount", "origin_count": "originCount" } },

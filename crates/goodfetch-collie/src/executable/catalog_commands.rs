@@ -157,6 +157,9 @@ pub struct ItemAnswer {
     pub label: &'static str,
     /// The operation a yes calls.
     pub operation: &'static Operation,
+    /// Whether this answer applies to the given item (for example, consent-wall
+    /// answers apply only to a consent-wall Human pause).
+    pub applies: fn(&NeedsYouItem) -> bool,
     /// The question whose typed answer the confirmation takes, such as a
     /// Limit's new amount; none for an answer that takes none to an item.
     pub input: fn(&NeedsYouItem) -> Option<String>,

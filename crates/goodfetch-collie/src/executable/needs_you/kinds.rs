@@ -13,6 +13,9 @@ use goodfetch_protocol::needs_you::{
     NeedsYouItem, NeedsYouRemoveRefetchDomainParams, RUN_STOPPED_BY_LIMIT, RUN_STOPPED_BY_STORAGE,
     STORAGE_LEVEL, WALL_REFETCH_STOPPED,
 };
+use goodfetch_protocol::page::pause::{
+    HUMAN_PAUSE_ANSWER, HUMAN_PAUSE_KIND, HumanPauseAnswerChoice, HumanPauseAnswerParams,
+};
 use goodfetch_protocol::run::ReachedLimit;
 use goodfetch_protocol::tls::{CERTS_ACCEPT, CERTS_FORGET, CertsAcceptParams, CertsForgetParams};
 use goodfetch_protocol::usage::{USAGE_RAISE, UsageRaiseParams};
@@ -27,6 +30,7 @@ use super::{Confirmation, ItemAnswer, ItemPrompt};
 const RAISE_LIMIT: &[ItemAnswer] = &[ItemAnswer {
     label: "Raise the Limit",
     operation: &USAGE_RAISE,
+    applies: |_| true,
     input: |item| {
         Some(match limit(item) {
             Ok((params, _)) => {
@@ -80,6 +84,7 @@ const COLLIES: &[ItemPrompt] = &[
             ItemAnswer {
                 label: "Accept the changed key",
                 operation: &CERTS_ACCEPT,
+                applies: |_| true,
                 input: |_| None,
                 confirmation: |item, _| {
                     let host = detail(item, "host")?;
@@ -99,6 +104,7 @@ const COLLIES: &[ItemPrompt] = &[
             ItemAnswer {
                 label: "Forget the pin",
                 operation: &CERTS_FORGET,
+                applies: |_| true,
                 input: |_| None,
                 confirmation: |item, _| {
                     let host = detail(item, "host")?;
@@ -117,11 +123,95 @@ const COLLIES: &[ItemPrompt] = &[
         outside: |_| None,
     },
     ItemPrompt {
+        kind: HUMAN_PAUSE_KIND,
+        answers: &[
+            ItemAnswer {
+                label: "Done",
+                operation: &HUMAN_PAUSE_ANSWER,
+                applies: |item| !is_consent_wall_pause(item),
+                input: |_| None,
+                confirmation: |item, _| {
+                    Ok(Confirmation {
+                        question: "Mark this Human pause done and resume the program?".to_owned(),
+                        warning: None,
+                        params: json!(HumanPauseAnswerParams {
+                            pause: item.id.clone(),
+                            answer: HumanPauseAnswerChoice::Done,
+                            note: None,
+                        }),
+                        then: None,
+                    })
+                },
+            },
+            ItemAnswer {
+                label: "Accept for this run",
+                operation: &HUMAN_PAUSE_ANSWER,
+                applies: is_consent_wall_pause,
+                input: |_| None,
+                confirmation: |item, _| {
+                    let domain = detail(item, "consent_domain")?;
+                    Ok(Confirmation {
+                        question: format!("Accept consent on {domain} for this run only?"),
+                        warning: None,
+                        params: json!(HumanPauseAnswerParams {
+                            pause: item.id.clone(),
+                            answer: HumanPauseAnswerChoice::ThisRun,
+                            note: None,
+                        }),
+                        then: None,
+                    })
+                },
+            },
+            ItemAnswer {
+                label: "Accept always for this domain",
+                operation: &HUMAN_PAUSE_ANSWER,
+                applies: is_consent_wall_pause,
+                input: |_| None,
+                confirmation: |item, _| {
+                    let domain = detail(item, "consent_domain")?;
+                    Ok(Confirmation {
+                        question: format!(
+                            "Accept consent on {domain} for this run and every later run?"
+                        ),
+                        warning: Some(consent::warning(domain)),
+                        params: json!(HumanPauseAnswerParams {
+                            pause: item.id.clone(),
+                            answer: HumanPauseAnswerChoice::Always,
+                            note: None,
+                        }),
+                        then: None,
+                    })
+                },
+            },
+            ItemAnswer {
+                label: "Decline",
+                operation: &HUMAN_PAUSE_ANSWER,
+                applies: |_| true,
+                input: |_| Some("Note for the program (or Enter for none):".to_owned()),
+                confirmation: |item, typed| {
+                    let note = (!typed.trim().is_empty()).then(|| typed.trim().to_owned());
+                    Ok(Confirmation {
+                        question: "Decline this Human pause?".to_owned(),
+                        warning: None,
+                        params: json!(HumanPauseAnswerParams {
+                            pause: item.id.clone(),
+                            answer: HumanPauseAnswerChoice::Decline,
+                            note,
+                        }),
+                        then: None,
+                    })
+                },
+            },
+        ],
+        outside: |_| None,
+    },
+    ItemPrompt {
         kind: CONSENT_WALL,
         answers: &[
             ItemAnswer {
                 label: "Accept this domain's consent walls",
                 operation: &NEEDS_YOU_ALLOW_CONSENT_DOMAIN,
+                applies: |_| true,
                 input: |_| None,
                 confirmation: |item, _| {
                     let domain = detail(item, "domain")?;
@@ -134,6 +224,7 @@ const COLLIES: &[ItemPrompt] = &[
             ItemAnswer {
                 label: "Accept every domain's consent walls",
                 operation: &NEEDS_YOU_ALLOW_CONSENT_DOMAIN,
+                applies: |_| true,
                 input: |_| None,
                 confirmation: |_, _| {
                     Ok(allow_consent(
@@ -151,6 +242,7 @@ const COLLIES: &[ItemPrompt] = &[
             ItemAnswer {
                 label: "Remove the domain from `wall.refetch_domains`",
                 operation: &NEEDS_YOU_REMOVE_REFETCH_DOMAIN,
+                applies: |_| true,
                 input: |item| {
                     only_star(item).then(|| {
                         "The domains that replace `*`, separated by commas, or Enter for none:"
@@ -162,6 +254,7 @@ const COLLIES: &[ItemPrompt] = &[
             ItemAnswer {
                 label: "Deny the domain",
                 operation: &NEEDS_YOU_DENY_WALL_DOMAIN,
+                applies: |_| true,
                 input: |_| Some("Why it is denied, such as the site's objection:".to_owned()),
                 confirmation: deny_wall,
             },
@@ -183,6 +276,7 @@ const COLLIES: &[ItemPrompt] = &[
 const DISMISS: ItemAnswer = ItemAnswer {
     label: "Dismiss it",
     operation: &NEEDS_YOU_DISMISS,
+    applies: |_| true,
     input: |_| None,
     confirmation: |item, _| {
         Ok(Confirmation {
@@ -341,6 +435,14 @@ fn deny_wall(item: &NeedsYouItem, typed: &str) -> Result<Confirmation, String> {
     })
 }
 
+/// Whether `item` is a consent-wall Human pause (carrying `consent_domain`).
+fn is_consent_wall_pause(item: &NeedsYouItem) -> bool {
+    item.details
+        .get("consent_domain")
+        .and_then(serde_json::Value::as_str)
+        .is_some()
+}
+
 /// Whether `item` lists `operation` among what answers it.
 fn offers(item: &NeedsYouItem, operation: &Operation) -> bool {
     item.actions.iter().any(|action| action == operation.name)
@@ -365,13 +467,14 @@ impl Kinds {
     }
 
     /// The answers a person gives `item` here: its kind's whose operation it
-    /// lists, then its dismissal, where its source lets a person dismiss it.
+    /// lists and that apply to `item`, then its dismissal, where its source
+    /// lets a person dismiss it.
     pub(super) fn answers(self, item: &NeedsYouItem) -> Vec<&'static ItemAnswer> {
         self.prompt(&item.kind)
             .into_iter()
             .flat_map(|prompt| prompt.answers)
             .chain([&DISMISS])
-            .filter(|answer| offers(item, answer.operation))
+            .filter(|answer| offers(item, answer.operation) && (answer.applies)(item))
             .collect()
     }
 

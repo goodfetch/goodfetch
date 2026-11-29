@@ -22,15 +22,19 @@ mod tests;
 
 use std::fmt;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::time::SystemTime;
 
-use goodfetch_protocol::live_view::{ENABLED, LiveViewScreen, LiveViewTier};
+use goodfetch_protocol::live_view::{ENABLED, LiveViewPauseAnswer, LiveViewScreen, LiveViewTier};
 use goodfetch_protocol::page::{PageId, SessionId};
+use goodfetch_protocol::run::PauseOrigin;
 use tokio::sync::watch;
 
+use crate::call_error::CallError;
 use crate::settings::{Settings, get_or_default};
 
 pub use channel::fuzz_viewer_message;
-pub(crate) use channel::{Admission, Channel, serve, serve_relayed};
+pub(crate) use channel::{Admission, Channel, RelayedChannel, serve, serve_relayed};
 pub(crate) use driver::LiveView;
 use driver::{Frame, NotWatched, Tiers, Viewing};
 
@@ -55,6 +59,42 @@ pub trait WatchedSessions: Send + Sync {
     fn watch(&self, session: &SessionId) -> Option<WatchedSession>;
 }
 
+/// One waiting Human pause on a watched Session, published to Live view
+/// viewers as `LiveViewEngineMessage::Pause` (ADRs 0031, 0092 and 0113).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchedPause {
+    /// The waiting pause's ID from `needs_you.list`.
+    pub id: String,
+    /// The paused page.
+    pub page: PageId,
+    /// Why the pause waits.
+    pub reason: Option<String>,
+    /// Its `until` condition, as text.
+    pub until: Option<String>,
+    /// Who raised it.
+    pub raised_by: PauseOrigin,
+    /// Since when it waits.
+    pub since: SystemTime,
+    /// When it ends unanswered, if bounded.
+    pub deadline: Option<SystemTime>,
+}
+
+/// Delivers a Live view viewer's pause answer (`done` or `decline`) to the
+/// Human pause waiting on a Session (ADRs 0092 and 0113).
+pub trait LiveViewPauseResponder: Send + Sync {
+    /// Delivers `answer` from `person` to the Session's waiting Human pause.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`CallError`] when `done` is sent while `until` does not hold
+    /// (`human_pause_condition_unmet`) or when no pause waits on the Session.
+    fn answer(
+        &self,
+        answer: LiveViewPauseAnswer,
+        person: String,
+    ) -> Watching<'_, Result<(), CallError>>;
+}
+
 /// One open Session, as a Live view watches it.
 pub struct WatchedSession {
     /// Its tabs, oldest first, as they are now; its sender dropped once the
@@ -63,6 +103,11 @@ pub struct WatchedSession {
     /// What captures it, the best tier first: none started, each used once
     /// those before it failed.
     pub sources: Vec<Box<dyn FrameSource>>,
+    /// The Human pause currently waiting on this Session, if any.
+    pub pause: watch::Receiver<Option<WatchedPause>>,
+    /// Delivers a viewer's `LiveViewViewerMessage::Pause` answer to this
+    /// Session's waiting Human pause, when supported.
+    pub pause_responder: Option<Arc<dyn LiveViewPauseResponder>>,
 }
 
 /// One tier's capture of one Session.

@@ -221,6 +221,38 @@ not_journey = "part"
 status = "active"
 
 [[story]]
+id = 33
+title = "As a person, I want to see a paused Session's reason and `until` condition from \"Needs you\" or a Notification, and for a consent wall to answer \"for this run\" or \"always for this domain\", with \"always\" alone writing user configuration, so that I know what to do and decide how far my answer goes (ADRs 0031, 0048, 0092)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 34
+title = "As a person, I want \"Done\" accepted only while `until` holds, or at once when it has none, \"Decline\" with a note to fail the program's call with `human_pause_declined`, and an Agent's own pause answered, declined or timed out to return to the model as that action's outcome and fail no call, so that a program never continues on a false word and an Agent can go on (ADRs 0092, 0100)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 35
+title = "As a person, I want the Live view to close no page a Human pause holds, and a closed headful window or a browser that quits to end the pause with `by: \"browser\"` and an Audit entry, so that I never end a program's step by closing a page and the program is told what happened (ADR 0113)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 36
+title = "As a person, I want a lost Client, a dropped network or a sleeping device to leave the pause waiting, with no Notification for a pause it did not end, and control I held to go back to *waiting*, never to automation, so that a bad connection changes nothing (ADR 0113)."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
 id = 38
 title = "As a person watching a headless browser, I want frames sized to my screen under acknowledgement-based flow control, every viewer counting against a limit, so that the view keeps up without flooding my connection and a Session cannot be flooded (ADR 0031)."
 milestone = "M3 Browser automation"
@@ -492,6 +524,14 @@ status = "active"
 [[story]]
 id = 140
 title = "As a person using a pipe or `--json`, I want the list to read normally and an answer refused with `person_required` naming the exact command, so that a script never answers for me."
+milestone = "M3 Browser automation"
+journey = false
+not_journey = "part"
+status = "active"
+
+[[story]]
+id = 141
+title = "As a person away from a terminal, I want a Notification to name the exact command to run, with no credential in it, so that I know where to go (ADRs 0027, 0149)."
 milestone = "M3 Browser automation"
 journey = false
 not_journey = "part"

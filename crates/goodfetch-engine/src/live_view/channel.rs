@@ -85,6 +85,8 @@ pub(crate) struct Channel {
     pub(crate) live_view: LiveView,
     /// The Daemon's token, which `open` carries.
     pub(crate) token: std::sync::Arc<str>,
+    /// The person acting on this channel (the OS user on a single-user Daemon).
+    pub(crate) person: std::sync::Arc<str>,
     /// The live Runs' masks.
     pub(crate) masks: Masks,
     /// The Daemon's clock.
@@ -201,7 +203,14 @@ where
         tier: viewing.tier(),
     };
     let ending = {
-        let watching = watch(&mut viewing, &mut sink, &mut stream, &channel.masks, opened);
+        let watching = watch(
+            &mut viewing,
+            &mut sink,
+            &mut stream,
+            &channel.masks,
+            &channel.person,
+            opened,
+        );
         tokio::select! {
             biased;
             () = closing => Ending::Told(LiveViewEngineMessage::Ended {
@@ -324,6 +333,7 @@ async fn watch<S>(
     sink: &mut SplitSink<S, Message>,
     stream: &mut futures_util::stream::SplitStream<S>,
     masks: &Masks,
+    person: &str,
     opened: LiveViewEngineMessage,
 ) -> Ending
 where
@@ -344,12 +354,12 @@ where
         if viewing.send_due(&mut Output(sink)).await.is_err() {
             return Ending::Gone;
         }
-        let answer = tokio::select! {
+        let incoming = tokio::select! {
             biased;
             () = viewing.changed() => None,
             message = stream.next() => match message {
-                Some(Ok(Message::Text(text))) => received(viewing, text.as_bytes()),
-                Some(Ok(Message::Binary(bytes))) => received(viewing, &bytes),
+                Some(Ok(Message::Text(text))) => Some(text.as_bytes().to_vec()),
+                Some(Ok(Message::Binary(bytes))) => Some(bytes.to_vec()),
                 Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Frame(_))) => None,
                 Some(Err(Error::Capacity(_))) => {
                     return Ending::Told(error_message(&CallError::protocol(
@@ -360,7 +370,8 @@ where
                 Some(Ok(Message::Close(_)) | Err(_)) | None => return Ending::Gone,
             },
         };
-        if let Some(answer) = answer
+        if let Some(bytes) = incoming
+            && let Some(answer) = received(viewing, &bytes, person).await
             && send(sink, masks, &error_message(&answer)).await.is_err()
         {
             return Ending::Gone;
@@ -370,7 +381,7 @@ where
 
 /// Takes the viewer's message `bytes`: the error it is answered with, if
 /// any.
-fn received(viewing: &mut Viewing, bytes: &[u8]) -> Option<CallError> {
+async fn received(viewing: &mut Viewing, bytes: &[u8], person: &str) -> Option<CallError> {
     match read(bytes) {
         Ok(LiveViewViewerMessage::Screen { screen }) => {
             viewing.set_screen(screen);
@@ -379,6 +390,9 @@ fn received(viewing: &mut Viewing, bytes: &[u8]) -> Option<CallError> {
         Ok(LiveViewViewerMessage::Acknowledge { frame }) => {
             viewing.acknowledge(frame);
             None
+        }
+        Ok(LiveViewViewerMessage::Pause { answer }) => {
+            viewing.answer_pause(answer, person.to_owned()).await.err()
         }
         Ok(LiveViewViewerMessage::Open { .. }) => Some(CallError::protocol(
             ProtocolFailure::InvalidRequest,
@@ -596,19 +610,33 @@ async fn relay_websocket<S>(
     }
 }
 
+/// Inputs for serving one relayed Live view channel on the owning Group member.
+pub(crate) struct RelayedChannel {
+    pub(crate) live_view: LiveView,
+    pub(crate) session: SessionId,
+    pub(crate) screen: LiveViewScreen,
+    pub(crate) admission: Admission,
+    pub(crate) masks: Masks,
+    pub(crate) person: Arc<str>,
+}
+
 /// Serves one Live view channel on the owning Group member for a peer-link
 /// relay (`group.live_view.relay`, ADR 0055): sends `LiveViewEngineMessage`
 /// JSON strings to `to_peer` and reads `LiveViewViewerMessage` JSON strings
 /// from `from_peer`.
 pub(crate) async fn serve_relayed(
-    live_view: LiveView,
-    session: SessionId,
-    screen: LiveViewScreen,
-    admission: Admission,
-    masks: Masks,
+    channel: RelayedChannel,
     to_peer: mpsc::Sender<String>,
     mut from_peer: mpsc::Receiver<String>,
 ) {
+    let RelayedChannel {
+        live_view,
+        session,
+        screen,
+        admission,
+        masks,
+        person,
+    } = channel;
     let mut viewing = match live_view.watch(
         &session,
         screen,
@@ -643,15 +671,16 @@ pub(crate) async fn serve_relayed(
         if viewing.send_due(&mut output).await.is_err() {
             return;
         }
-        let answer = tokio::select! {
+        let incoming = tokio::select! {
             biased;
             () = viewing.changed() => None,
             message = from_peer.recv() => match message {
-                Some(text) => received(&mut viewing, text.as_bytes()),
+                Some(text) => Some(text),
                 None => return,
             }
         };
-        if let Some(answer) = answer
+        if let Some(text) = incoming
+            && let Some(answer) = received(&mut viewing, text.as_bytes(), &person).await
             && send_relayed(&to_peer, &masks, &error_message(&answer))
                 .await
                 .is_err()

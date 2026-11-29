@@ -57,7 +57,7 @@ use crate::group::placement::{
     machine_bound_source_key, select_member,
 };
 use crate::group::{failure_line, result_line, store};
-use crate::live_view::{Admission, LiveView, serve_relayed};
+use crate::live_view::{Admission, LiveView, RelayedChannel, serve_relayed};
 use crate::mask::Masks;
 use crate::runs::Runs;
 use crate::settings::get_or_default;
@@ -1745,11 +1745,14 @@ impl Peering {
             return;
         }
         let relay_fut = serve_relayed(
-            live_view,
-            params.session,
-            params.screen,
-            admission,
-            masks,
+            RelayedChannel {
+                live_view,
+                session: params.session,
+                screen: params.screen,
+                admission,
+                masks,
+                person: Arc::from("group-peer"),
+            },
             to_peer,
             from_peer,
         );

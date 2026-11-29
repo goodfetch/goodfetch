@@ -2110,6 +2110,69 @@ class HttpMethod(RootModel[str]):
     """The method a crawl request is sent with (ADR 0093): an RFC 9110 token, `GET` by default; `DELETE`, `GET`, `HEAD`, `OPTIONS`, `POST` and `PUT` are uppercased as Fetch normalizes them, and `CONNECT`, `TRACE` and `TRACK` are refused."""
 
 
+class HumanPauseAnswerChoice(StrEnum):
+    """
+    A person's answer to a waiting Human pause through `human_pause.answer`
+    (ADRs 0048, 0056 and 0092).
+    """
+
+    done = "done"
+    """
+    The person finished the step: accepted only while `until` holds (or
+    at once when the pause has no `until`), else `human_pause_condition_unmet`.
+    """
+    decline = "decline"
+    """
+    The person declined the step: ends a program's pause with
+    `human_pause_declined` carrying their note, or returns the decline to
+    an Agent's model.
+    """
+    this_run = "this_run"
+    """
+    Accepts a consent-wall Human pause for this Run only, writing no user
+    configuration (ADR 0048).
+    """
+    always = "always"
+    """
+    Accepts a consent-wall Human pause and adds its domain to
+    `consent.domains` in user configuration (ADR 0048).
+    """
+
+
+class HumanPauseAnswerParams(BaseModel):
+    """
+    What `human_pause.answer` takes: the waiting pause's ID, the person's
+    answer, and an optional note for `decline` (ADRs 0048, 0056 and 0092).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    answer: HumanPauseAnswerChoice
+    """The person's answer."""
+    note: str | None = None
+    """Optional note carried by `human_pause_declined` when declining."""
+    pause: str
+    """The waiting Human pause's ID from `needs_you.list`."""
+
+
+class HumanPauseAnswered(BaseModel):
+    """What `human_pause.answer` answers."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    accepted: bool
+    """Whether the waiting pause accepted the answer."""
+    pause: str
+    """The pause ID that was answered."""
+    persisted_domain: str | None = None
+    """
+    When `always` persisted a consent domain to user configuration, that
+    domain.
+    """
+
+
 class IdentityDeleteParams(BaseModel):
     """What `identity.delete` takes: the Saved identity's name."""
 
@@ -3838,8 +3901,17 @@ class PauseOrigin2(BaseModel):
     """The step."""
 
 
-class PauseOrigin(RootModel[PauseOrigin1 | PauseOrigin2]):
-    root: PauseOrigin1 | PauseOrigin2
+class PauseOrigin3(BaseModel):
+    """An Agent's model, with `agent.human_pause` (ADR 0100)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    by: Literal["agent"]
+
+
+class PauseOrigin(RootModel[PauseOrigin1 | PauseOrigin2 | PauseOrigin3]):
+    root: PauseOrigin1 | PauseOrigin2 | PauseOrigin3
     """Who raised a Human pause."""
 
 

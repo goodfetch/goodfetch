@@ -701,6 +701,14 @@ class HookFailedError(ProgramError):
         self.typed_details = details_of(HookFailedDetails, self.details)
 
 
+class HumanPauseConditionUnmetError(RefusedError):
+    """A person answered `done` (or `hand_back`) on a Human pause whose `until` condition does not hold yet. The pause stays waiting; finish the step until the condition holds, or answer `decline`."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="human_pause_condition_unmet", group="refused", retryable=True, **fields)
+
+
 class HumanPauseDeclinedError(RefusedError):
     """A person declined the step `page.pause()` asked for, rather than finishing it. The details name the person and their note, when they gave one; the page stays open."""
 
@@ -2131,6 +2139,7 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "header_value_invalid": HeaderValueInvalidError,
     "hook_duplicate": HookDuplicateError,
     "hook_failed": HookFailedError,
+    "human_pause_condition_unmet": HumanPauseConditionUnmetError,
     "human_pause_declined": HumanPauseDeclinedError,
     "join_token_refused": JoinTokenRefusedError,
     "lead_cannot_leave": LeadCannotLeaveError,

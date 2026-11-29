@@ -564,6 +564,8 @@ pub trait GroupPeer: Send + Sync {
 /// acts for, its time zone, the stream its handlers draw from and the
 /// person's folders a Plugin's confinement denies.
 pub(crate) struct Host {
+    /// The Product whose engine runs.
+    pub(crate) product: Product,
     /// The OS user's name ([`os_user`]).
     pub(crate) person: String,
     /// The host's time zone ([`host_zone`]).
@@ -733,6 +735,7 @@ struct HeldPeerLink {
 /// future that holds a context small (clippy's `large_futures`): its host,
 /// and the owner of its Daemon group's peer link while it is in a group.
 struct Held {
+    product: Product,
     person: String,
     zone: String,
     display: bool,
@@ -797,6 +800,7 @@ impl EngineContext {
         host: Host,
     ) -> Self {
         let Host {
+            product,
             person,
             zone,
             display,
@@ -829,6 +833,7 @@ impl EngineContext {
             sandbox_probe,
             refusals,
             held: Arc::new(Held {
+                product,
                 person,
                 zone,
                 display,
@@ -924,10 +929,15 @@ impl EngineContext {
         self.stores.owner.blocking_threads()
     }
 
+    /// The Product whose engine runs.
+    pub fn product(&self) -> Product {
+        self.held.product
+    }
+
     /// Dispatches `notification` through the composition's
     /// [`NotificationDispatcher`], if one is registered. Returns `true` when
     /// delivered (or when no dispatcher is registered).
-    pub(crate) async fn dispatch_notification(&self, notification: EngineNotification) -> bool {
+    pub async fn dispatch_notification(&self, notification: EngineNotification) -> bool {
         let Some(notifier) = self.held.notifier.as_ref().map(Arc::clone) else {
             return true;
         };

@@ -2041,6 +2041,17 @@ number = 12
 kind = "command"
 prefix = "needs-you"
 
+# Area 12's Human pauses in "Needs you" and the Live view (#967, spec #1937).
+[[area]]
+number = 12
+kind = "operation"
+prefix = "human_pause.answer"
+
+[[area]]
+number = 12
+kind = "error"
+prefix = "human_pause_condition_unmet"
+
 # Area 12's Live view (ADR 0031, spec #1937): its settings and the Error
 # code of a full channel. Live hiding stays area 5's.
 [[area]]

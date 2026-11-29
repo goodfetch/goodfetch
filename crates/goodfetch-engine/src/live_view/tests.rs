@@ -226,8 +226,14 @@ async fn told(viewing: &mut Viewing, output: &mut Collected) -> Vec<LiveViewEngi
 fn tabs_message(shown: &str) -> LiveViewEngineMessage {
     LiveViewEngineMessage::Tabs {
         tabs: vec![
-            LiveViewTab { page: page("p1") },
-            LiveViewTab { page: page("p2") },
+            LiveViewTab {
+                page: page("p1"),
+                paused: false,
+            },
+            LiveViewTab {
+                page: page("p2"),
+                paused: false,
+            },
         ],
         shown: Some(page(shown)),
     }
@@ -602,6 +608,20 @@ impl Viewer {
         }
         heard
     }
+
+    /// Waits for the next JSON text message from the engine.
+    async fn hear(&mut self) -> Value {
+        loop {
+            let message = self
+                .receives
+                .recv()
+                .await
+                .expect("expected engine message on Live view channel");
+            if let Message::Text(text) = message {
+                return serde_json::from_str(text.as_str()).unwrap();
+            }
+        }
+    }
 }
 
 fn socket() -> (Socket, Viewer) {
@@ -614,6 +634,7 @@ fn channel(watched: &Watched, admission: Admission) -> Channel {
     Channel {
         live_view: watched.live_view.clone(),
         token: Arc::from(TOKEN),
+        person: Arc::from("tester"),
         masks: Masks::new(),
         clock: watched.clock,
         admission,
@@ -792,6 +813,194 @@ fn a_frame_is_encoded_once_for_every_viewer() {
             frame,
             json!({"kind": "frame", "frame": 1, "page": "p2", "width": 800.0, "height": 600.0, "data": "one"})
         );
+    });
+}
+
+/// A paused Session announces its Human pause and `paused: true` tab on the
+/// channel, routes Done (refusing unmet `until` with
+/// `human_pause_condition_unmet`) and Decline, refuses any close-page message,
+/// and leaves the pause waiting when the viewer disconnects.
+///
+struct PauseSessions {
+    tabs: watch::Sender<Vec<PageId>>,
+    pause: watch::Sender<Option<super::WatchedPause>>,
+    responder: Arc<dyn super::LiveViewPauseResponder>,
+    frame_senders: Mutex<Vec<mpsc::UnboundedSender<Result<SourceFrame, WatchFailure>>>>,
+}
+
+impl WatchedSessions for PauseSessions {
+    fn watch(&self, id: &SessionId) -> Option<WatchedSession> {
+        if *id != session() {
+            return None;
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.frame_senders.lock().unwrap().push(tx);
+        Some(WatchedSession {
+            tabs: self.tabs.subscribe(),
+            sources: vec![Box::new(Source {
+                name: "s",
+                log: Arc::new(Mutex::new(Log::default())),
+                start: Start::Answers,
+                frames: rx,
+            })],
+            pause: self.pause.subscribe(),
+            pause_responder: Some(Arc::clone(&self.responder)),
+        })
+    }
+}
+
+struct FakePauseResponder {
+    until_met: Arc<Mutex<bool>>,
+    received: Arc<Mutex<Vec<(goodfetch_protocol::live_view::LiveViewPauseAnswer, String)>>>,
+    pause_tx: watch::Sender<Option<super::WatchedPause>>,
+}
+
+impl super::LiveViewPauseResponder for FakePauseResponder {
+    fn answer(
+        &self,
+        answer: goodfetch_protocol::live_view::LiveViewPauseAnswer,
+        person: String,
+    ) -> Watching<'_, Result<(), crate::call_error::CallError>> {
+        use goodfetch_protocol::live_view::LiveViewPauseAnswer;
+        use goodfetch_protocol::page::pause::{
+            HUMAN_PAUSE_CONDITION_UNMET, HumanPauseConditionUnmetDetails,
+        };
+
+        Box::pin(async move {
+            self.received.lock().unwrap().push((answer.clone(), person));
+            match answer {
+                LiveViewPauseAnswer::Done if !*self.until_met.lock().unwrap() => {
+                    Err(crate::call_error::CallError::new(
+                        &HUMAN_PAUSE_CONDITION_UNMET,
+                        "condition unmet",
+                        &HumanPauseConditionUnmetDetails {
+                            pause: "human-pause:p1:1".to_owned(),
+                            until: "url: **/done".to_owned(),
+                        },
+                    ))
+                }
+                LiveViewPauseAnswer::Done | LiveViewPauseAnswer::Decline { .. } => {
+                    let _ = self.pause_tx.send(None);
+                    Ok(())
+                }
+            }
+        })
+    }
+}
+
+fn pause_channel(live_view: &LiveView, clock: Clock, person: &str) -> Channel {
+    Channel {
+        live_view: live_view.clone(),
+        token: Arc::from(TOKEN),
+        person: Arc::from(person),
+        masks: Masks::new(),
+        clock,
+        admission: Admission::of(None),
+        deadline: Some(clock.now() + Duration::from_secs(5)),
+        max_open_size: 4096,
+        group_router: None,
+    }
+}
+
+/// Covers: story:12-33, story:12-34, story:12-35, story:12-36
+#[test]
+fn channel_publishes_answers_and_survives_lost_viewer_for_human_pause() {
+    use goodfetch_protocol::run::PauseOrigin;
+
+    use super::WatchedPause;
+
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let (tabs_tx, _) = watch::channel(vec![page("p1")]);
+        let initial_pause = WatchedPause {
+            id: "human-pause:p1:1".to_owned(),
+            page: page("p1"),
+            reason: Some("finish MFA".to_owned()),
+            until: Some("url: **/done".to_owned()),
+            raised_by: PauseOrigin::Program,
+            since: clock.point_in_time(),
+            deadline: None,
+        };
+        let (pause_tx, _) = watch::channel(Some(initial_pause.clone()));
+        let until_met = Arc::new(Mutex::new(false));
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let responder = Arc::new(FakePauseResponder {
+            until_met: Arc::clone(&until_met),
+            received: Arc::clone(&received),
+            pause_tx: pause_tx.clone(),
+        });
+        let sessions: Arc<dyn WatchedSessions> = Arc::new(PauseSessions {
+            tabs: tabs_tx,
+            pause: pause_tx.clone(),
+            responder,
+            frame_senders: Mutex::new(Vec::new()),
+        });
+        let live_view = LiveView::new(Arc::from([sessions]), &owner, clock);
+
+        let (sock1, mut v1) = socket();
+        let serve1 = super::serve(
+            pause_channel(&live_view, clock, "alice"),
+            sock1,
+            std::future::pending(),
+        );
+        let drive1 = async {
+            v1.say(&open(TOKEN));
+            assert_eq!(v1.hear().await["kind"], "opened");
+            let tabs = v1.hear().await;
+            assert_eq!(tabs["tabs"][0]["paused"], json!(true));
+            let paused = v1.hear().await;
+            assert_eq!(paused["pause"], json!("human-pause:p1:1"));
+            assert_eq!(paused["reason"], json!("finish MFA"));
+            assert_eq!(paused["until"], json!("url: **/done"));
+
+            v1.say(&json!({"kind": "close", "page": "p1"}));
+            assert_eq!(v1.hear().await["kind"], "error");
+
+            v1.say(&json!({"kind": "pause", "answer": {"answer": "done"}}));
+            let unmet = v1.hear().await;
+            assert_eq!(
+                unmet["error"]["data"]["code"],
+                json!("human_pause_condition_unmet")
+            );
+            drop(v1);
+        };
+        let (res1, ()) = tokio::join!(serve1, drive1);
+        assert_eq!(res1, Ok(()));
+        assert_eq!(*pause_tx.borrow(), Some(initial_pause));
+
+        *until_met.lock().unwrap() = true;
+        let (sock2, mut v2) = socket();
+        let serve2 = super::serve(
+            pause_channel(&live_view, clock, "bob"),
+            sock2,
+            std::future::pending(),
+        );
+        let drive2 = async {
+            v2.say(&open(TOKEN));
+            let _ = (v2.hear().await, v2.hear().await, v2.hear().await);
+            v2.say(&json!({"kind": "pause", "answer": {"answer": "done"}}));
+            let mut saw_cleared = false;
+            for _ in 0..4 {
+                let msg = v2.hear().await;
+                if msg["kind"] == "pause" && msg.get("pause").is_none() {
+                    saw_cleared = true;
+                    break;
+                }
+            }
+            assert!(saw_cleared, "expected Pause cleared message");
+            drop(v2);
+        };
+        let (res2, ()) = tokio::join!(serve2, drive2);
+        assert_eq!(res2, Ok(()));
+        assert!(pause_tx.borrow().is_none());
+        {
+            let calls = received.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert_eq!(calls[0].1, "alice");
+            assert_eq!(calls[1].1, "bob");
+        }
+        live_view.stop().await;
     });
 }
 

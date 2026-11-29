@@ -1227,7 +1227,18 @@ export type PauseOrigin =
        * The step.
        */
       step: EngineStep;
+    }
+  | {
+      by: "agent";
     };
+/**
+ * A person's answer to a waiting Human pause through `human_pause.answer`
+ * (ADRs 0048, 0056 and 0092).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "HumanPauseAnswerChoice".
+ */
+export type HumanPauseAnswerChoice = "done" | "decline" | "this_run" | "always";
 /**
  * What ended a Human pause that succeeded (ADR 0092).
  *
@@ -6632,6 +6643,48 @@ export interface HumanPause {
    * The condition that ends it by itself, as text.
    */
   until?: string | null;
+}
+/**
+ * What `human_pause.answer` takes: the waiting pause's ID, the person's
+ * answer, and an optional note for `decline` (ADRs 0048, 0056 and 0092).
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "HumanPauseAnswerParams".
+ */
+export interface HumanPauseAnswerParams {
+  /**
+   * The person's answer.
+   */
+  answer: HumanPauseAnswerChoice;
+  /**
+   * Optional note carried by `human_pause_declined` when declining.
+   */
+  note?: string | null;
+  /**
+   * The waiting Human pause's ID from `needs_you.list`.
+   */
+  pause: string;
+}
+/**
+ * What `human_pause.answer` answers.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "HumanPauseAnswered".
+ */
+export interface HumanPauseAnswered {
+  /**
+   * Whether the waiting pause accepted the answer.
+   */
+  accepted: boolean;
+  /**
+   * The pause ID that was answered.
+   */
+  pause: string;
+  /**
+   * When `always` persisted a consent domain to user configuration, that
+   * domain.
+   */
+  persistedDomain?: string | null;
 }
 /**
  * What `page.pause` answers once its condition holds or a person answers

@@ -943,6 +943,7 @@ impl Engine {
             needs_you,
             sandbox_probe,
             Host {
+                product: self.identity().product,
                 person: os_user(&dependencies.environment),
                 zone: host_zone(&dependencies.environment),
                 display: has_display(&dependencies.environment),

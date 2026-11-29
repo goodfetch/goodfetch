@@ -20,11 +20,12 @@ use goodfetch_cdp::generated::page::{
 };
 use goodfetch_cdp::{Failure, Refusal, Subscription, SubscriptionEnd};
 use goodfetch_counted_work::Row;
+use goodfetch_engine::CallError;
 use goodfetch_engine::live_view::{
-    Diagnosis, FrameSize, FrameSource, SourceFrame, WatchFailure, WatchedSession, WatchedSessions,
-    Watching,
+    Diagnosis, FrameSize, FrameSource, LiveViewPauseResponder, SourceFrame, WatchFailure,
+    WatchedPause, WatchedSession, WatchedSessions, Watching,
 };
-use goodfetch_protocol::live_view::LiveViewTier;
+use goodfetch_protocol::live_view::{LiveViewPauseAnswer, LiveViewTier};
 use goodfetch_protocol::page::{PageId, SessionId};
 use tokio::sync::watch;
 
@@ -85,27 +86,68 @@ impl ScreencastPage for PageDriver {
     }
 }
 
+/// Delivers a Live view viewer's pause answer for a Session to the active
+/// Human pause waiting on it (ADRs 0092 and 0113).
+pub(crate) trait SessionPauseAnswering: Send + Sync {
+    /// Answers the Human pause currently waiting on `session`.
+    fn answer_session<'a>(
+        &'a self,
+        session: &'a SessionId,
+        answer: LiveViewPauseAnswer,
+        person: String,
+    ) -> Watching<'a, Result<(), CallError>>;
+}
+
+/// Per-Session adapter turning [`SessionPauseAnswering`] into the engine's
+/// [`LiveViewPauseResponder`].
+struct SessionPauseAdapter {
+    session: SessionId,
+    answering: Arc<dyn SessionPauseAnswering>,
+}
+
+impl LiveViewPauseResponder for SessionPauseAdapter {
+    fn answer(
+        &self,
+        answer: LiveViewPauseAnswer,
+        person: String,
+    ) -> Watching<'_, Result<(), CallError>> {
+        self.answering.answer_session(&self.session, answer, person)
+    }
+}
+
 /// Each open Session's tabs, oldest first, and the page of each, which the
 /// Sessions change as their pages open and close: a Session's entry leaves
 /// once it closed, which ends every watch of it.
 #[derive(Clone, Default)]
-pub(crate) struct WatchedTabs(Arc<Mutex<BTreeMap<SessionId, Tabs>>>);
+pub(crate) struct WatchedTabs {
+    sessions: Arc<Mutex<BTreeMap<SessionId, Tabs>>>,
+    pause_answering: Arc<Mutex<Option<Arc<dyn SessionPauseAnswering>>>>,
+}
 
 /// One open Session's tabs.
 struct Tabs {
     /// Its tabs, oldest first, as its watchers read them.
     shown: watch::Sender<Vec<PageId>>,
+    /// The Human pause currently waiting on this Session, if any.
+    pause: watch::Sender<Option<WatchedPause>>,
     /// The page of each.
     pages: BTreeMap<PageId, Arc<dyn ScreencastPage>>,
 }
 
 impl WatchedTabs {
+    /// Wires the pause-answering delegate used by Live view channels to answer
+    /// a waiting Human pause on any watched Session.
+    pub(crate) fn set_pause_answering(&self, answering: Arc<dyn SessionPauseAnswering>) {
+        *lock(&self.pause_answering) = Some(answering);
+    }
+
     /// The Session `session` opened, with no tab yet.
     pub(crate) fn session_opened(&self, session: &SessionId) {
-        lock(&self.0)
+        lock(&self.sessions)
             .entry(session.clone())
             .or_insert_with(|| Tabs {
                 shown: watch::Sender::new(Vec::new()),
+                pause: watch::Sender::new(None),
                 pages: BTreeMap::new(),
             });
     }
@@ -113,7 +155,7 @@ impl WatchedTabs {
     /// The Session `session` closed, or never opened: its watchers see it
     /// gone.
     pub(crate) fn session_closed(&self, session: &SessionId) {
-        lock(&self.0).remove(session);
+        lock(&self.sessions).remove(session);
     }
 
     /// The Session `session` opened the tab `page`.
@@ -123,7 +165,7 @@ impl WatchedTabs {
         page: &PageId,
         screencast: Arc<dyn ScreencastPage>,
     ) {
-        if let Some(tabs) = lock(&self.0).get_mut(session) {
+        if let Some(tabs) = lock(&self.sessions).get_mut(session) {
             tabs.pages.insert(page.clone(), screencast);
             tabs.shown.send_modify(|shown| shown.push(page.clone()));
         }
@@ -131,7 +173,7 @@ impl WatchedTabs {
 
     /// The tab `page` of the Session `session` closed, or crashed.
     pub(crate) fn page_closed(&self, session: &SessionId, page: &PageId) {
-        if let Some(tabs) = lock(&self.0).get_mut(session)
+        if let Some(tabs) = lock(&self.sessions).get_mut(session)
             && tabs.pages.remove(page).is_some()
         {
             tabs.shown
@@ -139,9 +181,30 @@ impl WatchedTabs {
         }
     }
 
+    /// Announces that a Human pause started on `session`.
+    pub(crate) fn pause_started(&self, session: &SessionId, pause: WatchedPause) {
+        if let Some(tabs) = lock(&self.sessions).get(session) {
+            tabs.pause.send_replace(Some(pause));
+        }
+    }
+
+    /// Clears the active Human pause on `session` if its ID matches `pause_id`.
+    pub(crate) fn pause_ended(&self, session: &SessionId, pause_id: &str) {
+        if let Some(tabs) = lock(&self.sessions).get(session) {
+            tabs.pause.send_if_modified(|current| {
+                if current.as_ref().is_some_and(|p| p.id == pause_id) {
+                    *current = None;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
     /// The tab `page`, while the Session `session` holds it open.
     fn page(&self, session: &SessionId, page: &PageId) -> Option<Arc<dyn ScreencastPage>> {
-        lock(&self.0)
+        lock(&self.sessions)
             .get(session)
             .and_then(|tabs| tabs.pages.get(page))
             .cloned()
@@ -150,7 +213,17 @@ impl WatchedTabs {
 
 impl WatchedSessions for WatchedTabs {
     fn watch(&self, session: &SessionId) -> Option<WatchedSession> {
-        let tabs = lock(&self.0).get(session)?.shown.subscribe();
+        let (tabs, pause) = {
+            let sessions = lock(&self.sessions);
+            let entry = sessions.get(session)?;
+            (entry.shown.subscribe(), entry.pause.subscribe())
+        };
+        let pause_responder = lock(&self.pause_answering).clone().map(|answering| {
+            Arc::new(SessionPauseAdapter {
+                session: session.clone(),
+                answering,
+            }) as Arc<dyn LiveViewPauseResponder>
+        });
         Some(WatchedSession {
             tabs,
             sources: vec![Box::new(Screencast {
@@ -158,6 +231,8 @@ impl WatchedSessions for WatchedTabs {
                 session: session.clone(),
                 capturing: None,
             })],
+            pause,
+            pause_responder,
         })
     }
 }

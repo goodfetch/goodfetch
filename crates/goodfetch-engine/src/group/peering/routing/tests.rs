@@ -212,9 +212,12 @@ impl WatchedSessions for StubSessions {
     fn watch(&self, session: &SessionId) -> Option<WatchedSession> {
         let guard = self.sessions.lock();
         let tx = guard.get(session)?;
+        let (_, pause) = watch::channel(None);
         Some(WatchedSession {
             tabs: tx.subscribe(),
             sources: vec![Box::new(StubSource::new())],
+            pause,
+            pause_responder: None,
         })
     }
 }

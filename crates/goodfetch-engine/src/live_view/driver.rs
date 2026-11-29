@@ -10,14 +10,20 @@ use std::time::Duration;
 
 use crate::sync::{Mutex, MutexGuard};
 
+use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::live_view::{
-    LiveViewEnd, LiveViewEngineMessage, LiveViewScreen, LiveViewTab, LiveViewTier,
+    LiveViewEnd, LiveViewEngineMessage, LiveViewPauseAnswer, LiveViewScreen, LiveViewTab,
+    LiveViewTier,
 };
 use goodfetch_protocol::page::{PageId, SessionId};
 use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::Utf8Bytes;
 
-use super::{FrameSize, FrameSource, SourceFrame, VideoOutput, WatchFailure, WatchedSessions};
+use super::{
+    FrameSize, FrameSource, LiveViewPauseResponder, SourceFrame, VideoOutput, WatchFailure,
+    WatchedPause, WatchedSessions,
+};
+use crate::call_error::CallError;
 use crate::clock::Clock;
 use crate::tasks::{OwnerKind, TaskOwner};
 
@@ -57,6 +63,7 @@ struct Watch {
     feed: u64,
     viewers: Arc<watch::Sender<Viewers>>,
     showing: watch::Receiver<Showing>,
+    pause_responder: Option<Arc<dyn LiveViewPauseResponder>>,
 }
 
 /// Why a viewer was not admitted.
@@ -132,6 +139,7 @@ struct Showing {
     tier: LiveViewTier,
     tabs: Arc<[PageId]>,
     shown: Option<PageId>,
+    pause: Option<WatchedPause>,
     frame: Option<Arc<Frame>>,
     ended: Option<LiveViewEnd>,
 }
@@ -210,11 +218,14 @@ impl LiveView {
             .collect();
         let source = sources.pop_front().ok_or(NotWatched::NoTier)?;
         let mut tabs = found.tabs;
+        let mut pause = found.pause;
         let open: Arc<[PageId]> = tabs.borrow_and_update().as_slice().into();
+        let initial_pause = pause.borrow_and_update().clone();
         let (showing, shown) = watch::channel(Showing {
             tier: source.tier(),
             shown: open.last().cloned(),
             tabs: open,
+            pause: initial_pause,
             frame: None,
             ended: None,
         });
@@ -223,6 +234,7 @@ impl LiveView {
             feed: watches.next_number(),
             viewers: Arc::new(viewers),
             showing: shown,
+            pause_responder: found.pause_responder,
         };
         let viewing = Viewing::new(viewer, &watch);
         let feed = Feed {
@@ -232,6 +244,7 @@ impl LiveView {
                 feed: watch.feed,
             },
             tabs,
+            pause: Some(pause),
             gone: BTreeSet::new(),
             source,
             sources,
@@ -301,6 +314,7 @@ impl Drop for Kept {
 struct Feed {
     kept: Kept,
     tabs: watch::Receiver<Vec<PageId>>,
+    pause: Option<watch::Receiver<Option<WatchedPause>>>,
     /// The tabs whose page its browser said is gone, until the Session
     /// drops them.
     gone: BTreeSet<PageId>,
@@ -366,6 +380,29 @@ impl Feed {
                     Ok(()) => continue,
                     Err(_) => return Some(LiveViewEnd::SessionClosed),
                 },
+                changed = async {
+                    match self.pause.as_mut() {
+                        Some(pause) => pause.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if changed.is_ok() {
+                        if let Some(pause) = self.pause.as_mut() {
+                            let current = pause.borrow_and_update().clone();
+                            self.showing.send_if_modified(|showing| {
+                                if showing.pause == current {
+                                    false
+                                } else {
+                                    showing.pause = current;
+                                    true
+                                }
+                            });
+                        }
+                    } else {
+                        self.pause = None;
+                    }
+                    continue;
+                }
                 // Its sender is the entry's, which this feed removes.
                 _ = self.viewers.changed() => continue,
                 next = self.source.next(), if self.capturing.is_some() => next,
@@ -491,15 +528,32 @@ impl Feed {
     }
 }
 
+/// The tab list state last sent to a viewer.
+struct ToldTabs {
+    tabs: Arc<[PageId]>,
+    shown: Option<PageId>,
+    paused: Option<PageId>,
+}
+
+/// The Human pause state last sent to a viewer.
+enum ToldPause {
+    Unsent,
+    Sent(Option<WatchedPause>),
+}
+
 /// One viewer's side of a watched Session: what it was told and how far it
 /// acknowledged. Dropping it leaves.
 pub(super) struct Viewing {
     viewer: u64,
     viewers: Arc<watch::Sender<Viewers>>,
     showing: watch::Receiver<Showing>,
+    pause_responder: Option<Arc<dyn LiveViewPauseResponder>>,
     tier: LiveViewTier,
-    /// The tabs and the page shown it was told; none before the first.
-    tabs: Option<(Arc<[PageId]>, Option<PageId>)>,
+    /// The tabs, the page shown, and the paused page it was told; none before
+    /// the first.
+    tabs: Option<ToldTabs>,
+    /// The pause state last told to this viewer.
+    pause: ToldPause,
     /// The last frame sent to it, 0 before the first.
     sent: u64,
     /// Whether it has that frame to acknowledge still.
@@ -515,11 +569,29 @@ impl Viewing {
             viewer,
             viewers: Arc::clone(&watch.viewers),
             showing,
+            pause_responder: watch.pause_responder.clone(),
             tier,
             tabs: None,
+            pause: ToldPause::Unsent,
             sent: 0,
             unacknowledged: false,
         }
+    }
+
+    /// Delivers a viewer's pause answer (`done` or `decline`) to the Session's
+    /// waiting Human pause.
+    pub(super) async fn answer_pause(
+        &self,
+        answer: LiveViewPauseAnswer,
+        person: String,
+    ) -> Result<(), CallError> {
+        let Some(responder) = &self.pause_responder else {
+            return Err(CallError::protocol(
+                ProtocolFailure::InvalidParams,
+                "no Human pause is waiting on this Session",
+            ));
+        };
+        responder.answer(answer, person).await
     }
 
     /// The tier it was last told.
@@ -562,20 +634,38 @@ impl Viewing {
             self.tier = showing.tier;
             news.push(LiveViewEngineMessage::Tier { tier: self.tier });
         }
-        let told = self
-            .tabs
-            .as_ref()
-            .is_some_and(|(tabs, shown)| *tabs == showing.tabs && *shown == showing.shown);
+        let paused_page = showing.pause.as_ref().map(|pause| pause.page.clone());
+        let told = self.tabs.as_ref().is_some_and(|told| {
+            told.tabs == showing.tabs && told.shown == showing.shown && told.paused == paused_page
+        });
         if !told {
             let (tabs, shown) = (Arc::clone(&showing.tabs), showing.shown.clone());
             news.push(LiveViewEngineMessage::Tabs {
                 tabs: tabs
                     .iter()
-                    .map(|page| LiveViewTab { page: page.clone() })
+                    .map(|page| LiveViewTab {
+                        page: page.clone(),
+                        paused: paused_page.as_ref() == Some(page),
+                    })
                     .collect(),
                 shown: shown.clone(),
             });
-            self.tabs = Some((tabs, shown));
+            self.tabs = Some(ToldTabs {
+                tabs,
+                shown,
+                paused: paused_page,
+            });
+        }
+        let pause_changed = match &self.pause {
+            ToldPause::Unsent => showing.pause.is_some(),
+            ToldPause::Sent(told_pause) => *told_pause != showing.pause,
+        };
+        if pause_changed {
+            let current = showing.pause.clone();
+            news.push(pause_message(current.as_ref()));
+            self.pause = ToldPause::Sent(current);
+        } else if matches!(self.pause, ToldPause::Unsent) {
+            self.pause = ToldPause::Sent(None);
         }
         // A feed gone without a word panicked.
         let ended = showing
@@ -624,11 +714,41 @@ impl Drop for Viewing {
     }
 }
 
+/// Converts an optional [`WatchedPause`] to `LiveViewEngineMessage::Pause`.
+fn pause_message(pause: Option<&WatchedPause>) -> LiveViewEngineMessage {
+    match pause {
+        Some(pause) => LiveViewEngineMessage::Pause {
+            pause: Some(pause.id.clone()),
+            page: Some(pause.page.clone()),
+            reason: pause.reason.clone(),
+            until: pause.until.clone(),
+            raised_by: Some(pause.raised_by.clone()),
+            since: Some(pause.since),
+            deadline: pause.deadline,
+        },
+        None => LiveViewEngineMessage::Pause {
+            pause: None,
+            page: None,
+            reason: None,
+            until: None,
+            raised_by: None,
+            since: None,
+            deadline: None,
+        },
+    }
+}
+
 /// The Session `watched` would be, for the tests that name none.
 #[cfg(test)]
 pub(super) fn watched(
     tabs: watch::Receiver<Vec<PageId>>,
     sources: Vec<Box<dyn FrameSource>>,
 ) -> super::WatchedSession {
-    super::WatchedSession { tabs, sources }
+    let (_, pause) = watch::channel(None);
+    super::WatchedSession {
+        tabs,
+        sources,
+        pause,
+        pause_responder: None,
+    }
 }

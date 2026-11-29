@@ -931,6 +931,16 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "A person answered `done` (or `hand_back`) on a Human pause whose `until` condition does not hold yet. The pause stays waiting; finish the step until the condition holds, or answer `decline`.",
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "human_pause_condition_unmet",
+      "product": "collie",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A person declined the step `page.pause()` asked for, rather than finishing it. The details name the person and their note, when they gave one; the page stays open.",
       "exit_code": null,
       "group": "refused",
@@ -4919,6 +4929,27 @@
       "reach": "all_surfaces",
       "result": {
         "$ref": "#/$defs/JoinTokenMinted"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Answers a waiting Human pause as a person: `done` (accepted only while `until` holds, else `human_pause_condition_unmet`), `decline` (carrying an optional note), or for a consent-wall pause `this_run` (accept for this run only) or `always` (accept and persist the domain to `consent.domains` in user configuration). Offered only on a person's Client.",
+      "events": [
+        "needs_you.changed"
+      ],
+      "kind": "round_trip",
+      "name": "human_pause.answer",
+      "params": {
+        "$ref": "#/$defs/HumanPauseAnswerParams"
+      },
+      "product": "collie",
+      "reach": "person_only",
+      "result": {
+        "$ref": "#/$defs/HumanPauseAnswered"
       },
       "stability": "experimental"
     },
@@ -21341,6 +21372,13 @@
       "name": "human_input_fallback",
       "product": "collie",
       "type": "run_warning_code"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A Session waits in a Human pause for a person to finish a step, answer a consent wall, or decline; details carry `session`, `page`, `raised_by`, `since`, optional `reason`, `until`, `deadline`, and `consent_domain` when raised for a consent wall (ADRs 0031, 0048, 0092 and 0113).",
+      "name": "human_pause",
+      "product": "collie",
+      "type": "needs_you_kind"
     },
     {
       "arrived_in": "0.1",

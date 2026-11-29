@@ -6086,6 +6086,92 @@
       ],
       "type": "object"
     },
+    "HumanPauseAnswerChoice": {
+      "description": "A person's answer to a waiting Human pause through `human_pause.answer`\n(ADRs 0048, 0056 and 0092).",
+      "oneOf": [
+        {
+          "const": "done",
+          "description": "The person finished the step: accepted only while `until` holds (or\nat once when the pause has no `until`), else `human_pause_condition_unmet`.",
+          "type": "string"
+        },
+        {
+          "const": "decline",
+          "description": "The person declined the step: ends a program's pause with\n`human_pause_declined` carrying their note, or returns the decline to\nan Agent's model.",
+          "type": "string"
+        },
+        {
+          "const": "this_run",
+          "description": "Accepts a consent-wall Human pause for this Run only, writing no user\nconfiguration (ADR 0048).",
+          "type": "string"
+        },
+        {
+          "const": "always",
+          "description": "Accepts a consent-wall Human pause and adds its domain to\n`consent.domains` in user configuration (ADR 0048).",
+          "type": "string"
+        }
+      ]
+    },
+    "HumanPauseAnswerParams": {
+      "additionalProperties": false,
+      "description": "What `human_pause.answer` takes: the waiting pause's ID, the person's\nanswer, and an optional note for `decline` (ADRs 0048, 0056 and 0092).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "answer": {
+          "$ref": "#/$defs/HumanPauseAnswerChoice",
+          "arrived_in": "0.1",
+          "description": "The person's answer."
+        },
+        "note": {
+          "arrived_in": "0.1",
+          "description": "Optional note carried by `human_pause_declined` when declining.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pause": {
+          "arrived_in": "0.1",
+          "description": "The waiting Human pause's ID from `needs_you.list`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pause",
+        "answer"
+      ],
+      "type": "object"
+    },
+    "HumanPauseAnswered": {
+      "description": "What `human_pause.answer` answers.",
+      "properties": {
+        "accepted": {
+          "arrived_in": "0.1",
+          "description": "Whether the waiting pause accepted the answer.",
+          "type": "boolean"
+        },
+        "pause": {
+          "arrived_in": "0.1",
+          "description": "The pause ID that was answered.",
+          "type": "string"
+        },
+        "persisted_domain": {
+          "arrived_in": "0.1",
+          "description": "When `always` persisted a consent domain to user configuration, that\ndomain.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "pause",
+        "accepted"
+      ],
+      "type": "object"
+    },
     "HumanPauseResult": {
       "description": "What `page.pause` answers once its condition holds or a person answers\n\"Done\" or \"Hand back\" (ADR 0092).",
       "properties": {
@@ -11935,6 +12021,19 @@
           "required": [
             "by",
             "step"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An Agent's model, with `agent.human_pause` (ADR 0100).",
+          "properties": {
+            "by": {
+              "const": "agent",
+              "type": "string"
+            }
+          },
+          "required": [
+            "by"
           ],
           "type": "object"
         }
@@ -23674,6 +23773,16 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "A person answered `done` (or `hand_back`) on a Human pause whose `until` condition does not hold yet. The pause stays waiting; finish the step until the condition holds, or answer `decline`.",
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "human_pause_condition_unmet",
+      "product": "collie",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A person declined the step `page.pause()` asked for, rather than finishing it. The details name the person and their note, when they gave one; the page stays open.",
       "exit_code": null,
       "group": "refused",
@@ -27043,6 +27152,27 @@
       "reach": "all_surfaces",
       "result": {
         "$ref": "#/$defs/JoinTokenMinted"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Answers a waiting Human pause as a person: `done` (accepted only while `until` holds, else `human_pause_condition_unmet`), `decline` (carrying an optional note), or for a consent-wall pause `this_run` (accept for this run only) or `always` (accept and persist the domain to `consent.domains` in user configuration). Offered only on a person's Client.",
+      "events": [
+        "needs_you.changed"
+      ],
+      "kind": "round_trip",
+      "name": "human_pause.answer",
+      "params": {
+        "$ref": "#/$defs/HumanPauseAnswerParams"
+      },
+      "product": "collie",
+      "reach": "person_only",
+      "result": {
+        "$ref": "#/$defs/HumanPauseAnswered"
       },
       "stability": "experimental"
     },
@@ -38227,6 +38357,13 @@
       "name": "human_input_fallback",
       "product": "collie",
       "type": "run_warning_code"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A Session waits in a Human pause for a person to finish a step, answer a consent wall, or decline; details carry `session`, `page`, `raised_by`, `since`, optional `reason`, `until`, `deadline`, and `consent_domain` when raised for a consent wall (ADRs 0031, 0048, 0092 and 0113).",
+      "name": "human_pause",
+      "product": "collie",
+      "type": "needs_you_kind"
     },
     {
       "arrived_in": "0.1",

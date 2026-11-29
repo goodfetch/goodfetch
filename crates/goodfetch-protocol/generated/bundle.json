@@ -11986,6 +11986,92 @@
       ],
       "type": "object"
     },
+    "HumanPauseAnswerChoice": {
+      "description": "A person's answer to a waiting Human pause through `human_pause.answer`\n(ADRs 0048, 0056 and 0092).",
+      "oneOf": [
+        {
+          "const": "done",
+          "description": "The person finished the step: accepted only while `until` holds (or\nat once when the pause has no `until`), else `human_pause_condition_unmet`.",
+          "type": "string"
+        },
+        {
+          "const": "decline",
+          "description": "The person declined the step: ends a program's pause with\n`human_pause_declined` carrying their note, or returns the decline to\nan Agent's model.",
+          "type": "string"
+        },
+        {
+          "const": "this_run",
+          "description": "Accepts a consent-wall Human pause for this Run only, writing no user\nconfiguration (ADR 0048).",
+          "type": "string"
+        },
+        {
+          "const": "always",
+          "description": "Accepts a consent-wall Human pause and adds its domain to\n`consent.domains` in user configuration (ADR 0048).",
+          "type": "string"
+        }
+      ]
+    },
+    "HumanPauseAnswerParams": {
+      "additionalProperties": false,
+      "description": "What `human_pause.answer` takes: the waiting pause's ID, the person's\nanswer, and an optional note for `decline` (ADRs 0048, 0056 and 0092).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "answer": {
+          "$ref": "#/$defs/HumanPauseAnswerChoice",
+          "arrived_in": "0.1",
+          "description": "The person's answer."
+        },
+        "note": {
+          "arrived_in": "0.1",
+          "description": "Optional note carried by `human_pause_declined` when declining.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pause": {
+          "arrived_in": "0.1",
+          "description": "The waiting Human pause's ID from `needs_you.list`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pause",
+        "answer"
+      ],
+      "type": "object"
+    },
+    "HumanPauseAnswered": {
+      "description": "What `human_pause.answer` answers.",
+      "properties": {
+        "accepted": {
+          "arrived_in": "0.1",
+          "description": "Whether the waiting pause accepted the answer.",
+          "type": "boolean"
+        },
+        "pause": {
+          "arrived_in": "0.1",
+          "description": "The pause ID that was answered.",
+          "type": "string"
+        },
+        "persisted_domain": {
+          "arrived_in": "0.1",
+          "description": "When `always` persisted a consent domain to user configuration, that\ndomain.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "pause",
+        "accepted"
+      ],
+      "type": "object"
+    },
     "HumanPauseResult": {
       "description": "What `page.pause` answers once its condition holds or a person answers\n\"Done\" or \"Hand back\" (ADR 0092).",
       "properties": {
@@ -14893,15 +14979,79 @@
           "type": "object"
         },
         {
-          "description": "The Human pause the Session waits in; none once it ended.",
+          "description": "The Human pause the Session waits in; `pause` is absent once it ended.",
           "properties": {
+            "deadline": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PointInTime"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "arrived_in": "0.1",
+              "description": "When it ends unanswered, if bounded."
+            },
             "kind": {
               "const": "pause",
               "type": "string"
             },
+            "page": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PageId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "arrived_in": "0.1",
+              "description": "The paused page."
+            },
+            "pause": {
+              "arrived_in": "0.1",
+              "description": "The waiting pause's ID from `needs_you.list`; absent once no pause\nwaits on the Session.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "raised_by": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PauseOrigin"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "arrived_in": "0.1",
+              "description": "Who raised the pause."
+            },
             "reason": {
               "arrived_in": "0.1",
               "description": "Why it waits.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "since": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/PointInTime"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "arrived_in": "0.1",
+              "description": "Since when it waits."
+            },
+            "until": {
+              "arrived_in": "0.1",
+              "description": "Its `until` condition, as text, when it has one.",
               "type": [
                 "string",
                 "null"
@@ -15416,6 +15566,11 @@
           "$ref": "#/$defs/PageId",
           "arrived_in": "0.1",
           "description": "Its page."
+        },
+        "paused": {
+          "arrived_in": "0.1",
+          "description": "Whether a Human pause holds this page, so the Live view offers \"Done\"\nand \"Decline\" and never closes it (ADR 0113).",
+          "type": "boolean"
         }
       },
       "required": [
@@ -21168,6 +21323,19 @@
           "required": [
             "by",
             "step"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An Agent's model, with `agent.human_pause` (ADR 0100).",
+          "properties": {
+            "by": {
+              "const": "agent",
+              "type": "string"
+            }
+          },
+          "required": [
+            "by"
           ],
           "type": "object"
         }

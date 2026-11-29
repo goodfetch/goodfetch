@@ -137,13 +137,26 @@ impl From<settings_editor::Refused> for Refused {
     }
 }
 
-async fn allow_consent_domain(
-    params: NeedsYouAllowConsentDomainParams,
-    context: CallContext,
+/// Canonical rule for adding `domain` (a registrable domain or `*`) to
+/// `consent.domains` in user configuration under the Operator policy lock and
+/// recording the answer in the Audit log (ADR 0048), shared by
+/// `needs_you.allow_consent_domain` and `human_pause.answer` (`always`).
+///
+/// # Errors
+///
+/// Returns a [`CallError`] if `domain` is invalid, locked by Operator policy,
+/// or user configuration / Audit log cannot be written.
+///
+/// # Cancel safety
+///
+/// Dropping the future may leave the file edit in flight on its blocking task.
+pub async fn allow_consent_domain_for_context(
+    domain: &str,
+    context: &CallContext,
 ) -> Result<ConsentDomainAllowed, CallError> {
-    let domain = consent_domain(&params.domain)?;
+    let domain = consent_domain(domain)?;
     let warning = consent::warning(&domain);
-    let editor = SettingsEditor::resolving(&context).await;
+    let editor = SettingsEditor::resolving(context).await;
     let (answered, shown) = (domain.clone(), warning.clone());
     let engine = context.engine();
     let added = match allow(editor, answered, shown).await {
@@ -151,7 +164,7 @@ async fn allow_consent_domain(
         Err(Refused::Settings(error)) => {
             return Err(settings_error(
                 &engine.settings().files().named_in(error),
-                &context,
+                context,
             ));
         }
         Err(Refused::Params(message)) => {
@@ -171,6 +184,13 @@ async fn allow_consent_domain(
         layer: SettingsLayer::UserConfiguration,
         warning,
     })
+}
+
+async fn allow_consent_domain(
+    params: NeedsYouAllowConsentDomainParams,
+    context: CallContext,
+) -> Result<ConsentDomainAllowed, CallError> {
+    allow_consent_domain_for_context(&params.domain, &context).await
 }
 
 /// Adds `domain` to user configuration's `consent.domains`, unless it lists

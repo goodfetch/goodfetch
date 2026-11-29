@@ -390,6 +390,10 @@ struct Session {
     /// (ADR 0048; #2380): dropped on `save_identity` if outside the saving
     /// Run's `consent.domains`.
     accepted_consent_domains: Arc<Mutex<BTreeSet<String>>>,
+    /// Re-importable source metadata (`state_file`, `cookie_header`,
+    /// `saved_identity`, or `installed_browser`) kept for lost-login recovery
+    /// Step 2 (ADR 0006; ticket #747).
+    reimport_source: Option<(SessionSource, SettingsLayer)>,
     /// The cookies and `localStorage` last persisted to `page_sessions.state`,
     /// serialized per Session so concurrent navigations cannot overwrite newer
     /// state with older state.
@@ -946,6 +950,7 @@ impl Sessions {
                 was_lent: std::sync::OnceLock::new(),
                 external_driver: std::sync::OnceLock::new(),
                 accepted_consent_domains: Arc::new(Mutex::new(BTreeSet::new())),
+                reimport_source: resolved_source.reimport_source.clone(),
                 saved_state,
             });
             if carried.is_some() || open.is_profile_directory || open.borrowed_source.is_some() {
@@ -1312,6 +1317,7 @@ impl Sessions {
                 lock
             },
             accepted_consent_domains: Arc::new(Mutex::new(BTreeSet::new())),
+            reimport_source: resolved.reimport_source.clone(),
             saved_state,
         });
         {
@@ -1514,6 +1520,7 @@ impl Sessions {
                 was_lent: std::sync::OnceLock::new(),
                 external_driver: std::sync::OnceLock::new(),
                 accepted_consent_domains: Arc::new(Mutex::new(BTreeSet::new())),
+                reimport_source: None,
                 saved_state: Arc::default(),
             });
             runs.borrowed_contexts.insert(browser_context_id, position);
@@ -1806,6 +1813,48 @@ impl Sessions {
         let carried = Box::pin(capture_session_carried(&open)).await;
         Box::pin(self.persist_carried(&open, carried)).await;
         Ok(())
+    }
+
+    /// Whether `session_id` was opened from a re-importable source
+    /// (`state_file`, `cookie_header`, `saved_identity`, or
+    /// `installed_browser`; ADR 0006, ticket #747).
+    pub(crate) fn has_reimportable_source(&self, session_id: &SessionId) -> bool {
+        self.index
+            .session(session_id)
+            .is_some_and(|open| open.reimport_source.is_some())
+    }
+
+    /// Re-imports fresh cookies and storage from the Session's source and
+    /// applies them into the live browser context (Recovery ladder Step 2;
+    /// ADR 0006, ticket #747). Returns `Ok(false)` when the Session has no
+    /// re-importable source.
+    pub(crate) async fn reimport_source(
+        &self,
+        session_id: &SessionId,
+        context: &CallContext,
+    ) -> Result<bool, CallError> {
+        let open = self.session(session_id, context).await?;
+        open.life.call().await?;
+        let Some((source, layer)) = open.reimport_source.clone() else {
+            return Ok(false);
+        };
+        let opened = open_validated_source(
+            &open.run,
+            source,
+            layer,
+            context.surface().acts_for_model(),
+            &self.launcher,
+            &self.pins,
+            context,
+        )
+        .await?;
+        let Some(carried) = opened.carried() else {
+            return Ok(false);
+        };
+        open.seat.restore_carried(carried).await?;
+        let captured = Box::pin(capture_session_carried(&open)).await;
+        Box::pin(self.persist_carried(&open, captured)).await;
+        Ok(true)
     }
 
     async fn persist_carried(&self, open: &Session, carried: Carried) {
@@ -3310,6 +3359,13 @@ async fn reopened_session(
             FRESH,
         ),
     };
+    let reimport_source = reopened_source
+        .saved_identity_name
+        .map(|name| (SessionSource::SavedIdentity { name }, SettingsLayer::Run))
+        .or_else(|| {
+            named_source(run, None, context)
+                .and_then(|named| reimportable_source(&named.source, named.layer))
+        });
     warn_gpc(run, &session, gpc).await;
     Ok(Session {
         owner,
@@ -3347,6 +3403,7 @@ async fn reopened_session(
         was_lent: std::sync::OnceLock::new(),
         external_driver: std::sync::OnceLock::new(),
         accepted_consent_domains: Arc::new(Mutex::new(BTreeSet::new())),
+        reimport_source,
         saved_state,
     })
 }
@@ -3684,6 +3741,22 @@ struct ResolvedSource {
     source_domains: Option<Arc<SourceDomains>>,
     login_audit: Option<LoginAudit>,
     presented_browser: crate::consent::gpc::PresentedBrowser,
+    reimport_source: Option<(SessionSource, SettingsLayer)>,
+}
+
+fn reimportable_source(
+    source: &SessionSource,
+    layer: SettingsLayer,
+) -> Option<(SessionSource, SettingsLayer)> {
+    match source {
+        SessionSource::StateFile { .. }
+        | SessionSource::CookieHeader { .. }
+        | SessionSource::SavedIdentity { .. }
+        | SessionSource::InstalledBrowser { .. } => Some((source.clone(), layer)),
+        SessionSource::CdpUrl { .. }
+        | SessionSource::RunningBrowser { .. }
+        | SessionSource::ProfileDirectory { .. } => None,
+    }
 }
 
 async fn opening_source(
@@ -3705,6 +3778,7 @@ async fn opening_source(
             source_domains: None,
             login_audit: None,
             presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
+            reimport_source: None,
         });
     };
     let is_recipe_run = run.identity.is_recipe_run();
@@ -3712,6 +3786,7 @@ async fn opening_source(
     let source_domains =
         SourceDomains::for_navigation(&source, acting_for_model || is_recipe_run).map(Arc::new);
     let login_audit = login_audit_for_source(&source, layer);
+    let reimport_source = reimportable_source(&source, layer);
     if source_requires_approval(&source, layer, acting_for_model, is_recipe_run) {
         approvals
             .wait_for_approval(ApprovalWait {
@@ -3745,6 +3820,7 @@ async fn opening_source(
         source_domains,
         login_audit,
         presented_browser,
+        reimport_source,
     })
 }
 

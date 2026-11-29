@@ -16,7 +16,7 @@ covers = [
 ]
 
 [proving_ground]
-seed = 42
+seed = 56
 tasks = [
   { id = "rendered/1", digest = "fbe6cee05f944b27aaf5d560aeed6b8feecabfda8942f203ad03e2e6f4a13ccb" },
   { id = "rendered/2", digest = "4f6e7127caea2dafd211eebf551b9c2825b1a3bef28bde6b42b72dc316e42c34" },

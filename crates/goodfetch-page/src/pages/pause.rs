@@ -508,8 +508,9 @@ impl Pages {
     /// Runs the deferred Page check on the page left after a Human pause ends
     /// (ADR 0092).
     async fn judge_after_pause(&self, page: &OpenPage, page_id: &PageId) -> Result<(), CallError> {
-        self.judge_unjudged(page, page_id, Some(PAGE_PAUSE.name))
+        self.judge_unjudged_once(page, page_id, Some(PAGE_PAUSE.name))
             .await
+            .map_err(|(error, _)| error)
     }
 
     /// Delivers a person's answer (`Done`, `HandBack`, or `Decline`) to the

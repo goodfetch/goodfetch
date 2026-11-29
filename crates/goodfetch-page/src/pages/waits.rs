@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
 use goodfetch_protocol::connection::CLOSED;
-use goodfetch_protocol::connection::{Form, WaitedFor};
+use goodfetch_protocol::connection::WaitedFor;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::page::functions::{Evaluated, World};
 use goodfetch_protocol::page::waits::{
@@ -58,9 +58,9 @@ fn with_armed_handlers(contribution: Contribution, pages: &Pages) -> Contributio
                     Ok(events.wait_for_request(pattern, deadline))
                 });
                 in_call((PAGE_WAIT_FOR_REQUEST.name, context.form()), async move {
-                    let request = Box::pin(pages.waited(&params.page_id, armed?)).await?;
+                    let request = Box::pin(pages.waited(&params.page_id, armed?, &context)).await?;
                     pages
-                        .judge_waited(&params.page_id, PAGE_WAIT_FOR_REQUEST.name)
+                        .judge_waited(&params.page_id, PAGE_WAIT_FOR_REQUEST.name, &context)
                         .await?;
                     Ok::<_, CallError>(request)
                 })
@@ -76,9 +76,10 @@ fn with_armed_handlers(contribution: Contribution, pages: &Pages) -> Contributio
                     Ok(events.wait_for_response(pattern, deadline))
                 });
                 in_call((PAGE_WAIT_FOR_RESPONSE.name, context.form()), async move {
-                    let response = Box::pin(pages.waited(&params.page_id, armed?)).await?;
+                    let response =
+                        Box::pin(pages.waited(&params.page_id, armed?, &context)).await?;
                     pages
-                        .judge_waited(&params.page_id, PAGE_WAIT_FOR_RESPONSE.name)
+                        .judge_waited(&params.page_id, PAGE_WAIT_FOR_RESPONSE.name, &context)
                         .await?;
                     Ok::<_, CallError>(response)
                 })
@@ -101,9 +102,9 @@ fn with_armed_handlers(contribution: Contribution, pages: &Pages) -> Contributio
                 // judged for its Block cause, raised by this call (ADR
                 // 0092).
                 in_call((PAGE_WAIT_FOR_URL.name, context.form()), async move {
-                    let reached = Box::pin(pages.waited(&params.page_id, armed?)).await?;
+                    let reached = Box::pin(pages.waited(&params.page_id, armed?, &context)).await?;
                     pages
-                        .judge_waited(&params.page_id, PAGE_WAIT_FOR_URL.name)
+                        .judge_waited(&params.page_id, PAGE_WAIT_FOR_URL.name, &context)
                         .await?;
                     Ok::<_, CallError>(reached)
                 })
@@ -120,9 +121,10 @@ fn with_armed_handlers(contribution: Contribution, pages: &Pages) -> Contributio
                 in_call(
                     (PAGE_WAIT_FOR_LOAD_STATE.name, context.form()),
                     async move {
-                        let reached = Box::pin(pages.waited(&params.page_id, armed?)).await?;
+                        let reached =
+                            Box::pin(pages.waited(&params.page_id, armed?, &context)).await?;
                         pages
-                            .judge_waited(&params.page_id, PAGE_WAIT_FOR_LOAD_STATE.name)
+                            .judge_waited(&params.page_id, PAGE_WAIT_FOR_LOAD_STATE.name, &context)
                             .await?;
                         Ok::<_, CallError>(reached)
                     },
@@ -152,7 +154,7 @@ fn with_checking_handlers(contribution: Contribution, pages: &Pages) -> Contribu
                         timeout: params.timeout,
                         by: (Injection::WaitForFunction, PAGE_WAIT_FOR_FUNCTION.name),
                     };
-                    Box::pin(pages.wait_for_function(wait, context.form())).await
+                    Box::pin(pages.wait_for_function(wait, &context)).await
                 })
             },
         ))
@@ -179,7 +181,7 @@ fn with_checking_handlers(contribution: Contribution, pages: &Pages) -> Contribu
                                 LOCATOR_WAIT_FOR_FUNCTION.name,
                             ),
                         };
-                        Box::pin(pages.wait_for_function(wait, context.form())).await
+                        Box::pin(pages.wait_for_function(wait, &context)).await
                     },
                 )
             },
@@ -270,13 +272,14 @@ impl Pages {
         &self,
         page_id: &PageId,
         armed: impl Future<Output = Result<T, CallError>>,
+        context: &CallContext,
     ) -> Result<T, CallError> {
         // It only listens, and its limit runs in `armed`: it waits for no
         // `Runtime` a `page.on` is turning on.
         if let Some(settling) = self.sessions.page_owners().settling(page_id) {
             settling.await;
         }
-        let page = self.opened(page_id).await?;
+        let page = self.opened(page_id, Some(context)).await?;
         page.life
             .call(PageEvent::Read, async {
                 match armed.await {
@@ -293,13 +296,14 @@ impl Pages {
     /// and in each new document, until its result is truthy, and answers
     /// that result, unless its deadline passes first; a main-world call
     /// marks the Session in Provenance. Its errors are spelled in
-    /// `form`.
+    /// `context`'s form.
     #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %wait.page_id.0, operation = wait.by.1, run_id = tracing::field::Empty))]
     async fn wait_for_function(
         &self,
         wait: FunctionWait<'_>,
-        form: Form,
+        context: &CallContext,
     ) -> Result<Evaluated, CallError> {
+        let form = context.form();
         let (injection, operation) = wait.by;
         let interval = match wait.polling_interval {
             Some(0) => {
@@ -312,10 +316,14 @@ impl Pages {
             None => FRAME,
         };
         let (page, spent) = self
-            .open(wait.page_id, |_| {
-                let deadline = self.events(wait.page_id)?.wait_deadline(wait.timeout)?;
-                Ok(deadline.deadline().cloned())
-            })
+            .open(
+                wait.page_id,
+                |_| {
+                    let deadline = self.events(wait.page_id)?.wait_deadline(wait.timeout)?;
+                    Ok(deadline.deadline().cloned())
+                },
+                Some(context),
+            )
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         let deadline = self
@@ -354,7 +362,11 @@ impl Pages {
         context: &CallContext,
     ) -> Result<Waited, CallError> {
         let (page, spent) = self
-            .open(&locator.page_id, |_| Ok(deadline.deadline().cloned()))
+            .open(
+                &locator.page_id,
+                |_| Ok(deadline.deadline().cloned()),
+                Some(context),
+            )
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         let wait = Wait {

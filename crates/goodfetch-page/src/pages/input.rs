@@ -187,7 +187,7 @@ fn handled<P: DeserializeOwned + Send + 'static>(
             let pages = pages.clone();
             in_call((operation.name, context.form()), async move {
                 let (page_id, input) = input(params)?;
-                pages.input(operation.name, &page_id, input).await
+                pages.input(operation.name, &page_id, input, &context).await
             })
         },
     ))
@@ -202,11 +202,14 @@ impl Pages {
         operation: &'static str,
         page_id: &PageId,
         input: Input,
+        context: &CallContext,
     ) -> Result<Acted, CallError> {
         let (page, elapsed_open) = self
-            .open(page_id, |page| {
-                Ok(Some(page.driver.action_deadline().clone()))
-            })
+            .open(
+                page_id,
+                |page| Ok(Some(page.driver.action_deadline().clone())),
+                Some(context),
+            )
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         let deadline = page.driver.action_deadline().clone();

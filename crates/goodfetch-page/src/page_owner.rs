@@ -20,6 +20,7 @@
 use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::CallError;
@@ -115,6 +116,70 @@ pub(crate) struct RequestPart {
     /// Its side of the interception: its Routes, its Filter lists' state,
     /// its handlers' failures and its pending navigation.
     pub(crate) interception: PageInterception,
+    /// Per-page lost-login recovery ladder attempt count and re-entrancy guard
+    /// (ADRs 0006, 0146; ticket #747). Reset when a pooled page is handed to a
+    /// new request and dropped when the page closes.
+    pub(crate) recovery: PageRecovery,
+}
+
+/// Per-page lost-login recovery attempt count and re-entrancy lock, owned by
+/// [`RequestPart`] so closing the page frees it automatically (ADR 0006; #747).
+#[derive(Clone, Default)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "per-page atomic attempt counter and re-entrancy flag, never locked or held across `.await` (ADR 0060)"
+)]
+pub(crate) struct PageRecovery {
+    attempts: Arc<std::sync::atomic::AtomicU32>,
+    in_recovery: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// RAII guard clearing [`PageRecovery::in_recovery`] when recovery exits.
+#[expect(
+    clippy::disallowed_types,
+    reason = "per-page atomic re-entrancy guard, never locked or held across `.await` (ADR 0060)"
+)]
+pub(crate) struct InRecoveryGuard {
+    in_recovery: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for InRecoveryGuard {
+    fn drop(&mut self) {
+        self.in_recovery.store(false, Ordering::Release);
+    }
+}
+
+impl PageRecovery {
+    /// Number of recovery attempts already recorded for this page.
+    pub(crate) fn count(&self) -> u32 {
+        self.attempts.load(Ordering::Acquire)
+    }
+
+    /// Increments the attempt count up to `max`, returning the new count or
+    /// `None` if `max` has already been reached.
+    pub(crate) fn record_attempt(&self, max: u32) -> Option<u32> {
+        self.attempts
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < max).then_some(current + 1)
+            })
+            .ok()
+            .map(|previous| previous + 1)
+    }
+
+    /// Enters recovery for this page if not already in recovery.
+    pub(crate) fn enter(&self) -> Option<InRecoveryGuard> {
+        self.in_recovery
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        Some(InRecoveryGuard {
+            in_recovery: Arc::clone(&self.in_recovery),
+        })
+    }
+
+    fn reset(&self) {
+        self.attempts.store(0, Ordering::Release);
+        self.in_recovery.store(false, Ordering::Release);
+    }
 }
 
 impl RequestPart {
@@ -128,6 +193,7 @@ impl RequestPart {
         self.dialogs.replace_request();
         self.init_scripts.replace_request();
         self.interception.replace_request();
+        self.recovery.reset();
     }
 }
 
@@ -229,6 +295,11 @@ impl PageOwner {
     /// Its Page's side of the interception.
     pub(crate) fn interception(&self) -> &PageInterception {
         &self.parts.request.interception
+    }
+
+    /// Its Page's lost-login recovery attempt state.
+    pub(crate) fn recovery(&self) -> &PageRecovery {
+        &self.parts.request.recovery
     }
 
     /// Its Page's consent walls.

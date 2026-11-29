@@ -191,9 +191,11 @@ async fn page_web_storage(
     context: &CallContext,
 ) -> Result<PageStorageResult, CallError> {
     let (page, _spent) = pages
-        .open(&params.page_id, |page| {
-            page.driver.navigation_deadline(None)
-        })
+        .open(
+            &params.page_id,
+            |page| page.driver.navigation_deadline(None),
+            Some(context),
+        )
         .await?;
     if let Some(bounds) = pages
         .sessions

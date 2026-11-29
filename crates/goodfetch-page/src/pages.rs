@@ -425,7 +425,7 @@ fn with_function_handlers(contribution: Contribution, pages: &Pages) -> Contribu
                             &params.page_id,
                             (&expression, params.world),
                             (Injection::Evaluate, PAGE_EVALUATE.name),
-                            context.form(),
+                            &context,
                         )
                         .await
                 }
@@ -446,7 +446,7 @@ fn with_function_handlers(contribution: Contribution, pages: &Pages) -> Contribu
                             &params.locator.page_id,
                             (&expression, params.world),
                             (Injection::EvaluateAll, LOCATOR_EVALUATE_ALL.name),
-                            context.form(),
+                            &context,
                         )
                         .await
                 }
@@ -454,14 +454,14 @@ fn with_function_handlers(contribution: Contribution, pages: &Pages) -> Contribu
         ))
         .with_handler(Handler::new(
             &PAGE_ADD_INIT_SCRIPT,
-            move |params: AddInitScriptParams, _context: CallContext| {
+            move |params: AddInitScriptParams, context: CallContext| {
                 let pending = registering
                     .sessions
                     .page_owners()
                     .get(&params.page_id)
                     .map(|owner| owner.init_scripts().begin());
                 let pages = registering.clone();
-                async move { pages.add_init_script(params, pending).await }
+                async move { pages.add_init_script(params, pending, &context).await }
             },
         ))
 }
@@ -471,9 +471,9 @@ fn with_request_handler(contribution: Contribution, pages: &Pages) -> Contributi
     let requesting = pages.clone();
     contribution.with_handler(Handler::new(
         &PAGE_REQUEST,
-        move |params: PageRequestParams, _: CallContext| {
+        move |params: PageRequestParams, context: CallContext| {
             let pages = requesting.clone();
-            async move { Box::pin(pages.request(params)).await }
+            async move { Box::pin(pages.request(params, &context)).await }
         },
     ))
 }
@@ -543,7 +543,7 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
                 let pages = finishing.clone();
                 in_call(
                     (PAGE_WAIT_FOR_REQUEST_FINISHED.name, context.form()),
-                    async move { pages.waited(&params.page_id, armed?).await },
+                    async move { pages.waited(&params.page_id, armed?, &context).await },
                 )
             },
         ))
@@ -565,7 +565,7 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
                         return kept;
                     }
                     let body = Box::pin(events.body(&params.request_id, form, deadline));
-                    pages.waited(&params.page_id, body).await
+                    pages.waited(&params.page_id, body, &context).await
                 }
             },
         ))
@@ -1106,16 +1106,16 @@ fn with_page_read_handlers(contribution: Contribution, pages: &Pages) -> Contrib
     contribution
         .with_handler(Handler::new(
             &PAGE_FORMATS,
-            move |params: FormatsParams, _context: CallContext| {
+            move |params: FormatsParams, context: CallContext| {
                 let pages = formatting.clone();
-                async move { pages.formats(params).await }
+                async move { pages.formats(params, Some(&context)).await }
             },
         ))
         .with_handler(Handler::new(
             &PAGE_READ,
-            move |params: PageReadParams, _context: CallContext| {
+            move |params: PageReadParams, context: CallContext| {
                 let pages = reading.clone();
-                async move { pages.read_fields(params).await }
+                async move { pages.read_fields(params, &context).await }
             },
         ))
 }
@@ -1506,10 +1506,13 @@ impl BrowserPages for Opener {
         page_id: &'a PageId,
         request: FormatsRequest,
     ) -> Opening<'a, Result<PageFormats, CallError>> {
-        Box::pin(self.pages.formats(FormatsParams {
-            page_id: page_id.clone(),
-            formats: request,
-        }))
+        Box::pin(self.pages.formats(
+            FormatsParams {
+                page_id: page_id.clone(),
+                formats: request,
+            },
+            None,
+        ))
     }
 
     fn served_formats<'a>(
@@ -1555,9 +1558,11 @@ impl BrowserPages for Opener {
         Box::pin(async move {
             let (page, _) = self
                 .pages
-                .open(page_id, |page| {
-                    Ok(Some(page.driver.action_deadline().clone()))
-                })
+                .open(
+                    page_id,
+                    |page| Ok(Some(page.driver.action_deadline().clone())),
+                    Some(context),
+                )
                 .await?;
             discovery::run(&self.pages.sessions, &page, page_id, selector, context).await
         })
@@ -1703,7 +1708,11 @@ impl Pages {
             span.record("url.origin", goodfetch_engine::log::origin(url));
         }
         let (page, spent) = self
-            .open(page_id, |page| page.driver.navigation_deadline(timeout))
+            .open(
+                page_id,
+                |page| page.driver.navigation_deadline(timeout),
+                Some(context),
+            )
             .await?;
         span.record("run_id", page.run.identity.id().as_str());
         let navigator = Navigator {
@@ -1809,8 +1818,8 @@ impl Pages {
                     wait_until,
                     page.driver.navigation_deadline(timeout)?,
                     error,
-                    events,
-                    context,
+                    Some(events),
+                    Some(context),
                 ))
                 .await?
             }
@@ -1855,9 +1864,11 @@ impl Pages {
         };
         let action = if let Some(placeholder) = placeholder {
             let (page, _) = self
-                .open(&params.locator.page_id, |page| {
-                    Ok(Some(page.driver.action_deadline().clone()))
-                })
+                .open(
+                    &params.locator.page_id,
+                    |page| Ok(Some(page.driver.action_deadline().clone())),
+                    Some(context),
+                )
                 .await?;
             self.bound_secret(&page, &placeholder)
                 .map(|secret| Action::FillSecret(Box::new(secret)))
@@ -1902,9 +1913,11 @@ impl Pages {
     ) -> Result<Acted, CallError> {
         let action = action?;
         let (page, spent) = self
-            .open(&locator.page_id, |page| {
-                Ok(Some(page.driver.action_deadline().clone()))
-            })
+            .open(
+                &locator.page_id,
+                |page| Ok(Some(page.driver.action_deadline().clone())),
+                Some(context),
+            )
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         let outcome = gesture(&page, operation, &locator, action, spent, context.form()).await?;
@@ -1953,13 +1966,19 @@ impl Pages {
     /// for it and closes after it, and answers its response, whose body the
     /// page's events keep, whole or as cut, for `response.body`.
     #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %params.page_id.0, operation = PAGE_REQUEST.name, run_id = tracing::field::Empty, url.origin = goodfetch_engine::log::origin(&params.url)))]
-    async fn request(&self, params: PageRequestParams) -> Result<PageResponse, CallError> {
+    async fn request(
+        &self,
+        params: PageRequestParams,
+        context: &CallContext,
+    ) -> Result<PageResponse, CallError> {
         let max_redirects = redirect_count(params.max_redirects)?;
         headers_sent(params.headers.as_ref())?;
         let (page, spent) = self
-            .open(&params.page_id, |page| {
-                page.driver.navigation_deadline(None)
-            })
+            .open(
+                &params.page_id,
+                |page| page.driver.navigation_deadline(None),
+                Some(context),
+            )
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         let steps = page.owner.interception().engine_requests()?;
@@ -2065,12 +2084,15 @@ impl Pages {
         page_id: &PageId,
         (expression, world): (&str, Option<World>),
         (injection, operation): (Injection, &'static str),
-        form: Form,
+        context: &CallContext,
     ) -> Result<Evaluated, CallError> {
+        let form = context.form();
         let (page, _) = self
-            .open(page_id, |page| {
-                Ok(Some(page.driver.action_deadline().clone()))
-            })
+            .open(
+                page_id,
+                |page| Ok(Some(page.driver.action_deadline().clone())),
+                Some(context),
+            )
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         let world = world.unwrap_or_default();
@@ -2102,9 +2124,10 @@ impl Pages {
         &self,
         params: AddInitScriptParams,
         pending: Option<Pending>,
+        context: &CallContext,
     ) -> Result<InitScriptEnded, CallError> {
         let source = page_functions::init_script(&params.function, params.arg.as_ref())?;
-        let page = self.opened(&params.page_id).await?;
+        let page = self.opened(&params.page_id, Some(context)).await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         page.sending(PAGE_ADD_INIT_SCRIPT.name).await?;
         let scripts = page.owner.init_scripts();
@@ -2144,6 +2167,7 @@ impl Pages {
         &self,
         page_id: &PageId,
         limit: impl FnOnce(&OpenPage) -> Result<Option<Deadline>, CallError>,
+        context: Option<&CallContext>,
     ) -> Result<(OpenPage, Duration), CallError> {
         if let Some(settling) = self.sessions.page_owners().settling(page_id) {
             settling.await;
@@ -2166,21 +2190,25 @@ impl Pages {
             }
             spent = page.clock.now() - started;
         }
-        Ok((self.opened(page_id).await?, spent))
+        Ok((self.opened(page_id, context).await?, spent))
     }
 
     /// The open page `page_id`, or `closed`; a failure a route's or a
     /// dialog handler left on it is raised here, by the page's next call,
     /// and so is the Block cause of a document a navigation no call waited
     /// for reached (ADR 0092).
-    async fn opened(&self, page_id: &PageId) -> Result<OpenPage, CallError> {
+    async fn opened(
+        &self,
+        page_id: &PageId,
+        context: Option<&CallContext>,
+    ) -> Result<OpenPage, CallError> {
         let page = self.sessions.page(page_id).await?;
         if let Some(failure) = Self::left_failure(&page) {
             return Err(failure);
         }
-        self.consent_verdict(page_id, &page, false, Form::Catalog)
-            .await?;
-        self.judge_unjudged(&page, page_id, None).await?;
+        let form = context.map_or(Form::Catalog, CallContext::form);
+        self.consent_verdict(page_id, &page, false, form).await?;
+        self.judge_unjudged(&page, page_id, None, context).await?;
         Ok(page)
     }
 
@@ -2258,18 +2286,15 @@ impl Pages {
     }
 
     /// Judges the document the main frame of `page`, the page `page_id`,
-    /// committed last, unless a call judged it already, as every page of a
-    /// Session is judged (ADRs 0006 and 0092): its Block cause first, then
-    /// its Page check. For the call that waited for its navigation, the
-    /// operation `waiting`, whose code a failure to read the document
-    /// raises; for the page's next call, `None`, when such a failure reads
-    /// as a document showing nothing.
-    async fn judge_unjudged(
+    /// committed last, unless a call judged it already, without running the
+    /// lost-login recovery ladder (used after a Human pause ends so pause and
+    /// recovery never recurse).
+    async fn judge_unjudged_once(
         &self,
         page: &OpenPage,
         page_id: &PageId,
         waiting: Option<&'static str>,
-    ) -> Result<(), CallError> {
+    ) -> Result<(), (CallError, Option<String>)> {
         let Some((response, received, requested)) = self
             .events(page_id)
             .ok()
@@ -2284,10 +2309,11 @@ impl Pages {
             &response,
             waiting,
         )
-        .await?
+        .await
+        .map_err(|error| (error, None))?
         {
             page.owner.interception().discard_cached_navigation();
-            return Err(blocked::blocked(block, &response, received));
+            return Err((blocked::blocked(block, &response, received), None));
         }
         match recovery::judge(
             &arrival::judging_unsent(page, page_id, &requested, waiting),
@@ -2301,8 +2327,42 @@ impl Pages {
             }
             Err(error) => {
                 page.owner.interception().discard_cached_navigation();
-                Err(error)
+                Err((error, Some(requested)))
             }
+        }
+    }
+
+    /// Judges the document the main frame of `page`, the page `page_id`,
+    /// committed last, unless a call judged it already, as every page of a
+    /// Session is judged (ADRs 0006 and 0092): its Block cause first, then
+    /// its Page check (with lost-login recovery ladder on `logged_out`).
+    async fn judge_unjudged(
+        &self,
+        page: &OpenPage,
+        page_id: &PageId,
+        waiting: Option<&'static str>,
+        context: Option<&CallContext>,
+    ) -> Result<(), CallError> {
+        match self.judge_unjudged_once(page, page_id, waiting).await {
+            Ok(()) => Ok(()),
+            Err((error, Some(requested))) => {
+                let events = context.map(CallContext::events);
+                let deadline = page.driver.navigation_deadline(None)?;
+                Box::pin(self.recover_logged_out(
+                    page_id,
+                    page,
+                    Destination::Url(&requested),
+                    WaitUntil::Load,
+                    deadline,
+                    error,
+                    events,
+                    context,
+                ))
+                .await?;
+                page.owner.interception().commit_cached_navigation().await;
+                Ok(())
+            }
+            Err((error, None)) => Err(error),
         }
     }
 
@@ -2313,9 +2373,11 @@ impl Pages {
         &self,
         page_id: &PageId,
         operation: &'static str,
+        context: &CallContext,
     ) -> Result<(), CallError> {
         let page = self.sessions.page(page_id).await?;
-        self.judge_unjudged(&page, page_id, Some(operation)).await
+        self.judge_unjudged(&page, page_id, Some(operation), Some(context))
+            .await
     }
 
     /// The failure a route's handler, or else a dialog handler, left on
@@ -2334,7 +2396,11 @@ impl Pages {
     /// Run, as in every tier; Provenance records each call with the rules'
     /// version and what they removed (G6).
     #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %params.page_id.0, operation = PAGE_FORMATS.name, run_id = tracing::field::Empty))]
-    async fn formats(&self, params: FormatsParams) -> Result<PageFormats, CallError> {
+    async fn formats(
+        &self,
+        params: FormatsParams,
+        context: Option<&CallContext>,
+    ) -> Result<PageFormats, CallError> {
         if let Some(served) = self.product.document(&params.page_id) {
             let identity = &served.run.identity;
             tracing::Span::current().record("run_id", identity.id().as_str());
@@ -2400,7 +2466,7 @@ impl Pages {
             return Ok(formats);
         }
         let deadline = |page: &OpenPage| page.driver.navigation_deadline(None);
-        let (page, _) = self.open(&params.page_id, deadline).await?;
+        let (page, _) = self.open(&params.page_id, deadline, context).await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         let cdp = CdpPage::of(&page.driver);
         let document = page
@@ -2451,11 +2517,17 @@ impl Pages {
     /// locator the page does not read, is `invalid_params`. A page a fetch
     /// tier served answers `page.read` itself, never reaching here.
     #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %params.page_id.0, operation = PAGE_READ.name, run_id = tracing::field::Empty))]
-    async fn read_fields(&self, params: PageReadParams) -> Result<PageRead, CallError> {
+    async fn read_fields(
+        &self,
+        params: PageReadParams,
+        context: &CallContext,
+    ) -> Result<PageRead, CallError> {
         let (page, _) = self
-            .open(&params.page_id, |page| {
-                page.driver.navigation_deadline(None)
-            })
+            .open(
+                &params.page_id,
+                |page| page.driver.navigation_deadline(None),
+                Some(context),
+            )
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         let work = page.run.identity.metrics().counted_work();

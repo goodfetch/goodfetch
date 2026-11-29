@@ -1501,6 +1501,14 @@ impl Seat {
         driver.cookies(CookieOp::Add(cookies)).await.map(drop)
     }
 
+    /// Restores a [`Carried`] snapshot (cookies, storage, `IndexedDB`, OPFS,
+    /// virtual authenticators) into the Session's live browser context
+    /// (ADR 0006; ticket #747 Step 2 re-import).
+    pub(crate) async fn restore_carried(&self, carried: &Carried) -> Result<(), CallError> {
+        let (_number, driver, _opening) = self.shared.seated(None).await?;
+        driver.restore(carried).await
+    }
+
     /// Clears cookies from the Session's browser context (ADR 0092; #746).
     pub(crate) async fn clear_cookies<F>(
         &self,

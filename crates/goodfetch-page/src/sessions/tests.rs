@@ -199,6 +199,7 @@ fn fresh_source() -> ResolvedSource {
         source_domains: None,
         login_audit: None,
         presented_browser: crate::consent::gpc::PresentedBrowser::Chrome,
+        reimport_source: None,
     }
 }
 

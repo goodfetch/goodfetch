@@ -152,6 +152,7 @@ impl TakenIn {
                     dialogs,
                     init_scripts,
                     interception,
+                    recovery: crate::page_owner::PageRecovery::default(),
                 },
                 tasks: self.tasks.clone(),
             },

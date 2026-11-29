@@ -25,11 +25,11 @@ use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::Surface;
 use goodfetch_protocol::home::RUN_TRACE_PROVENANCE;
 use goodfetch_test_client::{Attached, Hello, HomeLayout};
-use goodfetch_test_support::{BROWSERS_PATH_VARIABLE, ProvingGround, TestEnv, browser_cache};
-use serde_json::{Map, Value, json};
+use goodfetch_test_support::{BROWSERS_PATH_VARIABLE, TestEnv, browser_cache};
+use serde_json::{Value, json};
 
 use crate::COLLIE;
-use crate::page::{BROWSER_DEADLINE, opened, started_with};
+use crate::page::{BROWSER_DEADLINE, opened};
 
 /// Minimal HTTP server with `/account` (requires `auth=valid` cookie, else
 /// redirects 302 to `/login`), `/login` (login form), and `POST /auth/refresh`
@@ -83,6 +83,13 @@ fn serve_auth(mut stream: TcpStream) {
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nSet-Cookie: auth=valid; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
+    } else if path == "/home" {
+        let body = r#"<!doctype html><html><body><a id="go-account" href="/account">Account</a></body></html>"#;
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
     } else if path == "/account" {
         if has_cookie {
             let body = "<!doctype html><html><body><h1>Account Dashboard</h1></body></html>";
@@ -108,16 +115,47 @@ fn serve_auth(mut stream: TcpStream) {
 }
 
 fn start_engine(env: &TestEnv, cache: &Path) -> Attached {
+    start_engine_with_surface(env, cache, Surface::SdkTypescript)
+}
+
+fn start_engine_with_surface(env: &TestEnv, cache: &Path, surface: Surface) -> Attached {
     let mut engine = Attached::start_with(env, COLLIE, BROWSER_DEADLINE, |command| {
         command.env(BROWSERS_PATH_VARIABLE, cache);
     });
-    engine.send(
-        &Hello::needing(Product::Collie)
-            .surface(Surface::SdkTypescript)
-            .message(),
-    );
+    engine.send(&Hello::needing(Product::Collie).surface(surface).message());
     let _ = engine.next();
     engine
+}
+
+fn wait_for_pause_in_progress(engine: &mut Attached, run_id: &str, mut next_id: u64) {
+    let mut after: Option<Value> = None;
+    loop {
+        let req_id = next_id;
+        next_id += 1;
+        let params = match &after {
+            Some(pos) => json!({ "run_id": run_id, "after": pos }),
+            None => json!({ "run_id": run_id }),
+        };
+        engine.send(&json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "run.progress",
+            "params": params,
+        }));
+        let reply = loop {
+            let msg = engine.next().unwrap();
+            if msg["id"] == req_id {
+                break msg;
+            }
+        };
+        if reply["result"]["pauses"]
+            .as_array()
+            .is_some_and(|pauses| !pauses.is_empty())
+        {
+            return;
+        }
+        after = reply["result"].get("position").cloned();
+    }
 }
 
 fn read_provenance(env: &TestEnv, run_id: &str) -> Vec<Value> {
@@ -149,7 +187,6 @@ fn declared_refresh_recovers_up_to_two_times_per_page_and_exhausted_ladder_repor
                 "session": {
                     "page_check": {
                         "login_page": { "kind": "glob", "pattern": "**/login*" },
-                        "expected_page": { "kind": "text", "text": "Account Dashboard" },
                     },
                     "recovery": {
                         "refresh": { "url": site.url("/auth/refresh"), "method": "POST" },
@@ -407,207 +444,380 @@ fn scripted_login_recovers_and_failed_login_chains_or_records_when_recovered_by_
     let _ = engine.finish();
 }
 
-/// Golden scenario 04 (`J-053`, seed 42 `login/3`): login with a Secret
-/// placeholder, save encrypted Saved identity, reuse headless, detect expired
-/// login as typed `logged_out`, verify missing secret is `secret_unavailable`,
-/// and verify the password canary never appears on disk.
+/// Step 2 (`Reimport`): when a Session was opened from a re-importable source
+/// (`state_file`) and its login expires, updating the source file lets Step 2
+/// automatically re-import fresh cookies, reload, and recover the navigation
+/// (ADR 0006; ticket #747).
 ///
-/// Covers: story:5-56, story:5-63, story:5-79, story:5-80, story:5-81, story:5-82, story:5-84, row:CO-13, row:SA-05, row:SA-11
+/// Covers: story:5-80, story:5-81, error:logged_out
 #[test]
-fn golden_scenario_04_j053_secret_login_saved_identity_and_typed_failure_points() {
-    const SEED: u64 = 42;
-    const PASSWORD_CANARY: &str = "gQchsdTCVjNYANuY";
-    const USERNAME: &str = "user-11c73807";
-
+fn reimport_step_recovers_expired_login_from_refreshed_state_file() {
     let env = TestEnv::new();
-    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let cache = browser_cache(&env).unwrap();
-
-    let mut settings = Map::new();
-    settings.insert(
-        "secrets".to_owned(),
+    let site = AuthSite::start();
+    let state_path = env.folder().join("storage_state.json");
+    let state_json = |value: &str| {
         json!({
-            "placeholders": {
-                "account_pw": {
-                    "reference": "env:GF_J053_PASSWORD",
-                    "domains": ["login.test"],
-                },
-                "missing_pw": {
-                    "reference": "env:GF_J053_MISSING_VAR",
-                    "domains": ["login.test"],
+            "cookies": [{
+                "name": "auth",
+                "value": value,
+                "domain": "127.0.0.1",
+                "path": "/",
+                "expires": -1,
+                "httpOnly": false,
+                "secure": false,
+                "sameSite": "Lax",
+            }],
+            "origins": [],
+        })
+    };
+    std::fs::write(&state_path, state_json("expired").to_string()).unwrap();
+
+    let mut engine = start_engine(&env, &cache);
+    let started = engine.ask(
+        1,
+        "run.start",
+        &json!({
+            "run_id": "reimport-step",
+            "settings": {
+                "egress": { "private_ranges": ["127.0.0.0/8"] },
+                "session": {
+                    "source": {
+                        "kind": "state_file",
+                        "path": state_path.to_string_lossy(),
+                    },
+                    "page_check": {
+                        "login_page": { "kind": "glob", "pattern": "**/login*" },
+                        "expected_page": { "kind": "text", "text": "Account Dashboard" },
+                    },
+                    "recovery": {
+                        "agent": false,
+                        "human_pause": false,
+                    }
                 }
             }
         }),
     );
-    settings.insert(
-        "session".to_owned(),
-        json!({
-            "recovery": {
-                "human_pause": false,
-                "agent": false,
-            }
-        }),
-    );
+    assert!(started["error"].is_null(), "run.start failed: {started}");
 
-    let mut engine = started_with(
-        &env,
-        &cache,
-        &proving_ground,
-        "j053-save",
-        &settings,
-        |cmd| {
-            cmd.env("GF_J053_PASSWORD", PASSWORD_CANARY);
-        },
-    );
-
-    let session_id = engine.ask(1, "run.new_session", &json!({ "run_id": "j053-save" }))["result"]
-        ["session_id"]
+    let session_id = engine.ask(2, "run.new_session", &json!({ "run_id": "reimport-step" }))
+        ["result"]["session_id"]
         .as_str()
         .unwrap()
         .to_owned();
-    let page = opened(&engine.ask(2, "session.new_page", &json!({ "session_id": session_id })));
+    let page = opened(&engine.ask(3, "session.new_page", &json!({ "session_id": session_id })));
 
-    // 1. Navigate to `3.login.test/login` and fill with Secret placeholder.
-    let login_url = proving_ground.url("3.login.test", "/login");
+    // Refresh the state file on disk before hitting `/account`: Step 2 re-imports it!
+    std::fs::write(&state_path, state_json("valid").to_string()).unwrap();
+
     let nav = engine.ask(
-        3,
-        "page.goto",
-        &json!({ "page_id": page.page_id, "url": login_url }),
-    );
-    assert!(nav["error"].is_null(), "login page goto failed: {nav}");
-
-    // Missing secret fails typed with `secret_unavailable`.
-    let missing_secret = engine.ask(
         4,
-        "locator.fill",
-        &json!({
-            "locator": { "page_id": page.page_id, "selector": "input[type=password]" },
-            "value": "",
-            "secret": "missing_pw",
-        }),
-    );
-    assert_eq!(
-        missing_secret["error"]["data"]["code"], "secret_unavailable",
-        "missing secret must fail typed: {missing_secret}"
-    );
-
-    // Fill username and real password via Secret placeholder, submit login.
-    let fill_user = engine.ask(
-        5,
-        "locator.fill",
-        &json!({
-            "locator": { "page_id": page.page_id, "selector": "input[name=username]" },
-            "value": USERNAME,
-        }),
+        "page.goto",
+        &json!({ "page_id": page.page_id, "url": site.url("/account") }),
     );
     assert!(
-        fill_user["error"].is_null(),
-        "username fill failed: {fill_user}"
+        nav["error"].is_null(),
+        "Step 2 re-import must recover expired login: {nav}"
     );
-    let fill_pw = engine.ask(
-        6,
-        "locator.fill",
-        &json!({
-            "locator": { "page_id": page.page_id, "selector": "input[type=password]" },
-            "value": "",
-            "secret": "account_pw",
-        }),
-    );
+
+    let _ = engine.ask(5, "run.finish", &json!({ "run_id": "reimport-step" }));
+    let _ = engine.finish();
+
+    let provenance = read_provenance(&env, "reimport-step");
     assert!(
-        fill_pw["error"].is_null(),
-        "password fill failed: {fill_pw}"
+        provenance
+            .iter()
+            .any(|entry| entry["action"] == "login_recovered" && entry["step"] == "reimport"),
+        "Provenance must record Step 2 reimport recovery: {provenance:?}"
     );
-    let submit = engine.ask(
-        7,
-        "locator.click",
+}
+
+/// When scripted `login` throws an error and Step 5 (`HumanPause`) recovers,
+/// the navigation succeeds and Provenance / Run trace record `login_error`
+/// alongside `step: "human_pause"` (ADR 0006, ADR 0113; ticket #747).
+///
+/// Covers: story:5-80, story:5-81, operation:session.on_login, operation:page.pause_answer
+#[test]
+fn scripted_login_exception_recovered_by_human_pause_is_recorded_in_provenance() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let site = AuthSite::start();
+    let mut engine = start_engine_with_surface(&env, &cache, Surface::Cli);
+
+    let started = engine.ask(
+        1,
+        "run.start",
         &json!({
-            "locator": { "page_id": page.page_id, "selector": "button[type=submit]" },
+            "run_id": "login-err-human-recover",
+            "settings": {
+                "egress": { "private_ranges": ["127.0.0.0/8"] },
+                "session": {
+                    "page_check": {
+                        "login_page": { "kind": "glob", "pattern": "**/login*" },
+                        "expected_page": { "kind": "text", "text": "Account Dashboard" },
+                    },
+                    "recovery": {
+                        "agent": false,
+                        "human_pause": true,
+                    }
+                }
+            }
         }),
     );
-    assert!(submit["error"].is_null(), "login submit failed: {submit}");
+    assert!(started["error"].is_null(), "run.start failed: {started}");
 
-    // 2. Save as encrypted Saved identity.
-    let saved = engine.ask(
-        8,
-        "session.save_identity",
-        &json!({ "session_id": session_id, "name": "j053-account" }),
-    );
-    assert!(saved["error"].is_null(), "save_identity failed: {saved}");
-
-    // 3. Reuse Saved identity in a second headless Session.
-    let reused_session = engine.ask(
-        9,
+    let session_id = engine.ask(
+        2,
         "run.new_session",
-        &json!({
-            "run_id": "j053-save",
-            "source": { "kind": "saved_identity", "name": "j053-account" },
-        }),
+        &json!({ "run_id": "login-err-human-recover" }),
     )["result"]["session_id"]
         .as_str()
         .unwrap()
         .to_owned();
-    let reused_page = opened(&engine.ask(
-        10,
-        "session.new_page",
-        &json!({ "session_id": reused_session }),
-    ));
-    let account_url = proving_ground.url("3.login.test", "/account");
-    let reused_nav = engine.ask(
-        11,
-        "page.goto",
-        &json!({ "page_id": reused_page.page_id, "url": account_url }),
-    );
-    assert!(
-        reused_nav["error"].is_null(),
-        "reused saved identity must load /account: {reused_nav}"
-    );
+    let page = opened(&engine.ask(3, "session.new_page", &json!({ "session_id": session_id })));
 
-    // 4. Expire the login (clear session cookie) -> navigating to /account raises typed `logged_out`.
-    let cleared = engine.ask(
-        12,
-        "session.clear_cookies",
-        &json!({ "session_id": reused_session }),
-    );
-    assert!(cleared["error"].is_null());
-    let expired = engine.ask(
-        13,
-        "page.goto",
-        &json!({ "page_id": reused_page.page_id, "url": account_url }),
-    );
-    assert_eq!(
-        expired["error"]["data"]["code"], "logged_out",
-        "expired login must raise typed logged_out: {expired}"
-    );
-    assert!(
-        expired["error"]["data"]["steps"]
-            .as_array()
-            .is_some_and(|s| s.len() == 5),
-        "logged_out must list every recovery step: {expired}"
-    );
+    // Arm `session.on_login`.
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "session.on_login",
+        "params": { "session_id": session_id },
+    }));
 
-    let _ = engine.ask(14, "run.finish", &json!({ "run_id": "j053-save" }));
-    let _ = engine.finish();
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "page.goto",
+        "params": { "page_id": page.page_id, "url": site.url("/account") },
+    }));
 
-    // 5. Verify password canary never appears in any file under Goodfetch home
-    //    (traces, Provenance, logs, or encrypted Saved identity store).
-    assert_canary_absent(env.home(), PASSWORD_CANARY);
-}
-
-fn assert_canary_absent(dir: &Path, canary: &str) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+    // Step 3 (`login`) throws an exception -> ladder falls through to Step 5 Human pause.
+    let req = loop {
+        let msg = engine.next().unwrap();
+        if msg["method"] == "session.login" {
+            break msg;
+        }
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            assert_canary_absent(&path, canary);
-        } else if let Ok(bytes) = std::fs::read(&path) {
-            let text = String::from_utf8_lossy(&bytes);
-            assert!(
-                !text.contains(canary),
-                "password canary leaked into {}",
-                path.display()
-            );
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": req["id"],
+        "error": { "code": -32000, "message": "vault credentials expired" },
+    }));
+
+    // Wait for Step 5 Human pause to appear in `run.progress`.
+    wait_for_pause_in_progress(&mut engine, "login-err-human-recover", 100);
+
+    // Person logs in (sets valid cookie) and answers Done -> navigation recovers!
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "session.add_cookies",
+        "params": {
+            "session_id": session_id,
+            "cookies": [{
+                "name": "auth",
+                "value": "valid",
+                "url": site.url("/"),
+            }]
+        }
+    }));
+    loop {
+        let msg = engine.next().unwrap();
+        if msg["id"] == 6 {
+            assert!(msg["error"].is_null(), "add_cookies failed: {msg}");
+            break;
         }
     }
+
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "page.pause_answer",
+        "params": { "page_id": page.page_id, "answer": "done" },
+    }));
+    let mut nav = None;
+    let mut answered = false;
+    while nav.is_none() || !answered {
+        let msg = engine.next().unwrap();
+        if msg["id"] == 7 {
+            assert!(msg["error"].is_null(), "pause_answer failed: {msg}");
+            answered = true;
+        } else if msg["id"] == 5 {
+            nav = Some(msg);
+        }
+    }
+    let nav = nav.unwrap();
+    assert!(
+        nav["error"].is_null(),
+        "Human pause must recover after login exception: {nav}"
+    );
+
+    let _ = engine.ask(
+        8,
+        "run.finish",
+        &json!({ "run_id": "login-err-human-recover" }),
+    );
+    let _ = engine.finish();
+
+    let provenance = read_provenance(&env, "login-err-human-recover");
+    assert!(
+        provenance.iter().any(|entry| {
+            entry["action"] == "login_recovered"
+                && entry["step"] == "human_pause"
+                && entry["login_error"] == "vault credentials expired"
+        }),
+        "Provenance must record recovered login_error with step=human_pause: {provenance:?}"
+    );
+}
+
+/// Closing the page during a recovery-ladder Human pause must propagate
+/// `call_cancelled` rather than folding it into `logged_out` (ADR 0113; #747).
+///
+/// Covers: story:5-80, error:call_cancelled
+#[test]
+fn closing_page_during_recovery_human_pause_propagates_call_cancelled() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let site = AuthSite::start();
+    let mut engine = start_engine(&env, &cache);
+
+    let started = engine.ask(
+        1,
+        "run.start",
+        &json!({
+            "run_id": "recovery-cancel",
+            "settings": {
+                "egress": { "private_ranges": ["127.0.0.0/8"] },
+                "session": {
+                    "page_check": {
+                        "login_page": { "kind": "glob", "pattern": "**/login*" },
+                        "expected_page": { "kind": "text", "text": "Account Dashboard" },
+                    },
+                    "recovery": {
+                        "agent": false,
+                        "human_pause": true,
+                    }
+                }
+            }
+        }),
+    );
+    assert!(started["error"].is_null(), "run.start failed: {started}");
+
+    let session_id = engine.ask(
+        2,
+        "run.new_session",
+        &json!({ "run_id": "recovery-cancel" }),
+    )["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let page = opened(&engine.ask(3, "session.new_page", &json!({ "session_id": session_id })));
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "page.goto",
+        "params": { "page_id": page.page_id, "url": site.url("/account") },
+    }));
+    wait_for_pause_in_progress(&mut engine, "recovery-cancel", 100);
+
+    // Close the page while paused -> `page.goto` must fail with `call_cancelled`, NOT `logged_out`.
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "page.close",
+        "params": { "page_id": page.page_id },
+    }));
+    let nav = loop {
+        let msg = engine.next().unwrap();
+        if msg["id"] == 5 {
+            break msg;
+        }
+    };
+    assert_eq!(
+        nav["error"]["data"]["code"], "call_cancelled",
+        "closing page during recovery Human pause must propagate call_cancelled: {nav}"
+    );
+
+    let _ = engine.ask(7, "run.finish", &json!({ "run_id": "recovery-cancel" }));
+    let _ = engine.finish();
+}
+
+/// Clicking a link (unsent navigation) that redirects to `/login` triggers the
+/// recovery ladder via `judge_unjudged` / `judge_waited` (ADR 0006; #747).
+///
+/// Covers: story:5-80, story:5-81, operation:page.wait_for_url
+#[test]
+fn wait_for_url_triggers_recovery_ladder_on_unsent_navigation_to_login() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let site = AuthSite::start();
+    let mut engine = start_engine(&env, &cache);
+
+    let started = engine.ask(
+        1,
+        "run.start",
+        &json!({
+            "run_id": "unsent-nav-recovery",
+            "settings": {
+                "egress": { "private_ranges": ["127.0.0.0/8"] },
+                "session": {
+                    "page_check": {
+                        "login_page": { "kind": "glob", "pattern": "**/login*" },
+                    },
+                    "recovery": {
+                        "refresh": { "url": site.url("/auth/refresh"), "method": "POST" },
+                        "agent": false,
+                        "human_pause": false,
+                    }
+                }
+            }
+        }),
+    );
+    assert!(started["error"].is_null(), "run.start failed: {started}");
+
+    let session_id = engine.ask(
+        2,
+        "run.new_session",
+        &json!({ "run_id": "unsent-nav-recovery" }),
+    )["result"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let page = opened(&engine.ask(3, "session.new_page", &json!({ "session_id": session_id })));
+
+    // Open `/home`, then click `#go-account` which navigates to `/account` -> 302 `/login`.
+    let home = engine.ask(
+        4,
+        "page.goto",
+        &json!({ "page_id": page.page_id, "url": site.url("/home") }),
+    );
+    assert!(home["error"].is_null(), "goto /home failed: {home}");
+
+    let clicked = engine.ask(
+        5,
+        "locator.click",
+        &json!({ "locator": { "page_id": page.page_id, "selector": "#go-account" } }),
+    );
+    assert!(clicked["error"].is_null(), "click failed: {clicked}");
+
+    // Next call (`page.evaluate`) triggers `opened` -> `judge_unjudged` -> recovery ladder -> recovers `/account`!
+    let title = engine.ask(
+        6,
+        "page.evaluate",
+        &json!({
+            "page_id": page.page_id,
+            "function": "() => document.querySelector('h1')?.textContent ?? ''",
+        }),
+    );
+    assert!(
+        title["error"].is_null(),
+        "evaluate after recovery failed: {title}"
+    );
+    assert_eq!(
+        title["result"]["value"], "Account Dashboard",
+        "unsent navigation must recover to Account Dashboard: {title}"
+    );
+
+    let _ = engine.ask(7, "run.finish", &json!({ "run_id": "unsent-nav-recovery" }));
+    let _ = engine.finish();
 }

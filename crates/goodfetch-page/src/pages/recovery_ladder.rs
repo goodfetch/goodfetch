@@ -20,7 +20,7 @@
     reason = "the login handler, recovery count and re-entrancy tables are locked only for brief map/set operations, never across an `.await` or another lock (ADR 0060)"
 )]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use goodfetch_counted_work::Row;
@@ -28,14 +28,16 @@ use goodfetch_engine::client::{Client, ClientRequestError};
 use goodfetch_engine::events::Events;
 use goodfetch_engine::response_limits::Limits;
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
+use goodfetch_protocol::connection::{CALL_CANCELLED, CLOSED, DEADLINE_EXCEEDED, Form};
 use goodfetch_protocol::jsonrpc::RequestId;
-use goodfetch_protocol::page::pause::PagePauseParams;
+use goodfetch_protocol::page::pause::{HUMAN_PAUSE_DECLINED, PagePauseParams};
 use goodfetch_protocol::page::recovery::{
     RecoveryStep, RecoveryStepOutcome, RecoveryStepRecord, SESSION_LOGIN_HANDLE, SESSION_ON_LOGIN,
     SessionLoginEnded, SessionLoginHandleParams, SessionLoginHandled, SessionOnLoginParams,
 };
 use goodfetch_protocol::page::{
-    JudgedBy, LOGGED_OUT, LoggedOutDetails, Navigated, PageId, PageResponse, SessionId, WaitUntil,
+    JudgedBy, LOGGED_OUT, LoggedOutDetails, Navigated, PAGE_CRASHED, PageId, PageResponse,
+    SessionId, WaitUntil,
 };
 use goodfetch_protocol::settings::recovery::SessionRecoveryRefresh;
 use goodfetch_protocol::settings::{
@@ -45,6 +47,7 @@ use serde_json::{Value, json};
 
 use super::{Pages, arrival, in_call};
 use crate::browser_fetch;
+use crate::cdp::driver::Arrived;
 use crate::page_navigation::{self, Destination};
 use crate::recovery;
 use crate::sessions::{EngineWork, OpenPage, PageEvent};
@@ -59,12 +62,14 @@ struct LoginHandler {
     client: Client,
 }
 
-/// Shared state for the lost-login recovery ladder across all Sessions/pages.
+/// Shared registry of `session.on_login` handlers across live Sessions.
+///
+/// Per-page recovery attempt counts and re-entrancy guards live on each
+/// page's [`crate::page_owner::PageRecovery`] so closing a page drops its
+/// state automatically without retaining entries across a Daemon lifetime.
 #[derive(Clone, Default)]
 pub(super) struct RecoveryLadder {
     handlers: Arc<Mutex<BTreeMap<SessionId, LoginHandler>>>,
-    recoveries: Arc<Mutex<BTreeMap<PageId, u32>>>,
-    in_recovery: Arc<Mutex<BTreeSet<PageId>>>,
 }
 
 impl RecoveryLadder {
@@ -86,42 +91,6 @@ impl RecoveryLadder {
             .get(session_id)
             .cloned()
     }
-
-    fn count(&self, page_id: &PageId) -> u32 {
-        self.recoveries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(page_id)
-            .copied()
-            .unwrap_or(0)
-    }
-
-    fn record_attempt(&self, page_id: &PageId) -> Option<u32> {
-        let mut counts = self
-            .recoveries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let entry = counts.entry(page_id.clone()).or_insert(0);
-        if *entry >= MAX_RECOVERIES_PER_PAGE {
-            return None;
-        }
-        *entry += 1;
-        Some(*entry)
-    }
-
-    fn enter(&self, page_id: &PageId) -> Option<InRecoveryGuard> {
-        let mut active = self
-            .in_recovery
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if !active.insert(page_id.clone()) {
-            return None;
-        }
-        Some(InRecoveryGuard {
-            in_recovery: Arc::clone(&self.in_recovery),
-            page_id: page_id.clone(),
-        })
-    }
 }
 
 struct LoginHandlerGuard {
@@ -138,18 +107,14 @@ impl Drop for LoginHandlerGuard {
     }
 }
 
-struct InRecoveryGuard {
-    in_recovery: Arc<Mutex<BTreeSet<PageId>>>,
-    page_id: PageId,
+enum RejudgeError {
+    StepFailed(String),
+    Fatal(CallError),
 }
 
-impl Drop for InRecoveryGuard {
-    fn drop(&mut self) {
-        self.in_recovery
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.page_id);
-    }
+fn is_fatal_lifecycle_error(error: &CallError) -> bool {
+    let code = error.code();
+    code == CALL_CANCELLED.name || code == PAGE_CRASHED.name || code == CLOSED.name
 }
 
 /// Registers the `session.on_login` handler on `contribution`.
@@ -249,13 +214,13 @@ impl Pages {
         wait_until: WaitUntil,
         deadline: Option<goodfetch_engine::deadline::Deadline>,
         initial_error: CallError,
-        events: &Events,
-        context: &CallContext,
+        events: Option<&Events>,
+        context: Option<&CallContext>,
     ) -> Result<Navigated, CallError> {
         if initial_error.code() != LOGGED_OUT.name {
             return Err(initial_error);
         }
-        let Some(_in_recovery) = self.recovery.enter(page_id) else {
+        let Some(_in_recovery) = page.owner.recovery().enter() else {
             return Err(initial_error);
         };
         let initial = initial_error
@@ -282,7 +247,11 @@ impl Pages {
 
         // Step 1: declared `session.recovery.refresh` via `page.request` (`browser_fetch`).
         if let Some(refresh) = &settings.refresh {
-            if let Some(attempt) = self.recovery.record_attempt(page_id) {
+            if let Some(attempt) = page
+                .owner
+                .recovery()
+                .record_attempt(MAX_RECOVERIES_PER_PAGE)
+            {
                 match self
                     .try_refresh_step(
                         page_id,
@@ -306,7 +275,8 @@ impl Pages {
                         .await;
                         return Ok(navigated);
                     }
-                    Err(reason) => steps.push(RecoveryStepRecord {
+                    Err(RejudgeError::Fatal(error)) => return Err(error),
+                    Err(RejudgeError::StepFailed(reason)) => steps.push(RecoveryStepRecord {
                         step: RecoveryStep::Refresh,
                         outcome: RecoveryStepOutcome::Failed,
                         reason,
@@ -329,16 +299,76 @@ impl Pages {
             });
         }
 
-        // Step 2: re-import from the Session's source (currently skipped for fresh Sessions).
-        steps.push(RecoveryStepRecord {
-            step: RecoveryStep::Reimport,
-            outcome: RecoveryStepOutcome::Skipped,
-            reason: "no re-importable source available for automatic re-import".to_owned(),
-        });
+        // Step 2: re-import from the Session's source (`state_file`,
+        // `cookie_header`, `saved_identity`, or `installed_browser`).
+        if self.sessions.has_reimportable_source(&page.session) {
+            if let Some(context) = context {
+                if let Some(attempt) = page
+                    .owner
+                    .recovery()
+                    .record_attempt(MAX_RECOVERIES_PER_PAGE)
+                {
+                    match self
+                        .try_reimport_step(
+                            page_id,
+                            page,
+                            destination,
+                            wait_until,
+                            deadline.clone(),
+                            events,
+                            context,
+                        )
+                        .await
+                    {
+                        Ok(navigated) => {
+                            record_recovery_success(
+                                page,
+                                page_id,
+                                RecoveryStep::Reimport,
+                                attempt,
+                                None,
+                            )
+                            .await;
+                            return Ok(navigated);
+                        }
+                        Err(RejudgeError::Fatal(error)) => return Err(error),
+                        Err(RejudgeError::StepFailed(reason)) => steps.push(RecoveryStepRecord {
+                            step: RecoveryStep::Reimport,
+                            outcome: RecoveryStepOutcome::Failed,
+                            reason,
+                        }),
+                    }
+                } else {
+                    steps.push(RecoveryStepRecord {
+                        step: RecoveryStep::Reimport,
+                        outcome: RecoveryStepOutcome::Skipped,
+                        reason: format!(
+                            "maximum of {MAX_RECOVERIES_PER_PAGE} recoveries per page reached"
+                        ),
+                    });
+                }
+            } else {
+                steps.push(RecoveryStepRecord {
+                    step: RecoveryStep::Reimport,
+                    outcome: RecoveryStepOutcome::Skipped,
+                    reason: "re-import requires a Client call context".to_owned(),
+                });
+            }
+        } else {
+            steps.push(RecoveryStepRecord {
+                step: RecoveryStep::Reimport,
+                outcome: RecoveryStepOutcome::Skipped,
+                reason: "no re-importable source available for automatic re-import".to_owned(),
+            });
+        }
 
         // Step 3: program's scripted `login` function (`session.on_login` / `session.login`).
         if let Some(handler) = self.recovery.handler(&page.session) {
-            if let Some(attempt) = self.recovery.record_attempt(page_id) {
+            if let Some(attempt) = page
+                .owner
+                .recovery()
+                .record_attempt(MAX_RECOVERIES_PER_PAGE)
+            {
                 let params = SessionLoginHandleParams {
                     id: handler.call_id.clone(),
                     session_id: page.session.clone(),
@@ -376,11 +406,14 @@ impl Pages {
                                     .await;
                                     return Ok(navigated);
                                 }
-                                Err(reason) => steps.push(RecoveryStepRecord {
-                                    step: RecoveryStep::Login,
-                                    outcome: RecoveryStepOutcome::Failed,
-                                    reason,
-                                }),
+                                Err(RejudgeError::Fatal(error)) => return Err(error),
+                                Err(RejudgeError::StepFailed(reason)) => {
+                                    steps.push(RecoveryStepRecord {
+                                        step: RecoveryStep::Login,
+                                        outcome: RecoveryStepOutcome::Failed,
+                                        reason,
+                                    });
+                                }
                             }
                         }
                         Err(ClientRequestError::Failed { message, .. }) => {
@@ -458,7 +491,11 @@ impl Pages {
                 outcome: RecoveryStepOutcome::Skipped,
                 reason: "`session.recovery.human_pause` is false".to_owned(),
             });
-        } else if let Some(attempt) = self.recovery.record_attempt(page_id) {
+        } else if let Some(attempt) = page
+            .owner
+            .recovery()
+            .record_attempt(MAX_RECOVERIES_PER_PAGE)
+        {
             let pause_params = PagePauseParams {
                 page_id: page_id.clone(),
                 reason: Some(format!(
@@ -468,9 +505,10 @@ impl Pages {
                 until: None,
                 timeout: None,
             };
+            let form = context.map_or(Form::Catalog, CallContext::form);
             match Box::pin(self.pause_with_origin(
                 pause_params,
-                context.form(),
+                form,
                 goodfetch_protocol::run::PauseOrigin::Engine {
                     step: goodfetch_protocol::run::EngineStep::LoginRecovery,
                 },
@@ -501,18 +539,25 @@ impl Pages {
                             .await;
                             return Ok(navigated);
                         }
-                        Err(reason) => steps.push(RecoveryStepRecord {
+                        Err(RejudgeError::Fatal(error)) => return Err(error),
+                        Err(RejudgeError::StepFailed(reason)) => steps.push(RecoveryStepRecord {
                             step: RecoveryStep::HumanPause,
                             outcome: RecoveryStepOutcome::Failed,
                             reason,
                         }),
                     }
                 }
-                Err(error) => steps.push(RecoveryStepRecord {
-                    step: RecoveryStep::HumanPause,
-                    outcome: RecoveryStepOutcome::Failed,
-                    reason: error.to_string(),
-                }),
+                Err(error)
+                    if error.code() == DEADLINE_EXCEEDED.name
+                        || error.code() == HUMAN_PAUSE_DECLINED.name =>
+                {
+                    steps.push(RecoveryStepRecord {
+                        step: RecoveryStep::HumanPause,
+                        outcome: RecoveryStepOutcome::Failed,
+                        reason: error.to_string(),
+                    });
+                }
+                Err(error) => return Err(error),
             }
         } else {
             steps.push(RecoveryStepRecord {
@@ -522,7 +567,7 @@ impl Pages {
             });
         }
 
-        let recoveries = self.recovery.count(page_id);
+        let recoveries = page.owner.recovery().count();
         Err(recovery::logged_out_with_ladder(
             &initial.url,
             initial.status,
@@ -531,6 +576,48 @@ impl Pages {
             login_error,
             recoveries,
         ))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "re-imports fresh Session source state and re-judges the navigation target"
+    )]
+    async fn try_reimport_step(
+        &self,
+        page_id: &PageId,
+        page: &OpenPage,
+        destination: Destination<'_>,
+        wait_until: WaitUntil,
+        deadline: Option<goodfetch_engine::deadline::Deadline>,
+        events: Option<&Events>,
+        context: &CallContext,
+    ) -> Result<Navigated, RejudgeError> {
+        let reimported = self
+            .sessions
+            .reimport_source(&page.session, context)
+            .await
+            .map_err(|error| {
+                if is_fatal_lifecycle_error(&error) {
+                    RejudgeError::Fatal(error)
+                } else {
+                    RejudgeError::StepFailed(format!("re-import failed: {error}"))
+                }
+            })?;
+        if !reimported {
+            return Err(RejudgeError::StepFailed(
+                "Session source yielded no re-importable state".to_owned(),
+            ));
+        }
+        self.rejudge_after_recovery(
+            page_id,
+            page,
+            destination,
+            wait_until,
+            deadline,
+            events,
+            false,
+        )
+        .await
     }
 
     #[expect(
@@ -545,13 +632,13 @@ impl Pages {
         destination: Destination<'_>,
         wait_until: WaitUntil,
         deadline: Option<goodfetch_engine::deadline::Deadline>,
-        events: &Events,
-    ) -> Result<Navigated, String> {
+        events: Option<&Events>,
+    ) -> Result<Navigated, RejudgeError> {
         let steps = page
             .owner
             .interception()
             .engine_requests()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| RejudgeError::StepFailed(e.to_string()))?;
         let limits = Limits::of_run(page.run.identity.settings());
         let request = browser_fetch::Request {
             url: &refresh.url,
@@ -568,15 +655,22 @@ impl Pages {
             .sessions
             .engine_page(&page.session, &page.driver.value(), EngineWork::Request)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                if is_fatal_lifecycle_error(&e) {
+                    RejudgeError::Fatal(e)
+                } else {
+                    RejudgeError::StepFailed(e.to_string())
+                }
+            })?;
         let fetched = browser_fetch::send(engine_page.driver(), &steps, &request).await;
         engine_page.close().await;
-        let fetched = fetched.map_err(|e| format!("refresh request failed: {e}"))?;
+        let fetched = fetched
+            .map_err(|e| RejudgeError::StepFailed(format!("refresh request failed: {e}")))?;
         if fetched.response.status >= 400 {
-            return Err(format!(
+            return Err(RejudgeError::StepFailed(format!(
                 "refresh request to `{}` returned HTTP {}",
                 refresh.url, fetched.response.status
-            ));
+            )));
         }
         self.rejudge_after_recovery(
             page_id,
@@ -601,9 +695,9 @@ impl Pages {
         destination: Destination<'_>,
         wait_until: WaitUntil,
         deadline: Option<goodfetch_engine::deadline::Deadline>,
-        events: &Events,
+        events: Option<&Events>,
         allow_current_page: bool,
-    ) -> Result<Navigated, String> {
+    ) -> Result<Navigated, RejudgeError> {
         // If `login` already navigated the page off the login URL to the
         // target destination, judge that page directly; otherwise re-navigate
         // to the original destination.
@@ -632,7 +726,7 @@ impl Pages {
                     Ok(()) => Ok(Navigated {
                         response: Some(response),
                     }),
-                    Err(e) => Err(e.to_string()),
+                    Err(e) => Err(RejudgeError::StepFailed(e.to_string())),
                 };
             }
             destination
@@ -652,8 +746,21 @@ impl Pages {
                 ),
             )
             .await
-            .map_err(|e| e.to_string())?;
-        let Some(response) = arrival::arrived(page_id, arrived, events).await else {
+            .map_err(|error| {
+                if is_fatal_lifecycle_error(&error) {
+                    RejudgeError::Fatal(error)
+                } else {
+                    RejudgeError::StepFailed(error.to_string())
+                }
+            })?;
+        let response = match events {
+            Some(events) => arrival::arrived(page_id, arrived, events).await,
+            None => match arrived {
+                Arrived::Document(response) => response,
+                Arrived::Download { .. } => None,
+            },
+        };
+        let Some(response) = response else {
             return Ok(Navigated { response: None });
         };
         if let Ok(page_events) = self.events(page_id) {
@@ -663,7 +770,7 @@ impl Pages {
             Ok(()) => Ok(Navigated {
                 response: Some(response),
             }),
-            Err(error) => Err(error.to_string()),
+            Err(error) => Err(RejudgeError::StepFailed(error.to_string())),
         }
     }
 }

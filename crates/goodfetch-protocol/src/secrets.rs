@@ -157,11 +157,18 @@ pub enum SecretInputRefusedReason {
     /// `cdp_url`, an open raw CDP session, or a Lent page), which could read
     /// the typed value or header (ADR 0092).
     OtherCodeMayRead,
+    /// The receiving URL is plain `http:` rather than `https:` (ADR 0092),
+    /// so credentials would cross the network in clear.
+    PlainHttp,
 }
 
 impl SecretInputRefusedReason {
     /// Every value, in declaration order.
-    pub const ALL: [Self; 2] = [Self::InvalidCertificateException, Self::OtherCodeMayRead];
+    pub const ALL: [Self; 3] = [
+        Self::InvalidCertificateException,
+        Self::OtherCodeMayRead,
+        Self::PlainHttp,
+    ];
 
     /// Its name on the wire.
     pub fn as_str(self) -> &'static str {

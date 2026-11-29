@@ -2427,7 +2427,7 @@ export type SecretFailure =
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SecretInputRefusedReason".
  */
-export type SecretInputRefusedReason = "invalid_certificate_exception" | "other_code_may_read";
+export type SecretInputRefusedReason = "invalid_certificate_exception" | "other_code_may_read" | "plain_http";
 /**
  * What a crawl starts from (ADR 0093): a request, a sitemap seed, or a
  * syndication seed, which seeds the entries of an RSS or Atom feed.

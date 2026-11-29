@@ -6294,6 +6294,11 @@ class SecretInputRefusedReason(StrEnum):
     `cdp_url`, an open raw CDP session, or a Lent page), which could read
     the typed value or header (ADR 0092).
     """
+    plain_http = "plain_http"
+    """
+    The receiving URL is plain `http:` rather than `https:` (ADR 0092),
+    so credentials would cross the network in clear.
+    """
 
 
 class SecretProviderNotSharedDetails(BaseModel):

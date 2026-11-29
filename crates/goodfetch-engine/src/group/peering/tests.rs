@@ -240,19 +240,18 @@ fn revoking_a_member_closes_its_existing_peer_link_and_refuses_new_ones() {
         // A new connection from worker-a must be refused by mTLS CRL verification
         // (in TLS 1.3, the server's fatal CertificateRevoked alert arrives on the
         // client's first read after the client's Finished flight).
-        match connect_peer_tls(&worker_a, "lead", &lead.kept.peer_address, clock).await {
-            Err(_) => {}
-            Ok(stream) => {
-                let mut stream = BufReader::new(stream);
-                let _ = stream.get_mut().write_all(&hello_line).await;
-                let _ = stream.get_mut().flush().await;
-                let mut reply = String::new();
-                let read = stream.read_line(&mut reply).await;
-                assert!(
-                    matches!(read, Ok(0) | Err(_)),
-                    "revoked member must be refused on a new peer link, got {read:?} (reply={reply:?})"
-                );
-            }
+        if let Ok(stream) =
+            connect_peer_tls(&worker_a, "lead", &lead.kept.peer_address, clock).await
+        {
+            let mut stream = BufReader::new(stream);
+            let _ = stream.get_mut().write_all(&hello_line).await;
+            let _ = stream.get_mut().flush().await;
+            let mut reply = String::new();
+            let read = stream.read_line(&mut reply).await;
+            assert!(
+                matches!(read, Ok(0) | Err(_)),
+                "revoked member must be refused on a new peer link, got {read:?} (reply={reply:?})"
+            );
         }
     });
 }

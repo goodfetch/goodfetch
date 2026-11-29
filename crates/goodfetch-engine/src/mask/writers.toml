@@ -209,8 +209,8 @@ how = "holds no value: the private endpoint's socket and its own token, no Run's
 
 [[writer]]
 path = "crates/goodfetch-engine/src/audit.rs"
-count = 1
-how = "holds no value: each entry names a Secret reference and its placeholder, never a value (ADR 0016)"
+count = 2
+how = "holds no value: `entries` names each entry's Secret reference and placeholder (never a value, ADR 0016), and `member_progress` holds only Group member names and integer sequence numbers for peer-link deduplication (ADR 0055)"
 
 [[writer]]
 path = "crates/goodfetch-engine/src/browser_cache/store.rs"

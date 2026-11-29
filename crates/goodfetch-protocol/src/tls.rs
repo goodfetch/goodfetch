@@ -443,13 +443,44 @@ pub const CERTS_LIST: Operation = Operation {
     arrived_in: ARRIVED_IN,
 };
 
+/// A Session whose browser the engine cannot route through its TLS relay
+/// cannot honour a certificate exception (ADRs 0042 and 0056).
+pub const CERTIFICATE_EXCEPTION_UNSUPPORTED: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "certificate_exception_unsupported",
+    description: "A Session with a certificate exception (`tls.accept_invalid_certs` or `tls.trusted_cas`) cannot open on a third-party CDP browser or a Borrowed browser, because the engine cannot make that browser trust its TLS relay. The exception is never silently ignored: remove it, or open the Session on a browser the engine or a Browser host launches.",
+    group: ErrorGroup::Refused,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// What `certificate_exception_unsupported` details.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CertificateExceptionUnsupportedDetails {
+    /// The setting that names the certificate exception
+    /// (`tls.accept_invalid_certs` or `tls.trusted_cas`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub setting: String,
+    /// The Session source kind that cannot honour the exception
+    /// (`cdp_url`, `running_browser` or `client_browser`).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub source: String,
+    /// What to change so the Session can open.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub fix: String,
+}
+
 /// Every entry this module defines.
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
     operations: &[CERTS_LIST, CERTS_ACCEPT, CERTS_FORGET],
     events: &[],
     handler_requests: &[],
-    error_codes: &[CERTIFICATE_INVALID, CERTIFICATE_CHANGED],
+    error_codes: &[
+        CERTIFICATE_INVALID,
+        CERTIFICATE_CHANGED,
+        CERTIFICATE_EXCEPTION_UNSUPPORTED,
+    ],
     plugin_kinds: &[],
     metrics: &[],
     settings: &[

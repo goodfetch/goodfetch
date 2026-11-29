@@ -36,7 +36,7 @@ use quick_xml::events::{BytesStart, Event};
 use rusqlite::{Connection, OptionalExtension as _};
 use url::Url;
 
-use crate::admit::{Candidate, widen};
+use crate::admit::Candidate;
 use crate::invariants::Invariants;
 use crate::sitemap::{
     MAX_BYTES, MAX_ENTRIES, ReadOptions, Refusal, SitemapDate, Unreadable, admit_source_entry,
@@ -896,7 +896,7 @@ pub fn admit_seed_in(
         .and_then(|mut cached| cached.execute((&id, url.as_str(), &rules)))?;
     admitting.syndication_added(url.as_str());
     let mut holding = invariants.unwritten().map(|unwritten| unwritten.lock());
-    widen(connection, invariants, &url, admitting, holding.as_mut())?;
+    invariants.widen(connection, &url, admitting, holding.as_mut())?;
     let _unreadable = invariants.know_sitemap_rules(&seed.rules);
     Ok(Enqueued::Added {
         id,

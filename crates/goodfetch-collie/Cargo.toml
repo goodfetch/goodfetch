@@ -1,6 +1,6 @@
 [package]
 name = "goodfetch-collie"
-description = "Collie, Goodfetch's Product for browser automation: its executable and its composition of the engine (ADRs 0087, 0090 and 0094)."
+description = "Goodfetch Collie, the Product for browser automation: its executable and its composition of the engine (ADRs 0087, 0090 and 0094)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -114,6 +114,10 @@ windows-sys = { workspace = true, optional = true, features = ["Win32_Foundation
 # same. The gnu builds, where the tests and heap benchmarks count on the
 # system's allocator, and macOS and Windows keep their `malloc`.
 mimalloc = { workspace = true, optional = true, features = ["override"] }
+
+[build-dependencies]
+# Parses `GOODFETCH_PROVING_GROUND_DIGESTS` during release builds (#141).
+serde_json.workspace = true
 
 [dev-dependencies]
 # The embedded Clean-up rules' digest and manifest, which a Run holds to by

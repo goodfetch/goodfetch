@@ -600,6 +600,13 @@ max_rows = 4
 [settings.dataset.search]
 index = true
 
+[settings.warc]
+enabled = true
+content = "all"
+max_file_size = 4
+compression = "gzip"
+folder = "example"
+
 [lock]
 code_sources = { "example.test" = { from = "noreply@example.test", kind = { host = "imap.example.test", mailbox = "INBOX", password = "env:IMAP_PASS", port = 993, tls = true, type = "imap", username = "env:IMAP_USER" }, pattern = '\b(\d{6})\b', window = 300000 } }
 plugins = { "example.test" = { settings = { language = "fr", token = "env:EXTRACTOR_TOKEN" } } }
@@ -1199,6 +1206,13 @@ max_rows = 4
 [lock.dataset.search]
 index = true
 
+[lock.warc]
+enabled = true
+content = "all"
+max_file_size = 4
+compression = "gzip"
+folder = "example"
+
 [cap.timeout]
 hello = 30000
 secret = 30000
@@ -1423,6 +1437,9 @@ max_crawl_delay = 30000
 [cap.dataset.query]
 memory_limit = 4
 max_rows = 4
+
+[cap.warc]
+max_file_size = 4
 
 [group_member.member-a.daemon]
 advertise_url = "example"

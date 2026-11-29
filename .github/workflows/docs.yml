@@ -40,6 +40,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
+      actions: read
       contents: read
     env:
       VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
@@ -53,6 +54,25 @@ jobs:
         uses: ./.github/actions/host-tools # zizmor: ignore[self-repository] actionlint lacks the $/ form
         with:
           target: x86_64-unknown-linux-gnu
+      - name: Download latest release sizes report for install pages (ADR 0097)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          mkdir -p target
+          release_run_id=$(gh run list \
+            --repo "$GITHUB_REPO" \
+            --workflow release.yml \
+            --status completed \
+            --limit 1 \
+            --json databaseId \
+            -q '.[0].databaseId // empty' || true)
+          if [[ -n "$release_run_id" ]]; then
+            gh run download "$release_run_id" \
+              --repo "$GITHUB_REPO" \
+              --name release-sizes \
+              --dir target || true
+          fi
       - name: Read the Vercel project's production settings
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}

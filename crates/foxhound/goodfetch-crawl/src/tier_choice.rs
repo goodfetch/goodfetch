@@ -167,11 +167,9 @@ impl AttemptPlan {
 /// its own transport, keeping its cookies in a jar of its own there (ADR
 /// 0021).
 pub(crate) fn sends_from(choice: &TierChoice) -> SendsFrom {
-    match (&choice.forced, choice.tier) {
+    match (&choice.forced, &choice.tier) {
         (None, _) | (Some(_), FetchTier::BrowserFetch | FetchTier::Browser) => SendsFrom::Browser,
-        (Some(_), FetchTier::Http | FetchTier::DiscoveredApi | FetchTier::LightBrowser) => {
-            SendsFrom::Transport
-        }
+        (Some(_), _) => SendsFrom::Transport,
     }
 }
 
@@ -488,7 +486,7 @@ impl TierChoices {
         if self.units.get(&id).is_some_and(|unit| {
             unit.stale(now, self.sampling)
                 || unit.from().is_some_and(|kept| kept != from)
-                || (!browser_fetch && unit.holds(FetchTier::BrowserFetch))
+                || (!browser_fetch && unit.holds(&FetchTier::BrowserFetch))
         }) {
             self.units.remove(&id);
         }
@@ -582,7 +580,7 @@ impl TierChoices {
 }
 
 /// What a unit plans for one request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Plan {
     Sample,
     On(FetchTier),
@@ -601,12 +599,12 @@ impl Unit {
     }
 
     /// Whether it serves some request on `tier`, as learned.
-    fn holds(&self, tier: FetchTier) -> bool {
+    fn holds(&self, tier: &FetchTier) -> bool {
         match self {
-            Self::Learned { tier: learned, .. } => *learned == tier,
-            Self::Split { segments, .. } => {
-                segments.iter().any(|segment| segment.tier == Some(tier))
-            }
+            Self::Learned { tier: learned, .. } => learned == tier,
+            Self::Split { segments, .. } => segments
+                .iter()
+                .any(|segment| segment.tier.as_ref() == Some(tier)),
             Self::Sampling { .. } | Self::Walled => false,
         }
     }
@@ -647,13 +645,13 @@ impl Unit {
     fn plan(&self, segment: &str) -> Option<Plan> {
         match self {
             Self::Sampling { .. } => Some(Plan::Sample),
-            Self::Learned { tier, .. } => Some(Plan::On(*tier)),
+            Self::Learned { tier, .. } => Some(Plan::On(tier.clone())),
             Self::Walled => Some(Plan::On(FetchTier::Browser)),
             Self::Split { segments, .. } => {
                 match segments.iter().find(|kept| kept.name == segment) {
                     Some(Segment {
                         tier: Some(tier), ..
-                    }) => Some(Plan::On(*tier)),
+                    }) => Some(Plan::On(tier.clone())),
                     Some(Segment { tier: None, .. }) => Some(Plan::Sample),
                     None if segments.len() < MAX_SEGMENTS => None,
                     // The rest share the Label's choice.

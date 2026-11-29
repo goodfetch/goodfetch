@@ -476,6 +476,12 @@ impl Peering {
     /// Looks up `run_id` in the Lead Daemon's group Run index and resolves the
     /// owning Group member's peer address and `daemon.advertise_url`.
     async fn lead_lookup_run(&self, run_id: &RunId) -> Result<Option<MemberRoute>, CallError> {
+        if self.moved_runs.get(run_id).is_none()
+            && let Some(runs) = &self.services.runs
+            && runs.live(run_id.clone()).await.is_ok()
+        {
+            return self.member_route_on_lead(&self.name).await;
+        }
         let Some(run_index) = &self.services.run_index else {
             return Ok(None);
         };
@@ -486,10 +492,13 @@ impl Peering {
         else {
             return Ok(None);
         };
-        let Some(RunOwner::GroupMember(owner)) = row.owner else {
-            return Ok(None);
-        };
-        self.member_route_on_lead(&owner).await
+        match row.owner {
+            Some(RunOwner::GroupMember(owner)) => self.member_route_on_lead(&owner).await,
+            Some(RunOwner::Daemon(_)) if self.moved_runs.get(run_id).is_none() => {
+                self.member_route_on_lead(&self.name).await
+            }
+            _ => Ok(None),
+        }
     }
 
     /// Looks up `session_id` on the Lead Daemon: first in the session directory,
@@ -1171,7 +1180,12 @@ impl Peering {
             .forward_unary_once(&route, &call, forward_run_id.clone())
             .await
         {
-            Ok(bytes) => Ok(RoutedCall::Forwarded(bytes)),
+            Ok(bytes) => {
+                if placed_new && let Some(cached_id) = placed_run_id(run_id.as_ref(), &bytes) {
+                    self.route_cache.insert_run(cached_id, route.clone());
+                }
+                Ok(RoutedCall::Forwarded(bytes))
+            }
             Err(error) if error.code() == RUN_MOVED.name => {
                 let Some(ref moved_id) = run_id else {
                     return Err(error);
@@ -1809,6 +1823,30 @@ fn read_installed_plugins(plugins_dir: &std::path::Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// Extracts the Run ID from a successful forwarded start/resume JSON-RPC
+/// response (falling back to the caller-supplied `requested` Run ID). Returns
+/// `None` if the forwarded call answered with an error.
+fn placed_run_id(requested: Option<&RunId>, response_bytes: &[u8]) -> Option<RunId> {
+    #[derive(serde::Deserialize)]
+    struct ResultRunId {
+        #[serde(default)]
+        run_id: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        #[serde(default)]
+        result: Option<ResultRunId>,
+    }
+
+    let envelope: Envelope = serde_json::from_slice(response_bytes).ok()?;
+    let result = envelope.result?;
+    result
+        .run_id
+        .as_deref()
+        .and_then(|raw| RunId::parse(raw).ok())
+        .or_else(|| requested.cloned())
 }
 
 #[cfg(test)]

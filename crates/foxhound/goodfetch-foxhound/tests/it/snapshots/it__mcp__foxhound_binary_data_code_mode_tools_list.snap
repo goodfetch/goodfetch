@@ -1,0 +1,22 @@
+---
+source: crates/foxhound/goodfetch-foxhound/tests/it/mcp.rs
+expression: "serde_json::to_string_pretty(&json!({\n    \"profile\": \"data+code_mode\", \"count\": data_tools.len(), \"wire_bytes\":\n    serde_json::to_vec(&data_list[\"result\"]).unwrap().len(), \"tools\":\n    data_tools,\n})).unwrap()"
+---
+{
+  "count": 11,
+  "profile": "data+code_mode",
+  "tools": [
+    "code_mode_run",
+    "dataset_list",
+    "dataset_page",
+    "dataset_query",
+    "dataset_search",
+    "record_search",
+    "run_export",
+    "run_list",
+    "run_records",
+    "run_rejected_records",
+    "run_report"
+  ],
+  "wire_bytes": 41426
+}

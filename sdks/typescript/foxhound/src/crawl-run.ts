@@ -127,6 +127,10 @@ const REJECTED_REGRANT = 32;
 export interface RecordsOptions {
   /** The number of the last Record a reader handled, read past; absent, from the first. */
   readonly after?: number | undefined;
+  /** The number of the last Record to read; absent, follows a live Run until it ends. */
+  readonly through?: number | undefined;
+  /** `true` reads only Records whose page was read past a Wall, `false` only the others; absent, every Record. */
+  readonly wall?: boolean | undefined;
   /** Stops reading: the stream is cancelled and the iteration fails with the signal's reason. */
   readonly signal?: AbortSignal | undefined;
 }
@@ -1106,10 +1110,18 @@ export function readCrawlRecords<I extends object, O>(
   ensureOpen("run.records");
   const connection = crawlHost.connection;
   const calls = crawlHost.calls;
-  const params: { run_id: string; dataset: string; after?: number; through?: number } = {
+  const params: {
+    run_id: string;
+    dataset: string;
+    after?: number;
+    through?: number;
+    wall?: boolean;
+  } = {
     run_id: runId,
     dataset: dataset.name,
     ...(options.after === undefined ? {} : { after: options.after }),
+    ...(options.through === undefined ? {} : { through: options.through }),
+    ...(options.wall === undefined ? {} : { wall: options.wall }),
   };
   const send = (opened: Opened, sending: typeof params): Stream =>
     resumable<number>((sent) => connection.stream("run.records", sending, sent), opened, {
@@ -1121,7 +1133,7 @@ export function readCrawlRecords<I extends object, O>(
     });
   return new Sequence({
     open: (opened) =>
-      reach === "follows"
+      reach === "follows" || options.through !== undefined
         ? send(opened, params)
         : sentAfter(
             async () => {

@@ -33285,7 +33285,7 @@
       "clearable": false,
       "default": "browser",
       "deprecated": null,
-      "description": "Which tool profile `mcp` serves when `--profile` is not passed: `browser` (the default), `agent`, `run`, `code` or `full`. A Collie profile offers the same tools in both Collie and Foxhound executables.",
+      "description": "Which tool profile `mcp` serves when `--profile` is not passed: `browser` (Collie's default), `agent`, `run`, `code` or `full`, plus Foxhound's `crawl` (Foxhound's default) and `data`. A Collie profile offers the same tools in both Collie and Foxhound executables.",
       "fixed_for_run": false,
       "name": "mcp.profile",
       "product": "collie",
@@ -33300,7 +33300,9 @@
           "agent",
           "run",
           "code",
-          "full"
+          "full",
+          "crawl",
+          "data"
         ]
       },
       "weakening": null,

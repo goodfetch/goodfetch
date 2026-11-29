@@ -1,7 +1,31 @@
 # goodfetch-collie
 
-Collie, Goodfetch's Product for browser automation. This crate is Collie's
-Rust SDK and its executable.
+Goodfetch Collie is the Product that drives one browser page at a time: the CDP driver and its guard, the page API, AI actions, and Extraction from the page it is on. This crate is Collie's Rust SDK and its executable.
+
+```sh
+cargo add goodfetch-collie
+```
+
+```rust
+use goodfetch_collie::{Collie, ConnectOptions};
+
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+# let home = tempfile::tempdir()?;
+# let options = ConnectOptions::default()
+#     .environment([("GOODFETCH_HOME".into(), home.path().into())].into());
+# goodfetch_runtime::current_thread().enable_all().build()?.block_on(async {
+let report = Collie::scope(options, async |collie| {
+    collie.start().await?.finish().await
+})
+.await?;
+println!("{} ended {:?}", report.run_id, report.lifecycle);
+# Ok::<(), goodfetch_collie::Error>(())
+# })?;
+# Ok(())
+# }
+```
+
+Read [Goodfetch Collie's docs](https://goodfetch.dev/docs/collie/), or [choose between Goodfetch Collie and Goodfetch Foxhound](https://goodfetch.dev/docs/).
 
 ## Prerequisites
 

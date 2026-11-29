@@ -36,6 +36,19 @@ A value this package does not know, which a newer engine may send, is kept as re
 - `before_record_commit`: Before each Record the attempt staged commits.
 """
 
+FetchTier: TypeAlias = Literal["http", "discovered_api", "browser_fetch", "light_browser", "browser"] | str
+"""A tier that fetches a crawl request's document (ADR 0020), from the
+cheapest up.
+
+A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
+
+- `http`: An HTTP request, over reqwest in `standard` and `identified` Sessions.
+- `discovered_api`: The site's own API, found from its pages.
+- `browser_fetch`: A request sent from a browser page's context.
+- `light_browser`: A browser that runs scripts without layout.
+- `browser`: Collie's browser page.
+"""
+
 NotAddedReason: TypeAlias = Literal["duplicate", "out_of_scope", "domain_policy", "max_depth", "max_requests", "unsupported_scheme", "invalid_url", "max_url_length", "max_path_segments", "max_segment_repeats", "max_sitemap_nesting", "max_entry_age", "path_budget", "trap_path", "no_rule", "trap_link", "link_limit"] | str
 """Why the Frontier did not add a request (ADRs 0079, 0093 and 0120): an
 open enumeration, so a reason a newer engine gives reads as received.

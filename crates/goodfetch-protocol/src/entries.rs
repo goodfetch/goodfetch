@@ -17,7 +17,7 @@ use crate::{
 };
 
 /// Every module that defines entries.
-pub const MODULES: [&Entries; 88] = [
+pub const MODULES: [&Entries; 90] = [
     &connection::ENTRIES,
     &log::ENTRIES,
     &mcp::ENTRIES,
@@ -106,6 +106,8 @@ pub const MODULES: [&Entries; 88] = [
     &foxhound::block::ENTRIES,
     &foxhound::usage::ENTRIES,
     &foxhound::notifications::ENTRIES,
+    &foxhound::warc::ENTRIES,
+    &foxhound::mcp::ENTRIES,
 ];
 
 /// Every part a kind of Run adds to an entry's value (ADR 0102), which the
@@ -229,6 +231,18 @@ pub struct OthersPart {
 /// names. A name neither Product knows is kept, as a newer engine's (ADR
 /// 0079).
 pub fn others_part(setting: &Setting, value: &Value, engine: Product) -> Option<OthersPart> {
+    if setting.name == mcp::PROFILE.name {
+        let name = value.as_str().unwrap_or_default();
+        return match product_of_value(SharedType::McpProfile, name) {
+            Some(needs) if !engine.contains(needs) => Some(OthersPart {
+                kept: (mcp::PROFILE.default)(),
+                theirs: value.clone(),
+                first: name.to_owned(),
+                needs,
+            }),
+            _ => None,
+        };
+    }
     if setting.name == plugin::hook::HOOKS.name {
         return hook_others_part(value, engine);
     }

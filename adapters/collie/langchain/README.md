@@ -1,8 +1,13 @@
-# Collie LangChain and LangGraph adapters
+# Goodfetch Collie LangChain and LangGraph adapters
 
-Framework adapters projecting Collie's MCP tool profiles onto LangChain tools
-used by both LangChain and LangGraph in TypeScript (`@goodfetch/collie-langchain`)
-and Python (`goodfetch-collie-langchain`) (ADRs 0011, 0070, 0095 and 0099).
+Goodfetch Collie is the Product that drives one browser page at a time: the CDP driver and its guard, the page API, AI actions, and Extraction from the page it is on. These Framework adapters project Collie's MCP tool profiles onto LangChain tools used by both LangChain and LangGraph in TypeScript (`@goodfetch/collie-langchain`) and Python (`goodfetch-collie-langchain`) (ADRs 0011, 0070, 0095 and 0099).
+
+```sh
+npm install @goodfetch/collie @goodfetch/collie-langchain
+uv add goodfetch-collie goodfetch-collie-langchain
+```
+
+Read [Goodfetch Collie's docs](https://goodfetch.dev/docs/collie/), or [choose between Goodfetch Collie and Goodfetch Foxhound](https://goodfetch.dev/docs/).
 
 ## Peer range
 

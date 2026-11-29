@@ -22,25 +22,32 @@
     reason = "loopback TCP readiness probe and in-process SMTP test receiver"
 )]
 
+#[cfg(target_os = "linux")]
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::mask::{Masks, Reach, Redaction};
 use goodfetch_protocol::foxhound::sink::{SchemaContract, WriteMode};
 use goodfetch_sink::{
-    Driver, DuckDbError, DuckDbSink, FailureKind, GuaranteeClass, MySqlError, MySqlSink, RunCopy,
-    SmtpError, SmtpSink, Status, map_duckdb_error, map_mysql_error, map_smtp_error,
+    Driver, DuckDbError, DuckDbSink, FailureKind, GuaranteeClass, MySqlSink, RunCopy, SmtpError,
+    SmtpSink, Status, map_duckdb_error, map_smtp_error,
 };
+#[cfg(target_os = "linux")]
+use goodfetch_sink::{MySqlError, map_mysql_error};
 use goodfetch_test_support::{Canaries, Output, SecretKind};
+#[cfg(target_os = "linux")]
 use mysql_async::prelude::Queryable as _;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpListener;
 
-use crate::containers::{ContainerGuard, unicode_value, url_with_credentials};
+#[cfg(target_os = "linux")]
+use crate::containers::ContainerGuard;
+use crate::containers::{unicode_value, url_with_credentials};
 use crate::faults::{Fault, Faulty};
 use crate::run_files::{commit, copy, items, run_file};
 

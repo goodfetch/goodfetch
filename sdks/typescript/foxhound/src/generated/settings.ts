@@ -1858,6 +1858,32 @@ export interface FoxhoundSettings {
      */
     readonly refetchDomains?: readonly string[];
   };
+  readonly warc?: {
+    /**
+     * Whether each record of a crawl's WARC files is compressed as its own gzip member (`gzip`, the default, `.warc.gz`) or written uncompressed (`none`, `.warc`). Set for the connection or the Run.
+     *
+     * `warc.compression`.
+     */
+    readonly compression?: "gzip" | "none";
+    /**
+     * Which responses a crawl writes to its WARC files when `warc.enabled` is true: `all`, the default, or `documents` (only each crawl request's document and its redirect hops). Set for the connection or the Run.
+     *
+     * `warc.content`.
+     */
+    readonly content?: "all" | "documents";
+    /**
+     * Whether a crawl writes WARC 1.1 files holding its committed responses so a Response recording can replay them: `false` by default. Set for the connection or the Run.
+     *
+     * `warc.enabled`.
+     */
+    readonly enabled?: boolean;
+    /**
+     * The size in bytes at which a crawl's WARC output rolls over to the next file in its replayable sequence: 1 GiB (1,073,741,824 bytes) by default. Set for the connection or the Run.
+     *
+     * `warc.max_file_size`.
+     */
+    readonly maxFileSize?: number;
+  };
 }
 
 /**
@@ -3684,6 +3710,32 @@ export interface CrawlSettings {
      */
     readonly refetchDomains?: readonly string[];
   };
+  readonly warc?: {
+    /**
+     * Whether each record of a crawl's WARC files is compressed as its own gzip member (`gzip`, the default, `.warc.gz`) or written uncompressed (`none`, `.warc`). Set for the connection or the Run.
+     *
+     * `warc.compression`.
+     */
+    readonly compression?: "gzip" | "none";
+    /**
+     * Which responses a crawl writes to its WARC files when `warc.enabled` is true: `all`, the default, or `documents` (only each crawl request's document and its redirect hops). Set for the connection or the Run.
+     *
+     * `warc.content`.
+     */
+    readonly content?: "all" | "documents";
+    /**
+     * Whether a crawl writes WARC 1.1 files holding its committed responses so a Response recording can replay them: `false` by default. Set for the connection or the Run.
+     *
+     * `warc.enabled`.
+     */
+    readonly enabled?: boolean;
+    /**
+     * The size in bytes at which a crawl's WARC output rolls over to the next file in its replayable sequence: 1 GiB (1,073,741,824 bytes) by default. Set for the connection or the Run.
+     *
+     * `warc.max_file_size`.
+     */
+    readonly maxFileSize?: number;
+  };
 }
 
 /**
@@ -4470,6 +4522,13 @@ const SPELLING: Spelling = {
     domains: "domains",
     onWall: "on_wall",
     refetchDomains: "refetch_domains",
+  }],
+  warc: ["warc", {
+    compression: "compression",
+    content: "content",
+    enabled: "enabled",
+    folder: "folder",
+    maxFileSize: "max_file_size",
   }],
   webhook: ["webhook", {
     signing: "signing",

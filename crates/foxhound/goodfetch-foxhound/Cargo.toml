@@ -15,7 +15,7 @@ autobenches = false
 # entry, which Foxhound's starts from.
 # Its own commands, which take the command line's and the Export's
 # dependencies.
-executable = ["dep:clap", "dep:data-encoding", "dep:mimalloc", "dep:schemars", "goodfetch-collie/executable"]
+executable = ["dep:clap", "dep:data-encoding", "dep:goodfetch-runtime", "dep:mimalloc", "dep:reqwest", "dep:schemars", "dep:secrecy", "dep:sha2", "dep:url", "goodfetch-collie/executable"]
 # The program's OpenTelemetry context in each request it sends (ADR 0132),
 # read as Collie's SDK reads it, whose connection Foxhound's opens.
 opentelemetry = ["goodfetch-collie/opentelemetry"]
@@ -43,19 +43,29 @@ goodfetch-fetch-tier.workspace = true
 # caught at a panic.
 futures-util = { workspace = true, features = ["alloc", "std"] }
 goodfetch-protocol.workspace = true
+# Single-threaded Tokio runtime for `auth <provider>` loopback OAuth flow.
+goodfetch-runtime = { workspace = true, optional = true }
 goodfetch-session-pool.workspace = true
 # The Sinks its crawls deliver their Records to (ADR 0026).
 goodfetch-sink.workspace = true
 goodfetch-sql-tab.workspace = true
 mimalloc = { workspace = true, optional = true }
+# OAuth token exchange in `auth <provider>` (ADR 0026).
+reqwest = { workspace = true, features = ["json", "rustls-no-provider"], optional = true }
 # The params' JSON Schemas `crawl start`'s flags take their values from.
 schemars = { workspace = true, optional = true }
+# OAuth tokens held in `auth <provider>` (ADR 0026).
+secrecy = { workspace = true, optional = true }
+# PKCE S256 code challenge in `auth <provider>` (ADR 0026).
+sha2 = { workspace = true, optional = true }
+# Authorization and token URLs in `auth <provider>` (ADR 0026).
+url = { workspace = true, optional = true }
 # A crawl's Payloads and Records, and the params of its calls.
 serde.workspace = true
 serde_json.workspace = true
 # The Crawl requests a connection's Runs share, handed to each Run's serve
 # (ADR 0112).
-tokio = { workspace = true, features = ["macros", "sync"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "time"] }
 # A crawl's serve's answer that no longer reaches the engine; and the test
 # subscriber an in-process engine's dispatch records reach the exercise
 # record through (tests/it/code_free_resume.rs and
@@ -132,7 +142,10 @@ serde_json.workspace = true
 # (tests/it/journeys/).
 toml.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt", "io-util", "macros", "time"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "io-util", "macros", "process", "time"] }
+# Rust `rmcp` MCP client matrix tests against `goodfetch-foxhound mcp` (ADR 0070; ticket #1516).
+rmcp = { workspace = true, features = ["client", "transport-async-rw", "transport-child-process", "transport-streamable-http-client", "transport-streamable-http-client-reqwest"] }
+tokio-util = { workspace = true, features = ["rt"] }
 # The tier race on a scripted browser (tests/it/tier_race/scripted.rs): the
 # `BrowserPages` seam its fetch tiers are handed.
 goodfetch-page.workspace = true

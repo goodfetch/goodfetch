@@ -638,10 +638,18 @@ export type RobotsTxtMark = "ignored";
  * A tier that fetches a crawl request's document (ADR 0020), from the
  * cheapest up.
  *
+ * A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
+ *
+ * - `http`: An HTTP request, over reqwest in `standard` and `identified` Sessions.
+ * - `discovered_api`: The site's own API, found from its pages.
+ * - `browser_fetch`: A request sent from a browser page's context.
+ * - `light_browser`: A browser that runs scripts without layout.
+ * - `browser`: Collie's browser page.
+ *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "FetchTier".
  */
-export type FetchTier = "http" | "discovered_api" | "browser_fetch" | "light_browser" | "browser";
+export type FetchTier = "http" | "discovered_api" | "browser_fetch" | "light_browser" | "browser" | (string & {});
 /**
  * How the tier of a Record's document was chosen (ADRs 0023 and 0093).
  *

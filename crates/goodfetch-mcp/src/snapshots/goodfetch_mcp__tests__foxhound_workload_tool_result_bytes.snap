@@ -1,0 +1,68 @@
+---
+source: crates/goodfetch-mcp/src/tests.rs
+expression: "serde_json::to_string_pretty(&sizes).unwrap()"
+---
+{
+  "crawl_start": {
+    "structured": {
+      "resumed": false,
+      "reusing_recording": false,
+      "run_id": "run_crawl_01"
+    },
+    "wire_bytes": 218
+  },
+  "dataset_query": {
+    "structured": {
+      "columns": [
+        {
+          "name": "title",
+          "type": "VARCHAR"
+        }
+      ],
+      "rows": [
+        [
+          "Widget"
+        ]
+      ],
+      "total": 1
+    },
+    "wire_bytes": 246
+  },
+  "run_outcomes": {
+    "structured": {
+      "items": [
+        {
+          "attempts": 1,
+          "label": "page",
+          "outcome": "succeeded",
+          "request_id": "req_1",
+          "url": "https://shop.test/p/1"
+        }
+      ],
+      "total": 1
+    },
+    "wire_bytes": 346
+  },
+  "run_records": {
+    "structured": {
+      "count": 1,
+      "last": 1,
+      "records": [
+        {
+          "committed_at": "2026-11-29T00:00:00Z",
+          "number": 1,
+          "provenance": {
+            "request_id": "req_1"
+          },
+          "request_id": "req_1",
+          "url": "https://shop.test/p/1",
+          "value": {
+            "title": "Widget",
+            "url": "https://shop.test/p/1"
+          }
+        }
+      ]
+    },
+    "wire_bytes": 566
+  }
+}

@@ -12,22 +12,27 @@
 //! type for them (ADR 0087).
 
 use clap::Command;
-use goodfetch_collie::executable::catalog_commands::{self, OwnCommand, OwnCommands};
+use goodfetch_collie::executable::catalog_commands::{
+    self, OwnCommand, OwnCommands, StandaloneCommand,
+};
 use goodfetch_collie::executable::{
     DeployFile, DeployTemplates, EmbeddedPluginSuite, PluginSuites, SkillFile, Skills, Starters,
 };
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::deploy::DeployTarget;
 
+mod auth;
 mod crawl_start;
 mod dataset_erase;
 mod run_erase;
 mod run_export;
+mod sink_deliver;
 
 /// Foxhound's executable's own commands, which its `main` passes to
 /// Collie's executable entry.
 pub const COMMANDS: OwnCommands = OwnCommands {
     commands: OWN,
+    standalone: STANDALONE,
     members,
     answers: &[],
 };
@@ -57,7 +62,11 @@ const OWN: &[OwnCommand] = &[
     run_export::COMMAND,
     dataset_erase::COMMAND,
     run_erase::COMMAND,
+    sink_deliver::COMMAND,
 ];
+
+/// Top-level hand-written commands that only Foxhound carries.
+const STANDALONE: &[StandaloneCommand] = &[auth::COMMAND];
 
 /// The commands of the generated group `group` of Foxhound's executable.
 fn members(group: Command) -> Command {

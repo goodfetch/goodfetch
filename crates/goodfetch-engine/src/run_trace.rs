@@ -87,6 +87,7 @@ use tokio::sync::{OnceCell, mpsc, oneshot};
 
 use crate::durable;
 use crate::mask::{Mask, Scope};
+use crate::response_recording::SanitizedExchange;
 use crate::tasks::TaskOwner;
 use crate::wire;
 
@@ -132,6 +133,9 @@ impl TraceMirror {
         }
     }
 }
+
+mod warc;
+pub use warc::{CommittedWarcFile, WarcOutputConfig, warc_filename};
 
 /// How many entries wait for the writer before a sender waits.
 const QUEUE: usize = 1024;
@@ -204,6 +208,23 @@ enum Entry {
         folder: PathBuf,
         stopped_at: String,
         done: oneshot::Sender<TraceStopped>,
+    },
+    /// Configure the Run's WARC 1.1 output writer on this actor (ADRs 0105,
+    /// 0122 and 0140 D9).
+    WarcConfigure {
+        config: WarcOutputConfig,
+        done: oneshot::Sender<io::Result<()>>,
+    },
+    /// Append sanitized HTTP exchanges as WARC 1.1 records on this actor,
+    /// returning the updated committed lengths (ADRs 0105, 0122 and 0140 D9).
+    WarcAppend {
+        exchanges: Vec<SanitizedExchange>,
+        done: oneshot::Sender<io::Result<Vec<CommittedWarcFile>>>,
+    },
+    /// Roll back the immediately preceding uncommitted WARC append when its
+    /// SQLite transaction failed, lost its lease, or was refused (ADR 0122).
+    WarcRollback {
+        done: oneshot::Sender<io::Result<()>>,
     },
 }
 
@@ -639,6 +660,81 @@ impl RunTrace {
         self.writer().await.map(|writer| CallLog(writer.clone()))
     }
 
+    /// Configures WARC 1.1 output on this Run's trace writer actor, cutting
+    /// any previously committed WARC files back to their committed length on
+    /// resume (ADRs 0105, 0122 and 0140 D9).
+    ///
+    /// # Errors
+    ///
+    /// When the writer cannot start or cutting back committed files fails.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting; any configuration already sent runs
+    /// to completion on the actor.
+    pub async fn warc_configure(&self, config: WarcOutputConfig) -> io::Result<()> {
+        let writer = self.writer().await?;
+        let (done, rx) = oneshot::channel();
+        writer
+            .send(Entry::WarcConfigure { config, done })
+            .await
+            .map_err(|_| ended())?;
+        rx.await.unwrap_or_else(|_| Err(ended()))
+    }
+
+    /// Appends `exchanges` as whole WARC 1.1 `request` + `response` record
+    /// pairs on this Run's trace writer actor, rolling over at
+    /// `warc.max_file_size`, and returns the updated committed lengths for
+    /// every WARC file touched (ADRs 0105, 0122 and 0140 D9).
+    ///
+    /// # Errors
+    ///
+    /// When the writer cannot start, WARC output is not configured, or
+    /// opening/writing/flushing a WARC file fails.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting; any bytes written without a
+    /// matching SQLite commit are cut back on resume.
+    pub async fn warc_append(
+        &self,
+        exchanges: Vec<SanitizedExchange>,
+    ) -> io::Result<Vec<CommittedWarcFile>> {
+        if exchanges.is_empty() {
+            return Ok(Vec::new());
+        }
+        let writer = self.writer().await?;
+        let (done, rx) = oneshot::channel();
+        writer
+            .send(Entry::WarcAppend { exchanges, done })
+            .await
+            .map_err(|_| ended())?;
+        rx.await.unwrap_or_else(|_| Err(ended()))
+    }
+
+    /// Rolls back the bytes written by the immediately preceding
+    /// [`Self::warc_append`] when its attempt did not commit in SQLite
+    /// (ADR 0122).
+    ///
+    /// # Errors
+    ///
+    /// When the writer cannot start, WARC output is not configured, or
+    /// truncating/removing the uncommitted tail fails.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting; any rollback already sent runs to
+    /// completion on the actor.
+    pub async fn warc_rollback(&self) -> io::Result<()> {
+        let writer = self.writer().await?;
+        let (done, rx) = oneshot::channel();
+        writer
+            .send(Entry::WarcRollback { done })
+            .await
+            .map_err(|_| ended())?;
+        rx.await.unwrap_or_else(|_| Err(ended()))
+    }
+
     /// Sends `entry` to the writer, starting it first unless an entry did,
     /// and waiting for its place in the mailbox.
     async fn sent(&self, entry: Entry) -> io::Result<()> {
@@ -944,6 +1040,9 @@ struct Files {
     lines: [u64; Log::COUNT],
     /// Whether tracing stopped for `critical` storage (ADR 0122).
     stopped: bool,
+    /// WARC 1.1 output writer when `warc.enabled` is true for this Run
+    /// (ADRs 0105, 0122 and 0140 D9).
+    warc: Option<warc::WarcOutput>,
 }
 
 impl Files {
@@ -957,6 +1056,7 @@ impl Files {
             held: [const { None }; Log::COUNT],
             lines: [0; Log::COUNT],
             stopped: false,
+            warc: None,
         }
     }
 
@@ -1001,6 +1101,31 @@ impl Files {
                     touched = [false; Log::COUNT];
                     let info = self.stop_now(&folder, stopped_at);
                     let _ = done.send(info);
+                }
+                Entry::WarcConfigure { config, done } => {
+                    let result =
+                        warc::WarcOutput::configure(config, self.work.clone()).map(|out| {
+                            self.warc = Some(out);
+                        });
+                    let _ = done.send(result);
+                }
+                Entry::WarcAppend { exchanges, done } => {
+                    let result = match self.warc.as_mut() {
+                        Some(warc) => warc.append(&exchanges),
+                        None => Err(io::Error::other(
+                            "WARC output is not configured for this Run",
+                        )),
+                    };
+                    let _ = done.send(result);
+                }
+                Entry::WarcRollback { done } => {
+                    let result = match self.warc.as_mut() {
+                        Some(warc) => warc.rollback(),
+                        None => Err(io::Error::other(
+                            "WARC output is not configured for this Run",
+                        )),
+                    };
+                    let _ = done.send(result);
                 }
             }
         }

@@ -323,7 +323,7 @@ fn write_index_with_origin(
     let (signer, trust) = crate::signed_set::SignedSetSigner::for_root(
         "direct-test-key",
         "https://token.actions.githubusercontent.com",
-        "https://github.com/goodfetch/goodfetch/.github/workflows/plugin-index.yml@refs/heads/main",
+        "https://github.com/goodfetch/goodfetch/.github/workflows/plugin-index-publish.yml@refs/heads/main",
         [0x42; 32],
     );
     let expires_at = now

@@ -37,7 +37,10 @@ fn each_row_on_each_tier_serves_what_the_specs_table_writes(
     #[case] expected: [Service; 5],
 ) {
     assert_eq!(
-        (TIERS.map(|tier| row.on(tier)), call.and_then(Row::of)),
+        (
+            TIERS.each_ref().map(|tier| row.on(tier)),
+            call.and_then(Row::of)
+        ),
         (expected, call.map(|_| row)),
     );
 }
@@ -63,7 +66,7 @@ fn a_call_is_served_or_escalates_or_is_refused_when_forced(
     #[case] forced: bool,
     #[case] expected: Verdict,
 ) {
-    assert_eq!(verdict(call, tier, forced), Some(expected));
+    assert_eq!(verdict(call, &tier, forced), Some(expected));
 }
 
 /// Every call of the catalog's page entries has a row, so none is served
@@ -85,7 +88,7 @@ fn a_call_on_no_page_has_no_row() {
     assert_eq!(
         (
             Row::of("run.start"),
-            verdict("run.start", FetchTier::Http, true)
+            verdict("run.start", &FetchTier::Http, true)
         ),
         (None, None)
     );

@@ -8776,7 +8776,8 @@
           "description": "Collie's browser page.",
           "type": "string"
         }
-      ]
+      ],
+      "open": true
     },
     "FieldFilter": {
       "description": "A condition on one top-level field of a Record.",
@@ -45181,7 +45182,7 @@
         "clearable": false,
         "default": "browser",
         "deprecated": null,
-        "description": "Which tool profile `mcp` serves when `--profile` is not passed: `browser` (the default), `agent`, `run`, `code` or `full`. A Collie profile offers the same tools in both Collie and Foxhound executables.",
+        "description": "Which tool profile `mcp` serves when `--profile` is not passed: `browser` (Collie's default), `agent`, `run`, `code` or `full`, plus Foxhound's `crawl` (Foxhound's default) and `data`. A Collie profile offers the same tools in both Collie and Foxhound executables.",
         "fixed_for_run": false,
         "name": "mcp.profile",
         "product": "collie",
@@ -45196,7 +45197,9 @@
             "agent",
             "run",
             "code",
-            "full"
+            "full",
+            "crawl",
+            "data"
           ]
         },
         "weakening": null,
@@ -51994,6 +51997,125 @@
       },
       {
         "arrived_in": "0.1",
+        "authority": "every",
+        "clearable": false,
+        "default": "gzip",
+        "deprecated": null,
+        "description": "Whether each record of a crawl's WARC files is compressed as its own gzip member (`gzip`, the default, `.warc.gz`) or written uncompressed (`none`, `.warc`). Set for the connection or the Run.",
+        "fixed_for_run": true,
+        "name": "warc.compression",
+        "product": "foxhound",
+        "products": [
+          "foxhound"
+        ],
+        "scopes": [
+          "connection",
+          "run"
+        ],
+        "value": {
+          "enum": [
+            "gzip",
+            "none"
+          ]
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "every",
+        "clearable": false,
+        "default": "all",
+        "deprecated": null,
+        "description": "Which responses a crawl writes to its WARC files when `warc.enabled` is true: `all`, the default, or `documents` (only each crawl request's document and its redirect hops). Set for the connection or the Run.",
+        "fixed_for_run": false,
+        "name": "warc.content",
+        "product": "foxhound",
+        "products": [
+          "foxhound"
+        ],
+        "scopes": [
+          "connection",
+          "run"
+        ],
+        "value": {
+          "enum": [
+            "all",
+            "documents"
+          ]
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "every",
+        "clearable": false,
+        "default": false,
+        "deprecated": null,
+        "description": "Whether a crawl writes WARC 1.1 files holding its committed responses so a Response recording can replay them: `false` by default. Set for the connection or the Run.",
+        "fixed_for_run": true,
+        "name": "warc.enabled",
+        "product": "foxhound",
+        "products": [
+          "foxhound"
+        ],
+        "scopes": [
+          "connection",
+          "run"
+        ],
+        "value": {
+          "type": "boolean"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "configuration",
+        "clearable": true,
+        "default": null,
+        "deprecated": null,
+        "description": "The folder a crawl writes its WARC files into when `warc.enabled` is true; `null` by default, which writes under the Run's folder (`warc/`). Set in user or project configuration or an Operator policy only.",
+        "fixed_for_run": true,
+        "name": "warc.folder",
+        "product": "foxhound",
+        "products": [
+          "foxhound"
+        ],
+        "scopes": [],
+        "value": {
+          "type": "string"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "every",
+        "clearable": false,
+        "default": 1073741824,
+        "deprecated": null,
+        "description": "The size in bytes at which a crawl's WARC output rolls over to the next file in its replayable sequence: 1 GiB (1,073,741,824 bytes) by default. Set for the connection or the Run.",
+        "fixed_for_run": false,
+        "name": "warc.max_file_size",
+        "product": "foxhound",
+        "products": [
+          "foxhound"
+        ],
+        "scopes": [
+          "connection",
+          "run"
+        ],
+        "value": {
+          "minimum": 0,
+          "type": "integer"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
         "authority": "fixed",
         "clearable": false,
         "default": true,
@@ -52269,6 +52391,13 @@
       },
       {
         "arrived_in": "0.1",
+        "description": "Foxhound's default MCP profile: Collie's `browser` plus `crawl_start`, `run_outcomes`, `run_failed_requests`, `run_retry_failed`, `run_records`, `run_rejected_records`, `run_export`, `run_add_seed` and `run_report`.",
+        "name": "crawl",
+        "product": "foxhound",
+        "type": "mcp_profile"
+      },
+      {
+        "arrived_in": "0.1",
         "description": "`crawl.max_depth` refused URLs the crawl would otherwise have admitted, counted: `incomplete`.",
         "name": "crawl.max_depth",
         "product": "foxhound",
@@ -52329,6 +52458,13 @@
         "name": "daemon",
         "product": "collie",
         "type": "limit_scope"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "Read-only Foxhound MCP profile: `run_records`, `run_rejected_records`, `run_export`, `dataset_query`, and the Run index and Dataset reads that find a Run.",
+        "name": "data",
+        "product": "foxhound",
+        "type": "mcp_profile"
       },
       {
         "arrived_in": "0.1",

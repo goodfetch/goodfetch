@@ -61,7 +61,7 @@ pub(crate) fn check(settings: &Resolved, labels: &LabelSettings) -> Result<(), C
     let run = Served {
         label: None,
         layer: run_fragment.or(run_responses).unwrap_or(SettingsLayer::Run),
-        tier: run_tier,
+        tier: run_tier.clone(),
         keeps_fragment: run_fragment.is_some(),
         keeps_responses: run_responses.is_some(),
     };
@@ -70,7 +70,7 @@ pub(crate) fn check(settings: &Resolved, labels: &LabelSettings) -> Result<(), C
         label: Some(label),
         layer: SettingsLayer::Run,
         tier: match tier {
-            SetTier::Unset => run_tier,
+            SetTier::Unset => run_tier.clone(),
             own => own,
         },
         keeps_fragment: labels.keeps_fragment(label).unwrap_or(run_keeps_fragment),
@@ -78,7 +78,7 @@ pub(crate) fn check(settings: &Resolved, labels: &LabelSettings) -> Result<(), C
     });
     let scopes: Vec<Served<'_>> = std::iter::once(run).chain(by_label).collect();
     for scope in &scopes {
-        let SetTier::Forced(tier) = scope.tier else {
+        let SetTier::Forced(tier) = &scope.tier else {
             continue;
         };
         if scope.keeps_responses && matches!(tier, FetchTier::Http | FetchTier::BrowserFetch) {
@@ -124,7 +124,7 @@ pub(crate) fn check(settings: &Resolved, labels: &LabelSettings) -> Result<(), C
 
 /// `setting_not_applicable` for `key`, which `scope` sets and which `why`,
 /// on the `tier` forced on its requests.
-fn never_served(scope: &Served<'_>, tier: FetchTier, key: &str, why: &str) -> CallError {
+fn never_served(scope: &Served<'_>, tier: &FetchTier, key: &str, why: &str) -> CallError {
     let tier = tier.as_str();
     CallError::new(
         &SETTING_NOT_APPLICABLE,

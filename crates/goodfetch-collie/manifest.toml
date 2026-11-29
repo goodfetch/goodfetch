@@ -1694,3 +1694,48 @@ entry = "none"
 reason = "Closes the connection, then removes the temporary Goodfetch home."
 words = ["close"]
 form = "closer"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable"
+member = "StandaloneCommand"
+entry = "none"
+reason = "A top-level hand-written CLI command owned by one Product (such as Foxhound's `auth <provider>`) that is not backed by a catalog operation."
+words = ["standalone", "command"]
+form = "runtime"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable"
+member = "StandaloneCall"
+entry = "none"
+reason = "The runnable call produced by parsing a `StandaloneCommand`'s arguments."
+words = ["standalone", "call"]
+form = "runtime"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::StandaloneCall"
+member = "run"
+entry = "none"
+reason = "Runs the parsed `StandaloneCommand` against the chosen engine and output channels and returns its exit code."
+words = ["run"]
+form = "runtime"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::catalog_commands::Generated"
+member = "standalone"
+entry = "none"
+reason = "Constructs the `Generated` dispatch variant for a matched `StandaloneCommand`."
+words = ["standalone"]
+form = "runtime"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::prompts"
+member = "require_person"
+entry = "none"
+reason = "Refuses an interactive CLI command with `person_required` (exit 4) when stdin is not a terminal or `--json` is set."
+words = ["require", "person"]
+form = "runtime"

@@ -587,3 +587,7 @@ reason = "`FetchTier` reported by the engine is now an open union (`| (string & 
 [[announced]]
 entry = "typescript @goodfetch/foxhound/generated FetchTier"
 reason = "`FetchTier` reported by the engine is now an open union (`| (string & {})`) so a newer engine's tier reads as the string it sent (ADRs 0079 and 0095, issue 3968)."
+
+[[announced]]
+entry = "collie-client connection record"
+reason = "`FetchTier` in `TierProvenance.calls_sent_on` is now an open enumeration so a newer engine's tier reads as the string it sent (ADRs 0079 and 0095, issue 3968)."

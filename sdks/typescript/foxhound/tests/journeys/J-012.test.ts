@@ -7,8 +7,8 @@
 // the Effect journal answers the order without placing it again, and verifies
 // every Record of catalog/1 once.
 //
-// Covers: story:3-34, row:RT-10, operation:run.migrate, operation:run.resume, operation:effect.open
-import { copyFileSync, mkdirSync, rmSync } from "node:fs";
+// Covers: story:3-34, row:RT-10, operation:run.migrate, operation:effect.open
+import { copyFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { join } from "node:path";
 import {
@@ -19,10 +19,15 @@ import {
   type CrawlSettings,
 } from "@goodfetch/foxhound";
 import {
+  ProcessRecord,
   journey,
+  productEnv,
+  provingGroundObservations,
+  startTestEnv,
   taskStartUrl,
   test,
   type ProvingGroundDescription,
+  type StartedTestEnv,
 } from "@goodfetch/test-support";
 import { expect } from "vitest";
 
@@ -100,49 +105,6 @@ function placeOrder(address: string, orderFormUrl: string): Promise<number> {
   });
 }
 
-function countOrders(address: string): Promise<number> {
-  const [host, portText] = address.split(":");
-  const port = Number(portText);
-  return new Promise((resolve, reject) => {
-    const req = httpRequest(
-      {
-        hostname: host,
-        port,
-        path: "/observations",
-        method: "GET",
-      },
-      (res) => {
-        let body = "";
-        res.setEncoding("utf8");
-        res.on("data", (chunk: string) => {
-          body += chunk;
-        });
-        res.on("end", () => {
-          const parsed: unknown = JSON.parse(body);
-          if (typeof parsed !== "object" || parsed === null) {
-            resolve(0);
-            return;
-          }
-          const effects = Reflect.get(parsed, "effects");
-          if (!Array.isArray(effects)) {
-            resolve(0);
-            return;
-          }
-          const matched = effects.filter(
-            (effect: unknown) =>
-              typeof effect === "object" &&
-              effect !== null &&
-              Reflect.get(effect, "task") === ORDER_TASK,
-          );
-          resolve(matched.length);
-        });
-      },
-    );
-    req.on("error", reject);
-    req.end();
-  });
-}
-
 function asRecord(value: unknown, label: string): Readonly<Record<string, unknown>> {
   if (typeof value !== "object" || value === null) {
     throw new TypeError(`expected object from ${label}`);
@@ -207,7 +169,6 @@ test(
       "story:3-34",
       "row:RT-10",
       "operation:run.migrate",
-      "operation:run.resume",
       "operation:effect.open",
     ],
   },
@@ -216,24 +177,22 @@ test(
     if (provingGround === undefined) {
       throw new Error("J-012 requires a Proving ground");
     }
-    const home = run.env.GOODFETCH_HOME;
-    if (home === undefined) {
-      throw new Error("GOODFETCH_HOME must be set");
-    }
 
     const schemaCrawl = new Crawl();
     const pages = schemaCrawl.dataset<Record<string, unknown>>("pages");
 
     const checkpointPath = join(run.testEnv.folder, "moved.sqlite");
-    const secondHome = join(run.testEnv.folder, "second-home");
-    const carriedPath = join(secondHome, "moved.sqlite");
+    const extraProcesses = new ProcessRecord();
+    let secondEnv: StartedTestEnv | undefined;
+    let carriedPath = "";
+    let failed = false;
 
     let firstClient: Foxhound | undefined;
     let firstRun: CrawlRun | undefined;
     let secondClient: Foxhound | undefined;
     let secondRun: CrawlRun | undefined;
     let placed: Readonly<Record<string, unknown>> = {};
-    let migrated: Readonly<Record<string, unknown>> = {};
+    let migratedStopKind: string | undefined;
     let atMigration: CommittedRecord[] = [];
     let startedAs = "";
     let declaredAgain: Readonly<Record<string, unknown>> = {};
@@ -269,13 +228,8 @@ test(
             void first;
             break;
           }
-          migrated = asRecord(
-            await firstClient.call("run.migrate", {
-              run_id: RUN_ID,
-              location: checkpointPath,
-            }),
-            "run.migrate",
-          );
+          const migrated = await firstRun.migrate({ location: checkpointPath });
+          migratedStopKind = migrated.stopReason?.kind;
           const partial: CommittedRecord[] = [];
           for await (const rec of firstRun.records(pages)) {
             partial.push({ number: rec.number, url: rec.url, value: rec.value });
@@ -288,21 +242,27 @@ test(
         },
       );
 
-      await run.step("Take the run's Checkpoint to a second Goodfetch home", () => {
-        mkdirSync(secondHome, { recursive: true });
+      await run.step("Take the run's Checkpoint to a second Goodfetch home", async () => {
+        secondEnv = await startTestEnv({
+          processes: extraProcesses,
+          testName: "J-012-sdk-typescript-second-home",
+          toolManifest: process.env["GOODFETCH_TEST_TOOLS"],
+        });
+        carriedPath = join(secondEnv.description.folder, "moved.sqlite");
         copyFileSync(checkpointPath, carriedPath);
       });
 
       await run.step(
         "Resume the run from its Checkpoint in the second home and let it finish",
         async () => {
+          if (secondEnv === undefined) {
+            throw new Error("second home not started");
+          }
           const start = await taskStartUrl(provingGround, CATALOG_TASK);
-          const secondEnv: Record<string, string> = {
-            ...run.env,
-            GOODFETCH_HOME: secondHome,
-          };
           // oxlint-disable-next-line no-restricted-properties -- Foxhound.connect is the SDK entry point.
-          secondClient = await Foxhound.connect({ env: secondEnv });
+          secondClient = await Foxhound.connect({
+            env: productEnv(secondEnv.description, run.product),
+          });
           secondRun = await secondClient.startCrawl(
             { extraction: catalogExtraction() },
             {
@@ -331,15 +291,19 @@ test(
       await run.check(
         "The resumed run checked the order its Effect journal holds instead of placing it again",
         async () => {
-          const orderCount = await countOrders(provingGround.address);
-          const stopReason = migrated["stop_reason"];
-          const stopKind =
-            typeof stopReason === "object" && stopReason !== null
-              ? Reflect.get(stopReason, "kind")
-              : undefined;
+          const observations = await provingGroundObservations(provingGround);
+          const rawEffects: unknown = Reflect.get(observations, "effects");
+          const orderCount = Array.isArray(rawEffects)
+            ? rawEffects.filter(
+                (effect: unknown) =>
+                  typeof effect === "object" &&
+                  effect !== null &&
+                  Reflect.get(effect, "task") === ORDER_TASK,
+              ).length
+            : 0;
           expect(orderCount).toBe(1);
           expect(placed["answer"]).toBe("perform");
-          expect(stopKind).toBe("migrate");
+          expect(migratedStopKind).toBe("migrate");
           expect(startedAs).toBe("resumed");
           expect(declaredAgain["answer"]).toBe("journal");
           expect(declaredAgain["output"]).toEqual({ status: 200 });
@@ -363,12 +327,15 @@ test(
       await run.expectTask("The oracle verifies the run's Records", {
         records: extractProducts(committed),
       });
+    } catch (err) {
+      failed = true;
+      throw err;
     } finally {
       await secondRun?.close();
       await secondClient?.close();
       await firstRun?.close();
       await firstClient?.close();
-      rmSync(secondHome, { recursive: true, force: true });
+      await secondEnv?.close({ failed });
     }
   }),
 );

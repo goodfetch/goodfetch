@@ -105,9 +105,11 @@ fn sdk_rust() {
     let mut foxhound_handle: Option<Foxhound> = None;
     let mut crawl_run: Option<goodfetch_foxhound::CrawlRun> = None;
     let mut initial_lifecycle = Lifecycle::Running;
+    let mut initial_succeeded_ids: BTreeSet<String> = BTreeSet::new();
     let mut last_before_position: u64 = 0;
     let mut failed_before: Vec<CrawlRequestOutcome> = Vec::new();
     let mut first_readmitted: u64 = 0;
+    let mut running_lifecycle = Lifecycle::Finished;
     let mut second_readmitted: u64 = 0;
     let mut after_retry_outcomes: Vec<CrawlRequestOutcome> = Vec::new();
     let mut after_retry_lifecycle = Lifecycle::Running;
@@ -177,6 +179,11 @@ fn sdk_rust() {
                 (foxhound, started, report, outcomes)
             });
             initial_lifecycle = report.report.lifecycle;
+            initial_succeeded_ids = outcomes
+                .iter()
+                .filter(|o| o.ending.kind() == OutcomeKind::Succeeded)
+                .map(|o| o.request.id.clone())
+                .collect();
             last_before_position = outcomes.last().map_or(0, |outcome| outcome.position);
             foxhound_handle = Some(foxhound);
             crawl_run = Some(started);
@@ -197,12 +204,19 @@ fn sdk_rust() {
             let proving_ground = run.proving_ground().expect("J-163 has a Proving ground");
             let retry_settings = settings_for(proving_ground, 1);
             let started = crawl_run.as_ref().expect("crawl started");
-            let (readmitted, report, new_outcomes, committed) = runtime.block_on(async {
+            let (readmitted, running, report, new_outcomes, committed) = runtime.block_on(async {
                 let readmitted = started
                     .retry_failed()
                     .settings(retry_settings)
                     .await
                     .unwrap();
+                let first_progress = started
+                    .progress()
+                    .try_next()
+                    .await
+                    .unwrap()
+                    .expect("progress");
+                let running = first_progress.progress.lifecycle;
                 let report = crawl.serve(started).await.unwrap();
                 let mut outcome_stream = started.outcomes().after(last_before_position);
                 let mut new_outcomes = Vec::new();
@@ -214,9 +228,10 @@ fn sdk_rust() {
                 while let Some(record) = record_stream.try_next().await.unwrap() {
                     committed.push(record.value);
                 }
-                (readmitted, report, new_outcomes, committed)
+                (readmitted, running, report, new_outcomes, committed)
             });
             first_readmitted = readmitted;
+            running_lifecycle = running;
             after_retry_lifecycle = report.report.lifecycle;
             after_retry_outcomes = new_outcomes;
             records = committed;
@@ -258,11 +273,29 @@ fn sdk_rust() {
                 })
                 .map(|o| o.request.id.as_str())
                 .collect();
+            let after_retry_ids: BTreeSet<&str> = after_retry_outcomes
+                .iter()
+                .map(|o| o.request.id.as_str())
+                .collect();
+            let re_run_succeeded: Vec<&str> = initial_succeeded_ids
+                .iter()
+                .map(String::as_str)
+                .filter(|id| after_retry_ids.contains(id))
+                .collect();
             let record_ids: BTreeSet<&str> =
                 records.iter().map(|item| item.id.as_str()).collect();
             assert_eq!(initial_lifecycle, Lifecycle::Finished);
+            assert!(
+                !initial_succeeded_ids.is_empty(),
+                "expected previously-succeeded requests before retry"
+            );
             assert!(!failed_before.is_empty(), "expected failed requests before retry");
             assert_eq!(first_readmitted, failed_before.len() as u64);
+            assert_eq!(running_lifecycle, Lifecycle::Running);
+            assert!(
+                re_run_succeeded.is_empty(),
+                "previously-succeeded requests must not be re-run: {re_run_succeeded:?}"
+            );
             assert!(
                 failed_ids.is_subset(&retried_succeeded),
                 "every failed request id {failed_ids:?} should succeed after retry: {retried_succeeded:?}"

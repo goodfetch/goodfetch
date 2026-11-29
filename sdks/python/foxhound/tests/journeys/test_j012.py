@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import datetime
 import http.client
-import json
+import os
 import shutil
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
@@ -22,9 +22,11 @@ import pytest
 from goodfetch_collie_client.generated.models import Lifecycle, StartedAs
 from goodfetch_foxhound import AsyncCrawl, AsyncFoxhound, CrawlExtraction
 from goodfetch_foxhound.generated.models import RequestSeed
-from goodfetch_test_support import JourneyRun, journey
+from goodfetch_test_support import JourneyRun, TestEnv, journey
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from goodfetch_foxhound import AsyncCrawlRun
     from goodfetch_foxhound.generated.settings import CrawlSettings
     from goodfetch_test_support import ProvingGround
@@ -91,18 +93,6 @@ def _place_order(address: str, order_form_url: str) -> int:
         conn.close()
 
 
-def _count_orders(address: str) -> int:
-    conn = http.client.HTTPConnection(address)
-    try:
-        conn.request("GET", "/observations")
-        response = conn.getresponse()
-        data = cast("dict[str, Any]", json.loads(response.read().decode("utf-8")))
-        effects = cast("list[dict[str, Any]]", data.get("effects", []))
-        return sum(1 for effect in effects if effect.get("task") == ORDER_TASK)
-    finally:
-        conn.close()
-
-
 async def _order_once(
     foxhound: AsyncFoxhound, proving_ground: ProvingGround
 ) -> dict[str, Any]:
@@ -148,7 +138,6 @@ def _extract_products(records: list[dict[str, Any]]) -> list[dict[str, str]]:
     "story:3-34",
     "row:RT-10",
     "operation:run.migrate",
-    "operation:run.resume",
     "operation:effect.open",
 )
 @journey("J-012", "sdk-python")
@@ -162,15 +151,16 @@ async def test_j012(run: JourneyRun) -> None:
     extraction = _catalog_extraction()
 
     checkpoint_path = run.test_env.folder / "moved.sqlite"
-    second_home = run.test_env.folder / "second-home"
-    carried_path = second_home / "moved.sqlite"
+    second_env: TestEnv | None = None
+    carried_path: Path | None = None
+    failed = False
 
     first_client: AsyncFoxhound | None = None
     first_run: AsyncCrawlRun | None = None
     second_client: AsyncFoxhound | None = None
     second_run: AsyncCrawlRun | None = None
     placed: dict[str, Any] = {}
-    migrated: dict[str, Any] = {}
+    migrated_stop_kind: str | None = None
     at_migration: list[dict[str, Any]] = []
     started_as: StartedAs | None = None
     declared_again: dict[str, Any] = {}
@@ -200,17 +190,16 @@ async def test_j012(run: JourneyRun) -> None:
         )
 
         async def stop_and_migrate() -> None:
-            nonlocal first_client, first_run, migrated, at_migration
+            nonlocal first_client, first_run, migrated_stop_kind, at_migration
             assert first_client is not None
             assert first_run is not None
             async for _first in first_run.records(pages):
                 break
-            migrated = cast(
-                "dict[str, Any]",
-                await first_client.call(
-                    "run.migrate",
-                    {"run_id": RUN_ID, "location": str(checkpoint_path)},
-                ),
+            migrated_report = await first_run.migrate(location=str(checkpoint_path))
+            migrated_stop_kind = (
+                migrated_report.stop_reason.root.kind
+                if migrated_report.stop_reason is not None
+                else None
             )
             at_migration = [
                 {"number": rec.number, "url": rec.url, "value": rec.value}
@@ -227,7 +216,11 @@ async def test_j012(run: JourneyRun) -> None:
         )
 
         async def copy_checkpoint() -> None:
-            second_home.mkdir(parents=True, exist_ok=True)
+            nonlocal second_env, carried_path
+            second_env = await anyio.to_thread.run_sync(
+                lambda: TestEnv.open("J-012-sdk-python-second-home", os.environ)
+            )
+            carried_path = second_env.folder / "moved.sqlite"
             shutil.copy2(checkpoint_path, carried_path)
 
         await run.step(
@@ -238,11 +231,16 @@ async def test_j012(run: JourneyRun) -> None:
         async def resume_in_second_home() -> None:
             nonlocal second_client, second_run, started_as
             nonlocal declared_again, finished_lifecycle, committed
+            assert second_env is not None
+            assert carried_path is not None
             start = await anyio.to_thread.run_sync(
                 proving_ground.start_url, CATALOG_TASK
             )
-            second_env = {**run.env, "GOODFETCH_HOME": str(second_home)}
-            second_client = await AsyncFoxhound.connect(env=second_env)
+            second_connect_env = {
+                **second_env.env,
+                run.product.engine_path_variable: str(run.engine),
+            }
+            second_client = await AsyncFoxhound.connect(env=second_connect_env)
             second_run = await second_client.start_crawl(
                 extraction,
                 run_id=RUN_ID,
@@ -269,13 +267,17 @@ async def test_j012(run: JourneyRun) -> None:
         )
 
         async def check_effect_journal() -> None:
-            order_count = await anyio.to_thread.run_sync(
-                _count_orders, proving_ground.address
+            observations = await anyio.to_thread.run_sync(proving_ground.observations)
+            effects = cast(
+                "list[dict[str, Any]]",
+                observations.get("effects", []),
             )
-            stop_reason = cast("dict[str, Any]", migrated.get("stop_reason", {}))
+            order_count = sum(
+                1 for effect in effects if effect.get("task") == ORDER_TASK
+            )
             assert order_count == 1
             assert placed.get("answer") == "perform"
-            assert stop_reason.get("kind") == "migrate"
+            assert migrated_stop_kind == "migrate"
             assert started_as == StartedAs.resumed
             assert declared_again.get("answer") == "journal"
             assert declared_again.get("output") == {"status": 200}
@@ -311,6 +313,9 @@ async def test_j012(run: JourneyRun) -> None:
             "The oracle verifies the run's Records",
             {"status": "success", "records": _extract_products(committed)},
         )
+    except BaseException:
+        failed = True
+        raise
     finally:
         if second_run is not None:
             await second_run.close()
@@ -320,4 +325,6 @@ async def test_j012(run: JourneyRun) -> None:
             await first_run.close()
         if first_client is not None:
             await first_client.close()
-        shutil.rmtree(second_home, ignore_errors=True)
+        if second_env is not None:
+            env_to_close = second_env
+            await anyio.to_thread.run_sync(lambda: env_to_close.close(failed=failed))

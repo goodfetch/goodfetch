@@ -13,6 +13,7 @@ import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+import anyio
 import anyio.to_thread
 import pytest
 from goodfetch_collie_client.generated.models import Lifecycle, PageField
@@ -83,8 +84,17 @@ async def test_j163(run: JourneyRun) -> None:
     shelf = crawl.label("shelf")
     items = crawl.dataset("items", schema=ShelfItem, key=["id"])
 
+    gating_retry = False
+    retry_entered = anyio.Event()
+    release_retry = anyio.Event()
+
     @crawl.handle(shelf)
     async def handle_shelf(context: AsyncCrawlContext[None]) -> None:
+        nonlocal gating_retry
+        if gating_retry:
+            gating_retry = False
+            retry_entered.set()
+            await release_retry.wait()
         read = await context.page.read(
             {
                 "ids": PageField.model_validate(
@@ -116,9 +126,11 @@ async def test_j163(run: JourneyRun) -> None:
     foxhound: AsyncFoxhound | None = None
     crawl_run: AsyncCrawlRun | None = None
     initial_lifecycle: Lifecycle | None = None
+    initial_succeeded_ids: set[str] = set()
     last_before_position = 0
     failed_before: list[CrawlRequestOutcome] = []
     first_readmitted = -1
+    running_lifecycle: Lifecycle | None = None
     second_readmitted = -1
     after_retry_outcomes: list[CrawlRequestOutcome] = []
     after_retry_lifecycle: Lifecycle | None = None
@@ -128,7 +140,8 @@ async def test_j163(run: JourneyRun) -> None:
     try:
 
         async def initial_crawl() -> None:
-            nonlocal foxhound, crawl_run, initial_lifecycle, last_before_position
+            nonlocal foxhound, crawl_run, initial_lifecycle
+            nonlocal initial_succeeded_ids, last_before_position
             home = run.env.get("GOODFETCH_HOME")
             assert home is not None, "GOODFETCH_HOME must be set"
             config_path = Path(home) / "0.0" / "configuration.toml"
@@ -146,6 +159,11 @@ async def test_j163(run: JourneyRun) -> None:
             report = await crawl_run.finish()
             initial_lifecycle = report.lifecycle
             initial_outcomes = [outcome async for outcome in crawl_run.outcomes()]
+            initial_succeeded_ids = {
+                o.root.request.id
+                for o in initial_outcomes
+                if o.root.kind == "succeeded"
+            }
             if initial_outcomes:
                 last_before_position = initial_outcomes[-1].root.position
 
@@ -166,12 +184,23 @@ async def test_j163(run: JourneyRun) -> None:
         )
 
         async def retry_and_finish() -> None:
-            nonlocal first_readmitted, after_retry_lifecycle
+            nonlocal first_readmitted, running_lifecycle, after_retry_lifecycle
             nonlocal after_retry_outcomes, records
+            nonlocal gating_retry, retry_entered, release_retry
             assert crawl_run is not None
+            retry_entered = anyio.Event()
+            release_retry = anyio.Event()
+            gating_retry = True
             first_readmitted = await crawl_run.retry_failed(
                 settings=_settings_for(proving_ground, 1)
             )
+            try:
+                await retry_entered.wait()
+                async for progress in crawl_run.progress():
+                    running_lifecycle = progress.lifecycle
+                    break
+            finally:
+                release_retry.set()
             report = await crawl_run.finish()
             after_retry_lifecycle = report.lifecycle
             after_retry_outcomes = [
@@ -207,10 +236,14 @@ async def test_j163(run: JourneyRun) -> None:
                 for o in after_retry_outcomes
                 if o.root.position > last_before_position and o.root.kind == "succeeded"
             }
+            after_retry_ids = {o.root.request.id for o in after_retry_outcomes}
             record_ids = {item.id for item in records}
             assert initial_lifecycle == Lifecycle.finished
+            assert len(initial_succeeded_ids) > 0
             assert len(failed_before) > 0
             assert first_readmitted == len(failed_before)
+            assert running_lifecycle == Lifecycle.running
+            assert initial_succeeded_ids.isdisjoint(after_retry_ids)
             assert failed_ids <= retried_succeeded
             assert after_retry_lifecycle == Lifecycle.finished
             assert len(records) > 0

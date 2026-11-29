@@ -15,6 +15,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -27,7 +28,7 @@ from goodfetch_collie_client.generated.errors import (
     RunConflictError,
     SettingNotApplicableError,
 )
-from goodfetch_collie_client.generated.models import StartedAs, StartInput
+from goodfetch_collie_client.generated.models import Lifecycle, StartedAs, StartInput
 from goodfetch_foxhound import (
     AsyncCrawl,
     AsyncCrawlContext,
@@ -83,14 +84,20 @@ def _catalog_extraction() -> CrawlExtraction:
 
 
 def _run_cli(run: JourneyRun, args: list[str]) -> tuple[int, str, str]:
-    completed = subprocess.run(
-        [str(run.engine), *args],
-        env=dict(run.env),
-        capture_output=True,
-        text=True,
-        check=False,
+    proc = run.command(args)
+    stdout, stderr = cast("tuple[bytes | None, bytes | None]", proc.communicate())
+    return (
+        proc.returncode,
+        stdout.decode("utf-8") if stdout is not None else "",
+        stderr.decode("utf-8") if stderr is not None else "",
     )
-    return (completed.returncode, completed.stdout, completed.stderr)
+
+
+def _kill_process(pid: int) -> None:
+    if sys.platform == "win32":
+        subprocess.run(["taskkill", "/F", "/PID", str(pid)], check=True)
+    else:
+        os.kill(pid, signal.SIGKILL)
 
 
 def _daemon_start_pid(run: JourneyRun) -> int:
@@ -202,7 +209,7 @@ async def test_j005(run: JourneyRun) -> None:
 
         async def kill_daemon() -> None:
             nonlocal first_client
-            os.kill(pid1, signal.SIGKILL)
+            await anyio.to_thread.run_sync(_kill_process, pid1)
             await _wait_until_daemon_stopped(run)
             if first_client is not None:
                 with contextlib.suppress(Exception):
@@ -316,6 +323,7 @@ async def test_j005(run: JourneyRun) -> None:
 
             first_ready = anyio.Event()
             release_first = anyio.Event()
+            stop_entered = anyio.Event()
 
             crawl = AsyncCrawl()
             first = crawl.label("first")
@@ -339,14 +347,19 @@ async def test_j005(run: JourneyRun) -> None:
                 settings=scoped,
             )
             await first_ready.wait()
+            stopped_lifecycle: Lifecycle | None = None
 
             async def stop_live() -> None:
-                await live.stop()
+                nonlocal stopped_lifecycle
+                stop_entered.set()
+                stopped_lifecycle = (await live.stop()).lifecycle
 
             async with anyio.create_task_group() as tg:
                 tg.start_soon(stop_live)
+                await stop_entered.wait()
                 await live.key_value_store.get("__stop_barrier")
                 release_first.set()
+            assert stopped_lifecycle == Lifecycle.stopped
 
             # 1. Undeclared Label -> label_unknown
             missing_label = AsyncCrawl()
@@ -390,19 +403,23 @@ async def test_j005(run: JourneyRun) -> None:
             # 4. Changed fixed keys -> setting_not_applicable
             fragment_settings: CrawlSettings = {
                 **scoped,
+                "fetch": {"tier": "auto"},
                 "crawl": {
                     "handler": {"concurrency": 1},
                     "scope": {"include": [f"{origin}/**"]},
                     "keep_url_fragment": True,
                 },
             }
-            with pytest.raises(SettingNotApplicableError):
+            with pytest.raises(SettingNotApplicableError) as fragment_exc:
                 await second_client.start_crawl(
                     crawl,
                     run_id=ref_run_id,
                     seeds=[seed(first_url, first)],
                     settings=fragment_settings,
                 )
+            assert fragment_exc.value.typed_details is not None
+            assert fragment_exc.value.typed_details.key == "crawl.keep_url_fragment"
+            assert fragment_exc.value.fix == "a new Run"
 
             scope_settings: CrawlSettings = {
                 **scoped,
@@ -411,13 +428,16 @@ async def test_j005(run: JourneyRun) -> None:
                     "scope": {"include": ["https://other.test/**"]},
                 },
             }
-            with pytest.raises(SettingNotApplicableError):
+            with pytest.raises(SettingNotApplicableError) as scope_exc:
                 await second_client.start_crawl(
                     crawl,
                     run_id=ref_run_id,
                     seeds=[seed(first_url, first)],
                     settings=scope_settings,
                 )
+            assert scope_exc.value.typed_details is not None
+            assert scope_exc.value.typed_details.key == "crawl.scope.include"
+            assert scope_exc.value.fix == "a new Run"
 
         await run.check(
             "Resuming with an undeclared Label fails with `label_unknown`, "
@@ -428,11 +448,9 @@ async def test_j005(run: JourneyRun) -> None:
         )
     finally:
         if resumed_run is not None:
-            with contextlib.suppress(Exception):
-                await resumed_run.close()
+            await resumed_run.close()
         if second_client is not None:
-            with contextlib.suppress(Exception):
-                await second_client.close()
+            await second_client.close()
         if first_client is not None:
             with contextlib.suppress(Exception):
                 await first_client.close()

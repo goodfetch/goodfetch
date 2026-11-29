@@ -302,7 +302,7 @@ async fn sdk_order_once(
     opened
 }
 
-/// Covers: story:3-34, row:RT-10, operation:run.migrate, operation:run.resume, operation:effect.open
+/// Covers: story:3-34, row:RT-10, operation:run.migrate, operation:effect.open
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -314,7 +314,7 @@ fn sdk_rust() {
         ConnectOptions, Crawl, CrawlExtraction, EngineChoice, Foxhound, RunId, Seed, StartedAs,
     };
     use goodfetch_protocol::foxhound::crawl::{CODE_FREE_DATASET, CODE_FREE_LABEL};
-    use goodfetch_protocol::run::Lifecycle;
+    use goodfetch_protocol::run::{Lifecycle, StopReason};
     use goodfetch_test_support::{DAEMON_DEADLINE, Daemon, real_time_runtime};
 
     let mut run = JourneyRun::start(
@@ -338,7 +338,7 @@ fn sdk_rust() {
     let mut first_client: Option<Foxhound> = None;
     let mut first_run: Option<goodfetch_foxhound::CrawlRun> = None;
     let mut placed = Value::Null;
-    let mut migrated = Value::Null;
+    let mut migrated_stop_reason: Option<StopReason> = None;
     let mut at_migration: Vec<Value> = Vec::new();
     let checkpoint = run.env().folder().join("moved.sqlite");
     let mut resumed_as = StartedAs::New;
@@ -378,7 +378,6 @@ fn sdk_rust() {
     run.step(
         "Stop the run once the order is placed and part of the catalog is crawled",
         |_| {
-            let client = first_client.as_ref().expect("first client connected");
             let started = first_run.as_ref().expect("first run started");
             let (mig, recs) = runtime.block_on(async {
                 let mut stream = started.records(&pages);
@@ -387,14 +386,13 @@ fn sdk_rust() {
                     .await
                     .unwrap()
                     .expect("at least one record");
-                let mig: Value = client
-                    .call("run.migrate")
-                    .params(json!({
-                        "run_id": RUN,
-                        "location": checkpoint.display().to_string(),
-                    }))
+                let mig = started
+                    .run()
+                    .migrate()
+                    .location(checkpoint.display().to_string())
                     .await
-                    .unwrap();
+                    .unwrap()
+                    .into_inner();
                 let mut all_stream = started.records(&pages);
                 let mut recs = Vec::new();
                 while let Some(rec) = all_stream.try_next().await.unwrap() {
@@ -406,7 +404,7 @@ fn sdk_rust() {
                 }
                 (mig, recs)
             });
-            migrated = mig;
+            migrated_stop_reason = mig.stop_reason;
             at_migration = recs;
             drop(first_run.take());
             if let Some(client) = first_client.take() {
@@ -481,7 +479,7 @@ fn sdk_rust() {
                 (
                     orders(proving_ground).len(),
                     &placed["answer"],
-                    &migrated["stop_reason"]["kind"],
+                    migrated_stop_reason.as_ref(),
                     resumed_as,
                     &declared_again["answer"],
                     &declared_again["output"],
@@ -490,13 +488,13 @@ fn sdk_rust() {
                 (
                     1,
                     &json!("perform"),
-                    &json!("migrate"),
+                    Some(&StopReason::Migrate),
                     StartedAs::Resumed,
                     &json!("journal"),
                     &json!({ "status": 200 }),
                     Lifecycle::Finished,
                 ),
-                "{placed} {migrated} {declared_again}"
+                "{placed} {migrated_stop_reason:?} {declared_again}"
             );
         },
     );

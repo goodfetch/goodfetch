@@ -386,6 +386,7 @@ test(
               seeds: [seed(firstUrl, first)],
               settings: {
                 ...scoped,
+                fetch: { tier: "auto" },
                 crawl: {
                   handler: { concurrency: 1 },
                   scope: { include: [`${origin}/**`] },
@@ -395,6 +396,11 @@ test(
             }),
           );
           expect(fragmentErr).toBeInstanceOf(SettingNotApplicableError);
+          if (!(fragmentErr instanceof SettingNotApplicableError)) {
+            throw new Error("expected SettingNotApplicableError");
+          }
+          expect(fragmentErr.typedDetails?.key).toBe("crawl.keep_url_fragment");
+          expect(fragmentErr.fix).toBe("a new Run");
 
           const scopeErr = await failure(
             secondClient.startCrawl(crawl, {
@@ -410,6 +416,11 @@ test(
             }),
           );
           expect(scopeErr).toBeInstanceOf(SettingNotApplicableError);
+          if (!(scopeErr instanceof SettingNotApplicableError)) {
+            throw new Error("expected SettingNotApplicableError");
+          }
+          expect(scopeErr.typedDetails?.key).toBe("crawl.scope.include");
+          expect(scopeErr.fix).toBe("a new Run");
         },
       );
     } finally {

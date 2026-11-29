@@ -337,7 +337,8 @@ async fn check_story_1088_refusals(
         Settings, crawl as crawl_settings, egress, fetch, network, run_state,
     };
     use goodfetch_foxhound::{Crawl, CrawlContext, Error, ErrorCode, RunId, Seed, error_code};
-    use goodfetch_protocol::run::{RunConflictDetails, StartInput};
+    use goodfetch_protocol::run::{Lifecycle, RunConflictDetails, StartInput};
+    use goodfetch_protocol::settings::SettingNotApplicableDetails;
     use tokio::sync::Notify;
 
     let first_url = proving_ground.start_url("catalog/1").unwrap();
@@ -362,10 +363,8 @@ async fn check_story_1088_refusals(
         .set(crawl_settings::scope::INCLUDE, vec![format!("{origin}/**")]);
 
     let run_id = RunId::parse("j005-story-1088").unwrap();
-    let ready = Arc::new(Notify::new());
-    let ready_tx = Arc::clone(&ready);
-    let release = Arc::new(Notify::new());
-    let release_rx = Arc::clone(&release);
+    let second_entered = Arc::new(Notify::new());
+    let second_entered_tx = Arc::clone(&second_entered);
 
     let mut crawl = Crawl::new();
     let first = crawl.label::<()>("first").unwrap();
@@ -376,19 +375,22 @@ async fn check_story_1088_refusals(
         .handle(&first, move |ctx: CrawlContext<()>| {
             let second_for_first = second_for_first.clone();
             let second_url_for_first = second_url_for_first.clone();
-            let ready_tx = Arc::clone(&ready_tx);
-            let release_rx = Arc::clone(&release_rx);
             async move {
                 ctx.enqueue(second_url_for_first, &second_for_first, ())
                     .await?;
-                ready_tx.notify_one();
-                release_rx.notified().await;
                 Ok(())
             }
         })
         .unwrap();
     crawl
-        .handle(&second, |_ctx: CrawlContext<()>| async { Ok(()) })
+        .handle(&second, move |_ctx: CrawlContext<()>| {
+            let second_entered_tx = Arc::clone(&second_entered_tx);
+            async move {
+                second_entered_tx.notify_one();
+                std::future::pending::<()>().await;
+                Ok(())
+            }
+        })
         .unwrap();
 
     let live = foxhound
@@ -398,14 +400,12 @@ async fn check_story_1088_refusals(
         .await
         .unwrap();
 
-    let stop_fut = async {
-        ready.notified().await;
-        let stopping = live.stop();
-        release.notify_one();
-        stopping.await.unwrap();
-    };
-    let (served, ()) = tokio::join!(crawl.serve(&live), stop_fut);
-    let _ = served;
+    tokio::select! {
+        served = crawl.serve(&live) => panic!("crawl ended before stop: {served:?}"),
+        () = second_entered.notified() => {}
+    }
+    let stopped = live.stop().await.unwrap().into_inner();
+    assert_eq!(stopped.report.lifecycle, Lifecycle::Stopped);
 
     // 1. Undeclared Label -> label_unknown
     let mut missing_label = Crawl::new();
@@ -455,10 +455,18 @@ async fn check_story_1088_refusals(
     let fragment_err: Error = foxhound
         .start_crawl(&crawl, [Seed::new(&first_url, &first, ())])
         .run_id(&run_id)
-        .settings(scoped.clone().set(crawl_settings::KEEP_URL_FRAGMENT, true))
+        .settings(
+            scoped
+                .clone()
+                .set(fetch::TIER, fetch::Tier::Auto)
+                .set(crawl_settings::KEEP_URL_FRAGMENT, true),
+        )
         .await
         .unwrap_err();
     assert_eq!(fragment_err.code(), ErrorCode::SETTING_NOT_APPLICABLE);
+    let fragment_details: SettingNotApplicableDetails = fragment_err.details().unwrap();
+    assert_eq!(fragment_details.key, "crawl.keep_url_fragment");
+    assert_eq!(fragment_details.fix, "a new Run");
 
     let scope_err: Error = foxhound
         .start_crawl(&crawl, [Seed::new(&first_url, &first, ())])
@@ -470,6 +478,9 @@ async fn check_story_1088_refusals(
         .await
         .unwrap_err();
     assert_eq!(scope_err.code(), ErrorCode::SETTING_NOT_APPLICABLE);
+    let scope_details: SettingNotApplicableDetails = scope_err.details().unwrap();
+    assert_eq!(scope_details.key, "crawl.scope.include");
+    assert_eq!(scope_details.fix, "a new Run");
 }
 
 /// Covers: story:3-23, story:11-1088, row:RT-10, row:RT-11, row:durability-resume
@@ -680,7 +691,7 @@ fn sdk_rust() {
     if let Some(client) = second_client.take() {
         let _ = runtime.block_on(client.close());
     }
-    let _ = command_line(run.env(), FOXHOUND)
+    let _ = command_line(run.env(), run.engine())
         .args(["daemon", "stop"])
         .run();
     run.finish()

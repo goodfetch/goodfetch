@@ -84,7 +84,16 @@ test(
     const shelf = crawl.label("shelf");
     const items = crawl.dataset<ShelfItem>("items", { key: ["id"] });
 
+    let gatingRetry = false;
+    let retryEntered = Promise.withResolvers<void>();
+    let releaseRetry = Promise.withResolvers<void>();
+
     crawl.handle(shelf, async (context) => {
+      if (gatingRetry) {
+        gatingRetry = false;
+        retryEntered.resolve();
+        await releaseRetry.promise;
+      }
       const { values } = await context.page.read({
         ids: { list: { locator: { kind: "css", selector: "article .id" } } },
         prices: { list: { locator: { kind: "css", selector: "article .price" } } },
@@ -108,9 +117,11 @@ test(
     let foxhound: Foxhound | undefined;
     let crawlRun: CrawlRun | undefined;
     let initialLifecycle = "";
+    let initialSucceededIds = new Set<string>();
     let lastBeforePosition = 0;
     let failedBefore: readonly CrawlRequestOutcome[] = [];
     let firstReadmitted = -1;
+    let runningLifecycle = "";
     let secondReadmitted = -1;
     let afterRetryOutcomes: CrawlRequestOutcome[] = [];
     let afterRetryLifecycle = "";
@@ -141,6 +152,9 @@ test(
           for await (const outcome of crawlRun.outcomes()) {
             initialOutcomes.push(outcome);
           }
+          initialSucceededIds = new Set(
+            initialOutcomes.filter((o) => o.kind === "succeeded").map((o) => o.request.id),
+          );
           lastBeforePosition = initialOutcomes.at(-1)?.position ?? 0;
         },
       );
@@ -154,9 +168,21 @@ test(
         "Call `retryFailed()` once the incident has cleared and read the re-admitted count, the new outcomes and the Dataset's Records as the Run returns to `running` and finishes",
         async () => {
           if (crawlRun === undefined) throw new Error("crawl not started");
+          retryEntered = Promise.withResolvers<void>();
+          releaseRetry = Promise.withResolvers<void>();
+          gatingRetry = true;
           firstReadmitted = await crawlRun.retryFailed({
             settings: settingsFor(provingGround, 1),
           });
+          try {
+            await retryEntered.promise;
+            for await (const progress of crawlRun.progress()) {
+              runningLifecycle = progress.lifecycle;
+              break;
+            }
+          } finally {
+            releaseRetry.resolve();
+          }
           const report = await crawlRun.finish();
           afterRetryLifecycle = report.lifecycle;
           const newOutcomes: CrawlRequestOutcome[] = [];
@@ -192,10 +218,16 @@ test(
               .filter((o) => o.position > lastBeforePosition && o.kind === "succeeded")
               .map((o) => o.request.id),
           );
+          const afterRetryIds = new Set(afterRetryOutcomes.map((o) => o.request.id));
           const recordIds = new Set(records.map((item) => item.id));
           expect(initialLifecycle).toBe("finished");
+          expect(initialSucceededIds.size).toBeGreaterThan(0);
           expect(failedBefore.length).toBeGreaterThan(0);
           expect(firstReadmitted).toBe(failedBefore.length);
+          expect(runningLifecycle).toBe("running");
+          for (const id of initialSucceededIds) {
+            expect(afterRetryIds.has(id)).toBe(false);
+          }
           for (const id of failedIds) {
             expect(retriedSucceeded.has(id)).toBe(true);
           }

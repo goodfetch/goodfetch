@@ -90,6 +90,96 @@ pub(super) fn attempt(
     }
 }
 
+/// Opens a WebSocket to `address` with `handshake`, over `tls` if any,
+/// sends `hello` and waits for `replied`, then sends `follow_up` and observes
+/// whether the listener refuses it with `setup_required`, replies with a
+/// `result`, closes, or stays silent.
+pub(super) fn attempt_after_hello(
+    address: SocketAddr,
+    tls: Option<&ListenerTls>,
+    handshake: &Handshake<'_>,
+    hello: &Value,
+    follow_up: &Value,
+    replied: fn(&Value) -> bool,
+) -> Observed {
+    let connection = match Connection::open(&ListenerAddress::Tcp(address), tls) {
+        Ok(connection) => connection,
+        Err(error) => {
+            return Observed::Unreachable {
+                error: error.kind(),
+            };
+        }
+    };
+    let scheme = if tls.is_some() { "wss" } else { "ws" };
+    let mut request = tungstenite::http::Request::builder()
+        .uri(format!("{scheme}://{address}{}", handshake.target))
+        .header("Host", handshake.host)
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header("Sec-WebSocket-Key", generate_key());
+    if let Some(origin) = handshake.origin {
+        request = request.header("Origin", origin);
+    }
+    if let Some(bearer) = handshake.bearer {
+        request = request.header("Authorization", format!("Bearer {bearer}"));
+    }
+    let Ok(request) = request.body(()) else {
+        return Observed::Malformed;
+    };
+    let mut socket = match tungstenite::client(request, connection) {
+        Ok((socket, _)) => socket,
+        Err(HandshakeError::Failure(Error::Http(response))) => {
+            return Observed::Answered {
+                status: response.status().as_u16(),
+                body_length: response.body().as_ref().map_or(0, Vec::len),
+            };
+        }
+        Err(HandshakeError::Failure(error)) => return observed(&error),
+        Err(HandshakeError::Interrupted(_)) => return Observed::StayedOpen,
+    };
+    if let Err(error) = socket.send(Message::text(hello.to_string())) {
+        return observed(&error);
+    }
+    loop {
+        match socket.read() {
+            Ok(Message::Text(text)) => {
+                if serde_json::from_str::<Value>(&text).is_ok_and(|answer| replied(&answer)) {
+                    break;
+                }
+            }
+            Ok(Message::Close(_)) => return Observed::Closed,
+            Ok(_) => {}
+            Err(error) => return observed(&error),
+        }
+    }
+    if let Err(error) = socket.send(Message::text(follow_up.to_string())) {
+        return observed(&error);
+    }
+    loop {
+        match socket.read() {
+            Ok(Message::Text(text)) => {
+                let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                if value.get("id").is_none() {
+                    continue;
+                }
+                if value["error"]["data"]["code"].as_str() == Some("setup_required") {
+                    return Observed::SetupRequired;
+                }
+                if value.get("result").is_some() {
+                    return Observed::Replied;
+                }
+                return Observed::Malformed;
+            }
+            Ok(Message::Close(_)) => return Observed::Closed,
+            Ok(_) => {}
+            Err(error) => return observed(&error),
+        }
+    }
+}
+
 /// What a WebSocket's failure shows.
 fn observed(error: &Error) -> Observed {
     match error {

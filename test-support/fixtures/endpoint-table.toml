@@ -17,9 +17,10 @@
 # of their own (another listener's, an expired, a revoked and an
 # out-of-scope one) take it from the listener's test, which fails the row
 # when it gives none; a listener whose tokens cannot expire or be revoked
-# has no cell in that row. A Session's proxy relay (`proxy_relay`) takes its
-# token as the password of a `CONNECT`'s `Proxy-Authorization: Basic`
-# credentials; another listener's token is another Session's relay's. A
+# has no cell in that row. A Session's proxy relay (`proxy_relay`) and egress
+# relay (`egress_relay`) take their tokens as the password of a `CONNECT`'s
+# `Proxy-Authorization: Basic` credentials; another listener's token is
+# another Session's relay's. A
 # Live view channel (`live_view`) is a WebSocket at its own path, whose
 # first message is an `open` carrying the Daemon's token rather than a
 # `hello`. A row's `advisories` name the bypasses its
@@ -47,6 +48,7 @@ daemon_websocket = { expect = "closed" }
 live_view = { expect = "closed" }
 exposed_daemon = { expect = "closed" }
 proxy_relay = { expect = "challenge" }
+egress_relay = { expect = "challenge" }
 lent_page = { expect = "status", status = 401 }
 
 [rule.token_wrong]
@@ -63,6 +65,7 @@ daemon_websocket = { expect = "closed" }
 live_view = { expect = "closed" }
 exposed_daemon = { expect = "closed" }
 proxy_relay = { expect = "status", status = 407 }
+egress_relay = { expect = "status", status = 407 }
 lent_page = { expect = "status", status = 401 }
 
 [rule.token_from_another_listener]
@@ -79,6 +82,7 @@ daemon_websocket = { expect = "closed" }
 live_view = { expect = "closed" }
 exposed_daemon = { expect = "closed" }
 proxy_relay = { expect = "status", status = 407 }
+egress_relay = { expect = "status", status = 407 }
 lent_page = { expect = "status", status = 401 }
 
 [rule.token_expired]
@@ -217,4 +221,12 @@ adrs = [50]
 
 [rule.probes_answer_status_only.listeners]
 ops_listener = { expect = "status_only" }
+
+[rule.setup_required]
+summary = "A request after `hello` reaches an Exposed Daemon before its one-time setup code is used."
+adrs = [49, 67]
+
+[rule.setup_required.listeners]
+daemon_websocket = { expect = "setup_required" }
+exposed_daemon = { expect = "setup_required" }
 

@@ -58,6 +58,7 @@ fn reason(rule: Rule) -> Option<&'static str> {
         Rule::OriginMissing => "origin_missing",
         Rule::HelloNotFirst => "hello_not_first",
         Rule::PlainWhereTlsConfigured => "tls_required",
+        Rule::SetupRequired => "setup_required",
         Rule::ProbesAnswerStatusOnly
         | Rule::TokenExpired
         | Rule::TokenRevoked
@@ -79,6 +80,7 @@ fn listener_name(kind: ListenerKind) -> &'static str {
         ListenerKind::OpsListener => "ops_listener",
         ListenerKind::HttpListener => "http_listener",
         ListenerKind::ProxyRelay => "proxy_relay",
+        ListenerKind::EgressRelay => "egress_relay",
         ListenerKind::LiveView => "live_view",
         ListenerKind::PeerLink => "peer_link",
         ListenerKind::McpHttp => "mcp_http",

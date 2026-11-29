@@ -277,7 +277,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
             },
             "code": {"count": 0, "tools": [], "wire_bytes": 12},
             "full": {
-                "count": 104,
+                "count": 105,
                 "tools": [
                     "audit_export",
                     "audit_verify",
@@ -289,6 +289,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "config_explain",
                     "crawl_start",
                     "daemon_health",
+                    "daemon_setup",
                     "daemon_status",
                     "daemon_stop",
                     "dataset_list",
@@ -384,7 +385,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
                     "usage_list",
                     "usage_set",
                 ],
-                "wire_bytes": 310312,
+                "wire_bytes": 311333,
             },
         }
     )

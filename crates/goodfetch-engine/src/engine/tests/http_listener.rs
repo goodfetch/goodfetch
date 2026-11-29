@@ -1555,3 +1555,193 @@ fn get_records_route_returns_500_when_handler_panics() {
     assert_eq!(status, 500, "{body}");
     assert_eq!(body["error"]["data"]["code"], json!("engine_panicked"));
 }
+
+const PUBLISH_DURING_HOLD: Operation = Operation {
+    name: "test.publish_during_hold",
+    description: "Holds a Run scope from models, publishes telemetry, releases, and publishes again.",
+    class: OperationClass::Effect,
+    kind: OperationKind::RoundTrip,
+    reach: Reach::AllSurfaces,
+    params: schema_of::<Value>,
+    result: schema_of::<Value>,
+    events: &[&SSE_TEST_TELEMETRY],
+    cancellable: false,
+    input: None,
+    bound: None,
+    stability: Stability::Experimental,
+    deprecated: None,
+    arrived_in: goodfetch_protocol::catalog::PROTOCOL_VERSION,
+};
+
+/// `GET /v1/events` acts for a model (`Surface::HttpListener`, ADR 0092):
+/// telemetry events published while a scope is held from models are withheld
+/// from SSE subscribers (both when SSE is the sole subscriber and when a
+/// non-model SDK subscriber is active concurrently), while events published
+/// after the hold ends are delivered normally.
+///
+async fn open_program_event_subscriber(
+    socket_dialer: &crate::transport::InMemoryDialer,
+    http_dialer: &crate::transport::InMemoryDialer,
+) -> super::Client {
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+    let (reader, writer) = socket_dialer.connect().await.unwrap().split();
+    let mut program = super::Client {
+        lines: BufReader::new(reader).lines(),
+        writer,
+    };
+    program
+        .send(&[super::daemon::hello_with(
+            "collie",
+            "0.1",
+            "sdk_typescript",
+            Some(TOKEN),
+        )])
+        .await;
+    let hello = program.next().await.expect("program hello reply");
+    assert!(hello.get("result").is_some(), "{hello}");
+    program
+        .send(&[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "events.subscribe",
+                "params": {}
+            }),
+            super::events::credit(10, 100),
+        ])
+        .await;
+
+    // Wait for a canary event on `program` so its subscription is live
+    // before publishing into the held scope.
+    assert_eq!(
+        rpc_run_call(http_dialer, 2, "run.start", "iso-ready").await,
+        200
+    );
+    loop {
+        let msg = program.next().await.expect("canary event");
+        if msg["method"] == "$/events"
+            && msg["params"]["events"].as_array().is_some_and(|list| {
+                list.iter()
+                    .any(|e| e["data"]["run_id"] == json!("iso-ready"))
+            })
+        {
+            return program;
+        }
+    }
+}
+
+/// Covers: story:11-260
+#[test]
+fn get_events_withholds_held_scope_telemetry_from_sse_as_model_surface() {
+    let contribution = Contribution::new("test-sse-model-isolation").with_handler(Handler::new(
+        &PUBLISH_DURING_HOLD,
+        |params: Value, context: CallContext| async move {
+            let run = params["run"].as_str().unwrap();
+            let hold = context.events().hold_scope_from_models(run);
+            context
+                .events()
+                .publish(
+                    &SSE_TEST_TELEMETRY,
+                    Some(run),
+                    &json!({ "run_id": run, "step": "during-pause" }),
+                )
+                .await;
+            let withheld = hold.finish();
+            context
+                .events()
+                .publish(
+                    &SSE_TEST_TELEMETRY,
+                    Some(run),
+                    &json!({ "run_id": run, "step": "after-pause" }),
+                )
+                .await;
+            Ok::<Value, CallError>(json!({ "withheld": withheld }))
+        },
+    ));
+    let test_engine = engine_with(Product::Collie, Some(contribution));
+    let (options, http_dialer) = with_http_listener();
+
+    let (_, (sole_withheld, sole_sse, shared_sse, program_steps)) = served(
+        &test_engine,
+        &TestEnv::new(),
+        options,
+        |socket_dialer| async move {
+            // 1. Sole subscriber is the HTTP SSE stream: the held-scope event is
+            // dropped before encoding (`withheld == 1`) and never reaches SSE.
+            let (s1, _, mut sse1, driver1) =
+                open_sse(&http_dialer, &format!("{EVENTS_PATH}?run=iso-only"), &[]).await;
+            assert_eq!(s1, 200);
+            let (pub1_status, _, pub1_body) = send_http(
+                &http_dialer,
+                valid_rpc_request(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "test.publish_during_hold",
+                    "params": { "run": "iso-only" }
+                })),
+            )
+            .await;
+            assert_eq!(pub1_status, 200, "{pub1_body}");
+            let sole_sse = read_sse_events(&mut sse1, 1).await.pop().unwrap();
+            drop(sse1);
+            driver1.abort();
+
+            // 2. With a non-model SDK subscriber also active, the event is
+            // delivered to the SDK client but still filtered out of SSE.
+            let mut program = open_program_event_subscriber(&socket_dialer, &http_dialer).await;
+
+            let (s2, _, mut sse2, driver2) =
+                open_sse(&http_dialer, &format!("{EVENTS_PATH}?run=iso-shared"), &[]).await;
+            assert_eq!(s2, 200);
+            let (pub2_status, _, pub2_body) = send_http(
+                &http_dialer,
+                valid_rpc_request(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "test.publish_during_hold",
+                    "params": { "run": "iso-shared" }
+                })),
+            )
+            .await;
+            assert_eq!(pub2_status, 200, "{pub2_body}");
+
+            let shared_sse = read_sse_events(&mut sse2, 1).await.pop().unwrap();
+            drop(sse2);
+            driver2.abort();
+
+            let mut program_steps = Vec::new();
+            while program_steps.last().map(String::as_str) != Some("after-pause") {
+                let msg = program.next().await.expect("program event batch");
+                if msg["method"] == "$/events"
+                    && let Some(events) = msg["params"]["events"].as_array()
+                {
+                    for event in events {
+                        if event["event"] == json!(SSE_TEST_TELEMETRY.name)
+                            && event["data"]["run_id"] == json!("iso-shared")
+                            && let Some(step) = event["data"]["step"].as_str()
+                        {
+                            program_steps.push(step.to_owned());
+                        }
+                    }
+                }
+            }
+            drop(program);
+            drop(http_dialer);
+            (
+                pub1_body["result"]["withheld"].as_u64(),
+                sole_sse,
+                shared_sse,
+                program_steps,
+            )
+        },
+    );
+
+    assert_eq!(sole_withheld, Some(1));
+    assert_eq!(sole_sse.data["data"]["step"], json!("after-pause"));
+    assert_eq!(shared_sse.data["data"]["step"], json!("after-pause"));
+    assert_eq!(
+        program_steps,
+        vec!["during-pause".to_owned(), "after-pause".to_owned()]
+    );
+}

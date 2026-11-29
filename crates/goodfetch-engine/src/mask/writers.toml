@@ -253,6 +253,11 @@ count = 1
 how = "holds no value: the Daemon's serving and start locks, opened empty and only locked; its runtime file, tokens and service record, written through `durable::replace`, hold no Run's value either"
 
 [[writer]]
+path = "crates/goodfetch-engine/src/daemon/program_tokens.rs"
+count = 2
+how = "holds no value: unit-test fixtures writing temporary `configuration.toml` with `op://` Secret references under `TestEnv`, no production writer and no Run's value"
+
+[[writer]]
 path = "crates/goodfetch-engine/src/effect/journal.rs"
 count = 2
 how = "masked: a body's output is masked as `Scope::Kept` before the journal keeps it (in `effect.rs`); keys, namespaces, states, the first command's name, the person who answered and points in time are the program's or the engine's own, and the Run's secret is random bytes the engine made"

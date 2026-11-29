@@ -524,6 +524,18 @@ impl DriverSlot {
         let secrets = self.0.get()?;
         Some(secrets.for_run_with(settings.get::<Duration>(&TIMEOUT_SECRET), redaction))
     }
+
+    /// Resolves machine-scoped Secret references (such as
+    /// `daemon.program_tokens`, ADR 0049) with every configured provider,
+    /// always masked.
+    pub(crate) fn machine_secrets(&self, settings: &Resolved) -> Option<RunSecrets> {
+        let secrets = self.0.get()?;
+        Some(secrets.for_run_under(
+            settings,
+            settings.get::<Duration>(&TIMEOUT_SECRET),
+            Redaction::On,
+        ))
+    }
 }
 
 /// Whether `settings`' `tls.client_certificates` lists any certificate,

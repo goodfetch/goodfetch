@@ -23,6 +23,16 @@
       ]
     },
     {
+      "id": "adapter:llamaindex",
+      "kind": "adapter",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "adapter:mastra",
       "kind": "adapter",
       "area": 11,
@@ -16877,6 +16887,16 @@
       "kind": "story",
       "area": 11,
       "milestone": "M2 Client surfaces",
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "story:11-1138",
+      "kind": "story",
+      "area": 11,
+      "milestone": "M4 Everything else",
       "status": "active",
       "products": [
         "foxhound"

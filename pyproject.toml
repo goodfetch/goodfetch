@@ -58,6 +58,7 @@ dev = [
 langchain = [
   "goodfetch-collie-langchain",
   "goodfetch-foxhound-langchain",
+  "goodfetch-foxhound-llamaindex",
   "goodfetch-test-support[langchain]",
   "langchain>=1.5.2",
   "langchain-tests==1.2.0",
@@ -72,6 +73,7 @@ default-groups = ["dev", "langchain"]
 members = [
   "adapters/collie/langchain",
   "adapters/foxhound/langchain",
+  "adapters/foxhound/llamaindex",
   "conformance/mcp/python",
   "integrations/foxhound/airbyte",
   "sdks/python/collie",
@@ -90,6 +92,7 @@ goodfetch-collie-client = { workspace = true }
 goodfetch-collie-langchain = { workspace = true }
 goodfetch-foxhound = { workspace = true }
 goodfetch-foxhound-langchain = { workspace = true }
+goodfetch-foxhound-llamaindex = { workspace = true }
 goodfetch-mcp-conformance = { workspace = true }
 goodfetch-test-support = { workspace = true }
 source-goodfetch-foxhound = { workspace = true }

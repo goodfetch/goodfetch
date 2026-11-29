@@ -1,8 +1,11 @@
-"""Foxhound's LangChain and LangGraph framework adapter for Python."""
+"""`goodfetch-foxhound-langchain`: Foxhound tools and dataset loader for LangChain."""
 
-from __future__ import annotations
-
+from goodfetch_foxhound_langchain.loader import (
+    FoxhoundDatasetLoader,
+    FoxhoundLoaderClient,
+)
 from goodfetch_foxhound_langchain.tools import (
+    FoxhoundConnection,
     FoxhoundMcpProfile,
     FoxhoundTool,
     McpOperationClass,
@@ -10,6 +13,9 @@ from goodfetch_foxhound_langchain.tools import (
 )
 
 __all__ = [
+    "FoxhoundConnection",
+    "FoxhoundDatasetLoader",
+    "FoxhoundLoaderClient",
     "FoxhoundMcpProfile",
     "FoxhoundTool",
     "McpOperationClass",

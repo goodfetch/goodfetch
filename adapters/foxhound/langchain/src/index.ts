@@ -25,6 +25,11 @@ export type {
   FoxhoundToolOutput,
   McpOperationClass,
 };
+export {
+  FoxhoundDatasetLoader,
+  type FoxhoundDatasetLoaderOptions,
+  type FoxhoundLoaderClient,
+} from "./loader.ts";
 
 /** Options for `foxhoundTools`. */
 export interface FoxhoundToolsOptions {

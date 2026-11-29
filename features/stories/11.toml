@@ -2883,3 +2883,11 @@ journey = false
 not_journey = "reach"
 product = "foxhound"
 status = "active"
+
+[[story]]
+id = 1138
+title = "As an AI engineer, I want lazy Dataset loaders (`FoxhoundDatasetLoader` in TypeScript and Python LangChain, and `FoxhoundReader` in `goodfetch-foxhound-llamaindex`) with `runId`, `dataset`, `contentField`, `metadataFields`, `after`, and `follow`, reading through `openCrawlRun` with no writer lock and carrying `run_id`, `dataset`, `number`, `url`, `request_id`, and `committed_at` on every Document, so that I can load a crawl's Records into a retrieval program **(shape)** (ADRs 0070, 0095)."
+milestone = "M4 Everything else"
+journey = true
+product = "foxhound"
+status = "active"

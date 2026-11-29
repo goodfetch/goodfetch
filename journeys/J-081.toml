@@ -1,0 +1,45 @@
+#:schema ./journey.schema.json
+id = "J-081"
+title = "Load a crawl's Records into a retrieval program"
+goal = """
+An AI engineer loads committed Records from a Foxhound crawl's `catalog` \
+Dataset into a retrieval pipeline using `FoxhoundDatasetLoader` in \
+`@goodfetch/foxhound-langchain` (TypeScript) and `goodfetch-foxhound-langchain` \
+(Python) and `FoxhoundReader` in `goodfetch-foxhound-llamaindex` (Python). \
+Every loader MUST read through `openCrawlRun` without taking a writer lock, \
+yield Documents lazily (reading two Documents MUST NOT read the rest), carry \
+`run_id`, `dataset`, `number`, `url`, `request_id`, `committed_at`, and any \
+requested `metadataFields` in each Document's metadata, and with `follow: true` \
+yield Records committed while the crawl runs and end cleanly when the Run ends \
+(ADRs 0070 and 0095; spec #611, issue 1523)."""
+area = 11
+product = "foxhound"
+status = "active"
+covers = ["story:11-1138"]
+
+[proving_ground]
+seed = 81
+
+[surfaces]
+adapter-langchain = "M4"
+
+[[steps]]
+text = "Start a Foxhound crawl over the Proving ground's catalog pages, committing multiple Records into the `catalog` Dataset"
+
+[[steps]]
+text = "Consume two Documents lazily from `FoxhoundDatasetLoader` (TypeScript and Python) and `FoxhoundReader` (Python) with `follow = false` and verify that the underlying stream stops after two Documents without reading the rest"
+
+[[steps]]
+text = "Read the full `catalog` Dataset through each loader with `contentField` and `metadataFields` set, verifying every Document carries `run_id`, `dataset`, `number`, `url`, `request_id`, `committed_at`, and the requested metadata fields, matching the oracle"
+
+[[steps]]
+text = "Start a live crawl with `crawl.keep_alive`, open a concurrent reader with `follow = true` while the crawl is still live (proving no writer lock is taken), commit additional Records, finish the Run, and verify the reader yields the newly committed Records and ends with the Run"
+
+[[expect]]
+text = "Consuming two Documents from each loader reads only two Records from the stream and closes it cleanly"
+
+[[expect]]
+text = "Every loaded Document carries the requested `pageContent`/`text` and metadata (`run_id`, `dataset`, `number`, `url`, `request_id`, `committed_at`, plus requested `metadataFields`)"
+
+[[expect]]
+text = "With `follow = true`, each loader reads concurrently without a writer lock, yields Records committed while the Run is live, and terminates cleanly when the Run ends"

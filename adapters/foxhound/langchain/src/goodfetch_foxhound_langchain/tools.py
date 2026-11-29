@@ -172,7 +172,7 @@ class _SyncRunOpener(Protocol):
 
 @runtime_checkable
 class _AsyncRunOpener(Protocol):
-    def open_crawl_run(self, run_id: str) -> AsyncCrawlRunView: ...
+    async def open_crawl_run(self, run_id: str) -> AsyncCrawlRunView: ...
 
 
 def _call_records_sync(
@@ -205,7 +205,7 @@ async def _call_records_async(
     after = after_raw if isinstance(after_raw, int) else None
     records: list[Any] = []
     truncated = False
-    async with connection.open_crawl_run(run_id) as view:
+    async with await connection.open_crawl_run(run_id) as view:
         async for record in view.records(Dataset[Any](dataset_name), after=after):
             if len(records) >= _MAX_RECORDS_PER_CALL:
                 truncated = True

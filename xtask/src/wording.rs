@@ -31,7 +31,7 @@ use crate::check::Finding;
 use crate::tree;
 
 /// The one list of terms (ADR 0097).
-const LIST: &str = "wording.toml";
+pub(crate) const LIST: &str = "wording.toml";
 
 /// Folders of `docs/` that publish nothing: the decisions, the agents'
 /// configuration and the sections of `TESTING.md`.

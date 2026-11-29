@@ -13,7 +13,7 @@ use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 
 /// Where the registries are committed, relative to the root.
-const FOLDER: &str = "crates/goodfetch-engine/iana";
+pub(super) const FOLDER: &str = "crates/goodfetch-engine/iana";
 
 /// The folder `xtask codegen` writes the table in, relative to the root.
 pub(super) const OUTPUT_FOLDER: &str = "crates/goodfetch-engine/generated";

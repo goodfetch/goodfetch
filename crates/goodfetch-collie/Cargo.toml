@@ -115,6 +115,10 @@ windows-sys = { workspace = true, optional = true, features = ["Win32_Foundation
 # system's allocator, and macOS and Windows keep their `malloc`.
 mimalloc = { workspace = true, optional = true, features = ["override"] }
 
+[build-dependencies]
+# Parses `GOODFETCH_PROVING_GROUND_DIGESTS` during release builds (#141).
+serde_json.workspace = true
+
 [dev-dependencies]
 # The embedded Clean-up rules' digest and manifest, which a Run holds to by
 # default (tests/it/clean_up_rules.rs).

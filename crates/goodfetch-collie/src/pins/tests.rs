@@ -3,10 +3,14 @@
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
 
-use goodfetch_engine::browser_cache::{BuildPlatform, CHROME_FOR_TESTING, CHROME_HEADLESS_SHELL};
+use goodfetch_engine::browser_cache::{
+    BuildPlatform, CHROME_FOR_TESTING, CHROME_HEADLESS_SHELL, content_digest,
+};
+use goodfetch_engine::pinned_download::Digest;
 use goodfetch_protocol::browser_cache::ArtifactKind;
+use goodfetch_protocol::connection::ProductVersion;
 
-use super::pinned_artifacts;
+use super::{pinned_artifacts, proving_ground_pins_with_digest};
 
 /// Each platform Chrome for Testing builds for pins both its builds of the
 /// one release, the full browser and `chrome-headless-shell`, each with
@@ -64,4 +68,33 @@ fn each_platform_pins_the_full_build_and_the_headless_shell_of_one_release() {
             Some((goodfetch_page::CURSORY_NAME, None, true)),
         )
     );
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "synchronous unit test writes a temporary fixture file to verify content_digest"
+)]
+fn proving_ground_pins_uses_release_digest_when_pinned_and_stays_unpinned_otherwise() {
+    let version = ProductVersion::parse("1.2.3").expect("valid version");
+    let unpinned = proving_ground_pins_with_digest(&version, None);
+    assert_eq!(unpinned.binary.archive_digest, None);
+    assert_eq!(unpinned.binary.digest, Digest::of(&[]));
+
+    let sample_bytes = b"proving-ground-release-binary";
+    let raw_digest = Digest::of(sample_bytes);
+    let digest_text = raw_digest.to_string();
+    let pinned = proving_ground_pins_with_digest(&version, Some(&digest_text));
+    let placed_dir = tempfile::tempdir().expect("tempdir");
+    let file_name = if cfg!(windows) {
+        "goodfetch-proving-ground.exe"
+    } else {
+        "goodfetch-proving-ground"
+    };
+    std::fs::write(placed_dir.path().join(file_name), sample_bytes).expect("write placed binary");
+    let expected_tree_digest = content_digest(placed_dir.path()).expect("compute tree digest");
+
+    assert_eq!(pinned.binary.archive_digest, Some(raw_digest));
+    assert_eq!(pinned.binary.digest, expected_tree_digest);
+    assert_ne!(pinned.binary.digest, raw_digest);
 }

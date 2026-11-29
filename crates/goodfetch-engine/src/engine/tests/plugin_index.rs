@@ -21,8 +21,7 @@ use super::{attached_on, engine_with};
 use crate::signed_set::{SignedSetSigner, TrustRoot};
 
 const ISSUER: &str = "https://token.actions.githubusercontent.com";
-const WORKFLOW: &str =
-    "https://github.com/goodfetch/goodfetch/.github/workflows/plugin-index.yml@refs/heads/main";
+const WORKFLOW: &str = "https://github.com/goodfetch/goodfetch/.github/workflows/plugin-index-publish.yml@refs/heads/main";
 const KEY_ID: &str = "airgap-test-key-1";
 const SEED_TRUSTED: [u8; 32] = [0x31; 32];
 const SEED_ROGUE: [u8; 32] = [0x32; 32];

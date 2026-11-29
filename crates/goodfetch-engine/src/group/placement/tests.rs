@@ -397,3 +397,27 @@ fn placement_maps_pre_release_member_to_current_run_state_format_minor() {
         "format_version_unsupported"
     );
 }
+
+/// Preview `0.y` minors are isolated lines under `RUN_STATE.rule.compatibility`
+/// (ADR 0030): a `0.2.0` Group member refuses an older `0.1.0` run state with
+/// `OlderMajor` (`upgrade-files` guidance) rather than accepting it.
+///
+/// Covers: story:3-109, story:3-110
+#[test]
+fn placement_isolates_preview_minor_lines_via_run_state_rule() {
+    let mut preview_next = member("worker-b", 0, 10, 20);
+    preview_next.capabilities.product_version = ProductVersion::parse("0.2.0").unwrap();
+    let members = vec![preview_next];
+
+    let older_preview = PlacementRequest {
+        run_state_version: Some(ProductVersion::parse("0.1.0").unwrap()),
+        ..PlacementRequest::default()
+    };
+    let err = select_member(&members, &older_preview).unwrap_err();
+    assert_eq!(err.code(), "format_version_unsupported");
+    assert!(
+        err.message().contains("upgrade-files"),
+        "expected OlderMajor upgrade-files refusal, got: {}",
+        err.message()
+    );
+}

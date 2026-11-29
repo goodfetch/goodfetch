@@ -237,33 +237,44 @@ pub fn eligible_members(
     // 6. Product minor version check for resumed/handed-off runs (ADR 0030, 0055).
     // Pre-release `0.0.x` builds speak the current `run-state` format minor
     // (`RUN_STATE.version`, e.g. `0.1`), so map `0.0` to `RUN_STATE.version`
-    // while keeping released `>= 0.1` / `>= 1.0` minor checks exact.
-    let version_candidates: Vec<&MemberRecord> = if let Some(required) = &request.run_state_version
-    {
-        let required_mm = required.major_minor();
-        ready_candidates
-            .iter()
-            .copied()
-            .filter(|m| {
-                let mm = m.capabilities.product_version.major_minor();
-                let (major, minor) = if mm.major == 0 && mm.minor == 0 {
-                    (RUN_STATE.version.major, RUN_STATE.version.minor)
+    // and delegate to `RUN_STATE.rule.compatibility` so `0.y` preview lines
+    // match `checkpoint::read` exactly.
+    let (version_candidates, all_older_major): (Vec<&MemberRecord>, bool) =
+        if let Some(required) = &request.run_state_version {
+            let required_mm = required.major_minor();
+            let mut eligible = Vec::new();
+            let mut saw_non_older = false;
+            for &member in &ready_candidates {
+                let mm = member.capabilities.product_version.major_minor();
+                let effective = if mm.major == 0 && mm.minor == 0 {
+                    RUN_STATE.version
                 } else {
-                    (mm.major, mm.minor)
+                    mm
                 };
-                major == required_mm.major && minor >= required_mm.minor
-            })
-            .collect()
-    } else {
-        ready_candidates
-    };
+                match RUN_STATE.rule.compatibility(effective, required_mm) {
+                    Compatibility::Compatible => eligible.push(member),
+                    Compatibility::OlderMajor => {}
+                    Compatibility::NewerMinor | Compatibility::NewerMajor => {
+                        saw_non_older = true;
+                    }
+                }
+            }
+            (eligible, !saw_non_older)
+        } else {
+            (ready_candidates, false)
+        };
     if version_candidates.is_empty()
         && let Some(required) = &request.run_state_version
     {
+        let incompatibility = if all_older_major {
+            Compatibility::OlderMajor
+        } else {
+            Compatibility::NewerMinor
+        };
         return Err(format_refusal(
             &RUN_STATE,
             &required.to_string(),
-            Compatibility::NewerMinor,
+            incompatibility,
         ));
     }
 

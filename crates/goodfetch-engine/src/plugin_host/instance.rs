@@ -1622,6 +1622,10 @@ impl Running {
     }
 
     #[cfg(windows)]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Windows broker attestation path override and small local sidecar read once before launching a confined Windows process"
+    )]
     fn resolve_windows_broker_attestation(
         &self,
         launcher: &std::path::Path,
@@ -1636,10 +1640,6 @@ impl Running {
                 sidecar.push(".attestation.json");
                 PathBuf::from(sidecar)
             });
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "small local release attestation sidecar read once before launching a confined Windows process"
-        )]
         let raw = std::fs::read_to_string(&candidate).ok()?;
         serde_json::from_str(&raw).ok()
     }

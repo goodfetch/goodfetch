@@ -8,12 +8,9 @@
     clippy::doc_markdown,
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
-#![cfg_attr(
-    target_os = "linux",
-    expect(
-        clippy::disallowed_methods,
-        reason = "container test helper spawns podman/docker and polls loopback TCP on the real clock"
-    )
+#![expect(
+    clippy::disallowed_methods,
+    reason = "integration tests use paused Clock (ADR 0059), and Linux container helpers spawn podman/docker and poll loopback TCP on the real clock"
 )]
 #![expect(
     clippy::disallowed_types,

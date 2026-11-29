@@ -418,7 +418,11 @@ fn cli() {
                 ("worker-b", &worker_b, "j023-more-worker-b"),
             ] {
                 let mut client = open_daemon(env);
-                let reply = client.call(1, "run.start", &json!({ "run_id": run_id }));
+                let reply = client.call(
+                    1,
+                    "run.start",
+                    &json!({ "run_id": run_id, "group_member": label }),
+                );
                 refusals.push((label, reply));
             }
             let mut attached =

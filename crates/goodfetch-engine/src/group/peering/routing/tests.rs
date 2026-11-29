@@ -47,6 +47,13 @@ use crate::tasks::{BlockingPolicy, TaskOwner};
 use crate::trace;
 use crate::transport::listen_peer;
 
+#[derive(Clone)]
+enum StartReply {
+    Default,
+    Result(Value),
+    Error(Value),
+}
+
 /// Local dispatcher used in loopback routing tests: captures every dispatched
 /// call (including raw params & parsed W3C `_meta` traceparent) and returns a
 /// deterministic JSON-RPC reply bearing the caller's `RequestId`.
@@ -54,14 +61,28 @@ struct RecordingDispatcher {
     member: String,
     calls: AtomicUsize,
     seen_traceparents: Mutex<Vec<Option<String>>>,
+    start_reply: StartReply,
 }
 
 impl RecordingDispatcher {
     fn new(member: &str) -> Arc<Self> {
+        Self::with_start_reply(member, StartReply::Default)
+    }
+
+    fn with_start_result(member: &str, result: Value) -> Arc<Self> {
+        Self::with_start_reply(member, StartReply::Result(result))
+    }
+
+    fn with_start_error(member: &str, error: Value) -> Arc<Self> {
+        Self::with_start_reply(member, StartReply::Error(error))
+    }
+
+    fn with_start_reply(member: &str, start_reply: StartReply) -> Arc<Self> {
         Arc::new(Self {
             member: member.to_owned(),
             calls: AtomicUsize::new(0),
             seen_traceparents: Mutex::new(Vec::new()),
+            start_reply,
         })
     }
 
@@ -100,16 +121,29 @@ impl LocalDispatcher for RecordingDispatcher {
         }
         self.seen_traceparents.lock().push(traceparent);
         let member = self.member.clone();
+        let start_reply = self.start_reply.clone();
         Box::pin(async move {
-            let mut out = serde_json::to_vec(&json!({
-                "jsonrpc": "2.0",
-                "id": call.id,
-                "result": {
-                    "served_by": member,
-                    "method": call.method,
-                }
-            }))
-            .unwrap();
+            let payload = match (call.method.as_str(), start_reply) {
+                ("run.start", StartReply::Result(result)) => json!({
+                    "jsonrpc": "2.0",
+                    "id": call.id,
+                    "result": result,
+                }),
+                ("run.start", StartReply::Error(error)) => json!({
+                    "jsonrpc": "2.0",
+                    "id": call.id,
+                    "error": error,
+                }),
+                _ => json!({
+                    "jsonrpc": "2.0",
+                    "id": call.id,
+                    "result": {
+                        "served_by": member,
+                        "method": call.method,
+                    }
+                }),
+            };
+            let mut out = serde_json::to_vec(&payload).unwrap();
             out.push(b'\n');
             out
         })
@@ -709,33 +743,17 @@ fn events_and_live_view_redirect_when_advertised_and_forward_otherwise() {
     });
 }
 
-/// A Run owned directly by the Lead Daemon (`RunOwner::Daemon(_)`) resolves to
-/// Lead's own route on `lookup_run_owner`, and forwarding a newly placed
-/// `run.start` caches that route so an immediate follow-up call forwards to
-/// the placed owner before any async Run index report arrives.
+/// A Run recorded in Lead's Run index with `RunOwner::Daemon(_)` resolves to
+/// Lead's own route on `lookup_run_owner`.
 ///
 /// Covers: story:3-109, story:3-110
 #[test]
-fn lead_lookup_routes_lead_owned_daemon_run_and_caches_placed_start() {
+fn lead_lookup_routes_lead_owned_daemon_run() {
     goodfetch_test_support::runtime().block_on(async {
         let clock = clock_at(now());
         let (lead, lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
-
-        let disp_b = RecordingDispatcher::new("member-b");
         let member_a = spawn_member(&lead, "member-a", clock, PeerServices::default()).await;
-        let member_b = spawn_member(
-            &lead,
-            "member-b",
-            clock,
-            PeerServices {
-                local_dispatcher: Some(Arc::clone(&disp_b) as Arc<dyn LocalDispatcher>),
-                ..PeerServices::default()
-            },
-        )
-        .await;
 
-        // 1. A Run recorded in Lead's Run index with `RunOwner::Daemon(_)`
-        //    (how Lead's own local Runs are indexed) resolves to Lead.
         let lead_run = RunId::parse("run-on-lead").unwrap();
         let mut lead_row = index_row(lead_run.as_str(), "lead");
         lead_row.owner = Some(RunOwner::Daemon(DaemonEndpoint::Tcp(
@@ -751,17 +769,81 @@ fn lead_lookup_routes_lead_owned_daemon_run_and_caches_placed_start() {
         assert_eq!(
             looked_up.as_ref().map(|r| r.member.as_str()),
             Some("lead"),
-            "worker lookup of a Run owned by Lead's local Daemon must route to `lead`"
+            "lookup of a Run owned by Lead's local Daemon must route to `lead`"
         );
 
-        // 2. Forwarding a newly placed `run.start` to `member-b` caches its
-        //    route so an immediate follow-up call forwards to `member-b` even
-        //    before `member-b` has reported the Run to Lead's Run index.
-        let placed_run = RunId::parse("run-placed-b").unwrap();
+        drop(member_a);
+        lead_owner.stop().await;
+    });
+}
+
+/// Once Lead marks a `RunOwner::Daemon(_)` Run as moved, `lookup_run_owner`
+/// stops routing it to Lead.
+///
+/// Covers: story:3-109, story:3-110
+#[test]
+fn lead_lookup_returns_none_for_moved_lead_daemon_run() {
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = clock_at(now());
+        let (lead, lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
+        let member_a = spawn_member(&lead, "member-a", clock, PeerServices::default()).await;
+
+        let lead_run = RunId::parse("run-on-lead-moved").unwrap();
+        let mut lead_row = index_row(lead_run.as_str(), "lead");
+        lead_row.owner = Some(RunOwner::Daemon(DaemonEndpoint::Tcp(
+            "127.0.0.1:7600".parse().unwrap(),
+        )));
+        lead_index.write(lead_row).await.unwrap();
+        lead.peering
+            .mark_run_moved(&lead_run, Some("member-b".to_owned()));
+
+        let looked_up = member_a
+            .peering
+            .lookup_run_owner(&lead_run, true)
+            .await
+            .unwrap();
+        assert!(
+            looked_up.is_none(),
+            "moved Lead Daemon Run must not resolve back to `lead`"
+        );
+
+        drop(member_a);
+        lead_owner.stop().await;
+    });
+}
+
+/// Forwarding a newly placed `run.start` with `run_id: None` extracts the
+/// engine-generated `result.run_id` and caches its route so an immediate
+/// follow-up call forwards to the placed owner before any Run index report.
+///
+/// Covers: story:3-109, story:3-110
+#[test]
+fn placed_run_start_caches_engine_generated_run_id_route() {
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = clock_at(now());
+        let (lead, _lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
+
+        let generated_run = RunId::parse("run-generated-b").unwrap();
+        let disp_b = RecordingDispatcher::with_start_result(
+            "member-b",
+            json!({ "run_id": generated_run.as_str(), "served_by": "member-b" }),
+        );
+        let member_a = spawn_member(&lead, "member-a", clock, PeerServices::default()).await;
+        let member_b = spawn_member(
+            &lead,
+            "member-b",
+            clock,
+            PeerServices {
+                local_dispatcher: Some(Arc::clone(&disp_b) as Arc<dyn LocalDispatcher>),
+                ..PeerServices::default()
+            },
+        )
+        .await;
+
         let start_call = ForwardedCall {
             id: RequestId::Number(1),
             method: "run.start".to_owned(),
-            params_raw: Some(json!({ "run_id": placed_run.as_str() }).to_string()),
+            params_raw: Some(json!({}).to_string()),
             surface: Surface::Cli,
             form: Form::Catalog,
             behind_gateway: false,
@@ -774,25 +856,94 @@ fn lead_lookup_routes_lead_owned_daemon_run_and_caches_placed_start() {
         };
         let started = member_a
             .peering
-            .route_unary_call(start_call, Some(placed_run.clone()), Some(placement))
+            .route_unary_call(start_call, None, Some(placement))
             .await
             .unwrap();
         assert!(matches!(started, RoutedCall::Forwarded(_)));
 
         let follow_up = sample_progress_call(
-            &placed_run,
+            &generated_run,
             "00-11111111111111111111111111111111-2222222222222222-01",
         );
         let routed = member_a
             .peering
-            .route_unary_call(follow_up, Some(placed_run.clone()), None)
+            .route_unary_call(follow_up, Some(generated_run.clone()), None)
             .await
             .unwrap();
         assert!(
             matches!(routed, RoutedCall::Forwarded(_)),
-            "follow-up call immediately after placed run.start must forward to placed owner"
+            "follow-up call after placed run.start must forward to placed owner"
         );
-        assert_eq!(disp_b.calls.load(Ordering::Relaxed), 2);
+        assert_eq!(disp_b.count(), 2);
+
+        drop(member_b);
+        drop(member_a);
+        lead_owner.stop().await;
+    });
+}
+
+/// Forwarding a placed `run.start` that answers with a JSON-RPC `error` does
+/// not cache a route for the requested Run ID.
+///
+/// Covers: story:3-109, story:3-110
+#[test]
+fn placed_run_start_error_reply_does_not_cache_route() {
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = clock_at(now());
+        let (lead, _lead_index, lead_owner, _lead_index_env) = lead_with_index(clock).await;
+
+        let disp_b = RecordingDispatcher::with_start_error(
+            "member-b",
+            json!({ "code": -32000, "message": "limit reached" }),
+        );
+        let member_a = spawn_member(&lead, "member-a", clock, PeerServices::default()).await;
+        let member_b = spawn_member(
+            &lead,
+            "member-b",
+            clock,
+            PeerServices {
+                local_dispatcher: Some(Arc::clone(&disp_b) as Arc<dyn LocalDispatcher>),
+                ..PeerServices::default()
+            },
+        )
+        .await;
+
+        let rejected_run = RunId::parse("run-rejected-b").unwrap();
+        let start_call = ForwardedCall {
+            id: RequestId::Number(1),
+            method: "run.start".to_owned(),
+            params_raw: Some(json!({ "run_id": rejected_run.as_str() }).to_string()),
+            surface: Surface::Cli,
+            form: Form::Catalog,
+            behind_gateway: false,
+            answers_as_a_person: false,
+        };
+        let placement = PlacementRequest {
+            receiving_member: "member-a".to_owned(),
+            group_member: Some("member-b".to_owned()),
+            ..PlacementRequest::default()
+        };
+        let started = member_a
+            .peering
+            .route_unary_call(start_call, Some(rejected_run.clone()), Some(placement))
+            .await
+            .unwrap();
+        assert!(matches!(started, RoutedCall::Forwarded(_)));
+
+        let follow_up = sample_progress_call(
+            &rejected_run,
+            "00-11111111111111111111111111111111-2222222222222222-01",
+        );
+        let routed = member_a
+            .peering
+            .route_unary_call(follow_up, Some(rejected_run.clone()), None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(routed, RoutedCall::Local),
+            "errored placed run.start must not cache a route for the rejected Run ID"
+        );
+        assert_eq!(disp_b.count(), 1);
 
         drop(member_b);
         drop(member_a);

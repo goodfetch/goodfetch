@@ -684,12 +684,12 @@ mod tests {
         assert_eq!(plain_80.authority, "127.0.0.1:80");
         assert_eq!(plain_80.ca_file, None);
 
-        let plain_v6 = ExposedDaemon::parse_advertise_url("HTTP://[::1]:7878", None)
+        let ipv6_loopback = ExposedDaemon::parse_advertise_url("HTTP://[::1]:7878", None)
             .expect("loopback IPv6 HTTP accepted");
-        assert!(!plain_v6.tls);
-        assert_eq!(plain_v6.host, "::1");
-        assert_eq!(plain_v6.port, 7878);
-        assert_eq!(plain_v6.authority, "[::1]:7878");
+        assert!(!ipv6_loopback.tls);
+        assert_eq!(ipv6_loopback.host, "::1");
+        assert_eq!(ipv6_loopback.port, 7878);
+        assert_eq!(ipv6_loopback.authority, "[::1]:7878");
 
         let plain_localhost = ExposedDaemon::parse_advertise_url("WS://LOCALHOST:80", None)
             .expect("uppercase WS localhost:80 accepted");

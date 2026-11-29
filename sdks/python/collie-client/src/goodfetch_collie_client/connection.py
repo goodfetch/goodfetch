@@ -763,12 +763,18 @@ class ClientConnection:
                     )
 
             result: object = None
+            stream_error: Exception | None = None
             async with anyio.create_task_group() as group:
                 group.start_soon(grant_initial)
-                result = await channel.stream(
-                    method, params, notified, sent=on_redir_sent
-                )
+                try:
+                    result = await channel.stream(
+                        method, params, notified, sent=on_redir_sent
+                    )
+                except Exception as error:
+                    stream_error = error
                 group.cancel_scope.cancel()
+            if stream_error is not None:
+                raise stream_error
             return result
         finally:
             if orig_id is not None:

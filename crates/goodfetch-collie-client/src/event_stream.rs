@@ -644,8 +644,13 @@ impl Flow {
                 && let Some(redirector) = self.sender.redirector()
                 && let Some((method, params)) = self.redirect.take()
             {
-                self.redirecting =
-                    Some(redirector.spawn_stream_redirect(advertise_url, method, params, error));
+                self.redirecting = Some(redirector.spawn_stream_redirect(
+                    advertise_url,
+                    method,
+                    params,
+                    CREDITS as usize + 1,
+                    error,
+                ));
                 return Poll::Ready(EndOrRedirect::Redirected);
             }
             self.ended = true;

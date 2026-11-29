@@ -186,14 +186,14 @@ fn daemon_group_stream_follows_run_moved_once_and_raises_on_second() {
 
         let run = connection.start().await.expect("start succeeds");
 
-        let mut keys = run.key_value_store().keys();
+        let mut keys = run.key_value_store().keys(None);
         let mut read = Vec::new();
         while let Some(item) = keys.next().await {
             read.push(item.expect("redirected stream item succeeds"));
         }
         assert_eq!(read, vec!["alpha", "beta"]);
 
-        let mut second = run.key_value_store().keys();
+        let mut second = run.key_value_store().keys(None);
         let moved = second
             .next()
             .await

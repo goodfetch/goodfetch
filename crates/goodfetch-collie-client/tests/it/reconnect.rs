@@ -23,7 +23,6 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::io::{self, BufReader};
 use std::pin::Pin;
-use std::process::Stdio;
 use std::time::Duration;
 
 use goodfetch_collie_client::transport::{Dial, Endpoint, ExposedDaemon, Link, Network};
@@ -31,12 +30,9 @@ use goodfetch_collie_client::{
     ClientConnection, ConnectTimeout, ConnectionRuntime, Error, ErrorCode, ListenerQueue, events,
 };
 use goodfetch_conformance::{ClientCaseRun, RustMode};
-use goodfetch_protocol::catalog::{PROTOCOL_VERSION, Product};
+use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::{DeadlineExceededDetails, HelloParams, WaitedFor};
-use goodfetch_test_support::{
-    Ending, Script, TestEnv, Tool, case_logs, engine_script, play_relinking, reported_address,
-    tools,
-};
+use goodfetch_test_support::{Ending, Script, TestEnv, case_logs, engine_script, play_relinking};
 use serde_json::{Value, json};
 use tokio::io::{
     AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, DuplexStream, Lines, ReadHalf,

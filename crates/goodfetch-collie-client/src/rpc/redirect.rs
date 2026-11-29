@@ -14,11 +14,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::task::TaskTracker;
 
-use crate::call::cancellable;
 use crate::call_bounds::CallBounds;
 use crate::error::Error;
 use crate::handler::Streams;
-use crate::published::CREDITS;
 use crate::transport::{self, Endpoint, ExposedDaemon, Network};
 
 use super::{CallId, Deadline, Heard, Outgoing, OutgoingParams, Sender, start};
@@ -246,11 +244,11 @@ impl Redirector {
         method: Arc<str>,
         params: OutgoingParams,
         timeout: Option<Deadline>,
+        engine_cancels: bool,
         original: Error,
     ) -> Result<Value, Error> {
         let guard = self.open_channel(advertise_url, timeout, original).await?;
         let sender = guard.sender();
-        let engine_cancels = cancellable(&method);
         let (reply_tx, reply_rx) = oneshot::channel();
         // Declared after `guard` so dropping the future mid-redirect sends
         // `$/cancel` first and closes the temporary connection second.
@@ -281,10 +279,11 @@ impl Redirector {
         advertise_url: &str,
         method: Arc<str>,
         params: Arc<Value>,
+        queue_capacity: usize,
         original: Error,
     ) -> Result<RedirectedStream, Error> {
         let guard = self.open_channel(advertise_url, None, original).await?;
-        let (notified, heard) = mpsc::channel(CREDITS as usize + 1);
+        let (notified, heard) = mpsc::channel(queue_capacity);
         let (reply_tx, reply_rx) = oneshot::channel();
         guard.sender().call(Outgoing {
             method,
@@ -309,6 +308,7 @@ impl Redirector {
         advertise_url: String,
         method: Arc<str>,
         params: Arc<Value>,
+        queue_capacity: usize,
         original: Error,
     ) -> oneshot::Receiver<Result<RedirectedStream, Error>> {
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -319,7 +319,7 @@ impl Redirector {
                 tokio::select! {
                     biased;
                     () = ready_tx.closed() => {}
-                    opened = redirector.open_stream(&advertise_url, method, params, original) => {
+                    opened = redirector.open_stream(&advertise_url, method, params, queue_capacity, original) => {
                         if let Err(Ok(stream)) = ready_tx.send(opened) {
                             stream.sender.close();
                         }

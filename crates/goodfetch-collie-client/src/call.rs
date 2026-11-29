@@ -419,6 +419,7 @@ impl<P: Serialize> Request<P> {
                         method,
                         OutgoingParams::Shared(shared),
                         timeout,
+                        engine_cancels,
                         error,
                     )
                     .await?
@@ -435,7 +436,7 @@ impl<P: Serialize> Request<P> {
 /// Whether the catalog says a Client may cancel a call of `method` in
 /// flight; the engine ignores `$/cancel` for any other call, including one
 /// of a method the catalog does not know.
-pub(crate) fn cancellable(method: &str) -> bool {
+fn cancellable(method: &str) -> bool {
     entries::operations_of(Product::Foxhound)
         .any(|operation| operation.name == method && operation.cancellable)
 }

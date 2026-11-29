@@ -3997,6 +3997,26 @@
       ]
     },
     {
+      "id": "error:sink_handler_failed",
+      "kind": "error",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:sink_unavailable",
+      "kind": "error",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:site_preferences_refused",
       "kind": "error",
       "area": 6,
@@ -7336,6 +7356,16 @@
       "status": "active",
       "products": [
         "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "plugin-kind:sink",
+      "kind": "plugin-kind",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
         "foxhound"
       ]
     },
@@ -12666,6 +12696,16 @@
     },
     {
       "id": "setting:fetch.backend",
+      "kind": "setting",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:fetch.backend_capabilities",
       "kind": "setting",
       "area": 7,
       "milestone": null,

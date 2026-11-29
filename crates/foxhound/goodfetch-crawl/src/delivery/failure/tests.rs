@@ -10,7 +10,7 @@ use goodfetch_frontier::Url;
 use goodfetch_protocol::connection::DEADLINE_EXCEEDED;
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::crawl::HANDLER_FAILED;
-use goodfetch_protocol::foxhound::fetch::FETCH_HANDLER_FAILED;
+use goodfetch_protocol::foxhound::fetch::{FETCH_BACKEND_UNAVAILABLE, FETCH_HANDLER_FAILED};
 use goodfetch_protocol::page::proxy::{PROXY_AUTH_FAILED, PROXY_UNAVAILABLE};
 use goodfetch_protocol::page::{BLOCKED, NAVIGATION_FAILED};
 use goodfetch_protocol::usage::LIMIT_REACHED;
@@ -136,6 +136,12 @@ fn the_time_a_site_asked_for_is_read_as_the_error_enters() {
     Why::Handler,
     FETCH_HANDLER_FAILED.name,
     false,
+)]
+#[case::backend_unavailable(
+    CallError::new(&FETCH_BACKEND_UNAVAILABLE, "backend dropped".to_owned(), &json!({})),
+    Why::Other,
+    FETCH_BACKEND_UNAVAILABLE.name,
+    true,
 )]
 #[case::navigation_timeout(
     CallError::new(

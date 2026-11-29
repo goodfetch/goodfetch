@@ -20,12 +20,23 @@ import { extractTraceContext, type TraceContextRunner } from "./trace-context.ts
 /** The `hello.handlers` map declaring registered SDK handler names by kind. */
 export function declaredHandlers(
   extractors: Readonly<Record<string, ExtractHandler>> | undefined,
+  extraHandlers?: Readonly<Record<string, readonly string[]>>,
 ): Readonly<Record<string, string[]>> | undefined {
-  if (extractors === undefined) {
-    return undefined;
+  const result: Record<string, string[]> = {};
+  if (extractors !== undefined) {
+    const names = Object.keys(extractors);
+    if (names.length > 0) {
+      result["extract"] = names;
+    }
   }
-  const names = Object.keys(extractors);
-  return names.length === 0 ? undefined : { extract: names };
+  if (extraHandlers !== undefined) {
+    for (const [kind, names] of Object.entries(extraHandlers)) {
+      if (names.length > 0) {
+        result[kind] = [...names];
+      }
+    }
+  }
+  return Object.keys(result).length === 0 ? undefined : result;
 }
 
 /** An Extractor handler that may also accept `{ signal }` for cancellation. */

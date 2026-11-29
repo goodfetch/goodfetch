@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use goodfetch_engine::mask::Masks;
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
+use goodfetch_engine::plugin_kinds::run_plugins::RunPlugins;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::{RunState, run_row};
 use goodfetch_engine::runs::{RunKeys, RunParts, Runs};
@@ -48,6 +49,7 @@ use crate::contract::{Failure, FailureKind, GuaranteeClass, RunCopy};
 use crate::dead_letters;
 use crate::driver::{Driver, RetryOutcome, Status};
 use crate::guarantee;
+use crate::plugin_sink::SinkAccounts;
 use crate::report::{self, SinkExplainPart, SinkReportPart, SinkStateRow};
 use crate::schedule::{SinkNotification, SinkNotificationEvent};
 use crate::sync::{AsyncMutex, Mutex};
@@ -59,7 +61,7 @@ mod deliver;
 mod notify;
 mod ops;
 
-use built_in::{BuiltInSink, Destination};
+use built_in::{BuiltInSink, Destination, OpenError};
 
 /// Host engine facilities that Sink delivery reaches when running inside a
 /// Daemon: the Daemon's task owner for outliving backlog delivery (ADR 0026)
@@ -105,6 +107,7 @@ impl Sinks {
         settings: &Resolved,
         declarations: &[DatasetDeclaration],
         own_sinks: &BTreeSet<String>,
+        registered_sinks: &BTreeSet<String>,
     ) -> Result<(), CallError> {
         let layer = layer(settings);
         let declared_names: BTreeSet<&str> = declarations.iter().map(|d| d.name.as_str()).collect();
@@ -120,8 +123,10 @@ impl Sinks {
                 // inactive and delivers nothing (ADR 0103).
                 return Ok(());
             }
+            check::registered_sink_without_type(&name, &sink, layer, registered_sinks)?;
             deliverable(&name, &sink, layer)?;
             check::webhook(&name, &sink, layer)?;
+            check::bridge_image(&name, &sink, layer)?;
             check::keyed(&name, &sink, layer, declarations)
         })
     }
@@ -162,13 +167,18 @@ impl Sinks {
         let notification_channels = Arc::new(configured_channels(settings));
         let notification_rate_limit = Arc::new(NotificationRateLimit::new(run.identity.clock()));
         let stop_requested = Arc::new(watch::Sender::new(None));
+        let accounts = SinkAccounts {
+            identity: run.identity.clone(),
+            charging: run.charging.clone(),
+            trace: run.trace.clone(),
+        };
         let sinks = entries(settings)
-            .map(|(name, mut settings)| {
+            .map(|(name, mut sink_settings)| {
                 let mut inactive_undeclared = Vec::new();
                 if let Some(declared) = declared_datasets
                     && !own_sinks.contains(&name)
                 {
-                    let (matched, undeclared): (Vec<String>, Vec<String>) = settings
+                    let (matched, undeclared): (Vec<String>, Vec<String>) = sink_settings
                         .datasets
                         .iter()
                         .cloned()
@@ -176,12 +186,13 @@ impl Sinks {
                     if matched.is_empty() {
                         inactive_undeclared = undeclared;
                     } else {
-                        settings.datasets = matched;
+                        sink_settings.datasets = matched;
                     }
                 }
                 Arc::new(Sink {
                     name: name.clone(),
-                    settings,
+                    settings: sink_settings,
+                    resolved_settings: settings.clone(),
                     layer,
                     minimum,
                     write_timeout,
@@ -192,6 +203,8 @@ impl Sinks {
                     identity: run.identity.clone(),
                     state: run.state.clone(),
                     keys: run.keys.clone(),
+                    plugins: Arc::clone(&run.plugins),
+                    accounts: accounts.clone(),
                     runs: runs.clone(),
                     driver: OnceCell::new(),
                     delivering: AsyncMutex::new(()),
@@ -292,46 +305,51 @@ impl Delivery {
         Ok(())
     }
 
+    async fn record_inactive(sink: &Sink) {
+        let _ = sink
+            .persist_state(
+                SinkStateRow {
+                    sink: sink.name.clone(),
+                    guarantee_class: GuaranteeClass::AtLeastOnce,
+                    status: SinkStatus::Inactive,
+                    paused_reason: None,
+                    outside_dedup_window: 0,
+                    undeclared_datasets: sink.inactive_undeclared.clone(),
+                },
+                Vec::new(),
+                Vec::new(),
+                BTreeMap::new(),
+                false,
+            )
+            .await;
+        sink.stopped.send_replace(true);
+    }
+
     async fn probe_and_record(&self, sink: &Sink) -> Result<(), CallError> {
         if !sink.inactive_undeclared.is_empty() {
-            let _ = sink
-                .persist_state(
-                    SinkStateRow {
-                        sink: sink.name.clone(),
-                        guarantee_class: GuaranteeClass::AtLeastOnce,
-                        status: SinkStatus::Inactive,
-                        paused_reason: None,
-                        outside_dedup_window: 0,
-                        undeclared_datasets: sink.inactive_undeclared.clone(),
-                    },
-                    Vec::new(),
-                    Vec::new(),
-                    BTreeMap::new(),
-                    false,
-                )
-                .await;
-            sink.stopped.send_replace(true);
+            Self::record_inactive(sink).await;
             return Ok(());
         }
-        let probed = sink.probe().await;
-        let probe_notification = match &probed {
-            Ok(_) => None,
-            Err(error) => {
-                tracing::warn!(sink = %sink.name, cause = %error.cause, "a Sink's probe at the Run's start failed");
-                Some(SinkNotification {
-                    sink: sink.name.clone(),
-                    run_id: sink.identity.id().as_str().to_owned(),
-                    event: if error.is_auth {
-                        SinkNotificationEvent::AuthExpired
-                    } else {
-                        SinkNotificationEvent::Failed
-                    },
-                    reason: error.cause.clone(),
-                    occurred_at: sink.identity.clock().wall(),
-                })
-            }
+        let probed = match sink.probe().await {
+            Ok(class) => Ok(class),
+            Err(ProbeError::Refused(error)) => return Err(error),
+            Err(ProbeError::Failed { cause, is_auth }) => Err((cause, is_auth)),
         };
-        let probed_cause = probed.as_ref().copied().map_err(|err| err.cause.clone());
+        let probe_notification = probed.as_ref().err().map(|(cause, is_auth)| {
+            tracing::warn!(sink = %sink.name, %cause, "a Sink's probe at the Run's start failed");
+            SinkNotification {
+                sink: sink.name.clone(),
+                run_id: sink.identity.id().as_str().to_owned(),
+                event: if *is_auth {
+                    SinkNotificationEvent::AuthExpired
+                } else {
+                    SinkNotificationEvent::Failed
+                },
+                reason: cause.clone(),
+                occurred_at: sink.identity.clock().wall(),
+            }
+        });
+        let probed_cause = probed.as_ref().copied().map_err(|(cause, _)| cause.clone());
         if let Err(error) = guarantee::require(self.minimum, &sink.name, probed_cause) {
             if let Some(note) = probe_notification {
                 let (persisted, run_tags) = sink
@@ -367,7 +385,7 @@ impl Delivery {
                 },
                 None,
             ),
-            Err(error) => (
+            Err((cause, _)) => (
                 SinkStateRow {
                     sink: sink.name.clone(),
                     guarantee_class: GuaranteeClass::AtLeastOnce,
@@ -376,7 +394,7 @@ impl Delivery {
                     outside_dedup_window: 0,
                     undeclared_datasets: Vec::new(),
                 },
-                Some(error.cause.clone()),
+                Some(cause.clone()),
             ),
         };
         let notifications: Vec<SinkNotification> = probe_notification.into_iter().collect();
@@ -455,6 +473,7 @@ pub fn contribution() -> Contribution {
 struct Sink {
     name: String,
     settings: SinkSettings,
+    resolved_settings: Resolved,
     layer: SettingsLayer,
     minimum: Option<GuaranteeClass>,
     write_timeout: Duration,
@@ -465,12 +484,14 @@ struct Sink {
     identity: RunIdentity,
     state: RunState,
     keys: RunKeys,
+    plugins: Arc<RunPlugins>,
+    accounts: SinkAccounts,
     /// The engine's Runs registry, used once per Sink to retry dead
     /// letters left by earlier ended Runs (ADR 0026).
     runs: Runs,
     /// Its delivery driver, once its destination opened; why it did not
     /// otherwise.
-    driver: OnceCell<Result<Arc<Mutex<Driver<BuiltInSink>>>, String>>,
+    driver: OnceCell<Result<Arc<Mutex<Driver<BuiltInSink>>>, OpenError>>,
     /// Serializes delivery passes (including persisting dead letters into
     /// `state`) so `Delivery::finish` never overtakes an in-flight pass
     /// before `RunEnd::end` closes the run-state writer.
@@ -499,12 +520,14 @@ struct Sink {
     notifier: notify::Notifier,
 }
 
-/// Outcome of a failed Sink probe, preserving whether the failure was an auth
-/// expiry/refusal so `Delivery::start` emits `sink_auth_expired` (ADR 0026).
+/// Outcome of a failed Sink probe, distinguishing policy/permission refusals
+/// (which stop Run start with their typed Error code) from destination probe
+/// failures, and preserving whether a probe failure was an auth expiry so
+/// `Delivery::start` emits `sink_auth_expired` (ADRs 0026 and 0033).
 #[derive(Clone, Debug)]
-struct ProbeError {
-    cause: String,
-    is_auth: bool,
+enum ProbeError {
+    Refused(CallError),
+    Failed { cause: String, is_auth: bool },
 }
 
 /// What a Sink's delivery does after an attempt.
@@ -535,17 +558,20 @@ impl Sink {
     }
 
     /// Probes its destination, opening it first: the class it proves, or
-    /// why it proved none (preserving `FailureKind::Auth`).
+    /// why it proved none (preserving `FailureKind::Auth` and policy refusals).
     async fn probe(&self) -> Result<GuaranteeClass, ProbeError> {
-        let driver = self.driver().await.map_err(|cause| ProbeError {
-            cause,
-            is_auth: false,
+        let driver = self.driver().await.map_err(|error| match error {
+            OpenError::Refused(call_error) => ProbeError::Refused(call_error),
+            OpenError::Failed(cause) => ProbeError::Failed {
+                cause,
+                is_auth: false,
+            },
         })?;
         self.identity
             .owner()
             .blocking(move || driver.lock().probe())
             .await
-            .map_err(|failure| ProbeError {
+            .map_err(|failure| ProbeError::Failed {
                 is_auth: failure.kind() == FailureKind::Auth,
                 cause: probe_failed(&failure),
             })
@@ -554,7 +580,7 @@ impl Sink {
     /// Checks destination reachability without wiping healthy unflushed
     /// buffers, for periodic Continuous-crawl reprobes (ADR 0139).
     async fn reprobe_destination(&self) -> Result<GuaranteeClass, String> {
-        let driver = self.driver().await?;
+        let driver = self.driver().await.map_err(|error| error.to_string())?;
         self.identity
             .owner()
             .blocking(move || driver.lock().reprobe())
@@ -625,7 +651,8 @@ impl Sink {
             let turn = self.delivering.lock().await;
             let driver = match self.driver().await {
                 Ok(driver) => driver,
-                Err(cause) => {
+                Err(error) => {
+                    let cause = error.to_string();
                     tracing::warn!(sink = %self.name, %cause, "a Sink's destination did not open: it delivers nothing");
                     let open_note = SinkNotification {
                         sink: self.name.clone(),
@@ -920,7 +947,7 @@ impl Sink {
 
     /// Its delivery driver, opened by the first probe or delivery to reach
     /// it.
-    async fn driver(&self) -> Result<Arc<Mutex<Driver<BuiltInSink>>>, String> {
+    async fn driver(&self) -> Result<Arc<Mutex<Driver<BuiltInSink>>>, OpenError> {
         self.driver
             .get_or_init(|| async {
                 let run = RunCopy {
@@ -936,6 +963,10 @@ impl Sink {
                     endpoint: &self.endpoint,
                     http_listener_origin: self.http_listener_origin.as_deref(),
                     files_rotation: self.files_rotation,
+                    plugins: &self.plugins,
+                    resolved_settings: &self.resolved_settings,
+                    accounts: Some(&self.accounts),
+                    bridge_dir: self.identity.folder().join("bridge-sinks"),
                 };
                 destination
                     .open(
@@ -1100,7 +1131,10 @@ fn deliverable(name: &str, sink: &SinkSettings, layer: SettingsLayer) -> Result<
 /// deliver yet, with the feature it asks for; none when it delivers it.
 fn unavailable(sink: &SinkSettings) -> Option<(&'static str, String)> {
     let Some(sink_type) = sink.sink_type else {
-        return Some(("type", "program_sink".to_owned()));
+        return sink
+            .deliver
+            .filter(|deliver| *deliver != DeliveredAs::Records)
+            .map(|deliver| ("deliver", wire_name(serde_json::to_value(deliver))));
     };
     if !matches!(
         sink_type,
@@ -1116,6 +1150,8 @@ fn unavailable(sink: &SinkSettings) -> Option<(&'static str, String)> {
             | SinkType::Smtp
             | SinkType::Sftp
             | SinkType::Ftp
+            | SinkType::Airbyte
+            | SinkType::Singer
     ) {
         return Some(("type", wire_name(serde_json::to_value(sink_type))));
     }

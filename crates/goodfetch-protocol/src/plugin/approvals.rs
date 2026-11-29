@@ -79,6 +79,14 @@ pub enum Permission {
     /// Delegating fetch calls to a remote unblocker vendor under the
     /// operator's vendor account and key (ADR 0033).
     Unblocker,
+    /// Running a Bridge Sink container image (Airbyte destination or Singer
+    /// target) named by digest on a rootless container runtime at `direct`
+    /// network level (ADRs 0026 and 0033).
+    BridgeSink {
+        /// The digest-pinned image reference (`<image>@sha256:<hex>`).
+        #[schemars(extend("arrived_in" = "0.1"))]
+        image: String,
+    },
 }
 
 impl Permission {
@@ -174,10 +182,11 @@ impl Permission {
             Self::Direct => "direct",
             Self::TargetConnections => "target_connections",
             Self::Unblocker => "unblocker",
+            Self::BridgeSink { .. } => "bridge_sinks",
         }
     }
 
-    /// What it names: its domain, Secret reference or digest, none for
+    /// What it names: its domain, Secret reference, image or digest; none for
     /// boolean permissions (`direct`, `target_connections`, `unblocker`).
     #[must_use]
     pub fn value(&self) -> Option<&str> {
@@ -187,6 +196,7 @@ impl Permission {
             | Self::SessionCredentials { domain } => Some(domain),
             Self::Secret { reference } | Self::SecretValue { reference } => Some(reference),
             Self::Browser { digest, .. } => Some(digest),
+            Self::BridgeSink { image } => Some(image),
             Self::Direct | Self::TargetConnections | Self::Unblocker => None,
         }
     }
@@ -218,6 +228,25 @@ pub fn stated(permission: Permission) -> StatedPermission {
         lets,
         cannot_check,
     }
+}
+
+/// The permissions a Bridge Sink requires, each with what it lets the Sink do
+/// and what the engine cannot check (ADRs 0026 and 0033): the digest-pinned
+/// container image itself (stating that only the container runtime's network
+/// settings and the operator's firewall hold it) plus each Secret reference
+/// released into its configuration file under `needs_secret_value`.
+#[must_use]
+pub fn bridge_sink_approvals(image: &str, secret_references: &[String]) -> Vec<StatedPermission> {
+    let mut permissions = Vec::with_capacity(1 + secret_references.len());
+    permissions.push(stated(Permission::BridgeSink {
+        image: image.to_owned(),
+    }));
+    for reference in secret_references {
+        permissions.push(stated(Permission::SecretValue {
+            reference: reference.clone(),
+        }));
+    }
+    permissions
 }
 
 fn describe_permission(permission: &Permission) -> (String, String) {
@@ -258,6 +287,12 @@ fn describe_permission(permission: &Permission) -> (String, String) {
             "delegate fetch calls to a remote unblocker vendor under your vendor account and key".to_owned(),
             "what the vendor fetches on your behalf: the vendor can send any request to any public address under your vendor account and key".to_owned(),
         ),
+        Permission::BridgeSink { image } => (
+            format!(
+                "run the Bridge Sink container image {image} on a rootless container runtime at direct network level"
+            ),
+            "what the container connects to or writes: Bridge Sinks get none of the engine's proxy or broker filters, so only the container runtime's network settings and your host firewall hold it".to_owned(),
+        ),
     }
 }
 
@@ -291,6 +326,10 @@ pub struct Approvals {
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub browsers: BTreeSet<String>,
+    /// The digest-pinned Bridge Sink container images it may run.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub bridge_sinks: BTreeSet<String>,
     /// Whether it may reach the network directly.
     #[serde(skip_serializing_if = "is_false")]
     #[schemars(extend("arrived_in" = "0.1"))]
@@ -346,6 +385,7 @@ impl Approvals {
             Permission::Secret { .. } => &self.secrets,
             Permission::SecretValue { .. } => &self.secret_values,
             Permission::Browser { .. } => &self.browsers,
+            Permission::BridgeSink { .. } => &self.bridge_sinks,
             Permission::Direct | Permission::TargetConnections | Permission::Unblocker => {
                 return None;
             }
@@ -371,6 +411,7 @@ impl Approvals {
             Permission::Secret { .. } => &mut self.secrets,
             Permission::SecretValue { .. } => &mut self.secret_values,
             Permission::Browser { .. } => &mut self.browsers,
+            Permission::BridgeSink { .. } => &mut self.bridge_sinks,
             Permission::Direct | Permission::TargetConnections | Permission::Unblocker => {
                 return None;
             }

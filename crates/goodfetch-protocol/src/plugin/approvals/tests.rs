@@ -2,7 +2,7 @@ use proptest::prelude::*;
 use rstest::rstest;
 use serde_json::json;
 
-use super::{Approvals, Origin, Permission, PluginRefusal, admit, stated};
+use super::{Approvals, Origin, Permission, PluginRefusal, admit, bridge_sink_approvals, stated};
 use crate::plugin::PluginManifest;
 
 /// A Plugin at `direct` that reaches `shop.test`, uses `env:TOKEN`, wants
@@ -151,6 +151,7 @@ fn any_permission() -> impl Strategy<Value = Permission> {
         Just(Permission::Direct),
         Just(Permission::TargetConnections),
         Just(Permission::Unblocker),
+        word.prop_map(|image| Permission::BridgeSink { image }),
     ]
 }
 
@@ -241,6 +242,44 @@ fn unblocker_fetch_backend_approval_states_vendor_limit() {
     assert!(approved.covers(&Permission::Unblocker));
     assert!(!approved.covers(&Permission::TargetConnections));
     assert!(!approved.covers(&Permission::Direct));
+}
+
+/// Covers: story:7-215
+#[test]
+fn bridge_sink_approval_states_runtime_network_and_firewall_limit_and_secret_values() {
+    let image = "airbyte/destination-postgres@sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+    let approvals = bridge_sink_approvals(image, &["env:AIRBYTE_CONFIG".to_owned()]);
+    assert_eq!(approvals.len(), 2);
+    assert_eq!(
+        approvals[0].permission,
+        Permission::BridgeSink {
+            image: image.to_owned(),
+        }
+    );
+    assert!(
+        approvals[0]
+            .cannot_check
+            .contains("container runtime's network settings"),
+        "{}",
+        approvals[0].cannot_check
+    );
+    assert!(
+        approvals[0].cannot_check.contains("firewall"),
+        "{}",
+        approvals[0].cannot_check
+    );
+    assert_eq!(
+        approvals[1].permission,
+        Permission::SecretValue {
+            reference: "env:AIRBYTE_CONFIG".to_owned(),
+        }
+    );
+
+    let mut approved = Approvals::default();
+    assert!(!approved.covers(&approvals[0].permission));
+    approved.approve(&approvals[0].permission);
+    assert!(approved.covers(&approvals[0].permission));
+    assert!(!approved.covers(&approvals[1].permission));
 }
 
 proptest! {

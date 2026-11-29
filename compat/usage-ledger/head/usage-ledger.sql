@@ -45,6 +45,18 @@ INSERT INTO "limits" VALUES(5,'install','','requests',NULL,'week','Asia/Tokyo',5
 INSERT INTO "limits" VALUES(6,'run','live-run','requests',NULL,NULL,NULL,1000,1,'client','2026-01-05T09:00:00Z',NULL);
 INSERT INTO "limits" VALUES(7,'run','live-run','paid_fetch','USD',NULL,NULL,2000000,1,'client','2026-01-05T09:00:00Z',NULL);
 INSERT INTO "limits" VALUES(8,'connection','threshold-corpus','requests',NULL,NULL,NULL,2,1,'client','2026-01-05T09:00:00Z',NULL);
+CREATE TABLE reported_usage (
+        run_id TEXT NOT NULL,
+        journal_position INTEGER NOT NULL,
+        limit_id INTEGER NOT NULL,
+        period_start TEXT NOT NULL,
+        usage_kind TEXT NOT NULL,
+        currency TEXT,
+        amount INTEGER NOT NULL,
+        reported_at TEXT NOT NULL,
+        PRIMARY KEY (run_id, journal_position, limit_id, period_start)
+    ) STRICT;
+INSERT INTO "reported_usage" VALUES('reclaimed-run',1,4,'2026-01-01T05:00:00Z','paid_fetch','USD',1000,'2026-01-05T09:00:00Z');
 CREATE TABLE run_limits (
         run_id TEXT NOT NULL,
         usage_kind TEXT NOT NULL,
@@ -79,6 +91,7 @@ INSERT INTO "slices" VALUES(11,2,'2026-01-04T23:00:00Z','live-run',1,'/home/some
 INSERT INTO "slices" VALUES(12,5,'2026-01-04T15:00:00Z','live-run',1,'/home/someone/.local/share/goodfetch/0.0/runs/live-run',500,NULL,'held','2026-01-05T09:00:00Z');
 INSERT INTO "slices" VALUES(13,8,'','threshold-run',1,'/home/someone/.local/share/goodfetch/0.0/runs/threshold-run',1,1,'returned','2026-01-05T09:00:00Z');
 INSERT INTO "slices" VALUES(14,8,'','threshold-run',1,'/home/someone/.local/share/goodfetch/0.0/runs/threshold-run',1,1,'returned','2026-01-05T09:00:00Z');
+INSERT INTO "slices" VALUES(15,4,'2026-01-01T05:00:00Z','reclaimed-run',0,'',1000,1000,'reclaimed','2026-01-05T09:00:00Z');
 CREATE INDEX limit_thresholds_by_slice ON limit_thresholds (slice_id, sent_at);
 CREATE INDEX slices_by_limit ON slices (limit_id, period_start, state);
 CREATE INDEX slices_by_state ON slices (state);

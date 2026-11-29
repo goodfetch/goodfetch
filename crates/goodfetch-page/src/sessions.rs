@@ -1773,6 +1773,8 @@ impl Sessions {
             .map_err(|error| crate::saved_identity::store_error(&error))?;
 
         drop_unapproved_saved_identity_cache(&open, &name).await;
+        goodfetch_engine::group::retain_saved_identity_writeback(context.engine(), name.clone())
+            .await;
 
         crate::saved_identity::audit(
             context,

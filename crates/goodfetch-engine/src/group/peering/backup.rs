@@ -7,41 +7,31 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use data_encoding::BASE64;
-use goodfetch_protocol::audit::{Actor, GROUP_LEAD_PROMOTED};
 use goodfetch_protocol::catalog::ProtocolVersion;
 use goodfetch_protocol::group::{
     BackupAuditHead, BackupAuthority, BackupMemberWatermark, GROUP_BACKUP_ANNOUNCED,
     GROUP_BACKUP_DESTINATION, GROUP_BACKUP_INTERVAL, GROUP_BACKUP_VERSION, GROUP_LEAD_INFO,
-    GROUP_MEMBER_RE_REPORT, GROUP_PROMOTION_NOTIFY, GroupBackupDocument, GroupBackupTaken,
-    GroupDemoteParams, GroupDemoted, GroupPromoteParams, GroupPromoted, LeadEpoch, NOT_IN_A_GROUP,
+    GROUP_MEMBER_RE_REPORT, GroupBackupDocument, GroupBackupTaken, LeadEpoch, NOT_IN_A_GROUP,
     PEER_PROTOCOL_VERSION, PeerBackupAnnouncedParams, PeerBackupAnnouncedResult,
     PeerLeadInfoParams, PeerLeadInfoResult, PeerMemberReReportParams, PeerMemberReReportResult,
     PeerPromotionNotifyParams, PeerPromotionNotifyResult,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::run::RunOwner;
-use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivatePkcs8KeyDer};
-use serde_json::json;
+use rustls::pki_types::CertificateDer;
 
 use super::audit::peer_entry_from;
-use super::{Asked, Peering, ask_lead, ask_peer, presented_name, start_with_mode};
-use crate::audit::Origin;
+use super::{Asked, Peering, ask_lead, ask_peer, presented_name};
 use crate::call_error::CallError;
-use crate::engine_context::EngineContext;
-use crate::group::authority::KeptAuthority;
 use crate::group::backup::{
-    read_backup_location, resolve_shared_kek, scan_volume_journaled_usage, serialize_backup,
-    unwrap_ca_key, wrap_ca_key, write_backup_location,
+    resolve_shared_kek, scan_volume_journaled_usage, serialize_backup, wrap_ca_key,
+    write_backup_location,
 };
-use crate::group::errors::{former_lead_running, group_re_reporting, internal, store_failed};
-use crate::group::leadership::OPERATOR_CONFIRM_WARNING;
+use crate::group::errors::{group_re_reporting, internal, store_failed};
 use crate::group::{failure_line, result_line, store};
-use crate::product::Identity;
 use crate::settings::get_or_default;
 use crate::sync::Mutex;
 use crate::tasks::TaskOwner;
-use crate::transport::listen_peer;
-use crate::user_store::UserStore;
 
 /// Tracks Group members that must re-report to a promoted Lead Daemon before
 /// any Usage ledger Slice may be granted (ADR 0055).
@@ -134,7 +124,7 @@ pub(super) async fn backup_periodically(peering: Arc<Peering>, owner: TaskOwner)
 impl Peering {
     async fn backup_interval(&self) -> Duration {
         let Some(settings) = &self.services.settings else {
-            return Duration::from_secs(15 * 60);
+            return Duration::from_mins(15);
         };
         let snapshot = settings.snapshot().await;
         get_or_default(snapshot.resolved().ok(), &GROUP_BACKUP_INTERVAL)
@@ -153,7 +143,6 @@ impl Peering {
 
     /// Retains a saved-identity write-back on this Group member until a
     /// covering Group backup is announced (ADR 0055).
-    #[cfg(test)]
     pub(in crate::group) async fn retain_saved_identity_writeback(
         &self,
         name: String,
@@ -176,6 +165,10 @@ impl Peering {
     /// CA key under the shared Secret provider's KEK, writes it atomically to
     /// `destination` (or `group.backup.destination`), and announces it to all
     /// Group members (ADR 0055).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "takes a single consistent Group backup across all Lead Daemon stores, wraps the CA key, writes atomically, and announces watermarks"
+    )]
     pub(in crate::group) async fn take_group_backup(
         &self,
         destination: Option<String>,
@@ -235,7 +228,7 @@ impl Peering {
                 .await
                 .map_err(|error| internal(&error))?
         } else {
-            Default::default()
+            goodfetch_protocol::group::BackupUsageLedger::default()
         };
 
         let run_index = if let Some(index) = &self.services.run_index {
@@ -277,6 +270,12 @@ impl Peering {
         let nonce = u64::try_from(millis).unwrap_or(0) ^ lead_epoch.get();
         let backup_id = format!("e{}-{millis}", lead_epoch.get());
 
+        let saved_identities = engine
+            .saved_identities()
+            .snapshot_for_backup()
+            .await
+            .map_err(|error| internal(&error))?;
+
         let doc = GroupBackupDocument {
             format_version: GROUP_BACKUP_VERSION,
             backup_id: backup_id.clone(),
@@ -300,24 +299,14 @@ impl Peering {
             run_index,
             audit_head: audit_head.clone(),
             audit_entries,
-            saved_identities: Vec::new(),
+            saved_identities,
             pending_erasures: store_snap.pending_erasures,
             member_watermarks,
         };
 
         let bytes = serialize_backup(&doc).map_err(|error| internal(&error))?;
-        let blocking = engine.owner().blocking_threads();
-        let (location, size, sha256) = write_backup_location(
-            &destination,
-            &backup_id,
-            bytes,
-            nonce,
-            engine,
-            resolved,
-            self.clock,
-            blocking,
-        )
-        .await?;
+        let (location, size, sha256) =
+            write_backup_location(&destination, &backup_id, bytes, nonce, engine, resolved).await?;
 
         self.announce_backup_to_members(&doc).await;
 
@@ -603,6 +592,10 @@ impl Peering {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "applies a Group member's retained slices, charges, journaled Usage, Audit branch, control state, Run index, and write-backs in one re-report handler"
+    )]
     async fn handle_member_re_report(
         &self,
         presented: &CertificateDer<'_>,
@@ -690,6 +683,25 @@ impl Peering {
         }
 
         let accepted_writebacks = u64::try_from(params.writebacks.len()).unwrap_or(0);
+        if !params.writebacks.is_empty()
+            && let Some(engine) = &self.services.engine
+        {
+            let records: Vec<goodfetch_protocol::group::BackupSavedIdentity> = params
+                .writebacks
+                .iter()
+                .map(|wb| goodfetch_protocol::group::BackupSavedIdentity {
+                    name: wb.name.clone(),
+                    sealed_record_base64: wb.sealed_record_base64.clone(),
+                })
+                .collect();
+            if let Err(error) = engine
+                .saved_identities()
+                .restore_from_backup(&records)
+                .await
+            {
+                tracing::warn!(%error, "failed to apply re-reported saved-identity writebacks");
+            }
+        }
         let max_wb_seq = params
             .writebacks
             .iter()
@@ -745,7 +757,7 @@ impl Peering {
             product_version: self.identity.product_version.clone(),
             lead_epoch: higher_epoch,
         };
-        let (new_lead_name, new_lead_address) = match ask_peer::<PeerLeadInfoResult>(
+        let Ok(info) = ask_peer::<PeerLeadInfoResult>(
             &kept,
             peer_name,
             peer_address,
@@ -754,12 +766,17 @@ impl Peering {
             &info_params,
         )
         .await
-        {
-            Ok(info) if !info.lead_name.is_empty() && info.lead_name != self.name => {
-                (info.lead_name, info.lead_address)
-            }
-            _ => (peer_name.to_owned(), peer_address.to_owned()),
+        else {
+            // Peer did not answer `group.lead.info`; remain fenced (`lead_epoch_stale`)
+            // until a replacement Lead Daemon is confirmed.
+            return;
         };
+        if info.lead_name.is_empty() || info.lead_name == self.name || info.lead_address.is_empty()
+        {
+            // No replacement Lead Daemon is known yet; stay fenced.
+            return;
+        }
+        let (new_lead_name, new_lead_address) = (info.lead_name, info.lead_address);
         if let Err(error) =
             store::switch_lead(&self.store, new_lead_name, new_lead_address, higher_epoch).await
         {
@@ -783,363 +800,28 @@ impl Peering {
     }
 }
 
-/// Promotes this Group member to Lead Daemon from a Group backup (ADR 0055).
-pub(in crate::group) async fn promote_from_backup(
-    engine: &EngineContext,
-    identity: Identity,
-    store: UserStore,
-    params: GroupPromoteParams,
-) -> Result<GroupPromoted, CallError> {
-    if !params.former_lead_stopped {
-        return Err(former_lead_running(
-            "Promotion requires confirming that the former Lead Daemon is stopped (`--former-lead-stopped`).",
-        ));
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::ReReportingGate;
+
+    /// Covers: story:3-113
+    #[test]
+    fn re_reporting_gate_blocks_slices_until_every_expected_member_reports() {
+        let expected: BTreeSet<String> = ["worker-a".to_owned(), "worker-b".to_owned()]
+            .into_iter()
+            .collect();
+        let gate = ReReportingGate::expecting(expected);
+
+        let err = gate.require_slices_allowed().unwrap_err();
+        assert_eq!(err.code(), "group_re_reporting");
+
+        assert!(!gate.mark_reported("worker-a"));
+        let err = gate.require_slices_allowed().unwrap_err();
+        assert_eq!(err.code(), "group_re_reporting");
+
+        assert!(gate.mark_reported("worker-b"));
+        assert!(gate.require_slices_allowed().is_ok());
     }
-    let Some((kept, current_epoch)) = store::identity(&store)
-        .await
-        .map_err(|error| store_failed(&error))?
-    else {
-        return Err(CallError::new(
-            &NOT_IN_A_GROUP,
-            "This Daemon belongs to no Daemon group; only a Group member can be promoted from a Group backup.",
-            &(),
-        ));
-    };
-
-    let settings_snapshot = engine.settings().snapshot().await;
-    let resolved = settings_snapshot
-        .resolved()
-        .map_err(|error| internal(&error))?;
-    let clock = engine.clock();
-    let blocking = engine.owner().blocking_threads();
-
-    // Read & validate the backup format version (ADR 0066).
-    let backup =
-        read_backup_location(&params.from_backup, engine, resolved, clock, blocking).await?;
-    if backup.product != identity.product {
-        return Err(CallError::protocol(
-            ProtocolFailure::InvalidParams,
-            format!(
-                "Group backup belongs to Product `{:?}`, not `{:?}`.",
-                backup.product, identity.product
-            ),
-        ));
-    }
-    if !backup.members.iter().any(|m| m.name == kept.name) {
-        return Err(CallError::protocol(
-            ProtocolFailure::InvalidParams,
-            format!(
-                "This Group member `{}` is not listed in Group backup `{}`.",
-                kept.name, backup.backup_id
-            ),
-        ));
-    }
-
-    // Probe the former Lead Daemon if it is another member: refuse promotion
-    // if it still answers as an active Lead Daemon!
-    if backup.lead_name != kept.name
-        && let Some(former) = backup.members.iter().find(|m| m.name == backup.lead_name)
-    {
-        let probe = PeerLeadInfoParams {
-            protocol_version: PEER_PROTOCOL_VERSION,
-            product: identity.product,
-            product_version: identity.product_version.clone(),
-            lead_epoch: current_epoch.max(backup.lead_epoch),
-        };
-        if let Ok(reply) = ask_peer::<PeerLeadInfoResult>(
-            &kept,
-            &former.name,
-            &former.peer_address,
-            clock,
-            GROUP_LEAD_INFO,
-            &probe,
-        )
-        .await
-            && reply.is_lead
-        {
-            return Err(former_lead_running(format!(
-                "Former Lead Daemon `{}` at `{}` is still running as Lead Daemon: stop it or run `group demote` on it first.",
-                former.name, former.peer_address
-            )));
-        }
-    }
-
-    // Unwrap the group's CA private key using the shared Secret provider's KEK.
-    let (_, kek) =
-        resolve_shared_kek(engine, resolved, Some(&backup.authority.key_reference)).await?;
-    let wrapped_ca = BASE64
-        .decode(backup.authority.wrapped_key.as_bytes())
-        .map_err(|error| {
-            CallError::protocol(
-                ProtocolFailure::InvalidParams,
-                format!("Group backup CA wrapped_key is invalid base64: {error}"),
-            )
-        })?;
-    let ca_key_der = unwrap_ca_key(&backup.authority.name, &wrapped_ca, &kek).map_err(|_| {
-        CallError::protocol(
-            ProtocolFailure::InvalidParams,
-            "Could not unwrap the Group backup's CA key with the shared Secret provider's key-encryption key.",
-        )
-    })?;
-    let ca_cert_der = BASE64
-        .decode(backup.authority.certificate.as_bytes())
-        .map_err(|error| {
-            CallError::protocol(
-                ProtocolFailure::InvalidParams,
-                format!("Group backup CA certificate is invalid base64: {error}"),
-            )
-        })?;
-    let revocations_der = BASE64
-        .decode(backup.revocations.as_bytes())
-        .map_err(|error| {
-            CallError::protocol(
-                ProtocolFailure::InvalidParams,
-                format!("Group backup revocations is invalid base64: {error}"),
-            )
-        })?;
-
-    let new_epoch = LeadEpoch::new(current_epoch.max(backup.lead_epoch).get() + 1);
-    let authority = KeptAuthority {
-        name: backup.authority.name.clone(),
-        key: PrivatePkcs8KeyDer::from(ca_key_der.to_vec()),
-        certificate: CertificateDer::from(ca_cert_der),
-        lists_issued: backup.authority.lists_issued,
-    };
-
-    // Restore Usage ledger, Run index, Audit log + promotion record, and group store.
-    let ledger = engine.ledger().clone();
-    let usage_snapshot = backup.usage_ledger.clone();
-    engine
-        .owner()
-        .blocking(move || ledger.restore_from_backup(&usage_snapshot))
-        .await
-        .map_err(|error| internal(&error))?;
-
-    for row in &backup.run_index {
-        engine
-            .run_index()
-            .write(row.clone())
-            .await
-            .map_err(|error| internal(&error))?;
-    }
-
-    let audit_member_progress: BTreeMap<String, u64> = backup
-        .member_watermarks
-        .iter()
-        .map(|(m, wm)| (m.clone(), wm.audit_sequence))
-        .collect();
-    engine
-        .audit()
-        .restore_from_backup(backup.audit_entries.clone(), audit_member_progress)
-        .await
-        .map_err(|error| internal(&error))?;
-    let promotion_details = json!({
-        "backup_id": backup.backup_id,
-        "previous_lead": backup.lead_name,
-        "new_lead": kept.name,
-        "lead_epoch": new_epoch.get(),
-        "backup_created_at": jiff::Timestamp::try_from(backup.created_at)
-            .map(|t| t.to_string())
-            .unwrap_or_default(),
-        "backup_audit_head_sequence": backup.audit_head.as_ref().map(|h| h.sequence),
-        "backup_audit_head_hash": backup.audit_head.as_ref().map(|h| h.hash.clone()),
-        "backup_audit_head_time": backup.audit_head.as_ref().and_then(|h| {
-            jiff::Timestamp::try_from(h.time).ok().map(|t| t.to_string())
-        }),
-    });
-    engine
-        .audit()
-        .record(
-            &Origin {
-                actor: Actor::Engine,
-                surface: None,
-                layer: None,
-                run_id: None,
-            },
-            &GROUP_LEAD_PROMOTED,
-            promotion_details,
-            clock.timestamp(),
-        )
-        .await
-        .map_err(|error| internal(&error))?;
-
-    let new_identity = store::restore_from_promotion(
-        &store,
-        store::PromotionRestore {
-            authority,
-            new_epoch,
-            revocations: CertificateRevocationListDer::from(revocations_der),
-            members: backup.members.clone(),
-            certificates: backup.certificates.clone(),
-            replicated_stores: backup.replicated_stores.clone(),
-            pending_erasures: backup.pending_erasures.clone(),
-        },
-    )
-    .await
-    .map_err(|error| store_failed(&error))?;
-
-    // Stop the old member peer listener and restart as promoted Lead Daemon.
-    super::stop(engine).await;
-    let listener = listen_peer(&new_identity.peer_address)
-        .await
-        .map_err(|error| internal(&error))?;
-    let previous_members: Vec<String> = backup.members.iter().map(|m| m.name.clone()).collect();
-    let expected_re_report: BTreeSet<String> = backup
-        .members
-        .iter()
-        .filter(|m| m.name != new_identity.name && m.name != backup.lead_name)
-        .map(|m| m.name.clone())
-        .collect();
-
-    start_with_mode(
-        engine,
-        identity.clone(),
-        store.clone(),
-        listener,
-        &new_identity,
-        new_epoch,
-        previous_members,
-        true,
-        expected_re_report,
-    )
-    .await
-    .map_err(|error| internal(&error))?;
-    engine.settings().refresh().await;
-
-    let peering = super::running(engine)
-        .ok_or_else(|| internal(&"promoted Lead Daemon peer listener did not start"))?;
-
-    // Apply this newly promoted member's own retained state & local volume
-    // journaled Usage before notifying peers!
-    if let Ok(own_retained) = store::load_retained_state(&store).await {
-        let ledger = engine.ledger().clone();
-        let home = engine.home().clone();
-        let version = identity.product_version.clone();
-        let now_ts = clock.timestamp().to_string();
-        let _ = engine
-            .owner()
-            .blocking(move || {
-                for s in &own_retained.slices {
-                    let _ = ledger.apply_retained_slice(&s.slice);
-                }
-                for c in &own_retained.charges {
-                    let _ = ledger.apply_retained_charge(c.slice_id, c.charged);
-                }
-                let local_usage = scan_volume_journaled_usage(&home, &version, &now_ts);
-                let _ = ledger.report_journaled_usage(&local_usage);
-            })
-            .await;
-    }
-
-    // Notify every other non-former-lead Group member so it records `new_epoch`,
-    // switches to this promoted Lead Daemon, and immediately re-reports!
-    let notify_params = PeerPromotionNotifyParams {
-        protocol_version: PEER_PROTOCOL_VERSION,
-        product: identity.product,
-        product_version: identity.product_version.clone(),
-        lead_epoch: new_epoch,
-        new_lead_name: new_identity.name.clone(),
-        new_lead_address: new_identity.peer_address.clone(),
-        backup_id: backup.backup_id.clone(),
-    };
-    for member in &backup.members {
-        if member.name == new_identity.name || member.name == backup.lead_name {
-            continue;
-        }
-        match ask_peer::<PeerPromotionNotifyResult>(
-            &new_identity,
-            &member.name,
-            &member.peer_address,
-            clock,
-            GROUP_PROMOTION_NOTIFY,
-            &notify_params,
-        )
-        .await
-        {
-            Ok(reply) => {
-                let _ = peering.record_peer_exchange(&member.name, reply.lead_epoch);
-            }
-            Err(error) => {
-                tracing::debug!(
-                    peer = %member.name,
-                    %error,
-                    "Group member unreachable during promotion notify; will re-report when reachable"
-                );
-            }
-        }
-    }
-
-    // Hand-confirm if requested and still unconfirmed (e.g. majority unreachable),
-    // keeping the previous-membership majority guard active for membership changes!
-    if params.confirm && peering.is_unconfirmed() {
-        let _ = peering.confirm_by_operator()?;
-    }
-
-    let status = peering.lead_status()?;
-    let (re_reporting_complete, re_reported_members) = peering.re_reporting.snapshot();
-    Ok(GroupPromoted {
-        name: new_identity.name,
-        lead_epoch: status.lead_epoch,
-        backup_id: backup.backup_id,
-        confirmed: status.confirmed,
-        confirmed_by_operator: status.confirmed_by_operator,
-        re_reporting_complete,
-        re_reported_members,
-        warning: status
-            .confirmed_by_operator
-            .then(|| OPERATOR_CONFIRM_WARNING.to_owned()),
-    })
-}
-
-/// Demotes a reachable Lead Daemon into an ordinary Group member (`group
-/// demote`, ADR 0055).
-pub(in crate::group) async fn demote_lead(
-    engine: &EngineContext,
-    identity: Identity,
-    store: UserStore,
-    params: GroupDemoteParams,
-) -> Result<GroupDemoted, CallError> {
-    if let Some(peering) = super::running(engine) {
-        peering.leadership.lock().demote();
-    }
-    let Some((demoted_identity, final_epoch, was_lead)) = store::demote_to_member(
-        &store,
-        params.new_lead_name,
-        params.new_lead_address,
-        params.lead_epoch,
-    )
-    .await
-    .map_err(|error| store_failed(&error))?
-    else {
-        return Err(CallError::new(
-            &NOT_IN_A_GROUP,
-            "This Daemon belongs to no Daemon group.",
-            &(),
-        ));
-    };
-
-    // Restart peer listener as an ordinary Group member (stops lead tasks &
-    // installs GroupMemberLedger authority).
-    super::stop(engine).await;
-    let listener = listen_peer(&demoted_identity.peer_address)
-        .await
-        .map_err(|error| internal(&error))?;
-    super::start(
-        engine,
-        identity,
-        store,
-        listener,
-        &demoted_identity,
-        final_epoch,
-        Vec::new(),
-    )
-    .await
-    .map_err(|error| internal(&error))?;
-    engine.settings().refresh().await;
-
-    Ok(GroupDemoted {
-        name: demoted_identity.name,
-        lead_epoch: final_epoch,
-        was_lead,
-    })
 }

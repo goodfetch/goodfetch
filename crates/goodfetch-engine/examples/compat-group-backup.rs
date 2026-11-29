@@ -9,6 +9,7 @@
 )]
 
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -16,7 +17,9 @@ use data_encoding::BASE64;
 use goodfetch_engine::group::serialize_backup;
 use goodfetch_protocol::audit::{Actor, AuditEntry, ExportedAuditEntry, SECRET_REFERENCE_USED};
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::connection::{ProductVersion, Surface};
+use goodfetch_protocol::connection::{
+    DaemonEndpoint, PrivateEndpoint, ProductVersion, StoppedBy, Surface,
+};
 use goodfetch_protocol::group::{
     BackupAuditHead, BackupAuthority, BackupMemberWatermark, BackupPendingErasure,
     BackupReportedUsage, BackupRunLimit, BackupSavedIdentity, BackupSlice, BackupUsageLedger,
@@ -24,8 +27,8 @@ use goodfetch_protocol::group::{
     StoredMember, StoredReplicatedStore, WireStoredLimit,
 };
 use goodfetch_protocol::run::{
-    Completeness, Lifecycle, LimitScope, Presence, RunId, RunIndexRow, RunKind, RunOwner,
-    StopReason, Tags, Verdict,
+    Completeness, Lifecycle, LimitScope, Period, PeriodLength, Presence, ReachedLimit, Resource,
+    RunId, RunIndexRow, RunKind, RunOwner, StopReason, Tags, Verdict,
 };
 use goodfetch_protocol::settings::SettingsLayer;
 use serde_json::json;
@@ -33,6 +36,10 @@ use serde_json::json;
 /// ADR 0059's test `Clock` start.
 const START: &str = "2026-01-05T09:00:00Z";
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "deterministic corpus fixture populating every GroupBackupDocument schema field"
+)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let output = PathBuf::from(
         std::env::args_os()
@@ -67,7 +74,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         product_version: ProductVersion::parse("0.1.0").expect("valid ProductVersion"),
         authority: BackupAuthority {
             name: "goodfetch-group-ca".to_owned(),
-            wrapped_key: BASE64.encode(b"synthetic-wrapped-ca-key-xchacha20-poly1305"),
+            wrapped_key: BASE64.encode(b"0000000000000000"),
             key_reference: "vault:secret/data/goodfetch#group-kek".to_owned(),
             certificate: BASE64.encode(b"synthetic-ca-certificate-der"),
             lists_issued: 1,
@@ -142,53 +149,198 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 reported_at: START.to_owned(),
             }],
         },
-        run_index: vec![RunIndexRow {
-            run_id: run_id.clone(),
-            location: "/var/lib/goodfetch/runs/01JGF000000000000000000001".to_owned(),
-            kind: RunKind::Collie,
-            needs: Product::Collie,
-            tags,
-            lifecycle: Lifecycle::Finished,
-            verdict: Some(Verdict::Verified),
-            completeness: Some(Completeness::Complete),
-            started_at: start,
-            ended_at: Some(later),
-            owner: Some(RunOwner::GroupMember("worker-a".to_owned())),
-            presence: Presence::Present,
-            progress_message: Some("done".to_owned()),
-            stop_reason: Some(StopReason::Pause),
-            replayed: false,
-        }],
+        run_index: vec![
+            RunIndexRow {
+                run_id: run_id.clone(),
+                location: "/var/lib/goodfetch/runs/01JGF000000000000000000001".to_owned(),
+                kind: RunKind::Collie,
+                needs: Product::Collie,
+                tags: tags.clone(),
+                lifecycle: Lifecycle::Finished,
+                verdict: Some(Verdict::Verified),
+                completeness: Some(Completeness::Complete),
+                started_at: start,
+                ended_at: Some(later),
+                owner: Some(RunOwner::GroupMember("worker-a".to_owned())),
+                presence: Presence::Present,
+                progress_message: Some("done".to_owned()),
+                stop_reason: Some(StopReason::Pause),
+                replayed: false,
+            },
+            RunIndexRow {
+                run_id: RunId::parse("run-0002")?,
+                location: "/var/lib/goodfetch/runs/01JGF000000000000000000002".to_owned(),
+                kind: RunKind::Collie,
+                needs: Product::Collie,
+                tags: tags.clone(),
+                lifecycle: Lifecycle::Stopped,
+                verdict: None,
+                completeness: Some(Completeness::Incomplete),
+                started_at: start,
+                ended_at: Some(later),
+                owner: Some(RunOwner::Daemon(DaemonEndpoint::Unix(PathBuf::from(
+                    "/var/run/goodfetch/daemon.sock",
+                )))),
+                presence: Presence::Present,
+                progress_message: Some("aborted".to_owned()),
+                stop_reason: Some(StopReason::Abort {
+                    by: StoppedBy::Person,
+                    person: Some("operator".to_owned()),
+                }),
+                replayed: false,
+            },
+            RunIndexRow {
+                run_id: RunId::parse("run-0003")?,
+                location: "/var/lib/goodfetch/runs/01JGF000000000000000000003".to_owned(),
+                kind: RunKind::Collie,
+                needs: Product::Collie,
+                tags: tags.clone(),
+                lifecycle: Lifecycle::Stopped,
+                verdict: None,
+                completeness: Some(Completeness::Incomplete),
+                started_at: start,
+                ended_at: Some(later),
+                owner: Some(RunOwner::Daemon(DaemonEndpoint::Tcp(SocketAddr::from((
+                    [127, 0, 0, 1],
+                    7443,
+                ))))),
+                presence: Presence::Present,
+                progress_message: Some("limit".to_owned()),
+                stop_reason: Some(StopReason::Limit(Box::new(ReachedLimit {
+                    scope: LimitScope {
+                        kind: "daemon".to_owned(),
+                        id: "0.1".to_owned(),
+                    },
+                    usage_kind: "paid_fetch".to_owned(),
+                    currency: Some("USD".to_owned()),
+                    period: Some(Period {
+                        every: PeriodLength::Day,
+                        time_zone: "UTC".to_owned(),
+                    }),
+                    resets_at: Some(later),
+                }))),
+                replayed: false,
+            },
+            RunIndexRow {
+                run_id: RunId::parse("run-0004")?,
+                location: "/var/lib/goodfetch/runs/01JGF000000000000000000004".to_owned(),
+                kind: RunKind::Collie,
+                needs: Product::Collie,
+                tags: tags.clone(),
+                lifecycle: Lifecycle::Stopped,
+                verdict: None,
+                completeness: Some(Completeness::Incomplete),
+                started_at: start,
+                ended_at: Some(later),
+                owner: Some(RunOwner::Attached(PrivateEndpoint {
+                    address: DaemonEndpoint::Unix(PathBuf::from(
+                        "/var/run/goodfetch/attached.sock",
+                    )),
+                    token_file: PathBuf::from("/var/run/goodfetch/attached.token"),
+                })),
+                presence: Presence::Present,
+                progress_message: Some("storage".to_owned()),
+                stop_reason: Some(StopReason::Resources {
+                    resource: Resource::Storage,
+                    folder: Some("/var/lib/goodfetch".to_owned()),
+                }),
+                replayed: false,
+            },
+            RunIndexRow {
+                run_id: RunId::parse("run-0005")?,
+                location: "/var/lib/goodfetch/runs/01JGF000000000000000000005".to_owned(),
+                kind: RunKind::Collie,
+                needs: Product::Collie,
+                tags,
+                lifecycle: Lifecycle::Stopped,
+                verdict: None,
+                completeness: Some(Completeness::Incomplete),
+                started_at: start,
+                ended_at: Some(later),
+                owner: Some(RunOwner::Attached(PrivateEndpoint {
+                    address: DaemonEndpoint::Tcp(SocketAddr::from(([127, 0, 0, 1], 7444))),
+                    token_file: PathBuf::from("/var/run/goodfetch/attached-tcp.token"),
+                })),
+                presence: Presence::Present,
+                progress_message: Some("paused".to_owned()),
+                stop_reason: Some(StopReason::Pause),
+                replayed: false,
+            },
+        ],
         audit_head: Some(BackupAuditHead {
-            sequence: 1,
+            sequence: 3,
             hash: entry_hash.clone(),
             time: start,
         }),
-        audit_entries: vec![ExportedAuditEntry {
-            entry: AuditEntry {
-                sequence: 1,
-                time: start,
-                kind: SECRET_REFERENCE_USED.name.to_owned(),
-                actor: Actor::Engine,
-                surface: Some(Surface::Cli),
-                layer: Some(SettingsLayer::OperatorPolicy),
-                run_id: Some(run_id.clone()),
-                details: json!({ "placeholder": "run_state.key_reference" }),
-                chained: true,
-                group_member: Some("worker-a".to_owned()),
+        audit_entries: vec![
+            ExportedAuditEntry {
+                entry: AuditEntry {
+                    sequence: 1,
+                    time: start,
+                    kind: SECRET_REFERENCE_USED.name.to_owned(),
+                    actor: Actor::Engine,
+                    surface: Some(Surface::Cli),
+                    layer: Some(SettingsLayer::OperatorPolicy),
+                    run_id: Some(run_id.clone()),
+                    details: json!({ "placeholder": "run_state.key_reference" }),
+                    chained: true,
+                    group_member: Some("worker-a".to_owned()),
+                },
+                hash: entry_hash.clone(),
             },
-            hash: entry_hash,
-        }],
+            ExportedAuditEntry {
+                entry: AuditEntry {
+                    sequence: 2,
+                    time: start,
+                    kind: SECRET_REFERENCE_USED.name.to_owned(),
+                    actor: Actor::Person {
+                        name: "operator".to_owned(),
+                    },
+                    surface: Some(Surface::Cli),
+                    layer: Some(SettingsLayer::OperatorPolicy),
+                    run_id: Some(run_id.clone()),
+                    details: json!({ "placeholder": "run_state.key_reference" }),
+                    chained: false,
+                    group_member: Some("worker-a".to_owned()),
+                },
+                hash: entry_hash.clone(),
+            },
+            ExportedAuditEntry {
+                entry: AuditEntry {
+                    sequence: 3,
+                    time: start,
+                    kind: SECRET_REFERENCE_USED.name.to_owned(),
+                    actor: Actor::ClientSurface {
+                        surface: Surface::Cli,
+                    },
+                    surface: Some(Surface::Cli),
+                    layer: Some(SettingsLayer::OperatorPolicy),
+                    run_id: Some(run_id.clone()),
+                    details: json!({ "placeholder": "run_state.key_reference" }),
+                    chained: true,
+                    group_member: Some("worker-a".to_owned()),
+                },
+                hash: entry_hash,
+            },
+        ],
         saved_identities: vec![BackupSavedIdentity {
             name: "shop-account".to_owned(),
             sealed_record_base64: BASE64.encode(b"synthetic-sealed-identity"),
         }],
-        pending_erasures: vec![BackupPendingErasure {
-            member: "worker-a".to_owned(),
-            target: ErasureTarget::Run {
-                run_id: run_id.clone(),
+        pending_erasures: vec![
+            BackupPendingErasure {
+                member: "worker-a".to_owned(),
+                target: ErasureTarget::Run {
+                    run_id: run_id.clone(),
+                },
             },
-        }],
+            BackupPendingErasure {
+                member: "worker-a".to_owned(),
+                target: ErasureTarget::SavedIdentity {
+                    name: "shop-account".to_owned(),
+                },
+            },
+        ],
         member_watermarks,
     };
 

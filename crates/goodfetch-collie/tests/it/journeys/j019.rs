@@ -28,8 +28,8 @@ use crate::daemon::{StopsTheDaemon, runtime_file, wait_until_stopped};
 
 const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
 
-/// Shared synthetic KEK passed via `env:GOODFETCH_GROUP_KEK` to every member.
-const GROUP_KEK_ENV: &str = "GOODFETCH_GROUP_KEK";
+/// Shared synthetic KEK passed via `env:J019_GROUP_KEK` to every member.
+const GROUP_KEK_ENV: &str = "J019_GROUP_KEK";
 const GROUP_KEK_VALUE: &str = "j019-synthetic-group-kek-for-test-only-not-a-secret";
 
 fn resolving(proving_ground: &goodfetch_test_support::ProvingGround) -> Value {
@@ -68,8 +68,9 @@ fn cli_refused(env: &TestEnv, browsers: &str, args: &[&str]) -> String {
     assert_ne!(output.exit, Some(0), "expected refusal, got: {output}");
     let doc: Value = serde_json::from_str(output.stdout.trim())
         .unwrap_or_else(|e| panic!("expected JSON error on stdout ({e}): {output}"));
-    doc["code"]
+    doc["error"]["code"]
         .as_str()
+        .or_else(|| doc["code"].as_str())
         .or_else(|| doc["error"]["data"]["code"].as_str())
         .unwrap_or_else(|| panic!("expected error code in {doc}"))
         .to_owned()
@@ -137,7 +138,6 @@ fn run_product_extraction(
         "run.start",
         &json!({
             "run_id": run_id,
-            "kind": "collie",
             "settings": run_settings,
             "group_member": group_member,
         }),
@@ -181,8 +181,9 @@ fn daemon_limit_used(env: &TestEnv) -> u64 {
             entry["limit"]["scope"]["kind"] == "daemon"
                 && entry["limit"]["usage_kind"] == "requests"
         })
-        .and_then(|entry| entry["used"].as_u64())
-        .unwrap_or(0)
+        .map_or(0, |entry| {
+            entry["charged"].as_u64().unwrap_or(0) + entry["held"].as_u64().unwrap_or(0)
+        })
 }
 
 fn daemon_limit_amount(env: &TestEnv) -> Option<u64> {
@@ -315,13 +316,9 @@ fn cli() {
                 1,
                 "usage.set",
                 &json!({
-                    "limit": {
-                        "scope": { "kind": "daemon", "id": env!("CARGO_PKG_VERSION").rsplit_once('.').map_or("0.0", |(major_minor, _)| major_minor) },
-                        "usage_kind": "requests",
-                        "amount": 500,
-                        "must_understand": true,
-                        "set_by": "person",
-                    }
+                    "scope": "daemon",
+                    "usage_kind": "requests",
+                    "amount": 500,
                 }),
             );
             assert!(
@@ -426,8 +423,9 @@ fn cli() {
                 if output.exit != Some(0) {
                     let doc: Value =
                         serde_json::from_str(output.stdout.trim()).unwrap_or(Value::Null);
-                    former_lead_status_after_restart = doc["code"]
+                    former_lead_status_after_restart = doc["error"]["code"]
                         .as_str()
+                        .or_else(|| doc["code"].as_str())
                         .or_else(|| doc["error"]["data"]["code"].as_str())
                         .unwrap_or("refused")
                         .to_owned();

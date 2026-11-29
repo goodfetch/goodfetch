@@ -67,6 +67,37 @@ pub use peering::{
     reindex_to_lead,
 };
 
+/// Retains an encrypted Saved identity write-back on a non-lead Group member
+/// until the Lead Daemon announces a covering Group backup (ADR 0055).
+///
+/// # Cancel safety
+///
+/// Not cancel-safe: dropping the future may still commit the retained record.
+pub async fn retain_saved_identity_writeback(
+    engine: &crate::engine_context::EngineContext,
+    name: String,
+) {
+    let Some(peering) = peering::running(engine) else {
+        return;
+    };
+    if peering.is_lead_member().await.unwrap_or(true) {
+        return;
+    }
+    let Ok(Some(sealed_record_base64)) = engine
+        .saved_identities()
+        .export_sealed_row(name.clone())
+        .await
+    else {
+        return;
+    };
+    if let Err(error) = peering
+        .retain_saved_identity_writeback(name, sealed_record_base64)
+        .await
+    {
+        tracing::warn!(%error, "could not retain saved-identity write-back on Group member");
+    }
+}
+
 use goodfetch_protocol::catalog::{Product, ProtocolVersion};
 use goodfetch_protocol::connection::{
     NOT_IN_PRODUCT, PROTOCOL_VERSION_UNSUPPORTED, ProductVersion, ProtocolVersionUnsupportedDetails,

@@ -654,7 +654,7 @@ impl AuditLog {
         entries: Vec<ExportedAuditEntry>,
         member_progress: std::collections::BTreeMap<String, u64>,
     ) -> Result<(), AuditError> {
-        self.write(move |store, held| store.restore_from_backup(held, entries, member_progress))
+        self.write(move |store, held| store.restore_from_backup(held, &entries, &member_progress))
             .await
     }
 }
@@ -892,8 +892,8 @@ impl Store {
     fn restore_from_backup(
         &self,
         held: &mut Held,
-        entries: Vec<ExportedAuditEntry>,
-        member_progress: std::collections::BTreeMap<String, u64>,
+        entries: &[ExportedAuditEntry],
+        member_progress: &std::collections::BTreeMap<String, u64>,
     ) -> Result<(), AuditError> {
         let failed = |error: &dyn std::fmt::Display| self.failed(error);
         let connection = self.connection(&mut held.connection, &mut held.opened)?;
@@ -910,7 +910,7 @@ impl Store {
             execute(MEMBER_PROGRESS_SCHEMA, &[])?;
             execute("DELETE FROM member_progress", &[])?;
             let mut last = None;
-            for item in &entries {
+            for item in entries {
                 let canonical = serde_json_canonicalizer::to_string(&item.entry)
                     .map_err(|error| failed(&error))?;
                 execute(
@@ -922,7 +922,7 @@ impl Store {
                     hash: item.hash.clone(),
                 });
             }
-            for (member, sequence) in &member_progress {
+            for (member, sequence) in member_progress {
                 if *sequence > 0 {
                     execute(UPSERT_MEMBER_PROGRESS, &[member, &stored(*sequence)])?;
                 }

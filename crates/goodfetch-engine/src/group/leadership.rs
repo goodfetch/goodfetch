@@ -302,6 +302,10 @@ impl Leadership {
 
     /// Records the lead epoch `peer_epoch` that the Group member `peer`
     /// answered with during confirmation (or on any peer link).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single leadership state-machine match updating confirmation, fencing, and previous-majority tracking together"
+    )]
     pub fn record_peer_exchange(&mut self, peer: &str, peer_epoch: LeadEpoch) -> ExchangeOutcome {
         match &mut self.state {
             State::Unconfirmed {

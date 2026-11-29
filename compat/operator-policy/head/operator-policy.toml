@@ -422,6 +422,10 @@ respect_robots_txt = true
 mark_robots_txt_ignored = true
 max_crawl_delay = 30000
 
+[settings.group.backup]
+destination = "example"
+interval = 30000
+
 [settings.plugin.index]
 url = "https://plugins.example/plugin-index/index.json"
 
@@ -1026,6 +1030,10 @@ respect_robots_txt = true
 mark_robots_txt_ignored = true
 max_crawl_delay = 30000
 
+[lock.group.backup]
+destination = "example"
+interval = 30000
+
 [lock.plugin.index]
 url = "https://plugins.example/plugin-index/index.json"
 
@@ -1364,6 +1372,9 @@ max = 30000
 
 [cap.politeness.retry_after]
 max = 30000
+
+[cap.group.backup]
+interval = 30000
 
 [cap.crawl]
 sample_pages = 4

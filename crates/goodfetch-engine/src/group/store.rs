@@ -1061,8 +1061,8 @@ pub(crate) async fn restore_from_promotion(
                     "this Daemon is not in a group",
                 )))
             })?;
-            identity.lead_name = identity.name.clone();
-            identity.lead_address = identity.peer_address.clone();
+            identity.lead_name.clone_from(&identity.name);
+            identity.lead_address.clone_from(&identity.peer_address);
             identity.revocations = restore.revocations;
             connection
                 .prepare_cached("DELETE FROM authority")?
@@ -1302,7 +1302,6 @@ pub(crate) async fn record_retained_charge(
 
 /// Durably retains a saved-identity write-back until a covering Group backup
 /// is announced (ADR 0055), returning its local sequence number.
-#[cfg(test)]
 pub(crate) async fn record_retained_writeback(
     store: &UserStore,
     name: String,

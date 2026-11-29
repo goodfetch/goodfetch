@@ -376,6 +376,10 @@ pub(super) async fn start(
     clippy::too_many_arguments,
     reason = "peer listener startup takes identity, store, listener, epoch, member roster, and promotion gate"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "wires peer listener services, ledger authority, and background tasks in one startup sequence"
+)]
 pub(super) async fn start_with_mode(
     engine: &EngineContext,
     identity: Identity,
@@ -882,18 +886,6 @@ impl Peering {
         if self.services.sigterm_is_removal {
             let _ = self.handoff_local_runs(deadline).await;
         }
-    }
-
-    /// Retains a saved-identity write-back on this Group member until a
-    /// covering Group backup is announced (ADR 0055).
-    #[cfg(test)]
-    pub(in crate::group) async fn test_retain_writeback(
-        &self,
-        name: String,
-        sealed_record_base64: String,
-    ) -> Result<u64, CallError> {
-        self.retain_saved_identity_writeback(name, sealed_record_base64)
-            .await
     }
 
     /// Checks whether this Daemon is currently in a group as its Lead Daemon.
@@ -2006,16 +1998,17 @@ mod handoff;
 mod leaving;
 mod limits;
 mod politeness;
+mod promote;
 mod renewal;
 mod routing;
 mod run_index;
 mod wire;
 
-pub(in crate::group) use backup::{demote_lead, promote_from_backup};
 pub(in crate::group) use handoff::RemovalSummary;
 pub use handoff::{AdoptedSummary, adopt_runs, adopt_runs_with_hooks};
 pub(super) use leaving::ask_to_leave;
 pub use limits::{TOKEN_CHECK_CACHE_MAX_TTL, TokenCheckCache};
+pub(in crate::group) use promote::{demote_lead, promote_from_backup};
 pub use run_index::reindex_to_lead;
 pub(super) use wire::{Asking, ask_to_join};
 #[cfg(test)]

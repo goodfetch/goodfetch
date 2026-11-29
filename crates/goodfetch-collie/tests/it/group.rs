@@ -1202,3 +1202,210 @@ fn runs_adopt_brings_leftover_run_into_group_and_restarted_member_resumes_only_a
         "restarted worker-a keeps stay-on-a-1 assigned to it"
     );
 }
+
+/// Group backup refuses a local-only Secret provider with
+/// `secret_provider_not_shared`, writes a verified backup with a shared
+/// provider, `group demote` turns a reachable Lead Daemon into an ordinary
+/// Group member, and `group promote --from-backup` records `group_lead_promoted`
+/// in the Audit log and blocks membership changes until a majority of the
+/// previous membership has recorded its lead epoch (ADR 0055, issue 246).
+///
+/// Covers: story:3-113
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end 3-daemon CLI test covering local-KEK refusal, backup, demote, promote, membership guard, and audit verify"
+)]
+fn group_backup_demote_promote_and_membership_change_guard_over_cli() {
+    const KEK_ENV: &str = "CLI_GROUP_KEK";
+    const KEK_VALUE: &str = "cli-group-backup-kek-for-test-only-not-a-secret";
+
+    let lead = TestEnv::new();
+    let worker_a = TestEnv::new();
+    let worker_b = TestEnv::new();
+    let _stop_lead = StopsTheDaemon::of(&lead, COLLIE);
+    let _stop_a = StopsTheDaemon::of(&worker_a, COLLIE);
+    let _stop_b = StopsTheDaemon::of(&worker_b, COLLIE);
+
+    // First verify local-only `keychain:` is refused for `group backup`.
+    let layout = HomeLayout::of(lead.home());
+    std::fs::create_dir_all(layout.per_major()).unwrap();
+    lead.user_configuration(
+        "daemon.idle_timeout = 60000\nrun_state.key_reference = \"keychain:goodfetch/local-group-kek\"\n",
+    );
+    allow_per_daemon_politeness(&lead);
+
+    let init = answered(
+        &lead,
+        &[
+            "group",
+            "init",
+            "--name",
+            "lead",
+            "--peer-address",
+            "127.0.0.1:0",
+        ],
+        "GroupFormed",
+    );
+    let lead_peer = init["peer_address"].as_str().unwrap().to_owned();
+    let auth_key = init["authority_key"].as_str().unwrap().to_owned();
+
+    let backup_path = lead.folder().join("backup.json");
+    assert_eq!(
+        refused(
+            &lead,
+            &[
+                "group",
+                "backup",
+                "--destination",
+                backup_path.to_str().unwrap()
+            ]
+        ),
+        json!("secret_provider_not_shared")
+    );
+
+    // Switch every member to a shared `env:` Secret provider KEK.
+    for (env, is_lead) in [(&lead, true), (&worker_a, false), (&worker_b, false)] {
+        let home_layout = HomeLayout::of(env.home());
+        std::fs::create_dir_all(home_layout.per_major()).unwrap();
+        env.user_configuration(&format!(
+            "daemon.idle_timeout = 60000\nrun_state.key_reference = \"env:{KEK_ENV}\"\n"
+        ));
+        if is_lead {
+            std::fs::write(
+                home_layout.operator_policy(),
+                format!(
+                    "version = \"0.1\"\n\n[settings.politeness]\nsharing = \"per_daemon\"\n\n[settings.run_state]\nkey_reference = \"env:{KEK_ENV}\"\n"
+                ),
+            )
+            .unwrap();
+        }
+    }
+    // Restart lead so it picks up the `env:` KEK in its environment.
+    let _ = answered(&lead, &["daemon", "stop"], "DaemonStatus");
+    let run_kek = |env: &TestEnv, args: &[&str], def: &str| -> Value {
+        let checked = cli(env, COLLIE)
+            .env(KEK_ENV, KEK_VALUE)
+            .args(args)
+            .arg("--json")
+            .json(def)
+            .unwrap();
+        assert_eq!(checked.output.exit, Some(0), "{}", checked.output);
+        checked.documents[0].clone()
+    };
+    let refuse_kek = |env: &TestEnv, args: &[&str]| -> Value {
+        let checked = cli(env, COLLIE)
+            .env(KEK_ENV, KEK_VALUE)
+            .args(args)
+            .arg("--json")
+            .json("CommandFailed")
+            .unwrap();
+        assert_ne!(checked.output.exit, Some(0), "{}", checked.output);
+        checked.documents[0]["error"]["code"].clone()
+    };
+
+    let _ = run_kek(&lead, &["daemon", "start"], "DaemonStatus");
+    let _ = run_kek(&lead, &["group", "lead", "--confirm"], "GroupLeadStatus");
+    let _ = run_kek(&lead, &["daemon", "status"], "DaemonStatus");
+
+    for (member, name) in [(&worker_a, "worker-a"), (&worker_b, "worker-b")] {
+        let minted = run_kek(&lead, &["group", "token"], "JoinTokenMinted");
+        let _ = run_kek(
+            member,
+            &[
+                "group",
+                "join",
+                "--lead",
+                &lead_peer,
+                "--token",
+                minted["token"].as_str().unwrap(),
+                "--authority-key",
+                &auth_key,
+                "--name",
+                name,
+                "--peer-address",
+                "127.0.0.1:0",
+            ],
+            "GroupJoined",
+        );
+    }
+
+    let backed = run_kek(
+        &lead,
+        &[
+            "group",
+            "backup",
+            "--destination",
+            backup_path.to_str().unwrap(),
+        ],
+        "GroupBackupTaken",
+    );
+    let backup_loc = backed["location"].as_str().unwrap().to_owned();
+    assert!(std::path::Path::new(&backup_loc).is_file(), "{backed}");
+
+    // Promotion without `--former-lead-stopped` is refused.
+    assert_eq!(
+        refuse_kek(
+            &worker_a,
+            &["group", "promote", "--from-backup", &backup_loc]
+        ),
+        json!("former_lead_running")
+    );
+
+    // Demote reachable Lead Daemon via `group demote`.
+    let demoted = run_kek(&lead, &["group", "demote"], "GroupDemoted");
+    assert_eq!(demoted["was_lead"], json!(true), "{demoted}");
+    assert_eq!(
+        refuse_kek(&lead, &["group", "lead"]),
+        json!("not_lead_daemon")
+    );
+
+    // Stop worker-b too so promoted worker-a cannot reach a majority of previous
+    // members `{lead, worker-a, worker-b}` yet, and hand-confirm with `--confirm`.
+    let _ = run_kek(&lead, &["daemon", "stop"], "DaemonStatus");
+    let _ = run_kek(&worker_b, &["daemon", "stop"], "DaemonStatus");
+
+    let promoted = run_kek(
+        &worker_a,
+        &[
+            "group",
+            "promote",
+            "--from-backup",
+            &backup_loc,
+            "--former-lead-stopped",
+            "--confirm",
+        ],
+        "GroupPromoted",
+    );
+    assert_eq!(promoted["name"], json!("worker-a"), "{promoted}");
+    assert_eq!(promoted["lead_epoch"], json!(2), "{promoted}");
+    assert_eq!(promoted["confirmed_by_operator"], json!(true), "{promoted}");
+
+    // Membership change (`group revoke`) is blocked until a majority of previous
+    // membership `{lead, worker-a, worker-b}` has recorded lead epoch 2!
+    assert_eq!(
+        refuse_kek(&worker_a, &["group", "revoke", "--name", "worker-b"]),
+        json!("membership_change_blocked")
+    );
+
+    // Audit log carries `group_lead_promoted` and verifies cleanly.
+    let exported = cli(&worker_a, COLLIE)
+        .env(KEK_ENV, KEK_VALUE)
+        .args(["audit", "export"])
+        .run()
+        .unwrap();
+    assert_eq!(exported.exit, Some(0), "{exported}");
+    assert!(
+        exported.stdout.contains("\"kind\":\"group_lead_promoted\""),
+        "expected group_lead_promoted in audit export: {}",
+        exported.stdout
+    );
+    let verified_out = cli(&worker_a, COLLIE)
+        .env(KEK_ENV, KEK_VALUE)
+        .args(["audit", "verify", "--json"])
+        .run()
+        .unwrap();
+    assert_eq!(verified_out.exit, Some(0), "{verified_out}");
+    let verified: Value = serde_json::from_str(&verified_out.stdout).unwrap();
+    assert_eq!(verified["intact"], json!(true), "{verified}");
+}

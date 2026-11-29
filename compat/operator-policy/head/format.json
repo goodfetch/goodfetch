@@ -689,6 +689,23 @@
             },
             "type": "object"
           },
+          "group": {
+            "additionalProperties": false,
+            "properties": {
+              "backup": {
+                "additionalProperties": false,
+                "properties": {
+                  "interval": {
+                    "description": "How often the Lead Daemon writes a periodic Group backup (ADR 0055): 15 minutes by default. Set in user configuration or an Operator policy only.",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
+              }
+            },
+            "type": "object"
+          },
           "http_listener": {
             "additionalProperties": false,
             "properties": {
@@ -4531,6 +4548,34 @@
                     "description": "One thread a core."
                   }
                 ]
+              }
+            },
+            "type": "object"
+          },
+          "group": {
+            "additionalProperties": false,
+            "properties": {
+              "backup": {
+                "additionalProperties": false,
+                "properties": {
+                  "destination": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Where the Lead Daemon writes periodic and on-demand Group backups (ADR 0055): a local directory path or an object-storage URL (`s3://`, `gs://`, `az://`). Set in user configuration or an Operator policy only."
+                  },
+                  "interval": {
+                    "description": "How often the Lead Daemon writes a periodic Group backup (ADR 0055): 15 minutes by default. Set in user configuration or an Operator policy only.",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
               }
             },
             "type": "object"
@@ -11588,6 +11633,34 @@
                     "description": "One thread a core."
                   }
                 ]
+              }
+            },
+            "type": "object"
+          },
+          "group": {
+            "additionalProperties": false,
+            "properties": {
+              "backup": {
+                "additionalProperties": false,
+                "properties": {
+                  "destination": {
+                    "anyOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Where the Lead Daemon writes periodic and on-demand Group backups (ADR 0055): a local directory path or an object-storage URL (`s3://`, `gs://`, `az://`). Set in user configuration or an Operator policy only."
+                  },
+                  "interval": {
+                    "description": "How often the Lead Daemon writes a periodic Group backup (ADR 0055): 15 minutes by default. Set in user configuration or an Operator policy only.",
+                    "minimum": 0,
+                    "type": "integer"
+                  }
+                },
+                "type": "object"
               }
             },
             "type": "object"

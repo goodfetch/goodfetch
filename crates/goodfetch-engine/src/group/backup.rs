@@ -381,9 +381,9 @@ pub(crate) async fn write_backup_location(
     nonce: u64,
     engine: &EngineContext,
     resolved: &Resolved,
-    clock: Clock,
-    blocking: BlockingThreads,
 ) -> Result<(String, u64, String), CallError> {
+    let clock = engine.clock();
+    let blocking = engine.owner().blocking_threads();
     let parsed = Location::parse(destination)
         .map_err(|error| CallError::protocol(ProtocolFailure::InvalidParams, error.to_string()))?;
     match parsed {
@@ -407,7 +407,10 @@ pub(crate) async fn write_backup_location(
             Ok((display, size, sha256))
         }
         Location::Object(mut object) => {
-            if !object.key.ends_with(".json") {
+            let has_json_ext = Path::new(&object.key)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+            if !has_json_ext {
                 let prefix = object.key.trim_end_matches('/');
                 object.key = if prefix.is_empty() {
                     format!("group-backup-{backup_id}.json")
@@ -526,4 +529,260 @@ pub(crate) fn scan_volume_journaled_usage(
         }
     }
     reports
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use goodfetch_protocol::catalog::Product;
+    use goodfetch_protocol::connection::ProductVersion;
+    use goodfetch_protocol::group::{
+        BackupAuthority, BackupMemberWatermark, BackupSlice, BackupUsageLedger,
+        GROUP_BACKUP_VERSION, GroupBackupDocument, JournaledUsageReport, LeadEpoch,
+    };
+    use goodfetch_protocol::run::{LimitScope, LimitSetter, Period, PeriodLength};
+    use goodfetch_protocol::usage::{Limit, REQUESTS};
+    use jiff::Timestamp;
+    use secrecy::SecretString;
+
+    use super::{parse_and_validate_backup, serialize_backup, unwrap_ca_key, wrap_ca_key};
+    use crate::group::leadership::{LeadRefusal, Leadership};
+    use crate::group::store;
+    use crate::ledger::Ledger;
+    use crate::tasks::{BlockingPolicy, TaskOwner};
+    use crate::user_store::UserStore;
+
+    fn sample_backup_doc() -> GroupBackupDocument {
+        let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_hours(491_001);
+        GroupBackupDocument {
+            format_version: GROUP_BACKUP_VERSION,
+            backup_id: "e1-1767603600000".to_owned(),
+            created_at: now,
+            lead_name: "lead".to_owned(),
+            lead_epoch: LeadEpoch::new(1),
+            product: Product::Collie,
+            product_version: ProductVersion::parse("0.1.0").unwrap(),
+            authority: BackupAuthority {
+                name: "goodfetch-group-ca".to_owned(),
+                wrapped_key: "AAAA".to_owned(),
+                key_reference: "env:GOODFETCH_TEST_KEK".to_owned(),
+                certificate: "AAAA".to_owned(),
+                lists_issued: 0,
+            },
+            members: Vec::new(),
+            certificates: Vec::new(),
+            revocations: "AAAA".to_owned(),
+            replicated_stores: Vec::new(),
+            usage_ledger: BackupUsageLedger::default(),
+            run_index: Vec::new(),
+            audit_head: None,
+            audit_entries: Vec::new(),
+            saved_identities: Vec::new(),
+            pending_erasures: Vec::new(),
+            member_watermarks: BTreeMap::new(),
+        }
+    }
+
+    /// Covers: story:3-113
+    #[test]
+    fn ca_key_wrap_round_trips_and_rejects_wrong_kek_aad_or_tamper() {
+        let kek = SecretString::from("synthetic-shared-kek-value-for-test".to_owned());
+        let wrong_kek = SecretString::from("wrong-shared-kek-value-for-test".to_owned());
+        let plain = b"synthetic-ca-private-key-pkcs8-der-payload";
+
+        let wrapped = wrap_ca_key("group-ca-1", plain, &kek).unwrap();
+        let opened = unwrap_ca_key("group-ca-1", &wrapped, &kek).unwrap();
+        assert_eq!(&*opened, plain);
+
+        assert!(unwrap_ca_key("group-ca-1", &wrapped, &wrong_kek).is_err());
+        assert!(unwrap_ca_key("group-ca-other", &wrapped, &kek).is_err());
+
+        let mut tampered = wrapped.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xff;
+        assert!(unwrap_ca_key("group-ca-1", &tampered, &kek).is_err());
+    }
+
+    /// Covers: story:3-113
+    #[test]
+    fn parse_and_validate_backup_accepts_same_version_and_refuses_incompatible() {
+        let doc = sample_backup_doc();
+        let bytes = serialize_backup(&doc).unwrap();
+        let decoded = parse_and_validate_backup(&bytes).unwrap();
+        assert_eq!(decoded.backup_id, doc.backup_id);
+
+        // Under preview major 0 (ADR 0066), an older preview minor is refused
+        // until upgraded.
+        let mut older_preview = doc.clone();
+        older_preview.format_version =
+            goodfetch_protocol::catalog::ProtocolVersion { major: 0, minor: 0 };
+        let err =
+            parse_and_validate_backup(&serialize_backup(&older_preview).unwrap()).unwrap_err();
+        assert_eq!(err.code(), "format_version_unsupported");
+
+        let mut newer_minor = doc.clone();
+        newer_minor.format_version = goodfetch_protocol::catalog::ProtocolVersion {
+            major: GROUP_BACKUP_VERSION.major,
+            minor: GROUP_BACKUP_VERSION.minor + 1,
+        };
+        let err = parse_and_validate_backup(&serialize_backup(&newer_minor).unwrap()).unwrap_err();
+        assert_eq!(err.code(), "format_version_unsupported");
+
+        let mut newer_major = doc;
+        newer_major.format_version = goodfetch_protocol::catalog::ProtocolVersion {
+            major: GROUP_BACKUP_VERSION.major + 1,
+            minor: 0,
+        };
+        let err = parse_and_validate_backup(&serialize_backup(&newer_major).unwrap()).unwrap_err();
+        assert_eq!(err.code(), "format_version_unsupported");
+    }
+
+    /// Covers: story:3-113
+    #[test]
+    fn promoted_lead_blocks_membership_changes_until_previous_majority_records_epoch() {
+        let mut lead = Leadership::promoted(
+            "worker-a",
+            LeadEpoch::new(2),
+            vec![
+                "lead".to_owned(),
+                "worker-a".to_owned(),
+                "worker-b".to_owned(),
+            ],
+        );
+        // Even after operator hand confirmation, membership changes stay blocked
+        // until a majority (2 of 3) of the previous membership records epoch 2.
+        lead.confirm_by_operator().unwrap();
+        assert!(lead.can_act().is_ok());
+        assert_eq!(
+            lead.can_change_membership().unwrap_err(),
+            LeadRefusal::MembershipBlocked {
+                lead_epoch: LeadEpoch::new(2),
+                recorded_by: 1,
+                previous_total: 3,
+            }
+        );
+
+        // Once worker-b records epoch 2 (2 of 3 previous members), membership changes unblock.
+        lead.record_peer_exchange("worker-b", LeadEpoch::new(2));
+        assert_eq!(lead.can_change_membership().unwrap(), LeadEpoch::new(2));
+
+        // Demoting clears lead status.
+        assert!(lead.demote());
+        assert_eq!(lead.can_act().unwrap_err(), LeadRefusal::NotLead);
+    }
+
+    /// Covers: story:3-113
+    #[test]
+    fn retained_slices_charges_and_writebacks_persist_until_covering_backup_watermark() {
+        goodfetch_runtime::current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let dir = tempfile::tempdir().unwrap();
+                let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+                let store = UserStore::open(
+                    dir.path().join("group.sqlite"),
+                    &store::STORE,
+                    None,
+                    Arc::clone(&owner),
+                );
+                let slice = BackupSlice {
+                    slice_id: 7,
+                    limit_id: 1,
+                    period_start: "2026-01-05T00:00:00Z".to_owned(),
+                    run_id: "run-1".to_owned(),
+                    run_epoch: 1,
+                    run_folder: "/tmp/run-1".to_owned(),
+                    size: 50,
+                    charged: None,
+                    state: "held".to_owned(),
+                    taken_at: "2026-01-05T09:00:00Z".to_owned(),
+                };
+                let s1 = store::record_retained_slice(&store, &slice).await.unwrap();
+                let c1 = store::record_retained_charge(&store, 7, 12).await.unwrap();
+                let w1 = store::record_retained_writeback(
+                    &store,
+                    "shop-account".to_owned(),
+                    "c2VhbGVk".to_owned(),
+                )
+                .await
+                .unwrap();
+
+                let retained = store::load_retained_state(&store).await.unwrap();
+                assert_eq!(retained.slices.len(), 1);
+                assert_eq!(retained.charges.len(), 1);
+                assert_eq!(retained.writebacks.len(), 1);
+
+                store::trim_retained_to_watermark(
+                    &store,
+                    "e1-1".to_owned(),
+                    BackupMemberWatermark {
+                        audit_sequence: 0,
+                        ledger_sequence: s1.max(c1),
+                        writeback_sequence: w1,
+                    },
+                )
+                .await
+                .unwrap();
+
+                let after = store::load_retained_state(&store).await.unwrap();
+                assert_eq!(after.slices.len(), 0);
+                assert_eq!(after.charges.len(), 0);
+                assert_eq!(after.writebacks.len(), 0);
+                owner.stop().await;
+            });
+    }
+
+    /// Covers: story:3-113
+    #[test]
+    fn ledger_deduplicates_journaled_usage_by_run_and_journal_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::at(dir.path().join("usage-ledger.sqlite"), None);
+        let now: Timestamp = "2026-01-05T09:00:00Z".parse().unwrap();
+        let scope = LimitScope {
+            kind: "daemon".to_owned(),
+            id: "0.1".to_owned(),
+        };
+        ledger
+            .add_limit(
+                &Limit {
+                    scope: scope.clone(),
+                    usage_kind: REQUESTS.to_owned(),
+                    currency: None,
+                    period: Some(Period {
+                        every: PeriodLength::Day,
+                        time_zone: "UTC".to_owned(),
+                    }),
+                    amount: 100,
+                    must_understand: true,
+                    set_by: LimitSetter::Person,
+                },
+                now,
+            )
+            .unwrap();
+
+        let report = JournaledUsageReport {
+            run_id: "vol-run-1".to_owned(),
+            journal_position: 4,
+            usage_kind: REQUESTS.to_owned(),
+            currency: None,
+            amount: 15,
+            scopes: vec![scope],
+            recorded_at: now.to_string(),
+        };
+        assert_eq!(
+            ledger
+                .report_journaled_usage(std::slice::from_ref(&report))
+                .unwrap(),
+            1
+        );
+        // Re-reporting the same (run_id, journal_position) is deduplicated (0 new rows).
+        assert_eq!(ledger.report_journaled_usage(&[report]).unwrap(), 0);
+        let snap = ledger.snapshot_for_backup().unwrap();
+        assert_eq!(snap.reported_usage.len(), 1);
+        assert_eq!(snap.reported_usage[0].amount, 15);
+    }
 }

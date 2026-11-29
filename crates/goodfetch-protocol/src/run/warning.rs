@@ -48,6 +48,10 @@ pub const CLEAN_UP_RULES_STALE: &str = "clean_up_rules_stale";
 pub const CLEAN_UP_RULES_FALLBACK: &str = "clean_up_rules_fallback";
 /// A Session blocks resource kinds a site can see missing (ADRs 0047, 0117).
 pub const BLOCK_RESOURCES_VISIBLE: &str = "block_resources_visible";
+/// A Session forced Global Privacy Control (`consent.gpc: on`) on an
+/// identity that does not send it by default, or on a Borrowed browser
+/// where only the `Sec-GPC` header can be sent (ADR 0048, issue 758).
+pub const GPC_FORCED: &str = "gpc_forced";
 /// A file the Run writes at its end could not be written at its path (ADR
 /// 0116).
 pub const PATH_NOT_WRITABLE: &str = "path_not_writable";
@@ -62,6 +66,16 @@ pub const PLUGIN_FIGURES: &str = "plugin_figures";
 /// The engine stopped the Run while it stopped on a panic in a part every
 /// Run shares (ADR 0148).
 pub const ENGINE_PANICKED: &str = "engine_panicked";
+/// The browser running an imported Session is not of the browser family that
+/// minted the cookies, so the Session presents a different identity (ADR 0056).
+pub const IMPORTED_IDENTITY_FAMILY_DIFFERS: &str = "imported_identity_family_differs";
+/// Device-bound sessions were found during a live Chromium import; their
+/// refreshed cookies were left out because such a login works only in its own
+/// browser (ADR 0056).
+pub const DEVICE_BOUND_SESSION_EXCLUDED: &str = "device_bound_session_excluded";
+/// The source browser did not support `Network.enableDeviceBoundSessions`, so
+/// device-bound sessions could not be checked during import (ADR 0056).
+pub const DEVICE_BOUND_SESSION_PROBE_UNAVAILABLE: &str = "device_bound_session_probe_unavailable";
 /// A schema of the Run marked one or more fields as personal (ADR 0016).
 pub const PERSONAL_DATA_NOTICE: &str = "personal_data_notice";
 
@@ -76,7 +90,7 @@ const fn warning(name: &'static str, description: &'static str) -> SharedTypeVal
 
 /// The warning codes both Products hand over to a Run's report (ADR
 /// 0102); Foxhound adds its own.
-pub const WARNING_CODES: [SharedTypeValue; 26] = [
+pub const WARNING_CODES: [SharedTypeValue; 30] = [
     warning(FINGERPRINT_NONE, "A Session ran with no fingerprint."),
     warning(
         FINGERPRINT_JS_INJECTION,
@@ -142,6 +156,10 @@ pub const WARNING_CODES: [SharedTypeValue; 26] = [
         "A Session's `browser.block_resources` blocks loads a site can see missing, which few people block.",
     ),
     warning(
+        GPC_FORCED,
+        "A Session's `consent.gpc: on` forces Global Privacy Control on a browser identity that does not send it by default, or on a Borrowed browser where only the `Sec-GPC` header is sent without `navigator.globalPrivacyControl`.",
+    ),
+    warning(
         PATH_NOT_WRITABLE,
         "A file the Run writes at its end could not be written at its path.",
     ),
@@ -161,6 +179,18 @@ pub const WARNING_CODES: [SharedTypeValue; 26] = [
     warning(
         ENGINE_PANICKED,
         "The engine stopped the Run as it stopped on a bug in a part every Run shares; a start with its Run ID resumes it.",
+    ),
+    warning(
+        IMPORTED_IDENTITY_FAMILY_DIFFERS,
+        "The running browser is not of the family that minted the imported cookies, so the Session presents a different browser identity (ADR 0056).",
+    ),
+    warning(
+        DEVICE_BOUND_SESSION_EXCLUDED,
+        "Refreshed cookies of device-bound sessions were left out of the import; such a login works only in its own browser (ADR 0056).",
+    ),
+    warning(
+        DEVICE_BOUND_SESSION_PROBE_UNAVAILABLE,
+        "The source browser did not support Network.enableDeviceBoundSessions, so device-bound sessions could not be checked during import (ADR 0056).",
     ),
     warning(
         PERSONAL_DATA_NOTICE,

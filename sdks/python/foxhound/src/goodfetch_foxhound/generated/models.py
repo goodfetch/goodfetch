@@ -60,6 +60,7 @@ from goodfetch_collie_client.unknown_member import UnknownMember
 from goodfetch_foxhound.generated.open_values import (
     BlockCause,
     CrawlHookStage,
+    FetchTier,
     NotAddedReason,
     OutcomeKind,
     SkipReason,
@@ -128,6 +129,30 @@ class AutoPartitions(StrEnum):
 
     auto = "auto"
     """One Partition per eligible Group member."""
+
+
+class BrowserRequiredDetails(BaseModel):
+    """What `browser_required` details (ADR 0093)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    call: str
+    """
+    The call the tier cannot serve exactly, by its operation's name, or
+    the setting that judges the request's own document in its place:
+    `session.page_check` for a page its markup cannot judge, and
+    `fetch.encoding` for one only a guess could decode; or the part of
+    the crawl request the tier cannot send: `crawl_request.method` for
+    a method other than `GET`, and `crawl_request.body` for a body.
+    """
+    key: str
+    """The setting that forced the tier: `fetch.tier`."""
+    label: str | None = None
+    """The Label whose requests it forced, when it was set on one."""
+    tier: FetchTier
+    """The tier it forced."""
 
 
 class CertificateExceptionKind(StrEnum):
@@ -1025,27 +1050,6 @@ class FetchHandlerFailedDetails(BaseModel):
     The SDK handler's name when an SDK handler failed; absent for a process
     Plugin.
     """
-
-
-class FetchTier(StrEnum):
-    """
-    A tier that fetches a crawl request's document (ADR 0020), from the
-    cheapest up.
-    """
-
-    http = "http"
-    """
-    An HTTP request, over reqwest in `standard` and `identified`
-    Sessions.
-    """
-    discovered_api = "discovered_api"
-    """The site's own API, found from its pages."""
-    browser_fetch = "browser_fetch"
-    """A request sent from a browser page's context."""
-    light_browser = "light_browser"
-    """A browser that runs scripts without layout."""
-    browser = "browser"
-    """Collie's browser page."""
 
 
 class FieldFilter1(BaseModel):
@@ -2774,6 +2778,7 @@ class TierProvenance(BaseModel):
 
     model_config = ConfigDict(
         extra="allow",
+        arbitrary_types_allowed=True,
     )
     call: str | None = None
     """
@@ -2871,8 +2876,8 @@ class WallKind(StrEnum):
 
 class WallMarker(BaseModel):
     """
-    The `wall` marker of a Record whose page was read past a Wall (ADR
-    0052), which Dataset queries and every Export format filter on.
+    The `wall` marker of a page read past a Wall (ADR 0052), which Dataset
+    queries and every Export format filter on.
     """
 
     model_config = ConfigDict(
@@ -2900,29 +2905,6 @@ class WriteMode(StrEnum):
     """The Records are written apart, then swapped in at once."""
     history = "history"
     """Each Record of a key is kept as a version, valid from and to."""
-
-
-class BrowserRequiredDetails(BaseModel):
-    """What `browser_required` details (ADR 0093)."""
-
-    model_config = ConfigDict(
-        extra="allow",
-    )
-    call: str
-    """
-    The call the tier cannot serve exactly, by its operation's name, or
-    the setting that judges the request's own document in its place:
-    `session.page_check` for a page its markup cannot judge, and
-    `fetch.encoding` for one only a guess could decode; or the part of
-    the crawl request the tier cannot send: `crawl_request.method` for
-    a method other than `GET`, and `crawl_request.body` for a body.
-    """
-    key: str
-    """The setting that forced the tier: `fetch.tier`."""
-    label: str | None = None
-    """The Label whose requests it forced, when it was set on one."""
-    tier: FetchTier
-    """The tier it forced."""
 
 
 class CrawlExtraction(BaseModel):

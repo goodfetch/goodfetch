@@ -82,6 +82,7 @@ fn listener_name(kind: ListenerKind) -> &'static str {
         ListenerKind::LiveView => "live_view",
         ListenerKind::PeerLink => "peer_link",
         ListenerKind::McpHttp => "mcp_http",
+        ListenerKind::LentPage => "lent_page",
     }
 }
 

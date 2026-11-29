@@ -194,6 +194,29 @@ class AsyncSession(AsyncHandle):
         self._host = host
         super().__init__(host, "session", "session_id")
 
+    async def add_cookies(self, cookies: list[models.NewCookie]) -> models.SessionCookiesChanged:
+        """Adds cookies to a Session's browser context, affecting subsequent navigations and `page.request` calls. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.add_cookies")
+        return result_of(models.SessionCookiesChanged, await self._host.call("session.add_cookies", models.AddCookiesParams(session_id=self._host.id, cookies=cookies)))
+
+    async def clear_cookies(self, *, domain: str | None | NotGiven = not_given, name: str | None | NotGiven = not_given, path: str | None | NotGiven = not_given) -> models.SessionCookiesChanged:
+        """Clears cookies from a Session's browser context, optionally filtered by `name`, `domain`, or `path`. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.clear_cookies")
+        params = models.ClearCookiesParams(session_id=self._host.id)
+        if not isinstance(domain, NotGiven):
+            params.domain = domain
+        if not isinstance(name, NotGiven):
+            params.name = name
+        if not isinstance(path, NotGiven):
+            params.path = path
+        return result_of(models.SessionCookiesChanged, await self._host.call("session.clear_cookies", params))
+
     async def close(self) -> None:
         """Closes the Session: its pages and its browser context close, and its pages' admissions go back to the Resource governor; a Borrowed browser is never closed. A later call on the Session or one of its pages raises `closed`, and closing it again changes nothing.
 
@@ -201,6 +224,17 @@ class AsyncSession(AsyncHandle):
         """
         warn_experimental("session.close")
         await self._host.close("session.close", models.SessionParams(session_id=self._host.id))
+
+    async def cookies(self, *, urls: list[str] | None | NotGiven = not_given) -> list[models.Cookie]:
+        """Reads a Session's cookies carrying Playwright's fields with RFC 3339 UTC expiries (`null` for session cookies). Offered in the SDKs only so cookies never reach a model, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.cookies")
+        params = models.SessionCookiesParams(session_id=self._host.id)
+        if not isinstance(urls, NotGiven):
+            params.urls = urls
+        return result_of(models.SessionCookiesResult, await self._host.call("session.cookies", params)).cookies
 
     async def new_page(self, *, settings: PageSettings | NotGiven = not_given) -> AsyncPage:
         """Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises `closed`.
@@ -222,6 +256,14 @@ class AsyncSession(AsyncHandle):
         """
         warn_experimental("session.pages")
         return result_of(models.SessionPages, await self._host.call("session.pages", models.SessionParams(session_id=self._host.id))).pages
+
+    async def save_identity(self, name: str) -> str:
+        """Saves the Session's cookies and storage as a named Saved identity (ADR 0092). Refused with `session_not_savable` on a Profile directory used in place, naming the import that would work.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.save_identity")
+        return result_of(models.IdentitySaved, await self._host.call("session.save_identity", models.SaveIdentityParams(session_id=self._host.id, name=name))).name
 
     def on(self, event: Literal["page"], listener: AsyncListener[AsyncPage]) -> Subscription:
         """Listens to one of the Session's events, armed when the call arrives: the call stays in flight, and the engine publishes that event of the Session on its event stream, lossless, which `events.subscribe` reads under its credits. Cancelling the call removes the listener; it answers when the Session closes or its Run ends.
@@ -262,6 +304,157 @@ _PAGE_EVENTS: dict[str, tuple[str, type[BaseModel]]] = {
 """Each event `page.on` listens to, under Playwright's name (ADR 0081): its name on the wire, and the model of what its listener gets."""
 
 
+class AsyncPageKeyboard:
+    """The `keyboard` of a `page` (ADR 0099)."""
+
+    def __init__(self, host: AsyncHandleHost[models.PageId]) -> None:
+        """Takes what it reaches its engine through; a program never constructs one."""
+        self._host = host
+
+    async def down(self, key: str) -> models.Acted:
+        """Presses a key down, as a keyboard does, on whatever has focus, and holds it until `page.keyboard.up` releases it: a modifier held so is held for every later input. A key already down repeats. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.keyboard.down")
+        return result_of(models.Acted, await self._host.call("page.keyboard.down", models.KeyboardKeyParams(page_id=self._host.id, key=key)))
+
+    async def insert_text(self, text: str) -> models.Acted:
+        """Inserts a text where the focused element's selection is, as an input method commits it: an `input` event, and no key event. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.keyboard.insert_text")
+        return result_of(models.Acted, await self._host.call("page.keyboard.insert_text", models.KeyboardInsertTextParams(page_id=self._host.id, text=text)))
+
+    async def press(self, key: str, *, delay: int | None | NotGiven = not_given) -> models.Acted:
+        """Presses a key or a combination, as a keyboard does, on whatever has focus: each key goes down in order, then comes up in the reverse order, with the keys `page.keyboard.down` holds. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.keyboard.press")
+        params = models.KeyboardPressParams(page_id=self._host.id, key=key)
+        if not isinstance(delay, NotGiven):
+            params.delay = delay
+        return result_of(models.Acted, await self._host.call("page.keyboard.press", params))
+
+    async def type(self, text: str, *, delay: int | None | NotGiven = not_given) -> models.Acted:
+        """Types a text into whatever has focus, one character at a time: a character a US keyboard has is pressed as a key, a line break as `Enter`, and any other is inserted as an input method commits it. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.keyboard.type")
+        params = models.KeyboardTypeParams(page_id=self._host.id, text=text)
+        if not isinstance(delay, NotGiven):
+            params.delay = delay
+        return result_of(models.Acted, await self._host.call("page.keyboard.type", params))
+
+    async def up(self, key: str) -> models.Acted:
+        """Releases a key, as a keyboard does, on whatever has focus. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.keyboard.up")
+        return result_of(models.Acted, await self._host.call("page.keyboard.up", models.KeyboardKeyParams(page_id=self._host.id, key=key)))
+
+
+class AsyncPageMouse:
+    """The `mouse` of a `page` (ADR 0099)."""
+
+    def __init__(self, host: AsyncHandleHost[models.PageId]) -> None:
+        """Takes what it reaches its engine through; a program never constructs one."""
+        self._host = host
+
+    async def click(self, x: float, y: float, *, button: Literal["left", "right", "middle"] | None | NotGiven = not_given, click_count: int | None | NotGiven = not_given, delay: int | None | NotGiven = not_given) -> models.Acted:
+        """Moves the mouse to a point of the page's viewport and clicks there: the button goes down and up `click_count` times. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.mouse.click")
+        params = models.MouseClickParams(page_id=self._host.id, x=x, y=y)
+        if not isinstance(button, NotGiven):
+            params.button = None if button is None else models.MouseButton(button)
+        if not isinstance(click_count, NotGiven):
+            params.click_count = click_count
+        if not isinstance(delay, NotGiven):
+            params.delay = delay
+        return result_of(models.Acted, await self._host.call("page.mouse.click", params))
+
+    async def dblclick(self, x: float, y: float, *, button: Literal["left", "right", "middle"] | None | NotGiven = not_given, delay: int | None | NotGiven = not_given) -> models.Acted:
+        """Moves the mouse to a point of the page's viewport and double-clicks there: two clicks, the second a `dblclick`. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.mouse.dblclick")
+        params = models.MouseDblclickParams(page_id=self._host.id, x=x, y=y)
+        if not isinstance(button, NotGiven):
+            params.button = None if button is None else models.MouseButton(button)
+        if not isinstance(delay, NotGiven):
+            params.delay = delay
+        return result_of(models.Acted, await self._host.call("page.mouse.dblclick", params))
+
+    async def down(self, *, button: Literal["left", "right", "middle"] | None | NotGiven = not_given, click_count: int | None | NotGiven = not_given) -> models.Acted:
+        """Presses a mouse button where the mouse is, and holds it until `page.mouse.up` releases it. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.mouse.down")
+        params = models.MouseButtonParams(page_id=self._host.id)
+        if not isinstance(button, NotGiven):
+            params.button = None if button is None else models.MouseButton(button)
+        if not isinstance(click_count, NotGiven):
+            params.click_count = click_count
+        return result_of(models.Acted, await self._host.call("page.mouse.down", params))
+
+    async def move(self, x: float, y: float, *, steps: int | None | NotGiven = not_given) -> models.Acted:
+        """Moves the mouse to a point of the page's viewport, through `steps` moves, with the buttons and keys held down. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.mouse.move")
+        params = models.MouseMoveParams(page_id=self._host.id, x=x, y=y)
+        if not isinstance(steps, NotGiven):
+            params.steps = steps
+        return result_of(models.Acted, await self._host.call("page.mouse.move", params))
+
+    async def up(self, *, button: Literal["left", "right", "middle"] | None | NotGiven = not_given, click_count: int | None | NotGiven = not_given) -> models.Acted:
+        """Releases a mouse button where the mouse is. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.mouse.up")
+        params = models.MouseButtonParams(page_id=self._host.id)
+        if not isinstance(button, NotGiven):
+            params.button = None if button is None else models.MouseButton(button)
+        if not isinstance(click_count, NotGiven):
+            params.click_count = click_count
+        return result_of(models.Acted, await self._host.call("page.mouse.up", params))
+
+    async def wheel(self, delta_x: float, delta_y: float) -> models.Acted:
+        """Turns the mouse wheel where the mouse is: a `wheel` event, which scrolls what is under the mouse unless the page cancels it. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.mouse.wheel")
+        return result_of(models.Acted, await self._host.call("page.mouse.wheel", models.MouseWheelParams(page_id=self._host.id, delta_x=delta_x, delta_y=delta_y)))
+
+
+class AsyncPageTouchscreen:
+    """The `touchscreen` of a `page` (ADR 0099)."""
+
+    def __init__(self, host: AsyncHandleHost[models.PageId]) -> None:
+        """Takes what it reaches its engine through; a program never constructs one."""
+        self._host = host
+
+    async def tap(self, x: float, y: float) -> models.Acted:
+        """Taps a point of the page's viewport with one finger: a touch starts there and ends. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.touchscreen.tap")
+        return result_of(models.Acted, await self._host.call("page.touchscreen.tap", models.TouchscreenTapParams(page_id=self._host.id, x=x, y=y)))
+
+
 class AsyncPage(AsyncHandle):
     """A `page` a program holds: the members the catalog gives it (ADR 0099)."""
 
@@ -270,6 +463,24 @@ class AsyncPage(AsyncHandle):
         self._host = host
         self._session = session
         super().__init__(host, "page", "page_id")
+        self._keyboard = AsyncPageKeyboard(host)
+        self._mouse = AsyncPageMouse(host)
+        self._touchscreen = AsyncPageTouchscreen(host)
+
+    @property
+    def keyboard(self) -> AsyncPageKeyboard:
+        """Its `keyboard`."""
+        return self._keyboard
+
+    @property
+    def mouse(self) -> AsyncPageMouse:
+        """Its `mouse`."""
+        return self._mouse
+
+    @property
+    def touchscreen(self) -> AsyncPageTouchscreen:
+        """Its `touchscreen`."""
+        return self._touchscreen
 
     @property
     def session(self) -> AsyncSession:
@@ -308,22 +519,32 @@ class AsyncPage(AsyncHandle):
         warn_experimental("page.formats")
         return result_of(models.PageFormats, await self._host.call("page.formats", models.FormatsParams(page_id=self._host.id, formats=formats)))
 
-    async def go_back(self) -> AsyncResponse | None:
-        """Goes back one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go back to. The back/forward cache is off, so a document always loads again (ADR 0121).
+    async def go_back(self, *, timeout: timedelta | None | NotGiven = not_given) -> AsyncResponse | None:
+        """Goes back one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go back to. The back/forward cache is off, so a document always loads again (ADR 0121). A navigation past its `timeout`, or `timeout.navigation` without one, raises `deadline_exceeded`.
+
+        Left out, `timeout` takes the Run's `timeout.navigation`, by default `timedelta(seconds=30)`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("page.go_back")
-        response = result_of(models.Navigated, await self._host.call("page.go_back", models.PageParams(page_id=self._host.id))).response
+        params = models.PageParams(page_id=self._host.id)
+        if not isinstance(timeout, NotGiven):
+            params.timeout = timeout_of(timeout, "timeout.navigation")
+        response = result_of(models.Navigated, await self._host.call("page.go_back", params, timeout_setting="timeout.navigation")).response
         return None if response is None else AsyncResponse(self._host, response)
 
-    async def go_forward(self) -> AsyncResponse | None:
-        """Goes forward one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go forward to. The back/forward cache is off, so a document always loads again (ADR 0121).
+    async def go_forward(self, *, timeout: timedelta | None | NotGiven = not_given) -> AsyncResponse | None:
+        """Goes forward one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go forward to. The back/forward cache is off, so a document always loads again (ADR 0121). A navigation past its `timeout`, or `timeout.navigation` without one, raises `deadline_exceeded`.
+
+        Left out, `timeout` takes the Run's `timeout.navigation`, by default `timedelta(seconds=30)`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("page.go_forward")
-        response = result_of(models.Navigated, await self._host.call("page.go_forward", models.PageParams(page_id=self._host.id))).response
+        params = models.PageParams(page_id=self._host.id)
+        if not isinstance(timeout, NotGiven):
+            params.timeout = timeout_of(timeout, "timeout.navigation")
+        response = result_of(models.Navigated, await self._host.call("page.go_forward", params, timeout_setting="timeout.navigation")).response
         return None if response is None else AsyncResponse(self._host, response)
 
     async def goto(self, url: str, *, timeout: timedelta | None | NotGiven = not_given, wait_until: Literal["commit", "domcontentloaded", "load"] | None | NotGiven = not_given) -> AsyncResponse | None:
@@ -342,6 +563,48 @@ class AsyncPage(AsyncHandle):
         response = result_of(models.Navigated, await self._host.call("page.goto", params, timeout_setting="timeout.navigation")).response
         return None if response is None else AsyncResponse(self._host, response)
 
+    async def lend(self) -> models.CdpEndpointOpened:
+        """Opens a scoped WebSocket CDP endpoint for a third-party automation library (Playwright, Puppeteer, Browser Use) showing only the lent page's Session (ADR 0089). Checks `Host`, `Origin` and a per-attach header token, marks the Session `Lent` (refusing a second lend on the Session with `session_reserved`), marks program results unguarded, stops Secret typing while attached, and re-applies Session state when the attach ends. Raises `capability_unavailable` on Firefox, WebKit, or a `stealth` Session without `stealth.allow_runtime`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.lend")
+        return result_of(models.CdpEndpointOpened, await self._host.call("page.lend", models.PageLendParams(page_id=self._host.id)))
+
+    async def local_storage(self, action: models.WebStorageAction) -> models.PageStorageResult:
+        """Reads or mutates `window.localStorage` (`items`, `get_item`, `set_item`, `remove_item`, `clear`) on the page's current origin. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.local_storage")
+        return result_of(models.PageStorageResult, await self._host.call("page.local_storage", models.PageStorageParams(page_id=self._host.id, action=action)))
+
+    async def new_cdp_session(self) -> AsyncCDPSession:
+        """Opens a raw CDP session on the page over the program's own connection, reaching only its page's target (ADR 0085). Marks results unguarded, records the attach in the Audit log, stops Secret typing while open, holds the page for the browser pool, and binds to a handler's lease check. Raises `capability_unavailable` on Firefox and WebKit.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.new_cdp_session")
+        opened = result_of(models.CdpSessionOpened, await self._host.call("page.new_cdp_session", models.PageNewCdpSessionParams(page_id=self._host.id)))
+        return AsyncCDPSession(self._host.child(opened.cdp_session_id))
+
+    async def pause(self, *, reason: str | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given, until: models.PauseUntil | None | NotGiven = not_given) -> models.HumanPauseResult:
+        """Waits for a person in the headful window or the Live view, stopping every enclosing clock while Limits keep counting, holding the page's later Gestures while reads and waits run, and ending when `until` holds or a person answers `page.pause_answer` (ADRs 0092 and 0113). Closing the page's window or quitting the browser ends the pause with `call_cancelled` naming what closed, never `human_pause_declined`.
+
+        Left out, `timeout` takes the Run's `timeout.human_pause`, by default `timedelta(days=1)`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.pause")
+        params = models.PagePauseParams(page_id=self._host.id)
+        if not isinstance(reason, NotGiven):
+            params.reason = reason
+        if not isinstance(timeout, NotGiven):
+            params.timeout = timeout_of(timeout, "timeout.human_pause")
+        if not isinstance(until, NotGiven):
+            params.until = until
+        return result_of(models.HumanPauseResult, await self._host.call("page.pause", params, timeout_setting="timeout.human_pause"))
+
     async def read(self, fields: dict[str, models.PageField]) -> models.PageRead:
         """Reads the named fields from the page's current document in one call and answers each one's value: a value field's from the first element its CSS or XPath locator finds, its text or one attribute, optionally a `match` group, then its Value transform; a list's from every element its locator finds; rows' from each element a base locator finds, each row one object of its fields read under that element. A value the page does not give is null, and `unread` names it with why: a row lacking a field keeps its other fields. It never waits: an absent element is an answer. It needs neither layout nor pixels, so every tier serves it, and in the browser it is one read of the page whatever the number of fields.
 
@@ -350,13 +613,18 @@ class AsyncPage(AsyncHandle):
         warn_experimental("page.read")
         return result_of(models.PageRead, await self._host.call("page.read", models.PageReadParams(page_id=self._host.id, fields=fields)))
 
-    async def reload(self) -> AsyncResponse | None:
-        """Loads the page's document again and waits for its `load` event, answering the document's response: a 404 or a 500 is a response, a value. A navigation that reaches no document raises `navigation_failed`, and one another navigation supersedes before it committed `navigation_interrupted`.
+    async def reload(self, *, timeout: timedelta | None | NotGiven = not_given) -> AsyncResponse | None:
+        """Loads the page's document again and waits for its `load` event, answering the document's response: a 404 or a 500 is a response, a value. A navigation that reaches no document raises `navigation_failed`, one another navigation supersedes before it committed `navigation_interrupted`, and one past its `timeout`, or `timeout.navigation` without one, `deadline_exceeded`.
+
+        Left out, `timeout` takes the Run's `timeout.navigation`, by default `timedelta(seconds=30)`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("page.reload")
-        response = result_of(models.Navigated, await self._host.call("page.reload", models.PageParams(page_id=self._host.id))).response
+        params = models.PageParams(page_id=self._host.id)
+        if not isinstance(timeout, NotGiven):
+            params.timeout = timeout_of(timeout, "timeout.navigation")
+        response = result_of(models.Navigated, await self._host.call("page.reload", params, timeout_setting="timeout.navigation")).response
         return None if response is None else AsyncResponse(self._host, response)
 
     async def request(self, url: str, *, headers: dict[str, str] | None | NotGiven = not_given, json_secrets: list[models.JsonSecret] | None | NotGiven = not_given, max_redirects: int | None | NotGiven = not_given, method: str | None | NotGiven = not_given, post_data: str | None | NotGiven = not_given, secret_headers: dict[str, models.SecretHeader] | None | NotGiven = not_given) -> AsyncResponse:
@@ -379,6 +647,14 @@ class AsyncPage(AsyncHandle):
         if not isinstance(secret_headers, NotGiven):
             params.secret_headers = secret_headers
         return AsyncResponse(self._host, result_of(models.PageResponse, await self._host.call("page.request", params)))
+
+    async def session_storage(self, action: models.WebStorageAction) -> models.PageStorageResult:
+        """Reads or mutates `window.sessionStorage` (`items`, `get_item`, `set_item`, `remove_item`, `clear`) on the page's current origin (per-page tab storage). Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.session_storage")
+        return result_of(models.PageStorageResult, await self._host.call("page.session_storage", models.PageStorageParams(page_id=self._host.id, action=action)))
 
     async def wait_for_function(self, function: str, *, arg: Any | NotGiven = not_given, polling_interval: int | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given, world: Literal["main", "isolated"] | None | NotGiven = not_given) -> Any | None:
         """Runs a page function in the page's main frame, as `page.evaluate` does, again at each polling interval and in each new document, until its result is truthy, and answers that result as JSON. A value outside JSON raises `page_value_invalid`, an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
@@ -569,13 +845,16 @@ class AsyncLocator(AsyncHandle):
             params.world = None if world is None else models.World(world)
         return result_of(models.Evaluated, await self._host.call("locator.evaluate_all", params)).value
 
-    async def fill(self, value: str) -> models.Acted:
+    async def fill(self, value: str, *, secret: str | None | NotGiven = not_given) -> models.Acted:
         """Replaces the text of the field the locator matches, once it is unique, visible, enabled and editable, with text the page receives as typed input, until `timeout.action` passes. An input whose value a person picks rather than types (a date, a time, a month, a week, a local date and time, a colour or a range) has its value set, firing `input` and `change`, and a value it does not take fails with `invalid_params`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("locator.fill")
-        return result_of(models.Acted, await self._host.call("locator.fill", models.FillParams(locator=self._host.id, value=value)))
+        params = models.FillParams(locator=self._host.id, value=value)
+        if not isinstance(secret, NotGiven):
+            params.secret = secret
+        return result_of(models.Acted, await self._host.call("locator.fill", params))
 
     async def press(self, key: str) -> models.Acted:
         """Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).
@@ -689,6 +968,34 @@ class AsyncSchedule(AsyncHandle):
         if not isinstance(timeout, NotGiven):
             params.timeout = timeout_of(timeout, "timeout.wait")
         return result_of(models.ScheduleInfo, await self._host.call("schedule.info", params, timeout_setting="timeout.wait"))
+
+
+class AsyncCDPSession(AsyncHandle):
+    """A `cdp_session` a program holds: the members the catalog gives it (ADR 0099)."""
+
+    def __init__(self, host: AsyncHandleHost[models.CdpSessionId]) -> None:
+        """Takes what it reaches its engine through; a program never constructs one."""
+        self._host = host
+        super().__init__(host, "cdp_session", "cdp_session_id")
+
+    async def close(self) -> models.CdpSessionClosed:
+        """Closes the raw CDP session, releasing its page hold and external-reader mark; closing an already-closed CDP session succeeds.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("cdp_session.close")
+        return result_of(models.CdpSessionClosed, await self._host.call("cdp_session.close", models.CdpSessionCloseParams(cdp_session_id=self._host.id)))
+
+    async def send(self, method: str, *, params: Any | NotGiven = not_given) -> Any:
+        """Sends a raw CDP command on the CDP session's page target without queuing behind a Collie call (ADR 0085). Refuses commands that attach or close other targets, close the target, or close a Borrowed browser with `cdp_command_refused`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("cdp_session.send")
+        _params = models.CdpSessionSendParams(cdp_session_id=self._host.id, method=method)
+        if not isinstance(params, NotGiven):
+            _params.params = params
+        return result_of(models.CdpSessionAnswer, await self._host.call("cdp_session.send", _params)).result
 
 
 class Run(Handle):
@@ -862,6 +1169,29 @@ class Session(Handle):
         self._host = host
         super().__init__(host, "session", "session_id")
 
+    def add_cookies(self, cookies: list[models.NewCookie]) -> models.SessionCookiesChanged:
+        """Adds cookies to a Session's browser context, affecting subsequent navigations and `page.request` calls. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.add_cookies")
+        return result_of(models.SessionCookiesChanged, self._host.call("session.add_cookies", models.AddCookiesParams(session_id=self._host.id, cookies=cookies)))
+
+    def clear_cookies(self, *, domain: str | None | NotGiven = not_given, name: str | None | NotGiven = not_given, path: str | None | NotGiven = not_given) -> models.SessionCookiesChanged:
+        """Clears cookies from a Session's browser context, optionally filtered by `name`, `domain`, or `path`. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.clear_cookies")
+        params = models.ClearCookiesParams(session_id=self._host.id)
+        if not isinstance(domain, NotGiven):
+            params.domain = domain
+        if not isinstance(name, NotGiven):
+            params.name = name
+        if not isinstance(path, NotGiven):
+            params.path = path
+        return result_of(models.SessionCookiesChanged, self._host.call("session.clear_cookies", params))
+
     def close(self) -> None:
         """Closes the Session: its pages and its browser context close, and its pages' admissions go back to the Resource governor; a Borrowed browser is never closed. A later call on the Session or one of its pages raises `closed`, and closing it again changes nothing.
 
@@ -869,6 +1199,17 @@ class Session(Handle):
         """
         warn_experimental("session.close")
         self._host.close("session.close", models.SessionParams(session_id=self._host.id))
+
+    def cookies(self, *, urls: list[str] | None | NotGiven = not_given) -> list[models.Cookie]:
+        """Reads a Session's cookies carrying Playwright's fields with RFC 3339 UTC expiries (`null` for session cookies). Offered in the SDKs only so cookies never reach a model, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.cookies")
+        params = models.SessionCookiesParams(session_id=self._host.id)
+        if not isinstance(urls, NotGiven):
+            params.urls = urls
+        return result_of(models.SessionCookiesResult, self._host.call("session.cookies", params)).cookies
 
     def new_page(self, *, settings: PageSettings | NotGiven = not_given) -> Page:
         """Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises `closed`.
@@ -890,6 +1231,14 @@ class Session(Handle):
         """
         warn_experimental("session.pages")
         return result_of(models.SessionPages, self._host.call("session.pages", models.SessionParams(session_id=self._host.id))).pages
+
+    def save_identity(self, name: str) -> str:
+        """Saves the Session's cookies and storage as a named Saved identity (ADR 0092). Refused with `session_not_savable` on a Profile directory used in place, naming the import that would work.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("session.save_identity")
+        return result_of(models.IdentitySaved, self._host.call("session.save_identity", models.SaveIdentityParams(session_id=self._host.id, name=name))).name
 
     def on(self, event: Literal["page"], listener: Listener[Page]) -> Subscription:
         """Listens to one of the Session's events, armed when the call arrives: the call stays in flight, and the engine publishes that event of the Session on its event stream, lossless, which `events.subscribe` reads under its credits. Cancelling the call removes the listener; it answers when the Session closes or its Run ends.
@@ -913,6 +1262,157 @@ class Session(Handle):
         self.close()
 
 
+class PageKeyboard:
+    """The `keyboard` of a `page` (ADR 0099)."""
+
+    def __init__(self, host: HandleHost[models.PageId]) -> None:
+        """Takes what it reaches its engine through; a program never constructs one."""
+        self._host = host
+
+    def down(self, key: str) -> models.Acted:
+        """Presses a key down, as a keyboard does, on whatever has focus, and holds it until `page.keyboard.up` releases it: a modifier held so is held for every later input. A key already down repeats. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.keyboard.down")
+        return result_of(models.Acted, self._host.call("page.keyboard.down", models.KeyboardKeyParams(page_id=self._host.id, key=key)))
+
+    def insert_text(self, text: str) -> models.Acted:
+        """Inserts a text where the focused element's selection is, as an input method commits it: an `input` event, and no key event. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.keyboard.insert_text")
+        return result_of(models.Acted, self._host.call("page.keyboard.insert_text", models.KeyboardInsertTextParams(page_id=self._host.id, text=text)))
+
+    def press(self, key: str, *, delay: int | None | NotGiven = not_given) -> models.Acted:
+        """Presses a key or a combination, as a keyboard does, on whatever has focus: each key goes down in order, then comes up in the reverse order, with the keys `page.keyboard.down` holds. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.keyboard.press")
+        params = models.KeyboardPressParams(page_id=self._host.id, key=key)
+        if not isinstance(delay, NotGiven):
+            params.delay = delay
+        return result_of(models.Acted, self._host.call("page.keyboard.press", params))
+
+    def type(self, text: str, *, delay: int | None | NotGiven = not_given) -> models.Acted:
+        """Types a text into whatever has focus, one character at a time: a character a US keyboard has is pressed as a key, a line break as `Enter`, and any other is inserted as an input method commits it. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.keyboard.type")
+        params = models.KeyboardTypeParams(page_id=self._host.id, text=text)
+        if not isinstance(delay, NotGiven):
+            params.delay = delay
+        return result_of(models.Acted, self._host.call("page.keyboard.type", params))
+
+    def up(self, key: str) -> models.Acted:
+        """Releases a key, as a keyboard does, on whatever has focus. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.keyboard.up")
+        return result_of(models.Acted, self._host.call("page.keyboard.up", models.KeyboardKeyParams(page_id=self._host.id, key=key)))
+
+
+class PageMouse:
+    """The `mouse` of a `page` (ADR 0099)."""
+
+    def __init__(self, host: HandleHost[models.PageId]) -> None:
+        """Takes what it reaches its engine through; a program never constructs one."""
+        self._host = host
+
+    def click(self, x: float, y: float, *, button: Literal["left", "right", "middle"] | None | NotGiven = not_given, click_count: int | None | NotGiven = not_given, delay: int | None | NotGiven = not_given) -> models.Acted:
+        """Moves the mouse to a point of the page's viewport and clicks there: the button goes down and up `click_count` times. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.mouse.click")
+        params = models.MouseClickParams(page_id=self._host.id, x=x, y=y)
+        if not isinstance(button, NotGiven):
+            params.button = None if button is None else models.MouseButton(button)
+        if not isinstance(click_count, NotGiven):
+            params.click_count = click_count
+        if not isinstance(delay, NotGiven):
+            params.delay = delay
+        return result_of(models.Acted, self._host.call("page.mouse.click", params))
+
+    def dblclick(self, x: float, y: float, *, button: Literal["left", "right", "middle"] | None | NotGiven = not_given, delay: int | None | NotGiven = not_given) -> models.Acted:
+        """Moves the mouse to a point of the page's viewport and double-clicks there: two clicks, the second a `dblclick`. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.mouse.dblclick")
+        params = models.MouseDblclickParams(page_id=self._host.id, x=x, y=y)
+        if not isinstance(button, NotGiven):
+            params.button = None if button is None else models.MouseButton(button)
+        if not isinstance(delay, NotGiven):
+            params.delay = delay
+        return result_of(models.Acted, self._host.call("page.mouse.dblclick", params))
+
+    def down(self, *, button: Literal["left", "right", "middle"] | None | NotGiven = not_given, click_count: int | None | NotGiven = not_given) -> models.Acted:
+        """Presses a mouse button where the mouse is, and holds it until `page.mouse.up` releases it. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.mouse.down")
+        params = models.MouseButtonParams(page_id=self._host.id)
+        if not isinstance(button, NotGiven):
+            params.button = None if button is None else models.MouseButton(button)
+        if not isinstance(click_count, NotGiven):
+            params.click_count = click_count
+        return result_of(models.Acted, self._host.call("page.mouse.down", params))
+
+    def move(self, x: float, y: float, *, steps: int | None | NotGiven = not_given) -> models.Acted:
+        """Moves the mouse to a point of the page's viewport, through `steps` moves, with the buttons and keys held down. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.mouse.move")
+        params = models.MouseMoveParams(page_id=self._host.id, x=x, y=y)
+        if not isinstance(steps, NotGiven):
+            params.steps = steps
+        return result_of(models.Acted, self._host.call("page.mouse.move", params))
+
+    def up(self, *, button: Literal["left", "right", "middle"] | None | NotGiven = not_given, click_count: int | None | NotGiven = not_given) -> models.Acted:
+        """Releases a mouse button where the mouse is. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.mouse.up")
+        params = models.MouseButtonParams(page_id=self._host.id)
+        if not isinstance(button, NotGiven):
+            params.button = None if button is None else models.MouseButton(button)
+        if not isinstance(click_count, NotGiven):
+            params.click_count = click_count
+        return result_of(models.Acted, self._host.call("page.mouse.up", params))
+
+    def wheel(self, delta_x: float, delta_y: float) -> models.Acted:
+        """Turns the mouse wheel where the mouse is: a `wheel` event, which scrolls what is under the mouse unless the page cancels it. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.mouse.wheel")
+        return result_of(models.Acted, self._host.call("page.mouse.wheel", models.MouseWheelParams(page_id=self._host.id, delta_x=delta_x, delta_y=delta_y)))
+
+
+class PageTouchscreen:
+    """The `touchscreen` of a `page` (ADR 0099)."""
+
+    def __init__(self, host: HandleHost[models.PageId]) -> None:
+        """Takes what it reaches its engine through; a program never constructs one."""
+        self._host = host
+
+    def tap(self, x: float, y: float) -> models.Acted:
+        """Taps a point of the page's viewport with one finger: a touch starts there and ends. Marked unguarded in Provenance: no element is checked (ADR 0085).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.touchscreen.tap")
+        return result_of(models.Acted, self._host.call("page.touchscreen.tap", models.TouchscreenTapParams(page_id=self._host.id, x=x, y=y)))
+
+
 class Page(Handle):
     """A `page` a program holds: the members the catalog gives it (ADR 0099)."""
 
@@ -921,6 +1421,24 @@ class Page(Handle):
         self._host = host
         self._session = session
         super().__init__(host, "page", "page_id")
+        self._keyboard = PageKeyboard(host)
+        self._mouse = PageMouse(host)
+        self._touchscreen = PageTouchscreen(host)
+
+    @property
+    def keyboard(self) -> PageKeyboard:
+        """Its `keyboard`."""
+        return self._keyboard
+
+    @property
+    def mouse(self) -> PageMouse:
+        """Its `mouse`."""
+        return self._mouse
+
+    @property
+    def touchscreen(self) -> PageTouchscreen:
+        """Its `touchscreen`."""
+        return self._touchscreen
 
     @property
     def session(self) -> Session:
@@ -959,22 +1477,32 @@ class Page(Handle):
         warn_experimental("page.formats")
         return result_of(models.PageFormats, self._host.call("page.formats", models.FormatsParams(page_id=self._host.id, formats=formats)))
 
-    def go_back(self) -> Response | None:
-        """Goes back one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go back to. The back/forward cache is off, so a document always loads again (ADR 0121).
+    def go_back(self, *, timeout: timedelta | None | NotGiven = not_given) -> Response | None:
+        """Goes back one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go back to. The back/forward cache is off, so a document always loads again (ADR 0121). A navigation past its `timeout`, or `timeout.navigation` without one, raises `deadline_exceeded`.
+
+        Left out, `timeout` takes the Run's `timeout.navigation`, by default `timedelta(seconds=30)`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("page.go_back")
-        response = result_of(models.Navigated, self._host.call("page.go_back", models.PageParams(page_id=self._host.id))).response
+        params = models.PageParams(page_id=self._host.id)
+        if not isinstance(timeout, NotGiven):
+            params.timeout = timeout_of(timeout, "timeout.navigation")
+        response = result_of(models.Navigated, self._host.call("page.go_back", params, timeout_setting="timeout.navigation")).response
         return None if response is None else Response(self._host, response)
 
-    def go_forward(self) -> Response | None:
-        """Goes forward one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go forward to. The back/forward cache is off, so a document always loads again (ADR 0121).
+    def go_forward(self, *, timeout: timedelta | None | NotGiven = not_given) -> Response | None:
+        """Goes forward one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go forward to. The back/forward cache is off, so a document always loads again (ADR 0121). A navigation past its `timeout`, or `timeout.navigation` without one, raises `deadline_exceeded`.
+
+        Left out, `timeout` takes the Run's `timeout.navigation`, by default `timedelta(seconds=30)`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("page.go_forward")
-        response = result_of(models.Navigated, self._host.call("page.go_forward", models.PageParams(page_id=self._host.id))).response
+        params = models.PageParams(page_id=self._host.id)
+        if not isinstance(timeout, NotGiven):
+            params.timeout = timeout_of(timeout, "timeout.navigation")
+        response = result_of(models.Navigated, self._host.call("page.go_forward", params, timeout_setting="timeout.navigation")).response
         return None if response is None else Response(self._host, response)
 
     def goto(self, url: str, *, timeout: timedelta | None | NotGiven = not_given, wait_until: Literal["commit", "domcontentloaded", "load"] | None | NotGiven = not_given) -> Response | None:
@@ -993,6 +1521,48 @@ class Page(Handle):
         response = result_of(models.Navigated, self._host.call("page.goto", params, timeout_setting="timeout.navigation")).response
         return None if response is None else Response(self._host, response)
 
+    def lend(self) -> models.CdpEndpointOpened:
+        """Opens a scoped WebSocket CDP endpoint for a third-party automation library (Playwright, Puppeteer, Browser Use) showing only the lent page's Session (ADR 0089). Checks `Host`, `Origin` and a per-attach header token, marks the Session `Lent` (refusing a second lend on the Session with `session_reserved`), marks program results unguarded, stops Secret typing while attached, and re-applies Session state when the attach ends. Raises `capability_unavailable` on Firefox, WebKit, or a `stealth` Session without `stealth.allow_runtime`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.lend")
+        return result_of(models.CdpEndpointOpened, self._host.call("page.lend", models.PageLendParams(page_id=self._host.id)))
+
+    def local_storage(self, action: models.WebStorageAction) -> models.PageStorageResult:
+        """Reads or mutates `window.localStorage` (`items`, `get_item`, `set_item`, `remove_item`, `clear`) on the page's current origin. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.local_storage")
+        return result_of(models.PageStorageResult, self._host.call("page.local_storage", models.PageStorageParams(page_id=self._host.id, action=action)))
+
+    def new_cdp_session(self) -> CDPSession:
+        """Opens a raw CDP session on the page over the program's own connection, reaching only its page's target (ADR 0085). Marks results unguarded, records the attach in the Audit log, stops Secret typing while open, holds the page for the browser pool, and binds to a handler's lease check. Raises `capability_unavailable` on Firefox and WebKit.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.new_cdp_session")
+        opened = result_of(models.CdpSessionOpened, self._host.call("page.new_cdp_session", models.PageNewCdpSessionParams(page_id=self._host.id)))
+        return CDPSession(self._host.child(opened.cdp_session_id))
+
+    def pause(self, *, reason: str | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given, until: models.PauseUntil | None | NotGiven = not_given) -> models.HumanPauseResult:
+        """Waits for a person in the headful window or the Live view, stopping every enclosing clock while Limits keep counting, holding the page's later Gestures while reads and waits run, and ending when `until` holds or a person answers `page.pause_answer` (ADRs 0092 and 0113). Closing the page's window or quitting the browser ends the pause with `call_cancelled` naming what closed, never `human_pause_declined`.
+
+        Left out, `timeout` takes the Run's `timeout.human_pause`, by default `timedelta(days=1)`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.pause")
+        params = models.PagePauseParams(page_id=self._host.id)
+        if not isinstance(reason, NotGiven):
+            params.reason = reason
+        if not isinstance(timeout, NotGiven):
+            params.timeout = timeout_of(timeout, "timeout.human_pause")
+        if not isinstance(until, NotGiven):
+            params.until = until
+        return result_of(models.HumanPauseResult, self._host.call("page.pause", params, timeout_setting="timeout.human_pause"))
+
     def read(self, fields: dict[str, models.PageField]) -> models.PageRead:
         """Reads the named fields from the page's current document in one call and answers each one's value: a value field's from the first element its CSS or XPath locator finds, its text or one attribute, optionally a `match` group, then its Value transform; a list's from every element its locator finds; rows' from each element a base locator finds, each row one object of its fields read under that element. A value the page does not give is null, and `unread` names it with why: a row lacking a field keeps its other fields. It never waits: an absent element is an answer. It needs neither layout nor pixels, so every tier serves it, and in the browser it is one read of the page whatever the number of fields.
 
@@ -1001,13 +1571,18 @@ class Page(Handle):
         warn_experimental("page.read")
         return result_of(models.PageRead, self._host.call("page.read", models.PageReadParams(page_id=self._host.id, fields=fields)))
 
-    def reload(self) -> Response | None:
-        """Loads the page's document again and waits for its `load` event, answering the document's response: a 404 or a 500 is a response, a value. A navigation that reaches no document raises `navigation_failed`, and one another navigation supersedes before it committed `navigation_interrupted`.
+    def reload(self, *, timeout: timedelta | None | NotGiven = not_given) -> Response | None:
+        """Loads the page's document again and waits for its `load` event, answering the document's response: a 404 or a 500 is a response, a value. A navigation that reaches no document raises `navigation_failed`, one another navigation supersedes before it committed `navigation_interrupted`, and one past its `timeout`, or `timeout.navigation` without one, `deadline_exceeded`.
+
+        Left out, `timeout` takes the Run's `timeout.navigation`, by default `timedelta(seconds=30)`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("page.reload")
-        response = result_of(models.Navigated, self._host.call("page.reload", models.PageParams(page_id=self._host.id))).response
+        params = models.PageParams(page_id=self._host.id)
+        if not isinstance(timeout, NotGiven):
+            params.timeout = timeout_of(timeout, "timeout.navigation")
+        response = result_of(models.Navigated, self._host.call("page.reload", params, timeout_setting="timeout.navigation")).response
         return None if response is None else Response(self._host, response)
 
     def request(self, url: str, *, headers: dict[str, str] | None | NotGiven = not_given, json_secrets: list[models.JsonSecret] | None | NotGiven = not_given, max_redirects: int | None | NotGiven = not_given, method: str | None | NotGiven = not_given, post_data: str | None | NotGiven = not_given, secret_headers: dict[str, models.SecretHeader] | None | NotGiven = not_given) -> Response:
@@ -1030,6 +1605,14 @@ class Page(Handle):
         if not isinstance(secret_headers, NotGiven):
             params.secret_headers = secret_headers
         return Response(self._host, result_of(models.PageResponse, self._host.call("page.request", params)))
+
+    def session_storage(self, action: models.WebStorageAction) -> models.PageStorageResult:
+        """Reads or mutates `window.sessionStorage` (`items`, `get_item`, `set_item`, `remove_item`, `clear`) on the page's current origin (per-page tab storage). Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("page.session_storage")
+        return result_of(models.PageStorageResult, self._host.call("page.session_storage", models.PageStorageParams(page_id=self._host.id, action=action)))
 
     def wait_for_function(self, function: str, *, arg: Any | NotGiven = not_given, polling_interval: int | None | NotGiven = not_given, timeout: timedelta | None | NotGiven = not_given, world: Literal["main", "isolated"] | None | NotGiven = not_given) -> Any | None:
         """Runs a page function in the page's main frame, as `page.evaluate` does, again at each polling interval and in each new document, until its result is truthy, and answers that result as JSON. A value outside JSON raises `page_value_invalid`, an exception thrown in the page `page_function_failed`. A main-world call is marked in the Session's Provenance. Past its `timeout`, `timeout.wait` when the call gives none, it fails with `deadline_exceeded`.
@@ -1220,13 +1803,16 @@ class Locator(Handle):
             params.world = None if world is None else models.World(world)
         return result_of(models.Evaluated, self._host.call("locator.evaluate_all", params)).value
 
-    def fill(self, value: str) -> models.Acted:
+    def fill(self, value: str, *, secret: str | None | NotGiven = not_given) -> models.Acted:
         """Replaces the text of the field the locator matches, once it is unique, visible, enabled and editable, with text the page receives as typed input, until `timeout.action` passes. An input whose value a person picks rather than types (a date, a time, a month, a week, a local date and time, a colour or a range) has its value set, firing `input` and `change`, and a value it does not take fails with `invalid_params`.
 
         Experimental: outside semver until it is promoted (ADR 0030).
         """
         warn_experimental("locator.fill")
-        return result_of(models.Acted, self._host.call("locator.fill", models.FillParams(locator=self._host.id, value=value)))
+        params = models.FillParams(locator=self._host.id, value=value)
+        if not isinstance(secret, NotGiven):
+            params.secret = secret
+        return result_of(models.Acted, self._host.call("locator.fill", params))
 
     def press(self, key: str) -> models.Acted:
         """Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until `timeout.action` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within `timeout.navigation` (ADR 0085).
@@ -1340,3 +1926,31 @@ class Schedule(Handle):
         if not isinstance(timeout, NotGiven):
             params.timeout = timeout_of(timeout, "timeout.wait")
         return result_of(models.ScheduleInfo, self._host.call("schedule.info", params, timeout_setting="timeout.wait"))
+
+
+class CDPSession(Handle):
+    """A `cdp_session` a program holds: the members the catalog gives it (ADR 0099)."""
+
+    def __init__(self, host: HandleHost[models.CdpSessionId]) -> None:
+        """Takes what it reaches its engine through; a program never constructs one."""
+        self._host = host
+        super().__init__(host, "cdp_session", "cdp_session_id")
+
+    def close(self) -> models.CdpSessionClosed:
+        """Closes the raw CDP session, releasing its page hold and external-reader mark; closing an already-closed CDP session succeeds.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("cdp_session.close")
+        return result_of(models.CdpSessionClosed, self._host.call("cdp_session.close", models.CdpSessionCloseParams(cdp_session_id=self._host.id)))
+
+    def send(self, method: str, *, params: Any | NotGiven = not_given) -> Any:
+        """Sends a raw CDP command on the CDP session's page target without queuing behind a Collie call (ADR 0085). Refuses commands that attach or close other targets, close the target, or close a Borrowed browser with `cdp_command_refused`.
+
+        Experimental: outside semver until it is promoted (ADR 0030).
+        """
+        warn_experimental("cdp_session.send")
+        _params = models.CdpSessionSendParams(cdp_session_id=self._host.id, method=method)
+        if not isinstance(params, NotGiven):
+            _params.params = params
+        return result_of(models.CdpSessionAnswer, self._host.call("cdp_session.send", _params)).result

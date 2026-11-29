@@ -119,12 +119,15 @@ pub use self::plugin_effects::RunEffectJournal;
 pub use self::plugin_spend::{
     RunSpendAccountant, RunStreamAccountant, limit_not_understood, limit_reached,
 };
-pub use self::progress::{PartValue, PauseHeld, Progress, ProgressPart, TypedPart, TypedParts};
+pub use self::progress::{
+    PartValue, PauseHeld, PauseWatcher, Progress, ProgressPart, TypedPart, TypedParts,
+};
 pub use self::reader::{CheckpointRead, RunFileOpener, RunReader};
 pub use self::reindex::{Reindexed, reindex};
 pub use self::report::{ExplainPart, ReportPart, ReportWarnings};
+pub(crate) use self::send_window::ExternalDrivers;
 pub(crate) use self::send_window::SendWindow;
-pub use self::send_window::{ActiveEffects, RunSendWindow};
+pub use self::send_window::{ActiveEffects, ExternalDriverGuard, RunSendWindow};
 pub use self::writer::{Writer, test_writer};
 pub use crate::run_state::UnsupportedFolder;
 
@@ -313,6 +316,8 @@ pub(crate) struct RunsSetup {
     /// The switchable controls the composition registered, which each new
     /// Run reports when its settings switch one off.
     pub(crate) controls: Controls,
+    /// Optional Browser-host mirror forwarding Run trace lines to the engine.
+    pub(crate) trace_mirror: Option<run_trace::TraceMirror>,
     /// Observers notified once a Run's end is recorded, while its run state is
     /// still open (ADR 0027).
     pub(crate) run_end_observers: Vec<RunEndObserver>,
@@ -1452,12 +1457,19 @@ enum Command {
     ),
     Storage(Arc<StorageSample>),
     StorageFailed(PathBuf),
+    RunStorage(RunId, RunStorageAction),
     LastResort(LastResort),
     /// The disk work beside the registry of the Run it names, or of none,
     /// ended (`beside`).
     Done(Option<RunId>),
     /// A decision that work beside the registry hands it (`opening`).
     Decide(Box<dyn FnOnce(&mut Registry) + Send>),
+}
+
+/// Per-Run storage action on [`Command::RunStorage`] (ADR 0122).
+enum RunStorageAction {
+    WatchEssential(PathBuf, oneshot::Sender<bool>),
+    Failed(PathBuf, oneshot::Sender<()>),
 }
 
 impl Command {
@@ -1488,7 +1500,8 @@ impl Command {
             | Self::ReportSnapshot(run_id, _)
             | Self::Locate(run_id, _)
             | Self::Discard(run_id, _)
-            | Self::Edit(run_id, _) => Reach::Run(run_id.clone()),
+            | Self::Edit(run_id, _)
+            | Self::RunStorage(run_id, _) => Reach::Run(run_id.clone()),
             Self::Outlive(_) | Self::SetSdkHandlers(..) | Self::SdkHandlers(..) => Reach::InOrder,
             Self::Drain(..) | Self::StopAll(..) | Self::StopConnection(..) => Reach::Every,
             Self::Ended(..)
@@ -1815,7 +1828,9 @@ fn watch_safe_points(run: &LiveRun, timeout: Option<Duration>, ended_by: EndedBy
             let clock = timed.identity.clock();
             tokio::select! {
                 () = timed.owner.cancelled() => {}
-                () = clock.sleep(timeout) => stop_at_safe_point(&timed, StopReason::Timeout),
+                () = timed.shared.progress.sleep_unpaused(&clock, timeout) => {
+                    stop_at_safe_point(&timed, StopReason::Timeout);
+                }
             }
         });
     }
@@ -2058,6 +2073,148 @@ impl Runs {
             .with_sdk_handlers(sdk_handlers)
             .with_sandbox_probe(self.engine.sandbox_probe().clone()),
         )
+    }
+
+    /// What a call outside any Run (such as `identity.import` or
+    /// `identity.export`) resolves Secret references through.
+    pub fn outside_a_run_secrets(&self) -> RunSecrets {
+        run_secrets(&self.secrets, None)
+    }
+
+    /// Configured `saved_identity.max_unused_age` duration from the machine's
+    /// resolved settings (default 30 days; `None` when cleared to `null`).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future loses only the answer.
+    pub async fn saved_identity_max_unused_age(&self) -> Option<Duration> {
+        use goodfetch_protocol::page::identity::{
+            DEFAULT_MAX_UNUSED_AGE_MS, SAVED_IDENTITY_MAX_UNUSED_AGE,
+        };
+        let snapshot = self.engine.settings().snapshot().await;
+        match snapshot.resolved() {
+            Ok(resolved) => resolved.get::<Option<Duration>>(&SAVED_IDENTITY_MAX_UNUSED_AGE),
+            Err(_) => Some(Duration::from_millis(DEFAULT_MAX_UNUSED_AGE_MS)),
+        }
+    }
+
+    /// Resolves the key-encryption key for writing to the Saved identity store
+    /// (ADR 0035): reads `run_state.key_reference` from the machine's settings
+    /// (falling back to the host default `keychain:` or `secretfile:`) and
+    /// creates the engine's own default item if missing.
+    ///
+    /// # Errors
+    ///
+    /// [`SecretError`] when the Secret provider cannot supply or create the key.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future may leave the engine's default key item created.
+    pub async fn saved_identity_save_kek(
+        &self,
+        run_id: Option<&RunId>,
+    ) -> Result<
+        (
+            goodfetch_protocol::secret_reference::SecretReference,
+            secrecy::SecretString,
+        ),
+        crate::secrets::SecretError,
+    > {
+        use crate::secrets::{Purpose, is_engine_key};
+        use goodfetch_protocol::secrets::{RUN_STATE_KEY_REFERENCE, SecretFailure};
+
+        let (reference, layer) = self.saved_identity_key_reference().await;
+        let resolving = self.outside_a_run_secrets();
+        let purpose = Purpose {
+            placeholder: RUN_STATE_KEY_REFERENCE.name,
+            domain: None,
+            domains: &[],
+            layer: Some(layer),
+            run_id,
+        };
+        let kek = match resolving.resolve(&reference, &purpose).await {
+            Err(crate::secrets::SecretError::Unavailable {
+                failure: SecretFailure::Missing | SecretFailure::NotConfigured,
+                ..
+            }) if is_engine_key(&reference) => {
+                self.secrets.make_key(&reference).await?;
+                resolving.resolve(&reference, &purpose).await?
+            }
+            other => other?,
+        };
+        Ok((reference, kek))
+    }
+
+    /// Resolves the key-encryption key for decrypting a Saved identity that
+    /// was wrapped under `wrapped_by` (never creates a new key).
+    ///
+    /// # Errors
+    ///
+    /// [`SecretError`] when the Secret provider cannot supply the key.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future loses only the answer.
+    pub async fn saved_identity_open_kek(
+        &self,
+        wrapped_by: &str,
+        run_id: Option<&RunId>,
+    ) -> Result<secrecy::SecretString, crate::secrets::SecretError> {
+        use crate::secrets::Purpose;
+        use goodfetch_protocol::secret_reference::SecretReference;
+        use goodfetch_protocol::secrets::RUN_STATE_KEY_REFERENCE;
+
+        let (reference, layer) = match SecretReference::parse(wrapped_by) {
+            Ok(reference) => (
+                reference,
+                goodfetch_protocol::settings::SettingsLayer::Default,
+            ),
+            Err(_) => self.saved_identity_key_reference().await,
+        };
+        let resolving = self.outside_a_run_secrets();
+        let purpose = Purpose {
+            placeholder: RUN_STATE_KEY_REFERENCE.name,
+            domain: None,
+            domains: &[],
+            layer: Some(layer),
+            run_id,
+        };
+        resolving.resolve(&reference, &purpose).await
+    }
+
+    async fn saved_identity_key_reference(
+        &self,
+    ) -> (
+        goodfetch_protocol::secret_reference::SecretReference,
+        goodfetch_protocol::settings::SettingsLayer,
+    ) {
+        use goodfetch_protocol::secret_reference::SecretReference;
+        use goodfetch_protocol::secrets::{KEY_REFERENCE_IN_KEYCHAIN, RUN_STATE_KEY_REFERENCE};
+        use goodfetch_protocol::settings::SettingsLayer;
+
+        let snapshot = self.engine.settings().snapshot().await;
+        if let Ok(resolved) = snapshot.resolved()
+            && let Some(effective) = resolved.effective(&RUN_STATE_KEY_REFERENCE)
+            && effective.layer != SettingsLayer::Default
+            && let Some(reference) =
+                resolved.get::<Option<SecretReference>>(&RUN_STATE_KEY_REFERENCE)
+        {
+            return (reference, effective.layer);
+        }
+        let default = self
+            .engine
+            .settings()
+            .host_defaults()
+            .await
+            .of(&RUN_STATE_KEY_REFERENCE);
+        let reference = default
+            .as_str()
+            .and_then(|text| SecretReference::parse(text).ok())
+            .unwrap_or_else(|| {
+                SecretReference::parse(KEY_REFERENCE_IN_KEYCHAIN)
+                    .expect("invariant: the keychain's default is a Secret reference")
+            });
+        (reference, SettingsLayer::Default)
     }
 
     /// How the gate in admission of a Run with the settings `settings`
@@ -2546,6 +2703,41 @@ impl Runs {
                 Waiting::TakeOver(taken) => taken.await.map_err(|_| RunError::Stopped)?,
             }
         }
+    }
+
+    /// Registers `folder` as an additional essential folder for `run_id`
+    /// (such as a crawl's WARC output folder, ADR 0122): the governor samples
+    /// its filesystem while the Run lives, checks its current level before
+    /// returning, and stops the Run resumably if it is already `critical`.
+    /// Returns `true` when the filesystem is already at `critical`.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting; once queued, the folder stays
+    /// watched for the Run's lifetime.
+    pub async fn watch_essential_folder(&self, run_id: RunId, folder: PathBuf) -> bool {
+        let (done, rx) = oneshot::channel();
+        self.send_now(Command::RunStorage(
+            run_id,
+            RunStorageAction::WatchEssential(folder, done),
+        ));
+        rx.await.unwrap_or(false)
+    }
+
+    /// Stops `run_id` resumably at its next safe point after an essential
+    /// write in `folder` (such as a WARC write, ADR 0122) failed, waiting
+    /// until the stop signal has been posted to the Run.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops waiting; once queued, the Run still stops.
+    pub async fn run_storage_failed(&self, run_id: RunId, folder: PathBuf) {
+        let (done, rx) = oneshot::channel();
+        self.send_now(Command::RunStorage(
+            run_id,
+            RunStorageAction::Failed(folder, done),
+        ));
+        let _ = rx.await;
     }
 
     /// Hands `command` to the registry now, whatever becomes of the caller:
@@ -3813,6 +4005,10 @@ struct Live {
     /// Keeps the Run's `trace/` folder sampled by the governor while the Run
     /// lives (ADR 0122), deduplicated when on the same filesystem as `folder`.
     _trace_sampled: Held,
+    /// Additional essential folder (such as a crawl's WARC folder) sampled by
+    /// the governor while the Run lives; `critical` stops the Run resumably
+    /// (ADR 0122).
+    essential_folder: Option<(PathBuf, Held)>,
     /// Channel feeding raw ending entries that arrive after the Run's end is
     /// decided into `Closing::end` before the trace writer stops (issue 3183).
     closing_endings: Option<mpsc::Sender<ClosingEnding>>,
@@ -4299,6 +4495,7 @@ impl Registry {
             Command::Discarded(erased, answer) => self.discarded(*erased, answer),
             Command::Storage(sample) => self.storage(&sample),
             Command::StorageFailed(folder) => self.storage_failed(&folder),
+            Command::RunStorage(id, action) => self.run_storage(&id, action),
             Command::LastResort(last_resort) => self.last_resort(last_resort),
             // The loop takes it before any command waits.
             Command::Done(_) => {}
@@ -4467,9 +4664,11 @@ impl Registry {
                     }
                 });
             }
-            let essential = [run_state, home];
+            let extra_essential = live.essential_folder.as_ref().map(|(folder, _)| folder);
+            let essential = [Some(run_state), Some(home), extra_essential];
             if let Some(folder) = essential
                 .into_iter()
+                .flatten()
                 .find(|folder| sample.of(folder).is_some_and(Filesystem::is_critical))
             {
                 stop_at_safe_point(
@@ -4480,10 +4679,12 @@ impl Registry {
                     },
                 );
             }
-            let Some((folder, filesystem)) = worst(
-                sample,
-                &[&live.folder, &trace_folder, run_state, home, temporary],
-            ) else {
+            let mut watched: Vec<&PathBuf> =
+                vec![&live.folder, &trace_folder, run_state, home, temporary];
+            if let Some(folder) = extra_essential {
+                watched.push(folder);
+            }
+            let Some((folder, filesystem)) = worst(sample, &watched) else {
                 continue;
             };
             let storage = RunStorage {
@@ -4529,6 +4730,80 @@ impl Registry {
                 },
             );
         }
+    }
+
+    /// Dispatches a per-Run storage action (ADR 0122).
+    fn run_storage(&mut self, run_id: &RunId, action: RunStorageAction) {
+        match action {
+            RunStorageAction::WatchEssential(folder, done) => {
+                self.watch_essential_folder(run_id, folder, done);
+            }
+            RunStorageAction::Failed(folder, done) => {
+                self.run_storage_failed(run_id, &folder);
+                let _ = done.send(());
+            }
+        }
+    }
+
+    /// Registers an additional essential folder (such as a crawl's WARC
+    /// folder) on a live Run so the governor samples its filesystem, checks
+    /// its current level immediately on the Run's blocking pool, stops the Run
+    /// if already `critical`, and reports whether it was `critical` on `done`
+    /// (ADR 0122).
+    fn watch_essential_folder(
+        &mut self,
+        run_id: &RunId,
+        folder: PathBuf,
+        done: oneshot::Sender<bool>,
+    ) {
+        let Some(live) = self.live.get_mut(run_id) else {
+            let _ = done.send(false);
+            return;
+        };
+        let held = self.setup.governor.sample(folder.clone());
+        live.essential_folder = Some((folder.clone(), held));
+        let Some(run) = live.run.clone() else {
+            let _ = done.send(false);
+            return;
+        };
+        let governor = self.setup.governor.clone();
+        let owner = run.identity.owner().clone();
+        owner.clone().spawn(async move {
+            let check_folder = folder.clone();
+            let critical = owner
+                .blocking(move || {
+                    governor
+                        .storage_at(&check_folder)
+                        .is_some_and(|fs| fs.is_critical())
+                })
+                .await;
+            if critical {
+                stop_at_safe_point(
+                    &run,
+                    StopReason::Resources {
+                        resource: goodfetch_protocol::run::Resource::Storage,
+                        folder: Some(folder.display().to_string()),
+                    },
+                );
+            }
+            let _ = done.send(critical);
+        });
+    }
+
+    /// Stops one live Run at its next safe point, as at `critical`, after one
+    /// of its own essential writes (such as WARC output) met a full disk or an
+    /// I/O error (ADR 0122).
+    fn run_storage_failed(&self, run_id: &RunId, folder: &Path) {
+        let Some(run) = self.live.get(run_id).and_then(|live| live.run.as_ref()) else {
+            return;
+        };
+        stop_at_safe_point(
+            run,
+            StopReason::Resources {
+                resource: goodfetch_protocol::run::Resource::Storage,
+                folder: Some(folder.display().to_string()),
+            },
+        );
     }
 
     /// Takes no Run from now on, stops each live Run for the drain with a
@@ -5281,10 +5556,11 @@ impl Registry {
         (run_id, kind): (&RunId, RunKind),
         state: RunState,
         connection: Option<ConnectionId>,
-        settings: Option<RunSettings>,
+        (settings, tags): (Option<RunSettings>, &Tags),
         keys: Keys,
         extra_limit_scopes: &[LimitScope],
     ) -> (LiveRun, watch::Sender<bool>) {
+        let recipe_run = tags.reserved(goodfetch_protocol::run::RECIPE_TAG).is_some();
         let folder = &self.folder(run_id);
         let epoch = state.epoch();
         let progress = self.progress(run_id, Progressing::live(epoch, Lifecycle::Running, None));
@@ -5301,6 +5577,7 @@ impl Registry {
             folder: folder.to_owned(),
             clock: self.setup.engine.clock(),
             settings,
+            recipe_run,
             metrics: self.setup.metrics.clone(),
             span: tracing::info_span!(parent: None, "run", run_id = %run_id),
             owner: Arc::clone(&owner),
@@ -5425,12 +5702,13 @@ impl Registry {
             .provenance_log
             .is_none_or(|setting| get_or_default(resolved, setting));
         let trace_owner = Arc::new(self.owner.child_for(OwnerKind::Run));
-        let trace = run_trace::RunTrace::new(
+        let trace = run_trace::RunTrace::new_with_mirror(
             Arc::clone(&trace_owner),
             folder,
             mask,
             self.setup.metrics.counted_work().clone(),
             logs_provenance,
+            self.setup.trace_mirror.clone(),
         );
         (trace_owner, trace)
     }

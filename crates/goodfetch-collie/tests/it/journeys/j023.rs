@@ -111,6 +111,7 @@ fn open_daemon(env: &TestEnv) -> DaemonClient {
 fn run_daemon_script(
     mut client: DaemonClient,
     run_id: &str,
+    member: &str,
     settings: &Value,
     urls: &[String],
     ready: &Barrier,
@@ -119,7 +120,7 @@ fn run_daemon_script(
     let started = client.call(
         1,
         "run.start",
-        &json!({ "run_id": run_id, "settings": settings }),
+        &json!({ "run_id": run_id, "group_member": member, "settings": settings }),
     );
     assert!(started.get("result").is_some(), "{run_id}: {started}");
     let page = client.call(2, "run.new_page", &json!({ "run_id": run_id }));
@@ -360,21 +361,37 @@ fn cli() {
                     let (ready, go, settings, urls) =
                         (Arc::clone(&ready), Arc::clone(&go), settings.clone(), urls.clone());
                     scope.spawn(move || {
-                        run_daemon_script(c_lead, "j023-lead", &settings, &urls, &ready, &go)
+                        run_daemon_script(c_lead, "j023-lead", "lead", &settings, &urls, &ready, &go)
                     })
                 };
                 let h_a = {
                     let (ready, go, settings, urls) =
                         (Arc::clone(&ready), Arc::clone(&go), settings.clone(), urls.clone());
                     scope.spawn(move || {
-                        run_daemon_script(c_a, "j023-worker-a", &settings, &urls, &ready, &go)
+                        run_daemon_script(
+                            c_a,
+                            "j023-worker-a",
+                            "worker-a",
+                            &settings,
+                            &urls,
+                            &ready,
+                            &go,
+                        )
                     })
                 };
                 let h_b = {
                     let (ready, go, settings, urls) =
                         (Arc::clone(&ready), Arc::clone(&go), settings.clone(), urls.clone());
                     scope.spawn(move || {
-                        run_daemon_script(c_b, "j023-worker-b", &settings, &urls, &ready, &go)
+                        run_daemon_script(
+                            c_b,
+                            "j023-worker-b",
+                            "worker-b",
+                            &settings,
+                            &urls,
+                            &ready,
+                            &go,
+                        )
                     })
                 };
                 let v_att =
@@ -401,7 +418,11 @@ fn cli() {
                 ("worker-b", &worker_b, "j023-more-worker-b"),
             ] {
                 let mut client = open_daemon(env);
-                let reply = client.call(1, "run.start", &json!({ "run_id": run_id }));
+                let reply = client.call(
+                    1,
+                    "run.start",
+                    &json!({ "run_id": run_id, "group_member": label }),
+                );
                 refusals.push((label, reply));
             }
             let mut attached =

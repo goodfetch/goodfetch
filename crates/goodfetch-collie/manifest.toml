@@ -104,6 +104,15 @@ form = "read"
 [[member]]
 crate = "goodfetch-collie"
 receiver = "Collie"
+member = "identities"
+entry = "none"
+reason = "The Saved identities of the engine's major, reached without a round trip (ADRs 0035 and 0056); `Connection::identities`'s member under the same name."
+words = ["identities"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "Collie"
 member = "secret_requests"
 entry = "none"
 reason = "The engine's `secrets.resolve` requests for `caller:<name>` Secret references opened by Runs on this connection (ADRs 0092 and 0104)."
@@ -439,6 +448,15 @@ member = "schedules"
 entry = "none"
 reason = "The Schedules of the engine's major, reached without a round trip (spec 589); `blocking::Connection::schedules`'s member under the same name."
 words = ["schedules"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "blocking::Collie"
+member = "identities"
+entry = "none"
+reason = "The Saved identities of the engine's major, reached without a round trip (ADRs 0035 and 0056); `blocking::Connection::identities`'s member under the same name."
+words = ["identities"]
 form = "read"
 
 [[member]]
@@ -1766,3 +1784,48 @@ entry = "none"
 reason = "Closes the connection, then removes the temporary Goodfetch home."
 words = ["close"]
 form = "closer"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable"
+member = "StandaloneCommand"
+entry = "none"
+reason = "A top-level hand-written CLI command owned by one Product (such as Foxhound's `auth <provider>`) that is not backed by a catalog operation."
+words = ["standalone", "command"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable"
+member = "StandaloneCall"
+entry = "none"
+reason = "The runnable call produced by parsing a `StandaloneCommand`'s arguments."
+words = ["standalone", "call"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::StandaloneCall"
+member = "run"
+entry = "none"
+reason = "Runs the parsed `StandaloneCommand` against the chosen engine and output channels and returns its exit code."
+words = ["run"]
+form = "runtime"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::catalog_commands::Generated"
+member = "standalone"
+entry = "none"
+reason = "Constructs the `Generated` dispatch variant for a matched `StandaloneCommand`."
+words = ["standalone"]
+form = "runtime"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::prompts"
+member = "require_person"
+entry = "none"
+reason = "Refuses an interactive CLI command with `person_required` (exit 4) when stdin is not a terminal or `--json` is set."
+words = ["require", "person"]
+form = "runtime"

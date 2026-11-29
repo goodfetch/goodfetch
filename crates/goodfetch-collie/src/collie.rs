@@ -5,8 +5,8 @@
 //! reaches a Daemon ([`crate::EngineChoice`]).
 
 use goodfetch_collie_client::{
-    ClientConnection, Connection, Error, EventStream, HandlerCall, HandlerlessStart, Query,
-    RawCall, RunView, Schedules, SecretRequest, Start,
+    ClientConnection, Connection, Error, EventStream, HandlerCall, HandlerlessStart, Identities,
+    Query, RawCall, RunView, Schedules, SecretRequest, Start,
 };
 use goodfetch_protocol::run::{CatalogTarget, RunId};
 use goodfetch_protocol::settings::{ConfigExplainParams, SettingsExplanation};
@@ -273,6 +273,13 @@ impl Collie {
         self.linked.connection().schedules()
     }
 
+    /// The connection's Saved identities, reached without I/O (ADRs 0035, 0099):
+    /// each call acts on this Product major's encrypted Saved identity store.
+    #[must_use]
+    pub fn identities(&self) -> Identities {
+        self.linked.connection().identities()
+    }
+
     /// The engine's `secrets.resolve` requests for `caller:<name>` Secret
     /// references opened by Runs on this connection (ADRs 0092 and 0104).
     ///
@@ -411,6 +418,10 @@ impl Connection for Collie {
 
     fn schedules(&self) -> Schedules {
         Collie::schedules(self)
+    }
+
+    fn identities(&self) -> Identities {
+        Collie::identities(self)
     }
 
     fn call(&self, operation: &str) -> RawCall {

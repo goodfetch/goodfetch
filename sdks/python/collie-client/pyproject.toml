@@ -1,7 +1,7 @@
 [project]
 name = "goodfetch-collie-client"
 version = "0.0.0"
-description = "The Collie client package both Products' Python SDKs build on (ADR 0095)."
+description = "The Goodfetch Collie client package both Products' Python SDKs build on (ADR 0095)."
 requires-python = ">=3.11"
 # Pydantic's supported major range is pinned (ADR 0077, G7). AnyIO runs one
 # async core on asyncio and Trio (ADR 0081). websockets' Sans-I/O layer

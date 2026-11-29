@@ -193,7 +193,11 @@ impl Pages {
             Some(again.operation()),
         )
         .await?;
-        let judged = recovery::judge(&judging(page, page_id, again), &response).await;
+        let judged = recovery::judge(
+            &judging(page, page_id, again, self.blocks.as_ref()),
+            &response,
+        )
+        .await;
         Ok(Some((response, judged, block)))
     }
 

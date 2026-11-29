@@ -1,6 +1,6 @@
 # Goodfetch
 
-The repository of Goodfetch's two Products: Collie, for browser automation, and Foxhound, for crawling, which contains Collie ([ADR 0084](docs/adr/0084-goodfetch-ships-two-products-collie-and-foxhound-from-one-repository-and-foxhound-contains-collie.md)).
+The repository of Goodfetch's two Products: Goodfetch Collie, for browser automation, and Foxhound, for crawling, which contains Collie ([ADR 0084](docs/adr/0084-goodfetch-ships-two-products-collie-and-foxhound-from-one-repository-and-foxhound-contains-collie.md)).
 
 Collie drives Chromium-family browsers only for now (Chrome, Chromium, and Edge on a best-effort basis). Firefox and WebKit are planned and not built yet. Today the engine launches Chrome for Testing, or the distribution's Chromium where that build does not exist; it reaches another Chromium-family browser, Edge among them, only when you start it yourself and give its address as a Borrowed browser's `cdp_url`.
 

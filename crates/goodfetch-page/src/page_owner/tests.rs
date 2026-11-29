@@ -48,6 +48,8 @@ pub(crate) fn parts(
             dialogs: dialogs.start(page_id.subscribe(), CdpPage::of(driver), run),
             init_scripts: InitScripts::new(CdpPage::of(driver), run.clone(), page_id.subscribe()),
             interception,
+            recovery: crate::page_owner::PageRecovery::default(),
+            wall_ask: crate::wall_state::WallAskSlot::default(),
         },
         tasks: run.clone(),
     }

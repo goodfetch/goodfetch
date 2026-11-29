@@ -22,6 +22,10 @@
 
 #![warn(missing_docs)]
 
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme_doctests {}
+
 mod ai_work;
 mod answer;
 pub mod blocking;
@@ -39,6 +43,7 @@ mod generated;
 mod handler;
 mod handlerless;
 mod host;
+mod identities;
 mod key_value_store;
 mod limits;
 mod line;
@@ -83,6 +88,7 @@ pub use goodfetch_protocol::run::RecordingSaved;
 pub use goodfetch_protocol::run_trace::TraceSaved;
 pub use handler::{HandlerCall, HandlerRequests};
 pub use handlerless::HandlerlessStart;
+pub use identities::Identities;
 pub use key_value_store::{KeyValueStore, StoredBytes};
 pub use limits::{Limits, Money, MoneyError, UsageKind};
 pub use listener_queue::ListenerQueue;

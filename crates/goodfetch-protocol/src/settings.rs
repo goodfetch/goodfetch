@@ -24,7 +24,9 @@ use crate::catalog::{
 
 mod deployment;
 pub mod edit;
+pub mod http_credentials;
 pub mod page_check;
+pub mod recovery;
 pub mod session_source;
 
 pub use deployment::{
@@ -732,6 +734,28 @@ fn report() -> Value {
     Value::String("report".to_owned())
 }
 
+/// The values `consent.gpc` takes (ADR 0048, issue 758).
+pub const CONSENT_GPC_VALUES: &[&str] = &["auto", "on", "off"];
+
+/// `consent.gpc` (ADR 0048, issue 758).
+pub const CONSENT_GPC: Setting = Setting {
+    name: "consent.gpc",
+    description: "Whether a browser Session sends Global Privacy Control (`Sec-GPC: 1` and `navigator.globalPrivacyControl`): `auto` (the default) follows the presented browser identity (sent only for browsers that send GPC by default, such as Brave, DuckDuckGo and private Firefox, never for stock Chrome, Edge or Safari); `on` forces it (on a launched Chromium Session, in a browser process of its own with `GlobalPrivacyControlTest` and `Browser.setGlobalPrivacyControl`, warning when the presented browser does not send GPC; on a Borrowed browser, through the `Sec-GPC` header in interception alone, warning that `navigator.globalPrivacyControl` is absent); `off` sends neither.",
+    kind: ValueKind::Choice(CONSENT_GPC_VALUES),
+    default: auto,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+fn auto() -> Value {
+    Value::String("auto".to_owned())
+}
+
 /// `wall.domains` (ADR 0052).
 pub const WALL_DOMAINS: Setting = Setting {
     name: "wall.domains",
@@ -770,6 +794,24 @@ pub const WALL_DENIED_DOMAINS: Setting = Setting {
     default: empty_list,
     clearable: false,
     authority: Authority::OperatorPolicy,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// The values `wall.on_wall` takes (ADR 0052).
+pub const WALL_ON_WALL_VALUES: &[&str] = &["report", "ask"];
+
+/// `wall.on_wall` (ADR 0052).
+pub const WALL_ON_WALL: Setting = Setting {
+    name: "wall.on_wall",
+    description: "What a Wall on a domain outside `wall.domains` does: `report` (the default) leaves the page as served; `ask` raises a Human pause for a person's answer (never on a domain in `wall.denied_domains`, where it acts as `report`).",
+    kind: ValueKind::Choice(WALL_ON_WALL_VALUES),
+    default: report,
+    clearable: false,
+    authority: Authority::Every,
     weakens: None,
     fixed_for_run: false,
     unbuilt: None,
@@ -1044,6 +1086,66 @@ pub const SESSION_PAGE_CHECK: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// `session.http_credentials` (ADR 0092; SA-27).
+pub const SESSION_HTTP_CREDENTIALS: Setting = Setting {
+    name: "session.http_credentials",
+    description: "HTTP Basic and Digest authentication credentials for a Session, each `{ username, password, domains }` with `password` a Secret reference and `domains` required: answers a site's 401 challenge only from a listed registrable domain (or `*`), never on a browser other code may read or a host reached through `tls.accept_invalid_certs`. Set only by the program's own code, configuration or an Operator policy — never by a Recipe or a Client acting for a model.",
+    kind: ValueKind::Shape(&http_credentials::HTTP_CREDENTIALS_SHAPE),
+    default: empty_list,
+    clearable: false,
+    authority: Authority::NotByRecipeOrModel,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `session.recovery.human_pause` (ADRs 0006 and 0092).
+pub const SESSION_RECOVERY_HUMAN_PAUSE: Setting = Setting {
+    name: "session.recovery.human_pause",
+    description: "Whether Session recovery, a Challenge ladder or a two-factor `code_source` with no arriving code may raise a Human pause to wait for a person (`true` by default). Set `false` for unattended programs so missing codes fail with `secret_unavailable` and unresolved logins or Challenges fail fast without waiting up to `timeout.human_pause`.",
+    kind: ValueKind::Boolean,
+    default: yes,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `session.recovery.refresh` (ADRs 0006 and 0092; ticket #747).
+pub const SESSION_RECOVERY_REFRESH: Setting = Setting {
+    name: "session.recovery.refresh",
+    description: "An optional `{ url, method }` (`GET` or `POST`) request the engine sends through `page.request` on the Session as the first step of the lost-login recovery ladder before reloading and re-judging the page. `null` by default.",
+    kind: ValueKind::Shape(&recovery::SESSION_RECOVERY_REFRESH_SHAPE),
+    default: null,
+    clearable: true,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `session.recovery.agent` (ADRs 0006, 0092 and 0100; ticket #747).
+pub const SESSION_RECOVERY_AGENT: Setting = Setting {
+    name: "session.recovery.agent",
+    description: "Whether the lost-login recovery ladder may run the built-in Agent login step (`true` by default). Set `false` to skip the Agent step so `logged_out` names why immediately.",
+    kind: ValueKind::Boolean,
+    default: yes,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// `secrets.by_reference` (ADR 0028).
 pub const SECRETS_BY_REFERENCE: Setting = Setting {
     name: "secrets.by_reference",
@@ -1287,18 +1389,17 @@ pub const TIMEOUT_MODEL: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
-/// `timeout.human_pause` (ADRs 0080 and 0092), refused away from its default until its phase is
-/// built.
+/// `timeout.human_pause` (ADRs 0080 and 0092).
 pub const TIMEOUT_HUMAN_PAUSE: Setting = Setting {
     name: "timeout.human_pause",
-    description: "How long a Human pause may wait for a person before it fails with `deadline_exceeded`: 24 h; in a scheduled run, ADR 0036's pause timeout governs too, and the first to expire acts.",
+    description: "How long a Human pause may wait for a person before it fails with `deadline_exceeded`: 24 h, `null` for no limit; in a scheduled run, ADR 0036's pause timeout governs too, and the first to expire acts.",
     kind: ValueKind::Duration,
     default: a_day,
-    clearable: false,
+    clearable: true,
     authority: Authority::Every,
     weakens: None,
     fixed_for_run: false,
-    unbuilt: Some("human_pause"),
+    unbuilt: None,
     deprecated: None,
     arrived_in: ARRIVED_IN,
 };
@@ -1338,9 +1439,11 @@ pub const ENTRIES: Entries = Entries {
         CONSENT_HANDLING,
         CONSENT_DOMAINS,
         CONSENT_ON_WALL,
+        CONSENT_GPC,
         WALL_DOMAINS,
         WALL_REFETCH_DOMAINS,
         WALL_DENIED_DOMAINS,
+        WALL_ON_WALL,
         FILTER_LISTS_ADS,
         FILTER_LISTS_TRACKERS,
         FILTER_LISTS_ANNOYANCES,
@@ -1356,6 +1459,10 @@ pub const ENTRIES: Entries = Entries {
         CLEAN_UP_FOLLOW_LATEST,
         SESSION_SOURCE,
         SESSION_PAGE_CHECK,
+        SESSION_HTTP_CREDENTIALS,
+        SESSION_RECOVERY_HUMAN_PAUSE,
+        SESSION_RECOVERY_REFRESH,
+        SESSION_RECOVERY_AGENT,
         SECRETS_BY_REFERENCE,
         WEBHOOK_SIGNING,
         TIMEOUT_RUN,

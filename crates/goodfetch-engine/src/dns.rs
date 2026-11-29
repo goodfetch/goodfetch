@@ -160,10 +160,10 @@ impl ResolverConfiguration {
     /// [`ConfigurationUnreadable`] when the system's configuration cannot be
     /// read, such as a container with no `/etc/resolv.conf`.
     pub fn system() -> Result<Self, ConfigurationUnreadable> {
-        let (mut config, mut options) = hickory_resolver::system_conf::read_system_conf()
+        let (config, mut options) = hickory_resolver::system_conf::read_system_conf()
             .map_err(|error| ConfigurationUnreadable(error.to_string()))?;
         #[cfg(unix)]
-        {
+        let config = {
             #[expect(
                 clippy::disallowed_methods,
                 reason = "ResolverConfiguration::system reads /etc/resolv.conf on a blocking thread before the engine serves, beside hickory's read_system_conf"
@@ -177,9 +177,11 @@ impl ResolverConfiguration {
                         connection.protocol == hickory_resolver::config::ProtocolConfig::Tcp
                     });
                 }
-                config = ResolverConfig::from_parts(domain, search, name_servers);
+                ResolverConfig::from_parts(domain, search, name_servers)
+            } else {
+                config
             }
-        }
+        };
         options.ip_strategy = LookupIpStrategy::Ipv4AndIpv6;
         Ok(Self { config, options })
     }

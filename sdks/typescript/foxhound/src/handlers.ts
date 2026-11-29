@@ -231,7 +231,10 @@ function serveSinkDeliver(sinks: Readonly<Record<string, SinkHandler>>): Served 
           committedAt: typeof entry["committed_at"] === "string" ? entry["committed_at"] : "",
           value: asRecord(entry["value"]),
           ...(entry["key"] !== undefined && entry["key"] !== null
-            ? { key: asRecord(entry["key"]) }
+            ? {
+                // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- wire `key` is already decoded JSON (an array of key field values under keyed write modes)
+                key: entry["key"] as NonNullable<SinkPluginRecord["key"]>,
+              }
             : {}),
         };
         records.push(record);

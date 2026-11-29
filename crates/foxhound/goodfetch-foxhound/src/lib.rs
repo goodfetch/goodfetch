@@ -63,7 +63,7 @@ pub use foxhound::{ConnectOptions, Foxhound, PAID_FETCHES};
 pub use goodfetch_collie::{EngineChoice, EngineFallback, EngineInfo, EngineKind, RemoteDaemon};
 pub use goodfetch_collie_client::{
     Answer, BoxError, Call, Checkpoint, Connection, CreatedSchedule, Error, ErrorCode,
-    ErrorDetails, EventStream, Exchange, FieldValues, HandlerlessStart, KeyValueStore,
+    ErrorDetails, EventStream, Exchange, FieldValues, HandlerlessStart, Identities, KeyValueStore,
     KeyValueStoreView, Limits, Locator, Money, MoneyError, Page, Query, RawCall, Response, Run,
     RunTrace, RunView, SaveFile, Schedule, Schedules, Schema, SchemaError, Session, Start,
     StoredBytes, UsageKind, VerifyWebhookOptions, events, logging, schemars, verify_webhook,

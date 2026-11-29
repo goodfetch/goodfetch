@@ -52,6 +52,10 @@ pub(crate) struct Environment {
     /// `GOODFETCH_COUNTS_CALLGRIND_AT_ONCE`, as given: the cap on the
     /// Callgrind processes a counts benchmark runs at once (#2520).
     pub(crate) callgrind_at_once: Option<OsString>,
+    /// `GOODFETCH_RELEASE_SIZE_REPORT`, when set and non-empty: the measured
+    /// release size report `docs-site render` reads for `{/* release-sizes */}`
+    /// (ADR 0097).
+    pub(crate) release_size_report: Option<PathBuf>,
     /// Whether `CI` is set: CI runs every part, so a missing tool fails
     /// there rather than listing its part as skipped (ADR 0061).
     pub(crate) ci: bool,
@@ -80,6 +84,9 @@ impl Environment {
                 .map(SecretToken),
             lazyfs: variable("GOODFETCH_LAZYFS").is_some(),
             callgrind_at_once: variable(CALLGRIND_AT_ONCE_VARIABLE),
+            release_size_report: variable("GOODFETCH_RELEASE_SIZE_REPORT")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from),
             ci: variable("CI").is_some_and(|value| !value.is_empty()),
             programs: variable("PATH")
                 .map(|path| std::env::split_paths(&path).collect())

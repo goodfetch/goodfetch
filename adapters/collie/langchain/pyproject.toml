@@ -1,7 +1,7 @@
 [project]
 name = "goodfetch-collie-langchain"
 version = "0.0.0"
-description = "Collie's LangChain and LangGraph framework adapter for Python (ADRs 0011, 0070, 0095 and 0099)."
+description = "Goodfetch Collie's LangChain and LangGraph framework adapter for Python (ADRs 0011, 0070, 0095 and 0099)."
 requires-python = ">=3.11"
 dependencies = [
   "goodfetch-collie==0.0.0",

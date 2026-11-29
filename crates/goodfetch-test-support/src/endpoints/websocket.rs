@@ -21,6 +21,8 @@ pub(super) struct Handshake<'a> {
     pub(super) host: &'a str,
     /// The `Origin` header, if any.
     pub(super) origin: Option<&'a str>,
+    /// The `Authorization: Bearer <token>` header, if any.
+    pub(super) bearer: Option<&'a str>,
 }
 
 /// Opens a WebSocket to `address` with `handshake`, over `tls` if any,
@@ -53,6 +55,9 @@ pub(super) fn attempt(
         .header("Sec-WebSocket-Key", generate_key());
     if let Some(origin) = handshake.origin {
         request = request.header("Origin", origin);
+    }
+    if let Some(bearer) = handshake.bearer {
+        request = request.header("Authorization", format!("Bearer {bearer}"));
     }
     let Ok(request) = request.body(()) else {
         return Observed::Malformed;

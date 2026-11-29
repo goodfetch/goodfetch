@@ -159,7 +159,9 @@ impl CrawlRuntime {
         options: PartitionStartOptions,
         context: CallContext,
     ) -> Result<RunStarted, CallError> {
-        Box::pin(start_with_options(
+        let future: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<CrawlStarted, CallError>> + Send>,
+        > = Box::pin(start_with_options(
             params,
             Some(initial_seeds),
             Some(options),
@@ -168,9 +170,8 @@ impl CrawlRuntime {
             (self.tiers.clone(), self.sinks),
             self.redeclared.clone(),
             self.pages.clone(),
-        ))
-        .await
-        .map(|started| started.started)
+        ));
+        future.await.map(|started| started.started)
     }
 
     /// Admits links forwarded from another Partition through this Partition's
@@ -623,6 +624,7 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
         .with_handler(crate::dataset_list::handler())
         .with_handler(crate::report::handler())
         .with_run_state_tables(work_items::TABLES)
+        .with_run_state_tables(crate::warc::TABLES)
         .with_run_state_tables(labels::TABLES)
         .with_run_state_tables(code_free::TABLES)
         .with_run_state_tables(hooks::TABLES)

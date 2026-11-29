@@ -64,6 +64,21 @@
     "limit": "25 kB"
   },
   {
+    "name": "foxhound-ai-sdk",
+    "path": "adapters/foxhound/ai-sdk/src/index.ts",
+    "limit": "25 kB"
+  },
+  {
+    "name": "foxhound-langchain",
+    "path": "adapters/foxhound/langchain/src/index.ts",
+    "limit": "25 kB"
+  },
+  {
+    "name": "foxhound-mastra",
+    "path": "adapters/foxhound/mastra/src/index.ts",
+    "limit": "25 kB"
+  },
+  {
     "name": "collie-integrations-core",
     "path": "integrations/collie/core/src/index.ts",
     "limit": "25 kB"

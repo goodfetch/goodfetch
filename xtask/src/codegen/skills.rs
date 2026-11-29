@@ -344,6 +344,11 @@ fn render_skill(
             written.push_str(&line.text);
             written.push('\n');
         }
+        findings.extend(wording::rendered_skill(
+            &output,
+            product == Product::Collie,
+            &written,
+        ));
         files.insert(output, written.into_bytes());
     }
     Ok(())

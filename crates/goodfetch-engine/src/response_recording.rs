@@ -51,6 +51,7 @@ pub use determinism::{
     system_time_millis,
 };
 pub use record::{Recorder, RecorderPolicy, SanitizedExchange, TABLES, encode_warc};
+pub(crate) use record::{format_uuid, write_exchange};
 
 /// The most recorded URLs a [`Miss`] names.
 const NEAREST: usize = 5;
@@ -212,7 +213,17 @@ impl Replay {
         owner: Option<crate::sync::StateOwner>,
     ) -> Result<Self, RecordingInvalid> {
         let records = warc::read(contents, max_decompression_ratio)?;
-        let index = Index::of(&records);
+        Self::from_records(&records, masks, owner)
+    }
+
+    /// Indexes pre-parsed WARC `records` (from one file or a rolled-over
+    /// sequence of WARC files in order; ADRs 0105 and 0122).
+    fn from_records(
+        records: &[Record],
+        masks: Masks,
+        owner: Option<crate::sync::StateOwner>,
+    ) -> Result<Self, RecordingInvalid> {
+        let index = Index::of(records);
         let warcinfo = records
             .iter()
             .find(|record| record.record_type() == RecordType::Warcinfo);
@@ -231,7 +242,7 @@ impl Replay {
             written_by: warcinfo.and_then(software),
             used,
         };
-        for record in &records {
+        for record in records {
             let kind = record.record_type();
             if !matches!(kind, RecordType::Response | RecordType::Revisit) || !record.holds_http() {
                 continue;
@@ -569,14 +580,42 @@ impl Recordings {
                     clippy::disallowed_methods,
                     reason = "runs inside the TaskOwner's blocking policy (STYLE.md)"
                 )]
-                let bytes = std::fs::read(&file).map_err(|error| error.to_string())?;
-                Replay::open_owned(
-                    &Bytes::from(bytes),
-                    masks,
-                    max_decompression_ratio,
-                    state_owner,
-                )
-                .map_err(|error| error.to_string())
+                if file.is_dir() {
+                    let mut paths: Vec<PathBuf> = std::fs::read_dir(&file)
+                        .map_err(|error| error.to_string())?
+                        .map(|entry| entry.map(|e| e.path()))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|error| error.to_string())?
+                        .into_iter()
+                        .filter(|path| {
+                            path.file_name()
+                                .and_then(|name| name.to_str())
+                                .is_some_and(|name| warc::strip_warc_extension(name).is_some())
+                        })
+                        .collect();
+                    paths.sort();
+                    if paths.is_empty() {
+                        return Err("directory contains no .warc or .warc.gz files".to_owned());
+                    }
+                    let mut records = Vec::new();
+                    for part in paths {
+                        let bytes = std::fs::read(&part).map_err(|error| error.to_string())?;
+                        let part_records = warc::read(&Bytes::from(bytes), max_decompression_ratio)
+                            .map_err(|error| error.to_string())?;
+                        records.extend(part_records);
+                    }
+                    Replay::from_records(&records, masks, Some(state_owner))
+                        .map_err(|error| error.to_string())
+                } else {
+                    let bytes = std::fs::read(&file).map_err(|error| error.to_string())?;
+                    Replay::open_owned(
+                        &Bytes::from(bytes),
+                        masks,
+                        max_decompression_ratio,
+                        state_owner,
+                    )
+                    .map_err(|error| error.to_string())
+                }
             })
             .await;
         match parsed {

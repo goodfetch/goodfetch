@@ -306,10 +306,13 @@ mod tests {
             SessionSource::InstalledBrowser {
                 browser: BrowserName::Chrome,
                 chromium_profile: None,
+                path: None,
+                executable: None,
                 domains: vec!["example.com".to_owned()],
             },
             SessionSource::RunningBrowser {
                 browser: BrowserName::Chrome,
+                path: None,
                 domains: vec!["example.com".to_owned()],
             },
             SessionSource::CdpUrl {

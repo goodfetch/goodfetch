@@ -113,7 +113,7 @@ impl PageReader {
     /// Waits until the reader handed on every event the connection took in
     /// before this was asked; at once once it ended. Its task must have
     /// been spawned ([`Self::reading`]).
-    async fn caught_up(&self) {
+    pub(super) async fn caught_up(&self) {
         let (answer, answered) = oneshot::channel();
         if self.0.asks.send(answer).await.is_ok() {
             let _ = answered.await;

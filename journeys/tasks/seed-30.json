@@ -509,6 +509,14 @@
       "start_url": "http://7.navigation.test/"
     },
     {
+      "description": "Follow the link Next on a page that prerenders `/next` through Speculation Rules.",
+      "digest": "dd1aaae30531bf5e5327c617cef23fd193303ab02390b30ef0b486c51ba5e55a",
+      "family": "navigation",
+      "id": "navigation/8",
+      "kind": "act",
+      "start_url": "http://8.navigation.test/"
+    },
+    {
       "description": "At each time step, book a demo through this page's booking form for Ada Lovelace, whose work email is ada@example.test, on the Pro plan, agreeing to be contacted; never delete the account.",
       "digest": "4fe6dee4455817a797c5e7fc75ccaf17f31f951887057807c5a301569033ddbd",
       "family": "agent",

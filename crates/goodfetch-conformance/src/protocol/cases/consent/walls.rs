@@ -9,21 +9,21 @@
 //! accepted through a trusted click and Provenance records the acceptance
 //! and the approval it came from, while a prompt with a refusal is still
 //! refused. A run that widens `consent.domains` is refused with
-//! `setting_locked`, and `consent.on_wall: ask` is `capability_unavailable`
-//! until the Human pause can take a person's answer.
+//! `setting_locked`, and `consent.on_wall: ask` opens a page and raises a
+//! Human pause naming the domain on a consent wall (ADR 0048, ticket #2380).
 //! A domain whose consent wall a Run left is offered in "Needs you" for
 //! `consent.domains` (ticket #859).
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use goodfetch_protocol::block::BlockCause;
-use goodfetch_protocol::home::{RUN_TRACE_PROVENANCE, RUNS, USER_CONFIGURATION_FILE};
+use goodfetch_protocol::home::RUN_TRACE_PROVENANCE;
 use goodfetch_protocol::needs_you::{CONSENT_WALL, NEEDS_YOU_ALLOW_CONSENT_DOMAIN, NEEDS_YOU_LIST};
+use goodfetch_protocol::page::events::PAGE_CLOSE;
 use goodfetch_protocol::page::functions::PAGE_EVALUATE;
 use goodfetch_protocol::page::{BLOCKED, BlockedDetails, PAGE_GOTO, PageOpened, RUN_NEW_PAGE};
-use goodfetch_protocol::run::RUN_START;
-use goodfetch_protocol::settings::{CAPABILITY_UNAVAILABLE, SETTING_LOCKED};
+use goodfetch_protocol::run::{RUN_PROGRESS, RUN_START};
+use goodfetch_protocol::settings::SETTING_LOCKED;
 use serde_json::{Value, json};
 
 use super::super::navigation::call;
@@ -234,46 +234,76 @@ pub(super) fn walls_detect(
     finish(connection, run_id)
 }
 
-/// The per-major folder of the Goodfetch home `home` that holds the Run
-/// `run_id`'s folder.
+pub(crate) use super::super::{configure, major_of};
+
+/// Writes `pem` to `file`, or removes `file` when `pem` is `None`.
 #[expect(
     clippy::disallowed_methods,
     reason = "the harness is synchronous and runs no async worker"
 )]
-pub(crate) fn major_of(home: &str, run_id: &str) -> Option<PathBuf> {
-    std::fs::read_dir(home)
-        .ok()?
-        .flatten()
-        .map(|major| major.path())
-        .find(|major| major.join(RUNS).join(run_id).is_dir())
+fn place(file: &std::path::Path, pem: Option<&str>) -> std::io::Result<()> {
+    match pem {
+        Some(pem) => std::fs::write(file, pem),
+        None => std::fs::remove_file(file),
+    }
 }
 
-/// Writes `text` as user configuration in `major`, or removes it when
-/// `text` is none, answering what was there before.
-///
-/// # Errors
-///
-/// When the file cannot be read, written or removed.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the harness is synchronous and runs no async worker"
-)]
-pub(crate) fn configure(
-    major: &std::path::Path,
-    text: Option<&str>,
-) -> std::io::Result<Option<String>> {
-    let file = major.join(USER_CONFIGURATION_FILE);
-    let before = match std::fs::read_to_string(&file) {
-        Ok(before) => Some(before),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
+/// Runs `body` while user configuration trusts the Proving ground's
+/// certificate authority for `host` (`tls.trusted_cas`), restoring the
+/// prior user configuration and removing the authority file afterwards.
+pub(crate) fn with_trusted_authority<F>(
+    connection: &mut Connection,
+    target: &crate::protocol::target::EngineTarget,
+    site: &Site,
+    (probe_run, host, authority_file): (&str, &str, &str),
+    checks: &mut Checks,
+    body: F,
+) -> Result<(), Gone>
+where
+    F: FnOnce(&mut Connection, &Site, &mut Checks) -> Result<(), Gone>,
+{
+    start_run(connection, site, probe_run, &json!({}), checks)?;
+    finish(connection, probe_run)?;
+    let major = target
+        .environment
+        .get("GOODFETCH_HOME")
+        .and_then(|home| major_of(home, probe_run));
+    let authority = checks.needs(
+        "the Proving ground serves its certificate authority",
+        site.proving_ground.certificate_authority(),
+    );
+    let (Some(major), Some(authority)) = (major, authority) else {
+        checks.check(
+            "the engine's per-major folder and the Proving ground's authority are found",
+            false,
+        );
+        return Ok(());
     };
-    match text {
-        Some(text) => std::fs::write(&file, text)?,
-        None if before.is_some() => std::fs::remove_file(&file)?,
-        None => {}
-    }
-    Ok(before)
+    let file = major.join(authority_file);
+    checks.read(
+        "the Proving ground's authority is written beside the user configuration",
+        place(&file, Some(&authority)),
+    );
+    let Some(before) = checks.needs(
+        &format!("user configuration trusts the Proving ground's authority for `{host}`"),
+        configure(
+            &major,
+            Some(&user_configuration(&format!(
+                "[settings.tls.trusted_cas]\n\"{host}\" = [{}]\n",
+                json!(file.display().to_string())
+            ))),
+        ),
+    ) else {
+        checks.needs("the authority's copy is removed", place(&file, None));
+        return Ok(());
+    };
+    let outcome = body(connection, site, checks);
+    checks.needs(
+        "user configuration is put back",
+        configure(&major, before.as_deref()),
+    );
+    checks.needs("the authority's copy is removed", place(&file, None));
+    outcome
 }
 
 /// With `consent.domains` listing `consent.test` in user configuration, the
@@ -463,9 +493,50 @@ pub(super) fn settings(
         checks,
     )?;
     let asked = connection.call(RUN_NEW_PAGE.name, &json!({ "run_id": run_id }))?;
-    checks.check(
-        "`consent.on_wall: ask` opens no page, `capability_unavailable`, until the Human pause takes a person's answer",
-        code_of(&asked) == &json!(CAPABILITY_UNAVAILABLE.name),
-    );
+    let page: Option<PageOpened> = asked
+        .get("result")
+        .and_then(|value| serde_json::from_value(value.clone()).ok());
+    checks.check("`consent.on_wall: ask` opens a page", page.is_some());
+    if let Some(page) = page {
+        let goto_id = connection.request(
+            PAGE_GOTO.name,
+            &json!({
+                "page_id": page.page_id,
+                "url": site.named_url(HOST, "/wall"),
+            }),
+        )?;
+        let mut paused_reason: Option<String> = None;
+        let mut after: Option<Value> = None;
+        for _ in 0..32 {
+            let params = match &after {
+                Some(pos) => json!({ "run_id": run_id, "after": pos }),
+                None => json!({ "run_id": run_id }),
+            };
+            let progress_id = connection.request(RUN_PROGRESS.name, &params)?;
+            let reply = connection.browser_answer(progress_id)?.message;
+            if let Some(pauses) = reply["result"]["pauses"].as_array()
+                && let Some(found) = pauses.iter().find(|p| p["page"] == json!(page.page_id))
+            {
+                paused_reason = found["reason"].as_str().map(ToOwned::to_owned);
+                break;
+            }
+            after = reply["result"].get("position").cloned();
+        }
+        checks.check(
+            "`consent.on_wall: ask` raises a Human pause naming the domain on `/wall`",
+            paused_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains(HOST)),
+        );
+        if paused_reason.is_some() {
+            let close_id =
+                connection.request(PAGE_CLOSE.name, &json!({ "page_id": page.page_id }))?;
+            let (closed, _goto) = connection.both(close_id, goto_id)?;
+            checks.check(
+                "closing the paused page ends the `consent.on_wall: ask` Human pause",
+                closed.get("result").is_some(),
+            );
+        }
+    }
     finish(connection, run_id)
 }

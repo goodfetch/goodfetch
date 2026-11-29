@@ -170,6 +170,14 @@ pub enum Endpoint {
         /// Where it listens.
         address: SocketAddr,
     },
+    /// A Lent page's scoped WebSocket CDP listener (ADRs 0017, 0067 and 0089),
+    /// authenticating with `Authorization: Bearer <token>` on upgrade.
+    LentWebSocket {
+        /// Where it listens.
+        address: SocketAddr,
+        /// The WebSocket path (e.g. `/devtools/browser/<id>`).
+        path: String,
+    },
 }
 
 /// The listener under test, as a value.
@@ -493,86 +501,13 @@ impl<A: AuditVerifier> EndpointRunner<A> {
         listener: &Listener,
         chosen: impl Fn(&Row) -> bool,
     ) -> Result<(), EndpointRunError> {
-        let reach = match (&listener.endpoint, listener.kind.transport()) {
-            (Endpoint::JsonRpc { address, hello }, Transport::JsonRpcStream) => {
-                Reach::JsonRpc { address, hello }
+        let reach = reach_of(listener)?;
+        let single_attach = matches!(reach, Reach::LentWebSocket { .. });
+        if !single_attach {
+            let control = reach.attempt(&listener.token, Attempt::Valid, listener.tls.as_ref());
+            if !control.accepts() {
+                return Err(EndpointRunError::ControlRefused { observed: control });
             }
-            (Endpoint::Http { address }, Transport::Http { protected_path }) => Reach::Http {
-                address: *address,
-                protected_path,
-            },
-            (
-                Endpoint::HttpRpc {
-                    address,
-                    protocol,
-                    product,
-                },
-                Transport::HttpRpc { path },
-            ) => Reach::HttpRpc {
-                address: *address,
-                path,
-                protocol,
-                product,
-            },
-            (
-                Endpoint::HttpGet {
-                    address,
-                    path,
-                    protocol,
-                    product,
-                },
-                Transport::HttpRpc { .. },
-            ) => Reach::HttpGet {
-                address: *address,
-                path,
-                protocol,
-                product,
-            },
-            (Endpoint::WebSocket { address, hello }, Transport::WebSocket) => Reach::WebSocket {
-                address: *address,
-                hello,
-            },
-            (
-                Endpoint::HttpProxy {
-                    address,
-                    username,
-                    target,
-                },
-                Transport::HttpProxy,
-            ) => Reach::HttpProxy(ProxyReach {
-                address: *address,
-                username,
-                target,
-            }),
-            (
-                Endpoint::LiveView {
-                    address,
-                    path,
-                    open,
-                },
-                Transport::LiveViewChannel,
-            ) => Reach::LiveView {
-                address: *address,
-                path,
-                open,
-            },
-            (Endpoint::PeerLink { address, hello }, Transport::PeerMutualTls) => Reach::PeerLink {
-                address: *address,
-                hello,
-            },
-            (Endpoint::McpHttp { address }, Transport::McpHttp { path }) => Reach::McpHttp {
-                address: *address,
-                path,
-            },
-            _ => {
-                return Err(EndpointRunError::TransportMismatch {
-                    listener: listener.kind,
-                });
-            }
-        };
-        let control = reach.attempt(&listener.token, Attempt::Valid, listener.tls.as_ref());
-        if !control.accepts() {
-            return Err(EndpointRunError::ControlRefused { observed: control });
         }
         let mut failures = Vec::new();
         for (&rule, row) in &self.table.rules {
@@ -586,11 +521,101 @@ impl<A: AuditVerifier> EndpointRunner<A> {
                 failures.push(RowFailure { rule, failure });
             }
         }
+        if single_attach {
+            let control = reach.attempt(&listener.token, Attempt::Valid, listener.tls.as_ref());
+            if !control.accepts() {
+                return Err(EndpointRunError::ControlRefused { observed: control });
+            }
+        }
         if failures.is_empty() {
             Ok(())
         } else {
             Err(EndpointRunError::Rows { failures })
         }
+    }
+}
+
+fn reach_of(listener: &Listener) -> Result<Reach<'_>, EndpointRunError> {
+    match (&listener.endpoint, listener.kind.transport()) {
+        (Endpoint::JsonRpc { address, hello }, Transport::JsonRpcStream) => {
+            Ok(Reach::JsonRpc { address, hello })
+        }
+        (Endpoint::Http { address }, Transport::Http { protected_path }) => Ok(Reach::Http {
+            address: *address,
+            protected_path,
+        }),
+        (
+            Endpoint::HttpRpc {
+                address,
+                protocol,
+                product,
+            },
+            Transport::HttpRpc { path },
+        ) => Ok(Reach::HttpRpc {
+            address: *address,
+            path,
+            protocol,
+            product,
+        }),
+        (
+            Endpoint::HttpGet {
+                address,
+                path,
+                protocol,
+                product,
+            },
+            Transport::HttpRpc { .. },
+        ) => Ok(Reach::HttpGet {
+            address: *address,
+            path,
+            protocol,
+            product,
+        }),
+        (Endpoint::WebSocket { address, hello }, Transport::WebSocket) => Ok(Reach::WebSocket {
+            address: *address,
+            hello,
+        }),
+        (
+            Endpoint::HttpProxy {
+                address,
+                username,
+                target,
+            },
+            Transport::HttpProxy,
+        ) => Ok(Reach::HttpProxy(ProxyReach {
+            address: *address,
+            username,
+            target,
+        })),
+        (
+            Endpoint::LiveView {
+                address,
+                path,
+                open,
+            },
+            Transport::LiveViewChannel,
+        ) => Ok(Reach::LiveView {
+            address: *address,
+            path,
+            open,
+        }),
+        (Endpoint::PeerLink { address, hello }, Transport::PeerMutualTls) => Ok(Reach::PeerLink {
+            address: *address,
+            hello,
+        }),
+        (Endpoint::McpHttp { address }, Transport::McpHttp { path }) => Ok(Reach::McpHttp {
+            address: *address,
+            path,
+        }),
+        (Endpoint::LentWebSocket { address, path }, Transport::LentWebSocket) => {
+            Ok(Reach::LentWebSocket {
+                address: *address,
+                path,
+            })
+        }
+        _ => Err(EndpointRunError::TransportMismatch {
+            listener: listener.kind,
+        }),
     }
 }
 
@@ -734,6 +759,10 @@ enum Reach<'a> {
         address: SocketAddr,
         path: &'static str,
     },
+    LentWebSocket {
+        address: SocketAddr,
+        path: &'a str,
+    },
 }
 
 /// An HTTP proxy, and the `CONNECT` target and username of its valid
@@ -837,6 +866,9 @@ impl Reach<'_> {
                 token,
                 attempt,
             ),
+            Self::LentWebSocket { address, path } => {
+                lent_websocket_attempt((*address, tls), path, token, attempt)
+            }
         }
     }
 }
@@ -956,6 +988,7 @@ fn websocket_attempt(
         target: path.to_owned(),
         host: &authority,
         origin: Some(&origin),
+        bearer: None,
     };
     let mut message = first(Some(token));
     match attempt {
@@ -972,6 +1005,46 @@ fn websocket_attempt(
         Attempt::NotHello => message = not_first.clone(),
     }
     websocket::attempt(address, tls, &handshake, &message, replied)
+}
+
+/// Tries `attempt` on a Lent page's WebSocket CDP listener, which checks
+/// `Host`, `Origin`, and `Authorization: Bearer <token>` on upgrade.
+fn lent_websocket_attempt(
+    (address, tls): (SocketAddr, Option<&ListenerTls>),
+    path: &str,
+    token: &str,
+    attempt: Attempt<'_>,
+) -> Observed {
+    let authority = authority(address, tls);
+    let mut handshake = websocket::Handshake {
+        target: path.to_owned(),
+        host: &authority,
+        origin: None,
+        bearer: Some(token),
+    };
+    match attempt {
+        Attempt::Valid
+        | Attempt::NotHello
+        | Attempt::NoOrigin
+        | Attempt::Probe(_)
+        | Attempt::TokenInCookie => {}
+        Attempt::Token(token) => handshake.bearer = token,
+        Attempt::Given(token) => handshake.bearer = Some(token),
+        Attempt::TokenInQuery => {
+            handshake.target = format!("{path}?access_token={}", percent_encoded(token));
+            handshake.bearer = None;
+        }
+        Attempt::ForeignHost => handshake.host = FOREIGN_HOST,
+        Attempt::ForeignOrigin => handshake.origin = Some(FOREIGN_ORIGIN),
+    }
+    let message = serde_json::json!({
+        "id": 1,
+        "method": "Browser.getVersion",
+        "params": {},
+    });
+    websocket::attempt(address, tls, &handshake, &message, |answer| {
+        answer.get("result").is_some()
+    })
 }
 
 /// The authority a Client names the listener at `address` by: the address,

@@ -483,6 +483,53 @@ older-engine product *arguments:
     if [[ -n "$junit" && -f "$report" ]]; then mv "$report" "$junit/nextest.xml"; fi
     exit "$status"
 
+# Runs a Browser host skew check (`older_engine` or `older_host`, ADR 0096;
+# ticket #755) through `just test pre-merge goodfetch-conformance`: drives the
+# Browser host conformance round-trip with either the engine or the Browser
+# host substituted by `--older <path>` (or the current build when omitted).
+[positional-arguments]
+browser-host-skew direction *arguments:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "$1" in
+      older_engine | older_host) direction=$1 ;;
+      *) echo "error: direction is older_engine or older_host, not $1" >&2; exit 2 ;;
+    esac
+    shift
+    older="" junit=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --junit) junit="${2:?--junit takes a folder}"; shift 2 ;;
+        --junit=*) junit="${1#--junit=}"; shift ;;
+        --older) older="${2:?--older takes a path}"; shift 2 ;;
+        --older=*) older="${1#--older=}"; shift ;;
+        *) echo "error: unknown argument $1" >&2; exit 2 ;;
+      esac
+    done
+    scratch=$(mktemp -d)
+    trap 'rm -rf "$scratch"' EXIT
+    printf 'nextest\t-E\nnextest\ttest(/^browser_host::the_same_program_runs_locally_and_through_browser_host/)\n' \
+      > "$scratch/selection"
+    export GOODFETCH_TEST_SELECTION="$scratch/selection"
+    if [[ -n "$older" ]]; then
+      resolved=$(cd "$(dirname "$older")" && pwd)/$(basename "$older")
+      [[ -x "$resolved" ]] || { echo "error: $older is not an executable" >&2; exit 2; }
+      if [[ "$direction" == older_engine ]]; then
+        export GOODFETCH_TEST_OLDER_ENGINE="$resolved"
+      else
+        export GOODFETCH_TEST_OLDER_BROWSER_HOST="$resolved"
+      fi
+    fi
+    report=target/nextest/ci/junit.xml
+    if [[ -n "$junit" ]]; then
+      mkdir -p "$junit"
+      rm -f "$report"
+    fi
+    status=0
+    {{ just_executable() }} test pre-merge goodfetch-conformance || status=$?
+    if [[ -n "$junit" && -f "$report" ]]; then mv "$report" "$junit/nextest.xml"; fi
+    exit "$status"
+
 # What the changed packages declare and miss (ADR 0072): the Features each
 # crate, npm package and Python package `xtask affected` selects declares,
 # one `<feature> <level> <source> <test>` line each, then the Feature check's

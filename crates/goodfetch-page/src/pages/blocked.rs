@@ -49,7 +49,7 @@ const NEXT_CALL: &str = "page";
 /// # Cancel safety
 ///
 /// Cancel safe: it only reads the page.
-pub(super) async fn block_of(
+pub(crate) async fn block_of(
     driver: &PageDriver,
     work: &CountedWork,
     blocks: &dyn BlockClassifier,

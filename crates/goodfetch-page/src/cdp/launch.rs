@@ -8,6 +8,9 @@
 //! and its end: when the Run stops, or the
 //! browser pool closes it, the browser is asked to close, then killed if it
 //! does not, its data folder removed and its build released.
+//!
+//! Size: owns every step of one browser process lifecycle (executable resolution,
+//! debugging pipe attachment, launch, supervision, and graceful shutdown).
 
 mod arguments;
 pub(crate) use arguments::wpt_base_arguments;
@@ -232,13 +235,36 @@ async fn fetching(on: &RunIdentity) -> Fetching {
 /// The browser's executable, the build it holds while it runs, and its
 /// kind, as `goodfetch.browser.running`'s `browser` label names it: the
 /// pinned release's headless shell under `browser.headless_shell`, which
-/// `shell` gives with the layer that set it. Its blocking work runs on
-/// `on`'s owner, the browser's.
+/// `shell` gives with the layer that set it, or the installed browser
+/// matching `profile.browser` when launching a `profile_directory` in place
+/// (ADR 0056; ticket #737). Its blocking work runs on `on`'s owner, the
+/// browser's.
 async fn executable(
     on: &RunIdentity,
     (home, pins): (&Home, &Pins),
     shell: Option<SettingsLayer>,
+    profile: Option<&crate::profile_directory::ProfileDirectory>,
 ) -> Result<(PathBuf, Option<HeldArtifact>, &'static str), CallError> {
+    use goodfetch_protocol::settings::session_source::BrowserName;
+    if let Some(profile) = profile
+        && matches!(
+            profile.browser,
+            BrowserName::Chrome | BrowserName::Edge | BrowserName::Brave
+        )
+    {
+        let browser = profile.browser;
+        let path = on
+            .owner()
+            .blocking(move || resolve_installed_executable(browser))
+            .await?;
+        let kind = match browser {
+            BrowserName::Chrome => "chrome",
+            BrowserName::Edge => "edge",
+            BrowserName::Brave => "brave",
+            _ => "chromium",
+        };
+        return Ok((path, None, kind));
+    }
     let choice = get_or_default::<Option<&str>>(
         on.settings().map(RunSettings::resolved),
         &BROWSER_EXECUTABLE_PATH,
@@ -386,7 +412,13 @@ fn exit_of(status: std::process::ExitStatus) -> BrowserExit {
 pub(crate) async fn launch(
     (run, on): (&BrowserRun, &RunIdentity),
     (launcher, home, pins): (&Launcher, &Home, &Pins),
-    (number, window, relay_authority): (u64, Window, Option<&str>),
+    (number, window, relay_authority, gpc_feature, profile): (
+        u64,
+        Window,
+        Option<&str>,
+        bool,
+        Option<&crate::profile_directory::ProfileDirectory>,
+    ),
     stopping: CancellationToken,
 ) -> Result<Launched, CallError> {
     if let Launcher::Scripted(scripted) = launcher {
@@ -406,22 +438,17 @@ pub(crate) async fn launch(
     }
     let sandbox = get_or_default(settings, &SECURITY_BROWSER_SANDBOX);
     let probed = check_sandbox_probe(run, on, sandbox).await?;
-    let (executable, held, kind) = executable(on, (home, pins), shell).await?;
-    let data_folder = run
-        .identity
-        .folder()
-        .join(DATA_FOLDERS)
-        .join(number.to_string());
-    write_preferences(on, &data_folder)
-        .await
-        .map_err(|error| launch_failed(&executable, None, &error.to_string()))?;
+    let (executable, held, kind) = executable(on, (home, pins), shell, profile).await?;
+    let data_folder = prepare_data_folder(run, on, number, profile, &executable).await?;
+    let remove_data_folder = profile.is_none().then(|| data_folder.clone());
     let (arguments, environment) = command_line(
         on,
         settings,
         &data_folder,
         (headless, shell.is_some()),
-        sandbox,
+        (sandbox, gpc_feature),
         relay_authority,
+        profile,
     )
     .await;
     let mut command = browser_command(&executable, &arguments, environment);
@@ -474,7 +501,7 @@ pub(crate) async fn launch(
         exits,
         held,
         display,
-        data_folder,
+        remove_data_folder,
         running: run.identity.metrics().browser_running(kind),
         released: released.clone(),
     }));
@@ -633,8 +660,9 @@ async fn command_line(
     settings: Option<&Resolved>,
     data_folder: &Path,
     (headless, headless_shell): (bool, bool),
-    sandbox: bool,
+    (sandbox, gpc_feature): (bool, bool),
     relay_authority: Option<&str>,
+    profile: Option<&crate::profile_directory::ProfileDirectory>,
 ) -> (Vec<String>, &'static [(&'static str, &'static str)]) {
     let resolve = settings.map(HostMapping::of).unwrap_or_default();
     // A policy that is no policy opens no page anyway (`setting_invalid`).
@@ -654,11 +682,43 @@ async fn command_line(
         proxy_script: proxy_script.as_deref(),
         sandbox,
         relay_authority,
+        gpc: if gpc_feature {
+            arguments::GlobalPrivacyControl::On
+        } else {
+            arguments::GlobalPrivacyControl::Off
+        },
+        profile_mode: match profile {
+            Some(profile) => arguments::ProfileMode::InPlace {
+                chromium_profile: profile.chromium_profile.as_deref(),
+            },
+            None => arguments::ProfileMode::Fresh,
+        },
     });
     for warning in &built.warnings {
         tracing::warn!(%warning, "the Run's browser launches degraded");
     }
     (built.command_line, built.environment)
+}
+
+async fn prepare_data_folder(
+    run: &BrowserRun,
+    on: &RunIdentity,
+    number: u64,
+    profile: Option<&crate::profile_directory::ProfileDirectory>,
+    executable: &Path,
+) -> Result<PathBuf, CallError> {
+    if let Some(profile) = profile {
+        return Ok(profile.path.clone());
+    }
+    let data_folder = run
+        .identity
+        .folder()
+        .join(DATA_FOLDERS)
+        .join(number.to_string());
+    write_preferences(on, &data_folder)
+        .await
+        .map_err(|error| launch_failed(executable, None, &error.to_string()))?;
+    Ok(data_folder)
 }
 
 /// The command that starts `executable` with `arguments` and
@@ -801,6 +861,168 @@ pub(crate) struct Process {
     _group: Children,
 }
 
+/// Resolves the first existing installed browser executable for `browser`, or
+/// returns `browser_not_installed` (ADR 0056). Runs on a blocking thread.
+pub(crate) fn resolve_installed_executable(
+    browser: goodfetch_protocol::settings::session_source::BrowserName,
+) -> Result<PathBuf, CallError> {
+    let candidates = candidate_executables(browser);
+    candidates
+        .iter()
+        .find(|p| p.is_file())
+        .cloned()
+        .ok_or_else(|| missing_browser_error(browser, &candidates))
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Windows installed-browser discovery reads LOCALAPPDATA/PROGRAMFILES on a blocking thread (ADR 0056)"
+)]
+pub(super) fn candidate_executables(
+    browser: goodfetch_protocol::settings::session_source::BrowserName,
+) -> Vec<PathBuf> {
+    use goodfetch_protocol::settings::session_source::BrowserName;
+    if cfg!(target_os = "macos") {
+        let paths: &[&str] = match browser {
+            BrowserName::Chrome => &[
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta",
+            ],
+            BrowserName::Edge => {
+                &["/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"]
+            }
+            BrowserName::Brave => &["/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"],
+            BrowserName::Chromium => &["/Applications/Chromium.app/Contents/MacOS/Chromium"],
+            BrowserName::Firefox | BrowserName::Safari => &[],
+        };
+        paths.iter().map(PathBuf::from).collect()
+    } else if cfg!(windows) {
+        let mut bases = Vec::new();
+        for var in ["LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"] {
+            if let Ok(val) = std::env::var(var) {
+                bases.push(PathBuf::from(val));
+            }
+        }
+        let rel = match browser {
+            BrowserName::Chrome => "Google/Chrome/Application/chrome.exe",
+            BrowserName::Edge => "Microsoft/Edge/Application/msedge.exe",
+            BrowserName::Brave => "BraveSoftware/Brave-Browser/Application/brave.exe",
+            BrowserName::Chromium => "Chromium/Application/chrome.exe",
+            BrowserName::Firefox | BrowserName::Safari => return Vec::new(),
+        };
+        bases.into_iter().map(|b| b.join(rel)).collect()
+    } else {
+        let paths: &[&str] = match browser {
+            BrowserName::Chrome => &[
+                "/opt/google/chrome/chrome",
+                "/usr/bin/google-chrome",
+                "/usr/bin/google-chrome-stable",
+            ],
+            BrowserName::Edge => &[
+                "/opt/microsoft/msedge/msedge",
+                "/usr/bin/microsoft-edge",
+                "/usr/bin/microsoft-edge-stable",
+            ],
+            BrowserName::Brave => &[
+                "/opt/brave.com/brave/brave",
+                "/usr/bin/brave-browser",
+                "/usr/bin/brave",
+            ],
+            BrowserName::Chromium => &[
+                "/usr/bin/chromium",
+                "/usr/bin/chromium-browser",
+                "/usr/lib/chromium/chromium",
+            ],
+            BrowserName::Firefox | BrowserName::Safari => &[],
+        };
+        paths.iter().map(PathBuf::from).collect()
+    }
+}
+
+pub(super) fn missing_browser_error(
+    browser: goodfetch_protocol::settings::session_source::BrowserName,
+    candidates: &[PathBuf],
+) -> CallError {
+    use goodfetch_protocol::settings::session_source::BrowserName;
+    let label = match browser {
+        BrowserName::Chrome => "chrome",
+        BrowserName::Edge => "edge",
+        BrowserName::Brave => "brave",
+        BrowserName::Chromium => "chromium",
+        BrowserName::Firefox => "firefox",
+        BrowserName::Safari => "safari",
+    };
+    let looked = candidates
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    CallError::new(
+        &BROWSER_NOT_INSTALLED,
+        format!("No installed `{label}` browser found ({looked})."),
+        &BrowserNotInstalledDetails {
+            missing: MissingBrowser::Path {
+                path: candidates
+                    .first()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+            },
+            fix: format!(
+                "Install `{label}` or specify its executable path in `session.source.executable`."
+            ),
+        },
+    )
+}
+
+/// Starts `command` over its debugging pipe for a short-lived browser reader
+/// (such as an `installed_browser` Chromium import, ADR 0056).
+pub(super) async fn start_pipe(
+    command: Command,
+    work: CountedWork,
+) -> std::io::Result<(Connection, Driving, Process)> {
+    start(command, work, None, std::sync::Arc::new(|| {})).await
+}
+
+/// Connects a short-lived scripted browser over an in-memory pipe for tests
+/// running under [`Launcher::Scripted`].
+pub(super) async fn start_scripted_pipe(
+    scripted: &Scripted,
+    work: CountedWork,
+) -> Result<(Connection, Driving), CallError> {
+    let executable = Path::new(SCRIPTED);
+    let (engine, browser) = tokio::io::duplex(SCRIPTED_PIPE);
+    scripted
+        .browsers
+        .send(browser)
+        .await
+        .map_err(|_| launch_failed(executable, None, "no one plays the scripted browser"))?;
+    let (reader, writer) = tokio::io::split(engine);
+    let (connection, driver) = Connection::new(reader, writer, work, None);
+    Ok((connection, Box::pin(driver.run())))
+}
+
+impl Process {
+    /// Asks the browser process to close cleanly via `Browser.close` and waits
+    /// up to `timeout` before killing it; never removes its user data folder.
+    pub(super) async fn close_gracefully(
+        mut self,
+        connection: &Connection,
+        timeout: std::time::Duration,
+    ) {
+        let exited = tokio::time::timeout(timeout, async {
+            let _ = connection
+                .send_raw("Browser.close", None, serde_json::json!({}), timeout)
+                .await;
+            self.child.wait().await
+        })
+        .await;
+        if exited.is_err() {
+            let _ = self.child.start_kill();
+            let _ = self.child.wait().await;
+        }
+    }
+}
+
 /// Starts `command` with its debugging pipe: the browser's connection,
 /// which records each command's method in `log`, if any, its driver, and
 /// its process.
@@ -880,8 +1102,9 @@ struct Supervised {
     /// The virtual display it shows its window on, if it needs one,
     /// stopped once it exited.
     display: Option<Display>,
-    /// Its Browser data folder, removed once it exited.
-    data_folder: PathBuf,
+    /// Its ephemeral Browser data folder, removed once it exited (`None` for
+    /// an in-place `profile_directory` launch, whose directory must stay intact).
+    remove_data_folder: Option<PathBuf>,
     /// Its count among the running browsers.
     running: Counted,
     /// Cancelled once it exited and its data folder is gone.
@@ -901,7 +1124,7 @@ async fn supervise(supervised: Supervised) {
         exits,
         held,
         display,
-        data_folder,
+        remove_data_folder,
         running,
         released,
     } = supervised;
@@ -951,15 +1174,17 @@ async fn supervise(supervised: Supervised) {
     drop(group);
     stop_display(display, &clock).await;
     drop(held);
-    on.owner()
-        .blocking(move || {
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "it runs on the tasks module's blocking policy"
-            )]
-            let _ = std::fs::remove_dir_all(data_folder);
-        })
-        .await;
+    if let Some(data_folder) = remove_data_folder {
+        on.owner()
+            .blocking(move || {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "it runs on the tasks module's blocking policy"
+                )]
+                let _ = std::fs::remove_dir_all(data_folder);
+            })
+            .await;
+    }
     released.cancel();
 }
 

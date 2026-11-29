@@ -62,6 +62,7 @@ use crate::response_cache::{Bounds, ResponseCache, ResponseSource};
 use crate::response_recording::{Recordings, Replayed};
 use crate::run_index::RunIndex;
 use crate::sandbox_probe::SandboxProbe;
+use crate::saved_identities::SavedIdentityStore;
 use crate::secrets::DriverSlot;
 use crate::settings::{Resolved, Settings};
 use crate::signed_set::TrustRoot;
@@ -620,6 +621,7 @@ pub(crate) struct Stores {
     known_certificates: KnownCertificates,
     ledger: Ledger,
     run_index: RunIndex,
+    saved_identities: SavedIdentityStore,
     response_cache: ResponseCache,
     recordings: Recordings,
     /// The contributions' own stores.
@@ -664,16 +666,23 @@ impl Stores {
             )
             .watching(governor.sample(cache_folder), governor.storage()),
             recordings: Recordings::owned(owner.state_owner()),
-            run_index: RunIndex::of(home.run_index(version), version, vfs.clone(), connections),
+            run_index: RunIndex::of(
+                home.run_index(version),
+                version,
+                vfs.clone(),
+                Arc::clone(&connections),
+            ),
+            saved_identities: SavedIdentityStore::of(
+                home.saved_identities(version),
+                home.saved_identities_lock(version),
+                version,
+                vfs.clone(),
+                connections,
+            ),
             ledger: Ledger::at(home.usage_ledger(), vfs),
             owner,
             contributed,
         }
-    }
-
-    /// The live Runs' Response recordings.
-    pub(crate) fn recordings(&self) -> &Recordings {
-        &self.recordings
     }
 
     /// The known-certificates store.
@@ -707,6 +716,13 @@ pub struct EngineContext {
     refusals: Refusals,
     held: Arc<Held>,
 }
+
+/// Callback registered by `goodfetch-page` to receive inbound `POST`s on
+/// `code_sources.<name>` webhook paths mounted on the Daemon's HTTP listener
+/// when `webhook.listen` is omitted (ADR 0092). Returns `true` when `path`
+/// matched a registered webhook path and the payload was accepted.
+pub type CodeSourceWebhookHandler =
+    Arc<dyn Fn(&str, Option<String>, Option<String>, &[u8]) -> bool + Send + Sync>;
 
 struct HeldPeerLink {
     owner: TaskOwner,
@@ -746,6 +762,8 @@ struct Held {
     plugin_attestation_trust_root: AttestationTrustRoot,
     plugin_shim: PluginShim,
     masks: Masks,
+    http_listener_active: AtomicBool,
+    code_source_webhook: Mutex<Option<CodeSourceWebhookHandler>>,
     http_listener_origin: OnceLock<String>,
 }
 
@@ -840,6 +858,8 @@ impl EngineContext {
                 plugin_attestation_trust_root,
                 plugin_shim,
                 masks,
+                http_listener_active: AtomicBool::new(false),
+                code_source_webhook: Mutex::new(None),
                 http_listener_origin: OnceLock::new(),
             }),
         }
@@ -934,6 +954,12 @@ impl EngineContext {
     /// Run's consent walls and refetch stops are recorded for "Needs you".
     pub fn run_index(&self) -> &RunIndex {
         &self.stores.run_index
+    }
+
+    /// The encrypted per-major Saved identity store shared by both Products
+    /// (ADRs 0035 and 0098).
+    pub fn saved_identities(&self) -> &SavedIdentityStore {
+        &self.stores.saved_identities
     }
 
     /// The user's Response cache of the engine's major (ADR 0046), under
@@ -1060,6 +1086,12 @@ impl EngineContext {
         &self.stores.owner
     }
 
+    /// Task starter for short-lived engine-level operations outside a Run
+    /// (such as `identity.import` reading an installed browser over CDP).
+    pub fn tasks(&self) -> &crate::tasks::TaskStarter {
+        &self.stores.owner
+    }
+
     /// The starting side of the engine's task owner, for contributions that
     /// start background tasks or tracked blocking reads without stopping the
     /// engine (ADR 0038 and ADR 0145).
@@ -1162,6 +1194,39 @@ impl EngineContext {
     /// minute (`endpoint`).
     pub fn refusals(&self) -> Refusals {
         self.refusals.clone()
+    }
+
+    /// Marks whether the Daemon's HTTP listener is currently serving requests.
+    pub(crate) fn set_http_listener_active(&self, active: bool) {
+        self.held
+            .http_listener_active
+            .store(active, Ordering::Release);
+    }
+
+    /// Whether this engine has a live Daemon HTTP listener accepting requests
+    /// (used by `code_sources` webhooks when `listen` is omitted).
+    pub fn http_listener_active(&self) -> bool {
+        self.held.http_listener_active.load(Ordering::Acquire)
+    }
+
+    /// Installs the `code_sources` webhook handler for paths mounted on the
+    /// Daemon's HTTP listener.
+    pub fn set_code_source_webhook(&self, handler: CodeSourceWebhookHandler) {
+        *self.held.code_source_webhook.lock() = Some(handler);
+    }
+
+    /// Delivers an inbound HTTP `POST` from the Daemon's HTTP listener to the
+    /// registered `code_sources` webhook handler, returning `true` when `path`
+    /// matched a registered webhook path.
+    pub(crate) fn deliver_code_source_webhook(
+        &self,
+        path: &str,
+        header_from: Option<String>,
+        header_id: Option<String>,
+        body: &[u8],
+    ) -> bool {
+        let handler = self.held.code_source_webhook.lock().clone();
+        handler.is_some_and(|deliver| deliver(path, header_from, header_id, body))
     }
 
     /// The Daemon group control-state store registry declaring each area's

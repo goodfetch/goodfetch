@@ -104,6 +104,15 @@ form = "read"
 [[member]]
 crate = "goodfetch-collie"
 receiver = "Collie"
+member = "identities"
+entry = "none"
+reason = "The Saved identities of the engine's major, reached without a round trip (ADRs 0035 and 0056); `Connection::identities`'s member under the same name."
+words = ["identities"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "Collie"
 member = "secret_requests"
 entry = "none"
 reason = "The engine's `secrets.resolve` requests for `caller:<name>` Secret references opened by Runs on this connection (ADRs 0092 and 0104)."
@@ -430,6 +439,15 @@ member = "schedules"
 entry = "none"
 reason = "The Schedules of the engine's major, reached without a round trip (spec 589); `blocking::Connection::schedules`'s member under the same name."
 words = ["schedules"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "blocking::Collie"
+member = "identities"
+entry = "none"
+reason = "The Saved identities of the engine's major, reached without a round trip (ADRs 0035 and 0056); `blocking::Connection::identities`'s member under the same name."
+words = ["identities"]
 form = "read"
 
 [[member]]

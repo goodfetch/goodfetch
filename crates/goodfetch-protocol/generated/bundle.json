@@ -184,6 +184,34 @@
         }
       ]
     },
+    "AddCookiesParams": {
+      "additionalProperties": false,
+      "description": "What `session.add_cookies` takes: the Session and the cookies to add.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "cookies": {
+          "arrived_in": "0.1",
+          "description": "The cookies to set. On a domain-bound Session, any cookie outside the\nsource's `domains` fails the whole call with `domain_not_allowed`\nwithout writing any cookie.",
+          "items": {
+            "$ref": "#/$defs/NewCookie"
+          },
+          "type": "array"
+        },
+        "session_id": {
+          "$ref": "#/$defs/SessionId",
+          "arrived_in": "0.1",
+          "description": "The Session to add cookies to."
+        }
+      },
+      "required": [
+        "session_id",
+        "cookies"
+      ],
+      "type": "object"
+    },
     "AddInitScriptParams": {
       "additionalProperties": false,
       "description": "What `page.add_init_script` takes: the page, and the script's source and\nargument.",
@@ -357,6 +385,28 @@
         "amount",
         "left",
         "set_by"
+      ],
+      "type": "object"
+    },
+    "ApprovalAnswered": {
+      "description": "What `needs_you.answer_approval` answers.",
+      "properties": {
+        "accepted": {
+          "arrived_in": "0.1",
+          "description": "Whether the pending approval accepted the answer.",
+          "type": "boolean"
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why the answer was not accepted, when `accepted` is false.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "accepted"
       ],
       "type": "object"
     },
@@ -1135,6 +1185,40 @@
       "required": [
         "url",
         "request_id",
+        "fix"
+      ],
+      "type": "object"
+    },
+    "BorrowEnded": {
+      "description": "What `run.borrow` answers once the borrow ends (by `$/cancel`, browser\nretirement, or Run end).",
+      "properties": {
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why the borrow ended (`cancelled`, `browser_closed`, `run_ended`).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "type": "object"
+    },
+    "BorrowRequiresCdpDetails": {
+      "description": "What `borrow_requires_cdp` details: the non-CDP browser family refused and\nthe suggested fix.",
+      "properties": {
+        "browser": {
+          "arrived_in": "0.1",
+          "description": "The browser family refused (for example `firefox` or `webkit`).",
+          "type": "string"
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What would work instead.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "browser",
         "fix"
       ],
       "type": "object"
@@ -2292,6 +2376,219 @@
         }
       ]
     },
+    "CdpCommandRefusedDetails": {
+      "description": "What `cdp_command_refused` details: the refused CDP method and why the\nengine refused it.",
+      "properties": {
+        "method": {
+          "arrived_in": "0.1",
+          "description": "The refused CDP method name.",
+          "type": "string"
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why the command was refused.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "method",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "CdpEndpointCloseParams": {
+      "additionalProperties": false,
+      "description": "What `cdp_endpoint.close` takes: the lending endpoint to close.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "cdp_endpoint_id": {
+          "$ref": "#/$defs/CdpEndpointId",
+          "arrived_in": "0.1",
+          "description": "The lending endpoint."
+        }
+      },
+      "required": [
+        "cdp_endpoint_id"
+      ],
+      "type": "object"
+    },
+    "CdpEndpointClosed": {
+      "description": "What `cdp_endpoint.close` answers once the lending endpoint is closed and\nthe Session's state is re-applied.",
+      "type": "object"
+    },
+    "CdpEndpointId": {
+      "description": "A lending endpoint opened on a page via `page.lend`.",
+      "type": "string"
+    },
+    "CdpEndpointOpened": {
+      "description": "What `page.lend` answers: the lending endpoint's handle ID, WebSocket URL,\nand authentication headers carrying its per-attach token (ADR 0089).",
+      "properties": {
+        "cdp_endpoint_id": {
+          "$ref": "#/$defs/CdpEndpointId",
+          "arrived_in": "0.1",
+          "description": "The opened lending endpoint."
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "arrived_in": "0.1",
+          "description": "The HTTP headers carrying the per-attach token that the library must\nsend on its WebSocket handshake.",
+          "type": "object"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The WebSocket CDP address the library connects to (loopback by default).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "cdp_endpoint_id",
+        "url",
+        "headers"
+      ],
+      "type": "object"
+    },
+    "CdpSessionAnswer": {
+      "description": "What `cdp_session.send` answers: the browser's raw JSON result.",
+      "properties": {
+        "result": {
+          "arrived_in": "0.1",
+          "description": "The browser's JSON result."
+        }
+      },
+      "required": [
+        "result"
+      ],
+      "type": "object"
+    },
+    "CdpSessionCloseParams": {
+      "additionalProperties": false,
+      "description": "What `cdp_session.close` takes: the CDP session to close.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "cdp_session_id": {
+          "$ref": "#/$defs/CdpSessionId",
+          "arrived_in": "0.1",
+          "description": "The CDP session."
+        }
+      },
+      "required": [
+        "cdp_session_id"
+      ],
+      "type": "object"
+    },
+    "CdpSessionClosed": {
+      "description": "What `cdp_session.close` answers once the CDP session is closed.",
+      "type": "object"
+    },
+    "CdpSessionEvent": {
+      "description": "What `cdp_session.event` carries: one raw CDP event from the page's target.",
+      "properties": {
+        "cdp_session_id": {
+          "$ref": "#/$defs/CdpSessionId",
+          "arrived_in": "0.1",
+          "description": "The CDP session."
+        },
+        "method": {
+          "arrived_in": "0.1",
+          "description": "The CDP event method name.",
+          "type": "string"
+        },
+        "params": {
+          "arrived_in": "0.1",
+          "description": "The event's raw JSON parameters."
+        }
+      },
+      "required": [
+        "cdp_session_id",
+        "method",
+        "params"
+      ],
+      "type": "object"
+    },
+    "CdpSessionId": {
+      "description": "A raw CDP session opened on a page via `page.new_cdp_session`.",
+      "type": "string"
+    },
+    "CdpSessionOnEnded": {
+      "description": "What `cdp_session.on` answers when the CDP session or its page ends.",
+      "type": "object"
+    },
+    "CdpSessionOnParams": {
+      "additionalProperties": false,
+      "description": "What `cdp_session.on` takes: the CDP session and the CDP event method name\nto listen to (such as `Network.requestWillBeSent`).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "cdp_session_id": {
+          "$ref": "#/$defs/CdpSessionId",
+          "arrived_in": "0.1",
+          "description": "The CDP session."
+        },
+        "event": {
+          "arrived_in": "0.1",
+          "description": "The CDP event method name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "cdp_session_id",
+        "event"
+      ],
+      "type": "object"
+    },
+    "CdpSessionOpened": {
+      "description": "What `page.new_cdp_session` answers: the opened CDP session's ID.",
+      "properties": {
+        "cdp_session_id": {
+          "$ref": "#/$defs/CdpSessionId",
+          "arrived_in": "0.1",
+          "description": "The opened CDP session."
+        }
+      },
+      "required": [
+        "cdp_session_id"
+      ],
+      "type": "object"
+    },
+    "CdpSessionSendParams": {
+      "additionalProperties": false,
+      "description": "What `cdp_session.send` takes: the CDP session, the raw CDP method name,\nand its optional JSON parameters.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "cdp_session_id": {
+          "$ref": "#/$defs/CdpSessionId",
+          "arrived_in": "0.1",
+          "description": "The CDP session."
+        },
+        "method": {
+          "arrived_in": "0.1",
+          "description": "The CDP method, such as `Emulation.setCPUThrottlingRate` or\n`Runtime.evaluate`.",
+          "type": "string"
+        },
+        "params": {
+          "arrived_in": "0.1",
+          "description": "The command's JSON parameters; omitted or `null` sends an empty object."
+        }
+      },
+      "required": [
+        "cdp_session_id",
+        "method"
+      ],
+      "type": "object"
+    },
     "CdpUrlConnectFailure": {
       "description": "Why nothing at a `cdp_url`'s address answered.",
       "oneOf": [
@@ -3215,6 +3512,49 @@
       ],
       "type": "object"
     },
+    "ClearCookiesParams": {
+      "additionalProperties": false,
+      "description": "What `session.clear_cookies` takes: the Session and optional exact-match\nfilters (`name`, `domain`, `path`).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "domain": {
+          "arrived_in": "0.1",
+          "description": "Clear only cookies for this domain. On a domain-bound Session, a domain\noutside the source's `domains` fails with `domain_not_allowed`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "Clear only cookies with this exact name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "arrived_in": "0.1",
+          "description": "Clear only cookies with this exact path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "$ref": "#/$defs/SessionId",
+          "arrived_in": "0.1",
+          "description": "The Session whose cookies to clear."
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
+    },
     "ClickParams": {
       "additionalProperties": false,
       "description": "What `locator.click` takes: the locator whose element it clicks.",
@@ -3711,6 +4051,90 @@
         "social"
       ],
       "type": "object"
+    },
+    "Cookie": {
+      "additionalProperties": false,
+      "description": "One cookie of a Session, carrying Playwright's fields with an RFC 3339\nUTC expiry (`null` for a session cookie; ADR 0092).",
+      "properties": {
+        "domain": {
+          "arrived_in": "0.1",
+          "description": "The domain it is sent to, with a leading `.` for its subdomains too.",
+          "type": "string"
+        },
+        "expires": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PointInTime"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "default": null,
+          "description": "When it expires, in RFC 3339 UTC; `null` for a session cookie."
+        },
+        "http_only": {
+          "arrived_in": "0.1",
+          "description": "Whether scripts cannot read it.",
+          "type": "boolean"
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "Its name.",
+          "type": "string"
+        },
+        "path": {
+          "arrived_in": "0.1",
+          "description": "The path it is sent under.",
+          "type": "string"
+        },
+        "same_site": {
+          "$ref": "#/$defs/CookieSameSite",
+          "arrived_in": "0.1",
+          "description": "Its `SameSite` attribute (`strict`, `lax`, or `none`)."
+        },
+        "secure": {
+          "arrived_in": "0.1",
+          "description": "Whether it is sent over HTTPS only.",
+          "type": "boolean"
+        },
+        "value": {
+          "arrived_in": "0.1",
+          "description": "Its value.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "value",
+        "domain",
+        "path",
+        "http_only",
+        "secure",
+        "same_site"
+      ],
+      "type": "object"
+    },
+    "CookieSameSite": {
+      "description": "A cookie's `SameSite` attribute (`strict`, `lax`, or `none`).",
+      "oneOf": [
+        {
+          "const": "strict",
+          "description": "Sent only on requests of its own site.",
+          "type": "string"
+        },
+        {
+          "const": "lax",
+          "description": "Also sent on top-level navigations from another site.",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "Sent on every request, which needs `secure`.",
+          "type": "string"
+        }
+      ]
     },
     "Count": {
       "additionalProperties": false,
@@ -7105,6 +7529,26 @@
       ],
       "type": "object"
     },
+    "DomainCookieExpiry": {
+      "description": "Earliest persistent cookie expiry recorded for one domain of a Saved identity\n(ADR 0056, ADR 0092).",
+      "properties": {
+        "domain": {
+          "arrived_in": "0.1",
+          "description": "The normalized cookie domain (without leading `.`).",
+          "type": "string"
+        },
+        "earliest_expiry": {
+          "$ref": "#/$defs/PointInTime",
+          "arrived_in": "0.1",
+          "description": "The earliest persistent cookie expiry held for this domain."
+        }
+      },
+      "required": [
+        "domain",
+        "earliest_expiry"
+      ],
+      "type": "object"
+    },
     "DomainFreshness": {
       "description": "Freshness metrics for one domain in a Continuous crawl (ADR 0139).",
       "properties": {
@@ -7965,6 +8409,16 @@
         {
           "const": "challenge_ladder",
           "description": "The Challenge ladder (ADR 0035).",
+          "type": "string"
+        },
+        {
+          "const": "approval",
+          "description": "A person's approval of a model's or Recipe's unlisted domain or login action (ADR 0056).",
+          "type": "string"
+        },
+        {
+          "const": "browser_offline",
+          "description": "A person's own Browser host went offline while serving a Session (ADR 0056).",
           "type": "string"
         }
       ]
@@ -9127,6 +9581,84 @@
       ],
       "type": "object"
     },
+    "ExportedIdentity": {
+      "additionalProperties": false,
+      "description": "The identity metadata a session export bundle carries beside its cookies\nand storage so an import keeps its Access mode, Identity profile seed,\nproxy binding, and machine binding unchanged (ADRs 0035 and 0056).",
+      "properties": {
+        "access_mode": {
+          "arrived_in": "0.1",
+          "description": "The Access mode the Session ran under (`standard`, `stealth`, or `identified`).",
+          "type": "string"
+        },
+        "browser_family": {
+          "arrived_in": "0.1",
+          "description": "The browser family (`chromium`, `firefox`, or `webkit`).",
+          "type": "string"
+        },
+        "identity_seed": {
+          "arrived_in": "0.1",
+          "description": "The Identity profile seed that regenerates the Session's Identity profile.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "locale": {
+          "arrived_in": "0.1",
+          "description": "The Session's BCP 47 locale (language), if set or inferred.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "machine_binding": {
+          "arrived_in": "0.1",
+          "description": "The importing machine's identity when bound to its machine (ADR 0056).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "proxy_binding": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SavedProxyBinding"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The Session's proxy binding; none for direct egress."
+        },
+        "timezone_id": {
+          "arrived_in": "0.1",
+          "description": "The Session's IANA time zone ID, if set or inferred.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "user_agent": {
+          "arrived_in": "0.1",
+          "description": "The Session's effective user agent when saved, if recorded.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "was_lent": {
+          "arrived_in": "0.1",
+          "description": "Whether the Session was lent to external code via `page.lend()` (ADR 0089).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "access_mode",
+        "identity_seed",
+        "browser_family"
+      ],
+      "type": "object"
+    },
     "ExportedOrigin": {
       "additionalProperties": false,
       "description": "The storage one origin of the Session kept.",
@@ -9835,7 +10367,7 @@
     },
     "FillParams": {
       "additionalProperties": false,
-      "description": "What `locator.fill` takes: the locator whose field it fills, and the\ntext.",
+      "description": "What `locator.fill` takes: the locator whose field it fills, and the\ntext or Secret placeholder name.",
       "properties": {
         "_meta": {
           "$ref": "#/$defs/RequestMeta",
@@ -9846,9 +10378,17 @@
           "arrived_in": "0.1",
           "description": "The locator."
         },
+        "secret": {
+          "arrived_in": "0.1",
+          "description": "A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):\nresolved at the moment of use only when the target field's frame is on\nthe placeholder's bound domains and no other code may read the browser.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "value": {
           "arrived_in": "0.1",
-          "description": "The text the field holds afterwards; an empty text clears it.",
+          "description": "The text the field holds afterwards, or a `%name%` Secret placeholder\n(ADR 0092); an empty text clears it (or accompanies `secret`).",
           "type": "string"
         }
       },
@@ -11445,6 +11985,326 @@
       ],
       "type": "object"
     },
+    "HumanPauseResult": {
+      "description": "What `page.pause` answers once its condition holds or a person answers\n\"Done\" or \"Hand back\" (ADR 0092).",
+      "properties": {
+        "person": {
+          "arrived_in": "0.1",
+          "description": "Who answered, when a person ended it; absent when `until` ended it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resolved_by": {
+          "$ref": "#/$defs/PauseResolvedBy",
+          "arrived_in": "0.1",
+          "description": "Whether the `until` condition or a person's answer ended the pause."
+        },
+        "waited": {
+          "arrived_in": "0.1",
+          "description": "How long the pause waited, in milliseconds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "resolved_by",
+        "waited"
+      ],
+      "type": "object"
+    },
+    "IdentityDeleteParams": {
+      "additionalProperties": false,
+      "description": "What `identity.delete` takes: the Saved identity's name.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The Saved identity's name to remove from the store.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "IdentityDeleted": {
+      "description": "What `identity.delete` answers.",
+      "properties": {
+        "deleted": {
+          "arrived_in": "0.1",
+          "description": "Whether a Saved identity of that name existed and was deleted.",
+          "type": "boolean"
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The Saved identity's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "deleted"
+      ],
+      "type": "object"
+    },
+    "IdentityExportParams": {
+      "additionalProperties": false,
+      "description": "What `identity.export` takes: the Saved identity's name and exactly one\n`age` recipient (`public_key` or `passphrase`, a Secret reference, ADR 0015).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The Saved identity's name to export.",
+          "type": "string"
+        },
+        "passphrase": {
+          "arrived_in": "0.1",
+          "description": "A Secret reference whose value is the passphrase to encrypt the session\nexport bundle with.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "public_key": {
+          "arrived_in": "0.1",
+          "description": "An `age` public key (`age1…`) to encrypt the session export bundle to.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "IdentityExportStorageStateParams": {
+      "additionalProperties": false,
+      "description": "What `identity.export_storage_state` takes (person-only, ADR 0056).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The Saved identity's name to export as clear-text Playwright `storageState`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "IdentityExported": {
+      "description": "What `identity.export` answers: the ASCII-armored `age`-encrypted\n`session-export` bundle and its SHA-256 digest (ADR 0015).",
+      "properties": {
+        "bundle": {
+          "arrived_in": "0.1",
+          "description": "The ASCII-armored `age`-encrypted `session-export` bundle.",
+          "type": "string"
+        },
+        "cookie_count": {
+          "arrived_in": "0.1",
+          "description": "Number of cookies carried in the bundle.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "digest": {
+          "arrived_in": "0.1",
+          "description": "Lowercase hex SHA-256 digest of `bundle`, matching the Audit log entry.",
+          "type": "string"
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The Saved identity's name.",
+          "type": "string"
+        },
+        "origin_count": {
+          "arrived_in": "0.1",
+          "description": "Number of origins carried in the bundle.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "name",
+        "bundle",
+        "digest",
+        "cookie_count",
+        "origin_count"
+      ],
+      "type": "object"
+    },
+    "IdentityImportParams": {
+      "additionalProperties": false,
+      "description": "What `identity.import` takes: the Saved identity's name, its Session source,\nand optional identity/proxy overrides allowed at import time (ADR 0056).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "access_mode": {
+          "arrived_in": "0.1",
+          "description": "Optional Access mode at import (`standard` by default, or `stealth`;\n`identified` is refused per ADR 0056). Ignored for a `session_export`\nbundle, which keeps its saved Access mode.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "locale": {
+          "arrived_in": "0.1",
+          "description": "Optional BCP 47 locale (language) of the source browser; inferred from\nthe host when omitted.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The name under which to store the imported Saved identity.",
+          "type": "string"
+        },
+        "proxy_country": {
+          "arrived_in": "0.1",
+          "description": "Optional ISO 3166-1 alpha-2 country code of the proxy binding.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "proxy_kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProxyKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Optional proxy kind of the proxy binding."
+        },
+        "proxy_server": {
+          "arrived_in": "0.1",
+          "description": "Optional proxy server (`scheme://host:port`, without credentials) bound\nto this imported identity (ADR 0056).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/SessionSource",
+          "arrived_in": "0.1",
+          "description": "The Session source to import (`state_file`, `cookie_header`, etc.)."
+        },
+        "timezone_id": {
+          "arrived_in": "0.1",
+          "description": "Optional IANA time zone ID of the source browser; inferred from the\nhost when omitted.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "source"
+      ],
+      "type": "object"
+    },
+    "IdentityList": {
+      "description": "What `identity.list` answers: every non-expired Saved identity in this\nProduct major's store, ordered by name.",
+      "properties": {
+        "identities": {
+          "arrived_in": "0.1",
+          "description": "Every non-expired Saved identity, metadata only.",
+          "items": {
+            "$ref": "#/$defs/SavedIdentityInfo"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "identities"
+      ],
+      "type": "object"
+    },
+    "IdentityListParams": {
+      "additionalProperties": false,
+      "description": "What `identity.list` takes: nothing.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        }
+      },
+      "type": "object"
+    },
+    "IdentitySaved": {
+      "description": "What `session.save_identity` answers once the Saved identity is written.",
+      "properties": {
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The Saved identity's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "IdentityStorageStateExported": {
+      "description": "What `identity.export_storage_state` answers (person-only, ADR 0056).",
+      "properties": {
+        "cookie_count": {
+          "arrived_in": "0.1",
+          "description": "Number of cookies carried in the document.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The Saved identity's name.",
+          "type": "string"
+        },
+        "origin_count": {
+          "arrived_in": "0.1",
+          "description": "Number of origins carried in the document.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "storage_state": {
+          "arrived_in": "0.1",
+          "description": "Clear-text Playwright 1.64 `storageState` JSON document.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "storage_state",
+        "cookie_count",
+        "origin_count"
+      ],
+      "type": "object"
+    },
     "Image": {
       "additionalProperties": false,
       "description": "An image of the page: an `<img src>`, in document order.",
@@ -12670,6 +13530,126 @@
       },
       "required": [
         "value"
+      ],
+      "type": "object"
+    },
+    "KeyboardInsertTextParams": {
+      "additionalProperties": false,
+      "description": "What `page.keyboard.insert_text` takes: the page and the text.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page."
+        },
+        "text": {
+          "arrived_in": "0.1",
+          "description": "The text, inserted whole.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "page_id",
+        "text"
+      ],
+      "type": "object"
+    },
+    "KeyboardKeyParams": {
+      "additionalProperties": false,
+      "description": "What `page.keyboard.down` and `page.keyboard.up` take: the page, and one\nkey.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "key": {
+          "arrived_in": "0.1",
+          "description": "One key, by Playwright's key names, such as `Shift`, `ArrowLeft` or\n`a`.",
+          "type": "string"
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page."
+        }
+      },
+      "required": [
+        "page_id",
+        "key"
+      ],
+      "type": "object"
+    },
+    "KeyboardPressParams": {
+      "additionalProperties": false,
+      "description": "What `page.keyboard.press` takes: the page, a key or a combination, and\nhow long each key stays down.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "delay": {
+          "arrived_in": "0.1",
+          "description": "The milliseconds between its keys going down and coming up; none\nfor no wait.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "key": {
+          "arrived_in": "0.1",
+          "description": "A key or a combination, such as `Enter`, `a` or `Shift+Tab`, by\nPlaywright's key names.",
+          "type": "string"
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page."
+        }
+      },
+      "required": [
+        "page_id",
+        "key"
+      ],
+      "type": "object"
+    },
+    "KeyboardTypeParams": {
+      "additionalProperties": false,
+      "description": "What `page.keyboard.type` takes: the page, the text, and how long each\nkey stays down.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "delay": {
+          "arrived_in": "0.1",
+          "description": "The milliseconds each key stays down, or a character with no key\nwaits before it is inserted; none for no wait.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page."
+        },
+        "text": {
+          "arrived_in": "0.1",
+          "description": "The text, typed one character at a time.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "page_id",
+        "text"
       ],
       "type": "object"
     },
@@ -15169,6 +16149,22 @@
           "arrived_in": "0.1",
           "description": "What judged it a login page."
         },
+        "login_error": {
+          "arrived_in": "0.1",
+          "description": "The exception raised by the program's `login` function, when it ran\nand failed and no later step recovered (ADR 0092).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recoveries": {
+          "arrived_in": "0.1",
+          "default": 0,
+          "description": "How many recovery attempts were made on this page (capped at 2).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
         "status": {
           "arrived_in": "0.1",
           "description": "Its HTTP status.",
@@ -15176,6 +16172,15 @@
           "maximum": 65535,
           "minimum": 0,
           "type": "integer"
+        },
+        "steps": {
+          "arrived_in": "0.1",
+          "default": [],
+          "description": "Each step of the recovery ladder and why it was skipped or did not\nrecover (ADRs 0006 and 0092; ticket #747).",
+          "items": {
+            "$ref": "#/$defs/RecoveryStepRecord"
+          },
+          "type": "array"
         },
         "url": {
           "arrived_in": "0.1",
@@ -16490,6 +17495,265 @@
       ],
       "type": "object"
     },
+    "MouseButton": {
+      "description": "A mouse button.",
+      "oneOf": [
+        {
+          "const": "left",
+          "description": "The left button, the default.",
+          "type": "string"
+        },
+        {
+          "const": "right",
+          "description": "The right button.",
+          "type": "string"
+        },
+        {
+          "const": "middle",
+          "description": "The middle button.",
+          "type": "string"
+        }
+      ]
+    },
+    "MouseButtonParams": {
+      "additionalProperties": false,
+      "description": "What `page.mouse.down` and `page.mouse.up` take: the page, the button,\nand which of a run of clicks it is.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "button": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MouseButton"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The button; none for the left one."
+        },
+        "click_count": {
+          "arrived_in": "0.1",
+          "description": "Which of a run of clicks it is, from 1, as `UIEvent.detail`; none\nfor 1.",
+          "format": "uint32",
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page."
+        }
+      },
+      "required": [
+        "page_id"
+      ],
+      "type": "object"
+    },
+    "MouseClickParams": {
+      "additionalProperties": false,
+      "description": "What `page.mouse.click` takes: the page, the point, the button, how many\nclicks, and how long the button stays down.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "button": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MouseButton"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The button; none for the left one."
+        },
+        "click_count": {
+          "arrived_in": "0.1",
+          "description": "How many clicks, one after the other; none for 1. At most 10.",
+          "format": "uint32",
+          "maximum": 10,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "delay": {
+          "arrived_in": "0.1",
+          "description": "The milliseconds the button stays down at each click, and between\ntwo clicks; none for no wait.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page."
+        },
+        "x": {
+          "arrived_in": "0.1",
+          "description": "The point's distance from the viewport's left edge.",
+          "format": "double",
+          "type": "number"
+        },
+        "y": {
+          "arrived_in": "0.1",
+          "description": "The point's distance from the viewport's top edge.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "page_id",
+        "x",
+        "y"
+      ],
+      "type": "object"
+    },
+    "MouseDblclickParams": {
+      "additionalProperties": false,
+      "description": "What `page.mouse.dblclick` takes: the page, the point, the button, and\nhow long the button stays down.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "button": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MouseButton"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The button; none for the left one."
+        },
+        "delay": {
+          "arrived_in": "0.1",
+          "description": "The milliseconds the button stays down at each click, and between\nthe two; none for no wait.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page."
+        },
+        "x": {
+          "arrived_in": "0.1",
+          "description": "The point's distance from the viewport's left edge.",
+          "format": "double",
+          "type": "number"
+        },
+        "y": {
+          "arrived_in": "0.1",
+          "description": "The point's distance from the viewport's top edge.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "page_id",
+        "x",
+        "y"
+      ],
+      "type": "object"
+    },
+    "MouseMoveParams": {
+      "additionalProperties": false,
+      "description": "What `page.mouse.move` takes: the page, the point, and how many moves\nthe mouse makes to it.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page."
+        },
+        "steps": {
+          "arrived_in": "0.1",
+          "description": "The moves, evenly spaced from where the mouse is to the point, the\nlast on the point; none for one, as `0` is. At most 1000.",
+          "format": "uint32",
+          "maximum": 1000,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "x": {
+          "arrived_in": "0.1",
+          "description": "The point's distance from the viewport's left edge.",
+          "format": "double",
+          "type": "number"
+        },
+        "y": {
+          "arrived_in": "0.1",
+          "description": "The point's distance from the viewport's top edge.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "page_id",
+        "x",
+        "y"
+      ],
+      "type": "object"
+    },
+    "MouseWheelParams": {
+      "additionalProperties": false,
+      "description": "What `page.mouse.wheel` takes: the page, and how far the wheel scrolls.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "delta_x": {
+          "arrived_in": "0.1",
+          "description": "How far it scrolls right, in CSS pixels; a negative value scrolls\nleft.",
+          "format": "double",
+          "type": "number"
+        },
+        "delta_y": {
+          "arrived_in": "0.1",
+          "description": "How far it scrolls down, in CSS pixels; a negative value scrolls\nup.",
+          "format": "double",
+          "type": "number"
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page."
+        }
+      },
+      "required": [
+        "page_id",
+        "delta_x",
+        "delta_y"
+      ],
+      "type": "object"
+    },
     "NameLookupFailedDetails": {
       "description": "What `name_lookup_failed` details.",
       "properties": {
@@ -16621,6 +17885,39 @@
       },
       "required": [
         "domain"
+      ],
+      "type": "object"
+    },
+    "NeedsYouAnswerApprovalParams": {
+      "additionalProperties": false,
+      "description": "What `needs_you.answer_approval` takes: the approval item's ID, whether the\nperson approves, and an optional note when declining (ADR 0056; #745).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "approve": {
+          "arrived_in": "0.1",
+          "description": "`true` to approve and continue; `false` to decline with `human_pause_declined`.",
+          "type": "boolean"
+        },
+        "id": {
+          "arrived_in": "0.1",
+          "description": "The pending approval item's ID from `needs_you.list`.",
+          "type": "string"
+        },
+        "note": {
+          "arrived_in": "0.1",
+          "description": "Optional note carried by `human_pause_declined` when declining.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "approve"
       ],
       "type": "object"
     },
@@ -17121,6 +18418,91 @@
           "type": "string"
         }
       ]
+    },
+    "NewCookie": {
+      "additionalProperties": false,
+      "description": "One cookie to add to a Session via `session.add_cookies` (ADR 0092).\n\nProvide either `url`, or both `domain` and `path`, matching Playwright's\n`addCookies`.",
+      "properties": {
+        "domain": {
+          "arrived_in": "0.1",
+          "description": "The domain it is sent to; requires `path` and cannot be combined with\n`url`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expires": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PointInTime"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "When it expires, in RFC 3339 UTC; omitted or `null` for a session\ncookie."
+        },
+        "http_only": {
+          "arrived_in": "0.1",
+          "description": "Whether scripts cannot read it; defaults to `false`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "Its name.",
+          "type": "string"
+        },
+        "path": {
+          "arrived_in": "0.1",
+          "description": "The path it is sent under; requires `domain` and cannot be combined\nwith `url`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "same_site": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CookieSameSite"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Its `SameSite` attribute; defaults to the browser's default (`lax`)."
+        },
+        "secure": {
+          "arrived_in": "0.1",
+          "description": "Whether it is sent over HTTPS only; defaults to `true` for `https:`\nURLs and `false` otherwise.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The URL to derive domain, path and `secure` from; mutually exclusive\nwith `domain` and `path`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "value": {
+          "arrived_in": "0.1",
+          "description": "Its value.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "value"
+      ],
+      "type": "object"
     },
     "NewPageParams": {
       "additionalProperties": false,
@@ -18623,6 +20005,25 @@
       "description": "A page of a Run, named by the engine when it opens it.",
       "type": "string"
     },
+    "PageLendParams": {
+      "additionalProperties": false,
+      "description": "What `page.lend` takes: the page to lend.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page to lend."
+        }
+      },
+      "required": [
+        "page_id"
+      ],
+      "type": "object"
+    },
     "PageMemoryExceededDetails": {
       "description": "What `page_memory_exceeded` details.",
       "properties": {
@@ -18668,6 +20069,25 @@
       "required": [
         "url",
         "navigated_to"
+      ],
+      "type": "object"
+    },
+    "PageNewCdpSessionParams": {
+      "additionalProperties": false,
+      "description": "What `page.new_cdp_session` takes: the page to attach to.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page."
+        }
+      },
+      "required": [
+        "page_id"
       ],
       "type": "object"
     },
@@ -18741,7 +20161,7 @@
     },
     "PageParams": {
       "additionalProperties": false,
-      "description": "What `page.reload`, `page.go_back` and `page.go_forward` take: the page.",
+      "description": "What `page.reload`, `page.go_back` and `page.go_forward` take: the page\nand when the navigation times out.",
       "properties": {
         "_meta": {
           "$ref": "#/$defs/RequestMeta",
@@ -18751,6 +20171,122 @@
           "$ref": "#/$defs/PageId",
           "arrived_in": "0.1",
           "description": "The page."
+        },
+        "timeout": {
+          "arrived_in": "0.1",
+          "description": "How long the navigation may take, in milliseconds, at least 1:\nabsent for `timeout.navigation`, `null` for none, though an\nenclosing timeout still applies (ADR 0080). Its waits for permits\ncount against it no more than against the setting.",
+          "format": "uint64",
+          "minimum": 0,
+          "setting": "timeout.navigation",
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "page_id"
+      ],
+      "type": "object"
+    },
+    "PagePauseAnswerParams": {
+      "additionalProperties": false,
+      "description": "What `page.pause_answer` takes: the paused page, the person's answer, and\nan optional note for `decline`.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "answer": {
+          "$ref": "#/$defs/PauseAnswer",
+          "arrived_in": "0.1",
+          "description": "The person's answer."
+        },
+        "note": {
+          "arrived_in": "0.1",
+          "description": "The person's note, carried by `human_pause_declined` when declining.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The paused page."
+        }
+      },
+      "required": [
+        "page_id",
+        "answer"
+      ],
+      "type": "object"
+    },
+    "PagePauseAnswered": {
+      "description": "What `page.pause_answer` answers.",
+      "properties": {
+        "accepted": {
+          "arrived_in": "0.1",
+          "description": "Whether the waiting pause accepted the answer.",
+          "type": "boolean"
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why the answer was not accepted, such as when `until` does not hold\nyet or no pause waits on the page.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "accepted"
+      ],
+      "type": "object"
+    },
+    "PagePauseParams": {
+      "additionalProperties": false,
+      "description": "What `page.pause` takes: the page, why it waits, the optional `until`\ncondition, and its optional `timeout`.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page."
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why the program paused, shown to the person.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timeout": {
+          "arrived_in": "0.1",
+          "description": "How long the pause may wait, in milliseconds, at least 1: absent for\n`timeout.human_pause`, `null` for no limit (ADR 0080).",
+          "format": "uint64",
+          "minimum": 0,
+          "setting": "timeout.human_pause",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "until": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PauseUntil"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The condition that ends the pause by itself; a person's \"Done\" or\n\"Hand back\" is accepted only while it holds."
         }
       },
       "required": [
@@ -19086,6 +20622,92 @@
         "url"
       ],
       "type": "object"
+    },
+    "PageStorageParams": {
+      "additionalProperties": false,
+      "description": "What `page.local_storage` and `page.session_storage` take: the page and\nthe `WebStorage` action to perform on its current origin.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "action": {
+          "$ref": "#/$defs/WebStorageAction",
+          "arrived_in": "0.1",
+          "description": "The `WebStorage` action to perform."
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page whose current origin's storage to access."
+        }
+      },
+      "required": [
+        "page_id",
+        "action"
+      ],
+      "type": "object"
+    },
+    "PageStorageResult": {
+      "description": "What `page.local_storage` and `page.session_storage` answer.",
+      "oneOf": [
+        {
+          "description": "All key-value pairs of the page's current origin (for `items`).",
+          "properties": {
+            "items": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "arrived_in": "0.1",
+              "description": "The stored items, ordered by key.",
+              "type": "object"
+            },
+            "kind": {
+              "const": "items",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "items"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The value of one key, or `null` when absent (for `get_item`).",
+          "properties": {
+            "kind": {
+              "const": "item",
+              "type": "string"
+            },
+            "value": {
+              "arrived_in": "0.1",
+              "description": "The stored value, or `null` when the key is absent.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Confirmation that `set_item`, `remove_item`, or `clear` completed.",
+          "properties": {
+            "kind": {
+              "const": "updated",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "PageValueDirection": {
       "description": "Which way a value outside JSON was going.",
@@ -19493,6 +21115,26 @@
       ],
       "type": "object"
     },
+    "PauseAnswer": {
+      "description": "A person's answer to a waiting Human pause (ADR 0092).",
+      "oneOf": [
+        {
+          "const": "done",
+          "description": "The person finished the step: accepted only while `until` holds (or\nat once when the pause has no `until`).",
+          "type": "string"
+        },
+        {
+          "const": "hand_back",
+          "description": "The person handed control back: ends a program's pause as `done`\ndoes.",
+          "type": "string"
+        },
+        {
+          "const": "decline",
+          "description": "The person declined the step: ends the pause with\n`human_pause_declined` carrying their note.",
+          "type": "string"
+        }
+      ]
+    },
     "PauseOrigin": {
       "description": "Who raised a Human pause.",
       "oneOf": [
@@ -19525,6 +21167,64 @@
           "required": [
             "by",
             "step"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PauseResolvedBy": {
+      "description": "What ended a Human pause that succeeded (ADR 0092).",
+      "oneOf": [
+        {
+          "const": "condition",
+          "description": "Its `until` condition held.",
+          "type": "string"
+        },
+        {
+          "const": "person",
+          "description": "A person answered \"Done\" or \"Hand back\".",
+          "type": "string"
+        }
+      ]
+    },
+    "PauseUntil": {
+      "description": "The condition that ends a Human pause by itself (ADR 0092): a locator\nbecoming visible on the page, or the page's URL matching a `UrlMatcher`.",
+      "oneOf": [
+        {
+          "description": "A locator on the page becomes visible.",
+          "properties": {
+            "kind": {
+              "const": "visible",
+              "type": "string"
+            },
+            "selector": {
+              "arrived_in": "0.1",
+              "description": "The locator's selector.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "selector"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The page's URL matches `url`.",
+          "properties": {
+            "kind": {
+              "const": "url",
+              "type": "string"
+            },
+            "url": {
+              "$ref": "#/$defs/UrlMatcher",
+              "arrived_in": "0.1",
+              "description": "The URL matcher, as `page.wait_for_url` takes it."
+            }
+          },
+          "required": [
+            "kind",
+            "url"
           ],
           "type": "object"
         }
@@ -22676,6 +24376,31 @@
       ],
       "type": "object"
     },
+    "ProxyKind": {
+      "description": "A proxy kind, the pool a Session's proxy is drawn from (ADR 0021), in\nthe order of the proxy tiers, cheapest first.",
+      "oneOf": [
+        {
+          "const": "datacenter",
+          "description": "A data centre's addresses.",
+          "type": "string"
+        },
+        {
+          "const": "isp",
+          "description": "Addresses an ISP assigns, hosted in a data centre.",
+          "type": "string"
+        },
+        {
+          "const": "residential",
+          "description": "Home connections' addresses.",
+          "type": "string"
+        },
+        {
+          "const": "mobile",
+          "description": "Mobile networks' addresses.",
+          "type": "string"
+        }
+      ]
+    },
     "ProxyKindBytes": {
       "description": "The bytes a Run sent and received through proxies of one proxy kind.",
       "properties": {
@@ -23891,6 +25616,82 @@
       "required": [
         "count",
         "last"
+      ],
+      "type": "object"
+    },
+    "RecoveryStep": {
+      "description": "One step of the lost-login recovery ladder (ADRs 0006 and 0092).",
+      "oneOf": [
+        {
+          "const": "refresh",
+          "description": "Declared `session.recovery.refresh` request through `page.request`.",
+          "type": "string"
+        },
+        {
+          "const": "reimport",
+          "description": "Re-import from the Session's source.",
+          "type": "string"
+        },
+        {
+          "const": "login",
+          "description": "The program's scripted `login` function.",
+          "type": "string"
+        },
+        {
+          "const": "agent",
+          "description": "The built-in Agent's login step.",
+          "type": "string"
+        },
+        {
+          "const": "human_pause",
+          "description": "A Human pause waiting for a person to log in.",
+          "type": "string"
+        }
+      ]
+    },
+    "RecoveryStepOutcome": {
+      "description": "How one step of the lost-login recovery ladder ended.",
+      "oneOf": [
+        {
+          "const": "skipped",
+          "description": "The step did not run (unconfigured, disabled by setting, or cap reached).",
+          "type": "string"
+        },
+        {
+          "const": "failed",
+          "description": "The step ran and did not restore the login.",
+          "type": "string"
+        },
+        {
+          "const": "recovered",
+          "description": "The step restored the login and passed the Page check.",
+          "type": "string"
+        }
+      ]
+    },
+    "RecoveryStepRecord": {
+      "description": "One step recorded in `logged_out`'s details (ADRs 0006 and 0092).",
+      "properties": {
+        "outcome": {
+          "$ref": "#/$defs/RecoveryStepOutcome",
+          "arrived_in": "0.1",
+          "description": "How it ended."
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why it was skipped or did not recover.",
+          "type": "string"
+        },
+        "step": {
+          "$ref": "#/$defs/RecoveryStep",
+          "arrived_in": "0.1",
+          "description": "Which step of the ladder."
+        }
+      },
+      "required": [
+        "step",
+        "outcome",
+        "reason"
       ],
       "type": "object"
     },
@@ -25542,6 +27343,17 @@
           "arrived_in": "0.1",
           "description": "The request."
         },
+        "secret_headers": {
+          "additionalProperties": {
+            "$ref": "#/$defs/SecretHeader"
+          },
+          "arrived_in": "0.1",
+          "description": "Headers whose values carry a Secret placeholder (ADR 0092): resolved\nat interception step 7 only when the request's host is on the\nplaceholder's bound domains, dropped on redirect to another domain,\nand refused on a browser other code may read.",
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "url": {
           "arrived_in": "0.1",
           "description": "Another URL, judged again by the domain policy.",
@@ -25839,6 +27651,49 @@
       "required": [
         "run_id",
         "lifecycle"
+      ],
+      "type": "object"
+    },
+    "RunBorrowParams": {
+      "additionalProperties": false,
+      "description": "What `run.borrow` takes: the Run to borrow into, the browser family, and\noptionally a specific page target and browser context ID.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "browser": {
+          "arrived_in": "0.1",
+          "description": "The browser engine kind the client is borrowing (`chromium`, `firefox`,\n`webkit`). Defaults to `chromium`; Firefox and WebKit are refused with\n`borrow_requires_cdp`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "browser_context_id": {
+          "arrived_in": "0.1",
+          "description": "Optional CDP `BrowserContextID` of the borrowed page or context.\nMultiple borrows in the same Run with the same `browser_context_id`\nshare one Session of the Run.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run whose Session (and optional Page) the borrowed browser serves."
+        },
+        "target_id": {
+          "arrived_in": "0.1",
+          "description": "Optional CDP target ID of an existing page to borrow immediately\n(`run.borrow(page)`). Omitting it borrows the browser/context alone\n(`run.borrow(browser)`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "run_id"
       ],
       "type": "object"
     },
@@ -28909,6 +30764,270 @@
         }
       ]
     },
+    "SaveIdentityParams": {
+      "additionalProperties": false,
+      "description": "What `session.save_identity` takes: the Session and the name under which\nto save its cookies and storage (ADR 0092).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The Saved identity's name.",
+          "type": "string"
+        },
+        "session_id": {
+          "$ref": "#/$defs/SessionId",
+          "arrived_in": "0.1",
+          "description": "The Session whose login is saved."
+        }
+      },
+      "required": [
+        "session_id",
+        "name"
+      ],
+      "type": "object"
+    },
+    "SavedIdentityInfo": {
+      "description": "Non-secret metadata about one Saved identity in the per-major store.",
+      "properties": {
+        "access_mode": {
+          "arrived_in": "0.1",
+          "description": "The Access mode it was saved under (`standard`, `stealth`, or `identified`).",
+          "type": "string"
+        },
+        "browser_family": {
+          "arrived_in": "0.1",
+          "description": "The browser family (`chromium`, `firefox`, or `webkit`).",
+          "type": "string"
+        },
+        "cookie_count": {
+          "arrived_in": "0.1",
+          "description": "Number of stored cookies.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "created_at": {
+          "$ref": "#/$defs/PointInTime",
+          "arrived_in": "0.1",
+          "description": "When the Saved identity was first created."
+        },
+        "domain_expiries": {
+          "arrived_in": "0.1",
+          "description": "Earliest persistent cookie expiry per domain, sorted by domain (ADR 0056, ADR 0092).",
+          "items": {
+            "$ref": "#/$defs/DomainCookieExpiry"
+          },
+          "type": "array"
+        },
+        "domains": {
+          "arrived_in": "0.1",
+          "description": "The distinct cookie and storage domains held (never secret values).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "expires_at": {
+          "arrived_in": "0.1",
+          "description": "When the Saved identity will expire if unused; `null` when expiry is disabled.",
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_used_at": {
+          "$ref": "#/$defs/PointInTime",
+          "arrived_in": "0.1",
+          "description": "When the Saved identity was last saved or reused."
+        },
+        "locale": {
+          "arrived_in": "0.1",
+          "description": "Its BCP 47 locale (language), when recorded.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "machine_bound": {
+          "arrived_in": "0.1",
+          "description": "Whether the Saved identity is bound to this machine's identity (ADR 0056).",
+          "type": "boolean"
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The Saved identity's unique name within this Product major's store.",
+          "type": "string"
+        },
+        "origin_count": {
+          "arrived_in": "0.1",
+          "description": "Number of stored origins.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "proxy_bound": {
+          "arrived_in": "0.1",
+          "description": "Whether the Saved identity is bound to a proxy (ADR 0035).",
+          "type": "boolean"
+        },
+        "source_kind": {
+          "arrived_in": "0.1",
+          "description": "The Session source kind it was imported from, when created by import.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "timezone_id": {
+          "arrived_in": "0.1",
+          "description": "Its IANA time zone ID, when recorded.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "updated_at": {
+          "$ref": "#/$defs/PointInTime",
+          "arrived_in": "0.1",
+          "description": "When the Saved identity was last written or replaced."
+        },
+        "warnings": {
+          "arrived_in": "0.1",
+          "description": "Non-fatal warnings produced while importing this Saved identity (such as\nexcluded device-bound session cookies or browser-family differences, ADR 0056).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "was_lent": {
+          "arrived_in": "0.1",
+          "description": "Whether the Saved identity was saved from a Session that was lent via\n`page.lend()` (ADR 0089).",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "access_mode",
+        "browser_family",
+        "domains",
+        "cookie_count",
+        "origin_count",
+        "was_lent",
+        "machine_bound",
+        "proxy_bound",
+        "created_at",
+        "updated_at",
+        "last_used_at"
+      ],
+      "type": "object"
+    },
+    "SavedIdentityMismatchDetails": {
+      "description": "What `saved_identity_mismatch` details (ADR 0035).",
+      "properties": {
+        "actual": {
+          "arrived_in": "0.1",
+          "description": "What the opening Session asked for.",
+          "type": "string"
+        },
+        "expected": {
+          "arrived_in": "0.1",
+          "description": "What the Saved identity was saved with.",
+          "type": "string"
+        },
+        "field": {
+          "arrived_in": "0.1",
+          "description": "Which binding mismatched (`access_mode` or `proxy`).",
+          "type": "string"
+        },
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What fixes the call.",
+          "type": "string"
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The Saved identity's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "field",
+        "expected",
+        "actual",
+        "fix"
+      ],
+      "type": "object"
+    },
+    "SavedIdentityNotFoundDetails": {
+      "description": "What `saved_identity_not_found` details.",
+      "properties": {
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The Saved identity name that was not found or had expired.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "SavedProxyBinding": {
+      "additionalProperties": false,
+      "description": "The proxy binding a Saved identity or session export bundle carries\n(ADR 0035): the proxy server (scheme, host, port — never credentials),\nprovider, country, kind, and sticky session name when bound through a\nproxy.",
+      "properties": {
+        "country": {
+          "arrived_in": "0.1",
+          "description": "The ISO 3166-1 alpha-2 country code (`proxy.country`), when bound.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProxyKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The proxy kind (`proxy.kind`), when bound."
+        },
+        "provider": {
+          "arrived_in": "0.1",
+          "description": "The Proxy provider name (`proxy.provider`), when provided by a provider.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "server": {
+          "arrived_in": "0.1",
+          "description": "The proxy server URL without credentials (`scheme://host:port`), when\nconfigured via `proxy.server`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sticky_session": {
+          "arrived_in": "0.1",
+          "description": "The sticky session identifier, when the provider supports sticky exits.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "ScheduleCapExceededDetails": {
       "description": "What `schedule_cap_exceeded` details: which Operator policy cap was\nexceeded and which Operator policy setting (and version, when present)\nimposed it.",
       "properties": {
@@ -29749,6 +31868,11 @@
           "const": "invalid_certificate_exception",
           "description": "The receiving host was reached through an invalid-certificate\nexception (ADR 0042), so whoever holds its key may not be the site.",
           "type": "string"
+        },
+        {
+          "const": "other_code_may_read",
+          "description": "The browser is shared with other code (a Borrowed browser, a shared\n`cdp_url`, an open raw CDP session, or a Lent page), which could read\nthe typed value or header (ADR 0092).",
+          "type": "string"
         }
       ]
     },
@@ -30087,6 +32211,57 @@
       "description": "What `session.close` answers once the Session is closed.",
       "type": "object"
     },
+    "SessionCookiesChanged": {
+      "description": "What `session.add_cookies` and `session.clear_cookies` answer once applied.",
+      "type": "object"
+    },
+    "SessionCookiesParams": {
+      "additionalProperties": false,
+      "description": "What `session.cookies` takes: the Session and an optional list of URLs to\nfilter cookies by.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "session_id": {
+          "$ref": "#/$defs/SessionId",
+          "arrived_in": "0.1",
+          "description": "The Session whose cookies to read."
+        },
+        "urls": {
+          "arrived_in": "0.1",
+          "description": "When present, return only cookies that would be sent to at least one of\nthese URLs. On a domain-bound Session, any URL outside the source's\n`domains` fails with `domain_not_allowed`.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "SessionCookiesResult": {
+      "description": "What `session.cookies` answers: the matching cookies.",
+      "properties": {
+        "cookies": {
+          "arrived_in": "0.1",
+          "description": "The matching cookies, bounded to the Session source's `domains` when\nbound.",
+          "items": {
+            "$ref": "#/$defs/Cookie"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "cookies"
+      ],
+      "type": "object"
+    },
     "SessionEventName": {
       "description": "A Session's event a program listens to.",
       "oneOf": [
@@ -30113,6 +32288,18 @@
           "$ref": "#/$defs/ProtocolVersion",
           "arrived_in": "0.1",
           "description": "The version of this format the bundle was written in."
+        },
+        "identity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExportedIdentity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "The Saved identity metadata carried by the bundle, when exported from\na Saved identity or carrying identity bindings (ADRs 0035 and 0056)."
         },
         "origins": {
           "arrived_in": "0.1",
@@ -30190,8 +32377,80 @@
       "description": "A Session of a Run, named by the engine when it opens it.",
       "type": "string"
     },
+    "SessionLoginEnded": {
+      "description": "What `session.on_login` answers when its Session closes.",
+      "type": "object"
+    },
+    "SessionLoginHandleParams": {
+      "description": "What `session.login` sends to the Client's registered `login` handler when\na page of its Session meets a login page (ADR 0092).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "id": {
+          "$ref": "#/$defs/RequestId",
+          "arrived_in": "0.1",
+          "description": "The id of the `session.on_login` call whose handler is invoked."
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page whose call met the login page; its turn is yielded while the\nhandler runs so its Gestures run freely."
+        },
+        "session_id": {
+          "$ref": "#/$defs/SessionId",
+          "arrived_in": "0.1",
+          "description": "The Session whose login expired."
+        },
+        "status": {
+          "arrived_in": "0.1",
+          "description": "The HTTP status of the login page response.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The URL of the login page that triggered recovery.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "session_id",
+        "page_id",
+        "url",
+        "status"
+      ],
+      "type": "object"
+    },
+    "SessionLoginHandled": {
+      "description": "What the Client replies to `session.login` once its `login` function ends;\nan error reply chains the exception onto `logged_out` if later steps do\nnot recover, or records it in the Run trace and Provenance if they do.",
+      "type": "object"
+    },
     "SessionOnEnded": {
       "description": "What `session.on` answers when its Session goes, closed or with its\nRun.",
+      "type": "object"
+    },
+    "SessionOnLoginParams": {
+      "additionalProperties": false,
+      "description": "What `session.on_login` takes: the Session whose lost logins the program's\n`login` function recovers.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "session_id": {
+          "$ref": "#/$defs/SessionId",
+          "arrived_in": "0.1",
+          "description": "The Session."
+        }
+      },
+      "required": [
+        "session_id"
+      ],
       "type": "object"
     },
     "SessionOnParams": {
@@ -30262,6 +32521,20 @@
           "$ref": "#/$defs/SessionId",
           "arrived_in": "0.1",
           "description": "The Session."
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "SessionReservedDetails": {
+      "description": "What `session_reserved` details: the Session that already has an active\nlending attach.",
+      "properties": {
+        "session_id": {
+          "$ref": "#/$defs/SessionId",
+          "arrived_in": "0.1",
+          "description": "The Session that is already reserved by an open attach."
         }
       },
       "required": [
@@ -30462,9 +32735,25 @@
               },
               "type": "array"
             },
+            "executable": {
+              "arrived_in": "0.1",
+              "description": "Optional explicit path to that installed browser's executable;\nwhen omitted, discovers the browser on standard OS install paths.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "kind": {
               "const": "installed_browser",
               "type": "string"
+            },
+            "path": {
+              "arrived_in": "0.1",
+              "description": "Optional non-default user data directory for the installed browser;\nwhen omitted, resolves the OS default user data directory.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -30494,6 +32783,14 @@
             "kind": {
               "const": "running_browser",
               "type": "string"
+            },
+            "path": {
+              "arrived_in": "0.1",
+              "description": "Optional user data directory holding `DevToolsActivePort`; when\nomitted, resolves the OS default user data directory for `browser`.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -33742,6 +36039,39 @@
       ],
       "type": "object"
     },
+    "TouchscreenTapParams": {
+      "additionalProperties": false,
+      "description": "What `page.touchscreen.tap` takes: the page and the point.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page."
+        },
+        "x": {
+          "arrived_in": "0.1",
+          "description": "The point's distance from the viewport's left edge.",
+          "format": "double",
+          "type": "number"
+        },
+        "y": {
+          "arrived_in": "0.1",
+          "description": "The point's distance from the viewport's top edge.",
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "page_id",
+        "x",
+        "y"
+      ],
+      "type": "object"
+    },
     "TraceSaveAsParams": {
       "additionalProperties": false,
       "description": "What `trace.save_as` takes.",
@@ -35038,7 +37368,7 @@
       ]
     },
     "WallMarker": {
-      "description": "The `wall` marker of a Record whose page was read past a Wall (ADR\n0052), which Dataset queries and every Export format filter on.",
+      "description": "The `wall` marker of a page read past a Wall (ADR 0052), which Dataset\nqueries and every Export format filter on.",
       "properties": {
         "kind": {
           "$ref": "#/$defs/WallKind",
@@ -35193,6 +37523,105 @@
         "binary"
       ],
       "type": "object"
+    },
+    "WebStorageAction": {
+      "description": "One `WebStorage` action on `page.local_storage` or `page.session_storage`\n(ADR 0092): `items`, `get_item`, `set_item`, `remove_item`, or `clear`.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "Reads all key-value pairs of the page's current origin.",
+          "properties": {
+            "kind": {
+              "const": "items",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Reads one key of the page's current origin.",
+          "properties": {
+            "key": {
+              "arrived_in": "0.1",
+              "description": "The storage key to read.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "get_item",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "key"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Sets one key-value pair on the page's current origin.",
+          "properties": {
+            "key": {
+              "arrived_in": "0.1",
+              "description": "The storage key to set.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "set_item",
+              "type": "string"
+            },
+            "value": {
+              "arrived_in": "0.1",
+              "description": "The string value to store.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "key",
+            "value"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Removes one key from the page's current origin.",
+          "properties": {
+            "key": {
+              "arrived_in": "0.1",
+              "description": "The storage key to remove.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "remove_item",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "key"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "Clears all keys of the page's current origin.",
+          "properties": {
+            "kind": {
+              "const": "clear",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "WebhookInvalidDetails": {
       "description": "What `webhook_invalid` details.",
@@ -36380,6 +38809,25 @@
                 },
                 "type": "object"
               },
+              "saved_identity": {
+                "additionalProperties": false,
+                "properties": {
+                  "max_unused_age": {
+                    "anyOf": [
+                      {
+                        "description": "A duration in milliseconds.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "How long an unused Saved identity stays in the install's store before it expires and is deleted, in milliseconds: 30 days (2592000000 ms) by default; `null` disables expiry. Each expiry deletion is recorded in the Audit log. Set in user configuration or an Operator policy only."
+                  }
+                },
+                "type": "object"
+              },
               "schedule": {
                 "additionalProperties": false,
                 "properties": {
@@ -36624,9 +39072,17 @@
                     "type": "integer"
                   },
                   "human_pause": {
-                    "description": "How long a Human pause may wait for a person before it fails with `deadline_exceeded`: 24 h; in a scheduled run, ADR 0036's pause timeout governs too, and the first to expire acts.",
-                    "minimum": 0,
-                    "type": "integer"
+                    "anyOf": [
+                      {
+                        "description": "A duration in milliseconds.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "How long a Human pause may wait for a person before it fails with `deadline_exceeded`: 24 h, `null` for no limit; in a scheduled run, ADR 0036's pause timeout governs too, and the first to expire acts."
                   },
                   "launch": {
                     "description": "How long a browser the engine launches, or a Borrowed one it connects to, may leave each command of its bring-up unanswered, its identity read's page load included, before the call that needs it fails with `deadline_exceeded`: 30 s, Playwright's default.",
@@ -37070,9 +39526,25 @@
                                   },
                                   "type": "array"
                                 },
+                                "executable": {
+                                  "arrived_in": "0.1",
+                                  "description": "Optional explicit path to that installed browser's executable;\nwhen omitted, discovers the browser on standard OS install paths.",
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
                                 "kind": {
                                   "const": "installed_browser",
                                   "type": "string"
+                                },
+                                "path": {
+                                  "arrived_in": "0.1",
+                                  "description": "Optional non-default user data directory for the installed browser;\nwhen omitted, resolves the OS default user data directory.",
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
                                 }
                               },
                               "required": [
@@ -37133,6 +39605,14 @@
                                 "kind": {
                                   "const": "running_browser",
                                   "type": "string"
+                                },
+                                "path": {
+                                  "arrived_in": "0.1",
+                                  "description": "Optional user data directory holding `DevToolsActivePort`; when\nomitted, resolves the OS default user data directory for `browser`.",
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
                                 }
                               },
                               "required": [
@@ -37425,6 +39905,69 @@
                     "description": "Whether the Session's Chromium is Chrome for Testing's `chrome-headless-shell` build, of the same pinned release, in place of the full browser: `false` by default. The shell runs only headless and differs from the full browser in fingerprint and features: a site sees its own identity, `HeadlessChrome` in its user agent and client hints, where the full build shows its window's. It starts where the full browser's headless mode cannot, such as on macOS with no GUI session (`browser_needs_gui_session`). It is downloaded on first use, as the full build is. Refused with `setting_not_applicable` beside `browser.headless: false`, and under the `stealth` Access mode, which launches its own build; a Borrowed browser launches nothing, so it takes no effect there.",
                     "type": "boolean"
                   },
+                  "host": {
+                    "anyOf": [
+                      {
+                        "additionalProperties": false,
+                        "description": "What `browser.host` holds: the Browser host a Run's Sessions drive their\nbrowsers through (ADRs 0022, 0056 and 0096).",
+                        "properties": {
+                          "address": {
+                            "arrived_in": "0.1",
+                            "description": "The Browser host's address, such as `127.0.0.1:9444`,\n`ws://127.0.0.1:9444` or `wss://browser-host.example:9444`. Under\n`mode = \"personal\"`, the engine listens here for the person's\n`browser-host --connect` process. A non-loopback address without TLS\n(`wss://`) is refused, as `daemon run` refuses one (ADRs 0017 and 0022).",
+                            "type": "string"
+                          },
+                          "mode": {
+                            "anyOf": [
+                              {
+                                "description": "Whether a Browser host is operated by an operator (`hosted`, listening via\n`browser-host --listen`) or by a person on their own machine (`personal`,\nconnecting out via `browser-host --connect`, ADR 0056).",
+                                "oneOf": [
+                                  {
+                                    "const": "hosted",
+                                    "description": "Operator-hosted Browser host: the engine dials `address`; link loss\nfails calls with retryable `browser_host_unreachable` while the Session\nstays `Open`.",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "personal",
+                                    "description": "Person's own Browser host: the Browser host connects out to `address`;\nlink loss puts the Session `Offline` in a `\"your browser is offline\"`\nHuman pause and resumes when the host reconnects (ADR 0056; issue 756).",
+                                    "type": "string"
+                                  }
+                                ]
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "arrived_in": "0.1",
+                            "description": "Whether this Browser host is operator-hosted (`hosted`, default) or a\nperson's own outbound host (`personal`, ADR 0056)."
+                          },
+                          "token": {
+                            "arrived_in": "0.1",
+                            "description": "Secret reference holding the Browser host's authentication token (such\nas `env:BROWSER_HOST_TOKEN`), never a bare token value.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "token_file": {
+                            "arrived_in": "0.1",
+                            "description": "Path to the file holding the Browser host's authentication token (what\n`browser-host --token-file` reads).",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "address"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Browser host a Run's Sessions drive their browsers through (ADRs 0022 and 0096): `{ address, token_file }` or `{ address, token }`, where `token` is a Secret reference such as `env:BROWSER_HOST_TOKEN`. Left unset (`null`), Sessions launch browsers locally; changing this setting alone moves the same program between a local browser and a Browser host. A non-loopback address without TLS (`wss://`) is refused. Only the program's own code, configuration and Operator policy set it."
+                  },
                   "is_mobile": {
                     "description": "Whether the Session's pages emulate a mobile viewport (`meta viewport` tag and mobile layout): `false` by default (Playwright's `isMobile`). Chromium only: `true` outside Chromium raises `capability_unavailable`. Set where a Session opens or above, never per page, and refused where a Borrowed browser's Session opens.",
                     "type": "boolean"
@@ -37807,6 +40350,283 @@
                 },
                 "type": "object"
               },
+              "code_sources": {
+                "additionalProperties": {
+                  "additionalProperties": false,
+                  "description": "One configured email or SMS two-factor code source (`code_sources.<name>`,\nADRs 0006 and 0092).",
+                  "properties": {
+                    "from": {
+                      "arrived_in": "0.1",
+                      "description": "Optional sender filter; only messages whose sender matches are read.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "kind": {
+                      "arrived_in": "0.1",
+                      "description": "How one-time codes are fetched from this source.",
+                      "oneOf": [
+                        {
+                          "additionalProperties": false,
+                          "description": "An IMAP mailbox, reading recent messages over TCP or TLS.",
+                          "properties": {
+                            "host": {
+                              "arrived_in": "0.1",
+                              "description": "The IMAP server host.",
+                              "type": "string"
+                            },
+                            "mailbox": {
+                              "arrived_in": "0.1",
+                              "default": "INBOX",
+                              "description": "The mailbox to examine; defaults to `\"INBOX\"`.",
+                              "type": "string"
+                            },
+                            "password": {
+                              "arrived_in": "0.1",
+                              "description": "The IMAP password, as a Secret reference.",
+                              "type": "string"
+                            },
+                            "port": {
+                              "arrived_in": "0.1",
+                              "default": 993,
+                              "description": "The IMAP server port; defaults to 993.",
+                              "format": "uint16",
+                              "maximum": 65535,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "tls": {
+                              "arrived_in": "0.1",
+                              "description": "Whether to connect over TLS; defaults to `true` except on loopback\nnon-993 ports when unset.",
+                              "type": [
+                                "boolean",
+                                "null"
+                              ]
+                            },
+                            "type": {
+                              "const": "imap",
+                              "type": "string"
+                            },
+                            "username": {
+                              "arrived_in": "0.1",
+                              "description": "The IMAP username, as a Secret reference.",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "host",
+                            "username",
+                            "password"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "description": "Gmail API messages read using OAuth credentials.",
+                          "properties": {
+                            "credentials": {
+                              "arrived_in": "0.1",
+                              "description": "The Gmail OAuth credentials (bearer token or JSON with\n`access_token`), as a Secret reference.",
+                              "type": "string"
+                            },
+                            "endpoint": {
+                              "arrived_in": "0.1",
+                              "description": "Optional Gmail API base URL override; defaults to\n`https://gmail.googleapis.com`.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "type": {
+                              "const": "gmail",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "credentials"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "description": "Microsoft Graph mail API using client-credentials OAuth.",
+                          "properties": {
+                            "authority": {
+                              "arrived_in": "0.1",
+                              "description": "Optional Entra token authority base URL override; defaults to\n`https://login.microsoftonline.com`.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "client_id": {
+                              "arrived_in": "0.1",
+                              "description": "The application (client) ID, as a Secret reference.",
+                              "type": "string"
+                            },
+                            "client_secret": {
+                              "arrived_in": "0.1",
+                              "description": "The application client secret, as a Secret reference.",
+                              "type": "string"
+                            },
+                            "endpoint": {
+                              "arrived_in": "0.1",
+                              "description": "Optional Graph API base URL override; defaults to\n`https://graph.microsoft.com`.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "mailbox": {
+                              "arrived_in": "0.1",
+                              "description": "The mailbox user principal name or ID.",
+                              "type": "string"
+                            },
+                            "tenant": {
+                              "arrived_in": "0.1",
+                              "description": "The Microsoft Entra tenant ID or domain.",
+                              "type": "string"
+                            },
+                            "type": {
+                              "const": "microsoft_graph",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "tenant",
+                            "client_id",
+                            "client_secret",
+                            "mailbox"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "description": "A local HTTP webhook path receiving posted email or SMS payloads.",
+                          "properties": {
+                            "listen": {
+                              "arrived_in": "0.1",
+                              "description": "Optional loopback listen address (`host:port`) for the webhook\nreceiver.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "path": {
+                              "arrived_in": "0.1",
+                              "description": "The HTTP path (starting with `/`) that accepts posted code payloads.",
+                              "type": "string"
+                            },
+                            "type": {
+                              "const": "webhook",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "path"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "description": "A custom HTTP endpoint polled for messages.",
+                          "properties": {
+                            "headers": {
+                              "additionalProperties": {
+                                "type": "string"
+                              },
+                              "arrived_in": "0.1",
+                              "description": "Additional request headers, each value a Secret reference.",
+                              "type": "object"
+                            },
+                            "type": {
+                              "const": "endpoint",
+                              "type": "string"
+                            },
+                            "url": {
+                              "arrived_in": "0.1",
+                              "description": "The HTTP(S) URL to poll.",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "url"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "description": "Twilio SMS Messages API.",
+                          "properties": {
+                            "account_sid": {
+                              "arrived_in": "0.1",
+                              "description": "The Twilio Account SID, as a Secret reference.",
+                              "type": "string"
+                            },
+                            "auth_token": {
+                              "arrived_in": "0.1",
+                              "description": "The Twilio Auth Token, as a Secret reference.",
+                              "type": "string"
+                            },
+                            "endpoint": {
+                              "arrived_in": "0.1",
+                              "description": "Optional Twilio API base URL override; defaults to\n`https://api.twilio.com`.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "to": {
+                              "arrived_in": "0.1",
+                              "description": "The destination phone number receiving the SMS.",
+                              "type": "string"
+                            },
+                            "type": {
+                              "const": "twilio",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "account_sid",
+                            "auth_token",
+                            "to"
+                          ],
+                          "type": "object"
+                        }
+                      ]
+                    },
+                    "pattern": {
+                      "arrived_in": "0.1",
+                      "description": "Optional regular expression extracting the one-time code (capture group\n1 if present, else the full match). Defaults to a 4-to-8-digit code.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "window": {
+                      "arrived_in": "0.1",
+                      "default": 300000,
+                      "description": "How long around the login attempt a code is accepted, in whole\nmilliseconds (ADR 0080); defaults to 5 minutes (`300000`).",
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                "description": "Email or SMS two-factor code sources, as `code_sources.<name>`: `{ kind, from?, pattern?, window? }`, where `kind` is one of `imap`, `gmail`, `microsoft_graph`, `webhook`, `endpoint` or `twilio` with every credential a Secret reference, and `window` defaults to 5 minutes (`300000` ms) from the login attempt. Bound to a placeholder via `secrets.placeholders.<name> = { code_source, domains }`. Each matching code is used once; when none arrives, a Human pause is raised unless `session.recovery.human_pause` is `false`, in which case the call fails with `secret_unavailable`. Only configuration, Operator policy and the program's own run layer set `code_sources`: a Recipe or a Client acting for a model receives `setting_locked`.",
+                "type": "object"
+              },
               "connection": {
                 "additionalProperties": false,
                 "properties": {
@@ -37837,6 +40657,14 @@
                       "type": "string"
                     },
                     "type": "array"
+                  },
+                  "gpc": {
+                    "description": "Whether a browser Session sends Global Privacy Control (`Sec-GPC: 1` and `navigator.globalPrivacyControl`): `auto` (the default) follows the presented browser identity (sent only for browsers that send GPC by default, such as Brave, DuckDuckGo and private Firefox, never for stock Chrome, Edge or Safari); `on` forces it (on a launched Chromium Session, in a browser process of its own with `GlobalPrivacyControlTest` and `Browser.setGlobalPrivacyControl`, warning when the presented browser does not send GPC; on a Borrowed browser, through the `Sec-GPC` header in interception alone, warning that `navigator.globalPrivacyControl` is absent); `off` sends neither.",
+                    "enum": [
+                      "auto",
+                      "on",
+                      "off"
+                    ]
                   },
                   "handling": {
                     "description": "What a browser Session does with Consent prompts: `answer` (the default, in every Access mode) refuses each prompt in every frame and hides one with no refusal that leaves the content readable; `detect` only looks: nothing is clicked or hidden, the wall test still runs, and a consent wall is still `consent_required`; `off` registers and starts no Consent prompt runner and lets no cosmetic rule act on the live page or in extracted content, so no consent wall is reported and the page's text is returned as served, while the Filter lists still block requests; the Run report lists `off` in `weakened`. A Recipe, and a Client acting for a model, never set `off` unless the layers below already give it: `setting_locked`; set it in the program's own code, in configuration or in an Operator policy.",
@@ -41396,6 +44224,25 @@
                 },
                 "type": "object"
               },
+              "saved_identity": {
+                "additionalProperties": false,
+                "properties": {
+                  "max_unused_age": {
+                    "anyOf": [
+                      {
+                        "description": "A duration in milliseconds.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "How long an unused Saved identity stays in the install's store before it expires and is deleted, in milliseconds: 30 days (2592000000 ms) by default; `null` disables expiry. Each expiry deletion is recorded in the Audit log. Set in user configuration or an Operator policy only."
+                  }
+                },
+                "type": "object"
+              },
               "schedule": {
                 "additionalProperties": false,
                 "properties": {
@@ -41882,6 +44729,40 @@
               "session": {
                 "additionalProperties": false,
                 "properties": {
+                  "http_credentials": {
+                    "description": "HTTP Basic and Digest authentication credentials for a Session, each `{ username, password, domains }` with `password` a Secret reference and `domains` required: answers a site's 401 challenge only from a listed registrable domain (or `*`), never on a browser other code may read or a host reached through `tls.accept_invalid_certs`. Set only by the program's own code, configuration or an Operator policy — never by a Recipe or a Client acting for a model.",
+                    "items": {
+                      "additionalProperties": false,
+                      "description": "One entry of `session.http_credentials` (ADR 0092).",
+                      "properties": {
+                        "domains": {
+                          "arrived_in": "0.1",
+                          "description": "The registrable domains (or `*`) allowed to receive these credentials\non an HTTP 401 challenge; required and non-empty.",
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "password": {
+                          "arrived_in": "0.1",
+                          "description": "The HTTP authentication password, as a Secret reference (`env:`,\n`keychain:`, `op://`, `caller:`), never a raw value.",
+                          "type": "string"
+                        },
+                        "username": {
+                          "arrived_in": "0.1",
+                          "description": "The HTTP authentication username.",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "username",
+                        "password",
+                        "domains"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
                   "page_check": {
                     "anyOf": [
                       {
@@ -42177,6 +45058,60 @@
                     },
                     "type": "object"
                   },
+                  "recovery": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "agent": {
+                        "description": "Whether the lost-login recovery ladder may run the built-in Agent login step (`true` by default). Set `false` to skip the Agent step so `logged_out` names why immediately.",
+                        "type": "boolean"
+                      },
+                      "human_pause": {
+                        "description": "Whether Session recovery, a Challenge ladder or a two-factor `code_source` with no arriving code may raise a Human pause to wait for a person (`true` by default). Set `false` for unattended programs so missing codes fail with `secret_unavailable` and unresolved logins or Challenges fail fast without waiting up to `timeout.human_pause`.",
+                        "type": "boolean"
+                      },
+                      "refresh": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "description": "The `session.recovery.refresh` setting value: `{ url, method }`.",
+                            "properties": {
+                              "method": {
+                                "arrived_in": "0.1",
+                                "description": "The HTTP method to send (`GET` or `POST`).",
+                                "oneOf": [
+                                  {
+                                    "const": "GET",
+                                    "description": "HTTP `GET`.",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "POST",
+                                    "description": "HTTP `POST`.",
+                                    "type": "string"
+                                  }
+                                ]
+                              },
+                              "url": {
+                                "arrived_in": "0.1",
+                                "description": "The HTTP(S) URL to request on the Session to refresh its login.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "url",
+                              "method"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "An optional `{ url, method }` (`GET` or `POST`) request the engine sends through `page.request` on the Session as the first step of the lost-login recovery ladder before reloading and re-judging the page. `null` by default."
+                      }
+                    },
+                    "type": "object"
+                  },
                   "source": {
                     "anyOf": [
                       {
@@ -42431,9 +45366,25 @@
                                 },
                                 "type": "array"
                               },
+                              "executable": {
+                                "arrived_in": "0.1",
+                                "description": "Optional explicit path to that installed browser's executable;\nwhen omitted, discovers the browser on standard OS install paths.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
                               "kind": {
                                 "const": "installed_browser",
                                 "type": "string"
+                              },
+                              "path": {
+                                "arrived_in": "0.1",
+                                "description": "Optional non-default user data directory for the installed browser;\nwhen omitted, resolves the OS default user data directory.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
                               }
                             },
                             "required": [
@@ -42494,6 +45445,14 @@
                               "kind": {
                                 "const": "running_browser",
                                 "type": "string"
+                              },
+                              "path": {
+                                "arrived_in": "0.1",
+                                "description": "Optional user data directory holding `DevToolsActivePort`; when\nomitted, resolves the OS default user data directory for `browser`.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
                               }
                             },
                             "required": [
@@ -43576,9 +46535,17 @@
                     "type": "integer"
                   },
                   "human_pause": {
-                    "description": "How long a Human pause may wait for a person before it fails with `deadline_exceeded`: 24 h; in a scheduled run, ADR 0036's pause timeout governs too, and the first to expire acts.",
-                    "minimum": 0,
-                    "type": "integer"
+                    "anyOf": [
+                      {
+                        "description": "A duration in milliseconds.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "How long a Human pause may wait for a person before it fails with `deadline_exceeded`: 24 h, `null` for no limit; in a scheduled run, ADR 0036's pause timeout governs too, and the first to expire acts."
                   },
                   "launch": {
                     "description": "How long a browser the engine launches, or a Borrowed one it connects to, may leave each command of its bring-up unanswered, its identity read's page load included, before the call that needs it fails with `deadline_exceeded`: 30 s, Playwright's default.",
@@ -43730,6 +46697,13 @@
                       "type": "string"
                     },
                     "type": "array"
+                  },
+                  "on_wall": {
+                    "description": "What a Wall on a domain outside `wall.domains` does: `report` (the default) leaves the page as served; `ask` raises a Human pause for a person's answer (never on a domain in `wall.denied_domains`, where it acts as `report`).",
+                    "enum": [
+                      "report",
+                      "ask"
+                    ]
                   },
                   "refetch_domains": {
                     "description": "The domains on which reading past a Wall may fetch a page again. A Recipe or a run only narrows it; it is widened only in configuration, never by an answer.",
@@ -43946,6 +46920,69 @@
                     "description": "Whether the Session's Chromium is Chrome for Testing's `chrome-headless-shell` build, of the same pinned release, in place of the full browser: `false` by default. The shell runs only headless and differs from the full browser in fingerprint and features: a site sees its own identity, `HeadlessChrome` in its user agent and client hints, where the full build shows its window's. It starts where the full browser's headless mode cannot, such as on macOS with no GUI session (`browser_needs_gui_session`). It is downloaded on first use, as the full build is. Refused with `setting_not_applicable` beside `browser.headless: false`, and under the `stealth` Access mode, which launches its own build; a Borrowed browser launches nothing, so it takes no effect there.",
                     "type": "boolean"
                   },
+                  "host": {
+                    "anyOf": [
+                      {
+                        "additionalProperties": false,
+                        "description": "What `browser.host` holds: the Browser host a Run's Sessions drive their\nbrowsers through (ADRs 0022, 0056 and 0096).",
+                        "properties": {
+                          "address": {
+                            "arrived_in": "0.1",
+                            "description": "The Browser host's address, such as `127.0.0.1:9444`,\n`ws://127.0.0.1:9444` or `wss://browser-host.example:9444`. Under\n`mode = \"personal\"`, the engine listens here for the person's\n`browser-host --connect` process. A non-loopback address without TLS\n(`wss://`) is refused, as `daemon run` refuses one (ADRs 0017 and 0022).",
+                            "type": "string"
+                          },
+                          "mode": {
+                            "anyOf": [
+                              {
+                                "description": "Whether a Browser host is operated by an operator (`hosted`, listening via\n`browser-host --listen`) or by a person on their own machine (`personal`,\nconnecting out via `browser-host --connect`, ADR 0056).",
+                                "oneOf": [
+                                  {
+                                    "const": "hosted",
+                                    "description": "Operator-hosted Browser host: the engine dials `address`; link loss\nfails calls with retryable `browser_host_unreachable` while the Session\nstays `Open`.",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "personal",
+                                    "description": "Person's own Browser host: the Browser host connects out to `address`;\nlink loss puts the Session `Offline` in a `\"your browser is offline\"`\nHuman pause and resumes when the host reconnects (ADR 0056; issue 756).",
+                                    "type": "string"
+                                  }
+                                ]
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "arrived_in": "0.1",
+                            "description": "Whether this Browser host is operator-hosted (`hosted`, default) or a\nperson's own outbound host (`personal`, ADR 0056)."
+                          },
+                          "token": {
+                            "arrived_in": "0.1",
+                            "description": "Secret reference holding the Browser host's authentication token (such\nas `env:BROWSER_HOST_TOKEN`), never a bare token value.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "token_file": {
+                            "arrived_in": "0.1",
+                            "description": "Path to the file holding the Browser host's authentication token (what\n`browser-host --token-file` reads).",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "address"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Browser host a Run's Sessions drive their browsers through (ADRs 0022 and 0096): `{ address, token_file }` or `{ address, token }`, where `token` is a Secret reference such as `env:BROWSER_HOST_TOKEN`. Left unset (`null`), Sessions launch browsers locally; changing this setting alone moves the same program between a local browser and a Browser host. A non-loopback address without TLS (`wss://`) is refused. Only the program's own code, configuration and Operator policy set it."
+                  },
                   "is_mobile": {
                     "description": "Whether the Session's pages emulate a mobile viewport (`meta viewport` tag and mobile layout): `false` by default (Playwright's `isMobile`). Chromium only: `true` outside Chromium raises `capability_unavailable`. Set where a Session opens or above, never per page, and refused where a Borrowed browser's Session opens.",
                     "type": "boolean"
@@ -44328,6 +47365,283 @@
                 },
                 "type": "object"
               },
+              "code_sources": {
+                "additionalProperties": {
+                  "additionalProperties": false,
+                  "description": "One configured email or SMS two-factor code source (`code_sources.<name>`,\nADRs 0006 and 0092).",
+                  "properties": {
+                    "from": {
+                      "arrived_in": "0.1",
+                      "description": "Optional sender filter; only messages whose sender matches are read.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "kind": {
+                      "arrived_in": "0.1",
+                      "description": "How one-time codes are fetched from this source.",
+                      "oneOf": [
+                        {
+                          "additionalProperties": false,
+                          "description": "An IMAP mailbox, reading recent messages over TCP or TLS.",
+                          "properties": {
+                            "host": {
+                              "arrived_in": "0.1",
+                              "description": "The IMAP server host.",
+                              "type": "string"
+                            },
+                            "mailbox": {
+                              "arrived_in": "0.1",
+                              "default": "INBOX",
+                              "description": "The mailbox to examine; defaults to `\"INBOX\"`.",
+                              "type": "string"
+                            },
+                            "password": {
+                              "arrived_in": "0.1",
+                              "description": "The IMAP password, as a Secret reference.",
+                              "type": "string"
+                            },
+                            "port": {
+                              "arrived_in": "0.1",
+                              "default": 993,
+                              "description": "The IMAP server port; defaults to 993.",
+                              "format": "uint16",
+                              "maximum": 65535,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "tls": {
+                              "arrived_in": "0.1",
+                              "description": "Whether to connect over TLS; defaults to `true` except on loopback\nnon-993 ports when unset.",
+                              "type": [
+                                "boolean",
+                                "null"
+                              ]
+                            },
+                            "type": {
+                              "const": "imap",
+                              "type": "string"
+                            },
+                            "username": {
+                              "arrived_in": "0.1",
+                              "description": "The IMAP username, as a Secret reference.",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "host",
+                            "username",
+                            "password"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "description": "Gmail API messages read using OAuth credentials.",
+                          "properties": {
+                            "credentials": {
+                              "arrived_in": "0.1",
+                              "description": "The Gmail OAuth credentials (bearer token or JSON with\n`access_token`), as a Secret reference.",
+                              "type": "string"
+                            },
+                            "endpoint": {
+                              "arrived_in": "0.1",
+                              "description": "Optional Gmail API base URL override; defaults to\n`https://gmail.googleapis.com`.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "type": {
+                              "const": "gmail",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "credentials"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "description": "Microsoft Graph mail API using client-credentials OAuth.",
+                          "properties": {
+                            "authority": {
+                              "arrived_in": "0.1",
+                              "description": "Optional Entra token authority base URL override; defaults to\n`https://login.microsoftonline.com`.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "client_id": {
+                              "arrived_in": "0.1",
+                              "description": "The application (client) ID, as a Secret reference.",
+                              "type": "string"
+                            },
+                            "client_secret": {
+                              "arrived_in": "0.1",
+                              "description": "The application client secret, as a Secret reference.",
+                              "type": "string"
+                            },
+                            "endpoint": {
+                              "arrived_in": "0.1",
+                              "description": "Optional Graph API base URL override; defaults to\n`https://graph.microsoft.com`.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "mailbox": {
+                              "arrived_in": "0.1",
+                              "description": "The mailbox user principal name or ID.",
+                              "type": "string"
+                            },
+                            "tenant": {
+                              "arrived_in": "0.1",
+                              "description": "The Microsoft Entra tenant ID or domain.",
+                              "type": "string"
+                            },
+                            "type": {
+                              "const": "microsoft_graph",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "tenant",
+                            "client_id",
+                            "client_secret",
+                            "mailbox"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "description": "A local HTTP webhook path receiving posted email or SMS payloads.",
+                          "properties": {
+                            "listen": {
+                              "arrived_in": "0.1",
+                              "description": "Optional loopback listen address (`host:port`) for the webhook\nreceiver.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "path": {
+                              "arrived_in": "0.1",
+                              "description": "The HTTP path (starting with `/`) that accepts posted code payloads.",
+                              "type": "string"
+                            },
+                            "type": {
+                              "const": "webhook",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "path"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "description": "A custom HTTP endpoint polled for messages.",
+                          "properties": {
+                            "headers": {
+                              "additionalProperties": {
+                                "type": "string"
+                              },
+                              "arrived_in": "0.1",
+                              "description": "Additional request headers, each value a Secret reference.",
+                              "type": "object"
+                            },
+                            "type": {
+                              "const": "endpoint",
+                              "type": "string"
+                            },
+                            "url": {
+                              "arrived_in": "0.1",
+                              "description": "The HTTP(S) URL to poll.",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "url"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "description": "Twilio SMS Messages API.",
+                          "properties": {
+                            "account_sid": {
+                              "arrived_in": "0.1",
+                              "description": "The Twilio Account SID, as a Secret reference.",
+                              "type": "string"
+                            },
+                            "auth_token": {
+                              "arrived_in": "0.1",
+                              "description": "The Twilio Auth Token, as a Secret reference.",
+                              "type": "string"
+                            },
+                            "endpoint": {
+                              "arrived_in": "0.1",
+                              "description": "Optional Twilio API base URL override; defaults to\n`https://api.twilio.com`.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "to": {
+                              "arrived_in": "0.1",
+                              "description": "The destination phone number receiving the SMS.",
+                              "type": "string"
+                            },
+                            "type": {
+                              "const": "twilio",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "account_sid",
+                            "auth_token",
+                            "to"
+                          ],
+                          "type": "object"
+                        }
+                      ]
+                    },
+                    "pattern": {
+                      "arrived_in": "0.1",
+                      "description": "Optional regular expression extracting the one-time code (capture group\n1 if present, else the full match). Defaults to a 4-to-8-digit code.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "window": {
+                      "arrived_in": "0.1",
+                      "default": 300000,
+                      "description": "How long around the login attempt a code is accepted, in whole\nmilliseconds (ADR 0080); defaults to 5 minutes (`300000`).",
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                "description": "Email or SMS two-factor code sources, as `code_sources.<name>`: `{ kind, from?, pattern?, window? }`, where `kind` is one of `imap`, `gmail`, `microsoft_graph`, `webhook`, `endpoint` or `twilio` with every credential a Secret reference, and `window` defaults to 5 minutes (`300000` ms) from the login attempt. Bound to a placeholder via `secrets.placeholders.<name> = { code_source, domains }`. Each matching code is used once; when none arrives, a Human pause is raised unless `session.recovery.human_pause` is `false`, in which case the call fails with `secret_unavailable`. Only configuration, Operator policy and the program's own run layer set `code_sources`: a Recipe or a Client acting for a model receives `setting_locked`.",
+                "type": "object"
+              },
               "connection": {
                 "additionalProperties": false,
                 "properties": {
@@ -44358,6 +47672,14 @@
                       "type": "string"
                     },
                     "type": "array"
+                  },
+                  "gpc": {
+                    "description": "Whether a browser Session sends Global Privacy Control (`Sec-GPC: 1` and `navigator.globalPrivacyControl`): `auto` (the default) follows the presented browser identity (sent only for browsers that send GPC by default, such as Brave, DuckDuckGo and private Firefox, never for stock Chrome, Edge or Safari); `on` forces it (on a launched Chromium Session, in a browser process of its own with `GlobalPrivacyControlTest` and `Browser.setGlobalPrivacyControl`, warning when the presented browser does not send GPC; on a Borrowed browser, through the `Sec-GPC` header in interception alone, warning that `navigator.globalPrivacyControl` is absent); `off` sends neither.",
+                    "enum": [
+                      "auto",
+                      "on",
+                      "off"
+                    ]
                   },
                   "handling": {
                     "description": "What a browser Session does with Consent prompts: `answer` (the default, in every Access mode) refuses each prompt in every frame and hides one with no refusal that leaves the content readable; `detect` only looks: nothing is clicked or hidden, the wall test still runs, and a consent wall is still `consent_required`; `off` registers and starts no Consent prompt runner and lets no cosmetic rule act on the live page or in extracted content, so no consent wall is reported and the page's text is returned as served, while the Filter lists still block requests; the Run report lists `off` in `weakened`. A Recipe, and a Client acting for a model, never set `off` unless the layers below already give it: `setting_locked`; set it in the program's own code, in configuration or in an Operator policy.",
@@ -47917,6 +51239,25 @@
                 },
                 "type": "object"
               },
+              "saved_identity": {
+                "additionalProperties": false,
+                "properties": {
+                  "max_unused_age": {
+                    "anyOf": [
+                      {
+                        "description": "A duration in milliseconds.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "How long an unused Saved identity stays in the install's store before it expires and is deleted, in milliseconds: 30 days (2592000000 ms) by default; `null` disables expiry. Each expiry deletion is recorded in the Audit log. Set in user configuration or an Operator policy only."
+                  }
+                },
+                "type": "object"
+              },
               "schedule": {
                 "additionalProperties": false,
                 "properties": {
@@ -48403,6 +51744,40 @@
               "session": {
                 "additionalProperties": false,
                 "properties": {
+                  "http_credentials": {
+                    "description": "HTTP Basic and Digest authentication credentials for a Session, each `{ username, password, domains }` with `password` a Secret reference and `domains` required: answers a site's 401 challenge only from a listed registrable domain (or `*`), never on a browser other code may read or a host reached through `tls.accept_invalid_certs`. Set only by the program's own code, configuration or an Operator policy — never by a Recipe or a Client acting for a model.",
+                    "items": {
+                      "additionalProperties": false,
+                      "description": "One entry of `session.http_credentials` (ADR 0092).",
+                      "properties": {
+                        "domains": {
+                          "arrived_in": "0.1",
+                          "description": "The registrable domains (or `*`) allowed to receive these credentials\non an HTTP 401 challenge; required and non-empty.",
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "password": {
+                          "arrived_in": "0.1",
+                          "description": "The HTTP authentication password, as a Secret reference (`env:`,\n`keychain:`, `op://`, `caller:`), never a raw value.",
+                          "type": "string"
+                        },
+                        "username": {
+                          "arrived_in": "0.1",
+                          "description": "The HTTP authentication username.",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "username",
+                        "password",
+                        "domains"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
                   "page_check": {
                     "anyOf": [
                       {
@@ -48698,6 +52073,60 @@
                     },
                     "type": "object"
                   },
+                  "recovery": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "agent": {
+                        "description": "Whether the lost-login recovery ladder may run the built-in Agent login step (`true` by default). Set `false` to skip the Agent step so `logged_out` names why immediately.",
+                        "type": "boolean"
+                      },
+                      "human_pause": {
+                        "description": "Whether Session recovery, a Challenge ladder or a two-factor `code_source` with no arriving code may raise a Human pause to wait for a person (`true` by default). Set `false` for unattended programs so missing codes fail with `secret_unavailable` and unresolved logins or Challenges fail fast without waiting up to `timeout.human_pause`.",
+                        "type": "boolean"
+                      },
+                      "refresh": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "description": "The `session.recovery.refresh` setting value: `{ url, method }`.",
+                            "properties": {
+                              "method": {
+                                "arrived_in": "0.1",
+                                "description": "The HTTP method to send (`GET` or `POST`).",
+                                "oneOf": [
+                                  {
+                                    "const": "GET",
+                                    "description": "HTTP `GET`.",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "POST",
+                                    "description": "HTTP `POST`.",
+                                    "type": "string"
+                                  }
+                                ]
+                              },
+                              "url": {
+                                "arrived_in": "0.1",
+                                "description": "The HTTP(S) URL to request on the Session to refresh its login.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "url",
+                              "method"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "An optional `{ url, method }` (`GET` or `POST`) request the engine sends through `page.request` on the Session as the first step of the lost-login recovery ladder before reloading and re-judging the page. `null` by default."
+                      }
+                    },
+                    "type": "object"
+                  },
                   "source": {
                     "anyOf": [
                       {
@@ -48952,9 +52381,25 @@
                                 },
                                 "type": "array"
                               },
+                              "executable": {
+                                "arrived_in": "0.1",
+                                "description": "Optional explicit path to that installed browser's executable;\nwhen omitted, discovers the browser on standard OS install paths.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
                               "kind": {
                                 "const": "installed_browser",
                                 "type": "string"
+                              },
+                              "path": {
+                                "arrived_in": "0.1",
+                                "description": "Optional non-default user data directory for the installed browser;\nwhen omitted, resolves the OS default user data directory.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
                               }
                             },
                             "required": [
@@ -49015,6 +52460,14 @@
                               "kind": {
                                 "const": "running_browser",
                                 "type": "string"
+                              },
+                              "path": {
+                                "arrived_in": "0.1",
+                                "description": "Optional user data directory holding `DevToolsActivePort`; when\nomitted, resolves the OS default user data directory for `browser`.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
                               }
                             },
                             "required": [
@@ -50097,9 +53550,17 @@
                     "type": "integer"
                   },
                   "human_pause": {
-                    "description": "How long a Human pause may wait for a person before it fails with `deadline_exceeded`: 24 h; in a scheduled run, ADR 0036's pause timeout governs too, and the first to expire acts.",
-                    "minimum": 0,
-                    "type": "integer"
+                    "anyOf": [
+                      {
+                        "description": "A duration in milliseconds.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "How long a Human pause may wait for a person before it fails with `deadline_exceeded`: 24 h, `null` for no limit; in a scheduled run, ADR 0036's pause timeout governs too, and the first to expire acts."
                   },
                   "launch": {
                     "description": "How long a browser the engine launches, or a Borrowed one it connects to, may leave each command of its bring-up unanswered, its identity read's page load included, before the call that needs it fails with `deadline_exceeded`: 30 s, Playwright's default.",
@@ -50251,6 +53712,13 @@
                       "type": "string"
                     },
                     "type": "array"
+                  },
+                  "on_wall": {
+                    "description": "What a Wall on a domain outside `wall.domains` does: `report` (the default) leaves the page as served; `ask` raises a Human pause for a person's answer (never on a domain in `wall.denied_domains`, where it acts as `report`).",
+                    "enum": [
+                      "report",
+                      "ask"
+                    ]
                   },
                   "refetch_domains": {
                     "description": "The domains on which reading past a Wall may fetch a page again. A Recipe or a run only narrows it; it is widened only in configuration, never by an answer.",
@@ -50677,9 +54145,25 @@
                                   },
                                   "type": "array"
                                 },
+                                "executable": {
+                                  "arrived_in": "0.1",
+                                  "description": "Optional explicit path to that installed browser's executable;\nwhen omitted, discovers the browser on standard OS install paths.",
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
                                 "kind": {
                                   "const": "installed_browser",
                                   "type": "string"
+                                },
+                                "path": {
+                                  "arrived_in": "0.1",
+                                  "description": "Optional non-default user data directory for the installed browser;\nwhen omitted, resolves the OS default user data directory.",
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
                                 }
                               },
                               "required": [
@@ -50740,6 +54224,14 @@
                                 "kind": {
                                   "const": "running_browser",
                                   "type": "string"
+                                },
+                                "path": {
+                                  "arrived_in": "0.1",
+                                  "description": "Optional user data directory holding `DevToolsActivePort`; when\nomitted, resolves the OS default user data directory for `browser`.",
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
                                 }
                               },
                               "required": [
@@ -51038,6 +54530,69 @@
                   "headless_shell": {
                     "description": "Whether the Session's Chromium is Chrome for Testing's `chrome-headless-shell` build, of the same pinned release, in place of the full browser: `false` by default. The shell runs only headless and differs from the full browser in fingerprint and features: a site sees its own identity, `HeadlessChrome` in its user agent and client hints, where the full build shows its window's. It starts where the full browser's headless mode cannot, such as on macOS with no GUI session (`browser_needs_gui_session`). It is downloaded on first use, as the full build is. Refused with `setting_not_applicable` beside `browser.headless: false`, and under the `stealth` Access mode, which launches its own build; a Borrowed browser launches nothing, so it takes no effect there.",
                     "type": "boolean"
+                  },
+                  "host": {
+                    "anyOf": [
+                      {
+                        "additionalProperties": false,
+                        "description": "What `browser.host` holds: the Browser host a Run's Sessions drive their\nbrowsers through (ADRs 0022, 0056 and 0096).",
+                        "properties": {
+                          "address": {
+                            "arrived_in": "0.1",
+                            "description": "The Browser host's address, such as `127.0.0.1:9444`,\n`ws://127.0.0.1:9444` or `wss://browser-host.example:9444`. Under\n`mode = \"personal\"`, the engine listens here for the person's\n`browser-host --connect` process. A non-loopback address without TLS\n(`wss://`) is refused, as `daemon run` refuses one (ADRs 0017 and 0022).",
+                            "type": "string"
+                          },
+                          "mode": {
+                            "anyOf": [
+                              {
+                                "description": "Whether a Browser host is operated by an operator (`hosted`, listening via\n`browser-host --listen`) or by a person on their own machine (`personal`,\nconnecting out via `browser-host --connect`, ADR 0056).",
+                                "oneOf": [
+                                  {
+                                    "const": "hosted",
+                                    "description": "Operator-hosted Browser host: the engine dials `address`; link loss\nfails calls with retryable `browser_host_unreachable` while the Session\nstays `Open`.",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "personal",
+                                    "description": "Person's own Browser host: the Browser host connects out to `address`;\nlink loss puts the Session `Offline` in a `\"your browser is offline\"`\nHuman pause and resumes when the host reconnects (ADR 0056; issue 756).",
+                                    "type": "string"
+                                  }
+                                ]
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ],
+                            "arrived_in": "0.1",
+                            "description": "Whether this Browser host is operator-hosted (`hosted`, default) or a\nperson's own outbound host (`personal`, ADR 0056)."
+                          },
+                          "token": {
+                            "arrived_in": "0.1",
+                            "description": "Secret reference holding the Browser host's authentication token (such\nas `env:BROWSER_HOST_TOKEN`), never a bare token value.",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          },
+                          "token_file": {
+                            "arrived_in": "0.1",
+                            "description": "Path to the file holding the Browser host's authentication token (what\n`browser-host --token-file` reads).",
+                            "type": [
+                              "string",
+                              "null"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "address"
+                        ],
+                        "type": "object"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "The Browser host a Run's Sessions drive their browsers through (ADRs 0022 and 0096): `{ address, token_file }` or `{ address, token }`, where `token` is a Secret reference such as `env:BROWSER_HOST_TOKEN`. Left unset (`null`), Sessions launch browsers locally; changing this setting alone moves the same program between a local browser and a Browser host. A non-loopback address without TLS (`wss://`) is refused. Only the program's own code, configuration and Operator policy set it."
                   },
                   "is_mobile": {
                     "description": "Whether the Session's pages emulate a mobile viewport (`meta viewport` tag and mobile layout): `false` by default (Playwright's `isMobile`). Chromium only: `true` outside Chromium raises `capability_unavailable`. Set where a Session opens or above, never per page, and refused where a Borrowed browser's Session opens.",
@@ -51421,6 +54976,283 @@
                 },
                 "type": "object"
               },
+              "code_sources": {
+                "additionalProperties": {
+                  "additionalProperties": false,
+                  "description": "One configured email or SMS two-factor code source (`code_sources.<name>`,\nADRs 0006 and 0092).",
+                  "properties": {
+                    "from": {
+                      "arrived_in": "0.1",
+                      "description": "Optional sender filter; only messages whose sender matches are read.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "kind": {
+                      "arrived_in": "0.1",
+                      "description": "How one-time codes are fetched from this source.",
+                      "oneOf": [
+                        {
+                          "additionalProperties": false,
+                          "description": "An IMAP mailbox, reading recent messages over TCP or TLS.",
+                          "properties": {
+                            "host": {
+                              "arrived_in": "0.1",
+                              "description": "The IMAP server host.",
+                              "type": "string"
+                            },
+                            "mailbox": {
+                              "arrived_in": "0.1",
+                              "default": "INBOX",
+                              "description": "The mailbox to examine; defaults to `\"INBOX\"`.",
+                              "type": "string"
+                            },
+                            "password": {
+                              "arrived_in": "0.1",
+                              "description": "The IMAP password, as a Secret reference.",
+                              "type": "string"
+                            },
+                            "port": {
+                              "arrived_in": "0.1",
+                              "default": 993,
+                              "description": "The IMAP server port; defaults to 993.",
+                              "format": "uint16",
+                              "maximum": 65535,
+                              "minimum": 0,
+                              "type": "integer"
+                            },
+                            "tls": {
+                              "arrived_in": "0.1",
+                              "description": "Whether to connect over TLS; defaults to `true` except on loopback\nnon-993 ports when unset.",
+                              "type": [
+                                "boolean",
+                                "null"
+                              ]
+                            },
+                            "type": {
+                              "const": "imap",
+                              "type": "string"
+                            },
+                            "username": {
+                              "arrived_in": "0.1",
+                              "description": "The IMAP username, as a Secret reference.",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "host",
+                            "username",
+                            "password"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "description": "Gmail API messages read using OAuth credentials.",
+                          "properties": {
+                            "credentials": {
+                              "arrived_in": "0.1",
+                              "description": "The Gmail OAuth credentials (bearer token or JSON with\n`access_token`), as a Secret reference.",
+                              "type": "string"
+                            },
+                            "endpoint": {
+                              "arrived_in": "0.1",
+                              "description": "Optional Gmail API base URL override; defaults to\n`https://gmail.googleapis.com`.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "type": {
+                              "const": "gmail",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "credentials"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "description": "Microsoft Graph mail API using client-credentials OAuth.",
+                          "properties": {
+                            "authority": {
+                              "arrived_in": "0.1",
+                              "description": "Optional Entra token authority base URL override; defaults to\n`https://login.microsoftonline.com`.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "client_id": {
+                              "arrived_in": "0.1",
+                              "description": "The application (client) ID, as a Secret reference.",
+                              "type": "string"
+                            },
+                            "client_secret": {
+                              "arrived_in": "0.1",
+                              "description": "The application client secret, as a Secret reference.",
+                              "type": "string"
+                            },
+                            "endpoint": {
+                              "arrived_in": "0.1",
+                              "description": "Optional Graph API base URL override; defaults to\n`https://graph.microsoft.com`.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "mailbox": {
+                              "arrived_in": "0.1",
+                              "description": "The mailbox user principal name or ID.",
+                              "type": "string"
+                            },
+                            "tenant": {
+                              "arrived_in": "0.1",
+                              "description": "The Microsoft Entra tenant ID or domain.",
+                              "type": "string"
+                            },
+                            "type": {
+                              "const": "microsoft_graph",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "tenant",
+                            "client_id",
+                            "client_secret",
+                            "mailbox"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "description": "A local HTTP webhook path receiving posted email or SMS payloads.",
+                          "properties": {
+                            "listen": {
+                              "arrived_in": "0.1",
+                              "description": "Optional loopback listen address (`host:port`) for the webhook\nreceiver.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "path": {
+                              "arrived_in": "0.1",
+                              "description": "The HTTP path (starting with `/`) that accepts posted code payloads.",
+                              "type": "string"
+                            },
+                            "type": {
+                              "const": "webhook",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "path"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "description": "A custom HTTP endpoint polled for messages.",
+                          "properties": {
+                            "headers": {
+                              "additionalProperties": {
+                                "type": "string"
+                              },
+                              "arrived_in": "0.1",
+                              "description": "Additional request headers, each value a Secret reference.",
+                              "type": "object"
+                            },
+                            "type": {
+                              "const": "endpoint",
+                              "type": "string"
+                            },
+                            "url": {
+                              "arrived_in": "0.1",
+                              "description": "The HTTP(S) URL to poll.",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "url"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "description": "Twilio SMS Messages API.",
+                          "properties": {
+                            "account_sid": {
+                              "arrived_in": "0.1",
+                              "description": "The Twilio Account SID, as a Secret reference.",
+                              "type": "string"
+                            },
+                            "auth_token": {
+                              "arrived_in": "0.1",
+                              "description": "The Twilio Auth Token, as a Secret reference.",
+                              "type": "string"
+                            },
+                            "endpoint": {
+                              "arrived_in": "0.1",
+                              "description": "Optional Twilio API base URL override; defaults to\n`https://api.twilio.com`.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "to": {
+                              "arrived_in": "0.1",
+                              "description": "The destination phone number receiving the SMS.",
+                              "type": "string"
+                            },
+                            "type": {
+                              "const": "twilio",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "type",
+                            "account_sid",
+                            "auth_token",
+                            "to"
+                          ],
+                          "type": "object"
+                        }
+                      ]
+                    },
+                    "pattern": {
+                      "arrived_in": "0.1",
+                      "description": "Optional regular expression extracting the one-time code (capture group\n1 if present, else the full match). Defaults to a 4-to-8-digit code.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "window": {
+                      "arrived_in": "0.1",
+                      "default": 300000,
+                      "description": "How long around the login attempt a code is accepted, in whole\nmilliseconds (ADR 0080); defaults to 5 minutes (`300000`).",
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                "description": "Email or SMS two-factor code sources, as `code_sources.<name>`: `{ kind, from?, pattern?, window? }`, where `kind` is one of `imap`, `gmail`, `microsoft_graph`, `webhook`, `endpoint` or `twilio` with every credential a Secret reference, and `window` defaults to 5 minutes (`300000` ms) from the login attempt. Bound to a placeholder via `secrets.placeholders.<name> = { code_source, domains }`. Each matching code is used once; when none arrives, a Human pause is raised unless `session.recovery.human_pause` is `false`, in which case the call fails with `secret_unavailable`. Only configuration, Operator policy and the program's own run layer set `code_sources`: a Recipe or a Client acting for a model receives `setting_locked`.",
+                "type": "object"
+              },
               "connection": {
                 "additionalProperties": false,
                 "properties": {
@@ -51451,6 +55283,14 @@
                       "type": "string"
                     },
                     "type": "array"
+                  },
+                  "gpc": {
+                    "description": "Whether a browser Session sends Global Privacy Control (`Sec-GPC: 1` and `navigator.globalPrivacyControl`): `auto` (the default) follows the presented browser identity (sent only for browsers that send GPC by default, such as Brave, DuckDuckGo and private Firefox, never for stock Chrome, Edge or Safari); `on` forces it (on a launched Chromium Session, in a browser process of its own with `GlobalPrivacyControlTest` and `Browser.setGlobalPrivacyControl`, warning when the presented browser does not send GPC; on a Borrowed browser, through the `Sec-GPC` header in interception alone, warning that `navigator.globalPrivacyControl` is absent); `off` sends neither.",
+                    "enum": [
+                      "auto",
+                      "on",
+                      "off"
+                    ]
                   },
                   "handling": {
                     "description": "What a browser Session does with Consent prompts: `answer` (the default, in every Access mode) refuses each prompt in every frame and hides one with no refusal that leaves the content readable; `detect` only looks: nothing is clicked or hidden, the wall test still runs, and a consent wall is still `consent_required`; `off` registers and starts no Consent prompt runner and lets no cosmetic rule act on the live page or in extracted content, so no consent wall is reported and the page's text is returned as served, while the Filter lists still block requests; the Run report lists `off` in `weakened`. A Recipe, and a Client acting for a model, never set `off` unless the layers below already give it: `setting_locked`; set it in the program's own code, in configuration or in an Operator policy.",
@@ -55010,6 +58850,25 @@
                 },
                 "type": "object"
               },
+              "saved_identity": {
+                "additionalProperties": false,
+                "properties": {
+                  "max_unused_age": {
+                    "anyOf": [
+                      {
+                        "description": "A duration in milliseconds.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "How long an unused Saved identity stays in the install's store before it expires and is deleted, in milliseconds: 30 days (2592000000 ms) by default; `null` disables expiry. Each expiry deletion is recorded in the Audit log. Set in user configuration or an Operator policy only."
+                  }
+                },
+                "type": "object"
+              },
               "schedule": {
                 "additionalProperties": false,
                 "properties": {
@@ -55496,6 +59355,40 @@
               "session": {
                 "additionalProperties": false,
                 "properties": {
+                  "http_credentials": {
+                    "description": "HTTP Basic and Digest authentication credentials for a Session, each `{ username, password, domains }` with `password` a Secret reference and `domains` required: answers a site's 401 challenge only from a listed registrable domain (or `*`), never on a browser other code may read or a host reached through `tls.accept_invalid_certs`. Set only by the program's own code, configuration or an Operator policy — never by a Recipe or a Client acting for a model.",
+                    "items": {
+                      "additionalProperties": false,
+                      "description": "One entry of `session.http_credentials` (ADR 0092).",
+                      "properties": {
+                        "domains": {
+                          "arrived_in": "0.1",
+                          "description": "The registrable domains (or `*`) allowed to receive these credentials\non an HTTP 401 challenge; required and non-empty.",
+                          "items": {
+                            "type": "string"
+                          },
+                          "type": "array"
+                        },
+                        "password": {
+                          "arrived_in": "0.1",
+                          "description": "The HTTP authentication password, as a Secret reference (`env:`,\n`keychain:`, `op://`, `caller:`), never a raw value.",
+                          "type": "string"
+                        },
+                        "username": {
+                          "arrived_in": "0.1",
+                          "description": "The HTTP authentication username.",
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "username",
+                        "password",
+                        "domains"
+                      ],
+                      "type": "object"
+                    },
+                    "type": "array"
+                  },
                   "page_check": {
                     "anyOf": [
                       {
@@ -55791,6 +59684,60 @@
                     },
                     "type": "object"
                   },
+                  "recovery": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "agent": {
+                        "description": "Whether the lost-login recovery ladder may run the built-in Agent login step (`true` by default). Set `false` to skip the Agent step so `logged_out` names why immediately.",
+                        "type": "boolean"
+                      },
+                      "human_pause": {
+                        "description": "Whether Session recovery, a Challenge ladder or a two-factor `code_source` with no arriving code may raise a Human pause to wait for a person (`true` by default). Set `false` for unattended programs so missing codes fail with `secret_unavailable` and unresolved logins or Challenges fail fast without waiting up to `timeout.human_pause`.",
+                        "type": "boolean"
+                      },
+                      "refresh": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "description": "The `session.recovery.refresh` setting value: `{ url, method }`.",
+                            "properties": {
+                              "method": {
+                                "arrived_in": "0.1",
+                                "description": "The HTTP method to send (`GET` or `POST`).",
+                                "oneOf": [
+                                  {
+                                    "const": "GET",
+                                    "description": "HTTP `GET`.",
+                                    "type": "string"
+                                  },
+                                  {
+                                    "const": "POST",
+                                    "description": "HTTP `POST`.",
+                                    "type": "string"
+                                  }
+                                ]
+                              },
+                              "url": {
+                                "arrived_in": "0.1",
+                                "description": "The HTTP(S) URL to request on the Session to refresh its login.",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "url",
+                              "method"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "An optional `{ url, method }` (`GET` or `POST`) request the engine sends through `page.request` on the Session as the first step of the lost-login recovery ladder before reloading and re-judging the page. `null` by default."
+                      }
+                    },
+                    "type": "object"
+                  },
                   "source": {
                     "anyOf": [
                       {
@@ -56045,9 +59992,25 @@
                                 },
                                 "type": "array"
                               },
+                              "executable": {
+                                "arrived_in": "0.1",
+                                "description": "Optional explicit path to that installed browser's executable;\nwhen omitted, discovers the browser on standard OS install paths.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
                               "kind": {
                                 "const": "installed_browser",
                                 "type": "string"
+                              },
+                              "path": {
+                                "arrived_in": "0.1",
+                                "description": "Optional non-default user data directory for the installed browser;\nwhen omitted, resolves the OS default user data directory.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
                               }
                             },
                             "required": [
@@ -56108,6 +60071,14 @@
                               "kind": {
                                 "const": "running_browser",
                                 "type": "string"
+                              },
+                              "path": {
+                                "arrived_in": "0.1",
+                                "description": "Optional user data directory holding `DevToolsActivePort`; when\nomitted, resolves the OS default user data directory for `browser`.",
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
                               }
                             },
                             "required": [
@@ -57190,9 +61161,17 @@
                     "type": "integer"
                   },
                   "human_pause": {
-                    "description": "How long a Human pause may wait for a person before it fails with `deadline_exceeded`: 24 h; in a scheduled run, ADR 0036's pause timeout governs too, and the first to expire acts.",
-                    "minimum": 0,
-                    "type": "integer"
+                    "anyOf": [
+                      {
+                        "description": "A duration in milliseconds.",
+                        "minimum": 0,
+                        "type": "integer"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "How long a Human pause may wait for a person before it fails with `deadline_exceeded`: 24 h, `null` for no limit; in a scheduled run, ADR 0036's pause timeout governs too, and the first to expire acts."
                   },
                   "launch": {
                     "description": "How long a browser the engine launches, or a Borrowed one it connects to, may leave each command of its bring-up unanswered, its identity read's page load included, before the call that needs it fails with `deadline_exceeded`: 30 s, Playwright's default.",
@@ -57344,6 +61323,13 @@
                       "type": "string"
                     },
                     "type": "array"
+                  },
+                  "on_wall": {
+                    "description": "What a Wall on a domain outside `wall.domains` does: `report` (the default) leaves the page as served; `ask` raises a Human pause for a person's answer (never on a domain in `wall.denied_domains`, where it acts as `report`).",
+                    "enum": [
+                      "report",
+                      "ask"
+                    ]
                   },
                   "refetch_domains": {
                     "description": "The domains on which reading past a Wall may fetch a page again. A Recipe or a run only narrows it; it is widened only in configuration, never by an answer.",

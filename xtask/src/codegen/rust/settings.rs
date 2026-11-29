@@ -35,6 +35,7 @@ use goodfetch_protocol::foxhound::fetch::SAMPLE_REFRESH_SHAPE;
 use goodfetch_protocol::foxhound::frontier::PATH_BUDGET_SHAPE;
 use goodfetch_protocol::foxhound::sink::SINK_SHAPE;
 use goodfetch_protocol::page::EXTRACTOR_NAME_SHAPE;
+use goodfetch_protocol::page::browser_host::BROWSER_HOST_SHAPE;
 use goodfetch_protocol::page::emulation::{
     DEVICE_SCALE_FACTOR_SHAPE, GEOLOCATION_SHAPE, NETWORK_THROTTLE_SHAPE, VIEWPORT_SHAPE,
 };
@@ -42,8 +43,11 @@ use goodfetch_protocol::plugin::hook::HOOK_ENTRY_SHAPE;
 use goodfetch_protocol::plugin::settings::PLUGIN_ENTRY_SHAPE;
 use goodfetch_protocol::run::durability::BATCH_THRESHOLD_SHAPE;
 use goodfetch_protocol::schedule::{SCHEDULE_CATCH_UP_SHAPE, SCHEDULE_PAUSE_TIMEOUT_SHAPE};
+use goodfetch_protocol::secrets::code_sources::CODE_SOURCE_SHAPE;
 use goodfetch_protocol::secrets::placeholders::BOUND_PLACEHOLDER_SHAPE;
+use goodfetch_protocol::settings::http_credentials::HTTP_CREDENTIALS_SHAPE;
 use goodfetch_protocol::settings::page_check::PAGE_CHECK_SHAPE;
+use goodfetch_protocol::settings::recovery::SESSION_RECOVERY_REFRESH_SHAPE;
 use goodfetch_protocol::settings::session_source::SESSION_SOURCE_SHAPE;
 use goodfetch_protocol::tls::CLIENT_CERTIFICATE_SHAPE;
 use serde_json::Value;
@@ -59,7 +63,11 @@ use super::{HEADER, Setter, comment};
 /// `ValueKind::Shape`), by the shape: rustc checks the path when the crate
 /// builds, and the shape's own `check` reads that type. A new shape a key
 /// takes fails the generation until it is listed here.
-const SHAPES: [(&ValueShape, &str); 23] = [
+const SHAPES: [(&ValueShape, &str); 27] = [
+    (
+        &BROWSER_HOST_SHAPE,
+        "::goodfetch_protocol::page::browser_host::BrowserHostSetting",
+    ),
     (
         &EXTRACTOR_NAME_SHAPE,
         "::goodfetch_protocol::page::ExtractorName",
@@ -117,6 +125,10 @@ const SHAPES: [(&ValueShape, &str); 23] = [
         "::goodfetch_protocol::settings::page_check::PageCheck",
     ),
     (
+        &SESSION_RECOVERY_REFRESH_SHAPE,
+        "::goodfetch_protocol::settings::recovery::SessionRecoveryRefresh",
+    ),
+    (
         &SESSION_SOURCE_SHAPE,
         "::goodfetch_protocol::settings::session_source::SessionSource",
     ),
@@ -135,6 +147,14 @@ const SHAPES: [(&ValueShape, &str); 23] = [
     (
         &BOUND_PLACEHOLDER_SHAPE,
         "::goodfetch_protocol::secrets::placeholders::BoundPlaceholder",
+    ),
+    (
+        &CODE_SOURCE_SHAPE,
+        "::goodfetch_protocol::secrets::code_sources::CodeSource",
+    ),
+    (
+        &HTTP_CREDENTIALS_SHAPE,
+        "Vec<::goodfetch_protocol::settings::http_credentials::HttpCredential>",
     ),
     (
         &PLUGIN_ENTRY_SHAPE,

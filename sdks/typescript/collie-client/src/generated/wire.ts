@@ -362,7 +362,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "EventsSubscribeParams": { fields: { "after": ["after", { type: "LastRead" }], "run_id": "runId", "system_info": "systemInfo" } },
     "EveryTrigger": { fields: { "anchor": ["anchor", "time"] } },
     "ExplainedSetting": { fields: { "fixed_for_run": "fixedForRun", "locked_by": "lockedBy", "user_settable": "userSettable", "yields_to": "yieldsTo" } },
-    "ExportedAuditEntry": { fields: { "run_id": "runId", "time": ["time", "time"] } },
+    "ExportedAuditEntry": { fields: { "group_member": "groupMember", "run_id": "runId", "time": ["time", "time"] } },
     "ExtractHandlerFailedDetails": { fields: { "exception_message": "exceptionMessage", "exception_stack": "exceptionStack", "exception_type": "exceptionType" } },
     "FieldTransform": { fields: { "time_zone": "timeZone" } },
     "FileWriteFailedDetails": { fields: { "os_code": "osCode" } },

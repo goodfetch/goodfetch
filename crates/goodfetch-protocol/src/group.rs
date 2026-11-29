@@ -31,6 +31,7 @@
 //! Size: one contract module collecting the Daemon group peer protocol,
 //! membership operations, and group error/constant declarations from ADR 0055.
 
+mod audit;
 mod control_state;
 mod limits;
 mod routing;
@@ -38,6 +39,7 @@ mod routing;
 use std::fmt;
 use std::time::SystemTime;
 
+pub use audit::{GROUP_AUDIT_APPEND, PeerAuditAppendParams, PeerAuditAppendResult, PeerAuditEntry};
 pub use control_state::{
     CONTROL_STATE_PUSH, CONTROL_STATE_SYNC, ControlStateMode, ControlStateSnapshot,
     PeerControlStatePushParams, PeerControlStatePushResult, PeerControlStateSyncParams,

@@ -8420,6 +8420,11 @@ class ExportedAuditEntry(BaseModel):
     What its kind records, such as a Secret reference and the domain it
     was sent to, never a secret's value.
     """
+    group_member: str | None = None
+    """
+    The Group member whose event this entry records, in a Daemon group
+    (ADR 0055); none on a single machine.
+    """
     hash: str
     """
     `SHA-256(previous hash ‖ RFC 8785 canonical JSON of the entry)`, in

@@ -1228,7 +1228,8 @@ impl EngineContext {
     /// whether this engine belongs to a Daemon group (ADR 0055).
     pub(crate) fn set_group_member(&self, member: Option<String>) {
         let has_member = member.is_some();
-        self.settings.set_group_member(member);
+        self.settings.set_group_member(member.clone());
+        self.audit.set_group_member(member);
         self.held.in_group.store(
             has_member || self.held.group_peer.lock().is_some(),
             Ordering::Release,

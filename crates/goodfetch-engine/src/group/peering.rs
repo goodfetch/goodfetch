@@ -26,17 +26,18 @@ use data_encoding::BASE64;
 use goodfetch_protocol::audit::{Listener, RefusalReason};
 use goodfetch_protocol::catalog::{Product, ProtocolVersion};
 use goodfetch_protocol::group::{
-    CONTROL_STATE_PUSH, CONTROL_STATE_SYNC, GROUP_ERASURE, GROUP_EVENTS_SUBSCRIBE,
-    GROUP_HEADROOM_REPORT, GROUP_LEDGER, GROUP_LIVE_VIEW_MINT, GROUP_LIVE_VIEW_RELAY,
-    GROUP_MEMBER_EXISTS, GROUP_MEMBERS_ELIGIBLE, GROUP_PEER_EXTENSION, GROUP_RPC_FORWARD,
-    GROUP_RUN_HANDOFF, GROUP_RUN_INDEX_LIST_ASSIGNED, GROUP_RUN_INDEX_LOOKUP, GROUP_RUN_PLACE,
-    GROUP_TOKEN_CHECK, HELLO, JOIN, JOIN_TOKEN_REFUSED, LEAVE, LeadEpoch, PEER_PROTOCOL_VERSION,
-    PeerControlStatePushParams, PeerControlStateSyncParams, PeerErasureParams,
-    PeerEventsSubscribeParams, PeerExtensionParams, PeerHeadroomReportParams, PeerJoinParams,
-    PeerJoinResult, PeerLeaveParams, PeerLedgerParams, PeerLiveViewMintParams,
-    PeerLiveViewRelayParams, PeerMembersEligibleParams, PeerRenewParams, PeerRpcForwardParams,
-    PeerRunHandoffParams, PeerRunIndexListAssignedParams, PeerRunIndexLookupParams,
-    PeerRunIndexReportParams, PeerRunPlaceParams, PeerTokenCheckParams, RENEW, RUN_INDEX_REPORT,
+    CONTROL_STATE_PUSH, CONTROL_STATE_SYNC, GROUP_AUDIT_APPEND, GROUP_ERASURE,
+    GROUP_EVENTS_SUBSCRIBE, GROUP_HEADROOM_REPORT, GROUP_LEDGER, GROUP_LIVE_VIEW_MINT,
+    GROUP_LIVE_VIEW_RELAY, GROUP_MEMBER_EXISTS, GROUP_MEMBERS_ELIGIBLE, GROUP_PEER_EXTENSION,
+    GROUP_RPC_FORWARD, GROUP_RUN_HANDOFF, GROUP_RUN_INDEX_LIST_ASSIGNED, GROUP_RUN_INDEX_LOOKUP,
+    GROUP_RUN_PLACE, GROUP_TOKEN_CHECK, HELLO, JOIN, JOIN_TOKEN_REFUSED, LEAVE, LeadEpoch,
+    PEER_PROTOCOL_VERSION, PeerAuditAppendParams, PeerControlStatePushParams,
+    PeerControlStateSyncParams, PeerErasureParams, PeerEventsSubscribeParams, PeerExtensionParams,
+    PeerHeadroomReportParams, PeerJoinParams, PeerJoinResult, PeerLeaveParams, PeerLedgerParams,
+    PeerLiveViewMintParams, PeerLiveViewRelayParams, PeerMembersEligibleParams, PeerRenewParams,
+    PeerRpcForwardParams, PeerRunHandoffParams, PeerRunIndexListAssignedParams,
+    PeerRunIndexLookupParams, PeerRunIndexReportParams, PeerRunPlaceParams, PeerTokenCheckParams,
+    RENEW, RUN_INDEX_REPORT,
 };
 use goodfetch_protocol::jsonrpc::{ProtocolFailure, RequestId};
 use goodfetch_protocol::tls::{CertificateFailure, KnownCertificateFailure};
@@ -56,6 +57,7 @@ use super::{
     Answer, GroupAuthority, GroupMemberName, GroupMemberPublicKey, LeadEpochs, PeerLink,
     PeerTlsError, accepting, failure_line, opening_refusal, result_line, stale,
 };
+use crate::audit::AuditLog;
 use crate::call_error::CallError;
 use crate::clock::Clock;
 use crate::composition::PeerExtensionHandler;
@@ -95,6 +97,7 @@ const ACCEPT_PAUSE: Duration = Duration::from_secs(1);
 pub(super) struct PeerServices {
     /// Engine services (settings, Run index, endpoint refusals, ledger, cache).
     pub(super) engine: Option<EngineContext>,
+    pub(super) audit: Option<AuditLog>,
     pub(super) settings: Option<Settings>,
     pub(super) run_index: Option<RunIndex>,
     pub(super) refusals: Option<Refusals>,
@@ -123,6 +126,7 @@ impl Default for PeerServices {
     fn default() -> Self {
         Self {
             engine: None,
+            audit: None,
             settings: None,
             run_index: None,
             refusals: None,
@@ -148,6 +152,7 @@ impl Default for PeerServices {
 fn peer_services_from_engine(engine: &EngineContext) -> PeerServices {
     PeerServices {
         engine: Some(engine.clone()),
+        audit: Some(engine.audit().clone()),
         settings: Some(engine.settings().clone()),
         run_index: Some(engine.run_index().clone()),
         refusals: Some(engine.refusals().clone()),
@@ -351,6 +356,10 @@ pub(super) async fn start(
         group.spawn(run_index::feed_run_index(
             Arc::clone(&peering),
             group.part("run index feed"),
+        ));
+        group.spawn(audit::feed_audit_log(
+            Arc::clone(&peering),
+            group.part("audit log feed"),
         ));
         group.spawn(control_state::sync_control_state(
             Arc::clone(&peering),
@@ -1172,6 +1181,7 @@ impl Peering {
             Opening::RunIndexReport(request) => {
                 Some(self.run_index_report(presented, request).await)
             }
+            Opening::AuditAppend(request) => Some(self.audit_append(presented, *request).await),
             Opening::ControlStatePush(request) => {
                 Some(self.control_state_push(presented, request).await)
             }
@@ -1444,6 +1454,8 @@ enum Opening {
     Leave(Asked<PeerLeaveParams>),
     /// A `group.run_index.report`, likewise.
     RunIndexReport(Asked<PeerRunIndexReportParams>),
+    /// A `group.audit.append`, likewise.
+    AuditAppend(Box<Asked<PeerAuditAppendParams>>),
     /// A `group.control_state.push`, likewise.
     ControlStatePush(Asked<PeerControlStatePushParams>),
     /// A `group.control_state.sync`, likewise.
@@ -1504,6 +1516,10 @@ fn opening(identity: &Identity, first: Frame) -> Opening {
             (params.product, params.protocol_version)
         })
         .map(Opening::RunIndexReport),
+        GROUP_AUDIT_APPEND => asked(identity, id, call, |params: &PeerAuditAppendParams| {
+            (params.product, params.protocol_version)
+        })
+        .map(|req| Opening::AuditAppend(Box::new(req))),
         CONTROL_STATE_PUSH => asked(identity, id, call, |params: &PeerControlStatePushParams| {
             (params.product, params.protocol_version)
         })
@@ -1685,6 +1701,7 @@ fn lead_refusal(refusal: LeadRefusal) -> CallError {
     }
 }
 
+mod audit;
 mod confirmation;
 mod control_state;
 mod erasure;

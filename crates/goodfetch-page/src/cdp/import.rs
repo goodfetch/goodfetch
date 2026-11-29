@@ -156,7 +156,7 @@ pub(crate) fn profile_browser_major(
         BrowserName::Chrome | BrowserName::Edge | BrowserName::Brave
     ) && !matches!(launcher, Launcher::Scripted(_))
     {
-        let exe = resolve_installed_executable(browser).ok()?;
+        let exe = launch::resolve_installed_executable(browser).ok()?;
         return read_executable_major_version(&exe);
     }
     match browser_source(
@@ -177,17 +177,6 @@ pub(crate) fn profile_browser_major(
             read_executable_major_version(&exe)
         }
     }
-}
-
-/// Resolves the first existing installed browser executable for `browser`, or
-/// returns `browser_not_installed` (ADR 0056). Runs on a blocking thread.
-pub(crate) fn resolve_installed_executable(browser: BrowserName) -> Result<PathBuf, CallError> {
-    let candidates = candidate_executables(browser);
-    candidates
-        .iter()
-        .find(|p| p.is_file())
-        .cloned()
-        .ok_or_else(|| missing_browser_error(browser, &candidates))
 }
 
 /// Reads the major version number of a Chromium-family executable by invoking
@@ -308,7 +297,7 @@ pub(crate) async fn read_chromium_browser(
                 (connection, Some(process))
             }
             (Launcher::Executable, None) => {
-                return Err(missing_browser_error(request.browser, &[]));
+                return Err(launch::missing_browser_error(request.browser, &[]));
             }
         };
 
@@ -388,17 +377,17 @@ async fn prepare_source(
             let executable = match explicit_exe {
                 Some(path) => {
                     if !path.is_file() {
-                        return Err(missing_browser_error(browser, &[path]));
+                        return Err(launch::missing_browser_error(browser, &[path]));
                     }
                     Some(path)
                 }
                 None if is_scripted => None,
                 None => {
-                    let candidates = candidate_executables(browser);
+                    let candidates = launch::candidate_executables(browser);
                     let found = candidates.iter().find(|path| path.is_file()).cloned();
                     match found {
                         Some(path) => Some(path),
-                        None => return Err(missing_browser_error(browser, &candidates)),
+                        None => return Err(launch::missing_browser_error(browser, &candidates)),
                     }
                 }
             };
@@ -1030,92 +1019,6 @@ async fn resolve_remote_object(
         return Value::String(description.clone());
     }
     Value::Null
-}
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "reads LOCALAPPDATA/PROGRAMFILES purely for OS install discovery inside blocking prepare_source"
-)]
-fn candidate_executables(browser: BrowserName) -> Vec<PathBuf> {
-    if cfg!(target_os = "macos") {
-        let paths: &[&str] = match browser {
-            BrowserName::Chrome => &[
-                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-                "/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta",
-            ],
-            BrowserName::Edge => {
-                &["/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"]
-            }
-            BrowserName::Brave => &["/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"],
-            BrowserName::Chromium => &["/Applications/Chromium.app/Contents/MacOS/Chromium"],
-            BrowserName::Firefox | BrowserName::Safari => &[],
-        };
-        paths.iter().map(PathBuf::from).collect()
-    } else if cfg!(windows) {
-        let mut bases = Vec::new();
-        for var in ["LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"] {
-            if let Ok(val) = std::env::var(var) {
-                bases.push(PathBuf::from(val));
-            }
-        }
-        let rel = match browser {
-            BrowserName::Chrome => "Google/Chrome/Application/chrome.exe",
-            BrowserName::Edge => "Microsoft/Edge/Application/msedge.exe",
-            BrowserName::Brave => "BraveSoftware/Brave-Browser/Application/brave.exe",
-            BrowserName::Chromium => "Chromium/Application/chrome.exe",
-            BrowserName::Firefox | BrowserName::Safari => return Vec::new(),
-        };
-        bases.into_iter().map(|b| b.join(rel)).collect()
-    } else {
-        let paths: &[&str] = match browser {
-            BrowserName::Chrome => &[
-                "/opt/google/chrome/chrome",
-                "/usr/bin/google-chrome",
-                "/usr/bin/google-chrome-stable",
-            ],
-            BrowserName::Edge => &[
-                "/opt/microsoft/msedge/msedge",
-                "/usr/bin/microsoft-edge",
-                "/usr/bin/microsoft-edge-stable",
-            ],
-            BrowserName::Brave => &[
-                "/opt/brave.com/brave/brave",
-                "/usr/bin/brave-browser",
-                "/usr/bin/brave",
-            ],
-            BrowserName::Chromium => &[
-                "/usr/bin/chromium",
-                "/usr/bin/chromium-browser",
-                "/usr/lib/chromium/chromium",
-            ],
-            BrowserName::Firefox | BrowserName::Safari => &[],
-        };
-        paths.iter().map(PathBuf::from).collect()
-    }
-}
-
-fn missing_browser_error(browser: BrowserName, candidates: &[PathBuf]) -> CallError {
-    let label = browser_family_label(browser);
-    let looked = candidates
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    CallError::new(
-        &BROWSER_NOT_INSTALLED,
-        format!("No installed `{label}` browser found ({looked})."),
-        &BrowserNotInstalledDetails {
-            missing: MissingBrowser::Path {
-                path: candidates
-                    .first()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_default(),
-            },
-            fix: format!(
-                "Install `{label}` or specify its executable path in `session.source.executable`."
-            ),
-        },
-    )
 }
 
 #[cfg(test)]

@@ -313,7 +313,7 @@ impl Carried {
     }
 
     /// Drops only the specific cookies and `localStorage` entries recorded in
-    /// `items`, leaving login cookies, other storage keys, IndexedDB, and OPFS
+    /// `items`, leaving login cookies, other storage keys, `IndexedDB`, and OPFS
     /// intact (ADR 0048; ticket #2380).
     pub(crate) fn drop_consent_items(&mut self, items: &ConsentAcceptedItems) {
         if items.is_empty() {

@@ -432,15 +432,12 @@ impl Sessions {
         self.follow_popups(session, &open, &opened.driver).await;
         self.watch(opened, Arc::clone(&open), browser);
         if open.page_listeners.any() {
+            let opened = PageOpened {
+                page_id: page.clone(),
+                session_id: session.clone(),
+            };
             stream
-                .publish(
-                    &SESSION_PAGE,
-                    Some(&session.0),
-                    &PageOpened {
-                        page_id: page.clone(),
-                        session_id: session.clone(),
-                    },
-                )
+                .publish(&SESSION_PAGE, Some(&session.0), &opened)
                 .await;
         }
         Ok(page)

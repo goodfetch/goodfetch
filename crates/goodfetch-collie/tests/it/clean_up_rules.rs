@@ -1419,10 +1419,34 @@ fn consent_wall_ask_audit_and_saved_identity_drops_only_consent_items() {
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
     let cache = browser_cache(&env).unwrap();
 
-    // 1) `consent.domains = ["consent.test"]` records `consent_wall_accepted` in Audit log.
+    verify_approved_consent_domain_audit(&env, &proving_ground, &cache);
+
+    let ask_env = TestEnv::new();
+    let ask_cache = browser_cache(&ask_env).unwrap();
+    let mut engine = Attached::start_with(&ask_env, COLLIE, BROWSER_DEADLINE, |command| {
+        command.env(goodfetch_test_support::BROWSERS_PATH_VARIABLE, &ask_cache);
+    });
+    let mut cli_hello = hello(Product::Collie);
+    cli_hello["params"]["surface"] = json!("cli");
+    engine.send(&cli_hello);
+    let _ = engine.next();
+
+    let notice_url = proving_ground.url("consent.test", "/gpc");
+    let wall_url = proving_ground.url("consent.test", "/wall");
+    accept_consent_wall_ask_and_save_identity(&mut engine, &proving_ground, &notice_url, &wall_url);
+    verify_saved_identity_drops_only_consent(&mut engine, &proving_ground, &notice_url);
+    let _ = engine.finish();
+}
+
+#[cfg(unix)]
+fn verify_approved_consent_domain_audit(
+    env: &TestEnv,
+    proving_ground: &ProvingGround,
+    cache: &std::path::Path,
+) {
     env.user_configuration("[settings.consent]\ndomains = [\"consent.test\"]\n");
-    let mut engine = engine_with_browser(&env, &cache);
-    let mut approved_settings = settings(Some(&proving_ground), json!({}));
+    let mut engine = engine_with_browser(env, cache);
+    let mut approved_settings = settings(Some(proving_ground), json!({}));
     approved_settings["network"]["resolve"]["consent.test"] =
         approved_settings["network"]["resolve"]["clean-up.test"].clone();
     result(engine.ask(
@@ -1458,20 +1482,57 @@ fn consent_wall_ask_audit_and_saved_identity_drops_only_consent_items() {
             })),
         "expected consent_wall_accepted Audit entry for approved domain: {audit}"
     );
+}
 
-    // 2) `consent.on_wall: ask` (without `consent.domains`): raises Human pause,
-    // records `consent_wall_accepted` Audit entry on Done, and `session.save_identity`
-    // drops ONLY consent-set cookie/localStorage while preserving pre-existing login state.
-    let ask_env = TestEnv::new();
-    let ask_cache = browser_cache(&ask_env).unwrap();
-    let mut engine = Attached::start_with(&ask_env, COLLIE, BROWSER_DEADLINE, |command| {
-        command.env(goodfetch_test_support::BROWSERS_PATH_VARIABLE, &ask_cache);
-    });
-    let mut cli_hello = hello(Product::Collie);
-    cli_hello["params"]["surface"] = json!("cli");
-    engine.send(&cli_hello);
-    let _ = engine.next();
-    let mut ask_settings = settings(Some(&proving_ground), json!({}));
+#[cfg(unix)]
+fn wait_for_consent_ask_pause(engine: &mut Attached, page_id: &str) {
+    let mut after: Option<Value> = None;
+    let mut pause_reason = None;
+    for req_id in 100..132 {
+        let params = match &after {
+            Some(pos) => json!({ "run_id": "consent-ask-save", "after": pos }),
+            None => json!({ "run_id": "consent-ask-save" }),
+        };
+        engine.send(&json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "run.progress",
+            "params": params,
+        }));
+        let reply = loop {
+            let msg = engine.next().unwrap();
+            assert!(
+                msg["id"] != 16,
+                "page.goto /wall ended before consent.on_wall: ask pause: {msg}"
+            );
+            if msg["id"] == req_id {
+                break msg;
+            }
+        };
+        if let Some(pauses) = reply["result"]["pauses"].as_array()
+            && let Some(found) = pauses.iter().find(|p| p["page"] == json!(page_id))
+        {
+            pause_reason = found["reason"].as_str().map(ToOwned::to_owned);
+            break;
+        }
+        after = reply["result"].get("position").cloned();
+    }
+    assert!(
+        pause_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("consent.test")),
+        "expected consent.on_wall: ask pause naming consent.test: {pause_reason:?}"
+    );
+}
+
+#[cfg(unix)]
+fn accept_consent_wall_ask_and_save_identity(
+    engine: &mut Attached,
+    proving_ground: &ProvingGround,
+    notice_url: &str,
+    wall_url: &str,
+) {
+    let mut ask_settings = settings(Some(proving_ground), json!({}));
     ask_settings["network"]["resolve"]["consent.test"] =
         ask_settings["network"]["resolve"]["clean-up.test"].clone();
     ask_settings.insert("consent".to_owned(), json!({ "on_wall": "ask" }));
@@ -1493,119 +1554,47 @@ fn consent_wall_ask_audit_and_saved_identity_drops_only_consent_items() {
         &json!({ "session_id": session_id }),
     ));
 
-    // Seed pre-existing login cookie + localStorage on `consent.test`.
-    let notice_url = proving_ground.url("consent.test", "/gpc");
     result(engine.ask(
         13,
         "page.goto",
         &json!({ "page_id": helper_page.page_id, "url": notice_url }),
     ));
-    result(engine.ask(
-        14,
-        "session.add_cookies",
-        &json!({
-            "session_id": session_id,
-            "cookies": [{
-                "name": "session_login",
-                "value": "keep_login_cookie",
-                "url": notice_url,
-            }]
-        }),
-    ));
-    result(engine.ask(
-        15,
-        "page.evaluate",
-        &json!({
-            "page_id": helper_page.page_id,
-            "function": "() => { localStorage.setItem('auth_token', 'keep_login_storage'); return true; }",
-        }),
-    ));
+    result(engine.ask(14, "session.add_cookies", &json!({
+        "session_id": session_id,
+        "cookies": [{ "name": "session_login", "value": "keep_login_cookie", "url": notice_url }]
+    })));
+    result(engine.ask(15, "page.evaluate", &json!({
+        "page_id": helper_page.page_id,
+        "function": "() => { localStorage.setItem('auth_token', 'keep_login_storage'); return true; }",
+    })));
 
-    // Navigate to `/wall` -> triggers `consent.on_wall: ask` Human pause.
-    let wall_url = proving_ground.url("consent.test", "/wall");
     engine.send(&json!({
         "jsonrpc": "2.0",
         "id": 16,
         "method": "page.goto",
         "params": { "page_id": page.page_id, "url": wall_url },
     }));
-    let mut after: Option<Value> = None;
-    let mut pause_reason = None;
-    for req_id in 100..132 {
-        let params = match &after {
-            Some(pos) => json!({ "run_id": "consent-ask-save", "after": pos }),
-            None => json!({ "run_id": "consent-ask-save" }),
-        };
-        engine.send(&json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": "run.progress",
-            "params": params,
-        }));
-        let reply = loop {
-            let msg = engine.next().unwrap();
-            if msg["id"] == 16 {
-                panic!("page.goto /wall ended before consent.on_wall: ask pause: {msg}");
-            }
-            if msg["id"] == req_id {
-                break msg;
-            }
-        };
-        if let Some(pauses) = reply["result"]["pauses"].as_array()
-            && let Some(found) = pauses.iter().find(|p| p["page"] == json!(page.page_id))
-        {
-            pause_reason = found["reason"].as_str().map(ToOwned::to_owned);
-            break;
-        }
-        after = reply["result"].get("position").cloned();
-    }
-    assert!(
-        pause_reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("consent.test")),
-        "expected consent.on_wall: ask pause naming consent.test: {pause_reason:?}"
-    );
+    wait_for_consent_ask_pause(engine, &page.page_id.0);
 
-    // Simulate person accepting consent while paused: sets consent cookie +
-    // origin localStorage (via the unpaused sibling page in the same Session).
-    engine.send(&json!({
-        "jsonrpc": "2.0",
-        "id": 200,
-        "method": "session.add_cookies",
-        "params": {
+    send_while_goto_pending(
+        engine,
+        200,
+        "session.add_cookies",
+        &json!({
             "session_id": session_id,
-            "cookies": [{
-                "name": "consent_choice",
-                "value": "accepted_all",
-                "url": wall_url,
-            }]
-        },
-    }));
-    loop {
-        let msg = engine.next().unwrap();
-        if msg["id"] == 200 {
-            assert!(msg["error"].is_null(), "add consent cookie failed: {msg}");
-            break;
-        }
-    }
-    engine.send(&json!({
-        "jsonrpc": "2.0",
-        "id": 201,
-        "method": "page.evaluate",
-        "params": {
+            "cookies": [{ "name": "consent_choice", "value": "accepted_all", "url": wall_url }]
+        }),
+    );
+    send_while_goto_pending(
+        engine,
+        201,
+        "page.evaluate",
+        &json!({
             "page_id": helper_page.page_id,
             "function": "() => { localStorage.setItem('consent_pref', 'all'); return true; }",
-        },
-    }));
-    loop {
-        let msg = engine.next().unwrap();
-        if msg["id"] == 201 {
-            assert!(msg["error"].is_null(), "set consent storage failed: {msg}");
-            break;
-        }
-    }
+        }),
+    );
 
-    // Answer Done -> `page.goto` completes and records consent diff + Audit entry.
     engine.send(&json!({
         "jsonrpc": "2.0",
         "id": 202,
@@ -1638,17 +1627,38 @@ fn consent_wall_ask_audit_and_saved_identity_drops_only_consent_items() {
             })),
         "expected consent_wall_accepted Audit entry after ask pause: {ask_audit}"
     );
-
-    // Save identity under a Run whose `consent.domains` does NOT include `consent.test`.
     result(engine.ask(
         204,
         "session.save_identity",
         &json!({ "session_id": session_id, "name": "consent-filtered" }),
     ));
     result(engine.ask(205, "run.finish", &json!({ "run_id": "consent-ask-save" })));
+}
 
-    // Reopen a new Session from the saved identity and inspect cookies + localStorage.
-    let mut check_settings = settings(Some(&proving_ground), json!({}));
+#[cfg(unix)]
+fn send_while_goto_pending(engine: &mut Attached, id: u64, method: &str, params: &Value) {
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": method,
+        "params": params,
+    }));
+    loop {
+        let msg = engine.next().unwrap();
+        if msg["id"] == id {
+            assert!(msg["error"].is_null(), "{method} failed: {msg}");
+            break;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn verify_saved_identity_drops_only_consent(
+    engine: &mut Attached,
+    proving_ground: &ProvingGround,
+    notice_url: &str,
+) {
+    let mut check_settings = settings(Some(proving_ground), json!({}));
     check_settings["network"]["resolve"]["consent.test"] =
         check_settings["network"]["resolve"]["clean-up.test"].clone();
     result(engine.ask(
@@ -1693,7 +1703,6 @@ fn consent_wall_ask_audit_and_saved_identity_drops_only_consent_items() {
         "run.finish",
         &json!({ "run_id": "consent-ask-verify" }),
     ));
-    let _ = engine.finish();
 
     let cookie_names: Vec<&str> = cookies["cookies"]
         .as_array()

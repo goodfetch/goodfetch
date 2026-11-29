@@ -202,8 +202,8 @@ pub(crate) struct WallContext<'a> {
 }
 
 /// Applies the Wall allowance after `recovery`'s composed read detects a Wall.
-pub(crate) async fn handle_detected_wall<'a, F, Fut>(
-    ctx: &WallContext<'a>,
+pub(crate) async fn handle_detected_wall<F, Fut>(
+    ctx: &WallContext<'_>,
     response: &PageResponse,
     observation: &WallObservation,
     eligibility: RefetchEligibility,
@@ -399,32 +399,10 @@ async fn attempt_refetch<F, Fut>(
                 .await;
                 return;
             }
-            trace::provenance(
-                &ctx.run.trace,
-                json!({
-                    "action": "refetched_without_site_data",
-                    "page_id": ctx.page_id,
-                    "session_id": ctx.session,
-                    "url": response.url,
-                    "domain": domain,
-                    "wall": WallMarker { kind, vendor: None },
-                }),
-            )
-            .await;
+            record_refetched_provenance(ctx, &response.url, domain, kind).await;
         }
         Ok(None) => {
-            trace::provenance(
-                &ctx.run.trace,
-                json!({
-                    "action": "refetched_without_site_data",
-                    "page_id": ctx.page_id,
-                    "session_id": ctx.session,
-                    "url": response.url,
-                    "domain": domain,
-                    "wall": WallMarker { kind, vendor: None },
-                }),
-            )
-            .await;
+            record_refetched_provenance(ctx, &response.url, domain, kind).await;
         }
         Err(_) => {
             ctx.owner.interception().discard_cached_navigation();
@@ -439,6 +417,26 @@ async fn attempt_refetch<F, Fut>(
             .await;
         }
     }
+}
+
+async fn record_refetched_provenance(
+    ctx: &WallContext<'_>,
+    url: &str,
+    domain: &str,
+    kind: WallKind,
+) {
+    trace::provenance(
+        &ctx.run.trace,
+        json!({
+            "action": "refetched_without_site_data",
+            "page_id": ctx.page_id,
+            "session_id": ctx.session,
+            "url": url,
+            "domain": domain,
+            "wall": WallMarker { kind, vendor: None },
+        }),
+    )
+    .await;
 }
 
 /// Classifies a reloaded Wall-refetch document for a Block or Challenge cause

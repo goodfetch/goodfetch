@@ -277,6 +277,7 @@ pub fn contribution_with(
     let dialogs = Dialogs::default();
     let approvals = Approvals::default();
     let remote = Arc::new(RemoteSessions::default());
+    let identity_pins = pins.clone();
     let pages = Pages {
         sessions: Sessions::new(
             (pins, launcher),
@@ -331,7 +332,7 @@ pub fn contribution_with(
     let contribution = identity::with_identity_handlers(
         contribution,
         pages.sessions.launcher().clone(),
-        pages.sessions.pins().to_vec(),
+        identity_pins,
         pages.approvals.clone(),
     );
     let contribution = scroll_collect::with_scroll_collect_handler(contribution, &pages);
@@ -1692,8 +1693,7 @@ impl Pages {
     #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %page_id.0, operation = destination.operation(), run_id = tracing::field::Empty, url.origin = tracing::field::Empty))]
     #[expect(
         clippy::option_option,
-        clippy::too_many_lines,
-        reason = "the param's three states as the protocol carries them (ADR 0080), and navigation coordinates egress, scriptlets, CDP navigation, block/Page-check judgement, lost-login recovery, consent verdict, Provenance, and state persistence in one flow"
+        reason = "the param's three states as the protocol carries them (ADR 0080)"
     )]
     async fn navigate(
         &self,
@@ -2427,54 +2427,15 @@ impl Pages {
                     return Err(error);
                 }
             };
-            if let Some(before) = before
-                && let Some(after) = crate::consent::snapshot_consent_state(&page.driver).await
-            {
-                let diff = crate::cdp::carried::Carried::diff_consent_items(&before, &after);
-                page.accepted_consent.lock().await.record(&domain, diff);
-            }
-            let url = CdpPage::of(&page.driver)
-                .document_url(&crate::errors::Call::Document)
-                .await
-                .unwrap_or_else(|_| format!("https://{domain}/"));
-            trace::provenance(
-                &page.run.trace,
-                serde_json::json!({
-                    "action": "consent",
-                    "page_id": page_id,
-                    "url": url,
-                    "answer": "accepted_by_person",
-                    "domain": domain,
-                }),
+            record_consent_pause_accepted(
+                page_id,
+                page,
+                &domain,
+                before.as_ref(),
+                paused.person,
+                context,
             )
             .await;
-            let origin = goodfetch_engine::audit::Origin {
-                actor: paused
-                    .person
-                    .map_or(goodfetch_protocol::audit::Actor::Engine, |name| {
-                        goodfetch_protocol::audit::Actor::Person { name }
-                    }),
-                surface: context.map(CallContext::surface),
-                layer: Some(goodfetch_protocol::settings::SettingsLayer::Run),
-                run_id: Some(page.run.identity.id().clone()),
-            };
-            let _ = page
-                .run
-                .engine
-                .audit()
-                .record(
-                    &origin,
-                    &goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED,
-                    serde_json::json!({
-                        "domain": domain,
-                        "key": goodfetch_protocol::settings::CONSENT_ON_WALL.name,
-                        "layer": goodfetch_protocol::settings::SettingsLayer::Run,
-                        "by": "person",
-                        "url": url,
-                    }),
-                    page.run.identity.clock().timestamp(),
-                )
-                .await;
             return Ok(());
         }
         self.consent_wall(page_id)
@@ -2956,4 +2917,62 @@ async fn record_scriptlets_for_url(
             )
             .await;
     }
+}
+
+/// Records consent-set cookies/storage, Provenance, and `CONSENT_WALL_ACCEPTED`
+/// Audit log after a person finishes a `consent.on_wall: ask` Human pause.
+async fn record_consent_pause_accepted(
+    page_id: &PageId,
+    page: &OpenPage,
+    domain: &str,
+    before: Option<&crate::cdp::carried::Carried>,
+    person: Option<String>,
+    context: Option<&CallContext>,
+) {
+    if let Some(before) = before
+        && let Some(after) = crate::consent::snapshot_consent_state(&page.driver).await
+    {
+        let diff = crate::cdp::carried::Carried::diff_consent_items(before, &after);
+        page.accepted_consent.lock().await.record(domain, diff);
+    }
+    let url = CdpPage::of(&page.driver)
+        .document_url(&crate::errors::Call::Document)
+        .await
+        .unwrap_or_else(|_| format!("https://{domain}/"));
+    trace::provenance(
+        &page.run.trace,
+        serde_json::json!({
+            "action": "consent",
+            "page_id": page_id,
+            "url": url,
+            "answer": "accepted_by_person",
+            "domain": domain,
+        }),
+    )
+    .await;
+    let origin = goodfetch_engine::audit::Origin {
+        actor: person.map_or(goodfetch_protocol::audit::Actor::Engine, |name| {
+            goodfetch_protocol::audit::Actor::Person { name }
+        }),
+        surface: context.map(CallContext::surface),
+        layer: Some(goodfetch_protocol::settings::SettingsLayer::Run),
+        run_id: Some(page.run.identity.id().clone()),
+    };
+    let _ = page
+        .run
+        .engine
+        .audit()
+        .record(
+            &origin,
+            &goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED,
+            serde_json::json!({
+                "domain": domain,
+                "key": goodfetch_protocol::settings::CONSENT_ON_WALL.name,
+                "layer": goodfetch_protocol::settings::SettingsLayer::Run,
+                "by": "person",
+                "url": url,
+            }),
+            page.run.identity.clock().timestamp(),
+        )
+        .await;
 }

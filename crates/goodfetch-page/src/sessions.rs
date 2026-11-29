@@ -787,11 +787,6 @@ impl Sessions {
         &self.launcher
     }
 
-    /// The engine's pinned browser artifacts.
-    pub(crate) fn pins(&self) -> &[PinnedArtifact] {
-        &self.pins
-    }
-
     /// The request a Session's browser sends for a document, read from
     /// the build it would launch, pinned or installed, for `run`.
     pub(crate) async fn document_request(

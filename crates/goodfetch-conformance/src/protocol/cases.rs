@@ -1051,3 +1051,50 @@ fn goto(connection: &mut Connection, site: &Site, checks: &mut Checks) -> Result
     }
     finish_run(connection, run_id)
 }
+
+/// The per-major folder of the Goodfetch home `home` that holds the Run
+/// `run_id`'s folder.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the harness is synchronous and runs no async worker"
+)]
+pub(crate) fn major_of(home: &str, run_id: &str) -> Option<std::path::PathBuf> {
+    std::fs::read_dir(home)
+        .ok()?
+        .flatten()
+        .map(|major| major.path())
+        .find(|major| {
+            major
+                .join(goodfetch_protocol::home::RUNS)
+                .join(run_id)
+                .is_dir()
+        })
+}
+
+/// Writes `text` as user configuration in `major`, or removes it when
+/// `text` is none, answering what was there before.
+///
+/// # Errors
+///
+/// When the file cannot be read, written or removed.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the harness is synchronous and runs no async worker"
+)]
+pub(crate) fn configure(
+    major: &std::path::Path,
+    text: Option<&str>,
+) -> std::io::Result<Option<String>> {
+    let file = major.join(goodfetch_protocol::home::USER_CONFIGURATION_FILE);
+    let before = match std::fs::read_to_string(&file) {
+        Ok(before) => Some(before),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    match text {
+        Some(text) => std::fs::write(&file, text)?,
+        None if before.is_some() => std::fs::remove_file(&file)?,
+        None => {}
+    }
+    Ok(before)
+}

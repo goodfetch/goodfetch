@@ -800,12 +800,11 @@ async fn serve_carried(
     );
     let trace_mirror = access.trace_mirror();
     if let Some(mirror) = &trace_mirror {
-        mirror.attach(outgoing.clone()).await;
+        mirror.attach(outgoing.clone());
         connection
             .engine
             .known_certificates()
-            .attach_mirror(outgoing.clone())
-            .await;
+            .attach_mirror(outgoing.clone());
     }
     let mut session = Session {
         dispatch,
@@ -829,13 +828,12 @@ async fn serve_carried(
     };
     let ended = session.run(&mut reading).await;
     if let Some(mirror) = &trace_mirror {
-        mirror.detach().await;
+        mirror.detach();
         session
             .connection
             .engine
             .known_certificates()
-            .detach_mirror()
-            .await;
+            .detach_mirror();
     }
     let authenticated = session.connection.surface.get().is_some();
     logging.cancel();

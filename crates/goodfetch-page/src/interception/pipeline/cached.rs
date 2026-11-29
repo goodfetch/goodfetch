@@ -288,27 +288,10 @@ impl PageContext {
             }
             return Ok(false);
         };
-        let refetch_domain = self.state.wall_refetch_domain();
-        if let Some(domain) = refetch_domain
+        if let Some(domain) = self.state.wall_refetch_domain()
             && !replaying
         {
-            // ADR 0052:123: a Wall refetch never reads the Response cache so it
-            // never replays the copy that was withheld; if storable, tag it
-            // with `EntryScope::wall_refetch(&domain)`.
-            if caching.may_store(&asked.request, asked.kept_out) {
-                command.intercept_response = true;
-                lock(&self.storing).insert(
-                    held.paused.id().clone(),
-                    Storing {
-                        network_id: held.paused.network_id().cloned(),
-                        request: asked.request,
-                        kept_out: asked.kept_out,
-                        stale: None,
-                        navigation: held.navigation,
-                        scope: EntryScope::wall_refetch(&domain),
-                    },
-                );
-            }
+            self.queue_wall_refetch_store(held, command, asked, &domain);
             return Ok(false);
         }
         let stale = match caching.source(&asked.request, asked.kept_out).await {
@@ -607,6 +590,59 @@ impl PageContext {
         true
     }
 
+    /// Queues a Wall-refetch response for Response-cache storage tagged with
+    /// `EntryScope::wall_refetch(&domain)` without reading the cache (ADR 0052:123).
+    fn queue_wall_refetch_store(
+        &self,
+        held: &Held,
+        command: &mut ContinueRequest,
+        asked: Asked,
+        domain: &str,
+    ) {
+        if self
+            .state
+            .caching
+            .as_ref()
+            .is_some_and(|caching| caching.may_store(&asked.request, asked.kept_out))
+        {
+            command.intercept_response = true;
+            lock(&self.storing).insert(
+                held.paused.id().clone(),
+                Storing {
+                    network_id: held.paused.network_id().cloned(),
+                    request: asked.request,
+                    kept_out: asked.kept_out,
+                    stale: None,
+                    navigation: held.navigation,
+                    scope: EntryScope::wall_refetch(domain),
+                },
+            );
+        }
+    }
+
+    fn response_head_with_cookies(
+        &self,
+        paused: &PausedRequest,
+        network_id: Option<&NetworkId>,
+    ) -> ResponseHead {
+        let mut response_headers = paused.response_header_list();
+        if !response_headers
+            .iter()
+            .any(|(name, _)| name == "set-cookie")
+        {
+            for value in self
+                .state
+                .take_set_cookie(network_id.map(NetworkId::as_str))
+            {
+                response_headers.push(("set-cookie".to_owned(), value));
+            }
+        }
+        ResponseHead {
+            status: paused.status(),
+            headers: response_headers,
+        }
+    }
+
     /// Stores the response paused at `paused` for `storing`'s request,
     /// or answers it with the stored body a 304 revalidated: whether it
     /// answered it.
@@ -615,22 +651,7 @@ impl PageContext {
             return false;
         };
         let status = paused.status();
-        let mut response_headers = paused.response_header_list();
-        let has_set_cookie = response_headers
-            .iter()
-            .any(|(name, _)| name == "set-cookie");
-        if !has_set_cookie {
-            for value in self
-                .state
-                .take_set_cookie(storing.network_id.as_ref().map(NetworkId::as_str))
-            {
-                response_headers.push(("set-cookie".to_owned(), value));
-            }
-        }
-        let head = ResponseHead {
-            status,
-            headers: response_headers,
-        };
+        let head = self.response_head_with_cookies(paused, storing.network_id.as_ref());
         if status == 304
             && let Some(stale) = storing.stale
         {

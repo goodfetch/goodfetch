@@ -46,6 +46,7 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use goodfetch_engine::Dependencies;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::metrics::Metrics;
+use goodfetch_engine::sync::AsyncMutex as Mutex;
 use goodfetch_engine::transport::{
     self, ConnectionReader, ConnectionWriter, InMemoryDialer, Network,
 };
@@ -56,7 +57,6 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};

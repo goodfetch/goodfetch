@@ -356,12 +356,12 @@ impl KnownCertificates {
     /// Attaches a Browser host outgoing connection so first pins and changed
     /// keys are reported back to the driving engine before the RPC reply
     /// (ADR 0042; ticket #754).
-    pub(crate) async fn attach_mirror(&self, outgoing: tokio::sync::mpsc::Sender<wire::Line>) {
+    pub(crate) fn attach_mirror(&self, outgoing: tokio::sync::mpsc::Sender<wire::Line>) {
         *self.mirror.lock() = Some(outgoing);
     }
 
     /// Detaches the Browser host outgoing mirror when its connection ends.
-    pub(crate) async fn detach_mirror(&self) {
+    pub(crate) fn detach_mirror(&self) {
         *self.mirror.lock() = None;
     }
 

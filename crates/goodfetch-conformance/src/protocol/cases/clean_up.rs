@@ -962,68 +962,75 @@ fn paywalls(
     let Some(major) = target
         .environment
         .get("GOODFETCH_HOME")
-        .and_then(|home| super::consent::walls::major_of(home, run_outside))
+        .and_then(|home| super::major_of(home, run_outside))
     else {
         return Ok(());
     };
     let config = super::user_configuration(&format!("[settings.wall]\ndomains = [\"{HOST}\"]\n"));
-    let Ok(before) = super::consent::walls::configure(&major, Some(&config)) else {
+    let Ok(before) = super::configure(&major, Some(&config)) else {
         return Ok(());
     };
-    let inside = (|| -> Result<(), Gone> {
-        let run_inside = "conformance-clean-up-paywalls-inside";
-        let Some(page) = open(connection, site, run_inside, &json!({}), checks)? else {
-            return finish(connection, run_inside).map(drop);
-        };
-        let (overlay_url, answer) = visit(connection, site, &page, "/paywall-overlay")?;
+    let inside = paywalls_inside_domains(connection, target, site, checks);
+    let _ = super::configure(&major, before.as_deref());
+    inside
+}
+
+fn paywalls_inside_domains(
+    connection: &mut Connection,
+    target: &EngineTarget,
+    site: &Site,
+    checks: &mut Checks,
+) -> Result<(), Gone> {
+    let run_inside = "conformance-clean-up-paywalls-inside";
+    let Some(page) = open(connection, site, run_inside, &json!({}), checks)? else {
+        return finish(connection, run_inside).map(drop);
+    };
+    let (overlay_url, answer) = visit(connection, site, &page, "/paywall-overlay")?;
+    answered(
+        &answer,
+        "visiting `/paywall-overlay` inside `wall.domains`",
+        &overlay_url,
+        200,
+        checks,
+    );
+    let inside_overlay = call(
+        connection,
+        PAGE_EVALUATE.name,
+        &json!(page.page_id),
+        &json!({
+            "function": "() => ({ display: getComputedStyle(document.querySelector('.paywall-overlay')).display, bodyOverflow: document.body.style.overflow })",
+        }),
+    )?;
+    checks.check(
+        "inside `wall.domains`, `/paywall-overlay` hides the overlay and lifts the scroll lock",
+        inside_overlay["result"]["value"]["display"] == json!("none")
+            && inside_overlay["result"]["value"]["bodyOverflow"] != json!("hidden"),
+    );
+    for path in ["/paywall-paid-section", "/paywall-short"] {
+        let (url, answer) = visit(connection, site, &page, path)?;
         answered(
             &answer,
-            "visiting `/paywall-overlay` inside `wall.domains`",
-            &overlay_url,
+            &format!("visiting `{path}` inside `wall.domains`"),
+            &url,
             200,
             checks,
         );
-        let inside_overlay = call(
-            connection,
-            PAGE_EVALUATE.name,
-            &json!(page.page_id),
-            &json!({
-                "function": "() => ({ display: getComputedStyle(document.querySelector('.paywall-overlay')).display, bodyOverflow: document.body.style.overflow })",
-            }),
-        )?;
+    }
+    finish(connection, run_inside)?;
+    let inside_lines = checks.run_trace(run_trace::provenance(target, run_inside));
+    for path in [
+        "/paywall-overlay",
+        "/paywall-paid-section",
+        "/paywall-short",
+    ] {
         checks.check(
-            "inside `wall.domains`, `/paywall-overlay` hides the overlay and lifts the scroll lock",
-            inside_overlay["result"]["value"]["display"] == json!("none")
-                && inside_overlay["result"]["value"]["bodyOverflow"] != json!("hidden"),
+            format!("inside `wall.domains`, Provenance records `wall_allowance` for `{path}`"),
+            inside_lines.iter().any(|line| {
+                line["action"] == json!("wall_allowance")
+                    && line["wall"]["kind"] == json!("paywall")
+                    && line["url"].as_str().is_some_and(|url| url.ends_with(path))
+            }),
         );
-        for path in ["/paywall-paid-section", "/paywall-short"] {
-            let (url, answer) = visit(connection, site, &page, path)?;
-            answered(
-                &answer,
-                &format!("visiting `{path}` inside `wall.domains`"),
-                &url,
-                200,
-                checks,
-            );
-        }
-        finish(connection, run_inside)?;
-        let inside_lines = checks.run_trace(run_trace::provenance(target, run_inside));
-        for path in [
-            "/paywall-overlay",
-            "/paywall-paid-section",
-            "/paywall-short",
-        ] {
-            checks.check(
-                format!("inside `wall.domains`, Provenance records `wall_allowance` for `{path}`"),
-                inside_lines.iter().any(|line| {
-                    line["action"] == json!("wall_allowance")
-                        && line["wall"]["kind"] == json!("paywall")
-                        && line["url"].as_str().is_some_and(|url| url.ends_with(path))
-                }),
-            );
-        }
-        Ok(())
-    })();
-    let _ = super::consent::walls::configure(&major, before.as_deref());
-    inside
+    }
+    Ok(())
 }

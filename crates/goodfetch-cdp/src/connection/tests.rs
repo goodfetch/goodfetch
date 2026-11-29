@@ -1532,7 +1532,7 @@ fn driver_run_until_drains_a_permit_reserved_before_stop() {
 
                 let (answer, answered) = oneshot::channel();
                 permit.send(Request {
-                    method: "Browser.getVersion",
+                    method: std::borrow::Cow::Borrowed("Browser.getVersion"),
                     session: None,
                     params: json!({}),
                     answer,

@@ -303,25 +303,7 @@ async fn by_page_check(
         ));
     }
     if let Some(wall) = read.wall.as_ref() {
-        let ctx = walls::WallContext {
-            run: judging.run,
-            session: judging.session,
-            page_id: judging.page_id,
-            driver: judging.driver,
-            owner: judging.owner,
-            blocks: judging.blocks,
-        };
-        let work = judging.run.identity.metrics().counted_work();
-        walls::handle_detected_wall(
-            &ctx,
-            response,
-            wall,
-            judging.refetch_eligibility,
-            |reloaded| async move {
-                is_login_page_for_refetch(judging.driver, &reloaded, &response.url, work).await
-            },
-        )
-        .await;
+        observe_detected_wall(judging, response, wall).await;
     }
     Ok(())
 }
@@ -364,27 +346,37 @@ async fn by_built_in(judging: &Judging<'_>, response: &PageResponse) -> Result<(
         return Err(logged_out(response, JudgedBy::BuiltIn));
     }
     if let Some(wall) = read_result.as_ref().and_then(|r| r.wall.as_ref()) {
-        let ctx = walls::WallContext {
-            run: judging.run,
-            session: judging.session,
-            page_id: judging.page_id,
-            driver: judging.driver,
-            owner: judging.owner,
-            blocks: judging.blocks,
-        };
-        let work = judging.run.identity.metrics().counted_work();
-        walls::handle_detected_wall(
-            &ctx,
-            response,
-            wall,
-            judging.refetch_eligibility,
-            |reloaded| async move {
-                is_login_page_for_refetch(judging.driver, &reloaded, &response.url, work).await
-            },
-        )
-        .await;
+        observe_detected_wall(judging, response, wall).await;
     }
     Ok(())
+}
+
+/// Dispatches a Wall detected during Page check or built-in detection into
+/// `walls::handle_detected_wall` without duplicating the wiring.
+async fn observe_detected_wall(
+    judging: &Judging<'_>,
+    response: &PageResponse,
+    wall: &WallObservation,
+) {
+    let ctx = walls::WallContext {
+        run: judging.run,
+        session: judging.session,
+        page_id: judging.page_id,
+        driver: judging.driver,
+        owner: judging.owner,
+        blocks: judging.blocks,
+    };
+    let work = judging.run.identity.metrics().counted_work();
+    walls::handle_detected_wall(
+        &ctx,
+        response,
+        wall,
+        judging.refetch_eligibility,
+        |reloaded| async move {
+            is_login_page_for_refetch(judging.driver, &reloaded, &response.url, work).await
+        },
+    )
+    .await;
 }
 
 /// Ends Wall refetching for `response`'s domain when this Session previously

@@ -255,7 +255,7 @@ async fn executable(
         let browser = profile.browser;
         let path = on
             .owner()
-            .blocking(move || crate::cdp::import::resolve_installed_executable(browser))
+            .blocking(move || resolve_installed_executable(browser))
             .await?;
         let kind = match browser {
             BrowserName::Chrome => "chrome",
@@ -859,6 +859,119 @@ type Driving = std::pin::Pin<Box<dyn Future<Output = goodfetch_cdp::Ended> + Sen
 pub(crate) struct Process {
     child: Child,
     _group: Children,
+}
+
+/// Resolves the first existing installed browser executable for `browser`, or
+/// returns `browser_not_installed` (ADR 0056). Runs on a blocking thread.
+pub(crate) fn resolve_installed_executable(
+    browser: goodfetch_protocol::settings::session_source::BrowserName,
+) -> Result<PathBuf, CallError> {
+    let candidates = candidate_executables(browser);
+    candidates
+        .iter()
+        .find(|p| p.is_file())
+        .cloned()
+        .ok_or_else(|| missing_browser_error(browser, &candidates))
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Windows installed-browser discovery reads LOCALAPPDATA/PROGRAMFILES on a blocking thread (ADR 0056)"
+)]
+pub(super) fn candidate_executables(
+    browser: goodfetch_protocol::settings::session_source::BrowserName,
+) -> Vec<PathBuf> {
+    use goodfetch_protocol::settings::session_source::BrowserName;
+    if cfg!(target_os = "macos") {
+        let paths: &[&str] = match browser {
+            BrowserName::Chrome => &[
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                "/Applications/Google Chrome Beta.app/Contents/MacOS/Google Chrome Beta",
+            ],
+            BrowserName::Edge => {
+                &["/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"]
+            }
+            BrowserName::Brave => &["/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"],
+            BrowserName::Chromium => &["/Applications/Chromium.app/Contents/MacOS/Chromium"],
+            BrowserName::Firefox | BrowserName::Safari => &[],
+        };
+        paths.iter().map(PathBuf::from).collect()
+    } else if cfg!(windows) {
+        let mut bases = Vec::new();
+        for var in ["LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)"] {
+            if let Ok(val) = std::env::var(var) {
+                bases.push(PathBuf::from(val));
+            }
+        }
+        let rel = match browser {
+            BrowserName::Chrome => "Google/Chrome/Application/chrome.exe",
+            BrowserName::Edge => "Microsoft/Edge/Application/msedge.exe",
+            BrowserName::Brave => "BraveSoftware/Brave-Browser/Application/brave.exe",
+            BrowserName::Chromium => "Chromium/Application/chrome.exe",
+            BrowserName::Firefox | BrowserName::Safari => return Vec::new(),
+        };
+        bases.into_iter().map(|b| b.join(rel)).collect()
+    } else {
+        let paths: &[&str] = match browser {
+            BrowserName::Chrome => &[
+                "/opt/google/chrome/chrome",
+                "/usr/bin/google-chrome",
+                "/usr/bin/google-chrome-stable",
+            ],
+            BrowserName::Edge => &[
+                "/opt/microsoft/msedge/msedge",
+                "/usr/bin/microsoft-edge",
+                "/usr/bin/microsoft-edge-stable",
+            ],
+            BrowserName::Brave => &[
+                "/opt/brave.com/brave/brave",
+                "/usr/bin/brave-browser",
+                "/usr/bin/brave",
+            ],
+            BrowserName::Chromium => &[
+                "/usr/bin/chromium",
+                "/usr/bin/chromium-browser",
+                "/usr/lib/chromium/chromium",
+            ],
+            BrowserName::Firefox | BrowserName::Safari => &[],
+        };
+        paths.iter().map(PathBuf::from).collect()
+    }
+}
+
+pub(super) fn missing_browser_error(
+    browser: goodfetch_protocol::settings::session_source::BrowserName,
+    candidates: &[PathBuf],
+) -> CallError {
+    use goodfetch_protocol::settings::session_source::BrowserName;
+    let label = match browser {
+        BrowserName::Chrome => "chrome",
+        BrowserName::Edge => "edge",
+        BrowserName::Brave => "brave",
+        BrowserName::Chromium => "chromium",
+        BrowserName::Firefox => "firefox",
+        BrowserName::Safari => "safari",
+    };
+    let looked = candidates
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    CallError::new(
+        &BROWSER_NOT_INSTALLED,
+        format!("No installed `{label}` browser found ({looked})."),
+        &BrowserNotInstalledDetails {
+            missing: MissingBrowser::Path {
+                path: candidates
+                    .first()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default(),
+            },
+            fix: format!(
+                "Install `{label}` or specify its executable path in `session.source.executable`."
+            ),
+        },
+    )
 }
 
 /// Starts `command` over its debugging pipe for a short-lived browser reader

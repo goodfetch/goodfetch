@@ -101,11 +101,11 @@ pub const RUN_TRACE_NOTIFICATION: &str = "$/run_trace";
 pub(crate) struct TraceMirror(Arc<crate::sync::Mutex<Option<mpsc::Sender<wire::Line>>>>);
 
 impl TraceMirror {
-    pub(crate) async fn attach(&self, outgoing: mpsc::Sender<wire::Line>) {
+    pub(crate) fn attach(&self, outgoing: mpsc::Sender<wire::Line>) {
         *self.0.lock() = Some(outgoing);
     }
 
-    pub(crate) async fn detach(&self) {
+    pub(crate) fn detach(&self) {
         *self.0.lock() = None;
     }
 

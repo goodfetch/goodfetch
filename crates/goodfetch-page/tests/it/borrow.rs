@@ -41,6 +41,7 @@ use std::time::{Duration, SystemTime};
 use goodfetch_engine::Dependencies;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::metrics::Metrics;
+use goodfetch_engine::sync::AsyncMutex as Mutex;
 use goodfetch_engine::transport::{
     self, ConnectionReader, ConnectionWriter, InMemoryDialer, Network,
 };
@@ -50,7 +51,6 @@ use goodfetch_test_client::HomeLayout;
 use goodfetch_test_support::runtime;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::sync::Mutex;
 
 use crate::session_counts::session::{Page, RUN, answered, dependencies, engine};
 

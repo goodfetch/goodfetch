@@ -8,7 +8,7 @@
 //! E1).
 //!
 //! Size: one concern — the Daemon's HTTP listener transport, route dispatch
-//! (`/v1/rpc`, `/v1/events`, records, WebSub, and code-source webhooks),
+//! (`/v1/rpc`, `/v1/events`, records, `WebSub`, and code-source webhooks),
 //! authentication, and TLS termination.
 
 use std::collections::BTreeMap;

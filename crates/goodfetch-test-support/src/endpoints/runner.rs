@@ -501,89 +501,7 @@ impl<A: AuditVerifier> EndpointRunner<A> {
         listener: &Listener,
         chosen: impl Fn(&Row) -> bool,
     ) -> Result<(), EndpointRunError> {
-        let reach = match (&listener.endpoint, listener.kind.transport()) {
-            (Endpoint::JsonRpc { address, hello }, Transport::JsonRpcStream) => {
-                Reach::JsonRpc { address, hello }
-            }
-            (Endpoint::Http { address }, Transport::Http { protected_path }) => Reach::Http {
-                address: *address,
-                protected_path,
-            },
-            (
-                Endpoint::HttpRpc {
-                    address,
-                    protocol,
-                    product,
-                },
-                Transport::HttpRpc { path },
-            ) => Reach::HttpRpc {
-                address: *address,
-                path,
-                protocol,
-                product,
-            },
-            (
-                Endpoint::HttpGet {
-                    address,
-                    path,
-                    protocol,
-                    product,
-                },
-                Transport::HttpRpc { .. },
-            ) => Reach::HttpGet {
-                address: *address,
-                path,
-                protocol,
-                product,
-            },
-            (Endpoint::WebSocket { address, hello }, Transport::WebSocket) => Reach::WebSocket {
-                address: *address,
-                hello,
-            },
-            (
-                Endpoint::HttpProxy {
-                    address,
-                    username,
-                    target,
-                },
-                Transport::HttpProxy,
-            ) => Reach::HttpProxy(ProxyReach {
-                address: *address,
-                username,
-                target,
-            }),
-            (
-                Endpoint::LiveView {
-                    address,
-                    path,
-                    open,
-                },
-                Transport::LiveViewChannel,
-            ) => Reach::LiveView {
-                address: *address,
-                path,
-                open,
-            },
-            (Endpoint::PeerLink { address, hello }, Transport::PeerMutualTls) => Reach::PeerLink {
-                address: *address,
-                hello,
-            },
-            (Endpoint::McpHttp { address }, Transport::McpHttp { path }) => Reach::McpHttp {
-                address: *address,
-                path,
-            },
-            (Endpoint::LentWebSocket { address, path }, Transport::LentWebSocket) => {
-                Reach::LentWebSocket {
-                    address: *address,
-                    path,
-                }
-            }
-            _ => {
-                return Err(EndpointRunError::TransportMismatch {
-                    listener: listener.kind,
-                });
-            }
-        };
+        let reach = reach_of(listener)?;
         let single_attach = matches!(reach, Reach::LentWebSocket { .. });
         if !single_attach {
             let control = reach.attempt(&listener.token, Attempt::Valid, listener.tls.as_ref());
@@ -614,6 +532,90 @@ impl<A: AuditVerifier> EndpointRunner<A> {
         } else {
             Err(EndpointRunError::Rows { failures })
         }
+    }
+}
+
+fn reach_of(listener: &Listener) -> Result<Reach<'_>, EndpointRunError> {
+    match (&listener.endpoint, listener.kind.transport()) {
+        (Endpoint::JsonRpc { address, hello }, Transport::JsonRpcStream) => {
+            Ok(Reach::JsonRpc { address, hello })
+        }
+        (Endpoint::Http { address }, Transport::Http { protected_path }) => Ok(Reach::Http {
+            address: *address,
+            protected_path,
+        }),
+        (
+            Endpoint::HttpRpc {
+                address,
+                protocol,
+                product,
+            },
+            Transport::HttpRpc { path },
+        ) => Ok(Reach::HttpRpc {
+            address: *address,
+            path,
+            protocol,
+            product,
+        }),
+        (
+            Endpoint::HttpGet {
+                address,
+                path,
+                protocol,
+                product,
+            },
+            Transport::HttpRpc { .. },
+        ) => Ok(Reach::HttpGet {
+            address: *address,
+            path,
+            protocol,
+            product,
+        }),
+        (Endpoint::WebSocket { address, hello }, Transport::WebSocket) => Ok(Reach::WebSocket {
+            address: *address,
+            hello,
+        }),
+        (
+            Endpoint::HttpProxy {
+                address,
+                username,
+                target,
+            },
+            Transport::HttpProxy,
+        ) => Ok(Reach::HttpProxy(ProxyReach {
+            address: *address,
+            username,
+            target,
+        })),
+        (
+            Endpoint::LiveView {
+                address,
+                path,
+                open,
+            },
+            Transport::LiveViewChannel,
+        ) => Ok(Reach::LiveView {
+            address: *address,
+            path,
+            open,
+        }),
+        (Endpoint::PeerLink { address, hello }, Transport::PeerMutualTls) => Ok(Reach::PeerLink {
+            address: *address,
+            hello,
+        }),
+        (Endpoint::McpHttp { address }, Transport::McpHttp { path }) => Ok(Reach::McpHttp {
+            address: *address,
+            path,
+        }),
+        (Endpoint::LentWebSocket { address, path }, Transport::LentWebSocket) => {
+            Ok(Reach::LentWebSocket {
+                address: *address,
+                path,
+            })
+        }
+        _ => Err(EndpointRunError::TransportMismatch {
+            listener: listener.kind,
+        }),
     }
 }
 

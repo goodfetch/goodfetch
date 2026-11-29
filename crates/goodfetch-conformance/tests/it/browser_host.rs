@@ -1597,10 +1597,6 @@ fn personal_browser_host_connects_out_pauses_offline_reconnects_and_wipes_nothin
 ///
 /// Covers: story:5-110, error:browser_host_outdated
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end TCP version-mismatch mock Browser host negotiation proof"
-)]
 fn lower_minor_browser_host_refuses_newer_calls_before_crossing_wire() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();

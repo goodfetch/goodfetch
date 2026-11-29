@@ -70,34 +70,34 @@ pub(super) struct Popups {
     /// Active Lent page per browser context: tabs created via
     /// `Target.createTarget` (with `opener_id == None`) while lent are taken
     /// into the Session's interception before running (ADR 0089).
-    lent: Mutex<BTreeMap<browser::BrowserContextID, TargetId>>,
+    lent: Arc<Mutex<BTreeMap<browser::BrowserContextID, TargetId>>>,
     /// Per-context count of in-flight engine-initiated `Target.createTarget`
     /// calls so engine `new_page` calls are never misclassified as lent tabs.
-    engine_creating: Mutex<BTreeMap<browser::BrowserContextID, usize>>,
+    engine_creating: Arc<Mutex<BTreeMap<browser::BrowserContextID, usize>>>,
 }
 
 /// Drops an active Lent context registration when the lend ends.
 pub(crate) struct LentTargetsGuard {
-    state: Arc<super::BrowserState>,
+    lent: Arc<Mutex<BTreeMap<browser::BrowserContextID, TargetId>>>,
     context: browser::BrowserContextID,
 }
 
 impl Drop for LentTargetsGuard {
     fn drop(&mut self) {
-        lock(&self.state.popups.lent).remove(&self.context);
+        lock(&self.lent).remove(&self.context);
     }
 }
 
 /// Guards an engine-initiated `Target.createTarget` so `popups::attach` knows
 /// the engine itself will attach and prepare the new page.
 pub(super) struct EngineCreatingGuard {
-    state: Arc<super::BrowserState>,
+    engine_creating: Arc<Mutex<BTreeMap<browser::BrowserContextID, usize>>>,
     context: browser::BrowserContextID,
 }
 
 impl Drop for EngineCreatingGuard {
     fn drop(&mut self) {
-        let mut map = lock(&self.state.popups.engine_creating);
+        let mut map = lock(&self.engine_creating);
         if let Some(count) = map.get_mut(&self.context) {
             *count = count.saturating_sub(1);
             if *count == 0 {
@@ -132,6 +132,39 @@ impl Popups {
     /// Forgets `session`, which the browser detached.
     pub(super) fn forget(&self, session: &TargetSession) {
         lock(&self.own).sessions.remove(&session.0);
+    }
+
+    fn begin_engine_creating(&self, context: &browser::BrowserContextID) -> EngineCreatingGuard {
+        *lock(&self.engine_creating)
+            .entry(context.clone())
+            .or_default() += 1;
+        EngineCreatingGuard {
+            engine_creating: Arc::clone(&self.engine_creating),
+            context: context.clone(),
+        }
+    }
+
+    fn begin_lent(
+        &self,
+        context: &browser::BrowserContextID,
+        opener: TargetId,
+    ) -> LentTargetsGuard {
+        lock(&self.lent).insert(context.clone(), opener);
+        LentTargetsGuard {
+            lent: Arc::clone(&self.lent),
+            context: context.clone(),
+        }
+    }
+
+    fn lent_opener(&self, context: &browser::BrowserContextID) -> Option<TargetId> {
+        let engine_creating = lock(&self.engine_creating)
+            .get(context)
+            .copied()
+            .unwrap_or(0)
+            > 0;
+        (!engine_creating)
+            .then(|| lock(&self.lent).get(context).cloned())
+            .flatten()
     }
 }
 
@@ -176,13 +209,7 @@ impl Browser {
         &self,
         context: &browser::BrowserContextID,
     ) -> EngineCreatingGuard {
-        *lock(&self.state.popups.engine_creating)
-            .entry(context.clone())
-            .or_default() += 1;
-        EngineCreatingGuard {
-            state: Arc::clone(&self.state),
-            context: context.clone(),
-        }
+        self.state.popups.begin_engine_creating(context)
     }
 }
 
@@ -191,12 +218,10 @@ impl PageDriver {
     /// `Target.createTarget` is taken under the Session's `Fetch` interception
     /// and `NavigationGate` before it runs (ADR 0089).
     pub(crate) fn begin_lent_targets(&self) -> LentTargetsGuard {
-        lock(&self.browser.state.popups.lent)
-            .insert(self.context.clone(), TargetId(self.frame.clone()));
-        LentTargetsGuard {
-            state: Arc::clone(&self.browser.state),
-            context: self.context.clone(),
-        }
+        self.browser
+            .state
+            .popups
+            .begin_lent(&self.context, TargetId(self.frame.clone()))
     }
 
     /// Hands the popups of the page's browser context to `handler`, once for
@@ -270,15 +295,7 @@ pub(super) async fn attach(browser: Browser, attached: target::AttachedToTargetE
                 (TargetId(opener), handler, context, false)
             }
             (None, Some(handler), Some(context)) => {
-                let engine_creating = lock(&browser.state.popups.engine_creating)
-                    .get(&context)
-                    .copied()
-                    .unwrap_or(0)
-                    > 0;
-                let lent_opener = (!engine_creating)
-                    .then(|| lock(&browser.state.popups.lent).get(&context).cloned())
-                    .flatten();
-                let Some(lent_opener) = lent_opener else {
+                let Some(lent_opener) = browser.state.popups.lent_opener(&context) else {
                     let_go(&browser, &session, waiting).await;
                     return;
                 };

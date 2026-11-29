@@ -875,7 +875,7 @@ impl PageState {
         let scriptlets = self.scriptlets.as_ref()?;
         let target_host = url::Url::parse(url)
             .ok()
-            .and_then(|parsed| parsed.host_str().map(|host| host.to_ascii_lowercase()));
+            .and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase));
         if self.lists_off(url) {
             let previous = lock(&scriptlets.installed).take();
             if let Some(previous) = previous {
@@ -1296,26 +1296,16 @@ impl Interception {
         );
         let events = cdp.paused_events(true);
         cdp.pause_requests_opening().await?;
-        let workers = match clean_up::effective(resolved, own, &BROWSER_SERVICE_WORKERS).as_str() {
-            Some(BLOCK) => ServiceWorkers::Block,
-            _ => ServiceWorkers::Allow(self.workers_of(
-                (session, Worker::Service),
-                driver,
-                run,
-                (policy.clone(), lookups.clone()),
-                blocking.clone(),
-            )),
-        };
-        driver.shared_workers(self.workers_of(
-            (session, Worker::Shared),
+        self.configure_workers(
+            resolved,
+            own,
+            session,
             driver,
             run,
             (policy.clone(), lookups.clone()),
             blocking.clone(),
-        ));
-        // Chosen before the page loads anything, so no worker of its sites
-        // runs before the interception holds it.
-        driver.service_workers(workers).await?;
+        )
+        .await?;
         // The page's own requests and its frames' are counted while a route
         // handler holds them; a worker's are not the page's.
         let routed = Arc::new(watch::Sender::new(0));
@@ -1356,6 +1346,41 @@ impl Interception {
             children,
             routed: routed.subscribe(),
         })
+    }
+
+    /// Configures service and shared worker interception before the page loads.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "forwards start()'s worker-wiring handles without an extra struct"
+    )]
+    async fn configure_workers(
+        &self,
+        resolved: Option<&goodfetch_engine::settings::Resolved>,
+        own: &Values,
+        session: &Arc<SessionInterception>,
+        driver: &PageDriver,
+        run: &RunPowers,
+        (policy, lookups): (Policy, Option<Arc<Lookups>>),
+        blocking: steps::Blocking,
+    ) -> Result<(), CallError> {
+        let workers = match clean_up::effective(resolved, own, &BROWSER_SERVICE_WORKERS).as_str() {
+            Some(BLOCK) => ServiceWorkers::Block,
+            _ => ServiceWorkers::Allow(self.workers_of(
+                (session, Worker::Service),
+                driver,
+                run,
+                (policy.clone(), lookups.clone()),
+                blocking.clone(),
+            )),
+        };
+        driver.shared_workers(self.workers_of(
+            (session, Worker::Shared),
+            driver,
+            run,
+            (policy, lookups),
+            blocking,
+        ));
+        driver.service_workers(workers).await
     }
 
     /// The interception's side of a page of the Session whose side is

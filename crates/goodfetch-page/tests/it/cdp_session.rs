@@ -34,6 +34,7 @@ use std::time::SystemTime;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::lease::{LeaseCheck, LeaseEnded};
 use goodfetch_engine::metrics::Metrics;
+use goodfetch_engine::sync::AsyncMutex as Mutex;
 use goodfetch_engine::transport::{
     self, ConnectionReader, ConnectionWriter, InMemoryDialer, Network,
 };
@@ -52,7 +53,7 @@ use goodfetch_test_support::runtime;
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::watch;
 
 type SeenCommands = Arc<Mutex<Vec<(String, Option<String>)>>>;
 

@@ -2072,6 +2072,17 @@ impl Runs {
         }
     }
 
+    /// Configured `saved_identity.cookie_expiry_window` duration from the
+    /// machine's resolved settings (default 3 days; `None` when cleared to
+    /// `null`, ADR 0056).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future loses only the answer.
+    pub async fn saved_identity_cookie_expiry_window(&self) -> Option<Duration> {
+        crate::notification::cookie_expiry_window(&self.engine).await
+    }
+
     /// Resolves the key-encryption key for writing to the Saved identity store
     /// (ADR 0035): reads `run_state.key_reference` from the machine's settings
     /// (falling back to the host default `keychain:` or `secretfile:`) and
@@ -2286,6 +2297,9 @@ impl Runs {
         }
         let (settings, kind) = (start.settings.clone(), start.kind);
         let started = self.start_chosen(start, extra_limit_scopes).await;
+        if matches!(started, Ok(Started::New(_))) && self.limits.daemon.is_none() {
+            crate::notification::warn_attached_cookie_expiries(&self.engine).await;
+        }
         if let (Ok(Started::New(run)), Some(rules)) = (&started, &self.clean_up) {
             rules
                 .versions

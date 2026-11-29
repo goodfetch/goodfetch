@@ -19,6 +19,7 @@ mod checkpoint;
 mod connection_settings;
 mod consent_walls;
 mod controls;
+mod cookie_expiry;
 mod daemon;
 mod discard;
 mod disk_view;

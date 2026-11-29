@@ -14095,6 +14095,17 @@
       ]
     },
     {
+      "id": "setting:saved_identity.cookie_expiry_window",
+      "kind": "setting",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "setting:saved_identity.max_unused_age",
       "kind": "setting",
       "area": 5,

@@ -361,7 +361,7 @@ fn allow_per_daemon_politeness(env: &TestEnv) {
     .unwrap();
 }
 
-async fn form_two_member_group(lead: &mut Client, worker: &mut Client) {
+async fn form_two_member_group(lead: &mut Client, member: &mut Client) {
     let formed = lead
         .call(
             "group.init",
@@ -381,14 +381,14 @@ async fn form_two_member_group(lead: &mut Client, worker: &mut Client) {
         .as_str()
         .unwrap()
         .to_owned();
-    let joined = worker
+    let joined = member
         .call(
             "group.join",
             json!({
                 "lead": peer_address,
                 "token": token,
                 "authority_key": authority_key,
-                "name": "worker-b",
+                "name": "member-b",
                 "peer_address": "127.0.0.1:0",
             }),
         )
@@ -490,11 +490,42 @@ async fn assert_local_only_refusals(lead: &mut Client, lead_env: &TestEnv) {
                 .contains("shared Secret provider")
         );
     }
+
+    assert_local_only_resume_refusals(lead).await;
+}
+
+async fn assert_local_only_resume_refusals(lead: &mut Client) {
+    // 4. `run.resume` with local-only `secrets.resolve_each_use` is also refused.
+    for (raw, expected_provider) in [
+        ("keychain:oauth/refresh", "keychain"),
+        ("secretfile:oauth-refresh", "secretfile"),
+    ] {
+        let refused = lead
+            .call(
+                "run.resume",
+                json!({
+                    "run_id": format!("refused-resume-rot-{expected_provider}"),
+                    "settings": {
+                        "secrets": { "resolve_each_use": [raw] }
+                    }
+                }),
+            )
+            .await;
+        assert_eq!(
+            refused["error"]["data"]["code"],
+            json!(SECRET_PROVIDER_NOT_SHARED.name),
+            "run.resume rotating credential {raw} must be refused in a group: {refused}"
+        );
+        assert_eq!(
+            refused["error"]["data"]["provider"],
+            json!(expected_provider)
+        );
+    }
 }
 
 async fn assert_vault_positive_control(
     lead: &mut Client,
-    worker: &mut Client,
+    member: &mut Client,
     vault_address: &str,
     observed_rotating: &Arc<Mutex<Vec<String>>>,
 ) {
@@ -506,18 +537,18 @@ async fn assert_vault_positive_control(
     });
     let wrote = lead.call("config.user_write", changes.clone()).await;
     assert!(wrote.get("result").is_some(), "config.user_write: {wrote}");
-    let wrote_worker = worker.call("config.user_write", changes).await;
+    let wrote_member = member.call("config.user_write", changes).await;
     assert!(
-        wrote_worker.get("result").is_some(),
-        "worker config.user_write: {wrote_worker}"
+        wrote_member.get("result").is_some(),
+        "member config.user_write: {wrote_member}"
     );
 
-    let started = worker
+    let started = member
         .call(
             "run.start",
             json!({
                 "run_id": "group-vault-run",
-                "group_member": "worker-b",
+                "group_member": "member-b",
                 "settings": {
                     "secrets": {
                         "resolve_each_use": ["vault:secret/group#rotating"]
@@ -533,7 +564,7 @@ async fn assert_vault_positive_control(
 
     // Rotating credential resolves fresh values from Vault on each use.
     for _ in 0..2 {
-        let rot = worker
+        let rot = member
             .call(
                 "test.resolve_rotating",
                 json!({ "run_id": "group-vault-run", "reference": "vault:secret/group#rotating" }),
@@ -548,8 +579,8 @@ async fn assert_vault_positive_control(
         "rotating credential must fetch fresh value on each use"
     );
 
-    // Seal on Worker B, then leave so the Run hands off over the peer link to Lead.
-    let sealed = worker
+    // Seal on member-b, then leave so the Run hands off over the peer link to Lead.
+    let sealed = member
         .call(
             "test.seal",
             json!({ "run_id": "group-vault-run", "value": "moved-between-group-members" }),
@@ -557,12 +588,12 @@ async fn assert_vault_positive_control(
         .await;
     assert!(sealed.get("result").is_some(), "test.seal: {sealed}");
 
-    let left = worker.call("group.leave", json!({})).await;
+    let left = member.call("group.leave", json!({})).await;
     assert!(left.get("result").is_some(), "group.leave: {left}");
     assert_eq!(
         left["result"]["handed_off"],
         json!(["group-vault-run"]),
-        "worker-b must hand off group-vault-run to lead on leave: {left}"
+        "member-b must hand off group-vault-run to lead on leave: {left}"
     );
 
     let opened = lead
@@ -595,21 +626,21 @@ fn daemon_group_refuses_local_only_secret_providers_and_moves_vault_sealed_run_a
     let vault_address = format!("http://127.0.0.1:{vault_port}");
 
     let lead_env = TestEnv::new();
-    let worker_env = TestEnv::new();
+    let member_env = TestEnv::new();
     allow_per_daemon_politeness(&lead_env);
-    allow_per_daemon_politeness(&worker_env);
+    allow_per_daemon_politeness(&member_env);
     let user_settings = format!("secret_providers.vault.address = \"{vault_address}\"\n");
     lead_env.user_configuration(&user_settings);
-    worker_env.user_configuration(&user_settings);
+    member_env.user_configuration(&user_settings);
 
     runtime.block_on(async {
         let sealed_slot = Arc::new(Mutex::new(None));
         let observed_rotating = Arc::new(Mutex::new(Vec::new()));
         let lead_engine = build_engine(Arc::clone(&sealed_slot), Arc::clone(&observed_rotating));
-        let worker_engine = build_engine(Arc::clone(&sealed_slot), Arc::clone(&observed_rotating));
+        let member_engine = build_engine(Arc::clone(&sealed_slot), Arc::clone(&observed_rotating));
 
         let (lead_net, lead_dialer) = transport::in_memory();
-        let (worker_net, worker_dialer) = transport::in_memory();
+        let (member_net, member_dialer) = transport::in_memory();
         let lead_task = tokio::spawn({
             let deps = dependencies_for(&lead_env, Some(VAULT_TOKEN));
             async move {
@@ -618,28 +649,28 @@ fn daemon_group_refuses_local_only_secret_providers_and_moves_vault_sealed_run_a
                     .await
             }
         });
-        let worker_task = tokio::spawn({
-            let deps = dependencies_for(&worker_env, Some(VAULT_TOKEN));
+        let member_task = tokio::spawn({
+            let deps = dependencies_for(&member_env, Some(VAULT_TOKEN));
             async move {
-                worker_engine
-                    .run_attached(Network::InMemory(worker_net), deps)
+                member_engine
+                    .run_attached(Network::InMemory(member_net), deps)
                     .await
             }
         });
 
         let mut lead = Client::new(lead_dialer.connect().await.unwrap());
-        let mut worker = Client::new(worker_dialer.connect().await.unwrap());
+        let mut member = Client::new(member_dialer.connect().await.unwrap());
         lead.hello().await;
-        worker.hello().await;
+        member.hello().await;
 
-        form_two_member_group(&mut lead, &mut worker).await;
+        form_two_member_group(&mut lead, &mut member).await;
         assert_local_only_refusals(&mut lead, &lead_env).await;
-        assert_vault_positive_control(&mut lead, &mut worker, &vault_address, &observed_rotating)
+        assert_vault_positive_control(&mut lead, &mut member, &vault_address, &observed_rotating)
             .await;
 
-        drop(worker);
+        drop(member);
         drop(lead);
-        let _ = tokio::time::timeout(Duration::from_secs(5), worker_task).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), member_task).await;
         let _ = tokio::time::timeout(Duration::from_secs(5), lead_task).await;
     });
 }

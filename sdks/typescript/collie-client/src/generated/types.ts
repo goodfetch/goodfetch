@@ -12362,6 +12362,28 @@ export interface SecretInputRefusedDetails {
   reference: string;
 }
 /**
+ * What `secret_provider_not_shared` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SecretProviderNotSharedDetails".
+ */
+export interface SecretProviderNotSharedDetails {
+  /**
+   * The Secret placeholder the value was for, or the setting's key where
+   * no placeholder names it (such as `run_state.key_reference` or
+   * `secrets.resolve_each_use`).
+   */
+  placeholder: string;
+  /**
+   * The local-only provider, by its scheme (`keychain` or `secretfile`).
+   */
+  provider: string;
+  /**
+   * The Secret reference.
+   */
+  reference: string;
+}
+/**
  * What `secret.resolve` asks a Secret provider Plugin for: the Secret
  * reference to resolve, under the scheme its manifest declares.
  *

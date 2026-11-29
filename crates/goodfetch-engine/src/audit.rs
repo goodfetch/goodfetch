@@ -473,17 +473,19 @@ impl AuditLog {
             return Ok(Vec::new());
         }
         let group_member = self.group_member();
-        let recorded = self
-            .write(move |store, held| {
-                store.commit_entries(held, entries, now, group_member.as_deref())
-            })
-            .await?;
-        if self.appended_tx.receiver_count() > 0 {
-            for entry in &recorded {
-                let _ = self.appended_tx.send(entry.clone());
+        let appended_tx = self.appended_tx.clone();
+        self.write(move |store, held| {
+            let recorded = store.commit_entries(held, entries, now, group_member.as_deref())?;
+            if appended_tx.receiver_count() > 0 {
+                for entry in &recorded {
+                    if !is_local_maintenance_kind(&entry.kind) {
+                        let _ = appended_tx.send(entry.clone());
+                    }
+                }
             }
-        }
-        Ok(recorded)
+            Ok(recorded)
+        })
+        .await
     }
 
     /// Appends one entry received from Group member `member` over the peer
@@ -694,6 +696,11 @@ impl Store {
         peer: PeerAuditEntry,
     ) -> Result<MemberAppendOutcome, AuditError> {
         let failed = |error: &dyn std::fmt::Display| self.failed(error);
+        if is_local_maintenance_kind(&peer.kind) {
+            return Err(failed(
+                &"local retention audit entries cannot be appended from a Group member",
+            ));
+        }
         let cached = held.tail;
         let ensure_table = !held.member_progress_ready;
         let connection = self.connection(&mut held.connection, &mut held.opened)?;
@@ -1136,12 +1143,14 @@ impl Store {
         let mut entries = Vec::new();
         while let Some(row) = rows.next().map_err(|error| failed(&error))? {
             let (sequence, entry, _) = stored_row(row).map_err(|error| failed(&error))?;
-            let entry = serde_json::from_str(&entry).map_err(|error| {
+            let entry: AuditEntry = serde_json::from_str(&entry).map_err(|error| {
                 failed(&format!(
                     "the entry at sequence {sequence} is unreadable: {error}"
                 ))
             })?;
-            entries.push(entry);
+            if !is_local_maintenance_kind(&entry.kind) {
+                entries.push(entry);
+            }
         }
         Ok(entries)
     }
@@ -1413,6 +1422,13 @@ impl Walk {
         });
         (self.entries, self.expected - 1, first_broken)
     }
+}
+
+/// Whether `kind` is local retention metadata (`audit.anchor` or
+/// `audit.pruned`) that belongs only to one store's retention history and must
+/// never be forwarded across a Daemon group (ADR 0055).
+pub(crate) fn is_local_maintenance_kind(kind: &str) -> bool {
+    kind == AUDIT_LOG_ANCHOR.name || kind == AUDIT_LOG_PRUNED.name
 }
 
 /// The hash that chains an entry, whose canonical text is `canonical`, to

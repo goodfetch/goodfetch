@@ -55,7 +55,7 @@ use super::leadership::{ExchangeOutcome, LeadRefusal, LeadSnapshot, Leadership};
 use super::store::{self, Admission, Certified, Joining};
 use super::{
     Answer, GroupAuthority, GroupMemberName, GroupMemberPublicKey, LeadEpochs, PeerLink,
-    PeerTlsError, accepting, failure_line, opening_refusal, result_line, stale,
+    PeerTlsError, accepting, client_verifier, failure_line, opening_refusal, result_line, stale,
 };
 use crate::audit::AuditLog;
 use crate::call_error::CallError;
@@ -250,6 +250,7 @@ struct Presenting {
     /// that joins or renews.
     revocations: CertificateRevocationListDer<'static>,
     acceptor: TlsAcceptor,
+    verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
 }
 
 impl Presenting {
@@ -260,15 +261,72 @@ impl Presenting {
     /// [`PeerTlsError`] when the kept certificate, key or authority is
     /// unusable.
     fn of(kept: &KeptIdentity, clock: Clock) -> Result<Self, PeerTlsError> {
+        let trust = kept.trust();
+        let verifier = client_verifier(&trust)?;
         Ok(Self {
             certificate: kept.certificate.clone(),
             revocations: kept.revocations.clone(),
-            acceptor: TlsAcceptor::from(Arc::new(accepting(
-                kept.presented(),
-                &kept.trust(),
-                clock,
-            )?)),
+            acceptor: TlsAcceptor::from(Arc::new(accepting(kept.presented(), &trust, clock)?)),
+            verifier,
         })
+    }
+
+    /// Whether this snapshot already presents `kept`'s certificate and
+    /// revocation list.
+    fn matches(&self, kept: &KeptIdentity) -> bool {
+        kept.certificate == self.certificate && kept.revocations == self.revocations
+    }
+
+    /// Completes the server-side mutual TLS 1.3 handshake on `stream`,
+    /// returning the revocation list enforced during that handshake alongside
+    /// the authenticated stream.
+    async fn accept(
+        &self,
+        stream: PeerStream,
+    ) -> std::io::Result<(
+        CertificateRevocationListDer<'static>,
+        tokio_rustls::server::TlsStream<PeerStream>,
+    )> {
+        let stream = self.acceptor.accept(stream).await?;
+        Ok((self.revocations.clone(), stream))
+    }
+
+    /// Re-verifies `chain` against this snapshot if its revocation list moved
+    /// past `previous`, returning the refreshed list when it changed and still
+    /// trusts `chain`, `None` when unchanged, or the verification error.
+    fn verify_if_revocations_changed(
+        &self,
+        previous: &CertificateRevocationListDer<'_>,
+        chain: &[CertificateDer<'_>],
+        clock: Clock,
+    ) -> Result<Option<CertificateRevocationListDer<'static>>, rustls::Error> {
+        if &self.revocations == previous {
+            return Ok(None);
+        }
+        self.verify_peer_chain(chain, clock)?;
+        Ok(Some(self.revocations.clone()))
+    }
+
+    /// Re-verifies `chain` against this snapshot's authority and revocation
+    /// list at `clock`, closing the TOCTOU window between TLS accept and
+    /// active-link registration (ADR 0055, issue 670).
+    fn verify_peer_chain(
+        &self,
+        chain: &[CertificateDer<'_>],
+        clock: Clock,
+    ) -> Result<(), rustls::Error> {
+        let Some((end_entity, intermediates)) = chain.split_first() else {
+            return Ok(());
+        };
+        let now = rustls::pki_types::UnixTime::since_unix_epoch(
+            clock
+                .wall()
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap_or_default(),
+        );
+        self.verifier
+            .verify_client_cert(end_entity, intermediates, now)
+            .map(|_| ())
     }
 }
 
@@ -836,7 +894,10 @@ impl Peering {
             directory: routing::MemberDirectory::default(),
             live_view_tokens: routing::LiveViewTokens::default(),
             moved_runs: routing::MovedRuns::default(),
-            active_links: Mutex::new(ActiveLinks::default()),
+            active_links: services.owner.as_ref().map_or_else(
+                || Mutex::new(ActiveLinks::default()),
+                |owner| Mutex::owned(ActiveLinks::default(), owner.state_owner()),
+            ),
             services,
             self_peer: std::sync::OnceLock::new(),
         })
@@ -976,8 +1037,7 @@ impl Peering {
         };
         let mut presenting = self.presenting.lock();
         if let Some(kept) = kept
-            && (kept.certificate != presenting.certificate
-                || kept.revocations != presenting.revocations)
+            && !presenting.matches(&kept)
         {
             match Presenting::of(&kept, self.clock) {
                 Ok(current) => *presenting = current,
@@ -1084,6 +1144,34 @@ impl Peering {
         }
     }
 
+    /// Closes the TOCTOU window between the pre-handshake CRL snapshot and
+    /// `register_active_link`: `store::revoke` persists the updated CRL before
+    /// `close_links_for_member` scans `active_links`, so any revocation that
+    /// raced ahead of registration is caught here. Returns the latest
+    /// revocations when the peer stays permitted, or `None` to shut down the
+    /// link.
+    async fn reverify_registered_peer(
+        &self,
+        revocations: CertificateRevocationListDer<'static>,
+        peer_chain: &[CertificateDer<'_>],
+    ) -> Option<CertificateRevocationListDer<'static>> {
+        let current = self.presenting().await?;
+        match current.verify_if_revocations_changed(&revocations, peer_chain, self.clock) {
+            Ok(Some(updated)) => Some(updated),
+            Ok(None) => Some(revocations),
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    "a peer link's certificate was revoked before active-link registration"
+                );
+                if let Some(reason) = peer_tls_refusal(&error) {
+                    self.record_refusal(reason).await;
+                }
+                None
+            }
+        }
+    }
+
     /// Answers the peer link `stream` until it closes: a Group member's
     /// messages or its one `group.renew` or `group.leave`, or a Daemon's
     /// one `group.join`.
@@ -1095,8 +1183,8 @@ impl Peering {
                     tracing::debug!("a peer link reached a Daemon that left its group");
                     return Ok(None);
                 };
-                let stream = presenting.acceptor.accept(stream).await?;
-                Ok::<_, std::io::Error>(Some((presenting.revocations, stream)))
+                let accepted = presenting.accept(stream).await?;
+                Ok::<_, std::io::Error>(Some(accepted))
             } => accepted,
             () = self.clock.sleep(OPENING_TIMEOUT) => {
                 tracing::debug!("a peer link did not complete its handshake in time");
@@ -1114,15 +1202,28 @@ impl Peering {
                 return;
             }
         };
-        let presented = stream
+        let peer_chain: Vec<CertificateDer<'static>> = stream
             .get_ref()
             .1
             .peer_certificates()
-            .and_then(|chain| chain.first())
-            .cloned();
+            .map(<[CertificateDer<'static>]>::to_vec)
+            .unwrap_or_default();
+        let presented = peer_chain.first().cloned();
         let active_link = presented
             .as_ref()
             .map(|cert| self.register_active_link(cert.clone()));
+        let revocations = if presented.is_some() {
+            let Some(updated) = self
+                .reverify_registered_peer(revocations, &peer_chain)
+                .await
+            else {
+                let _ = stream.shutdown().await;
+                return;
+            };
+            updated
+        } else {
+            revocations
+        };
         let first = if let Some((_, ref link_token)) = active_link {
             tokio::select! {
                 first = lines.next(&mut stream) => first,
@@ -1663,6 +1764,12 @@ fn handshake_refusal(error: &std::io::Error) -> Option<RefusalReason> {
     let inner = error
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<rustls::Error>())?;
+    peer_tls_refusal(inner)
+}
+
+/// Classifies a rustls verification or protocol error on the peer link into its
+/// endpoint-table Audit refusal reason (ADR 0067).
+fn peer_tls_refusal(inner: &rustls::Error) -> Option<RefusalReason> {
     if let Some(CertificateFailure::Known(known)) = crate::tls::certificate_failure(inner) {
         return match known {
             KnownCertificateFailure::UnknownIssuer | KnownCertificateFailure::SelfSigned => {

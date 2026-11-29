@@ -1,14 +1,14 @@
 //! Daemon group Audit log Simulation under partitions, restarts and duplicate
 //! deliveries (ADRs 0055 and 0060, issue 671).
 //!
-//! Three Group members (`lead`, `worker-a`, `worker-b`) run on `turmoil`:
+//! Three Group members (`lead`, `member-a`, `member-b`) run on `turmoil`:
 //! each member records its own Audit log entries in a real SQLite [`AuditLog`]
-//! (`lead` directly tagged `"lead"`, `worker-a` and `worker-b` locally then
+//! (`lead` directly tagged `"lead"`, `member-a` and `member-b` locally then
 //! forwarded over simulated TCP to `lead` using [`PeerAuditAppendParams`]).
 //! `lead` appends every incoming entry through `audit`'s single writer, one
 //! transaction per entry, tagged with the sending member and deduplicated by
-//! `(member, member_sequence)`. Workers also inject deliberate duplicate
-//! retransmissions alongside partitions and crashes/restarts.
+//! `(member, member_sequence)`. Non-lead Group members also inject deliberate
+//! duplicate retransmissions alongside partitions and crashes/restarts.
 //!
 //! Invariants judged on every run:
 //! 1. Replicated-store registration: `STORE_AUDIT_LOG` is declared in
@@ -53,8 +53,8 @@ use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 const SCENARIO: &str = "group_audit";
 const GENERATOR_VERSION: u32 = 1;
 const LEAD: &str = "lead";
-const WORKERS: [&str; 2] = ["worker-a", "worker-b"];
-const MEMBERS: [&str; 3] = [LEAD, WORKERS[0], WORKERS[1]];
+const NON_LEAD_MEMBERS: [&str; 2] = ["member-a", "member-b"];
+const MEMBERS: [&str; 3] = [LEAD, NON_LEAD_MEMBERS[0], NON_LEAD_MEMBERS[1]];
 const OPERATOR: &str = "operator";
 const PORT: u16 = 9559;
 const ENTRIES_PER_MEMBER: u64 = 4;
@@ -85,26 +85,26 @@ enum Seen {
 /// Persistent homes surviving simulated restarts for each Group member.
 struct Homes {
     lead: TestEnv,
-    workers: BTreeMap<&'static str, TestEnv>,
-    /// Tracks how many local events each worker has emitted across restarts.
+    members: BTreeMap<&'static str, TestEnv>,
+    /// Tracks how many local events each non-lead Group member has emitted across restarts.
     emitted: BTreeMap<&'static str, u64>,
-    /// Tracks whether each worker already sent its deliberate duplicate retry.
+    /// Tracks whether each non-lead Group member already sent its deliberate duplicate retry.
     duplicated: BTreeMap<&'static str, bool>,
 }
 
 impl Homes {
     fn new() -> Self {
-        let mut workers = BTreeMap::new();
+        let mut members = BTreeMap::new();
         let mut emitted = BTreeMap::new();
         let mut duplicated = BTreeMap::new();
-        for worker in WORKERS {
-            workers.insert(worker, TestEnv::in_memory());
-            emitted.insert(worker, 0);
-            duplicated.insert(worker, false);
+        for member in NON_LEAD_MEMBERS {
+            members.insert(member, TestEnv::in_memory());
+            emitted.insert(member, 0);
+            duplicated.insert(member, false);
         }
         Self {
             lead: TestEnv::in_memory(),
-            workers,
+            members,
             emitted,
             duplicated,
         }
@@ -284,7 +284,7 @@ async fn send_to_lead(params: &PeerAuditAppendParams) -> Option<PeerAuditAppendR
     serde_json::from_str(&reply).ok()
 }
 
-async fn run_worker(
+async fn run_member(
     host: Host,
     member: &'static str,
     homes: SharedHomes,
@@ -292,14 +292,14 @@ async fn run_worker(
 ) -> turmoil::Result {
     let audit = {
         let homes = homes.borrow();
-        open_audit(homes.workers.get(member).unwrap(), member)
+        open_audit(homes.members.get(member).unwrap(), member)
     };
     let clock = *host.clock();
     let version = ProductVersion::parse("0.1.0").unwrap();
     let mut acked: u64 = 0;
 
     loop {
-        // Emit next local event if this worker has not yet emitted all of them.
+        // Emit next local event if this Group member has not yet emitted all of them.
         let next_event = {
             let mut homes = homes.borrow_mut();
             let count = homes.emitted.get_mut(member).unwrap();
@@ -446,18 +446,18 @@ fn run_group_audit(
     start: SystemTime,
     mut injections: Vec<Injection>,
 ) -> Result<ObservationLog<Seen>, String> {
-    // Ensure all partitions heal and crashed workers restart before settlement.
-    for worker in WORKERS {
+    // Ensure all partitions heal and crashed Group members restart before settlement.
+    for member in NON_LEAD_MEMBERS {
         injections.push(Injection {
             at: HEAL_ALL_AT,
             host: LEAD.to_owned(),
             fault: Fault::Heal {
-                peer: worker.to_owned(),
+                peer: member.to_owned(),
             },
         });
         injections.push(Injection {
             at: HEAL_ALL_AT,
-            host: worker.to_owned(),
+            host: member.to_owned(),
             fault: Fault::Restart,
         });
     }
@@ -473,11 +473,11 @@ fn run_group_audit(
             run_lead(host, Rc::clone(&homes), Rc::clone(&log))
         });
     }
-    for worker in WORKERS {
+    for member in NON_LEAD_MEMBERS {
         let homes = Rc::clone(&homes);
         let log = Rc::clone(&log);
-        sim.host(worker, move |host| {
-            run_worker(host, worker, Rc::clone(&homes), Rc::clone(&log))
+        sim.host(member, move |host| {
+            run_member(host, member, Rc::clone(&homes), Rc::clone(&log))
         });
     }
     sim.client(OPERATOR, move |_host| async move {
@@ -550,12 +550,12 @@ impl ReferenceStateMachine for GroupAuditFaults {
     }
 
     fn transitions(now: &u64) -> BoxedStrategy<FaultPlanStep> {
-        const PAIRS: [(&str, &str); 2] = [(LEAD, WORKERS[0]), (LEAD, WORKERS[1])];
+        const PAIRS: [(&str, &str); 2] = [(LEAD, NON_LEAD_MEMBERS[0]), (LEAD, NON_LEAD_MEMBERS[1])];
         let now = *now;
         prop_oneof![
             (
                 0..150_u64,
-                prop::sample::select(WORKERS.as_slice()),
+                prop::sample::select(NON_LEAD_MEMBERS.as_slice()),
                 prop_oneof![Just(FaultPlanAction::Crash), Just(FaultPlanAction::Restart)],
             )
                 .prop_map(move |(after, host, action)| FaultPlanStep {

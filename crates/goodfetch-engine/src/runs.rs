@@ -2625,6 +2625,12 @@ impl Runs {
     /// [`Runs::resume`] once its entries' chaining is set.
     async fn resume_unchained(&self, mut resume: Resume) -> Result<Resumed, RunError> {
         let secrets = run_secrets(&self.secrets, resume.settings.as_ref());
+        secrets
+            .check_rotating_providers()
+            .map_err(|error| RunError::Secret {
+                run_id: resume.run_id.clone(),
+                error: Box::new(error),
+            })?;
         if let Some(client) = &self.caller {
             secrets.answered_by(resume.run_id.clone(), client.clone());
         }

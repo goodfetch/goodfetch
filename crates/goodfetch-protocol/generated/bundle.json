@@ -29502,6 +29502,38 @@
         }
       ]
     },
+    "SecretProviderNotSharedDetails": {
+      "description": "What `secret_provider_not_shared` details.",
+      "properties": {
+        "fix": {
+          "arrived_in": "0.1",
+          "description": "What makes the reference work across the group: a shared Secret\nprovider.",
+          "type": "string"
+        },
+        "placeholder": {
+          "arrived_in": "0.1",
+          "description": "The Secret placeholder the value was for, or the setting's key where\nno placeholder names it (such as `run_state.key_reference` or\n`secrets.resolve_each_use`).",
+          "type": "string"
+        },
+        "provider": {
+          "arrived_in": "0.1",
+          "description": "The local-only provider, by its scheme (`keychain` or `secretfile`).",
+          "type": "string"
+        },
+        "reference": {
+          "arrived_in": "0.1",
+          "description": "The Secret reference.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "placeholder",
+        "reference",
+        "provider",
+        "fix"
+      ],
+      "type": "object"
+    },
     "SecretResolveParams": {
       "description": "What `secret.resolve` asks a Secret provider Plugin for: the Secret\nreference to resolve, under the scheme its manifest declares.",
       "properties": {

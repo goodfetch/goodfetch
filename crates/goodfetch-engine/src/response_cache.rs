@@ -65,6 +65,7 @@ mod upkeep;
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -96,7 +97,7 @@ use crate::sqlite_store::{
     self, Access, Durability, File, Folder, FormatRefusal, FullFsync, KeptStore, OpenError,
     Opening, Schema, StoreFile, Synchronous, Wait, WalOnClose,
 };
-use crate::sync::Mutex;
+use crate::sync::{AtomicBool, Mutex};
 use crate::tasks::{ActorStopped, TaskOwner};
 
 /// The index's file in the cache's folder.
@@ -320,6 +321,10 @@ pub struct ResponseCache {
     store: Arc<KeptStore<CacheFile>>,
     /// Set once the index was found of a version this engine cannot read.
     without: Arc<OnceLock<()>>,
+    /// Set while a non-lead Group member's deferred startup erasure sync is
+    /// retrying in the background, pausing cache reads so erased entries are
+    /// never served before sync completes (ADRs 0046 and 0055).
+    erasure_sync_pending: Arc<AtomicBool>,
     /// Where a flush of the hits' uses runs.
     owner: Arc<TaskOwner>,
     bounds: Bounds,
@@ -400,6 +405,7 @@ impl ResponseCache {
                 Arc::clone(&owner),
             )),
             without: Arc::default(),
+            erasure_sync_pending: Arc::new(AtomicBool::new(false)),
             owner,
             bounds: Bounds::default(),
             storage: None,
@@ -430,6 +436,19 @@ impl ResponseCache {
     /// format version it cannot read.
     pub fn running_without(&self) -> bool {
         self.without.get().is_some()
+    }
+
+    /// Pauses or resumes serving cached entries while a non-lead Group member
+    /// finishes deferred startup erasure sync (ADRs 0046 and 0055).
+    pub(crate) fn set_erasure_sync_pending(&self, pending: bool) {
+        self.erasure_sync_pending.store(pending, Ordering::Release);
+    }
+
+    /// Whether startup erasure sync is still pending, so cache reads must fail
+    /// closed with a miss until the Lead Daemon confirms pending erasures have
+    /// been applied.
+    fn erasure_sync_pending(&self) -> bool {
+        self.erasure_sync_pending.load(Ordering::Acquire)
     }
 
     /// Whether it stores what it is handed: not while the engine runs
@@ -469,7 +488,11 @@ impl ResponseCache {
         refetch: bool,
         now: SystemTime,
     ) -> Lookup {
-        if refetch || self.running_without() || !freshness::revalidates(request) {
+        if refetch
+            || self.running_without()
+            || self.erasure_sync_pending()
+            || !freshness::revalidates(request)
+        {
             return Lookup::Miss;
         }
         let Some(read) = partition::read_from(partition.keeper.as_ref(), request) else {
@@ -514,7 +537,7 @@ impl ResponseCache {
         head: &ResponseHead,
         now: SystemTime,
     ) -> Option<Hit> {
-        if self.running_without() {
+        if self.running_without() || self.erasure_sync_pending() {
             return None;
         }
         let entry = stale.entry;
@@ -617,7 +640,7 @@ impl ResponseCache {
         refetch: bool,
         now: SystemTime,
     ) -> Option<Hit> {
-        if refetch || self.running_without() {
+        if refetch || self.running_without() || self.erasure_sync_pending() {
             return None;
         }
         let read = partition::read_from(partition.keeper.as_ref(), request)?;

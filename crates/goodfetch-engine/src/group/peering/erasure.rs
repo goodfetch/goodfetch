@@ -46,23 +46,26 @@ pub(super) struct PendingErasures {
 }
 
 impl PendingErasures {
-    async fn ensure_loaded(&self, group_store: &crate::user_store::UserStore) {
+    async fn ensure_loaded(
+        &self,
+        group_store: &crate::user_store::UserStore,
+    ) -> Result<(), crate::user_store::UserStoreError> {
         let already = self.state.lock().await.0;
         if already {
-            return;
+            return Ok(());
         }
-        if let Ok(rows) = store::load_pending_erasures(group_store).await {
-            let mut guard = self.state.lock().await;
-            if !guard.0 {
-                for (member, target) in rows {
-                    let entry = PendingErasure { member, target };
-                    if !guard.1.contains(&entry) {
-                        guard.1.push(entry);
-                    }
+        let rows = store::load_pending_erasures(group_store).await?;
+        let mut guard = self.state.lock().await;
+        if !guard.0 {
+            for (member, target) in rows {
+                let entry = PendingErasure { member, target };
+                if !guard.1.contains(&entry) {
+                    guard.1.push(entry);
                 }
-                guard.0 = true;
             }
+            guard.0 = true;
         }
+        Ok(())
     }
 
     async fn push(
@@ -71,7 +74,9 @@ impl PendingErasures {
         member: String,
         target: ErasureTarget,
     ) {
-        self.ensure_loaded(group_store).await;
+        if let Err(error) = self.ensure_loaded(group_store).await {
+            tracing::warn!(%error, "failed to load pending group erasures from group store");
+        }
         if let Err(error) =
             store::record_pending_erasure(group_store, member.clone(), target.clone()).await
         {
@@ -84,9 +89,14 @@ impl PendingErasures {
         }
     }
 
-    async fn snapshot(&self, group_store: &crate::user_store::UserStore) -> Vec<PendingErasure> {
-        self.ensure_loaded(group_store).await;
-        self.state.lock().await.1.clone()
+    async fn try_snapshot(
+        &self,
+        group_store: &crate::user_store::UserStore,
+    ) -> Result<Vec<PendingErasure>, CallError> {
+        self.ensure_loaded(group_store)
+            .await
+            .map_err(|error| store_failed(&error))?;
+        Ok(self.state.lock().await.1.clone())
     }
 
     async fn mark_acknowledged(
@@ -95,7 +105,9 @@ impl PendingErasures {
         member: &str,
         target: &ErasureTarget,
     ) {
-        self.ensure_loaded(group_store).await;
+        if let Err(error) = self.ensure_loaded(group_store).await {
+            tracing::warn!(%error, "failed to load pending group erasures from group store");
+        }
         if let Err(error) =
             store::remove_pending_erasure(group_store, member.to_owned(), target.clone()).await
         {
@@ -303,7 +315,7 @@ impl Peering {
 
     /// Answers an incoming `group.erasure.sync` peer RPC from a rejoining
     /// Group member: marks any applied targets acknowledged and returns the
-    /// remaining pending erasures queued for that member.
+    /// remaining pending erasures queued for that Group member.
     pub(super) async fn erasure_sync_request(
         &self,
         presented: &CertificateDer<'_>,
@@ -341,8 +353,8 @@ impl Peering {
         }
         let pending = self
             .pending_erasures
-            .snapshot(&self.store)
-            .await
+            .try_snapshot(&self.store)
+            .await?
             .into_iter()
             .filter(|item| item.member == params.member)
             .map(|item| item.target)
@@ -362,6 +374,9 @@ impl Peering {
             .map_err(|error| store_failed(&error))?
             .ok_or_else(|| internal(&"this Daemon is not in a group"))?;
         if kept.is_lead() {
+            if let Some(cache) = &self.services.response_cache {
+                cache.set_erasure_sync_pending(false);
+            }
             return Ok(());
         }
         let mut acknowledged = Vec::new();
@@ -378,10 +393,11 @@ impl Peering {
             let answered =
                 ask_lead::<PeerErasureSyncResult>(&kept, self.clock, GROUP_ERASURE_SYNC, &params)
                     .await?;
-            if answered.lead_epoch > lead_epoch {
-                let _ = self.admit_epoch(answered.lead_epoch).await;
-            }
+            let _ = self.admit_epoch(answered.lead_epoch).await?;
             if answered.pending.is_empty() {
+                if let Some(cache) = &self.services.response_cache {
+                    cache.set_erasure_sync_pending(false);
+                }
                 return Ok(());
             }
             for target in &answered.pending {
@@ -428,7 +444,9 @@ impl Peering {
                 () = owner.token().cancelled() => return,
                 () = self.clock.sleep(ERASURE_RETRY_INTERVAL) => {}
             }
-            let pending = self.pending_erasures.snapshot(&self.store).await;
+            let Ok(pending) = self.pending_erasures.try_snapshot(&self.store).await else {
+                continue;
+            };
             if pending.is_empty() {
                 continue;
             }

@@ -289,6 +289,23 @@ pub(super) async fn start(
     ))));
     engine.set_group_router(Some(Arc::new(GroupRouterImpl::new(Arc::clone(&peering)))));
     engine.set_group_peer(Some(Arc::new(GroupPeerImpl::new(Arc::clone(&peering)))));
+    let erasure_sync_deferred = if !kept.is_lead() {
+        // Pull and apply any erasures queued while this Group member was
+        // unreachable before accepting peer calls, pushing headroom, or
+        // serving cached entries (ADRs 0046 and 0055).
+        if let Err(error) = peering.sync_pending_erasures_once().await {
+            engine.response_cache().set_erasure_sync_pending(true);
+            tracing::warn!(
+                %error,
+                "initial group erasure sync deferred; pausing Response cache reads while retrying in background"
+            );
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     let local_redirect = limits::start_local_redirect(&peering).await;
     let group = engine.owner().part("daemon group");
     group.spawn(Arc::clone(&peering).serve(listener, group.part("peer link")));
@@ -331,13 +348,7 @@ pub(super) async fn start(
             Arc::clone(&peering),
             group.part("control state sync"),
         ));
-        // Pull and apply any erasures queued while this member was unreachable
-        // before the Daemon accepts calls or serves cached entries (ADR 0055).
-        if let Err(error) = peering.sync_pending_erasures_once().await {
-            tracing::debug!(
-                %error,
-                "initial group erasure sync deferred; retrying in background"
-            );
+        if erasure_sync_deferred {
             group.spawn(erasure::sync_pending_erasures(
                 Arc::clone(&peering),
                 group.part("group erasure sync"),
@@ -361,6 +372,7 @@ pub(super) async fn stop(engine: &EngineContext) {
     let member = engine.ledger().own_redirect_member();
     let version = running(engine).map(|p| p.identity.product_version.clone());
     engine.stop_peer_link().await;
+    engine.response_cache().set_erasure_sync_pending(false);
     engine.set_group_router(None);
     engine.set_group_peer(None);
     engine.set_erasure_broadcaster(None);
@@ -1368,7 +1380,7 @@ enum Opening {
     Ledger(Box<Asked<PeerLedgerParams>>),
     /// A `group.erasure` broadcast or apply, likewise.
     Erasure(Asked<PeerErasureParams>),
-    /// A `group.erasure.sync` pull/ack from a rejoining member, likewise.
+    /// A `group.erasure.sync` pull/ack from a rejoining Group member, likewise.
     ErasureSync(Asked<PeerErasureSyncParams>),
     /// A `group.token.check`, likewise.
     TokenCheck(Asked<PeerTokenCheckParams>),

@@ -114,6 +114,29 @@ pub trait OwnCall {
     ) -> ExitCode;
 }
 
+/// A top-level hand-written command that belongs to one Product (such as
+/// Foxhound's `auth <provider>`) and is not backed by a catalog operation.
+pub struct StandaloneCommand {
+    /// Its top-level command name (e.g. `"auth"`).
+    pub name: &'static str,
+    /// Builds its clap [`Command`], including its own `--color` flag if needed.
+    pub command: fn() -> Command,
+    /// Reads its parsed [`ArgMatches`] into a runnable call.
+    pub read: fn(&ArgMatches) -> Box<dyn StandaloneCall>,
+}
+
+/// The runnable call of a [`StandaloneCommand`].
+pub trait StandaloneCall {
+    /// Runs the standalone command and returns its exit code.
+    fn run(
+        self: Box<Self>,
+        engine: &Engine,
+        dependencies: Dependencies,
+        machine: &Machine<'_>,
+        human: &Human,
+    ) -> ExitCode;
+}
+
 /// The commands an executable writes by hand among its generated ones, the
 /// prompts its own kinds of "Needs you" items get in `needs-you answer`, and
 /// the commands of its generated groups, which clap builds only once it
@@ -123,6 +146,8 @@ pub trait OwnCall {
 pub struct OwnCommands {
     /// The commands written by hand.
     pub commands: &'static [OwnCommand],
+    /// Top-level hand-written commands not backed by a catalog operation.
+    pub standalone: &'static [StandaloneCommand],
     /// The commands of a generated group: `members(group, <the executable's
     /// Product>, commands)`.
     pub members: fn(Command) -> Command,
@@ -135,6 +160,7 @@ impl OwnCommands {
     /// Collie's executable's: none.
     pub const COLLIE: Self = Self {
         commands: &[],
+        standalone: &[],
         members: collies_members,
         answers: &[],
     };
@@ -278,15 +304,29 @@ impl Generated {
     }
 
     /// `command` with a command group per namespace, whose commands are
-    /// built only when clap reaches the group.
+    /// built only when clap reaches the group, plus any Product-specific
+    /// standalone top-level commands.
     #[must_use]
     pub fn add_to(&self, command: Command) -> Command {
-        command.subcommands(self.namespaces.iter().map(|namespace| {
-            Command::new(namespace.spelled)
-                .about(namespace.about)
-                .subcommand_required(true)
-                .defer(self.own.members)
-        }))
+        command
+            .subcommands(self.own.standalone.iter().map(|entry| (entry.command)()))
+            .subcommands(self.namespaces.iter().map(|namespace| {
+                Command::new(namespace.spelled)
+                    .about(namespace.about)
+                    .subcommand_required(true)
+                    .defer(self.own.members)
+            }))
+    }
+
+    /// The standalone call a parse of the command line asks for, if any.
+    pub fn standalone(&self, matches: &ArgMatches) -> Option<Box<dyn StandaloneCall>> {
+        let (name, sub_matches) = matches.subcommand()?;
+        let entry = self
+            .own
+            .standalone
+            .iter()
+            .find(|entry| entry.name == name)?;
+        Some((entry.read)(sub_matches))
     }
 
     /// The call a parse of the command line asks for, when its command is
@@ -629,6 +669,11 @@ fn command(operation: &'static Operation, own: Option<&'static OwnCommand>) -> C
                 .action(ArgAction::SetTrue)
                 .help("Exits 21 when the Run ended with a Verdict other than `verified`"),
         )
+    } else {
+        command
+    };
+    let command = if command.has_subcommands() {
+        command.mut_args(|arg| arg.global(true))
     } else {
         command
     };

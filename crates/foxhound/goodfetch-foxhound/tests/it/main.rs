@@ -241,6 +241,7 @@ mod seeds;
 mod served_calls;
 mod service_manager;
 mod session_pool;
+mod sink_cli;
 mod sinks;
 mod sinks_security;
 mod site;

@@ -59,7 +59,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use catalog_commands::{Call, Generated, Joined, Joining};
-pub use catalog_commands::{OwnCall, OwnCommand, OwnCommands};
+pub use catalog_commands::{OwnCall, OwnCommand, OwnCommands, StandaloneCall, StandaloneCommand};
 use clap::{CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
 pub use daemon::Machine;
 use daemon_command::{DaemonCommand, daemon_command};
@@ -639,9 +639,12 @@ fn parse(start: &Start) -> Result<(String, Parsed, ColourChoice), ExitCode> {
                 .get_one::<ColourChoice>(COLOR)
                 .copied()
                 .unwrap_or_default();
-            let parsed = match generated.call(&matches) {
-                Some(call) => Parsed::Generated(call),
-                None => Parsed::HandWritten(CommandLine::from_arg_matches(&matches)?.command),
+            let parsed = if let Some(call) = generated.call(&matches) {
+                Parsed::Generated(call)
+            } else if let Some(call) = generated.standalone(&matches) {
+                Parsed::Standalone(call)
+            } else {
+                Parsed::HandWritten(CommandLine::from_arg_matches(&matches)?.command)
             };
             Ok((binary, parsed, colour))
         });
@@ -747,10 +750,11 @@ fn observe(
     Ok((installed, entropy))
 }
 
-/// What the command line asks for: a hand-written command, or one
-/// generated from the catalog.
+/// What the command line asks for: a hand-written command, a standalone
+/// Product command, or one generated from the catalog.
 enum Parsed {
     HandWritten(Command),
+    Standalone(Box<dyn StandaloneCall>),
     Generated(Call),
 }
 
@@ -822,6 +826,7 @@ fn run(
     }
     let command = match parsed {
         Parsed::Generated(call) => return call.run(engine, dependencies, &machine, human),
+        Parsed::Standalone(call) => return call.run(engine, dependencies, &machine, human),
         Parsed::HandWritten(command) => command,
     };
     match command {

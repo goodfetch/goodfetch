@@ -143,6 +143,16 @@
       ]
     },
     {
+      "id": "command:auth",
+      "kind": "command",
+      "area": 11,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "command:browser.clean",
       "kind": "command",
       "area": 3,
@@ -1279,7 +1289,37 @@
       ]
     },
     {
-      "id": "command:sink.deliver",
+      "id": "command:sink.deliver.backfill",
+      "kind": "command",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "command:sink.deliver.recover",
+      "kind": "command",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "command:sink.deliver.redeliver",
+      "kind": "command",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "command:sink.deliver.replay",
       "kind": "command",
       "area": 6,
       "milestone": null,

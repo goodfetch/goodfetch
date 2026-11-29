@@ -136,6 +136,25 @@ impl Prompt {
     }
 }
 
+/// Refuses a non-operation command (such as Foxhound's `auth`) with
+/// `person_required` (exit `4`) when `--json` is set or stdin is not a
+/// terminal.
+///
+/// # Errors
+///
+/// The `person_required` exit code, once its refusal is printed.
+pub fn require_person(
+    command: &str,
+    elsewhere: Option<&str>,
+    json: bool,
+    human: &Human,
+) -> Result<(), ExitCode> {
+    if json || !human.can_ask() {
+        return Err(refused(command, elsewhere, None, (json, human)));
+    }
+    Ok(())
+}
+
 /// The `person_required` refusal of `command`, which calls `operation` where
 /// it calls one only, its `fix` naming the command and wherever else,
 /// `elsewhere`, a person gives its answer: one `CommandFailed` on stdout

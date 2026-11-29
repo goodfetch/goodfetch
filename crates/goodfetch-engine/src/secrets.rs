@@ -1394,6 +1394,32 @@ pub fn allowed(domain: &str, domains: &[String]) -> bool {
     })
 }
 
+/// Encrypts and atomically writes `value` into `folder/<name>.age`,
+/// creating the folder's X25519 identity when absent (ADR 0015).
+///
+/// # Errors
+///
+/// Returns [`ProviderFailure`] if the identity cannot be read/created or
+/// the encrypted file cannot be persisted.
+pub fn write_secret_file(
+    folder: &Path,
+    name: &str,
+    value: &SecretString,
+) -> Result<(), ProviderFailure> {
+    secretfile::write(folder, name, value)
+}
+
+/// Decrypts and reads `folder/<name>.age` using the folder's X25519
+/// identity (ADR 0015).
+///
+/// # Errors
+///
+/// Returns [`ProviderFailure`] if the identity or secret file is missing,
+/// unreadable, or cannot be decrypted.
+pub fn read_secret_file(folder: &Path, name: &str) -> Result<SecretString, ProviderFailure> {
+    secretfile::read(folder, name)
+}
+
 /// The fuzz target `secret_reference`'s body (ADR 0067): any text read as
 /// a Secret reference, which a person wrote in a settings file or a program
 /// passed. A reference reads back as its own text, parses again to itself,

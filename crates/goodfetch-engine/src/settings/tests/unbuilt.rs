@@ -190,12 +190,10 @@ fn a_scope_beneath_a_run_that_sets_an_unbuilt_setting_is_refused() {
 /// feature, never accepted and ignored (ADRs 0080 and 0083).
 ///
 /// Covers: story:11-41, setting:timeout.agent,
-/// setting:timeout.ai, setting:timeout.model, setting:timeout.human_pause
+/// setting:timeout.ai
 #[rstest::rstest]
 #[case::agent("agent", "timeout.agent", 600_000, "agent")]
 #[case::ai("ai", "timeout.ai", 120_000, "ai_verbs")]
-#[case::model("model", "timeout.model", 60_000, "model_calls")]
-#[case::human_pause("human_pause", "timeout.human_pause", 86_400_000, "human_pause")]
 fn each_unbuilt_phase_timeout_shows_its_default_and_is_refused_away_from_it(
     #[case] phase: &str,
     #[case] key: &str,
@@ -263,5 +261,33 @@ fn timeout_sink_write_defaults_to_thirty_seconds_and_accepts_overrides() {
     assert_eq!(
         resolved.value(&goodfetch_protocol::settings::TIMEOUT_SINK_WRITE),
         &json!(5_000)
+    );
+}
+
+/// `timeout.model` defaults to 60 s and is accepted when set away from its
+/// default now that Model Plugin deadlines read it (ADRs 0033 and 0080).
+///
+/// Covers: setting:timeout.model
+#[test]
+fn timeout_model_defaults_to_sixty_seconds_and_accepts_overrides() {
+    let defaults = resolve(&Layers::default(), Product::Collie, Product::Collie).unwrap();
+    assert_eq!(
+        defaults.value(&goodfetch_protocol::settings::TIMEOUT_MODEL),
+        &json!(60_000)
+    );
+    let serde_json::Value::Object(set) = json!({ "timeout": { "model": 15_000 } }) else {
+        unreachable!("a table")
+    };
+    let layers = Layers {
+        run: Values::read(SettingsLayer::Run, &set, Product::Collie).unwrap(),
+        ..Layers::default()
+    };
+    let resolved = resolve(&layers, Product::Collie, Product::Collie).unwrap();
+    resolved
+        .refuse_unbuilt()
+        .expect("timeout.model is built and accepts overrides");
+    assert_eq!(
+        resolved.value(&goodfetch_protocol::settings::TIMEOUT_MODEL),
+        &json!(15_000)
     );
 }

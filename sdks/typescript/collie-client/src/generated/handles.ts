@@ -150,7 +150,7 @@ export class Run extends Handle {
   }
 
   /**
-   * Stops a Run at its next safe point with a Checkpoint, `stopped` and `incomplete` as an abort by its program, resumable by its Run ID, and answers its Run report; an ended Run's report is answered as it is. The wait is bounded by `timeout.close`, or the call's `timeout`: past it, the call fails with `deadline_exceeded` and the Run still stops at its next safe point. A Run that ended `failed` fails the call as `run.finish` does.
+   * Stops a Run at its next safe point with a Checkpoint, `stopped` and `incomplete` as an abort by its program, resumable by its Run ID, and answers its Run report; an ended Run's report is answered as it is. By default, waiting for the safe point is bounded by `timeout.close` and the safe point then waits up to `timeout.close` for any running Effect bodies to settle; an explicit `timeout` bounds the whole wait (or `null` for no bound). Past the bound, the call fails with `deadline_exceeded` and the Run still stops. A Run that ended `failed` fails the call as `run.finish` does.
    *
    * @experimental
    */
@@ -238,6 +238,26 @@ export class Session extends Handle implements AsyncDisposable {
   }
 
   /**
+   * Adds cookies to a Session's browser context, affecting subsequent navigations and `page.request` calls. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+   *
+   * @experimental
+   */
+  async addCookies(cookies: types.AddCookiesParams["cookies"]): Promise<types.SessionCookiesChanged> {
+    warnExperimental("session.add_cookies");
+    return this.#host.call("session.add_cookies", { sessionId: this.#host.id, cookies }, {});
+  }
+
+  /**
+   * Clears cookies from a Session's browser context, optionally filtered by `name`, `domain`, or `path`. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+   *
+   * @experimental
+   */
+  async clearCookies(options: { readonly domain?: types.ClearCookiesParams["domain"] | undefined; readonly name?: types.ClearCookiesParams["name"] | undefined; readonly path?: types.ClearCookiesParams["path"] | undefined } = {}): Promise<types.SessionCookiesChanged> {
+    warnExperimental("session.clear_cookies");
+    return this.#host.call("session.clear_cookies", defined({ sessionId: this.#host.id, domain: options.domain, name: options.name, path: options.path }), {});
+  }
+
+  /**
    * Closes the Session: its pages and its browser context close, and its pages' admissions go back to the Resource governor; a Borrowed browser is never closed. A later call on the Session or one of its pages raises `closed`, and closing it again changes nothing.
    *
    * @experimental
@@ -245,6 +265,16 @@ export class Session extends Handle implements AsyncDisposable {
   async close(): Promise<void> {
     warnExperimental("session.close");
     await this.#host.close("session.close", { sessionId: this.#host.id });
+  }
+
+  /**
+   * Reads a Session's cookies carrying Playwright's fields with RFC 3339 UTC expiries (`null` for session cookies). Offered in the SDKs only so cookies never reach a model, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+   *
+   * @experimental
+   */
+  async cookies(options: { readonly urls?: types.SessionCookiesParams["urls"] | undefined } = {}): Promise<types.SessionCookiesResult["cookies"]> {
+    warnExperimental("session.cookies");
+    return (await this.#host.call("session.cookies", defined({ sessionId: this.#host.id, urls: options.urls }), {})).cookies;
   }
 
   /**
@@ -269,6 +299,16 @@ export class Session extends Handle implements AsyncDisposable {
   }
 
   /**
+   * Saves the Session's cookies and storage as a named Saved identity (ADR 0092). Refused with `session_not_savable` on a Profile directory used in place, naming the import that would work.
+   *
+   * @experimental
+   */
+  async saveIdentity(name: types.SaveIdentityParams["name"]): Promise<types.IdentitySaved["name"]> {
+    warnExperimental("session.save_identity");
+    return (await this.#host.call("session.save_identity", { sessionId: this.#host.id, name }, {})).name;
+  }
+
+  /**
    * Listens to one of the Session's events, armed when the call arrives: the call stays in flight, and the engine publishes that event of the Session on its event stream, lossless, which `events.subscribe` reads under its credits. Cancelling the call removes the listener; it answers when the Session closes or its Run ends.
    *
    * @experimental
@@ -283,6 +323,156 @@ export class Session extends Handle implements AsyncDisposable {
 
   async [Symbol.asyncDispose](): Promise<void> {
     await this.close();
+  }
+}
+
+/** The `keyboard` of a `Page` (ADR 0099). */
+export class PageKeyboard {
+  readonly #host: HandleHost<types.PageId, CollieOperationTypes>;
+
+  /** @internal A `Page` holds its own; a program never constructs one. */
+  constructor(host: HandleHost<types.PageId, CollieOperationTypes>) {
+    this.#host = host;
+  }
+
+  /**
+   * Presses a key down, as a keyboard does, on whatever has focus, and holds it until `page.keyboard.up` releases it: a modifier held so is held for every later input. A key already down repeats. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
+  async down(key: types.KeyboardKeyParams["key"], options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+    warnExperimental("page.keyboard.down");
+    return this.#host.call("page.keyboard.down", { pageId: this.#host.id, key }, { signal: options.signal });
+  }
+
+  /**
+   * Inserts a text where the focused element's selection is, as an input method commits it: an `input` event, and no key event. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
+  async insertText(text: types.KeyboardInsertTextParams["text"], options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+    warnExperimental("page.keyboard.insert_text");
+    return this.#host.call("page.keyboard.insert_text", { pageId: this.#host.id, text }, { signal: options.signal });
+  }
+
+  /**
+   * Presses a key or a combination, as a keyboard does, on whatever has focus: each key goes down in order, then comes up in the reverse order, with the keys `page.keyboard.down` holds. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
+  async press(key: types.KeyboardPressParams["key"], options: { readonly delay?: types.KeyboardPressParams["delay"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+    warnExperimental("page.keyboard.press");
+    return this.#host.call("page.keyboard.press", defined({ pageId: this.#host.id, key, delay: options.delay }), { signal: options.signal });
+  }
+
+  /**
+   * Types a text into whatever has focus, one character at a time: a character a US keyboard has is pressed as a key, a line break as `Enter`, and any other is inserted as an input method commits it. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
+  async type(text: types.KeyboardTypeParams["text"], options: { readonly delay?: types.KeyboardTypeParams["delay"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+    warnExperimental("page.keyboard.type");
+    return this.#host.call("page.keyboard.type", defined({ pageId: this.#host.id, text, delay: options.delay }), { signal: options.signal });
+  }
+
+  /**
+   * Releases a key, as a keyboard does, on whatever has focus. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
+  async up(key: types.KeyboardKeyParams["key"], options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+    warnExperimental("page.keyboard.up");
+    return this.#host.call("page.keyboard.up", { pageId: this.#host.id, key }, { signal: options.signal });
+  }
+}
+
+/** The `mouse` of a `Page` (ADR 0099). */
+export class PageMouse {
+  readonly #host: HandleHost<types.PageId, CollieOperationTypes>;
+
+  /** @internal A `Page` holds its own; a program never constructs one. */
+  constructor(host: HandleHost<types.PageId, CollieOperationTypes>) {
+    this.#host = host;
+  }
+
+  /**
+   * Moves the mouse to a point of the page's viewport and clicks there: the button goes down and up `click_count` times. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
+  async click(x: types.MouseClickParams["x"], y: types.MouseClickParams["y"], options: { readonly button?: types.MouseClickParams["button"] | undefined; readonly clickCount?: types.MouseClickParams["clickCount"] | undefined; readonly delay?: types.MouseClickParams["delay"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+    warnExperimental("page.mouse.click");
+    return this.#host.call("page.mouse.click", defined({ pageId: this.#host.id, x, y, button: options.button, clickCount: options.clickCount, delay: options.delay }), { signal: options.signal });
+  }
+
+  /**
+   * Moves the mouse to a point of the page's viewport and double-clicks there: two clicks, the second a `dblclick`. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
+  async dblclick(x: types.MouseDblclickParams["x"], y: types.MouseDblclickParams["y"], options: { readonly button?: types.MouseDblclickParams["button"] | undefined; readonly delay?: types.MouseDblclickParams["delay"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+    warnExperimental("page.mouse.dblclick");
+    return this.#host.call("page.mouse.dblclick", defined({ pageId: this.#host.id, x, y, button: options.button, delay: options.delay }), { signal: options.signal });
+  }
+
+  /**
+   * Presses a mouse button where the mouse is, and holds it until `page.mouse.up` releases it. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
+  async down(options: { readonly button?: types.MouseButtonParams["button"] | undefined; readonly clickCount?: types.MouseButtonParams["clickCount"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+    warnExperimental("page.mouse.down");
+    return this.#host.call("page.mouse.down", defined({ pageId: this.#host.id, button: options.button, clickCount: options.clickCount }), { signal: options.signal });
+  }
+
+  /**
+   * Moves the mouse to a point of the page's viewport, through `steps` moves, with the buttons and keys held down. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
+  async move(x: types.MouseMoveParams["x"], y: types.MouseMoveParams["y"], options: { readonly steps?: types.MouseMoveParams["steps"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+    warnExperimental("page.mouse.move");
+    return this.#host.call("page.mouse.move", defined({ pageId: this.#host.id, x, y, steps: options.steps }), { signal: options.signal });
+  }
+
+  /**
+   * Releases a mouse button where the mouse is. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
+  async up(options: { readonly button?: types.MouseButtonParams["button"] | undefined; readonly clickCount?: types.MouseButtonParams["clickCount"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+    warnExperimental("page.mouse.up");
+    return this.#host.call("page.mouse.up", defined({ pageId: this.#host.id, button: options.button, clickCount: options.clickCount }), { signal: options.signal });
+  }
+
+  /**
+   * Turns the mouse wheel where the mouse is: a `wheel` event, which scrolls what is under the mouse unless the page cancels it. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
+  async wheel(deltaX: types.MouseWheelParams["deltaX"], deltaY: types.MouseWheelParams["deltaY"], options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+    warnExperimental("page.mouse.wheel");
+    return this.#host.call("page.mouse.wheel", { pageId: this.#host.id, deltaX, deltaY }, { signal: options.signal });
+  }
+}
+
+/** The `touchscreen` of a `Page` (ADR 0099). */
+export class PageTouchscreen {
+  readonly #host: HandleHost<types.PageId, CollieOperationTypes>;
+
+  /** @internal A `Page` holds its own; a program never constructs one. */
+  constructor(host: HandleHost<types.PageId, CollieOperationTypes>) {
+    this.#host = host;
+  }
+
+  /**
+   * Taps a point of the page's viewport with one finger: a touch starts there and ends. Marked unguarded in Provenance: no element is checked (ADR 0085).
+   *
+   * @experimental
+   */
+  async tap(x: types.TouchscreenTapParams["x"], y: types.TouchscreenTapParams["y"], options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+    warnExperimental("page.touchscreen.tap");
+    return this.#host.call("page.touchscreen.tap", { pageId: this.#host.id, x, y }, { signal: options.signal });
   }
 }
 
@@ -428,12 +618,21 @@ export class Page extends Handle implements AsyncDisposable {
 
   readonly #host: HandleHost<types.PageId, CollieOperationTypes>;
   readonly #session: Session;
+  /** Its `keyboard`. */
+  readonly keyboard: PageKeyboard;
+  /** Its `mouse`. */
+  readonly mouse: PageMouse;
+  /** Its `touchscreen`. */
+  readonly touchscreen: PageTouchscreen;
 
   /** @internal The engine's answer, or the handle that builds it, makes one; a program never constructs one. */
   constructor(host: HandleHost<types.PageId, CollieOperationTypes>, session: Session) {
     super(host, "page", "page_id", { type: "PageId" });
     this.#host = host;
     this.#session = session;
+    this.keyboard = new PageKeyboard(host);
+    this.mouse = new PageMouse(host);
+    this.touchscreen = new PageTouchscreen(host);
   }
 
   /** Its `session`, which every answer that opens a `page` names, answered without a call: the `session` that opened or told of it, or the one its opener keeps (ADRs 0078, 0092). */
@@ -472,24 +671,24 @@ export class Page extends Handle implements AsyncDisposable {
   }
 
   /**
-   * Goes back one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go back to. The back/forward cache is off, so a document always loads again (ADR 0121).
+   * Goes back one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go back to. The back/forward cache is off, so a document always loads again (ADR 0121). A navigation past its `timeout`, or `timeout.navigation` without one, raises `deadline_exceeded`.
    *
    * @experimental
    */
-  async goBack(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<Response | null> {
+  async goBack(options: { readonly timeout?: types.PageParams["timeout"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<Response | null> {
     warnExperimental("page.go_back");
-    const value = (await this.#host.call("page.go_back", { pageId: this.#host.id }, { signal: options.signal })).response ?? null;
+    const value = (await this.#host.call("page.go_back", defined({ pageId: this.#host.id, timeout: timeoutOf(options.timeout, "timeout.navigation") }), { signal: options.signal, deadline: { key: "timeout.navigation", value: options.timeout } })).response ?? null;
     return value === null ? null : new Response(this.#host, value);
   }
 
   /**
-   * Goes forward one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go forward to. The back/forward cache is off, so a document always loads again (ADR 0121).
+   * Goes forward one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go forward to. The back/forward cache is off, so a document always loads again (ADR 0121). A navigation past its `timeout`, or `timeout.navigation` without one, raises `deadline_exceeded`.
    *
    * @experimental
    */
-  async goForward(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<Response | null> {
+  async goForward(options: { readonly timeout?: types.PageParams["timeout"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<Response | null> {
     warnExperimental("page.go_forward");
-    const value = (await this.#host.call("page.go_forward", { pageId: this.#host.id }, { signal: options.signal })).response ?? null;
+    const value = (await this.#host.call("page.go_forward", defined({ pageId: this.#host.id, timeout: timeoutOf(options.timeout, "timeout.navigation") }), { signal: options.signal, deadline: { key: "timeout.navigation", value: options.timeout } })).response ?? null;
     return value === null ? null : new Response(this.#host, value);
   }
 
@@ -505,6 +704,47 @@ export class Page extends Handle implements AsyncDisposable {
   }
 
   /**
+   * Opens a scoped WebSocket CDP endpoint for a third-party automation library (Playwright, Puppeteer, Browser Use) showing only the lent page's Session (ADR 0089). Checks `Host`, `Origin` and a per-attach header token, marks the Session `Lent` (refusing a second lend on the Session with `session_reserved`), marks program results unguarded, stops Secret typing while attached, and re-applies Session state when the attach ends. Raises `capability_unavailable` on Firefox, WebKit, or a `stealth` Session without `stealth.allow_runtime`.
+   *
+   * @experimental
+   */
+  async lend(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.CdpEndpointOpened> {
+    warnExperimental("page.lend");
+    return this.#host.call("page.lend", { pageId: this.#host.id }, { signal: options.signal });
+  }
+
+  /**
+   * Reads or mutates `window.localStorage` (`items`, `get_item`, `set_item`, `remove_item`, `clear`) on the page's current origin. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+   *
+   * @experimental
+   */
+  async localStorage(action: types.PageStorageParams["action"]): Promise<types.PageStorageResult> {
+    warnExperimental("page.local_storage");
+    return this.#host.call("page.local_storage", { pageId: this.#host.id, action }, {});
+  }
+
+  /**
+   * Opens a raw CDP session on the page over the program's own connection, reaching only its page's target (ADR 0085). Marks results unguarded, records the attach in the Audit log, stops Secret typing while open, holds the page for the browser pool, and binds to a handler's lease check. Raises `capability_unavailable` on Firefox and WebKit.
+   *
+   * @experimental
+   */
+  async newCDPSession(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<CDPSession> {
+    warnExperimental("page.new_cdp_session");
+    const opened = await this.#host.call("page.new_cdp_session", { pageId: this.#host.id }, { signal: options.signal });
+    return new CDPSession(this.#host.child(opened.cdpSessionId));
+  }
+
+  /**
+   * Waits for a person in the headful window or the Live view, stopping every enclosing clock while Limits keep counting, holding the page's later Gestures while reads and waits run, and ending when `until` holds or a person answers `page.pause_answer` (ADRs 0092 and 0113). Closing the page's window or quitting the browser ends the pause with `call_cancelled` naming what closed, never `human_pause_declined`.
+   *
+   * @experimental
+   */
+  async pause(options: { readonly reason?: types.PagePauseParams["reason"] | undefined; readonly timeout?: types.PagePauseParams["timeout"] | undefined; readonly until?: types.PagePauseParams["until"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.HumanPauseResult> {
+    warnExperimental("page.pause");
+    return this.#host.call("page.pause", defined({ pageId: this.#host.id, reason: options.reason, timeout: timeoutOf(options.timeout, "timeout.human_pause"), until: options.until }), { signal: options.signal, deadline: { key: "timeout.human_pause", value: options.timeout } });
+  }
+
+  /**
    * Reads the named fields from the page's current document in one call and answers each one's value: a value field's from the first element its CSS or XPath locator finds, its text or one attribute, optionally a `match` group, then its Value transform; a list's from every element its locator finds; rows' from each element a base locator finds, each row one object of its fields read under that element. A value the page does not give is null, and `unread` names it with why: a row lacking a field keeps its other fields. It never waits: an absent element is an answer. It needs neither layout nor pixels, so every tier serves it, and in the browser it is one read of the page whatever the number of fields.
    *
    * @experimental
@@ -515,13 +755,13 @@ export class Page extends Handle implements AsyncDisposable {
   }
 
   /**
-   * Loads the page's document again and waits for its `load` event, answering the document's response: a 404 or a 500 is a response, a value. A navigation that reaches no document raises `navigation_failed`, and one another navigation supersedes before it committed `navigation_interrupted`.
+   * Loads the page's document again and waits for its `load` event, answering the document's response: a 404 or a 500 is a response, a value. A navigation that reaches no document raises `navigation_failed`, one another navigation supersedes before it committed `navigation_interrupted`, and one past its `timeout`, or `timeout.navigation` without one, `deadline_exceeded`.
    *
    * @experimental
    */
-  async reload(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<Response | null> {
+  async reload(options: { readonly timeout?: types.PageParams["timeout"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<Response | null> {
     warnExperimental("page.reload");
-    const value = (await this.#host.call("page.reload", { pageId: this.#host.id }, { signal: options.signal })).response ?? null;
+    const value = (await this.#host.call("page.reload", defined({ pageId: this.#host.id, timeout: timeoutOf(options.timeout, "timeout.navigation") }), { signal: options.signal, deadline: { key: "timeout.navigation", value: options.timeout } })).response ?? null;
     return value === null ? null : new Response(this.#host, value);
   }
 
@@ -533,6 +773,16 @@ export class Page extends Handle implements AsyncDisposable {
   async request(url: types.PageRequestParams["url"], options: { readonly headers?: types.PageRequestParams["headers"] | undefined; readonly jsonSecrets?: types.PageRequestParams["jsonSecrets"] | undefined; readonly maxRedirects?: types.PageRequestParams["maxRedirects"] | undefined; readonly method?: types.PageRequestParams["method"] | undefined; readonly postData?: types.PageRequestParams["postData"] | undefined; readonly secretHeaders?: types.PageRequestParams["secretHeaders"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<Response> {
     warnExperimental("page.request");
     return new Response(this.#host, await this.#host.call("page.request", defined({ pageId: this.#host.id, url, headers: options.headers, jsonSecrets: options.jsonSecrets, maxRedirects: options.maxRedirects, method: options.method, postData: options.postData, secretHeaders: options.secretHeaders }), { signal: options.signal }));
+  }
+
+  /**
+   * Reads or mutates `window.sessionStorage` (`items`, `get_item`, `set_item`, `remove_item`, `clear`) on the page's current origin (per-page tab storage). Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+   *
+   * @experimental
+   */
+  async sessionStorage(action: types.PageStorageParams["action"]): Promise<types.PageStorageResult> {
+    warnExperimental("page.session_storage");
+    return this.#host.call("page.session_storage", { pageId: this.#host.id, action }, {});
   }
 
   /**
@@ -671,9 +921,9 @@ export class Locator extends Handle {
    *
    * @experimental
    */
-  async fill(value: types.FillParams["value"], options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
+  async fill(value: types.FillParams["value"], options: { readonly secret?: types.FillParams["secret"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.Acted> {
     warnExperimental("locator.fill");
-    return this.#host.call("locator.fill", { locator: this.#host.id, value }, { signal: options.signal });
+    return this.#host.call("locator.fill", defined({ locator: this.#host.id, value, secret: options.secret }), { signal: options.signal });
   }
 
   /**
@@ -766,5 +1016,47 @@ export class Schedule extends Handle {
   async info(options: { readonly timeout?: types.ScheduleParams["timeout"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.ScheduleInfo> {
     warnExperimental("schedule.info");
     return this.#host.call("schedule.info", defined({ scheduleId: this.#host.id, timeout: timeoutOf(options.timeout, "timeout.wait") }), { signal: options.signal, deadline: { key: "timeout.wait", value: options.timeout } });
+  }
+}
+
+let idInCDPSession: (handle: CDPSession) => types.CdpSessionId;
+
+/** @internal The ID `handle`'s calls carry, for a Product's package whose own calls name it (ADR 0093); never for programs. */
+export function idOfCDPSession(handle: CDPSession): types.CdpSessionId {
+  return idInCDPSession(handle);
+}
+
+/** A `cdp_session` a program holds: the members the catalog gives it (ADR 0099). */
+export class CDPSession extends Handle {
+  static {
+    idInCDPSession = (handle) => handle.#host.id;
+  }
+
+  readonly #host: HandleHost<types.CdpSessionId, CollieOperationTypes>;
+
+  /** @internal The engine's answer, or the handle that builds it, makes one; a program never constructs one. */
+  constructor(host: HandleHost<types.CdpSessionId, CollieOperationTypes>) {
+    super(host, "cdp_session", "cdp_session_id", { type: "CdpSessionId" });
+    this.#host = host;
+  }
+
+  /**
+   * Closes the raw CDP session, releasing its page hold and external-reader mark; closing an already-closed CDP session succeeds.
+   *
+   * @experimental
+   */
+  async close(options: { readonly signal?: AbortSignal | undefined } = {}): Promise<types.CdpSessionClosed> {
+    warnExperimental("cdp_session.close");
+    return this.#host.call("cdp_session.close", { cdpSessionId: this.#host.id }, { signal: options.signal });
+  }
+
+  /**
+   * Sends a raw CDP command on the CDP session's page target without queuing behind a Collie call (ADR 0085). Refuses commands that attach or close other targets, close the target, or close a Borrowed browser with `cdp_command_refused`.
+   *
+   * @experimental
+   */
+  async send(method: types.CdpSessionSendParams["method"], options: { readonly params?: types.CdpSessionSendParams["params"] | undefined; readonly signal?: AbortSignal | undefined } = {}): Promise<types.CdpSessionAnswer["result"]> {
+    warnExperimental("cdp_session.send");
+    return (await this.#host.call("cdp_session.send", defined({ cdpSessionId: this.#host.id, method, params: options.params }), { signal: options.signal })).result;
   }
 }

@@ -17,14 +17,10 @@
 //! the Resource governor, and a request charged in Usage. The first copy
 //! that answers wins, the other cancelled; Provenance records the hedge.
 
-#![expect(
-    clippy::disallowed_types,
-    reason = "each table is read and written in one step, before any `.await` and never under another lock, so there is no lock order to test under loom (ADR 0060)"
-)]
-
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+
+use crate::sync::{Mutex, MutexGuard};
 
 use bytes::Bytes;
 use goodfetch_engine::admission::{Room, SecondCopies};
@@ -140,20 +136,23 @@ impl Identity {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    mutex.lock()
 }
 
 impl Redundant {
-    /// A Run's, under its settings.
-    pub(crate) fn of(settings: &Resolved) -> Self {
+    /// A Run's, under its settings, binding its locks to `owner` (ADR 0148).
+    pub(crate) fn owned(settings: &Resolved, owner: goodfetch_engine::sync::StateOwner) -> Self {
         let hedges = settings.get::<bool>(&FETCH_HEDGE_ENABLED).then(|| Hedges {
-            latencies: Mutex::new(Latencies::default()),
-            budget: Mutex::new(Budget::new(settings.get(&FETCH_HEDGE_MAX_PERCENT))),
+            latencies: Mutex::owned(Latencies::default(), owner.clone()),
+            budget: Mutex::owned(
+                Budget::new(settings.get(&FETCH_HEDGE_MAX_PERCENT)),
+                owner.clone(),
+            ),
         });
         Self {
             hedges,
             coalesces: settings.get(&FETCH_COALESCE),
-            in_flight: Mutex::new(BTreeMap::new()),
+            in_flight: Mutex::owned(BTreeMap::new(), owner),
         }
     }
 
@@ -314,7 +313,9 @@ impl Lead<'_> {
 
 impl Drop for Lead<'_> {
     fn drop(&mut self) {
-        lock(&self.redundant.in_flight).remove(&self.identity);
+        if let Some(mut in_flight) = self.redundant.in_flight.lock_on_drop() {
+            in_flight.remove(&self.identity);
+        }
     }
 }
 

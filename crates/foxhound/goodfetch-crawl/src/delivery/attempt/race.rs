@@ -193,9 +193,11 @@ impl On<'_> {
                 ) {
                     let _ = run.charging.reclassify_request_as_cache_hit().await;
                 }
-                self.lessons
-                    .learn(tiers, page_id, &leased.crawl_request)
-                    .await;
+                if !leased.is_revisit {
+                    self.lessons
+                        .learn(tiers, page_id, &leased.crawl_request)
+                        .await;
+                }
                 record_tier(
                     &run.trace,
                     leased,

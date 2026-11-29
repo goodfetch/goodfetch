@@ -12,6 +12,7 @@
     reason = "test code, where STYLE.md allows unwrap; Clippy's test exemption does not reach integration-test helpers"
 )]
 
+mod browser_host;
 mod case_log;
 mod client_case;
 mod gate;
@@ -25,6 +26,7 @@ mod protocol;
 mod read_command;
 mod refusals;
 mod self_test;
+mod smart_app_control;
 mod write_command;
 
 use std::path::{Path, PathBuf};

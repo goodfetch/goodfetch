@@ -16,6 +16,11 @@ impl ErrorCode {
     /// The `offline` setting refused a pinned download the call needed. Run the Product's `browser install` beforehand where the cache is writable, point `GOODFETCH_BROWSERS_PATH` at a prepared cache, or lift `offline` where it was set.
     pub const ARTIFACT_UNAVAILABLE_OFFLINE: Self = ErrorCode::from_static("artifact_unavailable_offline");
 
+    /// `authority_key_mismatch`, in the `refused` group, not retryable.
+    ///
+    /// The Daemon at the Lead Daemon's address presented no certificate authority whose public key has the SHA-256 that `group join` pins, so the Daemon sent it nothing: the address leads elsewhere, or the key was copied wrong. Take the key `group token` answers on the Lead Daemon.
+    pub const AUTHORITY_KEY_MISMATCH: Self = ErrorCode::from_static("authority_key_mismatch");
+
     /// `blocked`, in the `page` group, not retryable.
     ///
     /// The site refused the document a navigation reached with a Block cause the engine cannot get past, such as a rate limit, an IP block or a challenge: raised by the call that waited for that navigation, or else by the page's next call. The Session stays open with its cookies, never replaced, and nothing waits on the site's `Retry-After`: the program decides whether to wait, open another Session or pause for a person. The details name the cause, the URL, the status and `retry_after`, the time the site asked for or `null`.
@@ -30,6 +35,16 @@ impl ErrorCode {
     ///
     /// The browser no longer holds the response's body, as after the page navigated away or once its buffer evicted it, or the response has none, as a redirect's: the engine keeps a body only for a response obtained through `page.wait_for_request_finished`, `route.fetch` or `page.request`, which the fix names. Where Playwright and Puppeteer say "Request content was evicted from inspector cache". A retry finds the body gone all the same.
     pub const BODY_UNAVAILABLE: Self = ErrorCode::from_static("body_unavailable");
+
+    /// `borrow_requires_cdp`, in the `program` group, not retryable.
+    ///
+    /// `run.borrow()` requires a Chromium-family browser speaking CDP: Playwright's Firefox and WebKit expose no CDP and cannot be borrowed (ADRs 0056 and 0089).
+    pub const BORROW_REQUIRES_CDP: Self = ErrorCode::from_static("borrow_requires_cdp");
+
+    /// `browser_borrowed`, in the `refused` group, not retryable.
+    ///
+    /// A Borrowed browser serves one Run at a time and cannot be shared across a second Run or across multiple Partitions of a Partitioned crawl.
+    pub const BROWSER_BORROWED: Self = ErrorCode::from_static("browser_borrowed");
 
     /// `browser_host_outdated`, in the `unavailable` group, not retryable.
     ///
@@ -58,7 +73,7 @@ impl ErrorCode {
 
     /// `browser_sandbox_unavailable`, in the `unavailable` group, not retryable.
     ///
-    /// Chromium's sandbox cannot start on this host, so the engine launches no browser. `environment` names what refuses it (Docker's or containerd's default seccomp profile, Kubernetes' `RuntimeDefault`, Ubuntu's AppArmor restriction on unprivileged user namespaces, or `unknown` for a refusal the probe does not recognise, which the message names), and `fix` the fix; an Operator policy may instead switch `security.browser_sandbox` off, which the run reports.
+    /// Chromium's sandbox cannot start on this host, so the engine launches no browser. `environment` names what refuses it (WSL1, Docker's or containerd's default seccomp profile, Kubernetes' `RuntimeDefault`, Ubuntu's AppArmor restriction on unprivileged user namespaces, or `unknown` for a refusal the probe does not recognise, which the message names), and `fix` the fix; an Operator policy may instead switch `security.browser_sandbox` off, which the run reports.
     pub const BROWSER_SANDBOX_UNAVAILABLE: Self = ErrorCode::from_static("browser_sandbox_unavailable");
 
     /// `call_cancelled`, in the `unavailable` group, not retryable.
@@ -70,6 +85,11 @@ impl ErrorCode {
     ///
     /// A capability this engine cannot provide where a setting asks for it, such as a Session opening from a Session source of a kind this engine does not read: the details name the setting, the layer that set it and what it asked for, and its fix names the value that does without it.
     pub const CAPABILITY_UNAVAILABLE: Self = ErrorCode::from_static("capability_unavailable");
+
+    /// `cdp_command_refused`, in the `refused` group, not retryable.
+    ///
+    /// The engine refused a raw CDP command sent through a CDP session or a Lent page: commands that attach or close other targets, close the target, or on a Borrowed browser close or crash the browser are refused. The details name the `method` and `reason`.
+    pub const CDP_COMMAND_REFUSED: Self = ErrorCode::from_static("cdp_command_refused");
 
     /// `cdp_url_not_allowed`, in the `refused` group, not retryable.
     ///
@@ -161,6 +181,11 @@ impl ErrorCode {
     /// The dialog was answered already, by an earlier `accept` or `dismiss`, or it closed, its handler having ended or the dialog having got its default: the first answer stands and this one changed nothing.
     pub const DIALOG_ALREADY_HANDLED: Self = ErrorCode::from_static("dialog_already_handled");
 
+    /// `domain_not_allowed`, in the `refused` group, not retryable.
+    ///
+    /// A top-level navigation, new tab, or cookie operation targeted a registrable domain outside the Session source's bound `domains` (ADRs 0056 and 0092).
+    pub const DOMAIN_NOT_ALLOWED: Self = ErrorCode::from_static("domain_not_allowed");
+
     /// `edge_handlers_unsupported`, in the `program` group, not retryable.
     ///
     /// The program runs on an edge runtime, Cloudflare Workers, Vercel's edge runtime or Deno Deploy, which ends what it runs with its request, and asked for code the engine would call after it: a crawl's handlers, an SDK handler, a Hook in code or a lent page. Nothing was sent. Run that code as a Recipe on the Daemon, and start or poll its Run from the edge function.
@@ -223,7 +248,7 @@ impl ErrorCode {
 
     /// `extract_handler_failed`, in the `program` group, not retryable.
     ///
-    /// The Extractor `content.extractor` names answered `extract.content` with what the engine cannot take: an answer it cannot read, a result whose shape is not `{ title, text, markdown, metadata }`, or an Error code the catalog does not know. Its text is logged, never returned. The details name the Extractor and the page's URL. Fix the Extractor, or set `content.extractor` to a built-in one.
+    /// The Extractor `content.extractor` names raised an exception or answered `extract.content` with what the engine cannot take: an answer it cannot read, a result whose shape is not `{ title, text, markdown, metadata }`, or an Error code the catalog does not know. For a process Plugin, its text is logged, never returned. The details name the Extractor and the page's URL, and for an SDK handler its `handler` and the exception's type, message and stack. Fix the Extractor, or set `content.extractor` to a built-in one.
     pub const EXTRACT_HANDLER_FAILED: Self = ErrorCode::from_static("extract_handler_failed");
 
     /// `extractor_unavailable`, in the `unavailable` group, retryable.
@@ -241,6 +266,31 @@ impl ErrorCode {
     /// A file, such as a run state or a Checkpoint, is of a format version this engine cannot read: a newer minor or major, written by a newer engine, which `fix` says to upgrade to, or an older major, which `upgrade-files` upgrades. The file is left as it is.
     pub const FORMAT_VERSION_UNSUPPORTED: Self = ErrorCode::from_static("format_version_unsupported");
 
+    /// `group_exists`, in the `refused` group, not retryable.
+    ///
+    /// This Daemon belongs to a Daemon group already, so `group init` forms no other: a Daemon forms or joins one group, and stays in it until it leaves.
+    pub const GROUP_EXISTS: Self = ErrorCode::from_static("group_exists");
+
+    /// `group_lead_unreachable`, in the `unavailable` group, retryable.
+    ///
+    /// Nothing answered at the Lead Daemon's peer address, or the peer link closed before its answer: check the address and that the Lead Daemon runs, then try again.
+    pub const GROUP_LEAD_UNREACHABLE: Self = ErrorCode::from_static("group_lead_unreachable");
+
+    /// `group_member_exists`, in the `refused` group, not retryable.
+    ///
+    /// The Daemon group has a Group member of this name already, so the Daemon joins under another. The join token stays valid for it.
+    pub const GROUP_MEMBER_EXISTS: Self = ErrorCode::from_static("group_member_exists");
+
+    /// `group_member_unknown`, in the `refused` group, not retryable.
+    ///
+    /// The Daemon group has no Group member of this name, so nothing was revoked: it left already, was revoked, or never joined.
+    pub const GROUP_MEMBER_UNKNOWN: Self = ErrorCode::from_static("group_member_unknown");
+
+    /// `group_politeness_unshared`, in the `refused` group, not retryable.
+    ///
+    /// A Daemon group of more than one Group member requires a shared Politeness store (`politeness.store`), or `politeness.sharing: per_daemon` in its Operator policy to keep Politeness per Daemon.
+    pub const GROUP_POLITENESS_UNSHARED: Self = ErrorCode::from_static("group_politeness_unshared");
+
     /// `header_forbidden`, in the `program` group, not retryable.
     ///
     /// A seed, enqueue or Hook tried to set a header the engine owns (`Host`, `Cookie`, `Authorization`, `Proxy-*`, or a method-override header), so nothing was added or changed. The details name the forbidden header. Remove the header, or use the engine's own session, proxy or method APIs instead.
@@ -251,15 +301,50 @@ impl ErrorCode {
     /// A header value the engine would send holds a CR, an LF or a NUL, which could end the header and start another, so it is refused before it reaches the wire or the browser. The details name the header and the character, never the value. Remove the character from the value.
     pub const HEADER_VALUE_INVALID: Self = ErrorCode::from_static("header_value_invalid");
 
+    /// `hook_duplicate`, in the `program` group, not retryable.
+    ///
+    /// A scope's `hooks` setting or a crawl declares a second Hook of a name one of its Hooks already carries, so opening the scope or declaring the Hook failed at once, with no I/O: a name identifies one Hook, in `hook_failed`, in the Run trace and for a test's `runHook`. The details name the Hook and its stage. Give each Hook its own `name`.
+    pub const HOOK_DUPLICATE: Self = ErrorCode::from_static("hook_duplicate");
+
     /// `hook_failed`, in the `program` group, retryable.
     ///
     /// A Hook raised, so its work failed: an attempt commits nothing, and one that failed at the Record stage commits none of what it staged. The message always names the exception. The details name the stage, the Hook, the request's Label (`null` at a lifecycle stage or outside a crawl), the exception's type, message and stack, and the Goodfetch code raised inside (`null` for the program's own exception). A wrapped code is retried when its own retryable flag says so; in a crawl, the program's own exception only when `crawl.retry.handler_failed` is on, since a bug fails the same way every time, and either retry draws on `crawl.retry.max`.
     pub const HOOK_FAILED: Self = ErrorCode::from_static("hook_failed");
 
+    /// `human_pause_declined`, in the `refused` group, not retryable.
+    ///
+    /// A person declined the step `page.pause()` asked for, rather than finishing it. The details name the person and their note, when they gave one; the page stays open.
+    pub const HUMAN_PAUSE_DECLINED: Self = ErrorCode::from_static("human_pause_declined");
+
     /// `internal`, in the `internal` group, not retryable.
     ///
     /// A bug in Goodfetch: an object such as a Session or a page received an event its state cannot receive. Report it with the object, the state and the event its details carry.
     pub const INTERNAL: Self = ErrorCode::from_static("internal");
+
+    /// `join_token_refused`, in the `refused` group, not retryable.
+    ///
+    /// The Lead Daemon refused the join token: it minted no such token, or the token was used or is past its 30 minutes. Mint another with `group token` on the Lead Daemon and run `group join` with it.
+    pub const JOIN_TOKEN_REFUSED: Self = ErrorCode::from_static("join_token_refused");
+
+    /// `lead_cannot_leave`, in the `refused` group, not retryable.
+    ///
+    /// The Lead Daemon cannot leave its Daemon group, nor be revoked from it, while it is the Lead Daemon: promote another Group member first, then remove this one.
+    pub const LEAD_CANNOT_LEAVE: Self = ErrorCode::from_static("lead_cannot_leave");
+
+    /// `lead_epoch_stale`, in the `refused` group, not retryable.
+    ///
+    /// A Group member received a peer message carrying a lower lead epoch than the highest it has recorded, so the sender is a former Lead Daemon, or a Group member that has not yet learnt of the current one, and the message is refused. The sender records the higher epoch from the details and acts as an ordinary Group member.
+    pub const LEAD_EPOCH_STALE: Self = ErrorCode::from_static("lead_epoch_stale");
+
+    /// `lead_unconfirmed`, in the `unavailable` group, retryable.
+    ///
+    /// The Lead Daemon has not yet confirmed its lead epoch with a majority of its last-known Group members: wait for a majority to come within reach, or confirm by hand with `group lead --confirm` once you have verified no other Lead Daemon runs.
+    pub const LEAD_UNCONFIRMED: Self = ErrorCode::from_static("lead_unconfirmed");
+
+    /// `lead_unreachable`, in the `unavailable` group, retryable.
+    ///
+    /// The Daemon group's Lead Daemon, or the local Group member named by this machine's group redirect row, cannot be reached to check or grant a Usage ledger Slice or verify a sign-in: live Runs continue spending held Slices until they need a new one, and new Runs needing a Slice or sign-in wait until the Lead Daemon or Group member returns (or `group leave` removes the redirect row).
+    pub const LEAD_UNREACHABLE: Self = ErrorCode::from_static("lead_unreachable");
 
     /// `limit_not_understood`, in the `refused` group, not retryable.
     ///
@@ -331,15 +416,35 @@ impl ErrorCode {
     /// The call asks a Daemon about itself, and this engine is an Attached engine. Ask the Daemon of the major, found through its runtime file, or run `daemon status`.
     pub const NOT_A_DAEMON: Self = ErrorCode::from_static("not_a_daemon");
 
+    /// `not_in_a_group`, in the `refused` group, not retryable.
+    ///
+    /// This Daemon belongs to no Daemon group, so it has none to leave: form one with `group init`, or join one with `group join`.
+    pub const NOT_IN_A_GROUP: Self = ErrorCode::from_static("not_in_a_group");
+
     /// `not_in_product`, in the `unavailable` group, not retryable.
     ///
     /// The running engine's Product does not carry what was asked: a Client that needs Foxhound reached a Collie engine, or a call, a setting or a value only Foxhound carries reached one. Run it with Foxhound, which contains everything Collie does, or connect to a Foxhound engine.
     pub const NOT_IN_PRODUCT: Self = ErrorCode::from_static("not_in_product");
 
+    /// `not_lead_daemon`, in the `refused` group, not retryable.
+    ///
+    /// Only a Daemon group's Lead Daemon mints join tokens, and this Daemon is not one: run `group token` on the Lead Daemon, or `group init` to form a group with this Daemon as its Lead Daemon.
+    pub const NOT_LEAD_DAEMON: Self = ErrorCode::from_static("not_lead_daemon");
+
     /// `not_verified`, in the `page` group, not retryable.
     ///
     /// The program asked AI work for its output only if verified, and its Verdict is not `verified`, so no output is returned. The details hold the Verdict, the reasons it is not `verified` and the model's claim, which is never proof; the result itself still holds how the work ended.
     pub const NOT_VERIFIED: Self = ErrorCode::from_static("not_verified");
+
+    /// `notification_channel_unavailable`, in the `unavailable` group, retryable.
+    ///
+    /// No one answers for the Notification channel `notifications.channels.<name>` names: no built-in has its type and no installed Plugin of the Notification channel kind does, its Plugin cannot start, or it is a handler the program registered that left its call unanswered. The details name the channel. Install the Plugin or name another channel, or retry once the program reads its Notification channel's calls again.
+    pub const NOTIFICATION_CHANNEL_UNAVAILABLE: Self = ErrorCode::from_static("notification_channel_unavailable");
+
+    /// `notification_handler_failed`, in the `program` group, not retryable.
+    ///
+    /// The Notification channel `notifications.channels.<name>` names answered `notification.send` with what the engine cannot take: an answer it cannot read, a result whose shape is not `{ delivered }`, `delivered: false`, or an Error code the catalog does not know. Its text is logged, never returned. The details name the channel and the event ID. Fix the channel Plugin or SDK handler, or choose another channel.
+    pub const NOTIFICATION_HANDLER_FAILED: Self = ErrorCode::from_static("notification_handler_failed");
 
     /// `page_check_failed`, in the `page` group, not retryable.
     ///
@@ -401,15 +506,85 @@ impl ErrorCode {
     /// Only a person gives this answer: no agent surface, SDK, script or command run under `--json` or without a terminal may, and no Client that reaches the engine from another machine, through an Exposed Daemon's address or a gateway, whatever surface it claims. Run the Operation's command in a terminal on the engine's machine, where the CLI has one, or answer it in the Kennel there.
     pub const PERSON_REQUIRED: Self = ErrorCode::from_static("person_required");
 
+    /// `plugin_artifact_refused`, in the `refused` group, not retryable.
+    ///
+    /// The Plugin's registry served an artifact the engine refuses to install: an image index or manifest it does not read, no artifact for the host's platform, or a bundle with an entry whose path leaves it, a link whose target leaves it, a device file, or more entries or bytes than a bundle may hold. The message names the reason; nothing is left in the Plugin store.
+    pub const PLUGIN_ARTIFACT_REFUSED: Self = ErrorCode::from_static("plugin_artifact_refused");
+
+    /// `plugin_attestation_invalid`, in the `refused` group, not retryable.
+    ///
+    /// A third-party Plugin's OCI artifact carried no valid provenance attestation matching the signer identity recorded in the Plugin index, so nothing was installed. Allow its exact digest in Operator policy (`plugins.<name>.allow = true` and `plugins.<name>.digest`) only if you trust that exact artifact without an index-matched attestation.
+    pub const PLUGIN_ATTESTATION_INVALID: Self = ErrorCode::from_static("plugin_attestation_invalid");
+
+    /// `plugin_call_back_refused`, in the `refused` group, not retryable.
+    ///
+    /// The engine refused a Plugin's call back: it came while the Plugin served no call the engine made to it, it named another call's `call_id`, or it asked for what the Plugin may not do, such as a `net.fetch` other than `GET` or `HEAD` toward a destination checked as a page's, which is an Effect, or a request that sets a header the engine sets itself. Call back only while serving a call, with that call's `call_id`.
+    pub const PLUGIN_CALL_BACK_REFUSED: Self = ErrorCode::from_static("plugin_call_back_refused");
+
+    /// `plugin_changed`, in the `refused` group, not retryable.
+    ///
+    /// A third-party Plugin recorded in the Run's state now has a different digest in the Plugin store than when the Run used it, so the resume was refused rather than switching third-party code silently. Pass `--accept-plugin-change <name>` (`accept_plugin_change`) to accept the change and record it in run state and the Audit log, or restore the previous Plugin digest.
+    pub const PLUGIN_CHANGED: Self = ErrorCode::from_static("plugin_changed");
+
     /// `plugin_crashed`, in the `unavailable` group, retryable.
     ///
     /// The process Plugin crashed while it held the call, and restarts with backoff. A read or an idempotent write fails with it and is retried under its lease; an Effect with no check is never retried blindly, but reported uncertain for Reconciliation instead. Repeated crashes quarantine the Plugin.
     pub const PLUGIN_CRASHED: Self = ErrorCode::from_static("plugin_crashed");
 
+    /// `plugin_digest_mismatch`, in the `refused` group, not retryable.
+    ///
+    /// The Plugin lockfile pins the Plugin's name to another image index digest than the one its reference gives, so nothing is installed and the lockfile is left as it was. Give the reference with the pinned digest, or remove the Plugin's entry from the lockfile to accept the new one.
+    pub const PLUGIN_DIGEST_MISMATCH: Self = ErrorCode::from_static("plugin_digest_mismatch");
+
+    /// `plugin_fetch_failed`, in the `unavailable` group, retryable.
+    ///
+    /// The engine sent a Plugin's `net.fetch` and got no response: its host had no address, no connection to it could be opened, or the connection broke before the whole response arrived. Nothing about the destination's egress check failed; ask again later, or check that the host is up and reachable from the engine's machine.
+    pub const PLUGIN_FETCH_FAILED: Self = ErrorCode::from_static("plugin_fetch_failed");
+
+    /// `plugin_index_stale`, in the `refused` group, not retryable.
+    ///
+    /// The Plugin index failed signature verification, carried an older freshness `version` than the last one seen, or passed its 14-day expiry. An expired index blocks loading third-party Plugins because revocation can no longer be checked; first-party Plugins still load. Refresh the index or import a fresh signed one with `goodfetch plugin index import <file>`.
+    pub const PLUGIN_INDEX_STALE: Self = ErrorCode::from_static("plugin_index_stale");
+
+    /// `plugin_installed`, in the `refused` group, not retryable.
+    ///
+    /// The Plugin store holds a version of the Plugin already, and the Plugin lockfile does not pin its name to the reference's digest, so nothing is pulled and the lockfile is left as it was. `plugin update` replaces an installed Plugin.
+    pub const PLUGIN_INSTALLED: Self = ErrorCode::from_static("plugin_installed");
+
+    /// `plugin_limit_exceeded`, in the `unavailable` group, not retryable.
+    ///
+    /// The process Plugin exceeded its memory, CPU time, process count or open-file limit and was killed under the crash rules. Not retryable; raise the Plugin's limit in its manifest and Operator policy, or fix the Plugin.
+    pub const PLUGIN_LIMIT_EXCEEDED: Self = ErrorCode::from_static("plugin_limit_exceeded");
+
+    /// `plugin_lockfile_invalid`, in the `refused` group, not retryable.
+    ///
+    /// The Plugin lockfile, `goodfetch-plugins.lock`, is not TOML, holds a field a lockfile has not, or pins one Plugin name twice, so the engine leaves it as it is and installs nothing. The message names the fault; correct the file, or restore it from version control. A lockfile of a version this engine does not read fails with `format_version_unsupported` instead.
+    pub const PLUGIN_LOCKFILE_INVALID: Self = ErrorCode::from_static("plugin_lockfile_invalid");
+
     /// `plugin_manifest_mismatch`, in the `unavailable` group, not retryable.
     ///
     /// The Plugin's answer to `hello` differs from its approved manifest in its kinds, its Hook stages, its plugin protocol range or its network level, so the engine stops the instance before any call. Approve the Plugin's current manifest again, or install the version that was approved.
     pub const PLUGIN_MANIFEST_MISMATCH: Self = ErrorCode::from_static("plugin_manifest_mismatch");
+
+    /// `plugin_name_ambiguous`, in the `program` group, not retryable.
+    ///
+    /// The Plugin name is ambiguous or closely resembles an entry in the Plugin index (typosquatting protection) and was given without an exact `@sha256:<hex>` digest, so nothing was installed. Use the exact index entry name or pass the full OCI reference pinned by its `@sha256:<hex>` digest.
+    pub const PLUGIN_NAME_AMBIGUOUS: Self = ErrorCode::from_static("plugin_name_ambiguous");
+
+    /// `plugin_not_allowed`, in the `refused` group, not retryable.
+    ///
+    /// The Operator policy does not let the Plugin load: it is not first-party and `plugins.<name>.allow` is not `true`, `plugins.<name>.allow` is `false`, or `plugins.<name>.digest` pins it to another digest than the one installed. A Private component is never first-party. The details name the Plugin, the reason and, for a pin, both digests; the `fix` names the Operator policy entry to set, or `goodfetch plugin add <reference>`, which writes it after a person approves it.
+    pub const PLUGIN_NOT_ALLOWED: Self = ErrorCode::from_static("plugin_not_allowed");
+
+    /// `plugin_permission_denied`, in the `refused` group, not retryable.
+    ///
+    /// The Plugin needs a permission the Operator policy has not approved for it: `effects`, `page_script` or `session_credentials` for a domain, a Secret reference, a Secret reference's value, a browser's digest, or `direct`. Each is approved on its own, under `plugins.<name>.approved`. The details name the Plugin and the permission; the `fix` names the Operator policy entry to set, or `goodfetch plugin add <reference>`, which writes it after a person approves it.
+    pub const PLUGIN_PERMISSION_DENIED: Self = ErrorCode::from_static("plugin_permission_denied");
+
+    /// `plugin_price_unknown`, in the `refused` group, not retryable.
+    ///
+    /// A Plugin call cannot run under a currency Limit because the Plugin declares a spend unit with no price, which a currency Limit treats as unbounded. Set a price for the unit in Operator policy (`plugins.<name>.spend.<unit>.price`), or remove the currency Limit.
+    pub const PLUGIN_PRICE_UNKNOWN: Self = ErrorCode::from_static("plugin_price_unknown");
 
     /// `plugin_protocol_unsupported`, in the `unavailable` group, not retryable.
     ///
@@ -421,10 +596,35 @@ impl ErrorCode {
     /// The process Plugin crashed three times within 10 minutes of the run, so it stays quarantined for the rest of the run: its queued and later calls fail with this code, and one "a Plugin quarantined" Notification is sent. A later run starts it again; fix or replace the Plugin first.
     pub const PLUGIN_QUARANTINED: Self = ErrorCode::from_static("plugin_quarantined");
 
+    /// `plugin_revoked`, in the `refused` group, not retryable.
+    ///
+    /// The Plugin's digest or signer is on the Plugin index's revocation list: running instances are stopped at once, new starts are refused, and the revocation is recorded in the Audit log.
+    pub const PLUGIN_REVOKED: Self = ErrorCode::from_static("plugin_revoked");
+
+    /// `plugin_signer_changed`, in the `refused` group, not retryable.
+    ///
+    /// The target Plugin release was signed by a different signer identity than the previously installed release, so nothing was updated. Review the previous and new signer identities and re-run `plugin update` interactively to approve the signer change.
+    pub const PLUGIN_SIGNER_CHANGED: Self = ErrorCode::from_static("plugin_signer_changed");
+
     /// `policy_conflict`, in the `refused` group, not retryable.
     ///
     /// The Operator policy's digest changed since it was read, as by a hand edit, so nothing was written; `fix` says to read it again.
     pub const POLICY_CONFLICT: Self = ErrorCode::from_static("policy_conflict");
+
+    /// `profile_directory_browser_mismatch`, in the `program` group, not retryable.
+    ///
+    /// The Profile directory was written by a different browser family than `session.source.browser` names, so launching on it would corrupt it (ADR 0056).
+    pub const PROFILE_DIRECTORY_BROWSER_MISMATCH: Self = ErrorCode::from_static("profile_directory_browser_mismatch");
+
+    /// `profile_directory_in_use`, in the `refused` group, not retryable.
+    ///
+    /// The Profile directory holds an active browser lock (`SingletonLock`, `lockfile`, `parent.lock`, `.parentlock`) or is a browser's default user data directory, which must be reached via `running_browser` instead (ADR 0056).
+    pub const PROFILE_DIRECTORY_IN_USE: Self = ErrorCode::from_static("profile_directory_in_use");
+
+    /// `profile_directory_newer_than_browser`, in the `unavailable` group, not retryable.
+    ///
+    /// The Profile directory was last written by a newer browser version than the engine would launch, so opening it in place would downgrade and corrupt its databases (ADR 0056).
+    pub const PROFILE_DIRECTORY_NEWER_THAN_BROWSER: Self = ErrorCode::from_static("profile_directory_newer_than_browser");
 
     /// `protocol_version_unsupported`, in the `unavailable` group, not retryable.
     ///
@@ -460,6 +660,11 @@ impl ErrorCode {
     ///
     /// The Response recording a start names cannot be read, is not WARC, is a WARC version the engine does not read, or holds a record that is not what it says, so no Run started. The details name the recording and what is wrong with it. Record the file again, or name another.
     pub const RECORDING_INVALID: Self = ErrorCode::from_static("recording_invalid");
+
+    /// `remote_debugging_disabled_by_policy`, in the `refused` group, not retryable.
+    ///
+    /// An administrator policy (such as `RemoteDebuggingAllowed = false` or `DeveloperToolsAvailability = 2`) has disabled consented remote debugging on the named running browser (ADR 0056).
+    pub const REMOTE_DEBUGGING_DISABLED_BY_POLICY: Self = ErrorCode::from_static("remote_debugging_disabled_by_policy");
 
     /// `replay_not_allowed`, in the `program` group, not retryable.
     ///
@@ -536,6 +741,11 @@ impl ErrorCode {
     /// The engine still runs the Run, so it cannot be discarded, nor a Dataset of it erased: stop it first with `run.stop` or `run.abort`, or let it finish, then try again. The details name the Run.
     pub const RUN_LIVE: Self = ErrorCode::from_static("run_live");
 
+    /// `run_moved`, in the `unavailable` group, retryable.
+    ///
+    /// The Run moved to another Group member, so this Group member no longer owns it: the receiving Group member refreshes its cached group Run index and retries once, and a Client that followed a redirect reconnects through any Group member and retries once.
+    pub const RUN_MOVED: Self = ErrorCode::from_static("run_moved");
+
     /// `run_not_found`, in the `program` group, not retryable.
     ///
     /// No Run has this Run ID: the Run index does not list it.
@@ -561,10 +771,25 @@ impl ErrorCode {
     /// This engine does not run what the start names yet, a Recipe's run or a code-free catalog run's target, so it starts no Run: the details name the start and the target's kind.
     pub const RUN_TARGET_UNBUILT: Self = ErrorCode::from_static("run_target_unbuilt");
 
+    /// `running_browser_unsupported`, in the `program` group, not retryable.
+    ///
+    /// The named running browser does not implement consented remote debugging (for example Firefox, Safari, or Brave); use Chrome or Edge, or import cookies via `installed_browser` or `state_file` (ADR 0056).
+    pub const RUNNING_BROWSER_UNSUPPORTED: Self = ErrorCode::from_static("running_browser_unsupported");
+
     /// `sample_refused`, in the `refused` group, not retryable.
     ///
     /// The sample operation refused the text.
     pub const SAMPLE_REFUSED: Self = ErrorCode::from_static("sample_refused");
+
+    /// `saved_identity_mismatch`, in the `refused` group, not retryable.
+    ///
+    /// The Saved identity cannot be reused under a different Access mode or an inconsistent proxy binding (ADR 0035); details name what it was saved with.
+    pub const SAVED_IDENTITY_MISMATCH: Self = ErrorCode::from_static("saved_identity_mismatch");
+
+    /// `saved_identity_not_found`, in the `program` group, not retryable.
+    ///
+    /// No Saved identity of that name exists in this Product major's store, or it expired after going unused past `saved_identity.max_unused_age` (ADR 0035).
+    pub const SAVED_IDENTITY_NOT_FOUND: Self = ErrorCode::from_static("saved_identity_not_found");
 
     /// `schedule_cap_exceeded`, in the `refused` group, not retryable.
     ///
@@ -601,6 +826,11 @@ impl ErrorCode {
     /// A Secret placeholder's value would be typed or sent where other code may read it, or to a host reached through an invalid-certificate exception, so it was not resolved. The details name the placeholder, the reference, the domain and the `reason`, never a value.
     pub const SECRET_INPUT_REFUSED: Self = ErrorCode::from_static("secret_input_refused");
 
+    /// `secret_provider_not_shared`, in the `refused` group, not retryable.
+    ///
+    /// A Daemon group refused a local-only Secret provider (`keychain:` or `secretfile:`) for `run_state.key_reference` or a rotating credential, because another Group member cannot reach it. The details name the placeholder or setting, the reference, the provider and the fix (a shared Secret provider such as Vault or `OpenBao`, a cloud secrets manager, or a Kubernetes Secret), never a value.
+    pub const SECRET_PROVIDER_NOT_SHARED: Self = ErrorCode::from_static("secret_provider_not_shared");
+
     /// `secret_unavailable`, in the `unavailable` group, not retryable.
     ///
     /// A Secret provider gave no value for a reference: a missing variable, a locked keychain, an unreachable vault, no one-time code (a TOTP seed the provider makes none from, or a code source's code that never arrived), the caller's `resolveSecret` missing or throwing, no answer within `timeout.secret`. `failure` says which, and the details name the placeholder or setting, the reference and the provider, never a value.
@@ -620,6 +850,16 @@ impl ErrorCode {
     ///
     /// A session export bundle, encrypted with age to a public key or a passphrase, did not open under the Secret reference given as its `key`: the value opens none of its recipients, is no age identity where the bundle was sealed to a public key, or the file is no bundle, asks more scrypt work than an import does, or holds more than the engine reads. `failure` says which, and the details name the reference, never its value. Give the reference of the identity or passphrase the bundle was exported to, or export it again.
     pub const SESSION_EXPORT_OPEN_FAILED: Self = ErrorCode::from_static("session_export_open_failed");
+
+    /// `session_not_savable`, in the `program` group, not retryable.
+    ///
+    /// This Session's source cannot be saved as a Saved identity directly (for example, a Profile directory used in place or a Borrowed browser); import via the named alternative instead (ADRs 0056 and 0092).
+    pub const SESSION_NOT_SAVABLE: Self = ErrorCode::from_static("session_not_savable");
+
+    /// `session_reserved`, in the `refused` group, not retryable.
+    ///
+    /// The Session already has an open lending attach (`page.lend()`): a second lend on the same Session is refused until the active attach ends so one attach's end never restores state under another (ADR 0089).
+    pub const SESSION_RESERVED: Self = ErrorCode::from_static("session_reserved");
 
     /// `setting_invalid`, in the `program` group, not retryable.
     ///
@@ -682,5 +922,5 @@ impl ErrorCode {
     pub const WEBHOOK_INVALID: Self = ErrorCode::from_static("webhook_invalid");
 
     /// Every Error code of Collie's catalog, in the catalog's order.
-    pub const COLLIE: &[Self] = &[Self::ADDRESS_FAMILY_UNAVAILABLE, Self::ARTIFACT_DOWNLOAD_FAILED, Self::ARTIFACT_UNAVAILABLE_OFFLINE, Self::BLOCKED, Self::BODY_NOT_FOUND, Self::BODY_UNAVAILABLE, Self::BROWSER_HOST_OUTDATED, Self::BROWSER_HOST_UNREACHABLE, Self::BROWSER_LAUNCH_FAILED, Self::BROWSER_NEEDS_GUI_SESSION, Self::BROWSER_NOT_INSTALLED, Self::BROWSER_SANDBOX_UNAVAILABLE, Self::CALL_CANCELLED, Self::CAPABILITY_UNAVAILABLE, Self::CDP_URL_NOT_ALLOWED, Self::CDP_URL_NOT_BROWSER, Self::CDP_URL_UNAUTHORIZED, Self::CDP_URL_UNREACHABLE, Self::CERTIFICATE_CHANGED, Self::CERTIFICATE_INVALID, Self::CHALLENGE_UNSOLVED, Self::CHECKPOINT_BEHIND, Self::CLOSED, Self::CONFINEMENT_UNAVAILABLE, Self::CONNECTION_FORKED, Self::CONNECTION_LOST, Self::CONNECTION_OVERLOADED, Self::DAEMON_DRAINING, Self::DAEMON_UNREACHABLE, Self::DEADLINE_EXCEEDED, Self::DETACH_UNSUPPORTED, Self::DIALOG_ALREADY_HANDLED, Self::EDGE_HANDLERS_UNSUPPORTED, Self::EFFECT_KEY_INVALID, Self::EFFECT_KEY_REUSED, Self::EFFECT_OUTPUT_INVALID, Self::EFFECT_UNCERTAIN, Self::EGRESS_REFUSED, Self::ENGINE_EXITED, Self::ENGINE_NOT_FOUND, Self::ENGINE_OUTPUT_INVALID, Self::ENGINE_PANICKED, Self::EVENT_LOOP_MISMATCH, Self::EXECUTABLE_BLOCKED_BY_SMART_APP_CONTROL, Self::EXTRACT_HANDLER_FAILED, Self::EXTRACTOR_UNAVAILABLE, Self::FILE_WRITE_FAILED, Self::FORMAT_VERSION_UNSUPPORTED, Self::HEADER_FORBIDDEN, Self::HEADER_VALUE_INVALID, Self::HOOK_FAILED, Self::INTERNAL, Self::LIMIT_NOT_UNDERSTOOD, Self::LIMIT_RAISE_REFUSED, Self::LIMIT_REACHED, Self::LISTENER_EVENTS_LOST, Self::LISTENER_FAILED, Self::LIVE_VIEW_VIEWER_LIMIT, Self::LOCAL_ADDRESS_UNAVAILABLE, Self::LOGGED_OUT, Self::MODEL_UNAVAILABLE, Self::NAME_LOOKUP_FAILED, Self::NAME_NOT_RESOLVED, Self::NAVIGATION_FAILED, Self::NAVIGATION_INTERRUPTED, Self::NOT_A_DAEMON, Self::NOT_IN_PRODUCT, Self::NOT_VERIFIED, Self::PAGE_CHECK_FAILED, Self::PAGE_CRASHED, Self::PAGE_EVENTS_LOST, Self::PAGE_FUNCTION_FAILED, Self::PAGE_HANDLER_FAILED, Self::PAGE_MEMORY_EXCEEDED, Self::PAGE_NAVIGATED_DURING_CALL, Self::PAGE_VALUE_INVALID, Self::PATH_NOT_WRITABLE, Self::PATH_UNSAFE, Self::PATTERN_UNSUPPORTED, Self::PERSON_REQUIRED, Self::PLUGIN_CRASHED, Self::PLUGIN_MANIFEST_MISMATCH, Self::PLUGIN_PROTOCOL_UNSUPPORTED, Self::PLUGIN_QUARANTINED, Self::POLICY_CONFLICT, Self::PROTOCOL_VERSION_UNSUPPORTED, Self::PROXY_AUTH_FAILED, Self::PROXY_PROVIDER_UNAVAILABLE, Self::PROXY_RELAY_UNAVAILABLE, Self::PROXY_UNAVAILABLE, Self::RECIPE_INVALID, Self::RECORDING_INVALID, Self::REPLAY_NOT_ALLOWED, Self::RESOURCES_EXHAUSTED, Self::RESPONSE_LIMIT_EXCEEDED, Self::RESPONSE_NOT_JSON, Self::RESPONSE_NOT_RECORDED, Self::RESPONSE_TRUNCATED, Self::ROUTE_ALREADY_HANDLED, Self::RUN_BUSY, Self::RUN_CONFLICT, Self::RUN_ENDED, Self::RUN_ID_INVALID, Self::RUN_IN_USE, Self::RUN_INTERRUPTED, Self::RUN_KEY_MISMATCH, Self::RUN_LIVE, Self::RUN_NOT_FOUND, Self::RUN_NOT_OWNED, Self::RUN_STATE_FILESYSTEM_UNSUPPORTED, Self::RUN_STATE_UNAVAILABLE, Self::RUN_TARGET_UNBUILT, Self::SAMPLE_REFUSED, Self::SCHEDULE_CAP_EXCEEDED, Self::SCHEDULE_EXISTS, Self::SCHEDULE_NOT_FOUND, Self::SCHEDULE_TRIGGER_INVALID, Self::SCHEMA_VALIDATOR_FAILED, Self::SECRET_DOMAIN_NOT_ALLOWED, Self::SECRET_INPUT_REFUSED, Self::SECRET_UNAVAILABLE, Self::SECRET_UNBOUND, Self::SESSION_BOUND_TO_MACHINE, Self::SESSION_EXPORT_OPEN_FAILED, Self::SETTING_INVALID, Self::SETTING_LOCKED, Self::SETTING_NOT_APPLICABLE, Self::SETTING_UNKNOWN, Self::SITE_PREFERENCES_REFUSED, Self::SKILL_INSTALL_REFUSED, Self::TARGET_NOT_UNIQUE, Self::TOO_MANY_CALLS, Self::TOO_MANY_REDIRECTS, Self::UPGRADE_SOURCE_UNSUPPORTED, Self::VALUE_INVALID, Self::WEBHOOK_INVALID];
+    pub const COLLIE: &[Self] = &[Self::ADDRESS_FAMILY_UNAVAILABLE, Self::ARTIFACT_DOWNLOAD_FAILED, Self::ARTIFACT_UNAVAILABLE_OFFLINE, Self::AUTHORITY_KEY_MISMATCH, Self::BLOCKED, Self::BODY_NOT_FOUND, Self::BODY_UNAVAILABLE, Self::BORROW_REQUIRES_CDP, Self::BROWSER_BORROWED, Self::BROWSER_HOST_OUTDATED, Self::BROWSER_HOST_UNREACHABLE, Self::BROWSER_LAUNCH_FAILED, Self::BROWSER_NEEDS_GUI_SESSION, Self::BROWSER_NOT_INSTALLED, Self::BROWSER_SANDBOX_UNAVAILABLE, Self::CALL_CANCELLED, Self::CAPABILITY_UNAVAILABLE, Self::CDP_COMMAND_REFUSED, Self::CDP_URL_NOT_ALLOWED, Self::CDP_URL_NOT_BROWSER, Self::CDP_URL_UNAUTHORIZED, Self::CDP_URL_UNREACHABLE, Self::CERTIFICATE_CHANGED, Self::CERTIFICATE_INVALID, Self::CHALLENGE_UNSOLVED, Self::CHECKPOINT_BEHIND, Self::CLOSED, Self::CONFINEMENT_UNAVAILABLE, Self::CONNECTION_FORKED, Self::CONNECTION_LOST, Self::CONNECTION_OVERLOADED, Self::DAEMON_DRAINING, Self::DAEMON_UNREACHABLE, Self::DEADLINE_EXCEEDED, Self::DETACH_UNSUPPORTED, Self::DIALOG_ALREADY_HANDLED, Self::DOMAIN_NOT_ALLOWED, Self::EDGE_HANDLERS_UNSUPPORTED, Self::EFFECT_KEY_INVALID, Self::EFFECT_KEY_REUSED, Self::EFFECT_OUTPUT_INVALID, Self::EFFECT_UNCERTAIN, Self::EGRESS_REFUSED, Self::ENGINE_EXITED, Self::ENGINE_NOT_FOUND, Self::ENGINE_OUTPUT_INVALID, Self::ENGINE_PANICKED, Self::EVENT_LOOP_MISMATCH, Self::EXECUTABLE_BLOCKED_BY_SMART_APP_CONTROL, Self::EXTRACT_HANDLER_FAILED, Self::EXTRACTOR_UNAVAILABLE, Self::FILE_WRITE_FAILED, Self::FORMAT_VERSION_UNSUPPORTED, Self::GROUP_EXISTS, Self::GROUP_LEAD_UNREACHABLE, Self::GROUP_MEMBER_EXISTS, Self::GROUP_MEMBER_UNKNOWN, Self::GROUP_POLITENESS_UNSHARED, Self::HEADER_FORBIDDEN, Self::HEADER_VALUE_INVALID, Self::HOOK_DUPLICATE, Self::HOOK_FAILED, Self::HUMAN_PAUSE_DECLINED, Self::INTERNAL, Self::JOIN_TOKEN_REFUSED, Self::LEAD_CANNOT_LEAVE, Self::LEAD_EPOCH_STALE, Self::LEAD_UNCONFIRMED, Self::LEAD_UNREACHABLE, Self::LIMIT_NOT_UNDERSTOOD, Self::LIMIT_RAISE_REFUSED, Self::LIMIT_REACHED, Self::LISTENER_EVENTS_LOST, Self::LISTENER_FAILED, Self::LIVE_VIEW_VIEWER_LIMIT, Self::LOCAL_ADDRESS_UNAVAILABLE, Self::LOGGED_OUT, Self::MODEL_UNAVAILABLE, Self::NAME_LOOKUP_FAILED, Self::NAME_NOT_RESOLVED, Self::NAVIGATION_FAILED, Self::NAVIGATION_INTERRUPTED, Self::NOT_A_DAEMON, Self::NOT_IN_A_GROUP, Self::NOT_IN_PRODUCT, Self::NOT_LEAD_DAEMON, Self::NOT_VERIFIED, Self::NOTIFICATION_CHANNEL_UNAVAILABLE, Self::NOTIFICATION_HANDLER_FAILED, Self::PAGE_CHECK_FAILED, Self::PAGE_CRASHED, Self::PAGE_EVENTS_LOST, Self::PAGE_FUNCTION_FAILED, Self::PAGE_HANDLER_FAILED, Self::PAGE_MEMORY_EXCEEDED, Self::PAGE_NAVIGATED_DURING_CALL, Self::PAGE_VALUE_INVALID, Self::PATH_NOT_WRITABLE, Self::PATH_UNSAFE, Self::PATTERN_UNSUPPORTED, Self::PERSON_REQUIRED, Self::PLUGIN_ARTIFACT_REFUSED, Self::PLUGIN_ATTESTATION_INVALID, Self::PLUGIN_CALL_BACK_REFUSED, Self::PLUGIN_CHANGED, Self::PLUGIN_CRASHED, Self::PLUGIN_DIGEST_MISMATCH, Self::PLUGIN_FETCH_FAILED, Self::PLUGIN_INDEX_STALE, Self::PLUGIN_INSTALLED, Self::PLUGIN_LIMIT_EXCEEDED, Self::PLUGIN_LOCKFILE_INVALID, Self::PLUGIN_MANIFEST_MISMATCH, Self::PLUGIN_NAME_AMBIGUOUS, Self::PLUGIN_NOT_ALLOWED, Self::PLUGIN_PERMISSION_DENIED, Self::PLUGIN_PRICE_UNKNOWN, Self::PLUGIN_PROTOCOL_UNSUPPORTED, Self::PLUGIN_QUARANTINED, Self::PLUGIN_REVOKED, Self::PLUGIN_SIGNER_CHANGED, Self::POLICY_CONFLICT, Self::PROFILE_DIRECTORY_BROWSER_MISMATCH, Self::PROFILE_DIRECTORY_IN_USE, Self::PROFILE_DIRECTORY_NEWER_THAN_BROWSER, Self::PROTOCOL_VERSION_UNSUPPORTED, Self::PROXY_AUTH_FAILED, Self::PROXY_PROVIDER_UNAVAILABLE, Self::PROXY_RELAY_UNAVAILABLE, Self::PROXY_UNAVAILABLE, Self::RECIPE_INVALID, Self::RECORDING_INVALID, Self::REMOTE_DEBUGGING_DISABLED_BY_POLICY, Self::REPLAY_NOT_ALLOWED, Self::RESOURCES_EXHAUSTED, Self::RESPONSE_LIMIT_EXCEEDED, Self::RESPONSE_NOT_JSON, Self::RESPONSE_NOT_RECORDED, Self::RESPONSE_TRUNCATED, Self::ROUTE_ALREADY_HANDLED, Self::RUN_BUSY, Self::RUN_CONFLICT, Self::RUN_ENDED, Self::RUN_ID_INVALID, Self::RUN_IN_USE, Self::RUN_INTERRUPTED, Self::RUN_KEY_MISMATCH, Self::RUN_LIVE, Self::RUN_MOVED, Self::RUN_NOT_FOUND, Self::RUN_NOT_OWNED, Self::RUN_STATE_FILESYSTEM_UNSUPPORTED, Self::RUN_STATE_UNAVAILABLE, Self::RUN_TARGET_UNBUILT, Self::RUNNING_BROWSER_UNSUPPORTED, Self::SAMPLE_REFUSED, Self::SAVED_IDENTITY_MISMATCH, Self::SAVED_IDENTITY_NOT_FOUND, Self::SCHEDULE_CAP_EXCEEDED, Self::SCHEDULE_EXISTS, Self::SCHEDULE_NOT_FOUND, Self::SCHEDULE_TRIGGER_INVALID, Self::SCHEMA_VALIDATOR_FAILED, Self::SECRET_DOMAIN_NOT_ALLOWED, Self::SECRET_INPUT_REFUSED, Self::SECRET_PROVIDER_NOT_SHARED, Self::SECRET_UNAVAILABLE, Self::SECRET_UNBOUND, Self::SESSION_BOUND_TO_MACHINE, Self::SESSION_EXPORT_OPEN_FAILED, Self::SESSION_NOT_SAVABLE, Self::SESSION_RESERVED, Self::SETTING_INVALID, Self::SETTING_LOCKED, Self::SETTING_NOT_APPLICABLE, Self::SETTING_UNKNOWN, Self::SITE_PREFERENCES_REFUSED, Self::SKILL_INSTALL_REFUSED, Self::TARGET_NOT_UNIQUE, Self::TOO_MANY_CALLS, Self::TOO_MANY_REDIRECTS, Self::UPGRADE_SOURCE_UNSUPPORTED, Self::VALUE_INVALID, Self::WEBHOOK_INVALID];
 }

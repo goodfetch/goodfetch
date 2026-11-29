@@ -232,7 +232,7 @@ pub(crate) fn server_span(
 
 /// The `CLIENT` span of a request of `method` the process sends, the child
 /// of the current span. Only the RPC layer opens one.
-pub(crate) fn client_span(method: &'static str) -> Span {
+pub fn client_span(method: &'static str) -> Span {
     tracing::debug_span!(
         target: TRACE_TARGET,
         "request",
@@ -244,6 +244,19 @@ pub(crate) fn client_span(method: &'static str) -> Span {
         "error.type" = Empty,
         rpc.response.status_code = Empty,
     )
+}
+
+/// Attaches the remote parent from `meta` to `span` when an OpenTelemetry
+/// layer takes `span` and `meta` holds a valid W3C `traceparent` (ADR 0132).
+/// Used by the Rust SDK so an SDK handler's spans nest under the engine's.
+pub fn attach_parent(span: &Span, meta: &TraceContext) {
+    if span.set_parent(Context::new()).is_err() {
+        return;
+    }
+    let received = receive(meta);
+    if let Some(parent) = received.parent {
+        let _ = span.set_parent(Context::new().with_remote_span_context(parent));
+    }
 }
 
 /// The Trace context a request sent under `span` carries in its `_meta`:
@@ -269,7 +282,7 @@ pub fn sent(span: &Span) -> Option<TraceContext> {
 /// Records on a request's `span` the id it went under, when that is a
 /// number: a text id is its sender's choice of any length and content,
 /// which a span never holds.
-pub(crate) fn record_id(span: &Span, id: &RequestId) {
+pub fn record_id(span: &Span, id: &RequestId) {
     if let RequestId::Number(number) = id {
         span.record("jsonrpc.request.id", tracing::field::display(number));
     }
@@ -278,7 +291,7 @@ pub(crate) fn record_id(span: &Span, id: &RequestId) {
 /// Records on a request's `span` the failure of its reply: its Error code
 /// and its JSON-RPC numeric code. A peer's code that is no Error code's
 /// shape, lowercase words joined by `_`, is not recorded.
-pub(crate) fn record_failure(span: &Span, error_code: &str, numeric_code: i32) {
+pub fn record_failure(span: &Span, error_code: &str, numeric_code: i32) {
     let shaped = !error_code.is_empty()
         && error_code.len() <= MAX_ERROR_CODE
         && error_code
@@ -311,21 +324,55 @@ impl Link {
     }
 }
 
+/// The operation and arrival timestamp of a raw call, carried on its
+/// [`RawMark`] so a dead-owner takeover can still write its line to the
+/// Run's trace when the Run was not live in this engine (ADR 0099).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RawCallMeta {
+    pub(crate) operation: &'static str,
+    pub(crate) arrived_at: jiff::Timestamp,
+}
+
 /// A raw call's mark (ADR 0099): its line in the trace of the live Run it
 /// names, when it names one, which the Run's end writes for a call that
-/// ends that Run or waits for its end.
+/// ends that Run or waits for its end, plus its operation and arrival
+/// timestamp for a dead-owner takeover.
 #[derive(Clone, Debug)]
-pub(crate) struct RawMark(Option<Arc<RawCallLine>>);
+pub(crate) struct RawMark {
+    line: Option<Arc<RawCallLine>>,
+    meta: Option<RawCallMeta>,
+}
 
 impl RawMark {
     /// The mark of a raw call whose line is `line`, if it has one.
+    #[cfg(test)]
     pub(crate) fn new(line: Option<Arc<RawCallLine>>) -> Self {
-        Self(line)
+        Self { line, meta: None }
+    }
+
+    /// The mark of a raw call with its operation and arrival timestamp.
+    pub(crate) fn with_meta(
+        line: Option<Arc<RawCallLine>>,
+        operation: &'static str,
+        arrived_at: jiff::Timestamp,
+    ) -> Self {
+        Self {
+            line,
+            meta: Some(RawCallMeta {
+                operation,
+                arrived_at,
+            }),
+        }
     }
 
     /// Its line, when it is one of `run_id`'s trace.
     pub(crate) fn line_of(&self, run_id: &RunId) -> Option<&Arc<RawCallLine>> {
-        self.0.as_ref().filter(|line| line.run() == run_id)
+        self.line.as_ref().filter(|line| line.run() == run_id)
+    }
+
+    /// Its operation and arrival timestamp, when carried.
+    pub(crate) fn meta(&self) -> Option<RawCallMeta> {
+        self.meta
     }
 }
 
@@ -343,7 +390,7 @@ pub(crate) async fn raw_call<F: Future>(mark: RawMark, handler: F) -> F::Output 
 }
 
 /// Whether the current task runs a raw call's handler.
-pub(crate) fn in_raw_call() -> bool {
+pub fn in_raw_call() -> bool {
     RAW_CALL.try_with(|_| ()).is_ok()
 }
 

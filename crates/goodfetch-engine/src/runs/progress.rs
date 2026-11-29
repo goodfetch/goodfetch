@@ -11,7 +11,7 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use goodfetch_protocol::run::{
     HumanPause, Lifecycle, ProgressMessage, RUN_PROGRESS, RunId, RunProgress, RunStorage,
@@ -267,6 +267,18 @@ impl Progress {
         });
     }
 
+    /// Removes the part `name` its kind of Run added: a change only when it
+    /// was present.
+    pub fn clear_part(&self, name: &str) {
+        self.changes.send_if_modified(|progressing| {
+            if progressing.kind_parts.remove(name).is_none() {
+                return false;
+            }
+            progressing.position = progressing.position.saturating_add(1);
+            true
+        });
+    }
+
     /// Sets the typed part `name` its kind of Run adds to `part`; a change.
     pub fn set_typed_part(&self, name: &'static str, part: TypedPart) {
         self.change(|progressing| {
@@ -286,6 +298,81 @@ impl Progress {
             progress: self.clone(),
             id,
         }
+    }
+
+    /// Whether any Human pause is active on this Run right now.
+    pub fn is_paused(&self) -> bool {
+        !self.changes.borrow().pauses.is_empty()
+    }
+
+    /// Subscribes to Human-pause state changes on this Run, for enclosing
+    /// clocks (`timeout.navigation`, `timeout.wait`, `timeout.action`) that
+    /// suspend while a Human pause is active (ADRs 0080 and 0092).
+    pub fn pause_watcher(&self) -> PauseWatcher {
+        PauseWatcher {
+            changes: self.changes.subscribe(),
+        }
+    }
+
+    /// Sleeps `remaining` on `clock`, counting only time when no Human pause
+    /// is active on this Run (ADRs 0080 and 0092): every enclosing clock
+    /// stops while a Human pause waits and resumes once it ends.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops the wait.
+    pub async fn sleep_unpaused(&self, clock: &Clock, mut remaining: Duration) {
+        let mut changes = self.changes.subscribe();
+        loop {
+            if remaining.is_zero() {
+                return;
+            }
+            if !changes.borrow_and_update().pauses.is_empty() {
+                if changes
+                    .wait_for(|progressing| progressing.pauses.is_empty())
+                    .await
+                    .is_err()
+                {
+                    std::future::pending::<()>().await;
+                }
+                continue;
+            }
+            let started = clock.now();
+            tokio::select! {
+                biased;
+                () = clock.sleep(remaining) => return,
+                updated = changes.changed() => {
+                    remaining = remaining.saturating_sub(clock.now().saturating_duration_since(started));
+                    if updated.is_err() {
+                        clock.sleep(remaining).await;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Watches whether any Human pause is active on a Run (ADRs 0080 and 0092).
+pub struct PauseWatcher {
+    changes: watch::Receiver<Progressing>,
+}
+
+impl PauseWatcher {
+    /// Marks the current state seen and reports whether any Human pause is
+    /// currently active.
+    pub fn is_paused(&mut self) -> bool {
+        !self.changes.borrow_and_update().pauses.is_empty()
+    }
+
+    /// Waits until the Run's progress changes; returns `false` when the Run's
+    /// progress channel has closed.
+    ///
+    /// # Cancel safety
+    ///
+    /// Cancel-safe; delegates to `tokio::sync::watch::Receiver::changed`.
+    pub async fn changed(&mut self) -> bool {
+        self.changes.changed().await.is_ok()
     }
 }
 

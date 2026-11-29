@@ -252,3 +252,55 @@ fn the_page_signature_reads_the_main_text_the_formats_read_with_one_step(
         unspaced(formats.text.as_deref().unwrap())
     );
 }
+
+/// Deeply nested HTML (10,000+ nested `<div>` elements) parses and runs
+/// main-content, text, HTML, and Markdown extraction in bounded time without
+/// losing the page's text (#3614).
+///
+/// Covers: story:6-11
+#[rstest]
+fn deeply_nested_html_extracts_main_content_text_and_markdown_in_bounded_time(
+    #[values(BuiltIn::DomSmoothie, BuiltIn::Trafilatura)] built_in: BuiltIn,
+) {
+    let depth = 10_000;
+    let paragraph = "A deeply nested page still delivers its main content in bounded time.";
+    let html = format!(
+        "<!doctype html><html><head><title>Deep</title></head><body>{}<article><p>{paragraph}</p></article>{}</body></html>",
+        "<div>".repeat(depth),
+        "</div>".repeat(depth),
+    );
+    let request: FormatsRequest = serde_json::from_value(json!({
+        "html": true,
+        "text": true,
+        "markdown": true
+    }))
+    .unwrap();
+    let read = formats(
+        &Document {
+            html: &html,
+            url: URL,
+            base_url: URL,
+            serialization: Serialization::Served,
+        },
+        &request,
+        &Context {
+            clean_up: None,
+            extractor: chosen(built_in).extractor(),
+            work: CountedWork::default(),
+        },
+    );
+
+    assert_eq!(read.main_content, Some(MainContent::Found));
+    assert!(
+        read.text.as_deref().unwrap().contains(paragraph),
+        "{read:?}"
+    );
+    assert!(
+        read.markdown.as_deref().unwrap().contains(paragraph),
+        "{read:?}"
+    );
+    assert!(
+        read.html.as_deref().unwrap().contains(paragraph),
+        "{read:?}"
+    );
+}

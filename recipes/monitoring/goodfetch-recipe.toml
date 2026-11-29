@@ -1,0 +1,10 @@
+version = "0.1"
+name = "monitoring"
+product = "foxhound"
+
+[entry]
+crawl = "crawl.json"
+
+[settings.crawl.continuous]
+enabled = true
+preset = "monitoring"

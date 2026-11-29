@@ -14,41 +14,123 @@
 //! kind gets none of them.
 
 use std::collections::BTreeMap;
+use std::time::UNIX_EPOCH;
 
+use goodfetch_engine::run::{run_error, through_owner};
 use goodfetch_engine::run_state::run_row;
-use goodfetch_engine::runs::ReportPart;
+use goodfetch_engine::runs::{ReportPart, RunError};
+use goodfetch_engine::{CallContext, CallError, Handler};
+use goodfetch_protocol::foxhound::continuous::CRAWL_CONTINUOUS;
 use goodfetch_protocol::foxhound::frontier::Enqueued;
 use goodfetch_protocol::foxhound::outcomes::{
     CrawlRequestOutcome, DatasetRecords, Ending, OutcomeKind,
 };
-use goodfetch_protocol::foxhound::report::{CountOf, RequestCounts};
+use goodfetch_protocol::foxhound::report::{
+    CountOf, CrawlRunReport, RUN_NOT_CONTINUOUS, RUN_REPORT_SO_FAR, RequestCounts, RunReportSoFar,
+};
 use goodfetch_protocol::foxhound::settings::FETCH_BLOCK_CLASSIFICATION;
-use goodfetch_protocol::run::{AxisReason, Lifecycle, NothingDone, RunKind, RunReport, SeedsKept};
+use goodfetch_protocol::run::{
+    AxisReason, Lifecycle, NothingDone, RunDetails, RunKind, RunParams, RunReport, SeedsKept,
+};
 use rusqlite::{Connection, OptionalExtension as _};
+
+/// The handler of `run.report_so_far` (ADR 0139).
+pub(crate) fn handler() -> Handler {
+    Handler::new(&RUN_REPORT_SO_FAR, report_so_far)
+}
+
+async fn report_so_far(
+    params: RunParams,
+    context: CallContext,
+) -> Result<RunReportSoFar, CallError> {
+    if let Some(answer) =
+        through_owner(&context, &RUN_REPORT_SO_FAR, &params.run_id, &params).await?
+    {
+        return Ok(answer);
+    }
+    let failed = |error: RunError| run_error(error, &context);
+    let mut reader = context
+        .runs()
+        .reader(params.run_id.clone())
+        .await
+        .map_err(failed)?;
+    let continuous = reader
+        .read(
+            |connection| match run_row::fixed_setting_bool(connection, CRAWL_CONTINUOUS.name) {
+                Ok(flag) => Ok(Some(flag)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(error) => Err(error),
+            },
+        )
+        .await
+        .map_err(failed)?;
+    match continuous {
+        None => return Err(failed(RunError::NotFound(params.run_id))),
+        Some(false) => {
+            return Err(CallError::new(
+                &RUN_NOT_CONTINUOUS,
+                format!(
+                    "The Run `{}` is not a Continuous crawl, so `run.report_so_far` does not apply to it; call `run.report` once it ends.",
+                    params.run_id
+                ),
+                &RunDetails {
+                    run_id: params.run_id,
+                    path: None,
+                },
+            ));
+        }
+        Some(true) => {}
+    }
+    let report = context
+        .runs()
+        .report_snapshot(params.run_id)
+        .await
+        .map_err(failed)?;
+    let encoded = serde_json::to_value(&report).map_err(|error| {
+        CallError::protocol(
+            goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+            format!("Run report did not encode: {error}"),
+        )
+    })?;
+    let crawl: CrawlRunReport = serde_json::from_value(encoded).map_err(|error| {
+        CallError::protocol(
+            goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+            format!("Crawl report did not decode: {error}"),
+        )
+    })?;
+    Ok(RunReportSoFar::from_crawl_report(crawl))
+}
 
 /// The crawl's part of its Run's report.
 pub(crate) struct CrawlParts;
+
+/// Applies the crawl's fact-only Verdict rule for weakened settings (ADR 0029):
+/// switching off `fetch.block_classification` removes a check the crawl's
+/// results rely on, whether or not the Run's end was written.
+fn apply_weakened_verdict(report: &mut RunReport) {
+    if report
+        .weakened
+        .iter()
+        .any(|setting| setting.key == FETCH_BLOCK_CLASSIFICATION.name)
+    {
+        report.needs_review(AxisReason {
+            code: FETCH_BLOCK_CLASSIFICATION.name.to_owned(),
+            message: format!(
+                "`{}` was switched off: no document was read for a Challenge or a captcha, so a page a site blocked may be among the results.",
+                FETCH_BLOCK_CLASSIFICATION.name
+            ),
+            count: None,
+            call_id: None,
+        });
+    }
+}
 
 impl ReportPart for CrawlParts {
     fn fill(&self, connection: &Connection, report: &mut RunReport) -> rusqlite::Result<()> {
         if !run_row::is_of_kind(connection, RunKind::Crawl)? {
             return Ok(());
         }
-        if report
-            .weakened
-            .iter()
-            .any(|setting| setting.key == FETCH_BLOCK_CLASSIFICATION.name)
-        {
-            report.needs_review(AxisReason {
-                code: FETCH_BLOCK_CLASSIFICATION.name.to_owned(),
-                message: format!(
-                    "`{}` was switched off: no document was read for a Challenge or a captcha, so a page a site blocked may be among the results.",
-                    FETCH_BLOCK_CLASSIFICATION.name
-                ),
-                count: None,
-                call_id: None,
-            });
-        }
+        apply_weakened_verdict(report);
         let (requests, records) = ended(connection)?;
         report.kind_parts.insert(
             "requests".to_owned(),
@@ -58,16 +140,44 @@ impl ReportPart for CrawlParts {
             "records".to_owned(),
             serde_json::to_value(records).expect("invariant: Record counts encode"),
         );
+        let continuous = run_row::fixed_setting_bool(connection, CRAWL_CONTINUOUS.name)?;
         report.kind_parts.insert(
             "learned_rules".to_owned(),
-            serde_json::to_value(goodfetch_frontier::learned_rules(connection)?)
-                .expect("invariant: learned rules encode"),
+            serde_json::to_value(goodfetch_frontier::learned_rules_with_totals(
+                connection, continuous,
+            )?)
+            .expect("invariant: learned rules encode"),
         );
         let sitemaps = goodfetch_frontier::sitemap::reports(connection)?;
         if !sitemaps.is_empty() {
             report.kind_parts.insert(
                 "sitemaps".to_owned(),
                 serde_json::to_value(sitemaps).expect("invariant: sitemap counts encode"),
+            );
+        }
+        let sources = goodfetch_frontier::syndication::reports(connection)?;
+        if !sources.is_empty() {
+            report.kind_parts.insert(
+                "sources".to_owned(),
+                serde_json::to_value(sources).expect("invariant: source counts encode"),
+            );
+        }
+        let revisits_at_min = goodfetch_frontier::revisit::at_min_floor(connection)?;
+        if !revisits_at_min.is_empty() {
+            report.kind_parts.insert(
+                "revisits_at_min".to_owned(),
+                serde_json::to_value(revisits_at_min).expect("invariant: revisits_at_min encodes"),
+            );
+        }
+        if continuous {
+            let now_ms = report
+                .ended_at
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+            let freshness = goodfetch_frontier::revisit::freshness(connection, now_ms)?;
+            report.kind_parts.insert(
+                "freshness".to_owned(),
+                serde_json::to_value(freshness).expect("invariant: freshness encodes"),
             );
         }
         let handled: bool = connection
@@ -79,6 +189,12 @@ impl ReportPart for CrawlParts {
             });
         }
         Ok(())
+    }
+
+    fn fill_without_state(&self, kind: RunKind, report: &mut RunReport) {
+        if kind == RunKind::Crawl {
+            apply_weakened_verdict(report);
+        }
     }
 }
 
@@ -132,6 +248,8 @@ fn ended_as(ending: &Ending) -> String {
         Ending::Failed { error } => error.code.clone(),
         Ending::Skipped { reason, .. } => name_of(serde_json::to_value(reason)),
         Ending::Blocked { cause } => cause.as_str().to_owned(),
+        Ending::Unchanged => "unchanged".to_owned(),
+        Ending::Gone => "gone".to_owned(),
         unknown => unknown.kind().as_str().to_owned(),
     }
 }
@@ -147,6 +265,8 @@ pub(crate) fn ended(
     const FAILED: &str = OutcomeKind::Failed.as_str();
     const SKIPPED: &str = OutcomeKind::Skipped.as_str();
     const BLOCKED: &str = OutcomeKind::Blocked.as_str();
+    const UNCHANGED: &str = OutcomeKind::Unchanged.as_str();
+    const GONE: &str = OutcomeKind::Gone.as_str();
     let mut counts = RequestCounts {
         pending: crate::work_items::left(connection)?,
         ..RequestCounts::default()
@@ -158,6 +278,8 @@ pub(crate) fn ended(
             FAILED => (&mut counts.failed, Some(&mut counts.by_error_code)),
             SKIPPED => (&mut counts.skipped, Some(&mut counts.by_skip_reason)),
             BLOCKED => (&mut counts.blocked, Some(&mut counts.by_block_cause)),
+            UNCHANGED => (&mut counts.unchanged, None),
+            GONE => (&mut counts.gone, None),
             _ => continue,
         };
         *total += count;

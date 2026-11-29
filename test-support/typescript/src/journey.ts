@@ -86,6 +86,11 @@ export interface JourneyRunStart {
   /** The environment the run's setup starts with, as `startTestEnv`'s `env`. */
   readonly env?: Readonly<Record<string, string | undefined>> | undefined;
   /**
+   * Whether the home lays out a Browser cache and reaches the Proving ground,
+   * as `startTestEnv`'s `browser`.
+   */
+  readonly browser?: boolean | undefined;
+  /**
    * How the engine's first use of an empty Browser cache goes, as
    * `startTestEnv`'s `browserDownload`, from the Journey's Proving ground
    * (#665): `served` for a variant whose engine downloads its browser.
@@ -95,20 +100,18 @@ export interface JourneyRunStart {
   readonly daemon?: boolean | undefined;
   /** Whether the started Daemon enables its HTTP JSON-RPC listener (defaults to `true` for `integration-*` surfaces). */
   readonly httpListener?: boolean | undefined;
-  /** Whether the Journey's home lays out a Browser cache (`--browser`). */
-  readonly browser?: boolean | undefined;
 }
 
 /** How a `journey()` variant's home is laid out. */
 export interface JourneyOptions {
+  /** As `JourneyRunStart`'s `browser`. */
+  readonly browser?: boolean | undefined;
   /** As `JourneyRunStart`'s `browserDownload`. */
   readonly browserDownload?: BrowserDownload | undefined;
   /** As `JourneyRunStart`'s `daemon`. */
   readonly daemon?: boolean | undefined;
   /** As `JourneyRunStart`'s `httpListener`. */
   readonly httpListener?: boolean | undefined;
-  /** As `JourneyRunStart`'s `browser`. */
-  readonly browser?: boolean | undefined;
 }
 
 /** A tool's result for one check's task, without the task: what the oracle judges. */
@@ -286,10 +289,10 @@ export function journey(
       processes,
       testName: task.fullName,
       toolManifest,
+      browser: options.browser,
       browserDownload: options.browserDownload,
       daemon: options.daemon,
       httpListener: options.httpListener,
-      browser: options.browser,
     });
     let failed = true;
     try {

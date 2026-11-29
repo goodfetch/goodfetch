@@ -19,8 +19,10 @@ use goodfetch_engine::notification_endpoint::NotificationEndpoint;
 use goodfetch_engine::run_state::RunState;
 use goodfetch_engine::runs::{RunEndHandler, RunEndObserver, RunEndedContext};
 use goodfetch_engine::webhook_signing::{Signer, SigningKey};
-use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
-use goodfetch_protocol::connection::Surface;
+use goodfetch_engine::{CallContext, CallError, Contribution, Handler, Requested};
+use goodfetch_protocol::catalog::SharedType;
+use goodfetch_protocol::connection::{NOT_IN_PRODUCT, Surface};
+use goodfetch_protocol::entries::product_of_value;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::notifications::{
     NOTIFICATION_SUBSCRIBE, NOTIFICATION_UNSUBSCRIBE, NotificationEvent,
@@ -30,13 +32,13 @@ use goodfetch_protocol::notifications::{
 use goodfetch_protocol::run::{RunAxes, RunId};
 use secrecy::SecretString;
 use sha2::{Digest as _, Sha256};
-use tokio::sync::Mutex;
 use url::Url;
 
 use crate::driver::Driver;
 use crate::ledger::{Entry, Ledger};
 use crate::message::{EVENT_ID_MAX, EventId, Message};
 use crate::rate_limit::RateLimit;
+use crate::sync::AsyncMutex as Mutex;
 use crate::webhook::{Payload, Webhook};
 
 /// Maximum number of active `notification.subscribe` channels held in one
@@ -63,7 +65,7 @@ impl Subscription {
     pub fn receives(&self, event: &NotificationEvent) -> bool {
         match &self.events {
             Some(list) => list.iter().any(|item| item == event),
-            None => NotificationEvent::ATTENTION.contains(event),
+            None => goodfetch_protocol::notifications::is_default_attention(*event),
         }
     }
 
@@ -340,6 +342,21 @@ async fn subscribe(
     }
 
     let engine = context.engine();
+    if let Some(events) = &params.events {
+        let identity = context.identity();
+        for event in events {
+            if let Some(needs) = product_of_value(SharedType::NotificationEvent, event.as_str())
+                && !identity.product.contains(needs)
+            {
+                let (message, details) = identity.not_in_product(
+                    Requested::Name(event.as_str()),
+                    needs,
+                    context.behind_gateway(),
+                );
+                return Err(CallError::new(&NOT_IN_PRODUCT, message, &details));
+            }
+        }
+    }
     let snapshot = engine.settings().snapshot().await;
     let resolved = snapshot
         .resolved()

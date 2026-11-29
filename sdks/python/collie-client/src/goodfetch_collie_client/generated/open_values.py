@@ -75,7 +75,7 @@ A value this package does not know, which a newer engine may send, is kept as re
 - `rate_limited`: The provider kept rate limiting the calls.
 """
 
-NotAddedReason: TypeAlias = Literal["duplicate", "out_of_scope", "domain_policy", "max_depth", "max_requests", "unsupported_scheme", "invalid_url", "max_url_length", "max_path_segments", "max_segment_repeats", "max_sitemap_nesting", "path_budget", "trap_path", "no_rule", "trap_link", "link_limit"] | str
+NotAddedReason: TypeAlias = Literal["duplicate", "out_of_scope", "domain_policy", "max_depth", "max_requests", "unsupported_scheme", "invalid_url", "max_url_length", "max_path_segments", "max_segment_repeats", "max_sitemap_nesting", "max_entry_age", "path_budget", "trap_path", "no_rule", "trap_link", "link_limit"] | str
 """Why the Frontier did not add a request (ADRs 0079, 0093 and 0120): an
 open enumeration, so a reason a newer engine gives reads as received.
 
@@ -92,6 +92,7 @@ A value this package does not know, which a newer engine may send, is kept as re
 - `max_path_segments`: Its URL's path has more segments than `crawl.max_path_segments`.
 - `max_segment_repeats`: A segment of its URL's path repeats more than `crawl.max_segment_repeats`.
 - `max_sitemap_nesting`: A sitemap nested more levels under its sitemap seed than `crawl.max_sitemap_nesting` (ADR 0093).
+- `max_entry_age`: A dated sitemap or syndication entry older than `crawl.continuous.max_entry_age` in a Continuous crawl (ADR 0139).
 - `path_budget`: The first entry of `crawl.path_budgets` whose pattern its URL's path and query match already counted that entry's `max_requests`.
 - `trap_path`: Its URL's path falls under a trap the Frontier learned and closed (ADR 0005): a path pattern whose pages brought no new page and no URL outside it, which leaves a finished Run `unverified`.
 - `no_rule`: A sitemap entry no rule of its sitemap seed matches (ADR 0093).
@@ -122,6 +123,24 @@ A value this package does not know, which a newer engine may send, is kept as re
 - `schedule_occurrences_missed`: A Schedule's occurrences were missed, notified once per wake.
 - `identity_cookie_expiry`: A Saved identity's earliest cookie expiry entered its warning window.
 - `quarantined`: Code mode or a Plugin was quarantined.
+"""
+
+PluginKindName: TypeAlias = Literal["hook", "browser", "extract", "model", "decision", "secret", "challenge", "proxy", "search", "code", "notification"] | str
+"""A Plugin kind's `snake_case` name: one of Collie's, or another Product's or a newer engine's, which a reader keeps as received.
+
+A value this package does not know, which a newer engine may send, is kept as received (ADR 0079).
+
+- `hook`: A Hook, run at a fixed stage of a navigation, a page or a Run.
+- `browser`: A Browser backend, which supplies a Session's browser.
+- `extract`: An Extractor, which turns a page into its main content.
+- `model`: A Model provider, which answers model calls.
+- `decision`: A Decision provider, which picks one of several options.
+- `secret`: A Secret provider, which resolves the references of its scheme.
+- `challenge`: A Challenge solver.
+- `proxy`: A Proxy provider.
+- `search`: A Search provider.
+- `code`: A Code source, which reads a one-time code for a login.
+- `notification`: A Notification channel.
 """
 
 ReportedHookStage: TypeAlias = Literal["before_request", "after_response", "before_navigation", "after_navigation", "page_ready", "before_record_commit", "request_ended"] | str

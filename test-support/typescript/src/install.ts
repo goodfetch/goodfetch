@@ -22,7 +22,6 @@ import { createRequire } from "node:module";
 import { basename, dirname, extname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "smol-toml";
-import { runServer } from "verdaccio";
 import { TestSupportError } from "./errors.ts";
 import { ProcessRecord, type Exit } from "./process-record.ts";
 
@@ -124,12 +123,30 @@ export async function startRegistry(folder: string): Promise<Registry> {
 }
 
 /** Verdaccio's configuration, as `runServer` takes it inline. */
-type VerdaccioConfig = Exclude<Parameters<typeof runServer>[0], string | undefined>;
+interface VerdaccioConfig {
+  readonly self_path: string;
+  readonly storage: string;
+  readonly uplinks: Readonly<Record<string, unknown>>;
+  readonly packages: Readonly<Record<string, unknown>>;
+  readonly auth: Readonly<Record<string, unknown>>;
+  readonly middlewares: Readonly<Record<string, unknown>>;
+  readonly web: { readonly enable: boolean };
+  readonly log: { readonly type: string; readonly format: string; readonly level: string };
+}
 
 async function verdaccio(config: VerdaccioConfig): Promise<Server> {
+  // Load dynamically via a non-literal specifier so consumers compiling with
+  // `skipLibCheck: false` do not pull `@verdaccio/config`'s broken `.d.ts`
+  // graph (`@verdaccio/types` missing) into their own type checks.
+  const specifier = "verdaccio";
   let server: unknown;
   try {
-    server = await runServer(config);
+    const loaded: unknown = await import(specifier);
+    const runServer = isRecord(loaded) ? loaded["runServer"] : undefined;
+    if (typeof runServer !== "function") {
+      throw new Error("verdaccio module has no runServer export");
+    }
+    server = await Reflect.apply(runServer, undefined, [config]);
   } catch (cause) {
     throw new TestSupportError("publish_failed", "Verdaccio did not start", { cause });
   }

@@ -87,10 +87,15 @@ surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
 modes = ["attached", "linked"]
 
 [[capability.case]]
+id = "close-leaves-a-detached-run-running"
+covers = ["story:11-18"]
+surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
+modes = ["daemon"]
+
+[[capability.case]]
 id = "connection-close-stops-its-engine"
 covers = ["story:11-19"]
 surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
-modes = ["attached", "linked"]
 
 [[capability.case]]
 id = "failed-close-raises-a-typed-error"

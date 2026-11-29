@@ -80,6 +80,12 @@ export interface Settings {
      */
     readonly headlessShell?: boolean;
     /**
+     * The Browser host a Run's Sessions drive their browsers through (ADRs 0022 and 0096): `{ address, token_file }` or `{ address, token }`, where `token` is a Secret reference such as `env:BROWSER_HOST_TOKEN`. Left unset (`null`), Sessions launch browsers locally; changing this setting alone moves the same program between a local browser and a Browser host. A non-loopback address without TLS (`wss://`) is refused. Only the program's own code, configuration and Operator policy set it.
+     *
+     * `browser.host`.
+     */
+    readonly host?: { readonly address: string; readonly mode?: "hosted" | "personal" | null; readonly token?: string | null; readonly tokenFile?: string | null } | null;
+    /**
      * Whether the Session's pages emulate a mobile viewport (`meta viewport` tag and mobile layout): `false` by default (Playwright's `isMobile`). Chromium only: `true` outside Chromium raises `capability_unavailable`. Set where a Session opens or above, never per page, and refused where a Borrowed browser's Session opens.
      *
      * `browser.is_mobile`.
@@ -145,6 +151,80 @@ export interface Settings {
      * `checkpoint.interval`.
      */
     readonly interval?: number | null;
+    readonly objectStorage?: {
+      readonly az?: {
+        /**
+         * Azure Storage account name used for `az://` Checkpoints.
+         *
+         * `checkpoint.object_storage.az.account`.
+         */
+        readonly account?: string | null;
+        /**
+         * Secret reference for the Base64-encoded Azure Storage `SharedKey` used for `az://` Checkpoints.
+         *
+         * `checkpoint.object_storage.az.account_key`.
+         */
+        readonly accountKey?: string | null;
+        /**
+         * Endpoint URL for `az://` Checkpoints, such as an Azurite emulator URL; defaults to `https://<account>.blob.core.windows.net`.
+         *
+         * `checkpoint.object_storage.az.endpoint`.
+         */
+        readonly endpoint?: string | null;
+        /**
+         * Secret reference for the Azure Storage SAS query token used for `az://` Checkpoints when `account_key` is not set.
+         *
+         * `checkpoint.object_storage.az.sas_token`.
+         */
+        readonly sasToken?: string | null;
+      };
+      readonly gs?: {
+        /**
+         * Secret reference for the `OAuth2` bearer access token used for `gs://` Checkpoints.
+         *
+         * `checkpoint.object_storage.gs.access_token`.
+         */
+        readonly accessToken?: string | null;
+        /**
+         * Endpoint URL for `gs://` Checkpoints; defaults to `https://storage.googleapis.com`.
+         *
+         * `checkpoint.object_storage.gs.endpoint`.
+         */
+        readonly endpoint?: string | null;
+      };
+      readonly s3?: {
+        /**
+         * Secret reference for the AWS access key ID used for `s3://` Checkpoints.
+         *
+         * `checkpoint.object_storage.s3.access_key_id`.
+         */
+        readonly accessKeyId?: string | null;
+        /**
+         * Endpoint URL for `s3://` Checkpoints, for S3-compatible stores such as R2 or `RustFS`; defaults to AWS S3 for the configured region.
+         *
+         * `checkpoint.object_storage.s3.endpoint`.
+         */
+        readonly endpoint?: string | null;
+        /**
+         * Signing region for `s3://` Checkpoints; defaults to `us-east-1`.
+         *
+         * `checkpoint.object_storage.s3.region`.
+         */
+        readonly region?: string | null;
+        /**
+         * Secret reference for the AWS secret access key used for `s3://` Checkpoints.
+         *
+         * `checkpoint.object_storage.s3.secret_access_key`.
+         */
+        readonly secretAccessKey?: string | null;
+        /**
+         * Optional Secret reference for the AWS session token used for temporary credentials on `s3://` Checkpoints.
+         *
+         * `checkpoint.object_storage.s3.session_token`.
+         */
+        readonly sessionToken?: string | null;
+      };
+    };
   };
   readonly cleanUp?: {
     /**
@@ -153,6 +233,12 @@ export interface Settings {
      * `clean_up.fetch_timeout`.
      */
     readonly fetchTimeout?: number;
+    /**
+     * Whether a Run adopts a newly published Clean-up rules version at its next Safe point instead of keeping the version it started with pinned for its whole life. Unset (`null`, the default) is on in a Continuous crawl (`crawl.continuous.enabled: true`) and off elsewhere; `false` keeps the rules pinned even in a Continuous crawl. A `clean_up.version` digest still pins the exact version.
+     *
+     * `clean_up.follow_latest`.
+     */
+    readonly followLatest?: boolean | null;
     /**
      * Where a new Run's Clean-up rules come from: `release` (the default), the set this release pins, with the embedded part as fallback; `daily`, the opt-in daily channel, whose registry it makes a configured destination, refused with `capability_unavailable` until the engine checks the channel's signature; `upstream`, the Filter lists from their authors' URLs, which it makes configured destinations. A Run holds to the version it starts with for its whole life, a resume included; `egress.offline` turns the fetching off. Operator policy can lock it.
      *
@@ -166,6 +252,12 @@ export interface Settings {
      */
     readonly version?: string | null;
   };
+  /**
+   * Email or SMS two-factor code sources, as `code_sources.<name>`: `{ kind, from?, pattern?, window? }`, where `kind` is one of `imap`, `gmail`, `microsoft_graph`, `webhook`, `endpoint` or `twilio` with every credential a Secret reference, and `window` defaults to 5 minutes (`300000` ms) from the login attempt. Bound to a placeholder via `secrets.placeholders.<name> = { code_source, domains }`. Each matching code is used once; when none arrives, a Human pause is raised unless `session.recovery.human_pause` is `false`, in which case the call fails with `secret_unavailable`. Only configuration, Operator policy and the program's own run layer set `code_sources`: a Recipe or a Client acting for a model receives `setting_locked`.
+   *
+   * `code_sources`.
+   */
+  readonly codeSources?: { readonly [key: string]: { readonly from?: string | null; readonly kind: { readonly host: string; readonly mailbox?: string; readonly password: string; readonly port?: number; readonly tls?: boolean | null; readonly type: "imap"; readonly username: string } | { readonly credentials: string; readonly endpoint?: string | null; readonly type: "gmail" } | { readonly authority?: string | null; readonly clientId: string; readonly clientSecret: string; readonly endpoint?: string | null; readonly mailbox: string; readonly tenant: string; readonly type: "microsoft_graph" } | { readonly listen?: string | null; readonly path: string; readonly type: "webhook" } | { readonly headers?: { readonly [key: string]: string }; readonly type: "endpoint"; readonly url: string } | { readonly accountSid: string; readonly authToken: string; readonly endpoint?: string | null; readonly to: string; readonly type: "twilio" }; readonly pattern?: string | null; readonly window?: number } };
   readonly connection?: {
     /**
      * The most events the Client holds for one listener that has not taken them yet, a whole number from 1: 1024 by default. Past it the listener loses the events that follow; once it has taken those it held, it is removed and ends with `listener_events_lost` naming how many it lost, and the other listeners go on. The TypeScript Client applies it to its own transport. Set in `connect()`'s own `settings` only.
@@ -193,6 +285,12 @@ export interface Settings {
      * `consent.domains`.
      */
     readonly domains?: readonly string[];
+    /**
+     * Whether a browser Session sends Global Privacy Control (`Sec-GPC: 1` and `navigator.globalPrivacyControl`): `auto` (the default) follows the presented browser identity (sent only for browsers that send GPC by default, such as Brave, DuckDuckGo and private Firefox, never for stock Chrome, Edge or Safari); `on` forces it (on a launched Chromium Session, in a browser process of its own with `GlobalPrivacyControlTest` and `Browser.setGlobalPrivacyControl`, warning when the presented browser does not send GPC; on a Borrowed browser, through the `Sec-GPC` header in interception alone, warning that `navigator.globalPrivacyControl` is absent); `off` sends neither.
+     *
+     * `consent.gpc`.
+     */
+    readonly gpc?: "auto" | "on" | "off";
     /**
      * What a browser Session does with Consent prompts: `answer` (the default, in every Access mode) refuses each prompt in every frame and hides one with no refusal that leaves the content readable; `detect` only looks: nothing is clicked or hidden, the wall test still runs, and a consent wall is still `consent_required`; `off` registers and starts no Consent prompt runner and lets no cosmetic rule act on the live page or in extracted content, so no consent wall is reported and the page's text is returned as served, while the Filter lists still block requests; the Run report lists `off` in `weakened`. A Recipe, and a Client acting for a model, never set `off` unless the layers below already give it: `setting_locked`; set it in the program's own code, in configuration or in an Operator policy.
      *
@@ -368,6 +466,12 @@ export interface Settings {
      */
     readonly runShare?: number;
   };
+  /**
+   * Hooks named in settings: each entry names `{ name, stage, plugin | script, permissions? }`. Layers append in order from Operator policy to the run layer, never removing an earlier layer's Hooks; a lock on `hooks` in Operator policy forbids adding more, and a repeated `name` fails with `hook_duplicate`.
+   *
+   * `hooks`.
+   */
+  readonly hooks?: readonly ({ readonly datasets?: readonly string[]; readonly labels?: readonly string[]; readonly name: string; readonly permissions?: { readonly domains?: readonly string[]; readonly grants?: readonly ("secret_value" | "effects" | "page_script" | "session_credentials")[]; readonly secrets?: readonly string[] }; readonly plugin?: string; readonly script?: string; readonly stage: "before_navigation" | "after_navigation" | "page_ready" | "run_started" | "checkpoint_taken" | "run_migrated" | "limit_reached" | "run_ended" | string })[];
   readonly identified?: {
     /**
      * Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent`, in the string form Cloudflare accepts: the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
@@ -422,6 +526,12 @@ export interface Settings {
      */
     readonly throttle?: { readonly downloadBytesPerSecond?: number | null; readonly latency?: number; readonly offline?: boolean; readonly uploadBytesPerSecond?: number | null } | null;
   };
+  /**
+   * Each Plugin's settings, by its name, as `plugins.<name>.settings`: the fields its manifest's `settings_schema` declares, which the engine checks as it starts the Plugin, a value the schema refuses being `setting_invalid` naming its key, as `plugins.<name>.settings.<field>`, and a field left out taking the schema's `default`. A field the schema marks `"secret": true` takes only a Secret reference, such as `env:NAME`, a value given in its place being refused with `setting_invalid`; the engine resolves it, and passes it into the Plugin's environment only for a Plugin whose manifest's `permissions.grants` holds `secret_value`. The nearest layer's entry for a Plugin wins, and a Plugin it leaves out keeps the entry beneath. The engine reads a Plugin's settings from the Run's settings as the first call naming the Plugin starts it, and they hold for the rest of the Run: the setting is fixed for the Run's life, a start under the Run's ID that changes it being refused, and a page's value changes nothing. None by default. `config explain` returns each installed Plugin's schema. An Operator policy's entry also says whether the Plugin loads, as `plugins.<name>.allow` and `plugins.<name>.digest`, and approves each permission its manifest asks for on its own, as `plugins.<name>.approved`: a Plugin that is not first-party loads only when `allow` is `true`, `false` refuses any Plugin, and a pin refuses another digest, each with `plugin_not_allowed`; a call that needs a permission not approved fails with `plugin_permission_denied`. Those three fields are set in an Operator policy only, a lower layer that sets them being refused with `setting_not_applicable`, and a lower layer's entry for the Plugin keeps them. `goodfetch plugin add` writes them after a person approves the Plugin.
+   *
+   * `plugins`.
+   */
+  readonly plugins?: { readonly [key: string]: { readonly allow?: boolean; readonly approved?: { readonly browsers?: readonly string[]; readonly direct?: boolean; readonly effects?: readonly string[]; readonly pageScript?: readonly string[]; readonly secretValues?: readonly string[]; readonly secrets?: readonly string[]; readonly sessionCredentials?: readonly string[]; readonly targetConnections?: boolean; readonly unblocker?: boolean }; readonly digest?: string; readonly reducedConfinement?: boolean; readonly settings?: { readonly [key: string]: unknown }; readonly spend?: { readonly [key: string]: { readonly price?: string } } } };
   readonly politeness?: {
     /**
      * Whether a Run sharing Politeness takes each key's Delegation: while no other engine of the user uses a key, its engine keeps the key's Permits and state in memory, each Permit with no transaction on the Politeness file, and writes to the file at once what a site asked (a 429, a `Retry-After`, a backoff, a halved ceiling, a new Crawl-delay). Another engine that needs the key recalls it, and one whose holder is gone reclaims it, its delay counted from the reclaim. `false` takes and gives back each Permit in transactions of the file, unless the Run's engine already holds the key's Delegation for another Run: the Permit then comes from memory too, so the key's limits hold across both Runs. Ignored at `politeness.sharing: run`.
@@ -646,11 +756,11 @@ export interface Settings {
   };
   readonly secrets?: {
     /**
-     * Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
+     * Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `form_field`, the one form field a Plugin's `net.fetch` may insert the value in, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
      *
      * `secrets.placeholders`.
      */
-    readonly placeholders?: { readonly [key: string]: { readonly domains: readonly string[]; readonly reference: string; readonly totp?: boolean } | { readonly codeSource: string; readonly domains: readonly string[] } };
+    readonly placeholders?: { readonly [key: string]: { readonly domains: readonly string[]; readonly formField?: string; readonly reference: string; readonly totp?: boolean } | { readonly codeSource: string; readonly domains: readonly string[] } };
     /**
      * The Secret references a Run resolves again at each use, such as a rotating token's. Any other reference is resolved once for each placeholder it fills and its value reused for the rest of the Run, its domain binding checked at each use; none by default.
      *
@@ -698,17 +808,43 @@ export interface Settings {
   };
   readonly session?: {
     /**
+     * HTTP Basic and Digest authentication credentials for a Session, each `{ username, password, domains }` with `password` a Secret reference and `domains` required: answers a site's 401 challenge only from a listed registrable domain (or `*`), never on a browser other code may read or a host reached through `tls.accept_invalid_certs`. Set only by the program's own code, configuration or an Operator policy — never by a Recipe or a Client acting for a model.
+     *
+     * `session.http_credentials`.
+     */
+    readonly httpCredentials?: readonly ({ readonly domains: readonly string[]; readonly password: string; readonly username: string })[];
+    /**
      * The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`.
      *
      * `session.page_check`.
      */
     readonly pageCheck?: { readonly expectedPage?: { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string } | { readonly kind: "css"; readonly selector: string } | { readonly kind: "xpath"; readonly selector: string } | { readonly kind: "text"; readonly text: string } | null; readonly loginPage?: { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string } | { readonly kind: "css"; readonly selector: string } | { readonly kind: "xpath"; readonly selector: string } | { readonly kind: "text"; readonly text: string } | null } | null;
+    readonly recovery?: {
+      /**
+       * Whether the lost-login recovery ladder may run the built-in Agent login step (`true` by default). Set `false` to skip the Agent step so `logged_out` names why immediately.
+       *
+       * `session.recovery.agent`.
+       */
+      readonly agent?: boolean;
+      /**
+       * Whether Session recovery, a Challenge ladder or a two-factor `code_source` with no arriving code may raise a Human pause to wait for a person (`true` by default). Set `false` for unattended programs so missing codes fail with `secret_unavailable` and unresolved logins or Challenges fail fast without waiting up to `timeout.human_pause`.
+       *
+       * `session.recovery.human_pause`.
+       */
+      readonly humanPause?: boolean;
+      /**
+       * An optional `{ url, method }` (`GET` or `POST`) request the engine sends through `page.request` on the Session as the first step of the lost-login recovery ladder before reloading and re-judging the page. `null` by default.
+       *
+       * `session.recovery.refresh`.
+       */
+      readonly refresh?: { readonly method: "GET" | "POST"; readonly url: string } | null;
+    };
     /**
      * Where a Session's login comes from: exactly one kind of ADR 0056's tagged union, or none for a fresh Session. Set at a Run or a connection, it is the default of the Sessions opened beneath; opening a Session takes its own as the call's `source`, and in that Session's own `settings` it is refused with `setting_not_applicable`. A Recipe never sets or locks it; it may only expose it to its users.
      *
      * `session.source`.
      */
-    readonly source?: { readonly kind: "saved_identity"; readonly name: string } | { readonly domains?: readonly string[] | null; readonly format?: "storage_state" | "cookies_txt" | "cdp_cookies" | "session_export" | null; readonly key?: string | null; readonly kind: "state_file"; readonly path: string } | { readonly domain: string; readonly header: string; readonly kind: "cookie_header" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "profile_directory"; readonly path: string } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "installed_browser" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly domains: readonly string[]; readonly kind: "running_browser" } | { readonly domains?: readonly string[] | null; readonly exclusive?: boolean | null; readonly headers?: { readonly [key: string]: string } | null; readonly kind: "cdp_url"; readonly url: string } | null;
+    readonly source?: { readonly kind: "saved_identity"; readonly name: string } | { readonly domains?: readonly string[] | null; readonly format?: "storage_state" | "cookies_txt" | "cdp_cookies" | "session_export" | null; readonly key?: string | null; readonly kind: "state_file"; readonly path: string } | { readonly domain: string; readonly header: string; readonly kind: "cookie_header" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "profile_directory"; readonly path: string } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly executable?: string | null; readonly kind: "installed_browser"; readonly path?: string | null } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly domains: readonly string[]; readonly kind: "running_browser"; readonly path?: string | null } | { readonly domains?: readonly string[] | null; readonly exclusive?: boolean | null; readonly headers?: { readonly [key: string]: string } | null; readonly kind: "cdp_url"; readonly url: string } | null;
   };
   readonly sitePreferences?: {
     /**
@@ -802,7 +938,7 @@ export interface Settings {
      */
     readonly ai?: number;
     /**
-     * One bound for a stop of a Run: how long `run.stop` or a scope's close waits for its next safe point before it fails with `deadline_exceeded`, the Run still stopping there, and how long that safe point then waits for each running Effect body's `effect.close` before it cuts the body short, in a drain no later than half of `daemon.drain_grace` from the drain's start: 30 s.
+     * How long each phase of a Run's stop may wait: how long `run.stop` or a scope's close waits for the Run's next safe point before failing with `deadline_exceeded` (the Run still stopping there), and how long that safe point then waits for each running Effect body's `effect.close` before cutting the body short (in a drain, no later than half of `daemon.drain_grace` from the drain's start): 30 s.
      *
      * `timeout.close`.
      */
@@ -820,11 +956,11 @@ export interface Settings {
      */
     readonly hook?: number;
     /**
-     * How long a Human pause may wait for a person before it fails with `deadline_exceeded`: 24 h; in a scheduled run, ADR 0036's pause timeout governs too, and the first to expire acts.
+     * How long a Human pause may wait for a person before it fails with `deadline_exceeded`: 24 h, `null` for no limit; in a scheduled run, ADR 0036's pause timeout governs too, and the first to expire acts.
      *
      * `timeout.human_pause`.
      */
-    readonly humanPause?: number;
+    readonly humanPause?: number | null;
     /**
      * How long a browser the engine launches, or a Borrowed one it connects to, may leave each command of its bring-up unanswered, its identity read's page load included, before the call that needs it fails with `deadline_exceeded`: 30 s, Playwright's default.
      *
@@ -895,6 +1031,12 @@ export interface Settings {
      * `wall.domains`.
      */
     readonly domains?: readonly string[];
+    /**
+     * What a Wall on a domain outside `wall.domains` does: `report` (the default) leaves the page as served; `ask` raises a Human pause for a person's answer (never on a domain in `wall.denied_domains`, where it acts as `report`).
+     *
+     * `wall.on_wall`.
+     */
+    readonly onWall?: "report" | "ask";
     /**
      * The domains on which reading past a Wall may fetch a page again. A Recipe or a run only narrows it; it is widened only in configuration, never by an answer.
      *
@@ -976,6 +1118,12 @@ export interface RunSettings {
      */
     readonly headlessShell?: boolean;
     /**
+     * The Browser host a Run's Sessions drive their browsers through (ADRs 0022 and 0096): `{ address, token_file }` or `{ address, token }`, where `token` is a Secret reference such as `env:BROWSER_HOST_TOKEN`. Left unset (`null`), Sessions launch browsers locally; changing this setting alone moves the same program between a local browser and a Browser host. A non-loopback address without TLS (`wss://`) is refused. Only the program's own code, configuration and Operator policy set it.
+     *
+     * `browser.host`.
+     */
+    readonly host?: { readonly address: string; readonly mode?: "hosted" | "personal" | null; readonly token?: string | null; readonly tokenFile?: string | null } | null;
+    /**
      * Whether the Session's pages emulate a mobile viewport (`meta viewport` tag and mobile layout): `false` by default (Playwright's `isMobile`). Chromium only: `true` outside Chromium raises `capability_unavailable`. Set where a Session opens or above, never per page, and refused where a Borrowed browser's Session opens.
      *
      * `browser.is_mobile`.
@@ -1041,6 +1189,80 @@ export interface RunSettings {
      * `checkpoint.interval`.
      */
     readonly interval?: number | null;
+    readonly objectStorage?: {
+      readonly az?: {
+        /**
+         * Azure Storage account name used for `az://` Checkpoints.
+         *
+         * `checkpoint.object_storage.az.account`.
+         */
+        readonly account?: string | null;
+        /**
+         * Secret reference for the Base64-encoded Azure Storage `SharedKey` used for `az://` Checkpoints.
+         *
+         * `checkpoint.object_storage.az.account_key`.
+         */
+        readonly accountKey?: string | null;
+        /**
+         * Endpoint URL for `az://` Checkpoints, such as an Azurite emulator URL; defaults to `https://<account>.blob.core.windows.net`.
+         *
+         * `checkpoint.object_storage.az.endpoint`.
+         */
+        readonly endpoint?: string | null;
+        /**
+         * Secret reference for the Azure Storage SAS query token used for `az://` Checkpoints when `account_key` is not set.
+         *
+         * `checkpoint.object_storage.az.sas_token`.
+         */
+        readonly sasToken?: string | null;
+      };
+      readonly gs?: {
+        /**
+         * Secret reference for the `OAuth2` bearer access token used for `gs://` Checkpoints.
+         *
+         * `checkpoint.object_storage.gs.access_token`.
+         */
+        readonly accessToken?: string | null;
+        /**
+         * Endpoint URL for `gs://` Checkpoints; defaults to `https://storage.googleapis.com`.
+         *
+         * `checkpoint.object_storage.gs.endpoint`.
+         */
+        readonly endpoint?: string | null;
+      };
+      readonly s3?: {
+        /**
+         * Secret reference for the AWS access key ID used for `s3://` Checkpoints.
+         *
+         * `checkpoint.object_storage.s3.access_key_id`.
+         */
+        readonly accessKeyId?: string | null;
+        /**
+         * Endpoint URL for `s3://` Checkpoints, for S3-compatible stores such as R2 or `RustFS`; defaults to AWS S3 for the configured region.
+         *
+         * `checkpoint.object_storage.s3.endpoint`.
+         */
+        readonly endpoint?: string | null;
+        /**
+         * Signing region for `s3://` Checkpoints; defaults to `us-east-1`.
+         *
+         * `checkpoint.object_storage.s3.region`.
+         */
+        readonly region?: string | null;
+        /**
+         * Secret reference for the AWS secret access key used for `s3://` Checkpoints.
+         *
+         * `checkpoint.object_storage.s3.secret_access_key`.
+         */
+        readonly secretAccessKey?: string | null;
+        /**
+         * Optional Secret reference for the AWS session token used for temporary credentials on `s3://` Checkpoints.
+         *
+         * `checkpoint.object_storage.s3.session_token`.
+         */
+        readonly sessionToken?: string | null;
+      };
+    };
   };
   readonly cleanUp?: {
     /**
@@ -1049,6 +1271,12 @@ export interface RunSettings {
      * `clean_up.fetch_timeout`.
      */
     readonly fetchTimeout?: number;
+    /**
+     * Whether a Run adopts a newly published Clean-up rules version at its next Safe point instead of keeping the version it started with pinned for its whole life. Unset (`null`, the default) is on in a Continuous crawl (`crawl.continuous.enabled: true`) and off elsewhere; `false` keeps the rules pinned even in a Continuous crawl. A `clean_up.version` digest still pins the exact version.
+     *
+     * `clean_up.follow_latest`.
+     */
+    readonly followLatest?: boolean | null;
     /**
      * Where a new Run's Clean-up rules come from: `release` (the default), the set this release pins, with the embedded part as fallback; `daily`, the opt-in daily channel, whose registry it makes a configured destination, refused with `capability_unavailable` until the engine checks the channel's signature; `upstream`, the Filter lists from their authors' URLs, which it makes configured destinations. A Run holds to the version it starts with for its whole life, a resume included; `egress.offline` turns the fetching off. Operator policy can lock it.
      *
@@ -1062,6 +1290,12 @@ export interface RunSettings {
      */
     readonly version?: string | null;
   };
+  /**
+   * Email or SMS two-factor code sources, as `code_sources.<name>`: `{ kind, from?, pattern?, window? }`, where `kind` is one of `imap`, `gmail`, `microsoft_graph`, `webhook`, `endpoint` or `twilio` with every credential a Secret reference, and `window` defaults to 5 minutes (`300000` ms) from the login attempt. Bound to a placeholder via `secrets.placeholders.<name> = { code_source, domains }`. Each matching code is used once; when none arrives, a Human pause is raised unless `session.recovery.human_pause` is `false`, in which case the call fails with `secret_unavailable`. Only configuration, Operator policy and the program's own run layer set `code_sources`: a Recipe or a Client acting for a model receives `setting_locked`.
+   *
+   * `code_sources`.
+   */
+  readonly codeSources?: { readonly [key: string]: { readonly from?: string | null; readonly kind: { readonly host: string; readonly mailbox?: string; readonly password: string; readonly port?: number; readonly tls?: boolean | null; readonly type: "imap"; readonly username: string } | { readonly credentials: string; readonly endpoint?: string | null; readonly type: "gmail" } | { readonly authority?: string | null; readonly clientId: string; readonly clientSecret: string; readonly endpoint?: string | null; readonly mailbox: string; readonly tenant: string; readonly type: "microsoft_graph" } | { readonly listen?: string | null; readonly path: string; readonly type: "webhook" } | { readonly headers?: { readonly [key: string]: string }; readonly type: "endpoint"; readonly url: string } | { readonly accountSid: string; readonly authToken: string; readonly endpoint?: string | null; readonly to: string; readonly type: "twilio" }; readonly pattern?: string | null; readonly window?: number } };
   readonly consent?: {
     /**
      * The registrable domains on which a run accepts a consent wall, a Consent prompt with no refusal that covers the content or offers payment instead, rather than raising `blocked` with `consent_required`; `*` only when written. A prompt that offers a refusal is still refused there. A Recipe or a run only narrows it; it is widened only in an Operator policy, user or project configuration, or by a person's answer.
@@ -1069,6 +1303,12 @@ export interface RunSettings {
      * `consent.domains`.
      */
     readonly domains?: readonly string[];
+    /**
+     * Whether a browser Session sends Global Privacy Control (`Sec-GPC: 1` and `navigator.globalPrivacyControl`): `auto` (the default) follows the presented browser identity (sent only for browsers that send GPC by default, such as Brave, DuckDuckGo and private Firefox, never for stock Chrome, Edge or Safari); `on` forces it (on a launched Chromium Session, in a browser process of its own with `GlobalPrivacyControlTest` and `Browser.setGlobalPrivacyControl`, warning when the presented browser does not send GPC; on a Borrowed browser, through the `Sec-GPC` header in interception alone, warning that `navigator.globalPrivacyControl` is absent); `off` sends neither.
+     *
+     * `consent.gpc`.
+     */
+    readonly gpc?: "auto" | "on" | "off";
     /**
      * What a browser Session does with Consent prompts: `answer` (the default, in every Access mode) refuses each prompt in every frame and hides one with no refusal that leaves the content readable; `detect` only looks: nothing is clicked or hidden, the wall test still runs, and a consent wall is still `consent_required`; `off` registers and starts no Consent prompt runner and lets no cosmetic rule act on the live page or in extracted content, so no consent wall is reported and the page's text is returned as served, while the Filter lists still block requests; the Run report lists `off` in `weakened`. A Recipe, and a Client acting for a model, never set `off` unless the layers below already give it: `setting_locked`; set it in the program's own code, in configuration or in an Operator policy.
      *
@@ -1244,6 +1484,12 @@ export interface RunSettings {
      */
     readonly runShare?: number;
   };
+  /**
+   * Hooks named in settings: each entry names `{ name, stage, plugin | script, permissions? }`. Layers append in order from Operator policy to the run layer, never removing an earlier layer's Hooks; a lock on `hooks` in Operator policy forbids adding more, and a repeated `name` fails with `hook_duplicate`.
+   *
+   * `hooks`.
+   */
+  readonly hooks?: readonly ({ readonly datasets?: readonly string[]; readonly labels?: readonly string[]; readonly name: string; readonly permissions?: { readonly domains?: readonly string[]; readonly grants?: readonly ("secret_value" | "effects" | "page_script" | "session_credentials")[]; readonly secrets?: readonly string[] }; readonly plugin?: string; readonly script?: string; readonly stage: "before_navigation" | "after_navigation" | "page_ready" | "run_started" | "checkpoint_taken" | "run_migrated" | "limit_reached" | "run_ended" | string })[];
   readonly identified?: {
     /**
      * Where a site reads the key directory of an `identified` Session's key, sent with each signed request as `Signature-Agent`, in the string form Cloudflare accepts: the `https://` origin that serves `goodfetch signing-key directory`'s output at `/.well-known/http-message-signatures-directory`, such as `https://bot.example`, or an inline `data:application/http-message-signatures-directory;base64,` directory. None by default; an `identified` Session needs it, with `identified.signing_key`. Set where a Session that is not `identified` opens, `setting_not_applicable`; inherited, it yields to the Access mode. A Label refuses it with `setting_not_applicable`.
@@ -1298,6 +1544,12 @@ export interface RunSettings {
      */
     readonly throttle?: { readonly downloadBytesPerSecond?: number | null; readonly latency?: number; readonly offline?: boolean; readonly uploadBytesPerSecond?: number | null } | null;
   };
+  /**
+   * Each Plugin's settings, by its name, as `plugins.<name>.settings`: the fields its manifest's `settings_schema` declares, which the engine checks as it starts the Plugin, a value the schema refuses being `setting_invalid` naming its key, as `plugins.<name>.settings.<field>`, and a field left out taking the schema's `default`. A field the schema marks `"secret": true` takes only a Secret reference, such as `env:NAME`, a value given in its place being refused with `setting_invalid`; the engine resolves it, and passes it into the Plugin's environment only for a Plugin whose manifest's `permissions.grants` holds `secret_value`. The nearest layer's entry for a Plugin wins, and a Plugin it leaves out keeps the entry beneath. The engine reads a Plugin's settings from the Run's settings as the first call naming the Plugin starts it, and they hold for the rest of the Run: the setting is fixed for the Run's life, a start under the Run's ID that changes it being refused, and a page's value changes nothing. None by default. `config explain` returns each installed Plugin's schema. An Operator policy's entry also says whether the Plugin loads, as `plugins.<name>.allow` and `plugins.<name>.digest`, and approves each permission its manifest asks for on its own, as `plugins.<name>.approved`: a Plugin that is not first-party loads only when `allow` is `true`, `false` refuses any Plugin, and a pin refuses another digest, each with `plugin_not_allowed`; a call that needs a permission not approved fails with `plugin_permission_denied`. Those three fields are set in an Operator policy only, a lower layer that sets them being refused with `setting_not_applicable`, and a lower layer's entry for the Plugin keeps them. `goodfetch plugin add` writes them after a person approves the Plugin.
+   *
+   * `plugins`.
+   */
+  readonly plugins?: { readonly [key: string]: { readonly allow?: boolean; readonly approved?: { readonly browsers?: readonly string[]; readonly direct?: boolean; readonly effects?: readonly string[]; readonly pageScript?: readonly string[]; readonly secretValues?: readonly string[]; readonly secrets?: readonly string[]; readonly sessionCredentials?: readonly string[]; readonly targetConnections?: boolean; readonly unblocker?: boolean }; readonly digest?: string; readonly reducedConfinement?: boolean; readonly settings?: { readonly [key: string]: unknown }; readonly spend?: { readonly [key: string]: { readonly price?: string } } } };
   readonly politeness?: {
     /**
      * Whether a Run sharing Politeness takes each key's Delegation: while no other engine of the user uses a key, its engine keeps the key's Permits and state in memory, each Permit with no transaction on the Politeness file, and writes to the file at once what a site asked (a 429, a `Retry-After`, a backoff, a halved ceiling, a new Crawl-delay). Another engine that needs the key recalls it, and one whose holder is gone reclaims it, its delay counted from the reclaim. `false` takes and gives back each Permit in transactions of the file, unless the Run's engine already holds the key's Delegation for another Run: the Permit then comes from memory too, so the key's limits hold across both Runs. Ignored at `politeness.sharing: run`.
@@ -1522,11 +1774,11 @@ export interface RunSettings {
   };
   readonly secrets?: {
     /**
-     * Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
+     * Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `form_field`, the one form field a Plugin's `net.fetch` may insert the value in, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
      *
      * `secrets.placeholders`.
      */
-    readonly placeholders?: { readonly [key: string]: { readonly domains: readonly string[]; readonly reference: string; readonly totp?: boolean } | { readonly codeSource: string; readonly domains: readonly string[] } };
+    readonly placeholders?: { readonly [key: string]: { readonly domains: readonly string[]; readonly formField?: string; readonly reference: string; readonly totp?: boolean } | { readonly codeSource: string; readonly domains: readonly string[] } };
     /**
      * The Secret references a Run resolves again at each use, such as a rotating token's. Any other reference is resolved once for each placeholder it fills and its value reused for the rest of the Run, its domain binding checked at each use; none by default.
      *
@@ -1574,17 +1826,43 @@ export interface RunSettings {
   };
   readonly session?: {
     /**
+     * HTTP Basic and Digest authentication credentials for a Session, each `{ username, password, domains }` with `password` a Secret reference and `domains` required: answers a site's 401 challenge only from a listed registrable domain (or `*`), never on a browser other code may read or a host reached through `tls.accept_invalid_certs`. Set only by the program's own code, configuration or an Operator policy — never by a Recipe or a Client acting for a model.
+     *
+     * `session.http_credentials`.
+     */
+    readonly httpCredentials?: readonly ({ readonly domains: readonly string[]; readonly password: string; readonly username: string })[];
+    /**
      * The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`.
      *
      * `session.page_check`.
      */
     readonly pageCheck?: { readonly expectedPage?: { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string } | { readonly kind: "css"; readonly selector: string } | { readonly kind: "xpath"; readonly selector: string } | { readonly kind: "text"; readonly text: string } | null; readonly loginPage?: { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string } | { readonly kind: "css"; readonly selector: string } | { readonly kind: "xpath"; readonly selector: string } | { readonly kind: "text"; readonly text: string } | null } | null;
+    readonly recovery?: {
+      /**
+       * Whether the lost-login recovery ladder may run the built-in Agent login step (`true` by default). Set `false` to skip the Agent step so `logged_out` names why immediately.
+       *
+       * `session.recovery.agent`.
+       */
+      readonly agent?: boolean;
+      /**
+       * Whether Session recovery, a Challenge ladder or a two-factor `code_source` with no arriving code may raise a Human pause to wait for a person (`true` by default). Set `false` for unattended programs so missing codes fail with `secret_unavailable` and unresolved logins or Challenges fail fast without waiting up to `timeout.human_pause`.
+       *
+       * `session.recovery.human_pause`.
+       */
+      readonly humanPause?: boolean;
+      /**
+       * An optional `{ url, method }` (`GET` or `POST`) request the engine sends through `page.request` on the Session as the first step of the lost-login recovery ladder before reloading and re-judging the page. `null` by default.
+       *
+       * `session.recovery.refresh`.
+       */
+      readonly refresh?: { readonly method: "GET" | "POST"; readonly url: string } | null;
+    };
     /**
      * Where a Session's login comes from: exactly one kind of ADR 0056's tagged union, or none for a fresh Session. Set at a Run or a connection, it is the default of the Sessions opened beneath; opening a Session takes its own as the call's `source`, and in that Session's own `settings` it is refused with `setting_not_applicable`. A Recipe never sets or locks it; it may only expose it to its users.
      *
      * `session.source`.
      */
-    readonly source?: { readonly kind: "saved_identity"; readonly name: string } | { readonly domains?: readonly string[] | null; readonly format?: "storage_state" | "cookies_txt" | "cdp_cookies" | "session_export" | null; readonly key?: string | null; readonly kind: "state_file"; readonly path: string } | { readonly domain: string; readonly header: string; readonly kind: "cookie_header" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "profile_directory"; readonly path: string } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "installed_browser" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly domains: readonly string[]; readonly kind: "running_browser" } | { readonly domains?: readonly string[] | null; readonly exclusive?: boolean | null; readonly headers?: { readonly [key: string]: string } | null; readonly kind: "cdp_url"; readonly url: string } | null;
+    readonly source?: { readonly kind: "saved_identity"; readonly name: string } | { readonly domains?: readonly string[] | null; readonly format?: "storage_state" | "cookies_txt" | "cdp_cookies" | "session_export" | null; readonly key?: string | null; readonly kind: "state_file"; readonly path: string } | { readonly domain: string; readonly header: string; readonly kind: "cookie_header" } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly kind: "profile_directory"; readonly path: string } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly chromiumProfile?: string | null; readonly domains: readonly string[]; readonly executable?: string | null; readonly kind: "installed_browser"; readonly path?: string | null } | { readonly browser: "chrome" | "edge" | "brave" | "chromium" | "firefox" | "safari"; readonly domains: readonly string[]; readonly kind: "running_browser"; readonly path?: string | null } | { readonly domains?: readonly string[] | null; readonly exclusive?: boolean | null; readonly headers?: { readonly [key: string]: string } | null; readonly kind: "cdp_url"; readonly url: string } | null;
   };
   readonly sitePreferences?: {
     /**
@@ -1678,7 +1956,7 @@ export interface RunSettings {
      */
     readonly ai?: number;
     /**
-     * One bound for a stop of a Run: how long `run.stop` or a scope's close waits for its next safe point before it fails with `deadline_exceeded`, the Run still stopping there, and how long that safe point then waits for each running Effect body's `effect.close` before it cuts the body short, in a drain no later than half of `daemon.drain_grace` from the drain's start: 30 s.
+     * How long each phase of a Run's stop may wait: how long `run.stop` or a scope's close waits for the Run's next safe point before failing with `deadline_exceeded` (the Run still stopping there), and how long that safe point then waits for each running Effect body's `effect.close` before cutting the body short (in a drain, no later than half of `daemon.drain_grace` from the drain's start): 30 s.
      *
      * `timeout.close`.
      */
@@ -1696,11 +1974,11 @@ export interface RunSettings {
      */
     readonly hook?: number;
     /**
-     * How long a Human pause may wait for a person before it fails with `deadline_exceeded`: 24 h; in a scheduled run, ADR 0036's pause timeout governs too, and the first to expire acts.
+     * How long a Human pause may wait for a person before it fails with `deadline_exceeded`: 24 h, `null` for no limit; in a scheduled run, ADR 0036's pause timeout governs too, and the first to expire acts.
      *
      * `timeout.human_pause`.
      */
-    readonly humanPause?: number;
+    readonly humanPause?: number | null;
     /**
      * How long a browser the engine launches, or a Borrowed one it connects to, may leave each command of its bring-up unanswered, its identity read's page load included, before the call that needs it fails with `deadline_exceeded`: 30 s, Playwright's default.
      *
@@ -1765,6 +2043,12 @@ export interface RunSettings {
      * `wall.domains`.
      */
     readonly domains?: readonly string[];
+    /**
+     * What a Wall on a domain outside `wall.domains` does: `report` (the default) leaves the page as served; `ask` raises a Human pause for a person's answer (never on a domain in `wall.denied_domains`, where it acts as `report`).
+     *
+     * `wall.on_wall`.
+     */
+    readonly onWall?: "report" | "ask";
     /**
      * The domains on which reading past a Wall may fetch a page again. A Recipe or a run only narrows it; it is widened only in configuration, never by an answer.
      *
@@ -1868,6 +2152,20 @@ export interface SessionSettings {
      */
     readonly viewport?: { readonly height: number; readonly width: number } | null;
   };
+  /**
+   * Email or SMS two-factor code sources, as `code_sources.<name>`: `{ kind, from?, pattern?, window? }`, where `kind` is one of `imap`, `gmail`, `microsoft_graph`, `webhook`, `endpoint` or `twilio` with every credential a Secret reference, and `window` defaults to 5 minutes (`300000` ms) from the login attempt. Bound to a placeholder via `secrets.placeholders.<name> = { code_source, domains }`. Each matching code is used once; when none arrives, a Human pause is raised unless `session.recovery.human_pause` is `false`, in which case the call fails with `secret_unavailable`. Only configuration, Operator policy and the program's own run layer set `code_sources`: a Recipe or a Client acting for a model receives `setting_locked`.
+   *
+   * `code_sources`.
+   */
+  readonly codeSources?: { readonly [key: string]: { readonly from?: string | null; readonly kind: { readonly host: string; readonly mailbox?: string; readonly password: string; readonly port?: number; readonly tls?: boolean | null; readonly type: "imap"; readonly username: string } | { readonly credentials: string; readonly endpoint?: string | null; readonly type: "gmail" } | { readonly authority?: string | null; readonly clientId: string; readonly clientSecret: string; readonly endpoint?: string | null; readonly mailbox: string; readonly tenant: string; readonly type: "microsoft_graph" } | { readonly listen?: string | null; readonly path: string; readonly type: "webhook" } | { readonly headers?: { readonly [key: string]: string }; readonly type: "endpoint"; readonly url: string } | { readonly accountSid: string; readonly authToken: string; readonly endpoint?: string | null; readonly to: string; readonly type: "twilio" }; readonly pattern?: string | null; readonly window?: number } };
+  readonly consent?: {
+    /**
+     * Whether a browser Session sends Global Privacy Control (`Sec-GPC: 1` and `navigator.globalPrivacyControl`): `auto` (the default) follows the presented browser identity (sent only for browsers that send GPC by default, such as Brave, DuckDuckGo and private Firefox, never for stock Chrome, Edge or Safari); `on` forces it (on a launched Chromium Session, in a browser process of its own with `GlobalPrivacyControlTest` and `Browser.setGlobalPrivacyControl`, warning when the presented browser does not send GPC; on a Borrowed browser, through the `Sec-GPC` header in interception alone, warning that `navigator.globalPrivacyControl` is absent); `off` sends neither.
+     *
+     * `consent.gpc`.
+     */
+    readonly gpc?: "auto" | "on" | "off";
+  };
   readonly content?: {
     /**
      * The main-content step `page.formats` reads a page's main content with, before its Markdown and its text: `dom_smoothie` (the default), Readability's algorithm, `trafilatura`, the rs-trafilatura port, or the name of an installed Extractor Plugin. A built-in step that finds no text in a document holding text outside its navigation landmarks answers that text. An Extractor Plugin reads the page as the Clean-up rules left it and answers its Markdown and its text; it has no main HTML. Set at any scope down to a page: a Run, a Session's or a page's own `settings`. A Session or a page naming no built-in and no installed Extractor is refused; a Run's name is checked as its page reads with it.
@@ -1992,19 +2290,45 @@ export interface SessionSettings {
   };
   readonly secrets?: {
     /**
-     * Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
+     * Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `form_field`, the one form field a Plugin's `net.fetch` may insert the value in, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
      *
      * `secrets.placeholders`.
      */
-    readonly placeholders?: { readonly [key: string]: { readonly domains: readonly string[]; readonly reference: string; readonly totp?: boolean } | { readonly codeSource: string; readonly domains: readonly string[] } };
+    readonly placeholders?: { readonly [key: string]: { readonly domains: readonly string[]; readonly formField?: string; readonly reference: string; readonly totp?: boolean } | { readonly codeSource: string; readonly domains: readonly string[] } };
   };
   readonly session?: {
+    /**
+     * HTTP Basic and Digest authentication credentials for a Session, each `{ username, password, domains }` with `password` a Secret reference and `domains` required: answers a site's 401 challenge only from a listed registrable domain (or `*`), never on a browser other code may read or a host reached through `tls.accept_invalid_certs`. Set only by the program's own code, configuration or an Operator policy — never by a Recipe or a Client acting for a model.
+     *
+     * `session.http_credentials`.
+     */
+    readonly httpCredentials?: readonly ({ readonly domains: readonly string[]; readonly password: string; readonly username: string })[];
     /**
      * The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`.
      *
      * `session.page_check`.
      */
     readonly pageCheck?: { readonly expectedPage?: { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string } | { readonly kind: "css"; readonly selector: string } | { readonly kind: "xpath"; readonly selector: string } | { readonly kind: "text"; readonly text: string } | null; readonly loginPage?: { readonly kind: "glob"; readonly pattern: string } | { readonly kind: "regex"; readonly pattern: string } | { readonly kind: "css"; readonly selector: string } | { readonly kind: "xpath"; readonly selector: string } | { readonly kind: "text"; readonly text: string } | null } | null;
+    readonly recovery?: {
+      /**
+       * Whether the lost-login recovery ladder may run the built-in Agent login step (`true` by default). Set `false` to skip the Agent step so `logged_out` names why immediately.
+       *
+       * `session.recovery.agent`.
+       */
+      readonly agent?: boolean;
+      /**
+       * Whether Session recovery, a Challenge ladder or a two-factor `code_source` with no arriving code may raise a Human pause to wait for a person (`true` by default). Set `false` for unattended programs so missing codes fail with `secret_unavailable` and unresolved logins or Challenges fail fast without waiting up to `timeout.human_pause`.
+       *
+       * `session.recovery.human_pause`.
+       */
+      readonly humanPause?: boolean;
+      /**
+       * An optional `{ url, method }` (`GET` or `POST`) request the engine sends through `page.request` on the Session as the first step of the lost-login recovery ladder before reloading and re-judging the page. `null` by default.
+       *
+       * `session.recovery.refresh`.
+       */
+      readonly refresh?: { readonly method: "GET" | "POST"; readonly url: string } | null;
+    };
   };
   readonly stealth?: {
     /**
@@ -2100,10 +2424,12 @@ const SPELLING: Spelling = {
     cdpCommandLog: "cdp_command_log",
     colorScheme: "color_scheme",
     deviceScaleFactor: "device_scale_factor",
+    executablePath: "executable_path",
     geolocation: "geolocation",
     hasTouch: "has_touch",
     headless: "headless",
     headlessShell: "headless_shell",
+    host: { setting: "host", value: { fields: { "token_file": "tokenFile" } } },
     isMobile: "is_mobile",
     javaScriptEnabled: "java_script_enabled",
     locale: "locale",
@@ -2124,14 +2450,35 @@ const SPELLING: Spelling = {
   }],
   checkpoint: ["checkpoint", {
     interval: "interval",
+    objectStorage: ["object_storage", {
+      az: ["az", {
+        account: "account",
+        accountKey: "account_key",
+        endpoint: "endpoint",
+        sasToken: "sas_token",
+      }],
+      gs: ["gs", {
+        accessToken: "access_token",
+        endpoint: "endpoint",
+      }],
+      s3: ["s3", {
+        accessKeyId: "access_key_id",
+        endpoint: "endpoint",
+        region: "region",
+        secretAccessKey: "secret_access_key",
+        sessionToken: "session_token",
+      }],
+    }],
   }],
   cleanUp: ["clean_up", {
     channel: "channel",
     fetchTimeout: "fetch_timeout",
+    followLatest: "follow_latest",
     lists: "lists",
     update: "update",
     version: "version",
   }],
+  codeSources: { setting: "code_sources", value: { values: { fields: { "kind": ["kind", { fields: { "account_sid": "accountSid", "auth_token": "authToken", "client_id": "clientId", "client_secret": "clientSecret" } }] } } } },
   connection: ["connection", {
     maxListenerQueue: "max_listener_queue",
     maxPendingCalls: "max_pending_calls",
@@ -2139,6 +2486,7 @@ const SPELLING: Spelling = {
   }],
   consent: ["consent", {
     domains: "domains",
+    gpc: "gpc",
     handling: "handling",
     onWall: "on_wall",
   }],
@@ -2147,6 +2495,7 @@ const SPELLING: Spelling = {
   }],
   daemon: ["daemon", {
     address: "address",
+    advertiseURL: "advertise_url",
     drainGrace: "drain_grace",
     idleTimeout: "idle_timeout",
     tls: ["tls", {
@@ -2218,10 +2567,12 @@ const SPELLING: Spelling = {
     sampleInterval: "sample_interval",
     workerThreads: "worker_threads",
   }],
+  hooks: "hooks",
   httpListener: ["http_listener", {
     address: "address",
     enabled: "enabled",
     port: "port",
+    publicURL: "public_url",
   }],
   identified: ["identified", {
     signatureAgent: "signature_agent",
@@ -2269,6 +2620,12 @@ const SPELLING: Spelling = {
     metricsEndpoint: "metrics_endpoint",
     tracesEndpoint: "traces_endpoint",
   }],
+  plugin: ["plugin", {
+    index: ["index", {
+      url: "url",
+    }],
+  }],
+  plugins: { setting: "plugins", value: { values: { fields: { "approved": ["approved", { fields: { "page_script": "pageScript", "secret_values": "secretValues", "session_credentials": "sessionCredentials", "target_connections": "targetConnections" } }], "reduced_confinement": "reducedConfinement" } } } },
   politeness: ["politeness", {
     degradedMax: "degraded_max",
     delegation: "delegation",
@@ -2314,6 +2671,9 @@ const SPELLING: Spelling = {
   sample: ["sample", {
     echoRepeats: "echo_repeats",
   }],
+  savedIdentity: ["saved_identity", {
+    maxUnusedAge: "max_unused_age",
+  }],
   schedule: ["schedule", {
     autoPause: ["auto_pause", {
       failures: "failures",
@@ -2358,7 +2718,7 @@ const SPELLING: Spelling = {
   }],
   secrets: ["secrets", {
     byReference: "by_reference",
-    placeholders: { setting: "placeholders", value: { values: { fields: { "code_source": "codeSource" } } } },
+    placeholders: { setting: "placeholders", value: { values: { fields: { "code_source": "codeSource", "form_field": "formField" } } } },
     resolveEachUse: "resolve_each_use",
   }],
   security: ["security", {
@@ -2371,7 +2731,13 @@ const SPELLING: Spelling = {
     secureDelete: "secure_delete",
   }],
   session: ["session", {
+    httpCredentials: "http_credentials",
     pageCheck: { setting: "page_check", value: { fields: { "expected_page": "expectedPage", "login_page": "loginPage" } } },
+    recovery: ["recovery", {
+      agent: "agent",
+      humanPause: "human_pause",
+      refresh: "refresh",
+    }],
     source: { setting: "source", value: { fields: { "chromium_profile": "chromiumProfile" } } },
   }],
   sitePreferences: ["site_preferences", {
@@ -2422,6 +2788,7 @@ const SPELLING: Spelling = {
   }],
   usage: ["usage", {
     ledgerReadInterval: "ledger_read_interval",
+    thresholds: "thresholds",
   }],
   version: ["version", {
     ageNotice: "age_notice",
@@ -2429,6 +2796,7 @@ const SPELLING: Spelling = {
   wall: ["wall", {
     deniedDomains: "denied_domains",
     domains: "domains",
+    onWall: "on_wall",
     refetchDomains: "refetch_domains",
   }],
   webhook: ["webhook", {

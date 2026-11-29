@@ -83,6 +83,20 @@ pub const PLUGIN_CALLS: &str = "plugin_calls";
 /// milliseconds, counted per implementation (ADR 0033; area 7 charges it).
 pub const PLUGIN_TIME: &str = "plugin_time";
 
+/// The Usage kind of raw spend units a Plugin reported outside the engine,
+/// and their price by currency (ADR 0033; area 7 reserves and settles it).
+pub const PLUGIN_UNITS: &str = "plugin_units";
+
+/// The Usage kind of opaque bytes a Plugin sent and received over
+/// `net.connect` or `proxy_tcp` streams, counted per destination (ADR 0033;
+/// area 7 charges it).
+pub const PLUGIN_STREAM_BYTES: &str = "plugin_stream_bytes";
+
+/// The Usage kind of time a Plugin's `net.connect` or `proxy_tcp` streams
+/// stayed open, in milliseconds, counted per destination (ADR 0033; area 7
+/// charges it).
+pub const PLUGIN_STREAM_TIME: &str = "plugin_stream_time";
+
 /// One Limit of the Usage ledger: a generic row, which a newer engine may
 /// write with a scope kind, a Usage kind, a currency or a period this one
 /// does not know (ADR 0041).
@@ -438,6 +452,31 @@ pub const LEDGER_READ_INTERVAL: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// `usage.thresholds`'s default percentages: 50 %, 80 % and 100 % (ADR 0041).
+pub const THRESHOLDS_DEFAULT: [u64; 3] = [50, 80, 100];
+
+const THRESHOLD_PERCENT: ValueKind = ValueKind::CountUpTo(100);
+
+fn default_thresholds() -> serde_json::Value {
+    serde_json::json!(THRESHOLDS_DEFAULT)
+}
+
+/// `usage.thresholds` (ADR 0041): the percentages of each Limit at which a
+/// `limit_threshold` Notification is sent once per period.
+pub const USAGE_THRESHOLDS: Setting = Setting {
+    name: "usage.thresholds",
+    description: "The percentages of each Limit (0 to 100) at which the engine sends a `limit_threshold` Notification once per period (ADR 0041): `[50, 80, 100]` by default. A crossing is recorded in the Usage ledger inside the Slice's transaction so concurrent engines send it once; a 0 entry is ignored, and an empty list disables threshold Notifications. Reaching 100 % always records a `limit_reached` \"Needs you\" item in the Usage ledger. Set in user configuration or an Operator policy only.",
+    kind: ValueKind::List(&THRESHOLD_PERCENT),
+    default: default_thresholds,
+    clearable: false,
+    authority: Authority::Machine,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// Every entry this module defines.
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
@@ -447,7 +486,7 @@ pub const ENTRIES: Entries = Entries {
     error_codes: &[LIMIT_REACHED, LIMIT_NOT_UNDERSTOOD, LIMIT_RAISE_REFUSED],
     plugin_kinds: &[],
     metrics: &[],
-    settings: &[LEDGER_READ_INTERVAL],
+    settings: &[LEDGER_READ_INTERVAL, USAGE_THRESHOLDS],
     hook_stages: &[],
     shared_type_values: &[
         SharedTypeValue {
@@ -508,6 +547,24 @@ pub const ENTRIES: Entries = Entries {
             shared_type: SharedType::UsageKind,
             name: PLUGIN_TIME,
             description: "The time a run's calls into Plugins took, in milliseconds, per implementation (ADR 0033).",
+            arrived_in: ARRIVED_IN,
+        },
+        SharedTypeValue {
+            shared_type: SharedType::UsageKind,
+            name: PLUGIN_UNITS,
+            description: "Raw spend units a Plugin reported outside the engine, and their price by currency (ADR 0033).",
+            arrived_in: ARRIVED_IN,
+        },
+        SharedTypeValue {
+            shared_type: SharedType::UsageKind,
+            name: PLUGIN_STREAM_BYTES,
+            description: "Opaque bytes a Plugin sent and received over `net.connect` or `proxy_tcp` streams, per destination (ADR 0033).",
+            arrived_in: ARRIVED_IN,
+        },
+        SharedTypeValue {
+            shared_type: SharedType::UsageKind,
+            name: PLUGIN_STREAM_TIME,
+            description: "Time a Plugin's `net.connect` or `proxy_tcp` streams stayed open, in milliseconds, per destination (ADR 0033).",
             arrived_in: ARRIVED_IN,
         },
         SharedTypeValue {

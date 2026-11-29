@@ -57,7 +57,9 @@ use goodfetch_engine::response_limits::Limits;
 use goodfetch_engine::run::{limit_not_understood, limit_reached};
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::settings::RunSettings;
-use goodfetch_engine::{CallContext, CallError, Contribution, Enclose, Guard, Handler, named};
+use goodfetch_engine::{
+    CallContext, CallError, Contribution, Enclose, Guard, Handler, RunOfCall, named,
+};
 use goodfetch_extractor::{BuiltIn, Serialization};
 use goodfetch_protocol::connection::{Form, WaitedFor};
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
@@ -83,7 +85,7 @@ use goodfetch_protocol::page::route::{
 };
 use goodfetch_protocol::page::session::{
     NewSessionPageParams, NewSessionParams, RUN_NEW_SESSION, SESSION_CLOSE, SESSION_NEW_PAGE,
-    SessionClosed, SessionParams,
+    SessionClosed, SessionOpened, SessionParams,
 };
 use goodfetch_protocol::page::session_pages::{
     self, PageCloseParams, PageClosed, SESSION_ON, SESSION_PAGES, SessionEventName, SessionOnParams,
@@ -91,19 +93,22 @@ use goodfetch_protocol::page::session_pages::{
 use goodfetch_protocol::page::{
     Acted, ClickParams, FillParams, FormatsParams, FormatsRequest, GotoParams, LOCATOR_CLICK,
     LOCATOR_FILL, LOCATOR_PRESS, Locator, Navigated, NewPageParams, PAGE_FORMATS, PAGE_GO_BACK,
-    PAGE_GO_FORWARD, PAGE_GOTO, PAGE_RELOAD, PageFormats, PageId, PageParams, PageResponse,
-    PressParams, RUN_NEW_PAGE, SessionId, WaitUntil,
+    PAGE_GO_FORWARD, PAGE_GOTO, PAGE_RELOAD, PageFormats, PageId, PageOpened, PageParams,
+    PageResponse, PressParams, RUN_NEW_PAGE, SessionId, WaitUntil,
 };
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, SettingsLayer};
 use goodfetch_protocol::usage::REQUESTS;
 use serde_json::Value;
 
+use crate::approvals::Approvals;
 use crate::blocks::{Block, BlockClassifier, NoBlocks};
 use crate::browser_fetch;
+use crate::browser_host::{self, RemoteSessions};
 use crate::browser_run::BrowserRun;
 use crate::cdp::launch::Launcher;
 use crate::cdp::{CdpPage, SerializedDocument};
+use crate::code_sources::CodeSources;
 use crate::dialogs::{self, Dialogs};
 use crate::document_request::{DocumentRequest, Unread};
 use crate::extractor;
@@ -130,13 +135,22 @@ use crate::trace;
 use crate::url_pattern::UrlPattern;
 
 mod arrival;
-mod blocked;
+pub(crate) mod blocked;
 mod blocking_off;
+mod borrow;
+mod cdp_session;
 mod clean_up;
 mod discovery;
+mod hooks;
+mod identity;
+mod input;
+mod lend;
+mod pause;
 mod plugin_extractor;
+mod recovery_ladder;
 mod scroll_collect;
 pub(crate) mod served_formats;
+mod storage;
 mod waits;
 
 /// What the page crate adds to the engine (ADR 0087): its run state's
@@ -156,6 +170,96 @@ pub fn contribution(pins: Vec<PinnedArtifact>) -> Contribution {
     )
 }
 
+/// What the page crate adds to a Browser host engine (ADRs 0022, 0096):
+/// `goodfetch-page`'s full driver, guard and interception running beside its
+/// browser; when `single_session` is true (`browser-host --listen`), it
+/// serves at most one Session.
+pub fn browser_host_contribution(
+    pins: Vec<PinnedArtifact>,
+    blocks: Arc<dyn BlockClassifier>,
+    single_session: bool,
+    allow_raw_cdp: bool,
+) -> Contribution {
+    let mut contribution = contribution_with((pins, Launcher::Executable), ProgramPages, blocks);
+    if !allow_raw_cdp {
+        contribution = contribution.guarded(&browser_host::raw_cdp_disabled_guard());
+    }
+    if single_session {
+        contribution.guarded(&browser_host::single_session_guard())
+    } else {
+        contribution
+    }
+}
+
+/// Adapts a live `PageDriver` raw CDP subscription for [`crate::turns::TurnWatch`].
+struct DriverNavigationEvents(crate::cdp::driver::RawCdpSubscription);
+
+impl crate::turns::NavigationEvents for DriverNavigationEvents {
+    fn try_next(&mut self) -> Option<(String, Value)> {
+        use futures_util::FutureExt as _;
+        match self.0.next().now_or_never() {
+            Some(Some(event)) => Some((event.method.clone(), event.raw_params())),
+            _ => None,
+        }
+    }
+}
+
+/// Ensures `page` runs on a Chromium-family browser before exposing CDP
+/// (`page.new_cdp_session` and `page.lend`; ADRs 0085 and 0089).
+pub(super) fn check_chromium_family(
+    page: &OpenPage,
+    operation: &str,
+    message: &str,
+    fix: &str,
+) -> Result<(), CallError> {
+    let product_non_chromium = page.driver.browser_product().is_some_and(|product| {
+        let lower = product.to_ascii_lowercase();
+        lower.contains("firefox") || lower.contains("webkit") || lower.contains("safari")
+    });
+    if page.browser_family != crate::access_mode::BrowserFamily::Chromium || product_non_chromium {
+        let kind = match page.browser_family {
+            crate::access_mode::BrowserFamily::Firefox => "firefox",
+            crate::access_mode::BrowserFamily::WebKit => "webkit",
+            crate::access_mode::BrowserFamily::Chromium => "non_chromium",
+        };
+        return Err(CallError::new(
+            &goodfetch_protocol::settings::CAPABILITY_UNAVAILABLE,
+            message,
+            &goodfetch_protocol::settings::CapabilityUnavailableDetails {
+                key: operation.to_owned(),
+                layer: SettingsLayer::Run,
+                kind: kind.to_owned(),
+                fix: fix.to_owned(),
+            },
+        ));
+    }
+    Ok(())
+}
+
+/// Finds the Run of a local or Browser-host page/Session for `RunOfCall`.
+struct PageRuns {
+    sessions: Sessions,
+    remote: Arc<RemoteSessions>,
+}
+
+impl RunOfCall for PageRuns {
+    fn page_run<'a>(
+        &'a self,
+        page_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<RunId>> + Send + 'a>> {
+        Box::pin(async move {
+            if let Some(run_id) = self.sessions.page_run(page_id).await {
+                return Some(run_id);
+            }
+            self.remote.page_run(&PageId(page_id.to_owned()))
+        })
+    }
+
+    fn session_run(&self, session_id: &str) -> Option<RunId> {
+        self.sessions.session_run(session_id)
+    }
+}
+
 /// What the page crate adds to the engine, as [`contribution`], each page
 /// it opens taking its value and its response observer from
 /// `handler_pages` (ADR 0087): the seam through which Foxhound sets them
@@ -171,41 +275,73 @@ pub fn contribution_with(
     let handler_pages: Arc<dyn HandlerPages> = Arc::new(handler_pages);
     let interception = Interception::with_blocks(Arc::clone(&blocks));
     let dialogs = Dialogs::default();
+    let approvals = Approvals::default();
+    let remote = Arc::new(RemoteSessions::default());
+    let identity_pins = pins.clone();
     let pages = Pages {
         sessions: Sessions::new(
             (pins, launcher),
             interception.clone(),
             dialogs.clone(),
+            approvals.clone(),
             Arc::clone(&handler_pages),
         ),
         interception,
         dialogs,
+        pauses: pause::ActivePauses::default(),
+        recovery: recovery_ladder::RecoveryLadder::default(),
+        approvals: approvals.clone(),
+        cdp_sessions: cdp_session::CdpSessions::default(),
+        lends: lend::ActiveLends::default(),
+        code_sources: CodeSources::default(),
         product: handler_pages,
         blocks,
+        remote: Arc::clone(&remote),
     };
     let contribution = with_page_handlers(
         Contribution::new("page")
-            .with_run_of_call(Arc::new(pages.sessions.clone()))
+            .with_run_of_call(Arc::new(PageRuns {
+                sessions: pages.sessions.clone(),
+                remote: Arc::clone(&remote),
+            }))
             .with_watched_sessions(Arc::new(pages.sessions.watched()))
+            .with_needs_you_source(approvals.needs_you_source())
             .with_run_state_tables(sessions::TABLES)
             .with_politeness_tables(proxy::TABLES)
             .with_clean_up_versions(pages.interception.versions()),
         &pages,
     );
     let contribution = with_page_read_handlers(contribution, &pages);
-    let contribution = with_session_handlers(contribution, &pages.sessions);
+    let contribution =
+        with_session_handlers(contribution, &pages.sessions, &pages.code_sources, &remote);
+    let contribution = with_save_identity_handler(contribution, &pages.sessions);
+    let contribution = storage::with_storage_handlers(contribution, &pages);
+    let contribution = recovery_ladder::with_recovery_handlers(contribution, &pages);
     let contribution = with_locator_handlers(contribution, &pages);
+    let contribution = input::with_input_handlers(contribution, &pages);
     let contribution = with_event_handlers(contribution, &pages);
     let contribution = with_route_handlers(contribution, (&pages.interception, &pages.sessions));
     let contribution =
         with_dialog_handlers(contribution, (&pages.dialogs, pages.sessions.page_owners()));
     let contribution = with_function_handlers(contribution, &pages);
     let contribution = waits::with_wait_handlers(contribution, &pages);
+    let contribution = pause::with_pause_handlers(contribution, &pages);
+    let contribution = cdp_session::with_cdp_session_handlers(contribution, &pages);
+    let contribution = lend::with_lend_handlers(contribution, &pages);
+    let contribution = borrow::with_borrow_handlers(contribution, &pages);
+    let contribution = identity::with_identity_handlers(
+        contribution,
+        pages.sessions.launcher().clone(),
+        identity_pins,
+        pages.approvals.clone(),
+    );
     let contribution = scroll_collect::with_scroll_collect_handler(contribution, &pages);
     let contribution = with_request_handler(contribution, &pages);
     pages.product.opened(Arc::new(Opener {
         pages: pages.clone(),
     }));
+    // Route calls on Sessions driven through a Browser host over their link.
+    let contribution = contribution.guarded(&remote.guard());
     // A call on a page a fetch tier serves from a document is the
     // Product's to answer, serve or refuse (ADR 0093).
     let product = Arc::clone(&pages.product);
@@ -291,7 +427,7 @@ fn with_function_handlers(contribution: Contribution, pages: &Pages) -> Contribu
                             &params.page_id,
                             (&expression, params.world),
                             (Injection::Evaluate, PAGE_EVALUATE.name),
-                            context.form(),
+                            &context,
                         )
                         .await
                 }
@@ -312,7 +448,7 @@ fn with_function_handlers(contribution: Contribution, pages: &Pages) -> Contribu
                             &params.locator.page_id,
                             (&expression, params.world),
                             (Injection::EvaluateAll, LOCATOR_EVALUATE_ALL.name),
-                            context.form(),
+                            &context,
                         )
                         .await
                 }
@@ -320,14 +456,14 @@ fn with_function_handlers(contribution: Contribution, pages: &Pages) -> Contribu
         ))
         .with_handler(Handler::new(
             &PAGE_ADD_INIT_SCRIPT,
-            move |params: AddInitScriptParams, _context: CallContext| {
+            move |params: AddInitScriptParams, context: CallContext| {
                 let pending = registering
                     .sessions
                     .page_owners()
                     .get(&params.page_id)
                     .map(|owner| owner.init_scripts().begin());
                 let pages = registering.clone();
-                async move { pages.add_init_script(params, pending).await }
+                async move { pages.add_init_script(params, pending, &context).await }
             },
         ))
 }
@@ -337,9 +473,9 @@ fn with_request_handler(contribution: Contribution, pages: &Pages) -> Contributi
     let requesting = pages.clone();
     contribution.with_handler(Handler::new(
         &PAGE_REQUEST,
-        move |params: PageRequestParams, _: CallContext| {
+        move |params: PageRequestParams, context: CallContext| {
             let pages = requesting.clone();
-            async move { Box::pin(pages.request(params)).await }
+            async move { Box::pin(pages.request(params, &context)).await }
         },
     ))
 }
@@ -409,7 +545,7 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
                 let pages = finishing.clone();
                 in_call(
                     (PAGE_WAIT_FOR_REQUEST_FINISHED.name, context.form()),
-                    async move { pages.waited(&params.page_id, armed?).await },
+                    async move { pages.waited(&params.page_id, armed?, &context).await },
                 )
             },
         ))
@@ -431,7 +567,7 @@ fn with_event_handlers(contribution: Contribution, pages: &Pages) -> Contributio
                         return kept;
                     }
                     let body = Box::pin(events.body(&params.request_id, form, deadline));
-                    pages.waited(&params.page_id, body).await
+                    pages.waited(&params.page_id, body, &context).await
                 }
             },
         ))
@@ -449,7 +585,7 @@ async fn gesture(
     action: Action,
     spent: Duration,
     form: Form,
-) -> Result<(), CallError> {
+) -> Result<guard::Acted, CallError> {
     let (limit, duration) = page.action_timeout.clone();
     let request = Request {
         operation,
@@ -460,6 +596,7 @@ async fn gesture(
             limit,
             duration,
             spent,
+            progress: Some(page.run.progress.clone()),
         },
         form,
         hiding: page
@@ -486,6 +623,17 @@ async fn gesture(
     acted
 }
 
+/// Records a `page.formats` Provenance entry, marking it unguarded while
+/// external code (raw CDP session or Lent page) may read the page (ADR 0085).
+async fn record_formats_provenance(page: &OpenPage, mut entry: Value) {
+    if page.driver.access_info().other_code_may_read
+        && let Some(object) = entry.as_object_mut()
+    {
+        object.insert("unguarded".to_owned(), serde_json::json!(true));
+    }
+    trace::provenance(&page.run.trace, entry).await;
+}
+
 /// The engine's matcher for `matcher`.
 fn pattern_of(matcher: &UrlMatcher) -> Result<UrlPattern, CallError> {
     Ok(match matcher {
@@ -496,8 +644,15 @@ fn pattern_of(matcher: &UrlMatcher) -> Result<UrlPattern, CallError> {
 
 /// Adds the handlers of `run.new_session`, `session.new_page`,
 /// `session.close`, `session.pages`, `session.on` and `page.close`.
-fn with_session_handlers(contribution: Contribution, sessions: &Sessions) -> Contribution {
+fn with_session_handlers(
+    contribution: Contribution,
+    sessions: &Sessions,
+    code_sources: &CodeSources,
+    remote: &Arc<RemoteSessions>,
+) -> Contribution {
     let (opening, paging, closing) = (sessions.clone(), sessions.clone(), sessions.clone());
+    let paging_sources = code_sources.clone();
+    let opening_remote = Arc::clone(remote);
     let (listing, listening, closing_page) = (sessions.clone(), sessions.clone(), sessions.clone());
     contribution
         .with_handler(Handler::new(
@@ -539,21 +694,46 @@ fn with_session_handlers(contribution: Contribution, sessions: &Sessions) -> Con
             &RUN_NEW_SESSION,
             move |params: NewSessionParams, context: CallContext| {
                 let sessions = opening.clone();
-                async move { sessions.new_session(params, &context).await }
+                let remote = Arc::clone(&opening_remote);
+                async move {
+                    if let Some(opened) = browser_host::maybe_open_remote(
+                        &remote,
+                        &RUN_NEW_SESSION,
+                        &params,
+                        params.run_id.clone(),
+                        &context,
+                    )
+                    .await?
+                    {
+                        return serde_json::from_value::<SessionOpened>(opened).map_err(|error| {
+                            CallError::protocol(ProtocolFailure::InternalError, error.to_string())
+                        });
+                    }
+                    sessions.new_session(params, &context).await
+                }
             },
         ))
         .with_handler(Handler::new(
             &SESSION_NEW_PAGE,
             move |params: NewSessionPageParams, context: CallContext| {
                 let sessions = paging.clone();
+                let code_sources = paging_sources.clone();
                 async move {
-                    Box::pin(sessions.new_page(
+                    let opened = Box::pin(sessions.new_page(
                         &params.session_id,
                         &params.settings,
                         &HeldPlace::default(),
                         &context,
                     ))
-                    .await
+                    .await?;
+                    if let Ok(page) = sessions.page(&opened.page_id).await
+                        && let Some(settings) = page.run.identity.settings()
+                    {
+                        code_sources
+                            .ensure_webhooks(&page.run.engine, settings.resolved())
+                            .await;
+                    }
+                    Ok(opened)
                 }
             },
         ))
@@ -567,6 +747,22 @@ fn with_session_handlers(contribution: Contribution, sessions: &Sessions) -> Con
                 }
             },
         ))
+}
+
+fn with_save_identity_handler(contribution: Contribution, sessions: &Sessions) -> Contribution {
+    let saving = sessions.clone();
+    contribution.with_handler(Handler::new(
+        &goodfetch_protocol::page::session::SESSION_SAVE_IDENTITY,
+        move |params: goodfetch_protocol::page::session::SaveIdentityParams,
+              context: CallContext| {
+            let sessions = saving.clone();
+            async move {
+                sessions
+                    .save_identity(&params.session_id, &params.name, &context)
+                    .await
+            }
+        },
+    ))
 }
 
 /// Adds the handlers of `page.route` and `session.route`, each arming its
@@ -740,6 +936,7 @@ fn overrides(params: RouteOverridesParams) -> Overrides {
         url: params.url,
         method: params.method,
         headers: params.headers,
+        secret_headers: params.secret_headers,
         post_data: params.post_data,
     }
 }
@@ -776,6 +973,43 @@ fn answered(reply: Result<Reply, CallError>) -> Result<RouteAnswered, CallError>
     reply.map(|_| RouteAnswered {})
 }
 
+/// Opens a page in the Run's default Session, routing to a Browser host when
+/// `browser.host` is configured on the Run.
+async fn open_default_page(
+    pages: Pages,
+    params: NewPageParams,
+    context: CallContext,
+) -> Result<PageOpened, CallError> {
+    if let Some(opened) = Box::pin(browser_host::maybe_open_remote(
+        &pages.remote,
+        &RUN_NEW_PAGE,
+        &params,
+        params.run_id.clone(),
+        &context,
+    ))
+    .await?
+    {
+        return serde_json::from_value::<PageOpened>(opened).map_err(|error| {
+            CallError::protocol(ProtocolFailure::InternalError, error.to_string())
+        });
+    }
+    let opened = Box::pin(pages.sessions.new_default_page(
+        &params.run_id,
+        &params.settings,
+        &context,
+    ))
+    .await?;
+    if let Ok(page) = pages.sessions.page(&opened.page_id).await
+        && let Some(settings) = page.run.identity.settings()
+    {
+        pages
+            .code_sources
+            .ensure_webhooks(&page.run.engine, settings.resolved())
+            .await;
+    }
+    Ok(opened)
+}
+
 /// Adds the handlers of `run.new_page` and the navigations.
 fn with_page_handlers(contribution: Contribution, pages: &Pages) -> Contribution {
     let (opening, going, reloading, going_back, going_forward) = (
@@ -789,17 +1023,9 @@ fn with_page_handlers(contribution: Contribution, pages: &Pages) -> Contribution
         .with_handler(Handler::new(
             &RUN_NEW_PAGE,
             move |params: NewPageParams, context: CallContext| {
-                let pages = opening.clone();
                 // Boxed: a page's opening, its browser's launch included, is
                 // past clippy's large-future size on Windows.
-                async move {
-                    Box::pin(pages.sessions.new_default_page(
-                        &params.run_id,
-                        &params.settings,
-                        &context,
-                    ))
-                    .await
-                }
+                Box::pin(open_default_page(opening.clone(), params, context))
             },
         ))
         .with_handler(Handler::new(
@@ -830,7 +1056,7 @@ fn with_page_handlers(contribution: Contribution, pages: &Pages) -> Contribution
                             &params.page_id,
                             (Destination::Reload, Navigating::Program),
                             WaitUntil::Load,
-                            None,
+                            params.timeout,
                             Charge::Nothing,
                             &context,
                         )
@@ -848,7 +1074,7 @@ fn with_page_handlers(contribution: Contribution, pages: &Pages) -> Contribution
                             &params.page_id,
                             (Destination::Back, Navigating::Program),
                             WaitUntil::Load,
-                            None,
+                            params.timeout,
                             Charge::Nothing,
                             &context,
                         )
@@ -866,7 +1092,7 @@ fn with_page_handlers(contribution: Contribution, pages: &Pages) -> Contribution
                             &params.page_id,
                             (Destination::Forward, Navigating::Program),
                             WaitUntil::Load,
-                            None,
+                            params.timeout,
                             Charge::Nothing,
                             &context,
                         )
@@ -882,16 +1108,16 @@ fn with_page_read_handlers(contribution: Contribution, pages: &Pages) -> Contrib
     contribution
         .with_handler(Handler::new(
             &PAGE_FORMATS,
-            move |params: FormatsParams, _context: CallContext| {
+            move |params: FormatsParams, context: CallContext| {
                 let pages = formatting.clone();
-                async move { pages.formats(params).await }
+                async move { pages.formats(params, Some(&context)).await }
             },
         ))
         .with_handler(Handler::new(
             &PAGE_READ,
-            move |params: PageReadParams, _context: CallContext| {
+            move |params: PageReadParams, context: CallContext| {
                 let pages = reading.clone();
-                async move { pages.read_fields(params).await }
+                async move { pages.read_fields(params, &context).await }
             },
         ))
 }
@@ -932,14 +1158,7 @@ fn with_locator_handlers(contribution: Contribution, pages: &Pages) -> Contribut
             move |params: FillParams, context: CallContext| {
                 let pages = filling.clone();
                 in_call((LOCATOR_FILL.name, context.form()), async move {
-                    pages
-                        .act(
-                            LOCATOR_FILL.name,
-                            params.locator,
-                            Ok(Action::Fill(params.value)),
-                            &context,
-                        )
-                        .await
+                    pages.fill(params, &context).await
                 })
             },
         ))
@@ -1125,6 +1344,30 @@ impl BrowserPages for Opener {
         Box::pin(self.pages.sessions.document_request(run))
     }
 
+    fn start_turn_watch<'a>(
+        &'a self,
+        page_id: &'a PageId,
+        initial_url: &'a str,
+    ) -> Opening<'a, Result<crate::turns::TurnWatch, CallError>> {
+        let initial_url = initial_url.to_owned();
+        Box::pin(async move {
+            let page = self.pages.sessions.page(page_id).await?;
+            let active = page.driver.access_info().other_code_may_read;
+            let subscription: Option<Box<dyn crate::turns::NavigationEvents>> = active.then(|| {
+                Box::new(DriverNavigationEvents(
+                    page.driver
+                        .subscribe_raw_cdp(crate::cdp::driver::RawCdpTarget::Page),
+                )) as Box<dyn crate::turns::NavigationEvents>
+            });
+            Ok(crate::turns::TurnWatch::start(
+                initial_url,
+                page.driver.main_frame().clone(),
+                active,
+                subscription,
+            ))
+        })
+    }
+
     fn retire<'a>(
         &'a self,
         run_id: &'a RunId,
@@ -1265,10 +1508,13 @@ impl BrowserPages for Opener {
         page_id: &'a PageId,
         request: FormatsRequest,
     ) -> Opening<'a, Result<PageFormats, CallError>> {
-        Box::pin(self.pages.formats(FormatsParams {
-            page_id: page_id.clone(),
-            formats: request,
-        }))
+        Box::pin(self.pages.formats(
+            FormatsParams {
+                page_id: page_id.clone(),
+                formats: request,
+            },
+            None,
+        ))
     }
 
     fn served_formats<'a>(
@@ -1314,9 +1560,11 @@ impl BrowserPages for Opener {
         Box::pin(async move {
             let (page, _) = self
                 .pages
-                .open(page_id, |page| {
-                    Ok(Some(page.driver.action_deadline().clone()))
-                })
+                .open(
+                    page_id,
+                    |page| Ok(Some(page.driver.action_deadline().clone())),
+                    Some(context),
+                )
                 .await?;
             discovery::run(&self.pages.sessions, &page, page_id, selector, context).await
         })
@@ -1400,11 +1648,25 @@ struct Pages {
     interception: Interception,
     /// The open dialogs' slots, which the answers to them reach.
     dialogs: Dialogs,
+    /// The waiting Human pauses' slots, which `page.pause_answer` reaches.
+    pauses: pause::ActivePauses,
+    /// Lost-login recovery ladder state and scripted `login` handlers (#747).
+    recovery: recovery_ladder::RecoveryLadder,
+    /// Pending Human pause approvals for model / Recipe runs (ADR 0056; #745).
+    approvals: Approvals,
+    /// The open raw CDP sessions (`page.new_cdp_session`).
+    cdp_sessions: cdp_session::CdpSessions,
+    /// The open lending endpoints (`page.lend`).
+    lends: lend::ActiveLends,
+    /// Two-factor authentication `code_sources` state (one-time use & webhooks).
+    code_sources: CodeSources,
     /// The Product's seam that sets what its handlers' pages carry, which
     /// also serves the pages its fetch tiers opened from a document.
     product: Arc<dyn HandlerPages>,
     /// The Product's Block classification.
     blocks: Arc<dyn BlockClassifier>,
+    /// Routing table of Sessions driven through remote Browser hosts.
+    remote: Arc<RemoteSessions>,
 }
 
 impl Pages {
@@ -1431,7 +1693,7 @@ impl Pages {
     #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %page_id.0, operation = destination.operation(), run_id = tracing::field::Empty, url.origin = tracing::field::Empty))]
     #[expect(
         clippy::option_option,
-        reason = "the param's three states as the protocol carries them (ADR 0080): absent, `null` or a duration"
+        reason = "the param's three states as the protocol carries them (ADR 0080)"
     )]
     async fn navigate(
         &self,
@@ -1447,16 +1709,16 @@ impl Pages {
             span.record("url.origin", goodfetch_engine::log::origin(url));
         }
         let (page, spent) = self
-            .open(page_id, |page| page.driver.navigation_deadline(timeout))
+            .open(
+                page_id,
+                |page| page.driver.navigation_deadline(timeout),
+                Some(context),
+            )
             .await?;
         span.record("run_id", page.run.identity.id().as_str());
         let navigator = Navigator {
             acting_for_model: context.surface().acts_for_model(),
-            recipe_run: page
-                .run
-                .identity
-                .settings()
-                .is_some_and(|settings| settings.resolved().recipe_run()),
+            recipe_run: page.run.identity.is_recipe_run(),
             // No engine serves accounts before area 12's: a person's own
             // engine serves the program's own code alone (`engine_context::CALLER`).
             accounts: false,
@@ -1469,12 +1731,27 @@ impl Pages {
         let events = context.events();
         let deadline = page.driver.navigation_deadline(timeout)?;
         let blocked_before = page.owner.interception().lists_blocked();
+        let applied_scriptlets = prepare_navigation_scriptlets(&page, destination).await;
         page.owner.interception().clear_navigation_cache_hit();
         if navigating == Navigating::Program
             && let Err(error) = page.sending(destination.operation()).await
         {
             settle_request(&page, request_reservation, true).await;
             return Err(error);
+        }
+        let run_hooks = hooks::has_any(page.run.identity.settings().map(RunSettings::resolved));
+        if run_hooks {
+            let target = match destination {
+                Destination::Url(url) => Some(url),
+                Destination::Reload | Destination::Back | Destination::Forward => None,
+            };
+            hooks::dispatch(
+                page_id,
+                &page,
+                goodfetch_protocol::plugin::HookStageName::BEFORE_NAVIGATION,
+                target,
+            )
+            .await?;
         }
         let navigated = page
             .life
@@ -1504,6 +1781,44 @@ impl Pages {
         let Some(response) = arrival::arrived(page_id, navigated?, events).await else {
             return Ok(Navigated { response: None });
         };
+        Box::pin(self.finish_navigation(
+            page_id,
+            &page,
+            (destination, wait_until, timeout),
+            (response, blocked_before, run_hooks, applied_scriptlets),
+            events,
+            context,
+        ))
+        .await
+    }
+
+    #[expect(
+        clippy::option_option,
+        reason = "the param's three states as the protocol carries them (ADR 0080): absent, `null` or a duration"
+    )]
+    async fn finish_navigation(
+        &self,
+        page_id: &PageId,
+        page: &OpenPage,
+        (destination, wait_until, timeout): (Destination<'_>, WaitUntil, Option<Option<u64>>),
+        (response, blocked_before, run_hooks, applied_scriptlets): (
+            PageResponse,
+            u64,
+            bool,
+            Option<crate::interception::AppliedScriptlets>,
+        ),
+        events: &goodfetch_engine::events::Events,
+        context: &CallContext,
+    ) -> Result<Navigated, CallError> {
+        if run_hooks {
+            hooks::dispatch(
+                page_id,
+                page,
+                goodfetch_protocol::plugin::HookStageName::AFTER_NAVIGATION,
+                Some(response.url.as_str()),
+            )
+            .await?;
+        }
         // Every document a Session's navigation reached is judged: its Block
         // cause first, which raises `blocked` (ADRs 0088 and 0092), unless
         // it checks the browser and the Filter lists touched its
@@ -1525,14 +1840,18 @@ impl Pages {
         )
         .await?;
         let touched = page.owner.interception().lists_blocked() > blocked_before;
-        if let Some(block) = &block
-            && !(touched && block.checks_the_browser())
-        {
-            page.owner.interception().discard_cached_navigation();
-            return Err(blocked::blocked(block.clone(), &response, received));
+        if let Some(block) = &block {
+            stop_wall_refetch_on_block(page, page_id, &response.url, block.cause.as_str()).await;
+            if !(touched && block.checks_the_browser()) {
+                page.owner.interception().discard_cached_navigation();
+                return Err(blocked::blocked(block.clone(), &response, received));
+            }
         }
-        let judged =
-            recovery::judge(&arrival::judging(&page, page_id, destination), &response).await;
+        let judged = recovery::judge(
+            &arrival::judging(page, page_id, destination, self.blocks.as_ref()),
+            &response,
+        )
+        .await;
         let first = blocking_off::FirstLoad {
             destination,
             wait_until,
@@ -1542,19 +1861,44 @@ impl Pages {
             block,
             touched,
         };
-        self.settle_navigation(page_id, &page, first, events).await
+        let navigated = self
+            .settle_navigation(
+                page_id,
+                page,
+                first,
+                (blocked_before, applied_scriptlets),
+                events,
+                context,
+            )
+            .await?;
+        if run_hooks {
+            hooks::dispatch(
+                page_id,
+                page,
+                goodfetch_protocol::plugin::HookStageName::PAGE_READY,
+                navigated.response.as_ref().map(|resp| resp.url.as_str()),
+            )
+            .await?;
+        }
+        Ok(navigated)
     }
 
     /// Finishes the post-load checks of a navigation (blocking-off retry,
-    /// Page check and consent wall verdict), committing or discarding any
-    /// held main-frame Response cache entry accordingly (ADR 0046).
+    /// Page check, consent wall verdict and wall ask verdict), committing or
+    /// discarding any held main-frame Response cache entry accordingly
+    /// (ADR 0046).
     async fn settle_navigation(
         &self,
         page_id: &PageId,
         page: &OpenPage,
         first: blocking_off::FirstLoad<'_>,
+        (blocked_before, applied_scriptlets): (u64, Option<crate::interception::AppliedScriptlets>),
         events: &goodfetch_engine::events::Events,
+        context: &CallContext,
     ) -> Result<Navigated, CallError> {
+        let destination = first.destination;
+        let wait_until = first.wait_until;
+        let timeout = first.timeout;
         let navigated = match self
             .unless_blocking_broke_it(page_id, page, first, events)
             .await
@@ -1562,17 +1906,95 @@ impl Pages {
             Ok(navigated) => navigated,
             Err(error) => {
                 page.owner.interception().discard_cached_navigation();
-                return Err(error);
+                Box::pin(self.recover_logged_out(
+                    page_id,
+                    page,
+                    destination,
+                    wait_until,
+                    page.driver.navigation_deadline(timeout)?,
+                    error,
+                    Some(events),
+                    Some(context),
+                ))
+                .await?
             }
         };
         // A consent wall the runner found on the navigation's document is
         // the navigation's, once the runner judged it (ADR 0048).
-        if let Err(error) = self.consent_verdict(page_id, page, true).await {
+        if let Err(error) = self
+            .consent_verdict(page_id, page, true, Some(context))
+            .await
+        {
             page.owner.interception().discard_cached_navigation();
             return Err(error);
         }
+        self.wall_ask_verdict(page_id, page, Some(context)).await?;
         page.owner.interception().commit_cached_navigation().await;
+        record_navigation_provenance(
+            page_id,
+            page,
+            &navigated,
+            blocked_before,
+            applied_scriptlets,
+        )
+        .await;
+        self.sessions.persist_page_state(page).await;
         Ok(navigated)
+    }
+
+    /// Fills `params.locator` with either a literal `value` or a bound
+    /// `secret` placeholder (ADR 0092, ticket #733). Literal strings such as
+    /// `"%PATH%"` are typed verbatim; Secret placeholders are always passed
+    /// through the typed `secret` field.
+    async fn fill(&self, params: FillParams, context: &CallContext) -> Result<Acted, CallError> {
+        let placeholder = if let Some(secret) = params.secret {
+            if !params.value.is_empty() {
+                return Err(CallError::protocol(
+                    ProtocolFailure::InvalidParams,
+                    "pass either `value` or `secret` to `locator.fill`, not both",
+                ));
+            }
+            Some(secret)
+        } else {
+            None
+        };
+        let action = if let Some(placeholder) = placeholder {
+            let (page, _) = self
+                .open(
+                    &params.locator.page_id,
+                    |page| Ok(Some(page.driver.action_deadline().clone())),
+                    Some(context),
+                )
+                .await?;
+            self.bound_secret(&page, &placeholder)
+                .map(|secret| Action::FillSecret(Box::new(secret)))
+        } else {
+            Ok(Action::Fill(params.value))
+        };
+        self.act(LOCATOR_FILL.name, params.locator, action, context)
+            .await
+    }
+
+    /// Binds one Secret placeholder for typing into a form field on `page`,
+    /// through `page`'s Session's settings beneath its Run's.
+    fn bound_secret(
+        &self,
+        page: &OpenPage,
+        placeholder: &str,
+    ) -> Result<crate::placeholders::BoundSecret, CallError> {
+        let (_, own) = self.sessions.own_settings(&page.session)?;
+        let settings = page.run.identity.settings().map(|settings| {
+            settings
+                .resolved()
+                .beneath(&own)
+                .expect("invariant: the Session's own settings opened beneath its Run's")
+        });
+        crate::placeholders::BoundSecret::bind(
+            (&page.run.identity, &page.run.engine, &page.run.keys),
+            settings.as_ref(),
+            placeholder,
+            &self.code_sources,
+        )
     }
 
     /// Performs `action` on the element `locator` matches, through the
@@ -1587,12 +2009,51 @@ impl Pages {
     ) -> Result<Acted, CallError> {
         let action = action?;
         let (page, spent) = self
-            .open(&locator.page_id, |page| {
-                Ok(Some(page.driver.action_deadline().clone()))
-            })
+            .open(
+                &locator.page_id,
+                |page| Ok(Some(page.driver.action_deadline().clone())),
+                Some(context),
+            )
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
-        gesture(&page, operation, &locator, action, spent, context.form()).await?;
+        let outcome = gesture(&page, operation, &locator, action, spent, context.form()).await?;
+        if let Some(pending) = outcome.needs_human_pause {
+            let pause_params = goodfetch_protocol::page::pause::PagePauseParams {
+                page_id: locator.page_id.clone(),
+                reason: Some(pending.reason),
+                until: None,
+                timeout: None,
+            };
+            if let Err(error) = self
+                .pause_with_origin(
+                    pause_params,
+                    context.form(),
+                    goodfetch_protocol::run::PauseOrigin::Engine {
+                        step: goodfetch_protocol::run::EngineStep::LoginRecovery,
+                    },
+                )
+                .await
+            {
+                if error.code() == goodfetch_protocol::connection::DEADLINE_EXCEEDED.name {
+                    return Err(crate::code_sources::code_source_unavailable(
+                        &pending.placeholder,
+                        &pending.source_name,
+                        pending.provider,
+                        goodfetch_protocol::secrets::SecretFailure::NoCode,
+                        format!(
+                            "Human pause for `{}` expired without a code: {}",
+                            pending.placeholder,
+                            error.message()
+                        ),
+                    ));
+                }
+                return Err(error);
+            }
+        }
+        if outcome.password_filled {
+            page.page_check.login.note_password_filled();
+        }
+        self.sessions.persist_page_state(&page).await;
         Ok(Acted {})
     }
 
@@ -1601,19 +2062,28 @@ impl Pages {
     /// for it and closes after it, and answers its response, whose body the
     /// page's events keep, whole or as cut, for `response.body`.
     #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %params.page_id.0, operation = PAGE_REQUEST.name, run_id = tracing::field::Empty, url.origin = goodfetch_engine::log::origin(&params.url)))]
-    async fn request(&self, params: PageRequestParams) -> Result<PageResponse, CallError> {
+    async fn request(
+        &self,
+        params: PageRequestParams,
+        context: &CallContext,
+    ) -> Result<PageResponse, CallError> {
         let max_redirects = redirect_count(params.max_redirects)?;
         headers_sent(params.headers.as_ref())?;
         let (page, spent) = self
-            .open(&params.page_id, |page| {
-                page.driver.navigation_deadline(None)
-            })
+            .open(
+                &params.page_id,
+                |page| page.driver.navigation_deadline(None),
+                Some(context),
+            )
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         let steps = page.owner.interception().engine_requests()?;
         let events = self.events(&params.page_id)?;
         let limits = Limits::of_run(page.run.identity.settings());
         let placeholders = self.placeholders(&page, &params)?;
+        if let Some(placeholders) = &placeholders {
+            placeholders.admit_driver(&page.driver, &params.url, params.post_data.is_some())?;
+        }
         let request = browser_fetch::Request {
             url: &params.url,
             method: params.method.as_deref(),
@@ -1670,6 +2140,7 @@ impl Pages {
                 },
             };
         events.keep_requested(fetched.response.request_id.clone(), kept);
+        self.sessions.persist_page_state(&page).await;
         Ok(fetched.response)
     }
 
@@ -1709,12 +2180,15 @@ impl Pages {
         page_id: &PageId,
         (expression, world): (&str, Option<World>),
         (injection, operation): (Injection, &'static str),
-        form: Form,
+        context: &CallContext,
     ) -> Result<Evaluated, CallError> {
+        let form = context.form();
         let (page, _) = self
-            .open(page_id, |page| {
-                Ok(Some(page.driver.action_deadline().clone()))
-            })
+            .open(
+                page_id,
+                |page| Ok(Some(page.driver.action_deadline().clone())),
+                Some(context),
+            )
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         let world = world.unwrap_or_default();
@@ -1731,6 +2205,7 @@ impl Pages {
                 page_reads::evaluate(&CdpPage::of(&page.driver), expression, world, operation),
             )
             .await?;
+        self.sessions.persist_page_state(&page).await;
         page_functions::answered(returns, (form, operation))
     }
 
@@ -1745,9 +2220,10 @@ impl Pages {
         &self,
         params: AddInitScriptParams,
         pending: Option<Pending>,
+        context: &CallContext,
     ) -> Result<InitScriptEnded, CallError> {
         let source = page_functions::init_script(&params.function, params.arg.as_ref())?;
-        let page = self.opened(&params.page_id).await?;
+        let page = self.opened(&params.page_id, Some(context)).await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         page.sending(PAGE_ADD_INIT_SCRIPT.name).await?;
         let scripts = page.owner.init_scripts();
@@ -1787,6 +2263,7 @@ impl Pages {
         &self,
         page_id: &PageId,
         limit: impl FnOnce(&OpenPage) -> Result<Option<Deadline>, CallError>,
+        context: Option<&CallContext>,
     ) -> Result<(OpenPage, Duration), CallError> {
         if let Some(settling) = self.sessions.page_owners().settling(page_id) {
             settling.await;
@@ -1797,29 +2274,94 @@ impl Pages {
             let started = page.clock.now();
             match limit(&page)? {
                 Some(limit) => {
-                    limit
-                        .within(&page.clock, WaitedFor::BROWSER_ANSWER, arming)
-                        .await?;
+                    tokio::select! {
+                        biased;
+                        () = arming => {}
+                        () = page.run.progress.sleep_unpaused(&page.clock, limit.duration()) => {
+                            return Err(limit.exceeded(WaitedFor::BROWSER_ANSWER, limit.duration()));
+                        }
+                    }
                 }
                 None => arming.await,
             }
             spent = page.clock.now() - started;
         }
-        Ok((self.opened(page_id).await?, spent))
+        Ok((self.opened(page_id, context).await?, spent))
     }
 
     /// The open page `page_id`, or `closed`; a failure a route's or a
     /// dialog handler left on it is raised here, by the page's next call,
     /// and so is the Block cause of a document a navigation no call waited
     /// for reached (ADR 0092).
-    async fn opened(&self, page_id: &PageId) -> Result<OpenPage, CallError> {
+    async fn opened(
+        &self,
+        page_id: &PageId,
+        context: Option<&CallContext>,
+    ) -> Result<OpenPage, CallError> {
         let page = self.sessions.page(page_id).await?;
         if let Some(failure) = Self::left_failure(&page) {
             return Err(failure);
         }
-        self.consent_verdict(page_id, &page, false).await?;
-        self.judge_unjudged(&page, page_id, None).await?;
+        self.consent_verdict(page_id, &page, false, context).await?;
+        self.judge_unjudged(&page, page_id, None, context).await?;
+        self.wall_ask_verdict(page_id, &page, context).await?;
         Ok(page)
+    }
+
+    /// Raises a Human pause when `wall.on_wall: ask` detected a Wall on a
+    /// domain outside `wall.domains` (ADR 0052; ticket #757).
+    async fn wall_ask_verdict(
+        &self,
+        page_id: &PageId,
+        page: &OpenPage,
+        context: Option<&CallContext>,
+    ) -> Result<(), CallError> {
+        let Some(ask) = page.owner.take_wall_ask() else {
+            return Ok(());
+        };
+        let form = context.map_or(Form::Catalog, CallContext::form);
+        match Box::pin(self.pause_with_origin(
+            goodfetch_protocol::page::pause::PagePauseParams {
+                page_id: page_id.clone(),
+                reason: Some(format!(
+                    "wall ({:?}) on {}: approve reading past or decline",
+                    ask.kind, ask.domain
+                )),
+                until: None,
+                timeout: None,
+            },
+            form,
+            goodfetch_protocol::run::PauseOrigin::Engine {
+                step: goodfetch_protocol::run::EngineStep::Approval,
+            },
+        ))
+        .await
+        {
+            Ok(_) => Ok(()),
+            Err(error)
+                if error.code() == goodfetch_protocol::connection::DEADLINE_EXCEEDED.name
+                    || error.code()
+                        == goodfetch_protocol::page::pause::HUMAN_PAUSE_DECLINED.name =>
+            {
+                trace::provenance(
+                    &page.run.trace,
+                    serde_json::json!({
+                        "action": "wall_ask_declined",
+                        "page_id": page_id,
+                        "session_id": &page.session,
+                        "url": ask.url,
+                        "domain": ask.domain,
+                        "wall": goodfetch_protocol::wall::WallMarker {
+                            kind: ask.kind,
+                            vendor: None,
+                        },
+                    }),
+                )
+                .await;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Raises the consent wall the Consent prompt runner left in the main
@@ -1833,7 +2375,9 @@ impl Pages {
         page_id: &PageId,
         page: &OpenPage,
         navigated: bool,
+        context: Option<&CallContext>,
     ) -> Result<(), CallError> {
+        let form = context.map_or(Form::Catalog, CallContext::form);
         let walls = page.owner.consent_walls();
         // With `consent.handling: off` no runner looks, so there is nothing
         // to ask (#2434).
@@ -1851,6 +2395,49 @@ impl Pages {
         if !walls.verdict(*limit, page.clock).await {
             tracing::debug!(page_id = %page_id.0, "the Consent prompt runner gave no verdict on a prompt it found within the action deadline");
         }
+        if let Some((domain, wall)) = walls.take_ask() {
+            let before = crate::consent::snapshot_consent_state(&page.driver).await;
+            let paused = match Box::pin(self.pause_with_origin(
+                goodfetch_protocol::page::pause::PagePauseParams {
+                    page_id: page_id.clone(),
+                    reason: Some(format!(
+                        "consent wall on {domain}: approve accepting consent or decline"
+                    )),
+                    until: None,
+                    timeout: None,
+                },
+                form,
+                goodfetch_protocol::run::PauseOrigin::Engine {
+                    step: goodfetch_protocol::run::EngineStep::Approval,
+                },
+            ))
+            .await
+            {
+                Ok(paused) => paused,
+                Err(error) => {
+                    if error.code() == goodfetch_protocol::connection::DEADLINE_EXCEEDED.name
+                        || error.code()
+                            == goodfetch_protocol::page::pause::HUMAN_PAUSE_DECLINED.name
+                    {
+                        if let Some(wall) = wall {
+                            walls.put(wall);
+                        }
+                        self.consent_wall(page_id)?;
+                    }
+                    return Err(error);
+                }
+            };
+            record_consent_pause_accepted(
+                page_id,
+                page,
+                &domain,
+                before.as_ref(),
+                paused.person,
+                context,
+            )
+            .await;
+            return Ok(());
+        }
         self.consent_wall(page_id)
     }
 
@@ -1866,18 +2453,15 @@ impl Pages {
     }
 
     /// Judges the document the main frame of `page`, the page `page_id`,
-    /// committed last, unless a call judged it already, as every page of a
-    /// Session is judged (ADRs 0006 and 0092): its Block cause first, then
-    /// its Page check. For the call that waited for its navigation, the
-    /// operation `waiting`, whose code a failure to read the document
-    /// raises; for the page's next call, `None`, when such a failure reads
-    /// as a document showing nothing.
-    async fn judge_unjudged(
+    /// committed last, unless a call judged it already, without running the
+    /// lost-login recovery ladder (used after a Human pause ends so pause and
+    /// recovery never recurse).
+    async fn judge_unjudged_once(
         &self,
         page: &OpenPage,
         page_id: &PageId,
         waiting: Option<&'static str>,
-    ) -> Result<(), CallError> {
+    ) -> Result<(), (CallError, Option<String>)> {
         let Some((response, received, requested)) = self
             .events(page_id)
             .ok()
@@ -1885,6 +2469,7 @@ impl Pages {
         else {
             return Ok(());
         };
+        record_scriptlets_for_url(page_id, page, &response.url, None).await;
         if let Some(block) = blocked::block_of(
             &page.driver,
             page.run.identity.metrics().counted_work(),
@@ -1892,13 +2477,15 @@ impl Pages {
             &response,
             waiting,
         )
-        .await?
+        .await
+        .map_err(|error| (error, None))?
         {
+            stop_wall_refetch_on_block(page, page_id, &response.url, block.cause.as_str()).await;
             page.owner.interception().discard_cached_navigation();
-            return Err(blocked::blocked(block, &response, received));
+            return Err((blocked::blocked(block, &response, received), None));
         }
         match recovery::judge(
-            &arrival::judging_unsent(page, page_id, &requested, waiting),
+            &arrival::judging_unsent(page, page_id, &requested, waiting, self.blocks.as_ref()),
             &response,
         )
         .await
@@ -1909,9 +2496,46 @@ impl Pages {
             }
             Err(error) => {
                 page.owner.interception().discard_cached_navigation();
-                Err(error)
+                Err((error, Some(requested)))
             }
         }
+    }
+
+    /// Judges the document the main frame of `page`, the page `page_id`,
+    /// committed last, unless a call judged it already, as every page of a
+    /// Session is judged (ADRs 0006 and 0092): its Block cause first, then
+    /// its Page check (with lost-login recovery ladder on `logged_out`).
+    fn judge_unjudged<'a>(
+        &'a self,
+        page: &'a OpenPage,
+        page_id: &'a PageId,
+        waiting: Option<&'static str>,
+        context: Option<&'a CallContext>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), CallError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            match self.judge_unjudged_once(page, page_id, waiting).await {
+                Ok(()) => Ok(()),
+                Err((error, Some(requested))) => {
+                    let events = context.map(CallContext::events);
+                    let deadline = page.driver.navigation_deadline(None)?;
+                    self.recover_logged_out(
+                        page_id,
+                        page,
+                        Destination::Url(&requested),
+                        WaitUntil::Load,
+                        deadline,
+                        error,
+                        events,
+                        context,
+                    )
+                    .await?;
+                    page.owner.interception().commit_cached_navigation().await;
+                    Ok(())
+                }
+                Err((error, None)) => Err(error),
+            }
+        })
     }
 
     /// Judges, for a wait such as `page.wait_for_url` that waited for the
@@ -1921,9 +2545,11 @@ impl Pages {
         &self,
         page_id: &PageId,
         operation: &'static str,
+        context: &CallContext,
     ) -> Result<(), CallError> {
         let page = self.sessions.page(page_id).await?;
-        self.judge_unjudged(&page, page_id, Some(operation)).await
+        self.judge_unjudged(&page, page_id, Some(operation), Some(context))
+            .await
     }
 
     /// The failure a route's handler, or else a dialog handler, left on
@@ -1942,7 +2568,11 @@ impl Pages {
     /// Run, as in every tier; Provenance records each call with the rules'
     /// version and what they removed (G6).
     #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %params.page_id.0, operation = PAGE_FORMATS.name, run_id = tracing::field::Empty))]
-    async fn formats(&self, params: FormatsParams) -> Result<PageFormats, CallError> {
+    async fn formats(
+        &self,
+        params: FormatsParams,
+        context: Option<&CallContext>,
+    ) -> Result<PageFormats, CallError> {
         if let Some(served) = self.product.document(&params.page_id) {
             let identity = &served.run.identity;
             tracing::Span::current().record("run_id", identity.id().as_str());
@@ -2008,7 +2638,7 @@ impl Pages {
             return Ok(formats);
         }
         let deadline = |page: &OpenPage| page.driver.navigation_deadline(None);
-        let (page, _) = self.open(&params.page_id, deadline).await?;
+        let (page, _) = self.open(&params.page_id, deadline, context).await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         let cdp = CdpPage::of(&page.driver);
         let document = page
@@ -2046,11 +2676,8 @@ impl Pages {
             })
             .await;
         if let Some(read) = read {
-            trace::provenance(
-                &page.run.trace,
-                read.entry(&params.page_id, Some(&page.session)),
-            )
-            .await;
+            record_formats_provenance(&page, read.entry(&params.page_id, Some(&page.session)))
+                .await;
         }
         plugin_extractor::answered(&page.run, plugin.as_deref(), request, formats, raw).await
     }
@@ -2062,11 +2689,17 @@ impl Pages {
     /// locator the page does not read, is `invalid_params`. A page a fetch
     /// tier served answers `page.read` itself, never reaching here.
     #[tracing::instrument(name = "page", level = "debug", skip_all, fields(page_id = %params.page_id.0, operation = PAGE_READ.name, run_id = tracing::field::Empty))]
-    async fn read_fields(&self, params: PageReadParams) -> Result<PageRead, CallError> {
+    async fn read_fields(
+        &self,
+        params: PageReadParams,
+        context: &CallContext,
+    ) -> Result<PageRead, CallError> {
         let (page, _) = self
-            .open(&params.page_id, |page| {
-                page.driver.navigation_deadline(None)
-            })
+            .open(
+                &params.page_id,
+                |page| page.driver.navigation_deadline(None),
+                Some(context),
+            )
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         let work = page.run.identity.metrics().counted_work();
@@ -2116,4 +2749,230 @@ impl Pages {
             unread: read.unread,
         })
     }
+}
+
+/// Ends Wall refetching for `url`'s domain when this Session previously
+/// cleared site data for that domain and later hit any Block cause or
+/// Challenge (ADR 0052:91-94).
+async fn stop_wall_refetch_on_block(page: &OpenPage, page_id: &PageId, url: &str, cause: &str) {
+    let Some(domain) = crate::interception::domain_key(url) else {
+        return;
+    };
+    if page.run.walls.session_cleared(&page.session, &domain) && !page.run.walls.is_stopped(&domain)
+    {
+        crate::walls::record_refetch_stop(&page.run, &page.session, page_id, url, &domain, cause)
+            .await;
+    }
+}
+
+/// Installs matching Filter-list scriptlets for `destination` when
+/// `filter_lists.page_scriptlets` is enabled on `page`.
+async fn prepare_navigation_scriptlets(
+    page: &OpenPage,
+    destination: Destination<'_>,
+) -> Option<crate::interception::AppliedScriptlets> {
+    match destination {
+        Destination::Url(url) => {
+            page.owner
+                .interception()
+                .prepare_page_scriptlets(&CdpPage::of(&page.driver), url)
+                .await
+        }
+        _ => None,
+    }
+}
+
+/// Records Filter-list blocking and scriptlet Provenance for `navigated`.
+async fn record_navigation_provenance(
+    page_id: &PageId,
+    page: &OpenPage,
+    navigated: &Navigated,
+    blocked_before: u64,
+    applied_scriptlets: Option<crate::interception::AppliedScriptlets>,
+) {
+    record_page_blocking(page_id, page, navigated, blocked_before).await;
+    record_page_scriptlets(page_id, page, navigated, applied_scriptlets).await;
+}
+
+/// Records in Provenance whether Filter-list blocking was on for `navigated`'s
+/// document, which Clean-up rules version applied, and how many requests the
+/// Filter lists blocked during its load (ADR 0047).
+async fn record_page_blocking(
+    page_id: &PageId,
+    page: &OpenPage,
+    navigated: &Navigated,
+    blocked_before: u64,
+) {
+    let Some(response) = &navigated.response else {
+        return;
+    };
+    let interception = page.owner.interception();
+    let blocking = interception.lists_for(&response.url) == crate::interception::Lists::On;
+    let blocked_requests = if blocking {
+        interception.lists_blocked().saturating_sub(blocked_before)
+    } else {
+        0
+    };
+    trace::provenance(
+        &page.run.trace,
+        serde_json::json!({
+            "action": "page_blocking",
+            "page_id": page_id,
+            "session_id": &page.session,
+            "url": &response.url,
+            "blocking": blocking,
+            "clean_up_rules": blocking.then(|| interception.blocking_version()).flatten(),
+            "blocked_requests": blocked_requests,
+        }),
+    )
+    .await;
+}
+
+/// Records in Provenance (and the Audit log for extra-list scriptlets) the
+/// Filter-list scriptlets installed for `navigated`'s document, attributing
+/// extra-list scriptlets to the configuration layer that set
+/// `filter_lists.extra` (ADR 0047).
+async fn record_page_scriptlets(
+    page_id: &PageId,
+    page: &OpenPage,
+    navigated: &Navigated,
+    applied: Option<crate::interception::AppliedScriptlets>,
+) {
+    let Some(response) = &navigated.response else {
+        return;
+    };
+    record_scriptlets_for_url(page_id, page, &response.url, applied).await;
+}
+
+/// Records Provenance and Audit entries for the scriptlets that applied to
+/// `url`, preferring any scriptlets prepared during intercepted navigation
+/// (redirects, reloads, history, link clicks) over `fallback`.
+async fn record_scriptlets_for_url(
+    page_id: &PageId,
+    page: &OpenPage,
+    url: &str,
+    fallback: Option<crate::interception::AppliedScriptlets>,
+) {
+    let applied = page
+        .owner
+        .interception()
+        .take_pending_scriptlets()
+        .map(|(_, applied)| applied)
+        .or(fallback);
+    let Some(applied) = applied else {
+        return;
+    };
+    if !applied.built_in.is_empty() {
+        trace::provenance(
+            &page.run.trace,
+            serde_json::json!({
+                "action": "page_scriptlets",
+                "page_id": page_id,
+                "session_id": &applied.session_id,
+                "url": url,
+                "source": "filter_lists",
+                "invocations": applied.built_in,
+            }),
+        )
+        .await;
+    }
+    if !applied.extra.is_empty()
+        && let Some(layer) = applied.extra_layer
+    {
+        trace::provenance(
+            &page.run.trace,
+            serde_json::json!({
+                "action": "page_scriptlets",
+                "page_id": page_id,
+                "session_id": &applied.session_id,
+                "url": url,
+                "source": "extra",
+                "configured_by": layer.as_str(),
+                "layer": layer,
+                "invocations": applied.extra,
+            }),
+        )
+        .await;
+        let origin = goodfetch_engine::audit::Origin {
+            actor: goodfetch_protocol::audit::Actor::Engine,
+            surface: None,
+            layer: Some(layer),
+            run_id: Some(page.run.identity.id().clone()),
+        };
+        let _ = page
+            .run
+            .engine
+            .audit()
+            .record(
+                &origin,
+                &goodfetch_protocol::audit::FILTER_LIST_EXTRA_SCRIPTLETS,
+                serde_json::json!({
+                    "page_id": page_id,
+                    "session_id": &applied.session_id,
+                    "url": url,
+                    "layer": layer,
+                    "invocations": applied.extra,
+                }),
+                page.run.identity.clock().timestamp(),
+            )
+            .await;
+    }
+}
+
+/// Records consent-set cookies/storage, Provenance, and `CONSENT_WALL_ACCEPTED`
+/// Audit log after a person finishes a `consent.on_wall: ask` Human pause.
+async fn record_consent_pause_accepted(
+    page_id: &PageId,
+    page: &OpenPage,
+    domain: &str,
+    before: Option<&crate::cdp::carried::Carried>,
+    person: Option<String>,
+    context: Option<&CallContext>,
+) {
+    if let Some(before) = before
+        && let Some(after) = crate::consent::snapshot_consent_state(&page.driver).await
+    {
+        let diff = crate::cdp::carried::Carried::diff_consent_items(before, &after);
+        page.accepted_consent.lock().await.record(domain, diff);
+    }
+    let url = CdpPage::of(&page.driver)
+        .document_url(&crate::errors::Call::Document)
+        .await
+        .unwrap_or_else(|_| format!("https://{domain}/"));
+    trace::provenance(
+        &page.run.trace,
+        serde_json::json!({
+            "action": "consent",
+            "page_id": page_id,
+            "url": url,
+            "answer": "accepted_by_person",
+            "domain": domain,
+        }),
+    )
+    .await;
+    let origin = goodfetch_engine::audit::Origin {
+        actor: person.map_or(goodfetch_protocol::audit::Actor::Engine, |name| {
+            goodfetch_protocol::audit::Actor::Person { name }
+        }),
+        surface: context.map(CallContext::surface),
+        layer: Some(goodfetch_protocol::settings::SettingsLayer::Run),
+        run_id: Some(page.run.identity.id().clone()),
+    };
+    let _ = page
+        .run
+        .engine
+        .audit()
+        .record(
+            &origin,
+            &goodfetch_protocol::audit::CONSENT_WALL_ACCEPTED,
+            serde_json::json!({
+                "domain": domain,
+                "key": goodfetch_protocol::settings::CONSENT_ON_WALL.name,
+                "layer": goodfetch_protocol::settings::SettingsLayer::Run,
+                "by": "person",
+                "url": url,
+            }),
+            page.run.identity.clock().timestamp(),
+        )
+        .await;
 }

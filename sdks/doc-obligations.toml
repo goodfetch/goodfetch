@@ -89,3 +89,27 @@ settings = ["cache.mode"]
 text = "Undeclared calls run again whenever the code runs again (ADR 0003). Name the Run with a fixed Run ID when declaring Effects so a restart finds them in the Effect journal."
 members = [{ entry = "effect.open" }]
 pages = ["docs/effects.md"]
+
+[[obligation]]
+text = "A test uses a Response recording and never the Response cache, whose `replay` mode stays the development loop (ADRs 0046, 0105)."
+pages = ["docs/testing.md"]
+
+[[obligation]]
+text = "`page.clock`, `routeFromHAR`, `routeWebSocket` and `toHaveScreenshot` are not in the SDK API"
+pages = ["docs/testing.md"]
+
+[[obligation]]
+text = "Use `addInitScript`"
+pages = ["docs/testing.md"]
+
+[[obligation]]
+text = "Use `route.fulfill`"
+pages = ["docs/testing.md"]
+
+[[obligation]]
+text = "three-line pytest fixture"
+pages = ["docs/testing.md"]
+
+[[obligation]]
+text = "alias the runner's `expect`"
+pages = ["docs/testing.md"]

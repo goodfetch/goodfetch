@@ -6,6 +6,10 @@
 //! `POST /v1/rpc` hands its body and header-derived `hello` fields straight to
 //! `rpc::serve_http_request` as one more carriage of a Connection (ADR 0140's
 //! E1).
+//!
+//! Size: one concern — the Daemon's HTTP listener transport, route dispatch
+//! (`/v1/rpc`, `/v1/events`, records, `WebSub`, and code-source webhooks),
+//! authentication, and TLS termination.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -20,15 +24,21 @@ use goodfetch_protocol::catalog::ProtocolVersion;
 use goodfetch_protocol::connection::{EngineInstance, Form, HelloParams, ProductVersion, Surface};
 use goodfetch_protocol::events::{LastRead, Position};
 use goodfetch_protocol::http_listener::{
-    EVENTS_PATH, HEADER_FORM, HEADER_PRODUCT, HEADER_PROTOCOL, RPC_PATH, parse_form, parse_product,
+    EVENTS_PATH, HEADER_FORM, HEADER_PRODUCT, HEADER_PROTOCOL, RPC_PATH, WEBSUB_PATH, parse_form,
+    parse_product,
 };
 use goodfetch_protocol::jsonrpc::{ProtocolFailure, TraceContext};
 use goodfetch_protocol::run::RunId;
+
+mod records;
 use http_body_util::{BodyExt as _, Full, LengthLimitError, Limited};
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use records::{
+    parse_optional_hello_headers, parse_records_path, parse_records_query, parse_records_segments,
+};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::Map;
 use tokio::sync::{Semaphore, mpsc};
@@ -40,8 +50,9 @@ use crate::engine_context::EngineContext;
 use crate::events::Events;
 use crate::framing::MAX_MESSAGE_BYTES;
 use crate::rpc::{
-    Dispatch, HttpAnswer, HttpContext, HttpRequest, HttpStatus, SseStream, check_http_hello,
-    http_error_bytes, open_sse_stream, serve_http_request, terminate_tls,
+    Dispatch, HttpAnswer, HttpContext, HttpRecordsRequest, HttpRequest, HttpStatus, SseStream,
+    check_http_hello, http_error_bytes, open_sse_stream, serve_http_records, serve_http_request,
+    terminate_tls,
 };
 use crate::runs::{ConnectionId, Runs};
 use crate::sync::{AtomicU64, Ordering};
@@ -158,6 +169,8 @@ pub(crate) async fn serve(options: HttpListenerOptions, daemon: DaemonContext, o
     } = options;
     let clock = daemon.engine.clock();
     let exposed = !matches!(exposure.termination, Termination::Plain) || !bound.ip().is_loopback();
+    daemon.engine.set_http_listener_active(true);
+    let active_engine = daemon.engine.clone();
     let serving = Arc::new(Serving {
         token,
         exposure,
@@ -210,6 +223,7 @@ pub(crate) async fn serve(options: HttpListenerOptions, daemon: DaemonContext, o
     serving.owner.cancel();
     owner.stop().await;
     serving.owner.stop().await;
+    active_engine.set_http_listener_active(false);
 }
 
 /// Terminates TLS when configured, then serves HTTP/1.1 requests on `connection`.
@@ -322,12 +336,107 @@ impl Serving {
         match request.uri().path() {
             RPC_PATH => self.answer_rpc(request).await,
             EVENTS_PATH => self.answer_events(&request).await,
-            _ => self.json_error(
-                StatusCode::NOT_FOUND,
-                &CallError::protocol(ProtocolFailure::InvalidRequest, "route not found"),
-                Form::Catalog,
-            ),
+            path if parse_records_path(path).is_some() => self.answer_records(&request).await,
+            path if path.starts_with(WEBSUB_PATH)
+                && path
+                    .strip_prefix(WEBSUB_PATH)
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
+            {
+                self.answer_websub(request).await
+            }
+            _ => self.answer_webhook_or_not_found(request).await,
         }
+    }
+
+    async fn answer_webhook_or_not_found(&self, request: Request<Incoming>) -> Response<HttpBody> {
+        const MAX_WEBHOOK_BYTES: usize = 256 * 1024;
+        if request.method() == Method::POST {
+            let path = request.uri().path().to_owned();
+            let headers = request.headers();
+            let header_from = header_str(headers, "x-from")
+                .or_else(|| header_str(headers, "from"))
+                .map(str::to_owned);
+            let header_id = header_str(headers, "x-message-id").map(str::to_owned);
+            match Limited::new(request.into_body(), MAX_WEBHOOK_BYTES)
+                .collect()
+                .await
+            {
+                Ok(collected) => {
+                    let bytes = collected.to_bytes();
+                    if self.daemon.engine.deliver_code_source_webhook(
+                        &path,
+                        header_from,
+                        header_id,
+                        &bytes,
+                    ) {
+                        let mut response =
+                            Response::new(HttpBody::Full(Full::new(Bytes::from_static(b"OK"))));
+                        *response.status_mut() = StatusCode::OK;
+                        response
+                            .headers_mut()
+                            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                        return response;
+                    }
+                }
+                Err(error) if error.downcast_ref::<LengthLimitError>().is_some() => {
+                    return self.json_error(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        &CallError::protocol(
+                            ProtocolFailure::MessageTooLarge,
+                            format!("webhook body exceeds {MAX_WEBHOOK_BYTES} bytes"),
+                        ),
+                        Form::Catalog,
+                    );
+                }
+                Err(_) => {
+                    return self.json_error(
+                        StatusCode::BAD_REQUEST,
+                        &CallError::protocol(
+                            ProtocolFailure::ParseError,
+                            "the webhook request body could not be read",
+                        ),
+                        Form::Catalog,
+                    );
+                }
+            }
+        }
+        self.json_error(
+            StatusCode::NOT_FOUND,
+            &CallError::protocol(ProtocolFailure::InvalidRequest, "route not found"),
+            Form::Catalog,
+        )
+    }
+
+    async fn answer_websub(&self, request: Request<Incoming>) -> Response<HttpBody> {
+        let method = request.method().clone();
+        let id = request
+            .uri()
+            .path()
+            .strip_prefix(WEBSUB_PATH)
+            .and_then(|rest| rest.strip_prefix('/'))
+            .unwrap_or_default()
+            .to_owned();
+        let query = request.uri().query().map(str::to_owned);
+        let headers = request.headers().clone();
+        let body = if method == Method::POST {
+            match read_body(request.into_body()).await {
+                Ok(bytes) => bytes,
+                Err((status, error)) => return self.json_error(status, &error, Form::Catalog),
+            }
+        } else {
+            Vec::new()
+        };
+        let answer =
+            self.daemon
+                .engine
+                .websub()
+                .handle(&method, &id, query.as_deref(), &headers, &body);
+        Response::builder()
+            .status(answer.status)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(HttpBody::Full(Full::new(Bytes::from(answer.body))))
+            .expect("invariant: plain-text WebSub response builds")
     }
 
     async fn answer_rpc(&self, request: Request<Incoming>) -> Response<HttpBody> {
@@ -401,6 +510,13 @@ impl Serving {
                 return self.json_error(StatusCode::BAD_REQUEST, &error, Form::Catalog);
             }
         };
+        if let Some(ref run_id) = run
+            && let Some(routed) = self
+                .route_group_events(run_id, after.clone(), request.uri().query())
+                .await
+        {
+            return routed;
+        }
         let Some(stream) = open_sse_stream(
             &self.daemon.events,
             after,
@@ -420,6 +536,157 @@ impl Serving {
             );
         };
         sse_response(stream)
+    }
+
+    async fn route_group_events(
+        &self,
+        run_id: &RunId,
+        after: Option<LastRead>,
+        query: Option<&str>,
+    ) -> Option<Response<HttpBody>> {
+        let router = self.daemon.engine.group_router()?;
+        match router.route_events(run_id.clone()).await {
+            Ok(crate::engine_context::EventsRoute::Local) => None,
+            Ok(crate::engine_context::EventsRoute::Redirect { url, .. }) => {
+                let base = url.trim_end_matches('/');
+                let location = match query {
+                    Some(q) if !q.is_empty() => format!("{base}/v1/events?{q}"),
+                    _ => format!("{base}/v1/events"),
+                };
+                let value = HeaderValue::from_str(&location).ok()?;
+                let mut response = Response::builder()
+                    .status(StatusCode::TEMPORARY_REDIRECT)
+                    .body(HttpBody::Full(Bytes::new().into()))
+                    .expect("invariant: valid 307 redirect response");
+                response.headers_mut().insert(header::LOCATION, value);
+                Some(response)
+            }
+            Ok(crate::engine_context::EventsRoute::Forward {
+                owner,
+                peer_address,
+            }) => {
+                let params = goodfetch_protocol::events::EventsSubscribeParams {
+                    after,
+                    system_info: false,
+                    run_id: Some(run_id.clone()),
+                };
+                match router.forward_events(owner, peer_address, params).await {
+                    Ok(rx) => {
+                        let stream = crate::rpc::open_forwarded_sse_stream(
+                            rx,
+                            self.daemon.dispatch.masks.clone(),
+                            &self.owner,
+                        );
+                        Some(sse_response(stream))
+                    }
+                    Err(error) => {
+                        Some(self.json_error(StatusCode::BAD_GATEWAY, &error, Form::Catalog))
+                    }
+                }
+            }
+            Err(error) => Some(self.json_error(StatusCode::BAD_GATEWAY, &error, Form::Catalog)),
+        }
+    }
+
+    /// Serves `GET /v1/runs/<run>/datasets/<dataset>/records?from=<n>&to=<m>`
+    /// (ADRs 0027, 0049 and 0140; spec #611, issue 1525): shares bearer token,
+    /// `Host`/`Origin` and `hello` header checks with `POST /v1/rpc` and
+    /// dispatches `run.records` once through `composition`.
+    async fn answer_records(&self, request: &Request<Incoming>) -> Response<HttpBody> {
+        if request.method() != Method::GET {
+            return self.method_not_allowed(
+                "`/v1/runs/<run>/datasets/<dataset>/records` accepts `GET` only",
+                "GET",
+            );
+        }
+        let headers = request.headers();
+        if let Some(unauthorized) = self.check_token(request.uri().query(), headers).await {
+            return unauthorized;
+        }
+        let hello = match parse_optional_hello_headers(
+            headers,
+            &self.daemon.dispatch.identity.product_version,
+        ) {
+            Ok(hello) => hello,
+            Err(error) => {
+                return self.json_error(StatusCode::BAD_REQUEST, &error, Form::Catalog);
+            }
+        };
+        let form = hello
+            .as_ref()
+            .and_then(|hello| hello.form)
+            .unwrap_or(Form::Catalog);
+        let Some((raw_run, raw_dataset)) = parse_records_path(request.uri().path()) else {
+            return self.json_error(
+                StatusCode::NOT_FOUND,
+                &CallError::protocol(ProtocolFailure::InvalidRequest, "route not found"),
+                form,
+            );
+        };
+        let (run_id, dataset) = match parse_records_segments(raw_run, raw_dataset) {
+            Ok(parsed) => parsed,
+            Err(error) => return self.json_error(StatusCode::BAD_REQUEST, &error, form),
+        };
+        let (from, to) = match parse_records_query(request.uri().query()) {
+            Ok(range) => range,
+            Err(error) => return self.json_error(StatusCode::BAD_REQUEST, &error, form),
+        };
+        let fallback_trace = extract_trace_headers(headers);
+        let answer = self
+            .dispatch_records(HttpRecordsRequest {
+                hello,
+                run_id,
+                dataset,
+                from,
+                to,
+                fallback_trace,
+            })
+            .await;
+        http_response(answer)
+    }
+
+    async fn open_http_connection(&self) -> (u64, crate::runs::Runs, TaskOwner, HttpContext) {
+        let id = self
+            .daemon
+            .next_connection_id
+            .fetch_add(1, Ordering::Relaxed);
+        let closing = Closing::default();
+        let _ = self.daemon.opened.send((id, closing.clone())).await;
+        let daemon = (self.daemon.open_connection)(id, closing);
+        let runs = self.daemon.runs.on_connection(id);
+        let request_owner = self.owner.child_for(OwnerKind::Connection);
+        let context = HttpContext {
+            dispatch: Arc::clone(&self.daemon.dispatch),
+            runs: runs.clone(),
+            events: self.daemon.events.clone(),
+            daemon,
+            exposed: self.exposed,
+            engine: self.daemon.engine.clone(),
+        };
+        (id, runs, request_owner, context)
+    }
+
+    async fn close_http_connection(
+        &self,
+        id: u64,
+        runs: &crate::runs::Runs,
+        request_owner: TaskOwner,
+    ) -> crate::runs::Outliving {
+        request_owner.stop().await;
+        let outliving = runs.stop_connection(id).await;
+        tokio::select! {
+            biased;
+            _ = self.daemon.ended.send(id) => {}
+            () = self.owner.token().cancelled() => {}
+        }
+        outliving
+    }
+
+    async fn dispatch_records(&self, request: HttpRecordsRequest) -> HttpAnswer {
+        let (id, runs, request_owner, context) = self.open_http_connection().await;
+        let answer = serve_http_records(context, request, &request_owner).await;
+        let _ = self.close_http_connection(id, &runs, request_owner).await;
+        answer
     }
 
     fn method_not_allowed(&self, message: &str, allow: &'static str) -> Response<HttpBody> {
@@ -475,31 +742,9 @@ impl Serving {
     /// Connection carriage, keeping any Run it starts alive after the HTTP
     /// response completes.
     async fn dispatch_rpc(&self, request: HttpRequest) -> HttpAnswer {
-        let id = self
-            .daemon
-            .next_connection_id
-            .fetch_add(1, Ordering::Relaxed);
-        let closing = Closing::default();
-        let _ = self.daemon.opened.send((id, closing.clone())).await;
-        let daemon = (self.daemon.open_connection)(id, closing);
-        let runs = self.daemon.runs.on_connection(id);
-        let request_owner = self.owner.child_for(OwnerKind::Connection);
-        let context = HttpContext {
-            dispatch: Arc::clone(&self.daemon.dispatch),
-            runs: runs.clone(),
-            events: self.daemon.events.clone(),
-            daemon,
-            exposed: self.exposed,
-            engine: self.daemon.engine.clone(),
-        };
+        let (id, runs, request_owner, context) = self.open_http_connection().await;
         let answer = serve_http_request(context, request, &request_owner).await;
-        request_owner.stop().await;
-        let outliving = runs.stop_connection(id).await;
-        tokio::select! {
-            biased;
-            _ = self.daemon.ended.send(id) => {}
-            () = self.owner.token().cancelled() => {}
-        }
+        let outliving = self.close_http_connection(id, &runs, request_owner).await;
         if !outliving.is_empty() && !self.owner.token().is_cancelled() {
             let held = (self.daemon.hold_outliving)();
             let stopping = self.owner.token().clone();
@@ -665,30 +910,7 @@ fn parse_hello_headers(
             format!("invalid `Goodfetch-Product` header `{product_text}`"),
         )
     })?;
-    let form = match headers.get(HEADER_FORM) {
-        None => Form::Catalog,
-        Some(value) => {
-            let text = value
-                .to_str()
-                .map_err(|_| {
-                    CallError::protocol(
-                        ProtocolFailure::InvalidParams,
-                        "`Goodfetch-Form` header is not valid UTF-8",
-                    )
-                })?
-                .trim();
-            if text.is_empty() {
-                Form::Catalog
-            } else {
-                parse_form(text).ok_or_else(|| {
-                    CallError::protocol(
-                        ProtocolFailure::InvalidParams,
-                        format!("invalid `Goodfetch-Form` header `{text}`"),
-                    )
-                })?
-            }
-        }
-    };
+    let form = parse_form_header(headers)?;
     Ok(HelloParams {
         protocol_version,
         surface: Surface::HttpListener,
@@ -702,6 +924,33 @@ fn parse_hello_headers(
         handlers: BTreeMap::new(),
         keep_daemon_alive: false,
     })
+}
+
+pub(super) fn parse_form_header(headers: &HeaderMap) -> Result<Form, CallError> {
+    match headers.get(HEADER_FORM) {
+        None => Ok(Form::Catalog),
+        Some(value) => {
+            let text = value
+                .to_str()
+                .map_err(|_| {
+                    CallError::protocol(
+                        ProtocolFailure::InvalidParams,
+                        "`Goodfetch-Form` header is not valid UTF-8",
+                    )
+                })?
+                .trim();
+            if text.is_empty() {
+                Ok(Form::Catalog)
+            } else {
+                parse_form(text).ok_or_else(|| {
+                    CallError::protocol(
+                        ProtocolFailure::InvalidParams,
+                        format!("invalid `Goodfetch-Form` header `{text}`"),
+                    )
+                })
+            }
+        }
+    }
 }
 
 /// Extracts optional W3C Trace Context headers (`traceparent` and `tracestate`)
@@ -751,6 +1000,8 @@ fn http_response(answer: HttpAnswer) -> Response<HttpBody> {
         HttpStatus::Ok => StatusCode::OK,
         HttpStatus::Accepted => StatusCode::ACCEPTED,
         HttpStatus::BadRequest => StatusCode::BAD_REQUEST,
+        HttpStatus::NotFound => StatusCode::NOT_FOUND,
+        HttpStatus::InternalServerError => StatusCode::INTERNAL_SERVER_ERROR,
     };
     json_response(status, answer.body)
 }

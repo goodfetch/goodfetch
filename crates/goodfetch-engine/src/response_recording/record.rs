@@ -7,7 +7,7 @@
 //! the Run, the mode, the time span and the writer version.
 
 use std::path::Path;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use bytes::Bytes;
@@ -342,7 +342,7 @@ impl Recorder {
     }
 
     fn lock(&self) -> crate::sync::MutexGuard<'_, RecorderState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock()
     }
 
     fn next_uuid(&self) -> String {

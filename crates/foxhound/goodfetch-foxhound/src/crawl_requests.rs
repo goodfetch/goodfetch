@@ -8,12 +8,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::mem;
 use std::pin::pin;
-use std::sync::PoisonError;
 
 use goodfetch_collie_client::{ClientConnection, Error, HandlerCall, HandlerRequests};
 use goodfetch_protocol::foxhound::crawl::CRAWL_REQUEST_HANDLE;
 use goodfetch_protocol::run::RunId;
-use serde_json::Value;
 use tokio::sync::Notify;
 
 use crate::sync::{Mutex, MutexGuard};
@@ -115,7 +113,7 @@ impl CrawlRequests {
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock()
     }
 }
 
@@ -159,18 +157,17 @@ impl Reader<'_> {
 
 impl Drop for Reader<'_> {
     fn drop(&mut self) {
-        let mut state = self.owner.state();
-        if let Some(requests) = self.requests.take()
+        if let Some(mut state) = self.owner.state.lock_on_drop()
+            && let Some(requests) = self.requests.take()
             && matches!(state.stream, Stream::Reading)
         {
             state.stream = Stream::Idle(requests);
         }
-        drop(state);
         self.owner.changed.notify_waiters();
     }
 }
 
 /// The Run ID a Crawl request names.
 fn run_of(call: &HandlerCall) -> Option<&str> {
-    call.params().get("run_id").and_then(Value::as_str)
+    call.param_str("run_id")
 }

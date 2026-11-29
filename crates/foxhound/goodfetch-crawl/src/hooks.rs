@@ -204,7 +204,7 @@ pub(crate) fn undeclared(
     Ok(Err(CallError::new(
         &HOOK_UNDECLARED,
         format!(
-            "The Run `{run_id}` was not reopened: its crawl declared Hooks in code ({names}), which run in its program, and no start under its ID declared them again. Resume it with `crawl.start` and its Run ID from that program; to retry an ended Run's failures, call `crawl.start` with its Run ID first, then `run.retry_failed`. `crawl.start` takes no Checkpoint yet, so a Checkpoint of this Run cannot be resumed."
+            "The Run `{run_id}` was not reopened: its crawl declared Hooks in code ({names}), which run in its program, and no start under its ID declared them again. Resume it with `crawl.start` and its Run ID (passing `checkpoint` to resume from a Checkpoint) from that program; to retry an ended Run's failures, call `crawl.start` with its Run ID first, then `run.retry_failed`."
         ),
         &HookUndeclaredDetails {
             run_id: run_id.clone(),

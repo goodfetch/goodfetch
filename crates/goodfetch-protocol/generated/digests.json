@@ -1,35 +1,35 @@
 {
   "chromium/launch-args.json": {
-    "input": "b2ff1efebc6e2fb5ac003a7951167043ede9859688d241d16abfc11eb371c5d2",
-    "output": "9a98a4ea3ef0d3d73ab2c8ff4a27e77c11e080249b4fef472b8ca4388aceefbb",
+    "input": "2ad8d233a77dafdae570d46e6b4b8438fc18b98a1d2616bf27401c2125f72ae1",
+    "output": "287c1c3d65bf318647257a7693750aa77c9fc779c58fe2dbc3283fc73c8688a1",
     "tools": {}
   },
   "sdks/python/collie-client/src/goodfetch_collie_client/generated/models.py": {
-    "input": "a4111a073fa41cf80c320000b3a6534b6b0db9e2ca96e92dd48f4e4f495145c8",
-    "output": "16fb53a4a15fac23339f702428f7b1fe0ce983c0514fc319323051392e1c5d36",
+    "input": "85ae0aab0c254f28f41fae5c13c498b4b48f4f06808c719fed0adcee33511992",
+    "output": "57ce0f63696e6ee9729cfd0ba085db7bb130ef4258570e1b90bc24bd5823da03",
     "tools": {
       "datamodel-code-generator": "0.86.0",
       "ruff": "0.17.1"
     }
   },
   "sdks/python/foxhound/src/goodfetch_foxhound/generated/models.py": {
-    "input": "713878766f4d073c9f9624672c6abe302d2a9ffe03fed2a84e719ca9d3acd741",
-    "output": "c6b297509448ff48d914caf481d99403ea3a013a9cd49c976a0379e3443a8ab5",
+    "input": "eabd16960f2d8a9bbb19556f2ee2e6ed281215c6b5e2cf6f38e8412164cabb82",
+    "output": "18600be126d43c326588223c8ed95bdf3e00ce8ef98d9eef65df8f51bda0156f",
     "tools": {
       "datamodel-code-generator": "0.86.0",
       "ruff": "0.17.1"
     }
   },
   "sdks/typescript/collie-client/src/generated/types.ts": {
-    "input": "0fce9f56c951fd67ec7b240c5eaad29ef0d6b071808435861ea071a1a0b19331",
-    "output": "3c6dfc62fbb387f163de8d16b73fe5bb7c4664d978ce93a24ec3345b817c2a77",
+    "input": "48a8206e2565ebec0fc60555c574449202d2b8d240adf70679a3809851234f8c",
+    "output": "69eb51f461dda12527a7e71b4b5435d4a5b36f67aa1387244a67b4861a6da03d",
     "tools": {
       "json-schema-to-typescript": "16.0.0"
     }
   },
   "sdks/typescript/foxhound/src/generated/types.ts": {
-    "input": "cbc21f2e93c9eb36c4c9b935193a83e33812dc745163dcfaceb4b2ea17ef67c5",
-    "output": "5650f9d80e4ac05e552aaef44588b9c5057d39b1905180c2c8342d89df1fc577",
+    "input": "9b325074104ec954bf8ace678dc4b36647c4b0e67c266334ae55a08f407f309a",
+    "output": "a41720a2a5abc17f96dac70ca76b7dab8ffe39fb1df75e7b00db24a4475d01a3",
     "tools": {
       "json-schema-to-typescript": "16.0.0"
     }

@@ -214,26 +214,7 @@ pub const CRAWL_HOOK_HANDLE: HandlerRequest = HandlerRequest {
     arrived_in: ARRIVED_IN,
 };
 
-/// A second Hook of one name on one crawl (ADR 0104).
-pub const HOOK_DUPLICATE: ErrorCodeDefinition = ErrorCodeDefinition {
-    name: "hook_duplicate",
-    description: "The crawl declares a second Hook of a name one of its Hooks already carries, so the declaration failed at once, with no I/O: a name identifies one Hook, in `hook_failed`, in the Run trace and for a test's `runHook`. The details name the Hook and its stage. Give each Hook its own `name`.",
-    group: ErrorGroup::Program,
-    retryable: false,
-    exit_code: None,
-    arrived_in: ARRIVED_IN,
-};
-
-/// What `hook_duplicate` details.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct HookDuplicateDetails {
-    /// The name both Hooks carry.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub hook: String,
-    /// The stage of the second Hook, the one refused.
-    #[schemars(extend("arrived_in" = "0.1"))]
-    pub stage: String,
-}
+pub use crate::hook::{HOOK_DUPLICATE, HookDuplicateDetails};
 
 /// A Hook that can never run (ADR 0104).
 pub const HOOK_INEFFECTIVE: ErrorCodeDefinition = ErrorCodeDefinition {
@@ -279,10 +260,10 @@ pub struct HookUnknownDetails {
 }
 
 /// A reopen with no start of a Run whose crawl declared Hooks in code
-/// (ADR 0104's note of #2912).
+/// (ADR 0104's note of #2912 and #3541).
 pub const HOOK_UNDECLARED: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "hook_undeclared",
-    description: "`run.resume` or `run.retry_failed` would reopen a Run whose crawl declared Hooks in code, which run in its program and which no start under its ID declared again, so the Run was not reopened and nothing was done: its Hooks would be skipped. The details name the Run and the Hooks its run file records. Resume the Run with `crawl.start` and its Run ID from the program that declares them; to retry an ended Run's failures, call `crawl.start` with its Run ID first, then `run.retry_failed`. `crawl.start` takes no Checkpoint yet, so a Checkpoint of such a Run cannot be resumed.",
+    description: "`run.resume` or `run.retry_failed` would reopen a Run whose crawl declared Hooks in code, which run in its program and which no start under its ID declared again, so the Run was not reopened and nothing was done: its Hooks would be skipped. The details name the Run and the Hooks its run file records. Resume the Run with `crawl.start` and its Run ID (passing `checkpoint` to resume from a Checkpoint) from the program that declares them; to retry an ended Run's failures, call `crawl.start` with its Run ID first, then `run.retry_failed`.",
     group: ErrorGroup::Program,
     retryable: false,
     exit_code: None,
@@ -308,12 +289,7 @@ pub const ENTRIES: Entries = Entries {
     operations: &[],
     events: &[],
     handler_requests: &[CRAWL_HOOK_HANDLE],
-    error_codes: &[
-        HOOK_DUPLICATE,
-        HOOK_INEFFECTIVE,
-        HOOK_UNDECLARED,
-        HOOK_UNKNOWN,
-    ],
+    error_codes: &[HOOK_INEFFECTIVE, HOOK_UNDECLARED, HOOK_UNKNOWN],
     plugin_kinds: &[],
     metrics: &[],
     settings: &[],

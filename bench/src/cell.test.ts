@@ -109,6 +109,7 @@ describe("summarize", () => {
       rss_peak_bytes: { value: 4096, unit: "B", source: expect.any(String) },
       cdp_commands_per_task: { value: null, unit: "command/task", reason: gate },
       failure_rate: { value: null, unit: "ratio", reason: gate },
+      extraction_macro_f1: { value: null, unit: "ratio", reason: gate },
     });
   });
 });

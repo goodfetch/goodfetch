@@ -20,6 +20,7 @@ mod typing;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::sync::AsyncMutex as Mutex;
 use goodfetch_engine::browser_cache::HeldArtifact;
 use goodfetch_engine::entropy::Entropy;
 use goodfetch_engine::home::Home;
@@ -29,7 +30,6 @@ use goodfetch_protocol::page::SessionId;
 use goodfetch_protocol::run::RunWarning;
 use goodfetch_protocol::run::warning::HUMAN_INPUT_FALLBACK;
 use serde_json::json;
-use tokio::sync::Mutex;
 
 use crate::browser_run::BrowserRun;
 use crate::trace;

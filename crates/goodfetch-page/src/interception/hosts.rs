@@ -6,7 +6,9 @@
 //! holds as the Run ends is counted into the Run's counted work.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use crate::sync::Mutex;
 
 use goodfetch_clean_up_rules::removal::HostCache;
 use goodfetch_counted_work::Row;
@@ -56,6 +58,15 @@ impl HostCaches {
             },
         );
         cache
+    }
+
+    /// Drops every entry in `run_id`'s host cache, used at a Clean-up rules
+    /// version switch so no page mixes versions (spec #2164 story 11, #1873).
+    pub(super) fn clear_run(&self, run_id: &RunId) {
+        let held = lock(&self.0);
+        if let Some(held) = held.get(run_id) {
+            held.cache.clear();
+        }
     }
 }
 

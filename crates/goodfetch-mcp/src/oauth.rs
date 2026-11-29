@@ -22,8 +22,9 @@ use p256::ecdsa::signature::Verifier as _;
 use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256VerifyingKey};
 use rustls::SignatureScheme;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, RwLock};
 use url::{Host, Url};
+
+use crate::sync::{AsyncMutex as Mutex, AsyncRwLock as RwLock};
 
 /// Base RFC 9728 well-known path for OAuth 2.0 Protected Resource Metadata.
 pub const PROTECTED_RESOURCE_METADATA_PATH: &str = "/.well-known/oauth-protected-resource";

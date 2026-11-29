@@ -16,6 +16,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::clean_up_rules::CleanUpRulesReport;
 use crate::model::ModelTokens;
 use crate::settings::{ExplainedSetting, SettingLimit, WeakenedSetting};
 
@@ -92,6 +93,12 @@ pub struct RunReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub recording: Option<RecordingReport>,
+    /// The Clean-up rules version and publication date the Run held to, and
+    /// any switches adopted under `clean_up.follow_latest` (ADRs 0047 and
+    /// 0139).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub clean_up_rules: Option<CleanUpRulesReport>,
     /// Set to `"replay"` when the Run used `cache.mode: "replay"` (ADR 0046);
     /// absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,11 +123,38 @@ pub struct RunReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub error: Option<EndingError>,
+    /// How much work a resumed Run redid after its prior epoch stopped with
+    /// uncommitted Run-state batch writes or in-flight attempts (ADRs 0122
+    /// and 0142). Absent when nothing was redone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub redone: Option<RedoneReport>,
     /// What its kind adds, such as a crawl's `requests`, `records`,
     /// `sinks`, `learned_rules` and `sitemaps` (Foxhound's
     /// `CrawlRunReport`), kept as the engine sent them.
     #[serde(flatten)]
     pub kind_parts: Map<String, Value>,
+}
+
+/// How much work a resumed Run redid after its prior run epoch stopped on a
+/// failed write or crash (ADRs 0122 and 0142).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RedoneReport {
+    /// In-flight attempts recovered and redone on resume.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub attempts: u64,
+    /// Uncommitted writes from a rolled-back Run-state batch that had to be
+    /// redone on resume (`0` at `full` or after a clean stop).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub batch_writes: u64,
+}
+
+impl RedoneReport {
+    /// Whether any work was redone.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.attempts == 0 && self.batch_writes == 0
+    }
 }
 
 impl RunReport {
@@ -250,6 +284,16 @@ pub struct RunUsage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub plugins: Vec<PluginUsage>,
+    /// Its Plugins' reported raw spend units, by Plugin and unit, with each
+    /// unit's price when priced (ADR 0033), in Plugin then unit order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub plugin_units: Vec<PluginUnitUsage>,
+    /// Its Plugins' opaque `net.connect` and `proxy_tcp` streams, by
+    /// destination (`host:port`), in destination order (ADR 0033).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub plugin_streams: Vec<PluginStreamUsage>,
     /// What it used of a Usage kind this engine does not name, kept as the
     /// ledger holds it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -370,6 +414,49 @@ pub struct PluginUsage {
     pub time: u64,
 }
 
+/// What a Run used of one spend unit a Plugin reported, and its price when
+/// priced (ADR 0033).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PluginUnitUsage {
+    /// The Plugin's name.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub plugin: String,
+    /// The spend unit's name, as declared in the manifest's `spend` table.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub unit: String,
+    /// The raw quantity reported, recorded in full.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub quantity: u64,
+    /// The price of those units, when priced, in millionths of its currency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub price: Option<UsageAmount>,
+    /// Marks that this figure came from a Plugin rather than engine
+    /// measurement (ADRs 0016 and 0033).
+    #[serde(default = "default_true")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub from_plugin: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Opaque stream traffic a Run's Plugins exchanged with one destination
+/// (`host:port`) over `net.connect` or `proxy_tcp` (ADR 0033, issue 833).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PluginStreamUsage {
+    /// The destination, formatted as `host:port`.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub destination: String,
+    /// The bytes sent and received over streams to this destination.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub bytes: u64,
+    /// The total time streams to this destination stayed open, in milliseconds.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub time: u64,
+}
+
 /// An amount of a Usage kind counted in a currency, or as a count.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct UsageAmount {
@@ -469,15 +556,165 @@ pub enum PlanStatus {
     Frozen,
 }
 
-/// A Plugin that ran in a Run (ADRs 0016 and 0033).
+/// Where a Plugin comes from, which sets whether it loads by default (ADRs
+/// 0033 and 0035).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Origin {
+    /// Shipped in the engine's own release: allowed by default.
+    FirstParty,
+    /// Anyone else's: loads only when the Operator policy allows it.
+    #[default]
+    ThirdParty,
+    /// A Private component, which is never first-party: loads only when the
+    /// Operator policy allows it.
+    Private,
+}
+
+impl Origin {
+    /// Its name on the wire and in run state.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FirstParty => "first_party",
+            Self::ThirdParty => "third_party",
+            Self::Private => "private",
+        }
+    }
+
+    /// Reads a stored origin name from run state, returning `None` for an
+    /// unrecognised value.
+    #[must_use]
+    pub fn from_stored(value: &str) -> Option<Self> {
+        match value {
+            "first_party" => Some(Self::FirstParty),
+            "third_party" => Some(Self::ThirdParty),
+            "private" => Some(Self::Private),
+            _ => None,
+        }
+    }
+}
+
+/// The form an implementation of a Plugin kind ran in (ADRs 0033 and 0104).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginForm {
+    /// A confined process Plugin speaking the plugin protocol over stdio.
+    #[default]
+    Process,
+    /// An SDK handler running in the Client's process over JSON-RPC.
+    SdkHandler,
+    /// An in-process Rust trait implementation in an embedded engine.
+    RustTrait,
+    /// A Script Hook running in the engine's Script sandbox.
+    ScriptHook,
+}
+
+impl PluginForm {
+    /// Its name on the wire and in run state.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Process => "process",
+            Self::SdkHandler => "sdk_handler",
+            Self::RustTrait => "rust_trait",
+            Self::ScriptHook => "script_hook",
+        }
+    }
+
+    /// Reads a stored form name from run state, defaulting to `Process` for an
+    /// unrecognised value.
+    #[must_use]
+    pub fn from_stored(value: &str) -> Self {
+        match value {
+            "sdk_handler" => Self::SdkHandler,
+            "rust_trait" => Self::RustTrait,
+            "script_hook" => Self::ScriptHook,
+            _ => Self::Process,
+        }
+    }
+}
+
+/// How a Plugin that ran in a Run was confined (ADRs 0016 and 0033).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginConfinement {
+    /// Full OS confinement for the Plugin's declared network level.
+    #[default]
+    Full,
+    /// Reduced OS confinement for a first-party Plugin, allowed by Operator
+    /// policy (`plugins.<name>.reduced_confinement`): `confinement_missing`
+    /// names the parts the host could not give.
+    Reduced,
+    /// Not confined by the engine: the user's own code (an SDK handler or Rust
+    /// trait implementation).
+    Unconfined,
+    /// Confined by the engine's Script sandbox (a Script Hook).
+    ScriptSandbox,
+}
+
+impl PluginConfinement {
+    /// Its name on the wire and in run state.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Reduced => "reduced",
+            Self::Unconfined => "unconfined",
+            Self::ScriptSandbox => "script_sandbox",
+        }
+    }
+
+    /// Reads a stored confinement state from run state, defaulting to `Full`
+    /// for an unrecognised value.
+    #[must_use]
+    pub fn from_stored(value: &str) -> Self {
+        match value {
+            "reduced" => Self::Reduced,
+            "unconfined" => Self::Unconfined,
+            "script_sandbox" => Self::ScriptSandbox,
+            _ => Self::Full,
+        }
+    }
+}
+
+/// A Plugin or SDK handler that ran in a Run (ADRs 0016, 0033 and 0104).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PluginRun {
     /// Its name.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub name: String,
-    /// The network level it ran at.
+    /// The form it ran in (`process`, `sdk_handler`, `rust_trait` or
+    /// `script_hook`).
+    #[serde(default)]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub form: PluginForm,
+    /// The Plugin kind for an SDK handler (`extract`, `notification`, `secret`,
+    /// etc.), so resuming a Run checks registration under the recorded kind;
+    /// absent for process Plugins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub kind: Option<String>,
+    /// Where a process Plugin came from (`first_party`, `third_party` or
+    /// `private`); absent for the user's own code (`sdk_handler`,
+    /// `rust_trait`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub origin: Option<Origin>,
+    /// The Plugin's digest (`sha256:<hex>`), when it ran from an installed
+    /// bundle; absent for SDK handlers and Rust traits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub digest: Option<String>,
+    /// The network level it ran at (`none`, `proxy_tcp`, `direct`, or
+    /// `unconfined` for an SDK handler or Rust trait).
     #[schemars(extend("arrived_in" = "0.1"))]
     pub network_level: String,
+    /// How it was confined (`full`, `reduced`, `script_sandbox` or
+    /// `unconfined`).
+    #[serde(default)]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub confinement: PluginConfinement,
     /// The parts of its confinement the host could not give, under a
     /// reduced confinement the Operator policy allowed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -16,16 +16,20 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 
 use goodfetch_protocol::cli::ATTACHED_ENGINE;
 use goodfetch_protocol::connection::{DaemonEndpoint, EngineExitedDetails};
+use rustls::pki_types::pem::PemObject as _;
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, BufReader};
 use tokio::process::{Child, ChildStderr};
 use tokio::sync::oneshot;
+use tokio_rustls::TlsConnector;
 
 use crate::logging;
 
@@ -156,13 +160,21 @@ pub enum Endpoint {
 /// An Exposed Daemon's address, reached over WebSocket with the
 /// subprotocol `goodfetch.v<major>` of the protocol version the client
 /// speaks (ADR 0049; spec #606's Transports), its handshake carrying the
-/// Daemon's own `Host` and, over `http`, `Origin`.
+/// Daemon's own `Host` and `Origin` (`https://` over TLS, `http://` over
+/// plain loopback `ws://`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExposedDaemon {
-    /// Where it listens.
-    pub address: SocketAddr,
-    /// The `host:port` its URL names, which its handshake carries.
+    /// The host to dial (DNS name or IP literal, without brackets).
+    pub host: String,
+    /// The TCP port (443 when omitted on `wss://`).
+    pub port: u16,
+    /// The `host:port` (or bare `host` at port 443 over TLS) its URL names,
+    /// lowercase, which its handshake carries.
     pub authority: String,
+    /// Whether the connection uses TLS (`wss://`).
+    pub tls: bool,
+    /// Optional PEM bundle of extra trusted root certificates (`SSL_CERT_FILE`).
+    pub ca_file: Option<PathBuf>,
 }
 
 /// A Product's executable, started as an Attached engine.
@@ -208,7 +220,7 @@ pub(crate) async fn open(network: &Network, endpoint: &Endpoint) -> io::Result<O
             process: None,
         }),
         (Network::Os, Endpoint::Exposed(exposed)) => Ok(Opened {
-            link: websocket::open(tcp(exposed.address).await?, exposed).await?,
+            link: websocket::open(tcp_exposed(exposed).await?, exposed).await?,
             process: None,
         }),
         (Network::Os, Endpoint::InMemory) => Err(io::Error::new(
@@ -302,6 +314,44 @@ async fn tcp(address: SocketAddr) -> io::Result<Link> {
     stream.set_nodelay(true)?;
     let (reader, writer) = stream.into_split();
     Ok(Link::new(reader, writer))
+}
+
+/// A Connection's bytes over TCP (and TLS when `exposed.tls`) to `exposed`.
+async fn tcp_exposed(exposed: &ExposedDaemon) -> io::Result<Link> {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "ADR 0060: the client's transport module is the one place on the client side that opens sockets"
+    )]
+    let stream = tokio::net::TcpStream::connect((exposed.host.as_str(), exposed.port)).await?;
+    stream.set_nodelay(true)?;
+    if !exposed.tls {
+        let (reader, writer) = stream.into_split();
+        return Ok(Link::new(reader, writer));
+    }
+    let config = tls_client_config(exposed.ca_file.as_deref())?;
+    let server_name = ServerName::try_from(exposed.host.clone()).map_err(io::Error::other)?;
+    let tls_stream = TlsConnector::from(Arc::new(config))
+        .connect(server_name, stream)
+        .await?;
+    let (reader, writer) = tokio::io::split(tls_stream);
+    Ok(Link::new(reader, writer))
+}
+
+/// Builds a rustls client config trusting `webpki-roots` plus any PEM certs in `ca_file`.
+fn tls_client_config(ca_file: Option<&Path>) -> io::Result<ClientConfig> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(path) = ca_file {
+        let certs = CertificateDer::pem_file_iter(path).map_err(io::Error::other)?;
+        for cert in certs {
+            let cert = cert.map_err(io::Error::other)?;
+            roots.add(cert).map_err(io::Error::other)?;
+        }
+    }
+    ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)
+        .map(|builder| builder.with_root_certificates(roots).with_no_client_auth())
 }
 
 /// An Attached engine's process.

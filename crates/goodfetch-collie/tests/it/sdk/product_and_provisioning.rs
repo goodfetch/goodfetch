@@ -155,7 +155,7 @@ fn foxhounds_operation_and_setting_fail_on_the_linked_engine_naming_foxhounds_ca
     .unwrap();
     let env = TestEnv::new();
 
-    let (operation, setting) = real_time_runtime().block_on(async {
+    let (operation, setting, notification) = real_time_runtime().block_on(async {
         let collie = Collie::connect(options(&env)).await.unwrap();
         let operation = collie
             .call("crawl.start")
@@ -165,12 +165,21 @@ fn foxhounds_operation_and_setting_fail_on_the_linked_engine_naming_foxhounds_ca
             .call("run.start")
             .params(json!({"settings": {"crawl": {"max_requests": 10}}}))
             .await;
+        let notification = collie
+            .call("notification.subscribe")
+            .params(json!({
+                "channel": "alerts",
+                "url": "https://hooks.example.test/sink",
+                "events": ["sink_failed"],
+            }))
+            .await;
         collie.close().await.unwrap();
-        (operation, setting)
+        (operation, setting, notification)
     });
 
     assert_not_in_product(operation, "crawl.start");
     assert_not_in_product(setting, "crawl.max_requests");
+    assert_not_in_product(notification, "sink_failed");
 }
 
 /// The first page on an empty Browser cache the engine may write

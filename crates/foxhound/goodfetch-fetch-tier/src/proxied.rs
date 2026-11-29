@@ -14,14 +14,10 @@
 //! the proxy's error, `proxy_auth_failed` or `proxy_unavailable`, never the
 //! proxy's answer as the site's. A proxy that did not open is opened again
 //! on the Session's next hop.
-#![expect(
-    clippy::disallowed_types,
-    reason = "the table of Sessions' proxies is read or written in one step, never across an `.await` or under another lock, so there is no lock order to test under loom (ADR 0060)"
-)]
-
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+
+use crate::sync::{AtomicU64, Mutex, Ordering};
 
 use bytes::Bytes;
 use goodfetch_engine::settings::Resolved;
@@ -71,7 +67,7 @@ impl SessionProxies {
             presents,
             direct,
             opened: AtomicU64::new(0),
-            by_session: Mutex::new(BTreeMap::new()),
+            by_session: Mutex::owned(BTreeMap::new(), run.identity.owner().state_owner()),
         }
     }
 
@@ -99,10 +95,7 @@ impl SessionProxies {
         local: Option<LocalSource>,
         direct: Option<Arc<dyn Transport>>,
     ) -> Arc<Proxied> {
-        let mut by_session = self
-            .by_session
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut by_session = self.by_session.lock();
         Arc::clone(by_session.entry(session.clone()).or_insert_with(|| {
             // Named apart from the Session's browser's, `{run}.session-{n}`,
             // and from every other Run's.
@@ -116,10 +109,7 @@ impl SessionProxies {
     /// The transport of the retired Session `session`, taken off the
     /// table, if it took one.
     pub(crate) fn forget(&self, session: &SessionId) -> Option<Arc<Proxied>> {
-        self.by_session
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(session)
+        self.by_session.lock().remove(session)
     }
 
     fn proxied(
@@ -213,6 +203,29 @@ impl Proxied {
         })?
         .presenting(self.presents.clone());
         Ok(Some(Opened { proxy, transport }))
+    }
+
+    /// The Session's proxy server URL with no credentials for a hop to `url`,
+    /// or `None` when the Session has no proxy or `proxy.bypass` bypasses it
+    /// (ADRs 0033 and 0104; spec #597).
+    pub(crate) async fn proxy_server_for(
+        &self,
+        url: &Url,
+    ) -> Result<Option<String>, TransportFailure> {
+        let opened = self.opened.get_or_try_init(|| self.open()).await?;
+        let Some(opened) = opened
+            .as_ref()
+            .filter(|opened| !opened.proxy.bypasses(url.as_str()))
+        else {
+            return Ok(None);
+        };
+        let route = opened.proxy.route();
+        let Ok(mut parsed) = Url::parse(&route.url) else {
+            return Ok(None);
+        };
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        Ok(Some(parsed.to_string()))
     }
 
     /// Warns the Run, once, when the Session outlived its provider's sticky

@@ -39,6 +39,7 @@ use crate::home::Home;
 use crate::tasks::{BlockingPolicy, TaskOwner};
 
 mod export;
+mod group;
 mod retention;
 mod unchained;
 
@@ -715,10 +716,10 @@ async fn an_entry_after_a_failed_write_counts_the_stores_open_again() {
 #[tokio::test]
 async fn an_entry_sends_its_event_with_its_line_of_an_export() {
     let env = TestEnv::in_memory();
-    let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let lines = Arc::new(crate::sync::Mutex::new(Vec::new()));
     let sent = Arc::clone(&lines);
     let log = log(&env).sending_to(Some(AuditEvents::new(move |_, line: &str| {
-        sent.lock().unwrap().push(line.to_owned());
+        sent.lock().push(line.to_owned());
     })));
     log.record(
         &origin(),
@@ -732,7 +733,6 @@ async fn an_entry_sends_its_event_with_its_line_of_an_export() {
 
     let sent: Vec<Value> = lines
         .lock()
-        .unwrap()
         .iter()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();

@@ -33,6 +33,7 @@ use crate::attached::{ParentWatch, PrivateFiles, relay};
 use crate::audit::{AuditEvents, AuditLog};
 use crate::clock::Clock;
 use crate::composition::{Composition, CompositionError};
+use crate::control_state::ControlStateRegistry;
 use crate::controls::Controls;
 use crate::daemon::{self, DaemonEnd, DaemonOptions};
 use crate::endpoint::Refusals;
@@ -49,6 +50,8 @@ use crate::mask::Masks;
 use crate::metrics::Metrics;
 use crate::needs_you::{NeedsYou, NeedsYouSource, SourceContext};
 use crate::ops::{self, Health, OpsOptions};
+use crate::plugin_provenance::AttestationTrustRoot;
+use crate::plugin_shim::PluginShim;
 use crate::politeness::{PolitenessOptions, PolitenessTables};
 use crate::product::Identity;
 use crate::response_recording::Recordings;
@@ -56,12 +59,13 @@ use crate::rpc::{self, Access, Dispatch};
 use crate::run_state::install::InstallDatabase;
 use crate::run_state::{RunStateOptions, RunStateTables};
 use crate::runs::{
-    CleanUpVersions, Driving, PanicStop, ProgressPart, ReportPart, RunEndObserver, Runs, RunsSetup,
-    SendWindow,
+    CleanUpVersions, Driving, ExplainPart, PanicStop, ProgressPart, ReportPart, RunEndObserver,
+    Runs, RunsSetup, SendWindow,
 };
 use crate::sandbox_probe::{self, SandboxProbe};
 use crate::secrets::{self, Carried, DriverSlot, Keychain, ProviderFactory, Secrets};
 use crate::settings::{HostDefaults, HostSearch, Settings, SettingsFiles, get_or_default};
+use crate::signed_set::TrustRoot;
 use crate::tasks::{BlockingPolicy, OwnerKind, TaskOwner};
 use crate::transition::{
     self,
@@ -82,13 +86,20 @@ pub struct Engine {
     driving: BTreeMap<RunKind, Driving>,
     politeness_tables: Vec<PolitenessTables>,
     report_parts: Vec<Arc<dyn ReportPart>>,
+    explain_parts: Vec<Arc<dyn ExplainPart>>,
     progress_parts: Vec<Arc<dyn ProgressPart>>,
+    limit_scope_readers: Arc<[crate::composition::LimitScopeReader]>,
+    peer_extensions: Arc<BTreeMap<&'static str, Arc<dyn crate::composition::PeerExtensionHandler>>>,
+    group_membership_hooks: Arc<[Arc<dyn crate::composition::GroupMembershipHook>]>,
+    run_adopt_hooks: Arc<[Arc<dyn crate::composition::RunAdoptHook>]>,
     clean_up: Option<Arc<dyn CleanUpVersions>>,
     send_window: Option<Arc<dyn SendWindow>>,
     gates: Option<Arc<dyn Gates>>,
     needs_you_sources: Vec<NeedsYouSource>,
+    notification_dispatcher: Option<Arc<dyn crate::composition::NotificationDispatcher>>,
     secret_providers: Vec<(Provider, ProviderFactory)>,
     user_stores: Vec<&'static UserStoreKind>,
+    control_stores: Arc<ControlStateRegistry>,
     controls: Controls,
     run_end_observers: Vec<RunEndObserver>,
     events: EventsOptions,
@@ -98,6 +109,11 @@ pub struct Engine {
     driver_slot: DriverSlot,
     drain_grace: Duration,
     daemon_reach: Option<Arc<dyn DaemonReach>>,
+    initial_group_peer: Option<Arc<dyn crate::engine_context::GroupPeer>>,
+    websub: Arc<crate::websub::WebSubRegistry>,
+    plugin_index_trust_root: TrustRoot,
+    plugin_attestation_trust_root: AttestationTrustRoot,
+    plugin_shim: PluginShim,
 }
 
 /// What an engine runs on, which `main` builds once (the system versions)
@@ -141,18 +157,26 @@ impl Engine {
                 runs_of_calls: composition.runs_of_calls(),
                 watched_sessions: composition.watched_sessions(),
                 attempt_stagings: composition.attempt_stagings(),
+                http_records_operation: composition.http_records_operation(),
             }),
             tables: composition.run_state_tables(),
             driving: composition.driving(),
             politeness_tables: composition.politeness_tables(),
             report_parts: composition.report_parts(),
+            explain_parts: composition.explain_parts(),
             progress_parts: composition.progress_parts(),
+            limit_scope_readers: composition.limit_scope_readers(),
+            peer_extensions: Arc::new(composition.peer_extensions()),
+            group_membership_hooks: composition.group_membership_hooks(),
+            run_adopt_hooks: composition.run_adopt_hooks(),
             clean_up: composition.clean_up_versions()?,
             send_window: composition.send_window(),
             gates: composition.admission_gates()?,
             needs_you_sources: composition.needs_you_sources(),
+            notification_dispatcher: composition.notification_dispatcher(),
             secret_providers: composition.secret_providers(),
             user_stores: composition.user_stores(),
+            control_stores: Arc::new(composition.control_stores()?),
             controls: composition.controls(),
             run_end_observers: composition.run_end_observers(),
             events: EventsOptions::default(),
@@ -162,7 +186,51 @@ impl Engine {
             driver_slot: DriverSlot::default(),
             drain_grace: get_or_default(None, &DRAIN_GRACE),
             daemon_reach: None,
+            initial_group_peer: None,
+            websub: Arc::new(crate::websub::WebSubRegistry::new()),
+            plugin_index_trust_root: TrustRoot::bundled(),
+            plugin_attestation_trust_root: AttestationTrustRoot::bundled(),
+            plugin_shim: PluginShim::CurrentExecutable,
         })
+    }
+
+    /// Attaches a pre-configured [`GroupPeer`] to the engine context on start
+    /// (for simulated or embedded Daemon group transports, ADRs 0054 and 0060).
+    #[must_use]
+    pub fn with_group_peer(mut self, peer: Arc<dyn crate::engine_context::GroupPeer>) -> Self {
+        self.initial_group_peer = Some(peer);
+        self
+    }
+
+    /// The engine's `WebSub` callback registry shared with the HTTP listener
+    /// (`/v1/websub/<id>`, ADR 0139, issue 1880).
+    pub fn websub(&self) -> &Arc<crate::websub::WebSubRegistry> {
+        &self.websub
+    }
+
+    /// The same, resolving `plugin-shim` via `shim` (used by linked Rust
+    /// engines to read the Product's engine-path variable or download the
+    /// pinned executable on first use, ADR 0051, issue 1077).
+    #[must_use]
+    pub fn with_plugin_shim(mut self, shim: PluginShim) -> Self {
+        self.plugin_shim = shim;
+        self
+    }
+
+    /// The same, verifying signed Plugin index updates and offline imports
+    /// against `trust` instead of the bundled release trust root (ADR 0059).
+    #[must_use]
+    pub fn with_plugin_index_trust_root(mut self, trust: TrustRoot) -> Self {
+        self.plugin_index_trust_root = trust;
+        self
+    }
+
+    /// The same, verifying Plugin artifact provenance attestations against
+    /// `trust` instead of the bundled release trust root (ADR 0059).
+    #[must_use]
+    pub fn with_plugin_attestation_trust_root(mut self, trust: AttestationTrustRoot) -> Self {
+        self.plugin_attestation_trust_root = trust;
+        self
     }
 
     /// The same, recording the runtime's metrics on `metrics` (ADR 0050).
@@ -171,6 +239,36 @@ impl Engine {
         Arc::make_mut(&mut self.dispatch).metrics = metrics.clone();
         self.metrics = metrics;
         self
+    }
+
+    /// Adopts checkpointed Runs from a departed Group member (ADR 0055),
+    /// invoking every Contribution-registered [`crate::composition::RunAdoptHook`].
+    ///
+    /// # Errors
+    ///
+    /// Any group or storage error from [`crate::group::adopt_runs_with_hooks`].
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future stops adoption between Runs; Runs already adopted
+    /// stay registered in the local Run index.
+    pub async fn adopt_runs(
+        &self,
+        home: &Home,
+        identity: &Identity,
+        clock: Clock,
+        locations: &[std::path::PathBuf],
+        from_member: Option<&str>,
+    ) -> Result<crate::group::AdoptedSummary, crate::call_error::CallError> {
+        crate::group::adopt_runs_with_hooks(
+            home,
+            identity,
+            clock,
+            locations,
+            from_member,
+            &self.run_adopt_hooks,
+        )
+        .await
     }
 
     /// The same, its Resource governor sampling `system` (ADR 0040), as
@@ -270,7 +368,7 @@ impl Engine {
         events: Events,
         context: EngineContext,
     ) {
-        rpc::serve(
+        let _ = rpc::serve(
             Arc::clone(&self.dispatch),
             connection,
             owner,
@@ -280,6 +378,182 @@ impl Engine {
             context,
         )
         .await;
+    }
+
+    /// Runs as a listening Browser host (`browser-host --listen`, ADRs 0022
+    /// and 0096): accepts connections on `listener` gated by `token`, accepts
+    /// engines of either Product as Collie under `LowerMinor`, serves one
+    /// authenticated engine connection, stops its Runs and tasks cleanly and
+    /// returns so the caller can wipe its ephemeral profile directory.
+    ///
+    /// # Errors
+    ///
+    /// When the listener closes before an authenticated engine connects.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future cancels nothing it started; run it to its end.
+    pub async fn run_browser_host_listen(
+        &self,
+        mut listener: DaemonListener,
+        token: String,
+        dependencies: Dependencies,
+        shutdown: CancellationToken,
+    ) -> Result<(), TransportError> {
+        let owner = TaskOwner::root(dependencies.blocking);
+        let trace_mirror = crate::run_trace::TraceMirror::default();
+        let (runs, events, context) = self.start_runs_with_trace_mirror(
+            dependencies,
+            &owner,
+            None,
+            None,
+            Some(trace_mirror.clone()),
+        );
+        let token: Arc<str> = Arc::from(token);
+        let mut outcome = Ok(());
+        loop {
+            let connection = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                accepted = listener.accept() => match accepted {
+                    Ok(connection) => connection,
+                    Err(TransportError::Stream(_)) => continue,
+                    Err(error) => {
+                        outcome = Err(error);
+                        break;
+                    }
+                }
+            };
+            let connection_owner = owner.child_for(OwnerKind::Connection);
+            let authenticated = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => false,
+                authenticated = rpc::serve(
+                    Arc::clone(&self.dispatch),
+                    connection,
+                    &connection_owner,
+                    runs.clone(),
+                    events.clone(),
+                    Access::BrowserHost(Arc::clone(&token), trace_mirror.clone()),
+                    context.clone(),
+                ) => authenticated,
+            };
+            connection_owner.stop().await;
+            if authenticated {
+                break;
+            }
+        }
+        runs.stop_all().await;
+        drop(runs);
+        owner.stop().await;
+        outcome
+    }
+
+    /// Runs as an outbound Browser host (`browser-host --connect`, ADRs 0056
+    /// and 0096): sends a Browser host `hello` carrying `token` and this
+    /// executable's Product version over `connection`, verifies protocol
+    /// compatibility under `LowerMinor`, and serves the engine's Session
+    /// operations until the connection ends or `shutdown` cancels.
+    ///
+    /// # Errors
+    ///
+    /// When the outbound `hello` cannot be sent, is refused, or speaks an
+    /// incompatible protocol major.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future cancels nothing it started; run it to its end.
+    pub async fn run_browser_host_connect(
+        &self,
+        connection: Connection,
+        token: String,
+        dependencies: Dependencies,
+        shutdown: CancellationToken,
+    ) -> Result<(), String> {
+        use goodfetch_protocol::connection::{HELLO, HelloParams, HelloResult, Surface};
+        use goodfetch_protocol::jsonrpc::RequestId;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (mut reader, mut writer) = connection.split();
+        let hello = HelloParams {
+            token: Some(token),
+            needs: None,
+            ..HelloParams::new(
+                Surface::BrowserHost,
+                self.identity().product_version.clone(),
+            )
+        };
+        let request = crate::wire::request_line(&RequestId::Number(0), HELLO, &hello)
+            .expect("invariant: Browser host `hello` encodes as JSON");
+        writer
+            .write_all(&request)
+            .await
+            .map_err(|error| format!("sending Browser host `hello`: {error}"))?;
+        writer
+            .flush()
+            .await
+            .map_err(|error| format!("flushing Browser host `hello`: {error}"))?;
+        let mut line = Vec::new();
+        loop {
+            let mut byte = [0_u8; 1];
+            match reader.read(&mut byte).await {
+                Ok(0) => {
+                    return Err("the engine closed the connection before answering `hello`".into());
+                }
+                Ok(_) if byte[0] == b'\n' => break,
+                Ok(_) => {
+                    line.push(byte[0]);
+                    if line.len() > crate::framing::MAX_MESSAGE_BYTES {
+                        return Err("the engine's `hello` reply exceeded the line limit".into());
+                    }
+                }
+                Err(error) => {
+                    return Err(format!("reading engine's `hello` reply: {error}"));
+                }
+            }
+        }
+        let reply: serde_json::Value = serde_json::from_slice(&line)
+            .map_err(|error| format!("engine's `hello` reply is not JSON: {error}"))?;
+        if let Some(error) = reply.get("error") {
+            return Err(format!("the engine refused Browser host `hello`: {error}"));
+        }
+        let result: HelloResult = reply
+            .get("result")
+            .cloned()
+            .and_then(|value| serde_json::from_value(value).ok())
+            .ok_or_else(|| "the engine's `hello` reply is unreadable".to_owned())?;
+        if let Some((message, _)) = rpc::version_refusal(result.protocol_version, true) {
+            return Err(message);
+        }
+        let connection = Connection::rejoin(reader, writer);
+        let owner = TaskOwner::root(dependencies.blocking);
+        let trace_mirror = crate::run_trace::TraceMirror::default();
+        let (runs, events, context) = self.start_runs_with_trace_mirror(
+            dependencies,
+            &owner,
+            None,
+            None,
+            Some(trace_mirror.clone()),
+        );
+        let connection_owner = owner.child_for(OwnerKind::Connection);
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => {}
+            _ = rpc::serve(
+                Arc::clone(&self.dispatch),
+                connection,
+                &connection_owner,
+                runs.clone(),
+                events,
+                Access::BrowserHostOutbound(trace_mirror),
+                context,
+            ) => {}
+        }
+        connection_owner.stop().await;
+        runs.stop_all().await;
+        drop(runs);
+        owner.stop().await;
+        Ok(())
     }
 
     /// Runs as a Daemon on `dependencies`: serves every Connection
@@ -303,12 +577,16 @@ impl Engine {
             Some(RunOwner::Daemon(options.endpoint.clone())),
             options.install.take(),
         );
+        // A Daemon in a Daemon group serves its peer link again before
+        // accepting calls, so its listener and lead-confirmation state are
+        // ready at once.
+        crate::group::resume(context.clone(), self.identity().clone()).await;
         let ended = daemon::serve(
             daemon::Serving {
                 dispatch: Arc::clone(&self.dispatch),
                 runs: runs.clone(),
                 events,
-                engine: context,
+                engine: context.clone(),
                 metrics: self.metrics.clone(),
             },
             listener,
@@ -316,6 +594,8 @@ impl Engine {
             &owner,
         )
         .await;
+        context.clear_runtime_handles();
+        drop(context);
         if matches!(
             ended,
             DaemonEnd::Drained | DaemonEnd::ListenerFailed | DaemonEnd::Panicked
@@ -401,11 +681,25 @@ impl Engine {
     /// one.
     fn start_runs(
         &self,
-        mut dependencies: Dependencies,
+        dependencies: Dependencies,
         owner: &TaskOwner,
         reached_at: Option<RunOwner>,
         install: Option<InstallDatabase>,
     ) -> (Runs, Events, EngineContext) {
+        self.start_runs_with_trace_mirror(dependencies, owner, reached_at, install, None)
+    }
+
+    fn start_runs_with_trace_mirror(
+        &self,
+        mut dependencies: Dependencies,
+        owner: &TaskOwner,
+        reached_at: Option<RunOwner>,
+        install: Option<InstallDatabase>,
+        trace_mirror: Option<crate::run_trace::TraceMirror>,
+    ) -> (Runs, Events, EngineContext) {
+        self.dispatch
+            .masks
+            .bind_owner(owner.part("masks").state_owner());
         dependencies.run_state.work = self.metrics.counted_work().clone();
         dependencies.run_state.metrics = Some(self.metrics.clone());
         dependencies.politeness.work = self.metrics.counted_work().clone();
@@ -446,14 +740,54 @@ impl Engine {
             settings: settings.clone(),
         });
         let daemon = self.to_the_daemon(reached_at.as_ref(), &forwarder);
-        let mut report_parts = self.report_parts.clone();
-        report_parts.push(Arc::new(RecordingReportPart(stores.recordings().clone())));
         let (context, secrets) = self.engine_context(
             &mut dependencies,
             settings,
-            (needs_you, sandbox_probe, stores, daemon),
+            (
+                needs_you,
+                sandbox_probe,
+                stores,
+                daemon,
+                events.clone(),
+                governor.clone(),
+            ),
             owner,
         );
+        let runs = self.start_runs_registry(
+            context.clone(),
+            secrets,
+            reached_at,
+            forwarder,
+            dependencies,
+            install,
+            events.clone(),
+            governor,
+            owner,
+            trace_mirror,
+        );
+        self.wire_group_handles(&context, &runs, &events, owner);
+        (runs, events, context)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructs RunsSetup from the components assembled in start_runs"
+    )]
+    fn start_runs_registry(
+        &self,
+        context: EngineContext,
+        secrets: Secrets,
+        reached_at: Option<RunOwner>,
+        forwarder: Arc<ToOwner>,
+        dependencies: Dependencies,
+        install: Option<InstallDatabase>,
+        events: Events,
+        governor: Governor,
+        owner: &TaskOwner,
+        trace_mirror: Option<crate::run_trace::TraceMirror>,
+    ) -> Runs {
+        let mut report_parts = self.report_parts.clone();
+        report_parts.push(Arc::new(RecordingReportPart(context.recordings().clone())));
         let run_state = match &install {
             Some(install) => RunStateOptions {
                 vfs: Some(install.vfs().to_owned()),
@@ -461,7 +795,7 @@ impl Engine {
             },
             None => dependencies.run_state,
         };
-        let runs = Runs::start_registry(
+        Runs::start_registry(
             RunsSetup {
                 engine: context.clone(),
                 secrets,
@@ -475,27 +809,51 @@ impl Engine {
                 tables: self.run_tables(),
                 driving: self.driving.clone(),
                 report_parts,
+                explain_parts: self.explain_parts.clone(),
                 progress_parts: self.progress_parts.clone(),
+                limit_scope_readers: Arc::clone(&self.limit_scope_readers),
                 clean_up: self.clean_up.clone(),
                 send_window: self.send_window.clone(),
                 gates: self.gates.clone(),
                 politeness: dependencies.politeness,
                 politeness_tables: self.politeness_tables.clone(),
                 entropy: dependencies.entropy,
-                events: events.clone(),
+                events,
                 metrics: self.metrics.clone(),
                 governor,
                 controls: self.controls.clone(),
                 run_end_observers: self.run_end_observers.clone(),
                 masks: self.dispatch.masks.clone(),
+                trace_mirror,
             },
             Box::pin(write_managed(
-                context.clone(),
+                context,
                 self.identity().product_version.clone(),
             )),
             owner,
-        );
-        (runs, events, context)
+        )
+    }
+
+    fn wire_group_handles(
+        &self,
+        context: &EngineContext,
+        runs: &Runs,
+        events: &Events,
+        owner: &TaskOwner,
+    ) {
+        context.set_runs_handle(Some(Arc::new(runs.clone())));
+        context.set_local_dispatcher(Some(rpc::local_dispatcher(
+            Arc::clone(&self.dispatch),
+            runs.clone(),
+            events.clone(),
+            context.clone(),
+        )));
+        let cleanup = context.clone();
+        let token = owner.token().clone();
+        owner.spawn(async move {
+            token.cancelled().await;
+            cleanup.clear_runtime_handles();
+        });
     }
 
     fn start_needs_you(
@@ -532,7 +890,7 @@ impl Engine {
         forwarder: &Arc<ToOwner>,
     ) -> Option<Arc<dyn ToTheDaemon>> {
         let reach = match reached_at {
-            Some(RunOwner::Daemon(_)) => None,
+            Some(RunOwner::Daemon(_) | RunOwner::GroupMember(_)) => None,
             Some(RunOwner::Attached(_)) | None => self.daemon_reach.clone(),
         }?;
         Some(Arc::new(ThroughTheReach::new(reach, Arc::clone(forwarder))))
@@ -549,11 +907,13 @@ impl Engine {
         &self,
         dependencies: &mut Dependencies,
         settings: Settings,
-        (needs_you, sandbox_probe, stores, daemon): (
+        (needs_you, sandbox_probe, stores, daemon, events, governor): (
             NeedsYou,
             SandboxProbe,
             Stores,
             Option<Arc<dyn ToTheDaemon>>,
+            Events,
+            Governor,
         ),
         owner: &TaskOwner,
     ) -> (EngineContext, Secrets) {
@@ -589,6 +949,23 @@ impl Engine {
                 entropy: dependencies.entropy.stream(HANDLERS_STREAM),
                 places: places(&dependencies.home, &dependencies.environment),
                 daemon,
+                control_stores: Arc::clone(&self.control_stores),
+                events,
+                metrics: self.metrics.clone(),
+                governor,
+                sigterm_is_removal: crate::group::classify_sigterm_drain(&dependencies.environment)
+                    == crate::group::DrainMode::Removal,
+                peer_extensions: Arc::clone(&self.peer_extensions),
+                group_membership_hooks: Arc::clone(&self.group_membership_hooks),
+                notifier: self.notification_dispatcher.clone(),
+                secrets: self.driver_slot.clone(),
+                websub: Arc::clone(&self.websub),
+                plugin_index_trust_root: self.plugin_index_trust_root.clone(),
+                plugin_attestation_trust_root: self.plugin_attestation_trust_root.clone(),
+                plugin_shim: self
+                    .plugin_shim
+                    .clone()
+                    .with_environment(&dependencies.environment),
                 masks: self.dispatch.masks.clone(),
             },
         );
@@ -603,7 +980,8 @@ impl Engine {
             Arc::clone(context.owner()),
             dependencies.clock,
         )
-        .masked_by(self.dispatch.masks.clone());
+        .masked_by(self.dispatch.masks.clone())
+        .with_group_flag(context.in_group_flag());
         let secrets = self
             .secret_providers
             .iter()
@@ -611,7 +989,17 @@ impl Engine {
                 secrets.with_configured(*provider, Arc::clone(factory))
             });
         self.driver_slot.fill(&secrets);
+        if let Some(peer) = &self.initial_group_peer {
+            context.set_group_peer(Some(Arc::clone(peer)));
+        }
         (context, secrets)
+    }
+
+    async fn parent_gone(parent: Option<ParentWatch>) {
+        match parent {
+            Some(parent) => parent.gone().await,
+            None => std::future::pending().await,
+        }
     }
 
     /// Runs as an Attached engine in the per-install layout, which hands
@@ -634,12 +1022,7 @@ impl Engine {
     ) -> Result<(), TransportError> {
         let parent = matches!(network, Network::Os).then(ParentWatch::start);
         let client = network.attached_connection().await?;
-        let gone = async {
-            match parent {
-                Some(parent) => parent.gone().await,
-                None => std::future::pending().await,
-            }
-        };
+        let gone = Self::parent_gone(parent);
         tokio::select! {
             () = relay(client, daemon, &token) => {}
             () = gone => tracing::warn!("the Attached engine's parent is gone: its Runs on the Daemon stop"),
@@ -726,8 +1109,6 @@ impl Engine {
         );
         let connection_owner = owner.child_for(OwnerKind::Connection);
         let reported = private.as_ref().map(|(_, endpoint, _)| endpoint.clone());
-        // The private endpoint's Connections, which the stdio Connection
-        // does not wait for.
         let accepting = owner.part("private endpoint");
         serve_attached_ops(ops, &runs, &owner, &context);
         let stdio = rpc::serve(
@@ -739,14 +1120,8 @@ impl Engine {
             Access::Attached(reported),
             context.clone(),
         );
-        let gone = async {
-            match parent {
-                Some(parent) => parent.gone().await,
-                None => std::future::pending().await,
-            }
-        };
-        let mut private_files = None;
-        if let Some((listener, _, files)) = private {
+        let gone = Self::parent_gone(parent);
+        let private_files = private.map(|(listener, _, files)| {
             serve_private_endpoint(
                 &accepting,
                 Arc::clone(&self.dispatch),
@@ -754,13 +1129,13 @@ impl Engine {
                 Arc::from(files.token()),
                 runs.clone(),
                 events,
-                context,
+                context.clone(),
             );
-            private_files = Some(files);
-        }
+            files
+        });
         let panicked = owner.panicked();
         let ended = tokio::select! {
-            () = stdio => EngineEvent::StdioEnded,
+            _ = stdio => EngineEvent::StdioEnded,
             () = gone => {
                 tracing::warn!("the Attached engine's parent is gone: its Runs stop");
                 EngineEvent::ParentGone
@@ -772,6 +1147,8 @@ impl Engine {
             let _ = refused.logged();
         }
         accepting.stop().await;
+        context.clear_runtime_handles();
+        drop(context);
         match ended {
             EngineEvent::PartPanicked | EngineEvent::RegistryPanicked => {
                 // A panic in a part every Run shares stops the engine with
@@ -855,6 +1232,7 @@ fn part_stopped_with(owner: &TaskOwner, part: &'static str) -> Arc<TaskOwner> {
 /// the engine's snapshot of the machine's settings, read as the engine
 /// starts (ADR 0140), so no Run counts a read of its own for them.
 async fn write_managed(context: EngineContext, version: ProductVersion) {
+    sync_group_redirect_config(&context).await;
     let snapshot = context.settings().snapshot().await;
     let machine = match snapshot.layers() {
         Ok(machine) => machine,
@@ -879,6 +1257,59 @@ async fn write_managed(context: EngineContext, version: ProductVersion) {
         .await;
     if let Err(error) = written {
         tracing::warn!(%error, "the Usage ledger could not be opened to write the managed Operator policy's Limits");
+    }
+}
+
+/// If this engine is an Attached or embedded engine starting on a Group
+/// member's machine (where the per-user Usage ledger carries a *group
+/// redirect* row for that Group member), fetches the Group member's cached
+/// Operator policy, user configuration and Politeness configuration through
+/// its local redirect endpoint (ADR 0055).
+async fn sync_group_redirect_config(context: &EngineContext) {
+    let ledger = context.ledger().clone();
+    if ledger.direct_authority().is_some() || ledger.own_redirect_member().is_some() {
+        return;
+    }
+    let found = context
+        .owner()
+        .blocking(move || ledger.external_group_redirect())
+        .await;
+    let Ok(Some(row)) = found else {
+        return;
+    };
+    context.set_group_member(Some(row.member_name.clone()));
+    let client = crate::ledger::RedirectClient::new(row);
+    let fetched = context
+        .owner()
+        .blocking(move || client.fetch_config())
+        .await;
+    let Ok(config) = fetched else {
+        return;
+    };
+    for (layer, content) in [
+        (
+            goodfetch_protocol::settings::SettingsLayer::OperatorPolicy,
+            config.operator_policy,
+        ),
+        (
+            goodfetch_protocol::settings::SettingsLayer::UserConfiguration,
+            config.user_configuration,
+        ),
+    ] {
+        if let Some(text) = content {
+            let existing = context
+                .settings()
+                .read_file_text(layer)
+                .await
+                .ok()
+                .flatten();
+            if existing.as_deref() != Some(text.as_str()) {
+                let _ = context
+                    .settings()
+                    .write_cached_file(layer, Some(text))
+                    .await;
+            }
+        }
     }
 }
 
@@ -1085,7 +1516,7 @@ async fn accept_private_connections(
         owner.spawn(async move {
             tokio::select! {
                 () = its_owner.token().cancelled() => {}
-                () = rpc::serve(dispatch, connection, &its_owner, runs, events, Access::PrivateEndpoint(token), context) => {}
+                _ = rpc::serve(dispatch, connection, &its_owner, runs, events, Access::PrivateEndpoint(token), context) => {}
             }
             its_owner.stop().await;
         });

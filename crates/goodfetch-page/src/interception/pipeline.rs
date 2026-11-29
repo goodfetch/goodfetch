@@ -11,14 +11,12 @@
 //! and answers the same held request on the same page; the steps' pure
 //! judgement, the routes, the answers and the pending navigations are in
 //! their own modules.
-#![expect(
-    clippy::disallowed_types,
-    reason = "routes are armed and answers delivered as their call arrives, before any `.await`: each lock guards one table or map for one operation, never across another lock or an `.await`, so there is no lock order to test under loom (ADR 0060)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
+
+use crate::sync::Mutex;
 
 use data_encoding::BASE64;
 use futures_util::StreamExt as _;
@@ -27,7 +25,6 @@ use goodfetch_counted_work::Row;
 use goodfetch_engine::CallError;
 use goodfetch_engine::client::{ClientRequestError, Sent};
 use goodfetch_engine::egress::{self, Gate, Policy, Refused, RequestKind};
-use goodfetch_engine::http_client;
 use goodfetch_engine::mask::Masks;
 use goodfetch_engine::net_error::NetError;
 use goodfetch_engine::response_limits::Limits;
@@ -58,6 +55,8 @@ use super::lookups::Lookups;
 use super::routes::Route;
 use super::steps::{self, Blocking, Overrides, Stopped, entries};
 use super::{PageState, RunPowers, is_safe_discovery_method, lock};
+use crate::approvals::{ApprovalAction, ApprovalWait, Approvals, SourceDomains};
+use crate::browser_run::BrowserRun;
 use crate::cdp::driver::{PageDriver, cdp_response};
 use crate::cdp::{
     AuthChallenge, CdpPage, ContinueRequest, Fulfill, Header, InterceptionEvent,
@@ -151,6 +150,10 @@ pub(super) struct PageContext {
     document: Mutex<Arc<str>>,
     /// The requests the Session's proxy credentials were given for.
     authenticated: Mutex<Authenticated>,
+    /// Secret headers added by a route override, keyed by CDP `NetworkId`, so
+    /// a redirect hop to another domain drops any header whose bound domains
+    /// do not include that hop's host (ADR 0092, ticket #733).
+    secret_headers: Mutex<BTreeMap<NetworkId, SecretHeaderDomains>>,
     /// The permit the page's navigation gate gave the main frame's
     /// navigation for its latest hop, and that navigation's network ID,
     /// held until the next hop, the navigation's failure or the page's
@@ -165,10 +168,20 @@ pub(super) struct PageContext {
     /// Run's `network.resolve` mapping first, and judges its answers, since
     /// no relay is under that browser (ADR 0056; #2435).
     lookups: Option<Arc<Lookups>>,
+    /// Source domain bounds checked on top-level navigations at step 3
+    /// (ADR 0056; ticket #745).
+    source_domains: Option<(SessionId, Arc<SourceDomains>)>,
+    /// Shared Human pause approval registry for model/Recipe unlisted-domain
+    /// navigation prompts (ADR 0056; ticket #745).
+    approvals: Option<(Approvals, Arc<BrowserRun>, String)>,
     /// The Run trace's request log, where a refusal no page's event
     /// reports is recorded.
     log: Arc<RequestLog>,
 }
+
+/// `(header_name, bound_domains)` pairs tracked per `NetworkId` for redirect
+/// stripping (ADR 0092, ticket #733).
+type SecretHeaderDomains = Vec<(String, Vec<String>)>;
 
 /// A request a `fetch` sent on: its network ID, and where its paused
 /// response goes.
@@ -221,6 +234,7 @@ impl PageContext {
         refusals: Refusals,
         run: RunPowers,
     ) -> Self {
+        let owner = run.identity().owner().state_owner();
         Self {
             cdp: CdpPage::of(&driver),
             driver,
@@ -230,15 +244,18 @@ impl PageContext {
             policy,
             blocking,
             refusals,
-            responses: Mutex::new(BTreeMap::new()),
-            storing: Mutex::new(BTreeMap::new()),
-            recorded_responses: Mutex::new(BTreeMap::new()),
-            carried: Mutex::new(BTreeMap::new()),
-            document: Mutex::new(Arc::from("")),
-            authenticated: Mutex::new(Authenticated::default()),
-            permit: Mutex::new(None),
-            proxy_permit: Mutex::new(None),
+            responses: Mutex::owned(BTreeMap::new(), owner.clone()),
+            storing: Mutex::owned(BTreeMap::new(), owner.clone()),
+            recorded_responses: Mutex::owned(BTreeMap::new(), owner.clone()),
+            carried: Mutex::owned(BTreeMap::new(), owner.clone()),
+            document: Mutex::owned(Arc::from(""), owner.clone()),
+            authenticated: Mutex::owned(Authenticated::default(), owner.clone()),
+            secret_headers: Mutex::owned(BTreeMap::new(), owner.clone()),
+            permit: Mutex::owned(None, owner.clone()),
+            proxy_permit: Mutex::owned(None, owner),
             lookups: None,
+            source_domains: None,
+            approvals: None,
             log: Arc::new(RequestLog::new(&run.lists.trace)),
             run,
         }
@@ -248,8 +265,9 @@ impl PageContext {
     /// named `url` when it attached it: the source the Filter lists judge
     /// its requests without a `Referer` by.
     pub(super) fn with_document(self, url: &str) -> Self {
+        let owner = self.run.identity().owner().state_owner();
         Self {
-            document: Mutex::new(Arc::from(url)),
+            document: Mutex::owned(Arc::from(url), owner),
             ..self
         }
     }
@@ -258,6 +276,21 @@ impl PageContext {
     /// engine resolves through `lookups`, when it is one.
     pub(super) fn with_lookups(self, lookups: Option<Arc<Lookups>>) -> Self {
         Self { lookups, ..self }
+    }
+
+    /// The same, checking top-level navigations against `source_domains` at
+    /// step 3 (ADR 0056; ticket #745).
+    pub(super) fn with_source_domains(
+        self,
+        session_id: SessionId,
+        source_domains: Option<Arc<SourceDomains>>,
+        approvals: Option<(Approvals, Arc<BrowserRun>, String)>,
+    ) -> Self {
+        Self {
+            source_domains: source_domains.map(|bounds| (session_id, bounds)),
+            approvals,
+            ..self
+        }
     }
 }
 
@@ -486,15 +519,29 @@ impl PageContext {
             required.loads_document() && required.frame() == self.driver.main_frame().as_str();
         let challenged = authentication::answer(&self.driver, &required, || {
             lock(&self.authenticated).seen(required.id())
-        });
-        if navigation && let Some(refused) = challenged.refused {
-            self.state.leave(refused);
+        })
+        .await;
+        let cancel_navigation = navigation
+            && matches!(challenged.response, crate::cdp::AuthAnswer::Cancel)
+            && challenged.refused.is_some();
+        if let Some(refused) = challenged.refused {
+            record_outcome(self.run.identity(), refused.code());
+            if navigation {
+                self.state.leave(refused);
+            }
         }
         let credentials_given = challenged.credentials_given;
         let answered = self
             .cdp
             .continue_with_auth(required.id(), challenged.response)
             .await;
+        if cancel_navigation {
+            // Under `chrome-headless-shell`, `CancelAuth` alone leaves a
+            // pending navigation hanging until its deadline (issue 3296);
+            // `Page.stopLoading` aborts it at once so `page.goto` surfaces the
+            // refused error immediately.
+            let _ = self.cdp.stop_loading().await;
+        }
         match answered {
             Err(failure) => {
                 tracing::debug!(%failure, "the request that asked for credentials was gone");
@@ -547,6 +594,12 @@ impl PageContext {
         }
         let gated = self.driver.value().gate().is_some();
         if self.main_document(paused) {
+            if let Some((_, bounds)) = &self.source_domains
+                && bounds.requires_human_approval()
+                && bounds.check_url(url).is_err()
+            {
+                return true;
+            }
             gated || self.driver.proxy().is_some()
         } else {
             gated && matches!(self.sender, Sender::ServiceWorker { .. })
@@ -925,19 +978,23 @@ impl PageContext {
     /// failed carrying the refusal, and the navigation waiting on it raises
     /// it, or else the Run trace records it; for a `fetch`, `closed` when
     /// the request went before it was sent on.
-    async fn send_on(&self, held: &Held, fetch: bool) -> Result<(), CallError> {
-        let id = held.paused.id();
-        // Borrowed from the request where it can be, so no request
-        // allocates its source.
-        let document;
-        let source: &str = if held.navigation {
+    fn source_url<'a>(&self, held: &'a Held, document: &'a mut Option<Arc<str>>) -> &'a str {
+        if held.navigation {
             held.url()
         } else if let Some(referer) = held.paused.headers().get("referer") {
             referer
         } else {
-            document = Arc::clone(&*lock(&self.document));
-            &document
-        };
+            document.insert(Arc::clone(&*lock(&self.document)))
+        }
+    }
+
+    async fn send_on(&self, held: &Held, fetch: bool) -> Result<(), CallError> {
+        if !held.navigation && self.state.blocked_by_hook(held.url()) {
+            return Err(self.blocked(held).await);
+        }
+        let id = held.paused.id();
+        let mut document = None;
+        let source = self.source_url(held, &mut document);
         let paused = steps::Paused {
             id,
             url: held.url(),
@@ -963,17 +1020,10 @@ impl PageContext {
         let stepped = self
             .step_request(held, &paused, blocking, fetch, replaying)
             .await;
-        // Step 7's guard of the Session's cookies: none goes to a host the
-        // egress relay terminates for a certificate exception (ADR 0042).
-        // The browser adds them itself as the request leaves, so a request
-        // that would carry one is failed instead.
-        if !replaying
-            && matches!(stepped, Ok(steps::Sent::Continue(_)))
-            && let Some(withheld) = self.withhold_cookies(held).await
-        {
-            return Err(withheld);
+        if matches!(stepped, Ok(steps::Sent::Continue(_))) {
+            self.guard_continue(held, replaying).await?;
         }
-        let (command, gated) = match stepped {
+        let (mut command, gated) = match stepped {
             Ok(steps::Sent::Continue(mut command)) => {
                 // Step 5: the Response cache and a replaying Run's Response
                 // recording, before the gate and the proxy, since a response
@@ -1026,7 +1076,176 @@ impl PageContext {
                 return Err(refused.error());
             }
         };
+        // Step 7: route-override Secret placeholders and cross-domain
+        // redirect stripping (ADR 0092, ticket #733).
+        self.step_seven_secrets(held, &mut command).await?;
         self.sent_on(held, command, fetch, gated.as_deref()).await
+    }
+
+    /// Runs post-egress guards on a request cleared to continue: step 3's
+    /// source-domain bounds on top-level navigations (ADR 0056; ticket #745)
+    /// and, unless the request is answered from a Response recording, step
+    /// 7's cookie guard for certificate-exception hosts (ADR 0042).
+    async fn guard_continue(&self, held: &Held, replaying: bool) -> Result<(), CallError> {
+        if held.navigation {
+            self.step_three_source_domains(held).await?;
+        }
+        // Step 7's guard of the Session's cookies: none goes to a host the
+        // egress relay terminates for a certificate exception (ADR 0042).
+        // The browser adds them itself as the request leaves, so a request
+        // that would carry one is failed instead.
+        if !replaying && let Some(withheld) = self.withhold_cookies(held).await {
+            return Err(withheld);
+        }
+        Ok(())
+    }
+
+    /// Runs [`Self::check_source_domains`] and fails `held` if it refuses.
+    async fn step_three_source_domains(&self, held: &Held) -> Result<(), CallError> {
+        let Err(refused) = self.check_source_domains(held).await else {
+            return Ok(());
+        };
+        self.state.leave(refused.clone());
+        record_outcome(self.run.identity(), refused.code());
+        self.fail(held.paused.id(), AbortReason::BlockedByClient)
+            .await;
+        Err(refused)
+    }
+
+    /// Checks top-level navigation `held` against the Session source's bound
+    /// registrable domains (ADR 0056; ticket #745): fails immediately with
+    /// `domain_not_allowed` for the person's own code, or waits in a Human
+    /// pause for a Client acting for a model or a Recipe run.
+    async fn check_source_domains(&self, held: &Held) -> Result<(), CallError> {
+        let Some((session_id, bounds)) = &self.source_domains else {
+            return Ok(());
+        };
+        let Err(unlisted_domain) = bounds.check_url(held.url()) else {
+            return Ok(());
+        };
+        if !bounds.requires_human_approval() {
+            return Err(bounds.refused_error(&unlisted_domain, Some(held.url())));
+        }
+        let Some((approvals, browser_run, actor)) = &self.approvals else {
+            return Err(bounds.refused_error(&unlisted_domain, Some(held.url())));
+        };
+        let page_id = match &self.sender {
+            Sender::Page(id) | Sender::Frame(id) => id.borrow().clone(),
+            Sender::ServiceWorker { .. } | Sender::SharedWorker => PageId(String::new()),
+        };
+        approvals
+            .wait_for_approval(ApprovalWait {
+                action: ApprovalAction::NavigateUnlistedDomain {
+                    session_id: session_id.clone(),
+                    page_id,
+                    source_kind: bounds.source_kind(),
+                    domain: unlisted_domain.clone(),
+                    url: held.url().to_owned(),
+                    allowed: bounds.allowed_list(),
+                },
+                actor: actor.clone(),
+                run: Some(browser_run),
+                engine: &browser_run.engine,
+                cancellation: self.run.identity().owner().child_token(),
+            })
+            .await?;
+        bounds.allow_domain(&unlisted_domain);
+        Ok(())
+    }
+
+    /// Runs [`Self::apply_secret_headers`] and fails `held` if it refuses.
+    async fn step_seven_secrets(
+        &self,
+        held: &Held,
+        command: &mut ContinueRequest,
+    ) -> Result<(), CallError> {
+        let Err(refused) = self.apply_secret_headers(held, command).await else {
+            return Ok(());
+        };
+        if held.navigation {
+            self.state.leave(refused.clone());
+        }
+        record_outcome(self.run.identity(), refused.code());
+        self.fail(held.paused.id(), AbortReason::BlockedByClient)
+            .await;
+        Err(refused)
+    }
+
+    /// Step 7 for route-override `secret_headers` (ADR 0092, ticket #733):
+    /// resolves placeholders onto `command` only when the browser is trusted
+    /// and the hop's host is on the placeholder's bound domains, and strips
+    /// any previously added secret header on a redirect hop to another domain.
+    async fn apply_secret_headers(
+        &self,
+        held: &Held,
+        command: &mut ContinueRequest,
+    ) -> Result<(), CallError> {
+        // First, if an earlier hop of this network request received secret
+        // headers, drop any whose bound domains do not include this hop's host.
+        if let Some(net_id) = held.paused.network_id() {
+            let carried = lock(&self.secret_headers).get(net_id).cloned();
+            if let Some(carried) = carried {
+                let host = crate::placeholders::host_of(held.url());
+                let drop_names: Vec<&str> = carried
+                    .iter()
+                    .filter(|(_, domains)| !goodfetch_engine::secrets::allowed(&host, domains))
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                if !drop_names.is_empty() {
+                    let mut entries = command.headers.take().unwrap_or_else(|| {
+                        held.paused
+                            .headers()
+                            .iter()
+                            .map(|(name, value)| Header {
+                                name: name.to_owned(),
+                                value: value.to_owned(),
+                            })
+                            .collect()
+                    });
+                    entries.retain(|entry| {
+                        !drop_names
+                            .iter()
+                            .any(|name| name.eq_ignore_ascii_case(&entry.name))
+                    });
+                    command.headers = Some(entries);
+                }
+            }
+        }
+        let Some(secret_headers) = held
+            .overrides
+            .secret_headers
+            .as_ref()
+            .filter(|map| !map.is_empty())
+        else {
+            return Ok(());
+        };
+        let settings = self.run.identity().settings().map(|settings| {
+            settings
+                .resolved()
+                .beneath(&self.state.own_settings)
+                .expect("invariant: the Session's own settings opened beneath its Run's")
+        });
+        let Some(placeholders) = crate::placeholders::Placeholders::bind_headers(
+            (self.run.identity(), &self.run.secrets),
+            settings.as_ref(),
+            held.overrides.headers.as_ref(),
+            secret_headers,
+        )?
+        else {
+            return Ok(());
+        };
+        placeholders.admit_driver(&self.driver, held.url(), false)?;
+        placeholders
+            .fill(held.url(), false, held.paused.headers(), command)
+            .await?;
+        if let Some(net_id) = held.paused.network_id() {
+            let mut map = lock(&self.secret_headers);
+            if map.len() >= 64 {
+                map.pop_first();
+            }
+            map.insert(net_id.clone(), placeholders.header_domains());
+        }
+        Ok(())
     }
 
     /// Checks a main-frame navigation's Secret placeholder headers against
@@ -1112,11 +1331,11 @@ impl PageContext {
         fetch: bool,
         replaying: bool,
     ) -> Result<steps::Sent, Stopped> {
-        let signing = self.state.engine_requests.signing.as_deref();
+        let additions = self.state.engine_requests.additions();
         if replaying {
-            return steps::send_on_replaying(paused, &self.policy, blocking, signing, fetch);
+            return steps::send_on_replaying(paused, &self.policy, blocking, additions, fetch);
         }
-        match steps::send_on(paused, &self.policy, blocking, signing, fetch) {
+        match steps::send_on(paused, &self.policy, blocking, additions, fetch) {
             Ok(steps::Sent::Continue(command)) => {
                 match self.judged_addresses(held.url(), paused.egress).await {
                     Ok(()) => Ok(steps::Sent::Continue(command)),
@@ -1146,6 +1365,9 @@ impl PageContext {
     ) -> Result<(), CallError> {
         if held.navigation {
             *lock(&self.document) = Arc::from(held.url());
+            self.state
+                .prepare_page_scriptlets(&self.cdp, held.url())
+                .await;
         }
         if let Err(failure) = self.cdp.continue_request(command).await {
             tracing::debug!(?failure, "a paused request went before it was sent on");
@@ -1254,7 +1476,7 @@ impl PageContext {
         let Some(port) = judged.port().filter(|_| !judged.host().is_empty()) else {
             return Ok(());
         };
-        match http_client::lookup(judged.lookup_name(), port, lookups.resolve()).await {
+        match lookups.lookup(judged.lookup_name(), port).await {
             Ok(addresses) => judged.addresses(&addresses),
             Err(failure) => {
                 let location = lookups.location().await;

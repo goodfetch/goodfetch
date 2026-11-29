@@ -35,6 +35,7 @@ from goodfetch_collie_client.generated.operations import (
 )
 from goodfetch_collie_client.generated.settings import DEPRECATED_SETTINGS
 from goodfetch_collie_client.handle import NotGiven, not_given
+from goodfetch_collie_client.identities import AsyncIdentities, Identities
 from goodfetch_collie_client.listeners import MAX_LISTENER_QUEUE
 from goodfetch_collie_client.markers import warn_deprecated_settings, warn_entry
 from goodfetch_collie_client.portal import LoopStopped, PrivateLoop
@@ -49,6 +50,7 @@ from goodfetch_collie_client.run_view import RunView
 from goodfetch_collie_client.schedules import AsyncSchedules, Schedules
 
 from goodfetch_foxhound.crawl_run import CrawlRuns
+from goodfetch_foxhound.crawl_run_view import AsyncCrawlRunView, CrawlRunView
 from goodfetch_foxhound.generated.connection import (
     FOXHOUND_ENGINE_PATH_VARIABLE,
     FOXHOUND_EXECUTABLE,
@@ -89,7 +91,11 @@ if TYPE_CHECKING:
 
     from goodfetch_foxhound.crawl import AsyncCrawl, Crawl
     from goodfetch_foxhound.crawl_run import AsyncCrawlRun, CodeFreeCrawl, CrawlRun
-    from goodfetch_foxhound.generated.models import RequestSeed, SitemapSeed
+    from goodfetch_foxhound.generated.models import (
+        RequestSeed,
+        SitemapSeed,
+        SyndicationSeed,
+    )
     from goodfetch_foxhound.generated.settings import CrawlSettings, FoxhoundSettings
     from goodfetch_foxhound.handlers import (
         AsyncFetchBackendHandler,
@@ -153,6 +159,7 @@ class AsyncFoxhound(AsyncConnection):
         self._fetch_backends = dict(fetch_backends or {})
         self._sinks = dict(sinks or {})
         self._schedules = AsyncSchedules(connection)
+        self._identities = AsyncIdentities(connection)
 
     @property
     def schedules(self) -> AsyncSchedules:
@@ -161,6 +168,14 @@ class AsyncFoxhound(AsyncConnection):
         Spec 589. Reached without a round trip.
         """
         return self._schedules
+
+    @property
+    def identities(self) -> AsyncIdentities:
+        """The Saved identities of the engine's major: list, import, delete and export.
+
+        ADRs 0035 and 0056. Reached without a round trip.
+        """
+        return self._identities
 
     @staticmethod
     def connect(
@@ -344,8 +359,9 @@ class AsyncFoxhound(AsyncConnection):
         self,
         crawl: AsyncCrawl,
         *,
-        seeds: Iterable[RequestSeed | SitemapSeed],
+        seeds: Iterable[RequestSeed | SitemapSeed | SyndicationSeed],
         run_id: str | None = None,
+        checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
         settings: CrawlSettings | None = None,
@@ -356,8 +372,9 @@ class AsyncFoxhound(AsyncConnection):
         self,
         crawl: CodeFreeCrawl,
         *,
-        seeds: Iterable[RequestSeed | SitemapSeed],
+        seeds: Iterable[RequestSeed | SitemapSeed | SyndicationSeed],
         run_id: str | None = None,
+        checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
         settings: CrawlSettings | None = None,
@@ -367,8 +384,9 @@ class AsyncFoxhound(AsyncConnection):
         self,
         crawl: AsyncCrawl | CodeFreeCrawl,
         *,
-        seeds: Iterable[RequestSeed | SitemapSeed],
+        seeds: Iterable[RequestSeed | SitemapSeed | SyndicationSeed],
         run_id: str | None = None,
+        checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
         settings: CrawlSettings | None = None,
@@ -404,6 +422,9 @@ class AsyncFoxhound(AsyncConnection):
                 resumes the Run if it was interrupted, or returns it as it
                 ended (`started_as` says which); the engine generates one
                 when it is left out (ADR 0102).
+            checkpoint: A Checkpoint path on the engine's machine to resume
+                from while declaring this crawl's Hooks in code again
+                (ADRs 0002 and 0104). Requires `run_id`.
             tags: Opaque Run tags (at most 16, each at most 64 characters).
             limits: The Run's own Limits (ADR 0080).
             settings: The Run's own settings, Collie's and Foxhound's.
@@ -442,6 +463,7 @@ class AsyncFoxhound(AsyncConnection):
             crawl,
             seeds=seeds,
             run_id=run_id,
+            checkpoint=checkpoint,
             tags=tags,
             limits=limits,
             settings=settings,
@@ -452,6 +474,18 @@ class AsyncFoxhound(AsyncConnection):
     async def open_run(self, run_id: str) -> AsyncRunView:
         """Opens a view of a Run by its ID, as `AsyncCollie.open_run`."""
         return await self._connection.open_run(run_id)
+
+    async def open_crawl_run(self, run_id: str) -> AsyncCrawlRunView:
+        """Opens a read-only view of a crawl Run by its ID, with no round trip.
+
+        Takes no writer lock and never resumes the Run; closing it frees only
+        the view (ADRs 0102 and 0103).
+
+        Raises:
+            ClosedError: The Connection is closed.
+        """
+        self._connection.ensure_open("open_crawl_run")
+        return AsyncCrawlRunView(self._connection, run_id)
 
     async def call(
         self,
@@ -557,6 +591,7 @@ class Foxhound(Connection):
         self._fetch_backends = dict(fetch_backends or {})
         self._sinks = dict(sinks or {})
         self._schedules = Schedules(loop, connection)
+        self._identities = Identities(loop, connection)
         self._close_lock = threading.Lock()
         self._closed = False
         self._close_failure: Exception | None = None
@@ -568,6 +603,14 @@ class Foxhound(Connection):
         Reached without a round trip.
         """
         return self._schedules
+
+    @property
+    def identities(self) -> Identities:
+        """The Saved identities of the engine's major.
+
+        As `AsyncFoxhound.identities` are. Reached without a round trip.
+        """
+        return self._identities
 
     @staticmethod
     def connect(
@@ -756,8 +799,9 @@ class Foxhound(Connection):
         self,
         crawl: Crawl,
         *,
-        seeds: Iterable[RequestSeed | SitemapSeed],
+        seeds: Iterable[RequestSeed | SitemapSeed | SyndicationSeed],
         run_id: str | None = None,
+        checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
         settings: CrawlSettings | None = None,
@@ -768,8 +812,9 @@ class Foxhound(Connection):
         self,
         crawl: CodeFreeCrawl,
         *,
-        seeds: Iterable[RequestSeed | SitemapSeed],
+        seeds: Iterable[RequestSeed | SitemapSeed | SyndicationSeed],
         run_id: str | None = None,
+        checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
         settings: CrawlSettings | None = None,
@@ -779,8 +824,9 @@ class Foxhound(Connection):
         self,
         crawl: Crawl | CodeFreeCrawl,
         *,
-        seeds: Iterable[RequestSeed | SitemapSeed],
+        seeds: Iterable[RequestSeed | SitemapSeed | SyndicationSeed],
         run_id: str | None = None,
+        checkpoint: str | os.PathLike[str] | None = None,
         tags: Iterable[str] | None = None,
         limits: Limits | None = None,
         settings: CrawlSettings | None = None,
@@ -816,6 +862,9 @@ class Foxhound(Connection):
                 resumes the Run if it was interrupted, or returns it as it
                 ended (`started_as` says which); the engine generates one
                 when it is left out (ADR 0102).
+            checkpoint: A Checkpoint path on the engine's machine to resume
+                from while declaring this crawl's Hooks in code again
+                (ADRs 0002 and 0104). Requires `run_id`.
             tags: Opaque Run tags (at most 16, each at most 64 characters).
             limits: The Run's own Limits (ADR 0080).
             settings: The Run's own settings, Collie's and Foxhound's.
@@ -842,6 +891,7 @@ class Foxhound(Connection):
             crawl,
             seeds=list(seeds),
             run_id=run_id,
+            checkpoint=checkpoint,
             tags=None if tags is None else list(tags),
             limits=limits,
             settings=settings,
@@ -861,6 +911,23 @@ class Foxhound(Connection):
         except LoopStopped:
             raise closed_error("open_run") from None
         return RunView(self._loop, view)
+
+    def open_crawl_run(self, run_id: str) -> CrawlRunView:
+        """Opens a read-only view of a crawl Run by its ID, with no round trip.
+
+        Takes no writer lock and never resumes the Run; closing it frees only
+        the view (ADRs 0102 and 0103).
+        """
+
+        async def opening() -> AsyncCrawlRunView:
+            self._connection.ensure_open("open_crawl_run")
+            return AsyncCrawlRunView(self._connection, run_id)
+
+        try:
+            view = self._loop.call(opening)
+        except LoopStopped:
+            raise closed_error("open_crawl_run") from None
+        return CrawlRunView(self._loop, view)
 
     def call(
         self,

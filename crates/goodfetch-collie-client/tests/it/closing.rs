@@ -20,7 +20,7 @@ use goodfetch_protocol::connection::{
     CallCancelledDetails, CancelledBy, ClosedValue, DaemonEndpoint, HelloParams,
 };
 use goodfetch_protocol::log::LogLevel;
-use goodfetch_protocol::run::{RunId, Tags};
+use goodfetch_protocol::run::{Completeness, Lifecycle, RunId, Tags};
 use goodfetch_test_support::{TestEnv, case_logs, logged};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt as _;
@@ -236,6 +236,74 @@ fn a_close_stops_a_running_run_once_and_frees_an_ended_runs_value_without_a_call
     assert!(
         matches!(&after_close, Err(error) if error.code() == ErrorCode::CLOSED),
         "{after_close:?}"
+    );
+    assert_played_whole(&process);
+}
+
+/// The `close-leaves-a-detached-run-running` client conformance case,
+/// played by the Scripted engine's Daemon: closing a detached Run's value
+/// sends no `run.abort` and leaves the Run `running`, as a view opened by
+/// its Run ID confirms, and `run.stop()` stops it with a Checkpoint.
+/// Covers: story:11-18
+#[test]
+fn closing_a_detached_runs_value_leaves_it_running_and_stop_stops_it() {
+    let mut case = ClientCaseRun::start(
+        case_logs().as_deref(),
+        "close-leaves-a-detached-run-running",
+        RustMode::Daemon,
+    )
+    .unwrap();
+    let env = TestEnv::new();
+    let (process, endpoint) =
+        scripted_daemon(&env, "sdk-python/run/detached-closed-then-stopped.json");
+    let nightly = RunId::parse("nightly-prices").unwrap();
+    let weekly_id = RunId::parse("weekly-prices").unwrap();
+    let runtime = goodfetch_test_support::real_time_runtime();
+    let (after_close, progress, stopped) = runtime.block_on(async {
+        let connection = connect(endpoint).await;
+        let run = connection
+            .start_recipe("shop-prices")
+            .run_id(&nightly)
+            .detached()
+            .await
+            .unwrap();
+
+        run.close().await.unwrap();
+        let after_close = run.finish().await;
+        let view = connection.open_run(&nightly).unwrap();
+        let mut following = view.progress();
+        let progress = following.next().await.unwrap().unwrap();
+        drop(following);
+        view.close();
+        let weekly = connection
+            .start_recipe("shop-prices")
+            .run_id(&weekly_id)
+            .detached()
+            .await
+            .unwrap();
+        let stopped = weekly.stop().await.unwrap();
+        weekly.close().await.unwrap();
+        connection.close().await.unwrap();
+        (after_close, progress, stopped)
+    });
+
+    case.check(
+        "closing the detached Run's value sends no abort and closes the handle",
+        || {
+            assert!(
+                matches!(&after_close, Err(error) if error.code() == ErrorCode::CLOSED),
+                "{after_close:?}"
+            );
+        },
+    );
+    case.check(
+        "the detached Run stays running until run.stop() stops it",
+        || {
+            assert_eq!(progress.lifecycle, Lifecycle::Running);
+            assert_eq!(stopped.run_id, weekly_id);
+            assert_eq!(stopped.lifecycle, Lifecycle::Stopped);
+            assert_eq!(stopped.completeness, Completeness::Incomplete);
+        },
     );
     assert_played_whole(&process);
 }

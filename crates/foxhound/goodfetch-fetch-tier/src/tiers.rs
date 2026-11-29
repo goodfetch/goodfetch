@@ -24,15 +24,13 @@
 //! Size: the crate's one composition value and the pages it serves, each
 //! method a step of one served page's life, from its fetch on the tier
 //! its Session takes to its close.
-#![expect(
-    clippy::disallowed_types,
-    reason = "the served pages' table is read and written in one step, before any `.await` and never under another lock, so there is no lock order to test under loom (ADR 0060)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+use crate::sync::{Mutex, MutexGuard};
 
 use bytes::Bytes;
 use bytestring::ByteString;
@@ -77,8 +75,8 @@ use goodfetch_protocol::foxhound::crawl::{
     CRAWL_CONTENT_TYPES, CRAWL_HANDLE_STATUSES, CRAWL_START, CrawlRequest,
 };
 use goodfetch_protocol::foxhound::fetch::{
-    FETCH_ENCODING, FETCH_HEDGE_ENABLED, FETCH_LIGHT_BROWSER, FETCH_REDIRECT_MAX, FETCH_TIER,
-    FETCH_TIER_RACE, FetchTier, REDIRECT_MAX_LIMIT,
+    FETCH_BACKEND, FETCH_ENCODING, FETCH_HEDGE_ENABLED, FETCH_LIGHT_BROWSER, FETCH_REDIRECT_MAX,
+    FETCH_TIER, FETCH_TIER_RACE, FetchTier, REDIRECT_MAX_LIMIT,
 };
 use goodfetch_protocol::foxhound::frontier::{CRAWL_REQUEST_LINKS, HttpBody};
 use goodfetch_protocol::foxhound::outcomes::SkipReason;
@@ -106,6 +104,7 @@ use goodfetch_protocol::settings::{
 use goodfetch_protocol::tls::{TLS_ACCEPT_INVALID_CERTS, TLS_CLIENT_CERTIFICATES};
 use url::Url;
 
+use crate::backend::{self, FetchBackendTransport};
 use crate::cached;
 use crate::canonical::canonical;
 use crate::chain::{
@@ -134,6 +133,7 @@ use crate::use_signals::UseSignals;
 pub(crate) mod calls;
 mod reading;
 mod sitemap;
+pub use sitemap::{SourceHeaders, SyndicationFetched, WebSubSubscribeError};
 #[cfg(test)]
 mod tests;
 
@@ -182,7 +182,9 @@ pub struct HandedOver {
 
 impl Drop for HandedOver {
     fn drop(&mut self) {
-        let mut handed = lock(&self.served.handed);
+        let Some(mut handed) = self.served.handed.lock_on_drop() else {
+            return;
+        };
         if let Some(attempts) = handed.by_run.get_mut(&self.run) {
             attempts.retain(|(number, _)| *number != self.number);
             if attempts.is_empty() {
@@ -376,6 +378,13 @@ pub struct PageFacts {
     /// guess could read is escalated as it is served (ADR 0119), and a
     /// handler's call while it runs.
     pub escalated: Option<&'static str>,
+    /// The Page signature computed during the single untouched Page analysis,
+    /// when requested by `frontier.learning` or a Continuous crawl (ADR 0138,
+    /// ADR 0139, ADR 0140).
+    pub signature: Option<[u8; 32]>,
+    /// RSS and Atom feed URLs discovered via `<link rel="alternate">` during
+    /// the untouched Page analysis (`crawl.syndication.discover`, ADR 0139).
+    pub discovered_feeds: Vec<Url>,
 }
 
 /// A document a fetch answered, read as a served page holds it: its text,
@@ -643,7 +652,7 @@ impl Decoded {
             Untouched::Streamed(streamed) => (
                 UntouchedReaders::streamed_use_signals(signals, &fetched.url),
                 if own {
-                    readers.read_streamed(streamed, &url)
+                    readers.read_streamed(streamed, &url, &base_url)
                 } else {
                     untouched::Read::default()
                 },
@@ -950,11 +959,10 @@ fn light_unavailable(settings: &Resolved, layer: SettingsLayer, label: Option<&s
     )
 }
 
-/// Locks `mutex`, whose holders never panic while they hold it.
+/// Locks `mutex`, panicking and ending its owner if an earlier panic
+/// interrupted its state (ADR 0148).
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex.lock()
 }
 
 impl FetchTiers {
@@ -1025,6 +1033,26 @@ impl FetchTiers {
         refuse_light_beside_a_proxy(settings)?;
         if let Some(effective) = settings.effective(&FETCH_ENCODING) {
             crate::choice::encoding("the Run", &effective.value)?;
+        }
+        if let Some(effective) = settings.effective(&FETCH_BACKEND)
+            && let Some(name) = effective.value.as_str()
+            && let Err(reason) = backend::validate_name(name)
+        {
+            return Err(CallError::new(
+                &SETTING_INVALID,
+                format!(
+                    "`fetch.backend` is {:?} in {}, which {reason}.",
+                    name,
+                    effective.layer.as_str()
+                ),
+                &SettingInvalidDetails {
+                    key: FETCH_BACKEND.name.to_owned(),
+                    layer: Some(effective.layer),
+                    reason: format!("{name:?} {reason}"),
+                    limit: None,
+                    fix: None,
+                },
+            ));
         }
         if let Some(effective) = settings.effective(&CRAWL_CONTENT_TYPES) {
             ContentTypes::of(&effective.value).map_err(|reason| {
@@ -1165,7 +1193,7 @@ impl FetchTiers {
             .map_err(|error| error.to_string())?
             .presenting(presents.clone());
         let addresses = reqwest.address_check();
-        let (transport, proxies): (Arc<dyn Transport>, _) = match &self.served.transport {
+        let (site_transport, proxies): (Arc<dyn Transport>, _) = match &self.served.transport {
             Some(transport) => (Arc::clone(transport), None),
             None if proxied(settings).is_some() => {
                 let proxies = SessionProxies::new(
@@ -1178,6 +1206,18 @@ impl FetchTiers {
                 (proxies.of_run(), Some(Arc::new(proxies)))
             }
             None => (Arc::new(reqwest), None),
+        };
+        let bounds = FetchBounds::of(settings);
+        let backend = self.configured_backend(
+            run,
+            settings,
+            &addresses,
+            &bounds,
+            Arc::clone(&site_transport),
+        );
+        let uncached: Arc<dyn Transport> = match &backend {
+            Some(backend) => Arc::clone(backend) as Arc<dyn Transport>,
+            None => Arc::clone(&site_transport),
         };
         let caching = Caching::of(
             engine
@@ -1194,21 +1234,56 @@ impl FetchTiers {
                 _ => caching,
             }
         });
+        let state_owner = run.identity.owner().state_owner();
         Ok(HttpTier {
             addresses,
-            transport: answering(caching.as_ref(), &transport),
-            uncached: transport,
+            transport: answering(caching.as_ref(), &uncached),
+            uncached,
+            site_transport,
+            backend,
             caching,
             jar: None,
             proxies,
             session_proxy: None,
             egress,
-            bounds: FetchBounds::of(settings),
-            redundant: Arc::new(Redundant::of(settings)),
+            bounds,
+            redundant: Arc::new(Redundant::owned(settings, state_owner.clone())),
             following: Following::of(settings),
-            sessions: Arc::new(SessionTransports::new(config, presents)),
+            sessions: Arc::new(SessionTransports::owned(config, presents, state_owner)),
             jars: Arc::default(),
         })
+    }
+
+    /// Builds the Run's configured Fetch backend transport when `fetch.backend`
+    /// is set and no test seam overrides the transport (spec #597).
+    fn configured_backend(
+        &self,
+        run: &Arc<BrowserRun>,
+        settings: &Resolved,
+        addresses: &AddressCheck,
+        bounds: &FetchBounds,
+        fallback: Arc<dyn Transport>,
+    ) -> Option<Arc<FetchBackendTransport>> {
+        if self.served.transport.is_some() {
+            return None;
+        }
+        let name = settings.value(&FETCH_BACKEND).as_str()?;
+        if name.is_empty() {
+            return None;
+        }
+        let timeout = if bounds.first_byte.duration() < bounds.navigation.duration() {
+            bounds.first_byte.clone()
+        } else {
+            bounds.navigation.clone()
+        };
+        Some(Arc::new(FetchBackendTransport::new(
+            name.to_owned(),
+            Arc::clone(run),
+            settings.clone(),
+            addresses.clone(),
+            timeout,
+            fallback,
+        )))
     }
 
     /// The HTTP tier of an attempt of `run` in a Session that may move to
@@ -1243,6 +1318,7 @@ impl FetchTiers {
         HttpTier {
             uncached: Arc::clone(&transport),
             transport,
+            backend: None,
             caching: None,
             ..http.clone()
         }
@@ -1284,13 +1360,13 @@ impl FetchTiers {
         choice: &TierChoice,
         hand_over: &Arc<HandOver>,
     ) -> Result<PageId, Unfollowed> {
-        let hop = first_hop(request)?;
+        let (hop, following) = prepare_serve_hop(tier, request, hand_over)?;
         let gate = ChainGate {
             hand_over: Arc::clone(hand_over),
         };
         let accepts = Accepts {
             types: hand_over.content_types.clone(),
-            handled: tier.following.handled.clone(),
+            handled: following.handled.clone(),
         };
         let identity = &run.identity;
         let clock = identity.clock();
@@ -1309,9 +1385,16 @@ impl FetchTiers {
             encoding: hand_over.encoding,
             readers: Some(&hand_over.untouched),
         };
+        let tier_bound;
+        let tier = if tier.backend.is_some() {
+            tier_bound = tier.with_lease(Arc::clone(&hand_over.lease));
+            &tier_bound
+        } else {
+            tier
+        };
         let (serve_transport, deferred_cache) = tier.deferred_transport();
         let secret_hop = bind_secret_hop(run, hand_over, tier, &serve_transport)?;
-        let fetched = follow_reading(hop, &tier.following, &gate, on, |mut hop| {
+        let fetched = follow_reading(hop, &following, &gate, on, |mut hop| {
             let lead = std::mem::replace(&mut first, false);
             let clock = &clock;
             let serve_transport = Arc::clone(&serve_transport);
@@ -1360,17 +1443,12 @@ impl FetchTiers {
         // place among the requests in flight (ADR 0138).
         hand_over.fetch_admission.give_back();
         let followed = fetched?;
-        if let Some(refused) = &followed.fetched.unaccepted {
-            return Err(Unfollowed {
-                stop: Stop::Skipped(Skip {
-                    reason: SkipReason::ContentType,
-                    message: format!(
-                        "`{}` answered `{refused}`, which its Label's `crawl.content_types` does not list: its body was not read.",
-                        followed.fetched.url
-                    ),
-                }),
-                redirects: followed.redirects.into(),
-            });
+        if let Some(refused) = followed.fetched.unaccepted {
+            return Err(unaccepted_content_type(
+                &followed.fetched.url,
+                &refused,
+                followed.redirects,
+            ));
         }
         self.open_served(
             tier,
@@ -1650,8 +1728,9 @@ impl FetchTiers {
             redirects: Vec::new(),
         };
         let ahead = self.read_ahead(run, hand_over).await;
+        let light_tier = tier.without_backend();
         self.open_served(
-            tier,
+            &light_tier,
             run,
             choice,
             followed,
@@ -1682,6 +1761,8 @@ impl FetchTiers {
             forwarded: page.forwarded,
             use_signals: pages.use_signals.get(page_id).cloned().unwrap_or_default(),
             escalated: page.escalated,
+            signature: page.untouched.signed().map(|(signature, _)| signature),
+            discovered_feeds: page.untouched.discovered_feeds().to_vec(),
         })
     }
 
@@ -2177,6 +2258,8 @@ impl FetchTiers {
             forwarded: page.forwarded,
             use_signals,
             escalated: page.escalated,
+            signature: page.untouched.signed().map(|(signature, _)| signature),
+            discovered_feeds: page.untouched.discovered_feeds().to_vec(),
         })
     }
 
@@ -2462,6 +2545,59 @@ impl FetchTiers {
             .and_then(|read| read.ended_at.clone())
     }
 
+    /// Computes the Page signature of an open browser page `page_id` for a
+    /// Continuous crawl revisit (ADR 0139): reads the rendered document HTML
+    /// via [`BrowserPages::read`] and hashes it on `run`'s analysis pool.
+    /// Returns `None` if the page is closed or cannot be read.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future cancels the read or discards the computed signature
+    /// without mutating page or tier state.
+    pub async fn browser_signature(
+        &self,
+        run: &RunIdentity,
+        page_id: &PageId,
+        url: &str,
+        extractor: Option<goodfetch_extractor::BuiltIn>,
+    ) -> Option<[u8; 32]> {
+        let pages = self.served.browser.get()?;
+        let value = pages
+            .read(
+                page_id,
+                "() => ({ html: document.documentElement ? document.documentElement.outerHTML : '', base: document.baseURI || location.href })",
+                serde_json::json!({}),
+                "revisit.signature",
+            )
+            .await
+            .ok()??;
+        let html = value.get("html")?.as_str()?.to_owned();
+        let base_url = value
+            .get("base")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(url)
+            .to_owned();
+        let url = url.to_owned();
+        let work = run.metrics().counted_work().clone();
+        let extractor = chosen_extractor(run, extractor);
+        let signature = run
+            .owner()
+            .analysis(run.metrics().counted_work(), move || {
+                goodfetch_extractor::page_signature(
+                    &goodfetch_extractor::Document {
+                        html: &html,
+                        url: &url,
+                        base_url: &base_url,
+                        serialization: goodfetch_extractor::Serialization::Served,
+                    },
+                    extractor.extractor(),
+                    &work,
+                )
+            })
+            .await;
+        Some(signature)
+    }
+
     /// Closes the browser page `page_id` [`FetchTiers::browser`] opened.
     ///
     /// # Cancel safety
@@ -2735,6 +2871,13 @@ pub struct HttpTier {
     /// `transport` without `caching`, which a pool Session's own caching
     /// is put over.
     uncached: Arc<dyn Transport>,
+    /// The engine's own HTTP transport (reqwest, `SessionProxies`, or the test
+    /// seam), used for site-preference files (`robots.txt`, AI-use signals) so
+    /// a Fetch backend Plugin is not billed for them.
+    site_transport: Arc<dyn Transport>,
+    /// The Run's configured Fetch backend transport (`fetch.backend`), when
+    /// set (spec #597; ADRs 0033 and 0104).
+    backend: Option<Arc<FetchBackendTransport>>,
     /// The Run's egress policy, which every transport judges each URL by.
     egress: Policy,
     /// The address check of the tier's reqwest connections, run ahead of a
@@ -2798,11 +2941,24 @@ struct Built {
 }
 
 impl SessionTransports {
+    #[cfg(test)]
     fn new(config: TransportConfig, presents: Option<DocumentRequest>) -> Self {
         Self {
             config,
             presents,
             built: Mutex::new(Built::default()),
+        }
+    }
+
+    fn owned(
+        config: TransportConfig,
+        presents: Option<DocumentRequest>,
+        owner: goodfetch_engine::sync::StateOwner,
+    ) -> Self {
+        Self {
+            config,
+            presents,
+            built: Mutex::owned(Built::default(), owner),
         }
     }
 
@@ -2817,10 +2973,7 @@ impl SessionTransports {
         session: &SessionId,
         local: &LocalSource,
     ) -> Result<(Arc<Reqwest>, AddressCheck), String> {
-        let mut built = self
-            .built
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut built = self.built.lock();
         if built.sessions.get(session) == Some(local)
             && let Some(kept) = built.transports.get(local)
         {
@@ -2871,10 +3024,7 @@ impl SessionTransports {
     /// Detaches `session` from its local source, dropping that source's
     /// transport once no open Session holds it.
     fn forget(&self, session: &SessionId) {
-        let mut built = self
-            .built
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut built = self.built.lock();
         let Some(local) = built.sessions.remove(session) else {
             return;
         };
@@ -2943,24 +3093,41 @@ impl HttpTier {
             }
             None => (None, self.addresses.clone()),
         };
-        let (uncached, session_proxy) = match (&self.proxies, direct) {
-            (Some(proxies), direct) => {
-                let bound = proxies.of(session, proxy_kind, own.cloned(), direct);
-                let session_proxy = Arc::clone(&bound);
-                (bound as Arc<dyn Transport>, Some(session_proxy))
-            }
-            (None, Some(direct)) => (direct, None),
-            // The Run's own transport, already answering from its source.
-            (None, None) => {
-                return Ok(HttpTier {
-                    addresses,
-                    ..self.clone()
-                });
+        let (uncached, session_proxy, backend) = if let Some(backend) = &self.backend {
+            let session_proxy = self
+                .proxies
+                .as_ref()
+                .map(|proxies| proxies.of(session, proxy_kind, own.cloned(), direct.clone()));
+            let fallback: Arc<dyn Transport> = match (&session_proxy, direct) {
+                (Some(proxy), _) => Arc::clone(proxy) as Arc<dyn Transport>,
+                (None, Some(direct)) => direct,
+                (None, None) => Arc::clone(&self.site_transport),
+            };
+            let bound =
+                Arc::new(backend.for_session(addresses.clone(), session_proxy.clone(), fallback));
+            let uncached: Arc<dyn Transport> = Arc::clone(&bound) as Arc<dyn Transport>;
+            (uncached, session_proxy, Some(bound))
+        } else {
+            match (&self.proxies, direct) {
+                (Some(proxies), direct) => {
+                    let bound = proxies.of(session, proxy_kind, own.cloned(), direct);
+                    let session_proxy = Arc::clone(&bound);
+                    (bound as Arc<dyn Transport>, Some(session_proxy), None)
+                }
+                (None, Some(direct)) => (direct, None, None),
+                // The Run's own transport, already answering from its source.
+                (None, None) => {
+                    return Ok(HttpTier {
+                        addresses,
+                        ..self.clone()
+                    });
+                }
             }
         };
         Ok(HttpTier {
             transport: answering(self.caching.as_ref(), &uncached),
             uncached,
+            backend,
             session_proxy,
             addresses,
             ..self.clone()
@@ -3040,6 +3207,74 @@ impl HttpTier {
             None => cached_transport,
         };
         (transport, deferred)
+    }
+
+    /// Returns a clone whose Fetch backend transport is bound to `lease` so
+    /// every `fetch.request` checks and never outlives the attempt's lease
+    /// (ADRs 0033 and 0080).
+    pub(crate) fn with_lease(&self, lease: Arc<dyn goodfetch_engine::lease::LeaseCheck>) -> Self {
+        let Some(backend) = &self.backend else {
+            return self.clone();
+        };
+        let bound = Arc::new(backend.for_lease(lease));
+        let uncached: Arc<dyn Transport> = Arc::clone(&bound) as Arc<dyn Transport>;
+        let cached = answering(self.caching.as_ref(), &uncached);
+        let transport: Arc<dyn Transport> = match &self.jar {
+            Some(jar) => Arc::new(WithJar {
+                transport: cached,
+                jar: Arc::clone(jar),
+            }),
+            None => cached,
+        };
+        Self {
+            transport,
+            uncached,
+            backend: Some(bound),
+            ..self.clone()
+        }
+    }
+
+    /// Returns a clone whose HTTP transport uses the engine's own client
+    /// rather than any configured Fetch backend, preserving caching and the
+    /// Session's cookie jar (used by `light_browser` pages so handler
+    /// `page.request` calls never route through `fetch.backend`, issue 1103).
+    #[must_use]
+    pub(crate) fn without_backend(&self) -> Self {
+        let Some(backend) = &self.backend else {
+            return self.clone();
+        };
+        let uncached = backend.fallback();
+        let cached = answering(self.caching.as_ref(), &uncached);
+        let transport: Arc<dyn Transport> = match &self.jar {
+            Some(jar) => Arc::new(WithJar {
+                transport: cached,
+                jar: Arc::clone(jar),
+            }),
+            None => cached,
+        };
+        Self {
+            transport,
+            uncached,
+            backend: None,
+            ..self.clone()
+        }
+    }
+
+    /// The Session's engine HTTP transport, bypassing any Fetch backend while
+    /// keeping the Session's cookie jar (used by `page.request` inside a
+    /// declared Effect, ADR 0106).
+    pub(crate) fn engine_transport(&self) -> Arc<dyn Transport> {
+        let Some(backend) = &self.backend else {
+            return Arc::clone(&self.transport);
+        };
+        let fallback = backend.fallback();
+        match &self.jar {
+            Some(jar) => Arc::new(WithJar {
+                transport: fallback,
+                jar: Arc::clone(jar),
+            }),
+            None => fallback,
+        }
     }
 
     /// The tier Provenance names for a document this tier fetched under
@@ -3135,7 +3370,7 @@ impl HttpTier {
         let mut redirects = 0;
         loop {
             let fetched = match fetch_start(
-                self.transport.as_ref(),
+                self.site_transport.as_ref(),
                 &Hop::get(url.clone()),
                 &self.bounds,
                 &run.clock(),
@@ -3428,8 +3663,10 @@ struct SecretHop {
 
 /// Binds `hand_over`'s before-request Hook Secret placeholder headers and
 /// selects the transport for secret-bearing hops (replaying through
-/// `serve_transport` when replaying, else preserving Session cookies via
-/// `WithJar` while bypassing coalescing and the Response cache).
+/// `serve_transport` when replaying, else using the engine's own uncached
+/// transport with Session cookies via `WithJar` so plaintext resolved Secrets
+/// never cross into a Fetch backend, coalescing, or the Response cache —
+/// ADR 0033).
 fn bind_secret_hop(
     run: &BrowserRun,
     hand_over: &HandOver,
@@ -3454,15 +3691,19 @@ fn bind_secret_hop(
     else {
         return Ok(None);
     };
+    let uncached = tier
+        .backend
+        .as_ref()
+        .map_or_else(|| Arc::clone(&tier.uncached), |backend| backend.fallback());
     let transport: Arc<dyn Transport> = if tier.replaying() {
         Arc::clone(serve_transport)
     } else if let Some(jar) = &tier.jar {
         Arc::new(WithJar {
-            transport: Arc::clone(&tier.uncached),
+            transport: uncached,
             jar: Arc::clone(jar),
         })
     } else {
-        Arc::clone(&tier.uncached)
+        uncached
     };
     Ok(Some(SecretHop {
         placeholders: Arc::new(placeholders),
@@ -3615,4 +3856,66 @@ fn blocked(block: Block, response: &PageResponse, received: std::time::SystemTim
 /// its Label's `content.extractor`, `label` (ADR 0138; spec #2164).
 fn chosen_extractor(run: &RunIdentity, label: Option<BuiltIn>) -> goodfetch_extractor::Chosen {
     goodfetch_page::extractor::served(run.settings().map(RunSettings::resolved), label)
+}
+
+fn prepare_serve_hop(
+    tier: &HttpTier,
+    request: &CrawlRequest,
+    hand_over: &HandOver,
+) -> Result<(Hop, Following), Unfollowed> {
+    let mut hop = first_hop(request)?;
+    let mut following = tier.following.clone();
+    apply_conditional_revisit(
+        &mut hop,
+        &mut following,
+        hand_over.conditional_revisit.as_ref(),
+    );
+    Ok((hop, following))
+}
+
+fn unaccepted_content_type(
+    url: &Url,
+    refused: &str,
+    redirects: Vec<crate::chain::Redirected>,
+) -> Unfollowed {
+    Unfollowed {
+        stop: Stop::Skipped(Skip {
+            reason: SkipReason::ContentType,
+            message: format!(
+                "`{url}` answered `{refused}`, which its Label's `crawl.content_types` does not list: its body was not read."
+            ),
+        }),
+        redirects: redirects.into(),
+    }
+}
+
+/// Attaches a Continuous crawl revisit's stored `ETag` and `Last-Modified`
+/// validators to `hop` and enables `304 -> Stop::NotModified` on `following`
+/// (ADR 0139).
+fn apply_conditional_revisit(
+    hop: &mut Hop,
+    following: &mut Following,
+    conditional: Option<&crate::gate::ConditionalRevisit>,
+) {
+    let Some(conditional) = conditional else {
+        return;
+    };
+    following.conditional_revisit = true;
+    if let Some(etag) = &conditional.etag
+        && !hop
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("if-none-match"))
+    {
+        hop.headers.push(("if-none-match".to_owned(), etag.clone()));
+    }
+    if let Some(last_modified) = &conditional.last_modified
+        && !hop
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("if-modified-since"))
+    {
+        hop.headers
+            .push(("if-modified-since".to_owned(), last_modified.clone()));
+    }
 }

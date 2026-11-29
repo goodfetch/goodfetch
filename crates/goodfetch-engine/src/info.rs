@@ -23,9 +23,31 @@ use crate::effect::Effects;
 use crate::engine_context::CALLER;
 use crate::{
     audit_operations, cache_operations, certs_operations, config, daemon, effect, key_value_store,
-    needs_you, needs_you_operations, robots_txt, rpc, run, run_files, run_files_operations,
+    needs_you, needs_you_operations, plugin_add, plugin_index_operations, plugin_manage,
+    plugin_setup, plugin_update, robots_txt, rpc, run, run_files, run_files_operations,
     signing_key_operations, usage,
 };
+
+/// What the engine adds to a Browser host's composition (ADRs 0022 and 0096):
+/// `engine.info`, the streaming/log RPC handlers (`events.subscribe`,
+/// `page.body`, `connection.set_log_level`), minimal Run lifecycle
+/// (`run.start`, `run.finish`, `run.abort`) and security controls, with no
+/// Daemon, HTTP listener, Run index, Schedule, Usage or Needs-you operations.
+pub fn browser_host_contribution() -> Contribution {
+    let contribution = run::browser_host_handlers()
+        .into_iter()
+        .chain(rpc::handlers())
+        .fold(
+            Contribution::new("goodfetch-engine-browser-host")
+                .with_handler(Handler::new(&ENGINE_INFO, engine_info))
+                .with_run_state_tables(robots_txt::TABLES),
+            Contribution::with_handler,
+        );
+    SECURITY_CONTROLS
+        .into_iter()
+        .fold(contribution, Contribution::with_control)
+        .with_recorded_listing(&EGRESS_PRIVATE_RANGES, &PRIVATE_ADDRESSES_ALLOWED, "ranges")
+}
 
 /// What the engine adds to every composition.
 pub fn contribution() -> Contribution {
@@ -49,6 +71,11 @@ pub(crate) fn contribution_sharing(effects: &Effects) -> Contribution {
         .chain(certs_operations::handlers())
         .chain(needs_you_operations::handlers())
         .chain(signing_key_operations::handlers())
+        .chain(plugin_add::handlers())
+        .chain(plugin_index_operations::handlers())
+        .chain(plugin_manage::handlers())
+        .chain(plugin_setup::handlers())
+        .chain(plugin_update::handlers())
         .fold(
             Contribution::new("goodfetch-engine")
                 .with_handler(Handler::new(&ENGINE_INFO, engine_info))
@@ -61,12 +88,13 @@ pub(crate) fn contribution_sharing(effects: &Effects) -> Contribution {
                 .with_needs_you_source(needs_you::storage::levels())
                 .with_needs_you_source(needs_you::storage::runs_stopped())
                 .with_needs_you_source(needs_you::limits::runs_stopped())
+                .with_needs_you_source(needs_you::limits::reached_limits())
                 .with_needs_you_source(needs_you::consent::walls())
                 .with_needs_you_source(needs_you::refetch::stops())
                 .with_needs_you_source(needs_you::certificates::changed(CALLER)),
             Contribution::with_handler,
         );
-    SECURITY_CONTROLS
+    let contribution = SECURITY_CONTROLS
         .into_iter()
         .fold(contribution, Contribution::with_control)
         .with_recorded_listing(&EGRESS_PRIVATE_RANGES, &PRIVATE_ADDRESSES_ALLOWED, "ranges")
@@ -74,7 +102,12 @@ pub(crate) fn contribution_sharing(effects: &Effects) -> Contribution {
             &POLITENESS_SHARING,
             &POLITENESS_WEAKENED,
             POLITENESS_SHARING.default,
-        )
+        );
+    crate::control_state::ENGINE_CONTROL_STORES
+        .iter()
+        .fold(contribution, |contribution, &(store, mode)| {
+            contribution.with_control_store(store, mode)
+        })
 }
 
 async fn engine_info(_: EngineInfoParams, context: CallContext) -> Result<EngineInfo, CallError> {

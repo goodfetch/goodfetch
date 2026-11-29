@@ -6,6 +6,7 @@
 //! the page crate's record of the same Run, which the fetch tier's
 //! interfaces take.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use goodfetch_engine::admission::{self, Admission, AdmissionError, Gates};
@@ -17,11 +18,13 @@ use goodfetch_engine::robots_txt::OwnCopies;
 use goodfetch_engine::run_identity::RunIdentity;
 use goodfetch_engine::run_state::RunState;
 use goodfetch_engine::run_trace::RunTrace;
-use goodfetch_engine::runs::{Ending, Progress, ReportWarnings, RunEnd, RunKeys, RunParts};
+use goodfetch_engine::runs::{
+    CleanUpRefresher, Ending, Progress, ReportWarnings, RunEnd, RunKeys, RunParts, Switched,
+};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_fetch_tier::BrowserRun;
-use goodfetch_protocol::run::EndingError;
+use goodfetch_protocol::run::{EndingError, RunKind};
 use goodfetch_sink::{Delivery, Sinks};
 
 /// A crawl's record of its live Run, which its delivery, its attempts and
@@ -56,6 +59,9 @@ pub(crate) struct CrawlRun {
     /// The page crate's record of the Run, which the fetch tier's
     /// interfaces take.
     pub(crate) browser: Arc<BrowserRun>,
+    /// Handle to adopt newer Clean-up rules versions at Safe points under
+    /// `clean_up.follow_latest` (ADRs 0047 and 0139).
+    clean_up_refresher: Option<CleanUpRefresher>,
     /// Its deliveries to the Sinks its settings name, which its end
     /// finishes first.
     sinks: Delivery,
@@ -81,8 +87,16 @@ impl CrawlRun {
         parts: &RunParts,
         context: &CallContext,
         (sinks, settings): (Sinks, &Resolved),
+        declared_datasets: Option<&BTreeSet<String>>,
+        own_sinks: &BTreeSet<String>,
     ) -> Result<Arc<Self>, CallError> {
-        let run = Self::of(parts, context, (sinks, settings));
+        let run = Self::of(
+            parts,
+            context,
+            (sinks, settings),
+            declared_datasets,
+            own_sinks,
+        );
         let Err(error) = run.sinks.start().await else {
             goodfetch_dataset::start_retention_pruning(settings, run.state.clone(), &run.identity);
             return Ok(run);
@@ -103,12 +117,24 @@ impl CrawlRun {
         parts: &RunParts,
         context: &CallContext,
         (sinks, settings): (Sinks, &Resolved),
+        declared_datasets: Option<&BTreeSet<String>>,
+        own_sinks: &BTreeSet<String>,
     ) -> Arc<Self> {
-        let daemon = context
-            .is_daemon()
-            .then(|| Arc::clone(context.engine().owner()));
+        let host = goodfetch_sink::DeliveryHost {
+            daemon: context
+                .is_daemon()
+                .then(|| Arc::clone(context.engine().owner())),
+            http_listener_origin: context.engine().http_listener_origin().map(str::to_owned),
+        };
         Arc::new(Self {
-            sinks: sinks.deliver(parts, settings, context.runs(), daemon),
+            sinks: sinks.deliver(
+                parts,
+                settings,
+                context.runs(),
+                host,
+                declared_datasets,
+                own_sinks,
+            ),
             identity: parts.identity.clone(),
             state: parts.state.clone(),
             charging: parts.charging.clone(),
@@ -123,7 +149,16 @@ impl CrawlRun {
             own_robots_txt: parts.own_robots_txt.clone(),
             gates: context.runs().admission_gates().cloned(),
             browser: BrowserRun::of(parts, context.engine()),
+            clean_up_refresher: context.runs().clean_up_refresher(parts, RunKind::Crawl),
         })
+    }
+
+    /// Checks for and adopts a newly published Clean-up rules version at a
+    /// Safe point when `clean_up.follow_latest` is enabled (ADRs 0047 and
+    /// 0139).
+    pub(crate) async fn refresh_clean_up_rules(&self) -> Option<Switched> {
+        let refresher = self.clean_up_refresher.as_ref()?;
+        refresher.refresh().await
     }
 
     /// Returns a Sink failure reason if `crawl.on_sink_failure` is `stop` and

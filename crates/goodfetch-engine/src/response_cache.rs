@@ -65,7 +65,8 @@ mod upkeep;
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, PoisonError};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
@@ -96,7 +97,7 @@ use crate::sqlite_store::{
     self, Access, Durability, File, Folder, FormatRefusal, FullFsync, KeptStore, OpenError,
     Opening, Schema, StoreFile, Synchronous, Wait, WalOnClose,
 };
-use crate::sync::Mutex;
+use crate::sync::{AtomicBool, Mutex};
 use crate::tasks::{ActorStopped, TaskOwner};
 
 /// The index's file in the cache's folder.
@@ -312,6 +313,21 @@ pub enum ResponseCacheError {
     },
 }
 
+/// Holds Response cache reads paused while a non-lead Group member finishes
+/// deferred startup erasure sync; dropping the hold resumes reads (ADRs 0046
+/// and 0055).
+#[derive(Debug)]
+#[must_use]
+pub(crate) struct ErasureSyncHold {
+    pending: Arc<AtomicBool>,
+}
+
+impl Drop for ErasureSyncHold {
+    fn drop(&mut self) {
+        self.pending.store(false, Ordering::Release);
+    }
+}
+
 /// The Response cache of one user and one major, as one engine opens it:
 /// its writer and the connection its lookups keep, which its clones share,
 /// under the bounds of the Run that uses it.
@@ -320,6 +336,10 @@ pub struct ResponseCache {
     store: Arc<KeptStore<CacheFile>>,
     /// Set once the index was found of a version this engine cannot read.
     without: Arc<OnceLock<()>>,
+    /// Set while a non-lead Group member's deferred startup erasure sync is
+    /// retrying in the background, pausing cache reads so erased entries are
+    /// never served before sync completes (ADRs 0046 and 0055).
+    erasure_sync_pending: Arc<AtomicBool>,
     /// Where a flush of the hits' uses runs.
     owner: Arc<TaskOwner>,
     bounds: Bounds,
@@ -383,14 +403,15 @@ impl ResponseCache {
         owner: Arc<TaskOwner>,
         work: CountedWork,
     ) -> Self {
+        let state_owner = owner.state_owner();
         let file = CacheFile {
             index: folder.join(INDEX),
             folder,
             vfs,
             work,
             bodies_made: OnceLock::new(),
-            partials: Mutex::new(0),
-            uses: Mutex::new(Uses::default()),
+            partials: Mutex::owned(0, state_owner.clone()),
+            uses: Mutex::owned(Uses::default(), state_owner),
         };
         Self {
             store: Arc::new(KeptStore::of(
@@ -399,6 +420,7 @@ impl ResponseCache {
                 Arc::clone(&owner),
             )),
             without: Arc::default(),
+            erasure_sync_pending: Arc::new(AtomicBool::new(false)),
             owner,
             bounds: Bounds::default(),
             storage: None,
@@ -429,6 +451,23 @@ impl ResponseCache {
     /// format version it cannot read.
     pub fn running_without(&self) -> bool {
         self.without.get().is_some()
+    }
+
+    /// Pauses serving cached entries until the returned [`ErasureSyncHold`] is
+    /// dropped (when deferred startup erasure sync finishes or the Daemon
+    /// leaves its group, ADRs 0046 and 0055).
+    pub(crate) fn hold_reads_until_erasure_sync(&self) -> ErasureSyncHold {
+        self.erasure_sync_pending.store(true, Ordering::Release);
+        ErasureSyncHold {
+            pending: Arc::clone(&self.erasure_sync_pending),
+        }
+    }
+
+    /// Whether startup erasure sync is still pending, so cache reads must fail
+    /// closed with a miss until the Lead Daemon confirms pending erasures have
+    /// been applied.
+    fn erasure_sync_pending(&self) -> bool {
+        self.erasure_sync_pending.load(Ordering::Acquire)
     }
 
     /// Whether it stores what it is handed: not while the engine runs
@@ -468,7 +507,11 @@ impl ResponseCache {
         refetch: bool,
         now: SystemTime,
     ) -> Lookup {
-        if refetch || self.running_without() || !freshness::revalidates(request) {
+        if refetch
+            || self.running_without()
+            || self.erasure_sync_pending()
+            || !freshness::revalidates(request)
+        {
             return Lookup::Miss;
         }
         let Some(read) = partition::read_from(partition.keeper.as_ref(), request) else {
@@ -513,7 +556,7 @@ impl ResponseCache {
         head: &ResponseHead,
         now: SystemTime,
     ) -> Option<Hit> {
-        if self.running_without() {
+        if self.running_without() || self.erasure_sync_pending() {
             return None;
         }
         let entry = stale.entry;
@@ -616,7 +659,7 @@ impl ResponseCache {
         refetch: bool,
         now: SystemTime,
     ) -> Option<Hit> {
-        if refetch || self.running_without() {
+        if refetch || self.running_without() || self.erasure_sync_pending() {
             return None;
         }
         let read = partition::read_from(partition.keeper.as_ref(), request)?;
@@ -904,7 +947,7 @@ impl CacheFile {
     /// Records `entry`'s use at `now`; whether no flush is on its way yet,
     /// the caller then starting one.
     fn used(&self, entry: &Entry, now: SystemTime) -> bool {
-        let mut uses = self.uses.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut uses = self.uses.lock();
         uses.pending.push(Use {
             partition: entry.partition.clone(),
             kept_in: entry.kept_in.clone(),
@@ -922,8 +965,7 @@ impl CacheFile {
     fn flush(&self, connection: &Connection) -> rusqlite::Result<()> {
         // Cleared with the taking: a use recorded from now on starts
         // another flush.
-        let uses =
-            std::mem::take(&mut *self.uses.lock().unwrap_or_else(PoisonError::into_inner)).pending;
+        let uses = std::mem::take(&mut *self.uses.lock()).pending;
         let mut statement = connection.prepare_cached(USED)?;
         for used in uses {
             statement.execute(rusqlite::params![
@@ -1215,7 +1257,7 @@ impl CacheFile {
             let _ = self.bodies_made.set(());
         }
         let number = {
-            let mut partials = self.partials.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut partials = self.partials.lock();
             *partials += 1;
             *partials
         };

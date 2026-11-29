@@ -18,6 +18,7 @@ from goodfetch_collie_client.generated.open_values import (
     ModelUnavailableReason,
     NotAddedReason,
     NotificationEvent,
+    PluginKindName,
     ReportedHookStage,
     ScheduleCapKind,
     ScheduleState,
@@ -128,6 +129,48 @@ class AllowanceSource(StrEnum):
     """Half of physical memory, when nothing tighter applies."""
 
 
+class ApprovalAnswered(BaseModel):
+    """What `needs_you.answer_approval` answers."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    accepted: bool
+    """Whether the pending approval accepted the answer."""
+    reason: str | None = None
+    """Why the answer was not accepted, when `accepted` is false."""
+
+
+class Approvals(BaseModel):
+    """
+    The permissions the Operator policy approved for one Plugin,
+    `plugins.<name>.approved`: each domain, Secret reference and digest on
+    its own.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    browsers: list[str] | None = None
+    """The digests of the browser downloads it may add."""
+    direct: bool | None = None
+    """Whether it may reach the network directly."""
+    effects: list[str] | None = None
+    """The domains it may cause Effects on."""
+    page_script: list[str] | None = None
+    """The domains whose pages it may run script in."""
+    secret_values: list[str] | None = None
+    """The Secret references whose value it may receive."""
+    secrets: list[str] | None = None
+    """The Secret references it may use."""
+    session_credentials: list[str] | None = None
+    """The domains whose logged-in Session's credentials it may use."""
+    target_connections: bool | None = None
+    """Whether a third-party Fetch backend may connect to its call's target itself."""
+    unblocker: bool | None = None
+    """Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor."""
+
+
 class ArtifactKind(StrEnum):
     """
     What a Pinned artifact is (ADR 0098: the clean-up's rule covers every
@@ -147,11 +190,52 @@ class ArtifactKind(StrEnum):
     """A full Clean-up rules set (ADR 0047)."""
     mouse_movements = "mouse_movements"
     """Recorded mouse movements (ADR 0035)."""
+    plugin = "plugin"
+    """
+    A Plugin's artifact (ADR 0033), which the Plugin store keeps rather
+    than the Browser cache.
+    """
+    plugin_runtime = "plugin_runtime"
+    """
+    A Plugin's language runtime (Node.js or Python, ADR 0033), kept in
+    the shared per-user cache and pinned by the installed Plugins that
+    declare it.
+    """
+    proving_ground = "proving_ground"
+    """
+    The Proving ground binary and seed downloaded on first use by `plugin
+    test` or prepared beforehand with `browser install proving-ground`
+    (ADRs 0025, 0033, 0043 and 0098).
+    """
 
 
 class Asked(RootModel[Literal[True]]):
     root: Literal[True]
     """The format, with its default options."""
+
+
+class AttestationFailureReason(StrEnum):
+    """
+    Why a Plugin artifact's provenance attestation was refused (ADR 0033,
+    issue 916).
+    """
+
+    missing = "missing"
+    """No provenance attestation was attached to the artifact."""
+    bad_signature = "bad_signature"
+    """The attestation's signature did not verify under the trust root."""
+    signer_mismatch = "signer_mismatch"
+    """
+    The attestation's signer identity did not match the signer recorded in
+    the Plugin index (or the Plugin has no index-recorded signer).
+    """
+    digest_mismatch = "digest_mismatch"
+    """
+    The attestation's subject digest did not match the artifact's image
+    index digest.
+    """
+    malformed = "malformed"
+    """The attestation document could not be parsed."""
 
 
 class AuditExportParams(BaseModel):
@@ -264,6 +348,32 @@ class BodyUnavailableDetails(BaseModel):
     )
     request_id: str
     """The request."""
+
+
+class BorrowEnded(BaseModel):
+    """
+    What `run.borrow` answers once the borrow ends (by `$/cancel`, browser
+    retirement, or Run end).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    reason: str
+    """Why the borrow ended (`cancelled`, `browser_closed`, `run_ended`)."""
+
+
+class BorrowRequiresCdpDetails(BaseModel):
+    """
+    What `borrow_requires_cdp` details: the non-CDP browser family refused and
+    the suggested fix.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    browser: str
+    """The browser family refused (for example `firefox` or `webkit`)."""
 
 
 class BrowserExit(BaseModel):
@@ -473,6 +583,133 @@ class CatalogTarget(RootModel[CatalogTarget1 | CatalogTarget2 | CatalogTarget3])
     """
 
 
+class CdpCommandRefusedDetails(BaseModel):
+    """
+    What `cdp_command_refused` details: the refused CDP method and why the
+    engine refused it.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    method: str
+    """The refused CDP method name."""
+    reason: str
+    """Why the command was refused."""
+
+
+class CdpEndpointClosed(BaseModel):
+    """
+    What `cdp_endpoint.close` answers once the lending endpoint is closed and
+    the Session's state is re-applied.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+
+
+class CdpEndpointId(RootModel[str]):
+    root: str
+    """A lending endpoint opened on a page via `page.lend`."""
+
+
+class CdpEndpointOpened(BaseModel):
+    """
+    What `page.lend` answers: the lending endpoint's handle ID, WebSocket URL,
+    and authentication headers carrying its per-attach token (ADR 0089).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    cdp_endpoint_id: CdpEndpointId
+    """The opened lending endpoint."""
+    headers: dict[str, str]
+    """
+    The HTTP headers carrying the per-attach token that the library must
+    send on its WebSocket handshake.
+    """
+    url: str
+    """The WebSocket CDP address the library connects to (loopback by default)."""
+
+
+class CdpSessionAnswer(BaseModel):
+    """What `cdp_session.send` answers: the browser's raw JSON result."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    result: Any
+    """The browser's JSON result."""
+
+
+class CdpSessionClosed(BaseModel):
+    """What `cdp_session.close` answers once the CDP session is closed."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+
+
+class CdpSessionId(RootModel[str]):
+    root: str
+    """A raw CDP session opened on a page via `page.new_cdp_session`."""
+
+
+class CdpSessionOnEnded(BaseModel):
+    """What `cdp_session.on` answers when the CDP session or its page ends."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+
+
+class CdpSessionOnParams(BaseModel):
+    """
+    What `cdp_session.on` takes: the CDP session and the CDP event method name
+    to listen to (such as `Network.requestWillBeSent`).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    cdp_session_id: CdpSessionId
+    """The CDP session."""
+    event: str
+    """The CDP event method name."""
+
+
+class CdpSessionOpened(BaseModel):
+    """What `page.new_cdp_session` answers: the opened CDP session's ID."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    cdp_session_id: CdpSessionId
+    """The opened CDP session."""
+
+
+class CdpSessionSendParams(BaseModel):
+    """
+    What `cdp_session.send` takes: the CDP session, the raw CDP method name,
+    and its optional JSON parameters.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    cdp_session_id: CdpSessionId
+    """The CDP session."""
+    method: str
+    """
+    The CDP method, such as `Emulation.setCPUThrottlingRate` or
+    `Runtime.evaluate`.
+    """
+    params: Any | None = None
+    """The command's JSON parameters; omitted or `null` sends an empty object."""
+
+
 class CdpUrlConnectFailure(StrEnum):
     """Why nothing at a `cdp_url`'s address answered."""
 
@@ -640,6 +877,26 @@ class ChromeChannel(StrEnum):
     """Chrome Canary."""
 
 
+class CleanUpRulesSwitch(BaseModel):
+    """
+    One switch to a newer Clean-up rules version adopted at a Safe point
+    under `clean_up.follow_latest` (ADR 0139).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    from_version: str
+    """The digest, `sha256:<hex>`, the Run held before the switch."""
+    published_at: PointInTime
+    """When the adopted version was published, in RFC 3339."""
+    switched_at: PointInTime
+    """When the Run adopted the new version at its Safe point, in RFC 3339."""
+    to_version: str
+    """The digest, `sha256:<hex>`, the Run adopted at the switch."""
+
+
 class Completeness(StrEnum):
     """
     Whether a Run's results cover everything in its scope (ADRs 0005 and
@@ -669,6 +926,17 @@ class ConsoleLocation(BaseModel):
     """The line, from 0."""
     url: str
     """The script's URL; empty for a script the page evaluated."""
+
+
+class CookieSameSite(StrEnum):
+    """A cookie's `SameSite` attribute (`strict`, `lax`, or `none`)."""
+
+    strict = "strict"
+    """Sent only on requests of its own site."""
+    lax = "lax"
+    """Also sent on top-level navigations from another site."""
+    none = "none"
+    """Sent on every request, which needs `secure`."""
 
 
 class Count(BaseModel):
@@ -875,6 +1143,34 @@ class DialogsEnded(BaseModel):
     model_config = ConfigDict(
         extra="allow",
     )
+
+
+class DomainCookieExpiry(BaseModel):
+    """
+    Earliest persistent cookie expiry recorded for one domain of a Saved identity
+    (ADR 0056, ADR 0092).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    domain: str
+    """The normalized cookie domain (without leading `.`)."""
+    earliest_expiry: PointInTime
+    """The earliest persistent cookie expiry held for this domain."""
+
+
+class Download(BaseModel):
+    """A download the engine checks against its digest."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    digest: str
+    """Its digest, `sha256:<hex>`."""
+    url: str
+    """Its HTTPS URL."""
 
 
 class DownloadId(RootModel[str]):
@@ -1201,6 +1497,10 @@ class EngineStep(StrEnum):
     """A login recovery (ADR 0006)."""
     challenge_ladder = "challenge_ladder"
     """The Challenge ladder (ADR 0035)."""
+    approval = "approval"
+    """A person's approval of a model's or Recipe's unlisted domain or login action (ADR 0056)."""
+    browser_offline = "browser_offline"
+    """A person's own Browser host went offline while serving a Session (ADR 0056)."""
 
 
 class Enqueued1(BaseModel):
@@ -1307,6 +1607,12 @@ class ExtractContentParams(BaseModel):
     model_config = ConfigDict(
         extra="allow",
     )
+    handler: str | None = None
+    """
+    The registered SDK handler's name when the engine routes
+    `extract.content` to a Client's SDK handler; absent for a process
+    Plugin.
+    """
     html: str
     """The page's document, serialized as HTML."""
     url: str
@@ -1341,8 +1647,25 @@ class ExtractHandlerFailedDetails(BaseModel):
     model_config = ConfigDict(
         extra="allow",
     )
+    exception_message: str | None = None
+    """The exception's message when an SDK handler raised."""
+    exception_stack: str | None = None
+    """
+    The frames of the program's code when an SDK handler raised; empty
+    from Rust.
+    """
+    exception_type: str | None = None
+    """
+    The exception's type name when an SDK handler raised; `BoxError` or
+    `panic` from Rust (ADR 0109).
+    """
     extractor: str
     """The Extractor, as `content.extractor` names it."""
+    handler: str | None = None
+    """
+    The SDK handler's name when an SDK handler failed; absent for a
+    process Plugin.
+    """
 
 
 class ExtractorUnavailableDetails(BaseModel):
@@ -1553,6 +1876,145 @@ class GovernorLevel(StrEnum):
     """Memory passed `governor.critical`, or the host's is critical."""
 
 
+class GroupInitParams(BaseModel):
+    """
+    What `group.init` takes: the Lead Daemon's Group member name and where
+    its peer listener listens.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    name: str
+    """
+    The Lead Daemon's Group member name: one lowercase DNS label, such
+    as its host's or pod's name.
+    """
+    peer_address: str
+    """
+    The `host:port` its peer listener takes, which the Group members
+    dial; port 0 takes a free one, which the answer names.
+    """
+
+
+class GroupJoinParams(BaseModel):
+    """What `group.join` takes."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    authority_key: str
+    """
+    The SHA-256 of the group's certificate authority's public key, as
+    `group token` answered it: `sha256/` and its standard base64.
+    """
+    lead: str
+    """The `host:port` of the Lead Daemon's peer listener."""
+    name: str
+    """
+    The Group member name this Daemon takes: one lowercase DNS label,
+    such as its host's or pod's name.
+    """
+    peer_address: str
+    """
+    The `host:port` its own peer listener takes, which the other Group
+    members dial; port 0 takes a free one, which the answer names.
+    """
+    token: str
+    """The join token `group token` minted on the Lead Daemon."""
+
+
+class GroupLeadParams(BaseModel):
+    """What `group.lead` takes."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    confirm: bool | None = False
+    """
+    Confirms this Lead Daemon's lead epoch by hand when no majority of its
+    last-known Group members can be reached.
+    """
+
+
+class GroupLeadReachabilityChanged(BaseModel):
+    """Payload of `group.lead_reachability_changed` (ADR 0055)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    lead_name: str
+    """The Lead Daemon's Group member name."""
+    reachable: bool
+    """Whether the Lead Daemon is reachable now."""
+    reason: str | None = None
+    """Why the Lead Daemon became unreachable, when `reachable` is `false`."""
+
+
+class GroupLeaveParams(BaseModel):
+    """What `group.leave` takes: nothing."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+
+
+class GroupLeft(BaseModel):
+    """What `group.leave` answers."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    handed_off: list[str] | None = None
+    """
+    Run IDs whose Checkpoints were handed off to another Group member during
+    the removal drain (ADR 0055).
+    """
+    left_checkpointed: list[str] | None = None
+    """
+    Run IDs left checkpointed and still assigned to this Group member
+    because the drain grace expired before handoff completed; `runs adopt`
+    brings them into another Group member (ADR 0055).
+    """
+    machine_bound: list[str] | None = None
+    """
+    Run IDs bound to this machine (ADR 0056) that stayed checkpointed and
+    assigned to this Group member.
+    """
+    name: str
+    """The Group member name this Daemon had."""
+
+
+class GroupMemberRevoked(BaseModel):
+    """What `group.revoke` answers."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    name: str
+    """The Group member name removed."""
+    revocation_list: Annotated[int, Field(ge=0)]
+    """The number of the revocation list that revokes its certificates."""
+
+
+class GroupRevokeParams(BaseModel):
+    """What `group.revoke` takes."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    name: str
+    """The Group member name to remove."""
+
+
+class GroupTokenParams(BaseModel):
+    """What `group.token` takes: nothing."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+
+
 class HeaderCharacter(StrEnum):
     """A character no header value may hold."""
 
@@ -1584,6 +2046,18 @@ class HeaderValueInvalidDetails(BaseModel):
     """The first character its value may not hold."""
     name: str
     """The header's name."""
+
+
+class HookDuplicateDetails(BaseModel):
+    """What `hook_duplicate` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    hook: str
+    """The name both Hooks carry."""
+    stage: str
+    """The stage of the second Hook, the one refused."""
 
 
 class HookFailedDetails(BaseModel):
@@ -1656,6 +2130,113 @@ class HttpMethod(RootModel[str]):
     """The method a crawl request is sent with (ADR 0093): an RFC 9110 token, `GET` by default; `DELETE`, `GET`, `HEAD`, `OPTIONS`, `POST` and `PUT` are uppercased as Fetch normalizes them, and `CONNECT`, `TRACE` and `TRACK` are refused."""
 
 
+class IdentityDeleteParams(BaseModel):
+    """What `identity.delete` takes: the Saved identity's name."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    name: str
+    """The Saved identity's name to remove from the store."""
+
+
+class IdentityDeleted(BaseModel):
+    """What `identity.delete` answers."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    deleted: bool
+    """Whether a Saved identity of that name existed and was deleted."""
+    name: str
+    """The Saved identity's name."""
+
+
+class IdentityExportParams(BaseModel):
+    """
+    What `identity.export` takes: the Saved identity's name and exactly one
+    `age` recipient (`public_key` or `passphrase`, a Secret reference, ADR 0015).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    name: str
+    """The Saved identity's name to export."""
+    passphrase: str | None = None
+    """
+    A Secret reference whose value is the passphrase to encrypt the session
+    export bundle with.
+    """
+    public_key: str | None = None
+    """An `age` public key (`age1…`) to encrypt the session export bundle to."""
+
+
+class IdentityExportStorageStateParams(BaseModel):
+    """What `identity.export_storage_state` takes (person-only, ADR 0056)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    name: str
+    """The Saved identity's name to export as clear-text Playwright `storageState`."""
+
+
+class IdentityExported(BaseModel):
+    """
+    What `identity.export` answers: the ASCII-armored `age`-encrypted
+    `session-export` bundle and its SHA-256 digest (ADR 0015).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    bundle: str
+    """The ASCII-armored `age`-encrypted `session-export` bundle."""
+    cookie_count: Annotated[int, Field(ge=0)]
+    """Number of cookies carried in the bundle."""
+    digest: str
+    """Lowercase hex SHA-256 digest of `bundle`, matching the Audit log entry."""
+    name: str
+    """The Saved identity's name."""
+    origin_count: Annotated[int, Field(ge=0)]
+    """Number of origins carried in the bundle."""
+
+
+class IdentityListParams(BaseModel):
+    """What `identity.list` takes: nothing."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+
+
+class IdentitySaved(BaseModel):
+    """What `session.save_identity` answers once the Saved identity is written."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    name: str
+    """The Saved identity's name."""
+
+
+class IdentityStorageStateExported(BaseModel):
+    """What `identity.export_storage_state` answers (person-only, ADR 0056)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    cookie_count: Annotated[int, Field(ge=0)]
+    """Number of cookies carried in the document."""
+    name: str
+    """The Saved identity's name."""
+    origin_count: Annotated[int, Field(ge=0)]
+    """Number of origins carried in the document."""
+    storage_state: str
+    """Clear-text Playwright 1.64 `storageState` JSON document."""
+
+
 class Image(BaseModel):
     """An image of the page: an `<img src>`, in document order."""
 
@@ -1676,12 +2257,39 @@ class Image(BaseModel):
     """
 
 
+class IndexRefusalReason(StrEnum):
+    """Why a Plugin index was refused or blocked third-party loading."""
+
+    bad_signature = "bad_signature"
+    """Its signature did not verify under the trust root."""
+    untrusted_signer = "untrusted_signer"
+    """Its signer identity did not match the trust root's workflow and issuer."""
+    stale = "stale"
+    """Its `version` is older than the last version seen."""
+    expired = "expired"
+    """Its `expires_at` timestamp has passed."""
+
+
 class InitScriptEnded(BaseModel):
     """What an init script's subscription answers when its page closes."""
 
     model_config = ConfigDict(
         extra="allow",
     )
+
+
+class InstalledPluginApprovals(BaseModel):
+    """The Operator policy approval state recorded for an installed Plugin."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    allow: bool | None = None
+    """Whether Operator policy allows (`true`) or denies (`false`) loading it."""
+    approved: Approvals | None = None
+    """The permissions approved in Operator policy."""
+    digest: str | None = None
+    """The digest pinned in Operator policy, when set."""
 
 
 class InternalDetails(BaseModel):
@@ -1708,6 +2316,24 @@ class IpFamily(StrEnum):
     """IPv4."""
     ipv6 = "ipv6"
     """IPv6."""
+
+
+class JoinTokenMinted(BaseModel):
+    """What `group.token` answers: the join token, the one place it shows."""
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    authority_key: str
+    """
+    The SHA-256 of the group's certificate authority's public key, as
+    `sha256/` and its standard base64, which the Daemon that joins pins.
+    """
+    expires_at: PointInTime
+    """When it stops being valid, in RFC 3339, UTC."""
+    token: str
+    """The token, in lowercase hex."""
 
 
 class JsonSecret(BaseModel):
@@ -1847,6 +2473,27 @@ class KnownCertificateFailure(StrEnum):
     """Its own key signed it."""
     revoked = "revoked"
     """Its issuer revoked it."""
+
+
+class LeadEpoch(RootModel[int]):
+    root: Annotated[int, Field(ge=0)]
+    """
+    A Daemon group's lead epoch (ADRs 0003 and 0055): each Lead Daemon
+    promoted takes a higher one, and a Group member refuses a peer message
+    carrying a lower epoch than the highest it has recorded.
+    """
+
+
+class LeadEpochStaleDetails(BaseModel):
+    """What `lead_epoch_stale` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    highest_lead_epoch: LeadEpoch
+    """The highest lead epoch the receiver has recorded."""
+    lead_epoch: LeadEpoch
+    """The lead epoch the refused message carried."""
 
 
 class Lifecycle(StrEnum):
@@ -2075,18 +2722,6 @@ class LogLevelSet(BaseModel):
     )
 
 
-class LoggedOutDetails(BaseModel):
-    """What `logged_out` details."""
-
-    model_config = ConfigDict(
-        extra="allow",
-    )
-    judged_by: JudgedBy
-    """What judged it a login page."""
-    status: Annotated[int, Field(ge=0, le=65535)]
-    """Its HTTP status."""
-
-
 class MainContent(StrEnum):
     """Whether the extractor found the document's main content."""
 
@@ -2097,6 +2732,21 @@ class MainContent(StrEnum):
     The document has none: the formats read from it are empty, a value
     and never the whole page in its place.
     """
+
+
+class ManifestBrowser(BaseModel):
+    """
+    A browser a Plugin adds (ADR 0033), which the engine downloads, checks
+    and launches itself.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    name: str
+    """Its name."""
+    platforms: dict[str, Download]
+    """Its download for each platform, such as `linux-x64`."""
 
 
 class MarkdownContent(StrEnum):
@@ -2219,6 +2869,17 @@ class ModelUnavailableDetails(BaseModel):
     """
 
 
+class MouseButton(StrEnum):
+    """A mouse button."""
+
+    left = "left"
+    """The left button, the default."""
+    right = "right"
+    """The right button."""
+    middle = "middle"
+    """The middle button."""
+
+
 class NameResolver(StrEnum):
     """Which resolver the engine asked for a name."""
 
@@ -2263,6 +2924,23 @@ class NeedsYouAllowConsentDomainParams(BaseModel):
     The registrable domain whose consent walls the next runs accept, as
     a `consent_wall` item names it, or `*` for every domain.
     """
+
+
+class NeedsYouAnswerApprovalParams(BaseModel):
+    """
+    What `needs_you.answer_approval` takes: the approval item's ID, whether the
+    person approves, and an optional note when declining (ADR 0056; #745).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    approve: bool
+    """`true` to approve and continue; `false` to decline with `human_pause_declined`."""
+    id: str
+    """The pending approval item's ID from `needs_you.list`."""
+    note: str | None = None
+    """Optional note carried by `human_pause_declined` when declining."""
 
 
 class NeedsYouDenyWallDomainParams(BaseModel):
@@ -2339,12 +3017,87 @@ class NeedsYouRemoveRefetchDomainParams(BaseModel):
     """
 
 
+class NetworkLevel(StrEnum):
+    """
+    What a process Plugin may reach on the network (ADR 0033), derived from
+    its kinds rather than chosen: see [`NetworkLevel::allowed_for`].
+    """
+
+    none = "none"
+    """
+    Nothing: it creates no socket, and reaches the outside only through
+    the engine's calls back.
+    """
+    proxy_tcp = "proxy_tcp"
+    """TCP streams through the engine's proxy, to the hosts it may reach."""
+    direct = "direct"
+    """The network directly."""
+
+
+class NewCookie(BaseModel):
+    """
+    One cookie to add to a Session via `session.add_cookies` (ADR 0092).
+
+    Provide either `url`, or both `domain` and `path`, matching Playwright's
+    `addCookies`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    domain: str | None = None
+    """
+    The domain it is sent to; requires `path` and cannot be combined with
+    `url`.
+    """
+    expires: PointInTime | None = None
+    """
+    When it expires, in RFC 3339 UTC; omitted or `null` for a session
+    cookie.
+    """
+    http_only: bool | None = None
+    """Whether scripts cannot read it; defaults to `false`."""
+    name: str
+    """Its name."""
+    path: str | None = None
+    """
+    The path it is sent under; requires `domain` and cannot be combined
+    with `url`.
+    """
+    same_site: CookieSameSite | None = None
+    """Its `SameSite` attribute; defaults to the browser's default (`lax`)."""
+    secure: bool | None = None
+    """
+    Whether it is sent over HTTPS only; defaults to `true` for `https:`
+    URLs and `false` otherwise.
+    """
+    url: str | None = None
+    """
+    The URL to derive domain, path and `secure` from; mutually exclusive
+    with `domain` and `path`.
+    """
+    value: str
+    """Its value."""
+
+
 class NotADaemonDetails(BaseModel):
     """What `not_a_daemon` details."""
 
     model_config = ConfigDict(
         extra="allow",
     )
+
+
+class NotAllowedReason(StrEnum):
+    """Why `plugin_not_allowed` refused a Plugin."""
+
+    not_allowed = "not_allowed"
+    """The Operator policy does not allow it."""
+    denied = "denied"
+    """The Operator policy denies it."""
+    digest = "digest"
+    """The Operator policy pins it to another digest."""
 
 
 class NothingDone1(BaseModel):
@@ -2366,6 +3119,64 @@ class NothingDone3(BaseModel):
         extra="allow",
     )
     reason: Literal["nothing_pending"]
+
+
+class NotificationChannelUnavailableDetails(BaseModel):
+    """What `notification_channel_unavailable` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    channel: str
+    """The channel's name in `notifications.channels.<name>`."""
+
+
+class NotificationHandlerFailedDetails(BaseModel):
+    """What `notification_handler_failed` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    channel: str
+    """The channel's name in `notifications.channels.<name>`."""
+    event_id: str
+    """The event ID of the Notification that was being sent."""
+
+
+class NotificationSendParams(BaseModel):
+    """
+    What `notification.send` hands a Notification channel Plugin or SDK
+    handler: the event's idempotency key, event name, English text and
+    optional link. Fields a newer engine adds are ignored by the receiver
+    (ADRs 0077 and 0082).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    event: NotificationEvent
+    """The Notification event's `snake_case` name, such as `run_failed`."""
+    event_id: str
+    """The event ID, the channel's idempotency key."""
+    link: str | None = None
+    """Where the Run or Schedule is shown, if anywhere."""
+    text: str
+    """The Notification's text, in English."""
+
+
+class NotificationSendResult(BaseModel):
+    """
+    What a Notification channel Plugin or SDK handler answers to
+    `notification.send`: whether the Notification was delivered, and no other
+    field.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    delivered: bool
+    """Whether the channel delivered the Notification."""
 
 
 class NotificationSubscribeParams(BaseModel):
@@ -2421,6 +3232,34 @@ class NotificationUnsubscribeResult(BaseModel):
     """The channel name."""
     removed: bool
     """Whether a subscription was removed (`false` when already absent)."""
+
+
+class Origin(StrEnum):
+    """
+    Where a Plugin comes from, which sets whether it loads by default (ADRs
+    0033 and 0035).
+    """
+
+    first_party = "first_party"
+    """Shipped in the engine's own release: allowed by default."""
+    third_party = "third_party"
+    """Anyone else's: loads only when the Operator policy allows it."""
+    private = "private"
+    """
+    A Private component, which is never first-party: loads only when the
+    Operator policy allows it.
+    """
+
+
+class Outcome(StrEnum):
+    """A capability's outcome (ADR 0033)."""
+
+    proved = "proved"
+    """Every declared case ran and passed."""
+    unproved = "unproved"
+    """No case failed, but not every one ran, or none is declared."""
+    failed = "failed"
+    """A case failed."""
 
 
 class OverloadedBound(StrEnum):
@@ -2564,6 +3403,16 @@ class PageId(RootModel[str]):
     """A page of a Run, named by the engine when it opens it."""
 
 
+class PageLendParams(BaseModel):
+    """What `page.lend` takes: the page to lend."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    page_id: PageId
+    """The page to lend."""
+
+
 class PageMemoryExceededDetails(BaseModel):
     """What `page_memory_exceeded` details."""
 
@@ -2587,6 +3436,16 @@ class PageNavigatedDuringCallDetails(BaseModel):
     )
     navigated_to: str
     """The document that replaced it."""
+
+
+class PageNewCdpSessionParams(BaseModel):
+    """What `page.new_cdp_session` takes: the page to attach to."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    page_id: PageId
+    """The page."""
 
 
 class PageOnDialogParams(BaseModel):
@@ -2623,13 +3482,38 @@ class PageOnParams(BaseModel):
 
 
 class PageParams(BaseModel):
-    """What `page.reload`, `page.go_back` and `page.go_forward` take: the page."""
+    """
+    What `page.reload`, `page.go_back` and `page.go_forward` take: the page
+    and when the navigation times out.
+    """
 
     model_config = ConfigDict(
         extra="forbid",
     )
     page_id: PageId
     """The page."""
+    timeout: Annotated[int | None, Field(ge=0)] = None
+    """
+    How long the navigation may take, in milliseconds, at least 1:
+    absent for `timeout.navigation`, `null` for none, though an
+    enclosing timeout still applies (ADR 0080). Its waits for permits
+    count against it no more than against the setting.
+    """
+
+
+class PagePauseAnswered(BaseModel):
+    """What `page.pause_answer` answers."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    accepted: bool
+    """Whether the waiting pause accepted the answer."""
+    reason: str | None = None
+    """
+    Why the answer was not accepted, such as when `until` does not hold
+    yet or no pause waits on the page.
+    """
 
 
 class PageRequestParams(BaseModel):
@@ -2708,6 +3592,44 @@ class PageResponse(BaseModel):
     """Its status text."""
     url: str
     """Its final URL."""
+
+
+class PageStorageResult1(BaseModel):
+    """All key-value pairs of the page's current origin (for `items`)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    items: dict[str, str]
+    """The stored items, ordered by key."""
+    kind: Literal["items"]
+
+
+class PageStorageResult2(BaseModel):
+    """The value of one key, or `null` when absent (for `get_item`)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["item"]
+    value: str | None = None
+    """The stored value, or `null` when the key is absent."""
+
+
+class PageStorageResult3(BaseModel):
+    """Confirmation that `set_item`, `remove_item`, or `clear` completed."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["updated"]
+
+
+class PageStorageResult(
+    RootModel[PageStorageResult1 | PageStorageResult2 | PageStorageResult3]
+):
+    root: PageStorageResult1 | PageStorageResult2 | PageStorageResult3
+    """What `page.local_storage` and `page.session_storage` answer."""
 
 
 class PageValueDirection(StrEnum):
@@ -2896,6 +3818,26 @@ class PatternUnsupportedDetails(BaseModel):
     """The pattern as the call passed it."""
 
 
+class PauseAnswer(StrEnum):
+    """A person's answer to a waiting Human pause (ADR 0092)."""
+
+    done = "done"
+    """
+    The person finished the step: accepted only while `until` holds (or
+    at once when the pause has no `until`).
+    """
+    hand_back = "hand_back"
+    """
+    The person handed control back: ends a program's pause as `done`
+    does.
+    """
+    decline = "decline"
+    """
+    The person declined the step: ends the pause with
+    `human_pause_declined` carrying their note.
+    """
+
+
 class PauseOrigin1(BaseModel):
     """The program, with `page.pause()`."""
 
@@ -2919,6 +3861,26 @@ class PauseOrigin2(BaseModel):
 class PauseOrigin(RootModel[PauseOrigin1 | PauseOrigin2]):
     root: PauseOrigin1 | PauseOrigin2
     """Who raised a Human pause."""
+
+
+class PauseResolvedBy(StrEnum):
+    """What ended a Human pause that succeeded (ADR 0092)."""
+
+    condition = "condition"
+    """Its `until` condition held."""
+    person = "person"
+    """A person answered "Done" or "Hand back"."""
+
+
+class PauseUntil1(BaseModel):
+    """A locator on the page becomes visible."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["visible"]
+    selector: str
+    """The locator's selector."""
 
 
 class PaymentMark(BaseModel):
@@ -2949,6 +3911,140 @@ class PeriodLength(StrEnum):
     """From Monday's midnight to the next Monday's."""
     month = "month"
     """From the first day's midnight to the next month's."""
+
+
+class Permission1(BaseModel):
+    """Causing Effects on one domain."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    domain: str
+    """The domain."""
+    permission: Literal["effects"]
+
+
+class Permission2(BaseModel):
+    """Running script in the pages of one domain."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    domain: str
+    """The domain."""
+    permission: Literal["page_script"]
+
+
+class Permission3(BaseModel):
+    """The logged-in Session's credentials for one domain."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    domain: str
+    """The domain."""
+    permission: Literal["session_credentials"]
+
+
+class Permission4(BaseModel):
+    """One Secret reference, whose value the engine inserts on the way out."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    permission: Literal["secret"]
+    reference: str
+    """The Secret reference, such as `env:TOKEN`."""
+
+
+class Permission5(BaseModel):
+    """One Secret reference's value itself, released to the Plugin."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    permission: Literal["secret_value"]
+    reference: str
+    """The Secret reference."""
+
+
+class Permission6(BaseModel):
+    """A browser the Plugin adds, for one platform, by its digest."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    digest: str
+    """The download's digest, `sha256:<hex>`."""
+    name: str
+    """The browser's name."""
+    permission: Literal["browser"]
+    platform: str
+    """The platform, such as `linux-x64`."""
+
+
+class Permission7(BaseModel):
+    """The network directly, at the `direct` level."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    permission: Literal["direct"]
+
+
+class Permission8(BaseModel):
+    """
+    Connecting directly to a Fetch backend call's target itself (for a
+    third-party backend with its own TLS stack, outside the `effects` check;
+    ADR 0033).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    permission: Literal["target_connections"]
+
+
+class Permission9(BaseModel):
+    """
+    Delegating fetch calls to a remote unblocker vendor under the
+    operator's vendor account and key (ADR 0033).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    permission: Literal["unblocker"]
+
+
+class Permission(
+    RootModel[
+        Permission1
+        | Permission2
+        | Permission3
+        | Permission4
+        | Permission5
+        | Permission6
+        | Permission7
+        | Permission8
+        | Permission9
+    ]
+):
+    root: (
+        Permission1
+        | Permission2
+        | Permission3
+        | Permission4
+        | Permission5
+        | Permission6
+        | Permission7
+        | Permission8
+        | Permission9
+    )
+    """
+    One permission a Plugin's manifest asks for, which the Operator policy
+    approves on its own.
+    """
 
 
 class PersonRequiredDetails(BaseModel):
@@ -3007,21 +4103,426 @@ class PlanStatus(StrEnum):
     """The Plan file is frozen."""
 
 
-class PluginRun(BaseModel):
-    """A Plugin that ran in a Run (ADRs 0016 and 0033)."""
+class PluginApproval1(BaseModel):
+    """Written into the Operator policy, and recorded in the Audit log."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    outcome: Literal["written"]
+    policy: str
+    """The Operator policy file."""
+
+
+class PluginApproval2(BaseModel):
+    """
+    Not written: the Operator policy is managed elsewhere, by a device
+    manager or a configuration tool, so the person adds this entry
+    there.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    entry: str
+    """The policy's `plugins.<name>` entry, as TOML."""
+    outcome: Literal["managed"]
+
+
+class PluginApproval(RootModel[PluginApproval1 | PluginApproval2]):
+    root: PluginApproval1 | PluginApproval2
+    """Where a person's approval of a Plugin went."""
+
+
+class PluginApprovalsRemoval1(BaseModel):
+    """Removed from the Operator policy and recorded in the Audit log."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    outcome: Literal["removed"]
+    policy: str
+    """The Operator policy file."""
+
+
+class PluginApprovalsRemoval2(BaseModel):
+    """No Operator policy approvals were present for the Plugin."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    outcome: Literal["absent"]
+
+
+class PluginApprovalsRemoval3(BaseModel):
+    """The Operator policy is managed elsewhere, so its entry was left alone."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    key: str
+    """The Operator policy key to remove there (`plugins.<name>`)."""
+    outcome: Literal["managed"]
+
+
+class PluginApprovalsRemoval(
+    RootModel[
+        PluginApprovalsRemoval1 | PluginApprovalsRemoval2 | PluginApprovalsRemoval3
+    ]
+):
+    root: PluginApprovalsRemoval1 | PluginApprovalsRemoval2 | PluginApprovalsRemoval3
+    """What happened to the Plugin's approvals in the Operator policy on removal."""
+
+
+class PluginChangedDetails(BaseModel):
+    """What `plugin_changed` details (ADR 0033)."""
 
     model_config = ConfigDict(
         extra="allow",
     )
+    current_digest: str | None = None
+    """
+    The digest currently installed in the Plugin store, or absent when
+    the Plugin is no longer installed or carries no recorded digest.
+    """
+    plugin: str
+    """The third-party Plugin's name."""
+    recorded_digest: str
+    """The multi-platform image index digest recorded when the Run used it."""
+
+
+class PluginConfinement(StrEnum):
+    """How a Plugin that ran in a Run was confined (ADRs 0016 and 0033)."""
+
+    full = "full"
+    """Full OS confinement for the Plugin's declared network level."""
+    reduced = "reduced"
+    """
+    Reduced OS confinement for a first-party Plugin, allowed by Operator
+    policy (`plugins.<name>.reduced_confinement`): `confinement_missing`
+    names the parts the host could not give.
+    """
+    unconfined = "unconfined"
+    """
+    Not confined by the engine: the user's own code (an SDK handler or Rust
+    trait implementation).
+    """
+    script_sandbox = "script_sandbox"
+    """Confined by the engine's Script sandbox (a Script Hook)."""
+
+
+class PluginDigestMismatchDetails(BaseModel):
+    """What `plugin_digest_mismatch` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    found: str
+    """The digest the reference gives."""
+    locked: str
+    """The digest the lockfile pins."""
+    lockfile: str
+    """The lockfile."""
+    name: str
+    """The Plugin's name."""
+
+
+class PluginForm(StrEnum):
+    """The form an implementation of a Plugin kind ran in (ADRs 0033 and 0104)."""
+
+    process = "process"
+    """A confined process Plugin speaking the plugin protocol over stdio."""
+    sdk_handler = "sdk_handler"
+    """An SDK handler running in the Client's process over JSON-RPC."""
+    rust_trait = "rust_trait"
+    """An in-process Rust trait implementation in an embedded engine."""
+    script_hook = "script_hook"
+    """A Script Hook running in the engine's Script sandbox."""
+
+
+class PluginIndexImported(BaseModel):
+    """
+    What `plugin.index_import` answers once the signed Plugin index is
+    verified offline, persisted and recorded in the Audit log (ADR 0033,
+    issue 919).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    expires_at: str
+    """When the index expires, in RFC 3339."""
+    plugins: Annotated[int, Field(ge=0)]
+    """Number of Plugins listed in the imported index."""
+    revocations: Annotated[int, Field(ge=0)]
+    """Number of revocation entries in the imported index."""
+    signed_at: str
+    """When CI signed the index, in RFC 3339."""
+    version: Annotated[int, Field(ge=0)]
+    """The accepted index's monotonic freshness version."""
+
+
+class PluginIndexStaleDetails(BaseModel):
+    """What `plugin_index_stale` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    expires_at: str | None = None
+    """The index's `expires_at` timestamp in RFC 3339, when known."""
+    last_seen: Annotated[int | None, Field(ge=0)] = None
+    """The last freshness `version` previously seen, when known."""
+    reason: IndexRefusalReason
+    """Why the index was refused."""
+    version: Annotated[int | None, Field(ge=0)] = None
+    """The index's `version`, when known."""
+
+
+class PluginNameAmbiguousDetails(BaseModel):
+    """What `plugin_name_ambiguous` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    name: str
+    """The Plugin name that was requested."""
+    similar: list[str]
+    """The index entry name(s) that match or closely resemble `name`."""
+
+
+class PluginNotAllowedDetails(BaseModel):
+    """What `plugin_not_allowed` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    found: str | None = None
+    """The digest installed, for a pin, when the store records one."""
+    pinned: str | None = None
+    """The digest the Operator policy pins it to, for a pin."""
+    plugin: str
+    """The Plugin's name."""
+    reason: NotAllowedReason
+    """Why it is refused."""
+
+
+class PluginPermissionDeniedDetails(BaseModel):
+    """What `plugin_permission_denied` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    permission: Permission
+    """The permission it needs."""
+    plugin: str
+    """The Plugin's name."""
+
+
+class PluginPriceUnknownDetails(BaseModel):
+    """Details carried by `plugin_price_unknown`."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    plugin: str
+    """The Plugin's name."""
+    unit: str
+    """The declared spend unit that has no price."""
+
+
+class PluginRemoved(BaseModel):
+    """
+    What `plugin.remove` answers once the Plugin is removed (ADR 0033,
+    issue 928).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    approvals: PluginApprovalsRemoval
+    """What happened to its Operator policy approvals."""
+    name: str
+    """The removed Plugin's name."""
+    removed_from_lockfile: bool
+    """Whether an entry was removed from the Plugin lockfile."""
+    removed_from_store: bool
+    """Whether an unpacked bundle was deleted from the Plugin store."""
+
+
+class PluginResourceLimit(StrEnum):
+    """Which resource limit a process Plugin exceeded (ADR 0033)."""
+
+    memory = "memory"
+    """Its memory limit, in bytes."""
+    cpu_time = "cpu_time"
+    """Its CPU time limit, in seconds."""
+    processes = "processes"
+    """Its process count limit."""
+    open_files = "open_files"
+    """Its open-file limit."""
+
+
+class PluginRevokedDetails(BaseModel):
+    """What `plugin_revoked` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    digest: str | None = None
+    """The revoked digest, when known."""
+    plugin: str
+    """The Plugin's name."""
+    reason: str
+    """Why the index revoked it."""
+
+
+class PluginRun(BaseModel):
+    """A Plugin or SDK handler that ran in a Run (ADRs 0016, 0033 and 0104)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    confinement: PluginConfinement | None = PluginConfinement.full
+    """
+    How it was confined (`full`, `reduced`, `script_sandbox` or
+    `unconfined`).
+    """
     confinement_missing: list[str] | None = None
     """
     The parts of its confinement the host could not give, under a
     reduced confinement the Operator policy allowed.
     """
+    digest: str | None = None
+    """
+    The Plugin's digest (`sha256:<hex>`), when it ran from an installed
+    bundle; absent for SDK handlers and Rust traits.
+    """
+    form: PluginForm | None = PluginForm.process
+    """
+    The form it ran in (`process`, `sdk_handler`, `rust_trait` or
+    `script_hook`).
+    """
+    kind: str | None = None
+    """
+    The Plugin kind for an SDK handler (`extract`, `notification`, `secret`,
+    etc.), so resuming a Run checks registration under the recorded kind;
+    absent for process Plugins.
+    """
     name: str
     """Its name."""
     network_level: str
-    """The network level it ran at."""
+    """
+    The network level it ran at (`none`, `proxy_tcp`, `direct`, or
+    `unconfined` for an SDK handler or Rust trait).
+    """
+    origin: Origin | None = None
+    """
+    Where a process Plugin came from (`first_party`, `third_party` or
+    `private`); absent for the user's own code (`sdk_handler`,
+    `rust_trait`).
+    """
+
+
+class PluginSearchParams(BaseModel):
+    """What `plugin.search` takes (ADR 0033, issue 919)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    kind: PluginKindName | None = None
+    """Optional filter restricting results to Plugins implementing this kind."""
+    query: str | None = None
+    """
+    Optional case-insensitive text query matching a Plugin's name, kinds
+    or signer identity; omitted lists every Plugin in the index.
+    """
+
+
+class PluginSettingsSchema(BaseModel):
+    """
+    An installed Plugin's settings schema, as `config.explain` answers it:
+    what its entry's `settings` in `plugins` takes (ADR 0033).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    name: str
+    """The Plugin's name, its key in `plugins`."""
+    schema_: Annotated[Any, Field(alias="schema")]
+    """
+    Its manifest's `settings_schema`, a JSON Schema, in which a field
+    marked `"secret": true` takes only a Secret reference.
+    """
+    version: str
+    """The version installed."""
+
+
+class PluginSetupComponent(StrEnum):
+    """
+    Which platform confinement helper `plugin.setup` verifies and installs
+    (ADRs 0033 and 0039; issues 884 and 879).
+    """
+
+    sandbox_helper = "sandbox_helper"
+    """
+    Root-owned, non-setuid Linux `goodfetch-sandbox` helper and its
+    AppArmor profile granting `userns` on Ubuntu 23.10 and later.
+    """
+    filter_broker = "filter_broker"
+    """
+    Elevated Windows `goodfetch-filter-broker` service managing persistent
+    Windows Filtering Platform filters for `proxy_tcp` and `direct`.
+    """
+
+
+class PluginSetupParams(BaseModel):
+    """What `plugin.setup` takes (ADRs 0033 and 0039; issues 884 and 879)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    attestation: str
+    """Path to the Sigstore provenance attestation JSON for `helper`."""
+    component: PluginSetupComponent | None = None
+    """
+    Which confinement helper to verify and install; defaults to
+    `filter_broker` on Windows and `sandbox_helper` on Linux.
+    """
+    helper: str
+    """
+    Path to the `goodfetch-sandbox` helper or `goodfetch-filter-broker.exe`
+    executable to verify and install.
+    """
+    profile: str | None = None
+    """
+    Optional path to a Linux AppArmor profile file to verify and install.
+    When omitted on Linux, `plugin.setup` writes the standard AppArmor
+    profile granting `userns` exclusively to the installed helper path.
+    """
+    profile_attestation: str | None = None
+    """
+    Path to the Sigstore provenance attestation JSON for `profile`;
+    required whenever `profile` is provided.
+    """
+
+
+class PluginStreamUsage(BaseModel):
+    """
+    Opaque stream traffic a Run's Plugins exchanged with one destination
+    (`host:port`) over `net.connect` or `proxy_tcp` (ADR 0033, issue 833).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    bytes: Annotated[int, Field(ge=0)]
+    """The bytes sent and received over streams to this destination."""
+    destination: str
+    """The destination, formatted as `host:port`."""
+    time: Annotated[int, Field(ge=0)]
+    """The total time streams to this destination stayed open, in milliseconds."""
 
 
 class PluginUsage(BaseModel):
@@ -3223,6 +4724,22 @@ class ProxyAuthFailedDetails(BaseModel):
     """The username the Session gave, if it gave one."""
 
 
+class ProxyKind(StrEnum):
+    """
+    A proxy kind, the pool a Session's proxy is drawn from (ADR 0021), in
+    the order of the proxy tiers, cheapest first.
+    """
+
+    datacenter = "datacenter"
+    """A data centre's addresses."""
+    isp = "isp"
+    """Addresses an ISP assigns, hosted in a data centre."""
+    residential = "residential"
+    """Home connections' addresses."""
+    mobile = "mobile"
+    """Mobile networks' addresses."""
+
+
 class ProxyKindBytes(BaseModel):
     """The bytes a Run sent and received through proxies of one proxy kind."""
 
@@ -3420,6 +4937,46 @@ class RecordingSaved(BaseModel):
     """
 
 
+class RecoveryStep(StrEnum):
+    """One step of the lost-login recovery ladder (ADRs 0006 and 0092)."""
+
+    refresh = "refresh"
+    """Declared `session.recovery.refresh` request through `page.request`."""
+    reimport = "reimport"
+    """Re-import from the Session's source."""
+    login = "login"
+    """The program's scripted `login` function."""
+    agent = "agent"
+    """The built-in Agent's login step."""
+    human_pause = "human_pause"
+    """A Human pause waiting for a person to log in."""
+
+
+class RecoveryStepOutcome(StrEnum):
+    """How one step of the lost-login recovery ladder ended."""
+
+    skipped = "skipped"
+    """The step did not run (unconfigured, disabled by setting, or cap reached)."""
+    failed = "failed"
+    """The step ran and did not restore the login."""
+    recovered = "recovered"
+    """The step restored the login and passed the Page check."""
+
+
+class RecoveryStepRecord(BaseModel):
+    """One step recorded in `logged_out`'s details (ADRs 0006 and 0092)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    outcome: RecoveryStepOutcome
+    """How it ended."""
+    reason: str
+    """Why it was skipped or did not recover."""
+    step: RecoveryStep
+    """Which step of the ladder."""
+
+
 class RedirectLimit1(BaseModel):
     """
     The browser's own count, 20 requests in a navigation's chain, its
@@ -3472,6 +5029,24 @@ class RedirectLimit(RootModel[RedirectLimit1 | RedirectLimit2 | RedirectLimit3])
     """
     The count of redirects a fetch follows at most, and what set it (ADR
     0118).
+    """
+
+
+class RedoneReport(BaseModel):
+    """
+    How much work a resumed Run redid after its prior run epoch stopped on a
+    failed write or crash (ADRs 0122 and 0142).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    attempts: Annotated[int, Field(ge=0)]
+    """In-flight attempts recovered and redone on resume."""
+    batch_writes: Annotated[int, Field(ge=0)]
+    """
+    Uncommitted writes from a rolled-back Run-state batch that had to be
+    redone on resume (`0` at `full` or after a clean stop).
     """
 
 
@@ -3764,6 +5339,13 @@ class RouteOverridesParams(BaseModel):
     """Another body, in Base64."""
     route_id: RouteId
     """The request."""
+    secret_headers: dict[str, Any] | None = None
+    """
+    Headers whose values carry a Secret placeholder (ADR 0092): resolved
+    at interception step 7 only when the request's host is on the
+    placeholder's bound domains, dropped on redirect to another domain,
+    and refused on a browser other code may read.
+    """
     url: str | None = None
     """Another URL, judged again by the domain policy."""
 
@@ -3903,8 +5485,8 @@ class RunMigrateParams(BaseModel):
     location: str | None = None
     """
     Where to write the Checkpoint the Run is resumed from, a path on the
-    engine's machine; by default where the engine keeps the Run's
-    Checkpoints, its own folder.
+    engine's machine or an object-storage URL (`s3://`, `gs://`, `az://`);
+    by default where the engine keeps the Run's Checkpoints, its own folder.
     """
     run_id: RunId
     """The Run's ID."""
@@ -3962,8 +5544,17 @@ class RunOwner2(BaseModel):
     attached: PrivateEndpoint
 
 
-class RunOwner(RootModel[RunOwner1 | RunOwner2]):
-    root: RunOwner1 | RunOwner2
+class RunOwner3(BaseModel):
+    """A Group member of a Daemon group, named by its Group member name (ADR 0055)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    group_member: str
+
+
+class RunOwner(RootModel[RunOwner1 | RunOwner2 | RunOwner3]):
+    root: RunOwner1 | RunOwner2 | RunOwner3
     """Where the engine that owns a live Run is reached (ADR 0031)."""
 
 
@@ -4004,10 +5595,13 @@ class RunResumeParams(BaseModel):
     )
     checkpoint: str | None = None
     """
-    A Checkpoint to resume from, a path on the engine's machine, which
-    becomes the Run's state in this engine's run folder; by default the
-    Run resumes from its run file on this machine.
+    A Checkpoint to resume from, a path on the engine's machine or an
+    object-storage URL (`s3://`, `gs://`, `az://`), which becomes the
+    Run's state in this engine's run folder; by default the Run resumes
+    from its run file on this machine.
     """
+    group_member: str | None = None
+    """Optional Group member pin in a Daemon group (ADR 0055)."""
     project: ProjectSettings | None = None
     """The project configuration the Client found, layer 3 (ADR 0083)."""
     rollback: bool | None = None
@@ -4288,11 +5882,14 @@ class SampleStorePutResult(BaseModel):
 
 class SandboxEnvironment(StrEnum):
     """
-    What refuses the user namespace Chromium's sandbox starts in, on a host
-    where a fix exists or the probe does not recognise the refusal (ADR
-    0049).
+    What refuses the user namespace Chromium's sandbox starts in, and a
+    process Plugin's confinement, on a host where a fix exists or the probe
+    does not recognise the refusal (ADRs 0033 and 0049): the engine's one
+    startup probe names it for both.
     """
 
+    wsl1 = "wsl1"
+    """WSL1, which offers neither seccomp nor user namespaces."""
     docker_default_seccomp = "docker_default_seccomp"
     """
     Docker's or containerd's default seccomp profile, which refuses
@@ -4306,13 +5903,90 @@ class SandboxEnvironment(StrEnum):
     apparmor_userns = "apparmor_userns"
     """
     Ubuntu's AppArmor restriction on unprivileged user namespaces, with
-    no profile that gives the browser one.
+    no profile that gives the browser, or Goodfetch's executable, one.
     """
     unknown = "unknown"
     """
     A refusal the probe does not recognise, such as
     `user.max_user_namespaces` at 0; the message names what it met.
     """
+
+
+class SavedIdentityInfo(BaseModel):
+    """Non-secret metadata about one Saved identity in the per-major store."""
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    access_mode: str
+    """The Access mode it was saved under (`standard`, `stealth`, or `identified`)."""
+    browser_family: str
+    """The browser family (`chromium`, `firefox`, or `webkit`)."""
+    cookie_count: Annotated[int, Field(ge=0)]
+    """Number of stored cookies."""
+    created_at: PointInTime
+    """When the Saved identity was first created."""
+    domain_expiries: list[DomainCookieExpiry] | None = None
+    """Earliest persistent cookie expiry per domain, sorted by domain (ADR 0056, ADR 0092)."""
+    domains: list[str]
+    """The distinct cookie and storage domains held (never secret values)."""
+    expires_at: PointInTime | None = None
+    """When the Saved identity will expire if unused; `null` when expiry is disabled."""
+    last_used_at: PointInTime
+    """When the Saved identity was last saved or reused."""
+    locale: str | None = None
+    """Its BCP 47 locale (language), when recorded."""
+    machine_bound: bool
+    """Whether the Saved identity is bound to this machine's identity (ADR 0056)."""
+    name: str
+    """The Saved identity's unique name within this Product major's store."""
+    origin_count: Annotated[int, Field(ge=0)]
+    """Number of stored origins."""
+    proxy_bound: bool
+    """Whether the Saved identity is bound to a proxy (ADR 0035)."""
+    source_kind: str | None = None
+    """The Session source kind it was imported from, when created by import."""
+    timezone_id: str | None = None
+    """Its IANA time zone ID, when recorded."""
+    updated_at: PointInTime
+    """When the Saved identity was last written or replaced."""
+    warnings: list[str] | None = None
+    """
+    Non-fatal warnings produced while importing this Saved identity (such as
+    excluded device-bound session cookies or browser-family differences, ADR 0056).
+    """
+    was_lent: bool
+    """
+    Whether the Saved identity was saved from a Session that was lent via
+    `page.lend()` (ADR 0089).
+    """
+
+
+class SavedIdentityMismatchDetails(BaseModel):
+    """What `saved_identity_mismatch` details (ADR 0035)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    actual: str
+    """What the opening Session asked for."""
+    expected: str
+    """What the Saved identity was saved with."""
+    field: str
+    """Which binding mismatched (`access_mode` or `proxy`)."""
+    name: str
+    """The Saved identity's name."""
+
+
+class SavedIdentityNotFoundDetails(BaseModel):
+    """What `saved_identity_not_found` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    name: str
+    """The Saved identity name that was not found or had expired."""
 
 
 class ScheduleCapExceededDetails(BaseModel):
@@ -4590,6 +6264,60 @@ class SecretInputRefusedReason(StrEnum):
     The receiving host was reached through an invalid-certificate
     exception (ADR 0042), so whoever holds its key may not be the site.
     """
+    other_code_may_read = "other_code_may_read"
+    """
+    The browser is shared with other code (a Borrowed browser, a shared
+    `cdp_url`, an open raw CDP session, or a Lent page), which could read
+    the typed value or header (ADR 0092).
+    """
+
+
+class SecretProviderNotSharedDetails(BaseModel):
+    """What `secret_provider_not_shared` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    placeholder: str
+    """
+    The Secret placeholder the value was for, or the setting's key where
+    no placeholder names it (such as `run_state.key_reference` or
+    `secrets.resolve_each_use`).
+    """
+    provider: str
+    """The local-only provider, by its scheme (`keychain` or `secretfile`)."""
+    reference: str
+    """The Secret reference."""
+
+
+class SecretResolveParams(BaseModel):
+    """
+    What `secret.resolve` asks a Secret provider Plugin for: the Secret
+    reference to resolve, under the scheme its manifest declares.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    reference: str
+    """The Secret reference to resolve (`plugin:<scheme>:<rest>`)."""
+
+
+class SecretResolveResult(BaseModel):
+    """
+    What a Secret provider Plugin answers to `secret.resolve`: the secret's
+    value, and no other field. Its `Debug` hides the value so a decoded answer
+    never reaches a log or panic message.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    value: str
+    """
+    The resolved secret value, immediately wrapped in a zeroizing
+    `SecretString` by the engine's driver.
+    """
 
 
 class SecretResolved(BaseModel):
@@ -4678,6 +6406,14 @@ class SessionClosed(BaseModel):
     )
 
 
+class SessionCookiesChanged(BaseModel):
+    """What `session.add_cookies` and `session.clear_cookies` answer once applied."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+
+
 class SessionEventName(StrEnum):
     """A Session's event a program listens to."""
 
@@ -4732,6 +6468,50 @@ class SessionId(RootModel[str]):
     """A Session of a Run, named by the engine when it opens it."""
 
 
+class SessionLoginEnded(BaseModel):
+    """What `session.on_login` answers when its Session closes."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+
+
+class SessionLoginHandleParams(BaseModel):
+    """
+    What `session.login` sends to the Client's registered `login` handler when
+    a page of its Session meets a login page (ADR 0092).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    id: RequestId
+    """The id of the `session.on_login` call whose handler is invoked."""
+    page_id: PageId
+    """
+    The page whose call met the login page; its turn is yielded while the
+    handler runs so its Gestures run freely.
+    """
+    session_id: SessionId
+    """The Session whose login expired."""
+    status: Annotated[int, Field(ge=0, le=65535)]
+    """The HTTP status of the login page response."""
+    url: str
+    """The URL of the login page that triggered recovery."""
+
+
+class SessionLoginHandled(BaseModel):
+    """
+    What the Client replies to `session.login` once its `login` function ends;
+    an error reply chains the exception onto `logged_out` if later steps do
+    not recover, or records it in the Run trace and Provenance if they do.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+
+
 class SessionOnEnded(BaseModel):
     """
     What `session.on` answers when its Session goes, closed or with its
@@ -4741,6 +6521,19 @@ class SessionOnEnded(BaseModel):
     model_config = ConfigDict(
         extra="allow",
     )
+
+
+class SessionOnLoginParams(BaseModel):
+    """
+    What `session.on_login` takes: the Session whose lost logins the program's
+    `login` function recovers.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    session_id: SessionId
+    """The Session."""
 
 
 class SessionOnParams(BaseModel):
@@ -4786,6 +6579,19 @@ class SessionParams(BaseModel):
     )
     session_id: SessionId
     """The Session."""
+
+
+class SessionReservedDetails(BaseModel):
+    """
+    What `session_reserved` details: the Session that already has an active
+    lending attach.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    session_id: SessionId
+    """The Session that is already reserved by an open attach."""
 
 
 class SessionSource1(BaseModel):
@@ -4841,7 +6647,17 @@ class SessionSource5(BaseModel):
     """A Chromium-family profile of it."""
     domains: list[str]
     """The registrable domains its data is read for."""
+    executable: str | None = None
+    """
+    Optional explicit path to that installed browser's executable;
+    when omitted, discovers the browser on standard OS install paths.
+    """
     kind: Literal["installed_browser"]
+    path: str | None = None
+    """
+    Optional non-default user data directory for the installed browser;
+    when omitted, resolves the OS default user data directory.
+    """
 
 
 class SessionSource6(BaseModel):
@@ -4855,6 +6671,11 @@ class SessionSource6(BaseModel):
     domains: list[str]
     """The registrable domains its navigation is bound to."""
     kind: Literal["running_browser"]
+    path: str | None = None
+    """
+    Optional user data directory holding `DevToolsActivePort`; when
+    omitted, resolves the OS default user data directory for `browser`.
+    """
 
 
 class SessionSource7(BaseModel):
@@ -4928,6 +6749,12 @@ class SettingsLayer(StrEnum):
     """An Operator policy."""
     user_configuration = "user_configuration"
     """User configuration."""
+    group_member = "group_member"
+    """
+    A Group member's own scope for machine-specific settings (ADRs 0028
+    and 0055): local addresses, TLS files and browser paths, applied only
+    on the named Group member.
+    """
     project_configuration = "project_configuration"
     """Project configuration."""
     recipe = "recipe"
@@ -4937,6 +6764,51 @@ class SettingsLayer(StrEnum):
     The run: a program's settings, a call's argument, a CLI flag or an
     Integration's form.
     """
+
+
+class SignatureBundle(BaseModel):
+    """
+    The signature bundle carried alongside a signed set (Plugin index or
+    Clean-up rules set, ADRs 0033 and 0047).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    issuer: str
+    """OIDC issuer bound into the signature."""
+    key_id: str
+    """Identifier of the verifying key in the trust root."""
+    signature: str
+    """
+    Base64-encoded Ed25519 signature over the domain-separated canonical
+    JSON payload and signer claims.
+    """
+    workflow: str
+    """Repository workflow reference bound into the signature."""
+
+
+class SignerIdentity(BaseModel):
+    """
+    The repository and workflow identity that signed a Plugin artifact or
+    index (ADR 0033).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    issuer: str
+    """
+    The OIDC issuer that minted the signing identity, such as
+    `https://token.actions.githubusercontent.com`.
+    """
+    repository: str
+    """
+    The source repository that owns the workflow, such as
+    `github.com/goodfetch/goodfetch`.
+    """
+    workflow: str
+    """The CI workflow reference that signed the artifact or index."""
 
 
 class SigningKeyCreateParams(BaseModel):
@@ -5161,6 +7033,24 @@ class SortOrder(StrEnum):
     """Largest first: the newest first, when sorting by time."""
 
 
+class Spend(BaseModel):
+    """A unit of a Plugin's spend outside the engine (ADR 0033)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    max_per_call: Annotated[int, Field(ge=0)]
+    """
+    The most of the unit one call spends, which the engine reserves
+    before the call.
+    """
+    price: str | None = None
+    """
+    Its price, such as `0.002 USD`; without one, a currency Limit treats
+    the unit as unbounded and refuses the call.
+    """
+
+
 class StartInput(StrEnum):
     """An input of a start that differs from the Run's."""
 
@@ -5210,6 +7100,23 @@ class StateFileFormat(StrEnum):
     """A CDP `Network.Cookie` array."""
     session_export = "session_export"
     """A session export bundle, opened with `key` (ADR 0015)."""
+
+
+class StatedPermission(BaseModel):
+    """
+    A permission with what it lets the Plugin do and what the engine cannot
+    check, in plain words, as an approval states them.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    cannot_check: str
+    """What the engine cannot check once it is approved."""
+    lets: str
+    """What it lets the Plugin do."""
+    permission: Permission
+    """The permission."""
 
 
 class StopReason2(BaseModel):
@@ -5262,6 +7169,20 @@ class StopReason5(BaseModel):
 
 
 class StopReason8(BaseModel):
+    """
+    It needed a new Usage ledger Slice from its Daemon group's Lead Daemon
+    (or local Group member), which could not be reached, and stopped at its
+    next safe point, resumable once reachable (ADR 0055): the stop of the
+    Error code `lead_unreachable`.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["lead_unreachable"]
+
+
+class StopReason9(BaseModel):
     """Its engine was lost while it ran, and another engine stopped it."""
 
     model_config = ConfigDict(
@@ -5270,7 +7191,7 @@ class StopReason8(BaseModel):
     kind: Literal["engine_lost"]
 
 
-class StopReason9(BaseModel):
+class StopReason10(BaseModel):
     """
     Its Attached engine stopped on a panic in a part every Run shares,
     and stopped it first, resumable by its Run ID (ADR 0148); a Daemon
@@ -5283,7 +7204,7 @@ class StopReason9(BaseModel):
     kind: Literal["engine_panicked"]
 
 
-class StopReason10(BaseModel):
+class StopReason11(BaseModel):
     """
     The resource governor ran out of a resource for it, and it stopped
     at its next safe point, resumable (ADRs 0040 and 0122).
@@ -5299,7 +7220,7 @@ class StopReason10(BaseModel):
     """The resource that ran out."""
 
 
-class StopReason11(UnknownMember):
+class StopReason12(UnknownMember):
     """A member this package does not know, which a newer engine may send: the tag it was sent in `tag`, the fields every member shares, and what else it carries as sent (ADR 0079)."""
 
     model_config = ConfigDict(
@@ -5345,6 +7266,21 @@ class StorageLevel(StrEnum):
     Its free space or inodes fell below `storage.critical_free`: every
     Run with an essential write there stops resumably.
     """
+
+
+class StreamRedirect(BaseModel):
+    """
+    Where a Client reconnects to receive a Run's event stream directly from its
+    owning Group member (ADR 0055).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    owner: str
+    """The owning Group member's name."""
+    url: str
+    """The owning Group member's `daemon.advertise_url`."""
 
 
 class StructuredTriggerDescription1(BaseModel):
@@ -5404,12 +7340,18 @@ class StructuredTriggerDescription(
 class SubscriptionEnded(BaseModel):
     """
     What `events.subscribe` answers when its subscription ends without the
-    Client cancelling it: the engine stopped.
+    Client cancelling it: the engine stopped, or the subscription redirected to
+    the Run's owning Group member (ADR 0055).
     """
 
     model_config = ConfigDict(
         extra="allow",
     )
+    redirect: StreamRedirect | None = None
+    """
+    Set when the Run is owned by another Group member advertising a
+    reachable `daemon.advertise_url` (ADR 0055).
+    """
 
 
 class Surface(StrEnum):
@@ -5452,6 +7394,30 @@ class Surface(StrEnum):
     (`POST /v1/rpc`, ADR 0027): its Runs outlive the HTTP request, and it
     is never a person surface.
     """
+
+
+class SyndicationSeed(BaseModel):
+    """
+    A syndication feed seed (ADRs 0093, 0119 and 0139): `syndication` names an
+    RSS 2.0, RSS 1.0 or Atom 1.0 feed. The engine reads it once the Run is
+    running, through the domain policy, Politeness and robots.txt, running no
+    handler; each entry's link is checked as an enqueue is, at depth 0, with
+    the Label of the first rule whose pattern matches its URL and no Payload,
+    and one no rule matches is not added, with `no_rule`, while one outside the
+    scope is not added, with `out_of_scope`. The seed widens the crawl's scope
+    by the host of the URL it names. In a batch crawl it is read once.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    rules: list[SitemapRule]
+    """
+    The rules that give each entry its Label, in order: the first whose
+    pattern matches the entry's URL wins.
+    """
+    syndication: str
+    """The URL of the RSS 2.0, RSS 1.0 or Atom 1.0 feed."""
 
 
 class Table(BaseModel):
@@ -5623,6 +7589,20 @@ class TooManyRedirectsDetails(BaseModel):
     """The URL each redirect followed led to, in order."""
     limit: RedirectLimit
     """The count it went past, and what set it."""
+
+
+class TouchscreenTapParams(BaseModel):
+    """What `page.touchscreen.tap` takes: the page and the point."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    page_id: PageId
+    """The page."""
+    x: float
+    """The point's distance from the viewport's left edge."""
+    y: float
+    """The point's distance from the viewport's top edge."""
 
 
 class TraceSaveAsParams(BaseModel):
@@ -6079,8 +8059,8 @@ class WallKind(StrEnum):
 
 class WallMarker(BaseModel):
     """
-    The `wall` marker of a Record whose page was read past a Wall (ADR
-    0052), which Dataset queries and every Export format filter on.
+    The `wall` marker of a page read past a Wall (ADR 0052), which Dataset
+    queries and every Export format filter on.
     """
 
     model_config = ConfigDict(
@@ -6170,6 +8150,81 @@ class WebSocketFrame(BaseModel):
     """The socket."""
 
 
+class WebStorageAction1(BaseModel):
+    """Reads all key-value pairs of the page's current origin."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    kind: Literal["items"]
+
+
+class WebStorageAction2(BaseModel):
+    """Reads one key of the page's current origin."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    key: str
+    """The storage key to read."""
+    kind: Literal["get_item"]
+
+
+class WebStorageAction3(BaseModel):
+    """Sets one key-value pair on the page's current origin."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    key: str
+    """The storage key to set."""
+    kind: Literal["set_item"]
+    value: str
+    """The string value to store."""
+
+
+class WebStorageAction4(BaseModel):
+    """Removes one key from the page's current origin."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    key: str
+    """The storage key to remove."""
+    kind: Literal["remove_item"]
+
+
+class WebStorageAction5(BaseModel):
+    """Clears all keys of the page's current origin."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    kind: Literal["clear"]
+
+
+class WebStorageAction(
+    RootModel[
+        WebStorageAction1
+        | WebStorageAction2
+        | WebStorageAction3
+        | WebStorageAction4
+        | WebStorageAction5
+    ]
+):
+    root: (
+        WebStorageAction1
+        | WebStorageAction2
+        | WebStorageAction3
+        | WebStorageAction4
+        | WebStorageAction5
+    )
+    """
+    One `WebStorage` action on `page.local_storage` or `page.session_storage`
+    (ADR 0092): `items`, `get_item`, `set_item`, `remove_item`, or `clear`.
+    """
+
+
 class WebhookInvalidReason(StrEnum):
     """Why a call is no verified delivery."""
 
@@ -6187,6 +8242,31 @@ class WebhookInvalidReason(StrEnum):
     `webhook-id`, `webhook-timestamp` or `webhook-signature` is
     missing.
     """
+
+
+class WidenedPermission(BaseModel):
+    """
+    A permission or capability that widened between the installed manifest and
+    the target release (ADR 0033, issue 924).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    from_: Annotated[str, Field(alias="from")]
+    """The previous narrower value."""
+    kind: str
+    """
+    What widened (`network_level`, `effects`, `page_script`,
+    `session_credentials`, `secret_value`, or `browser`).
+    """
+    statement: StatedPermission | None = None
+    """
+    Plain-word statement of the widened permission when it maps to a
+    [`Permission`].
+    """
+    to: str
+    """The new wider value."""
 
 
 class World(StrEnum):
@@ -6227,6 +8307,22 @@ class Actor3(BaseModel):
 class Actor(RootModel[Actor1 | Actor2 | Actor3 | Actor4]):
     root: Actor1 | Actor2 | Actor3 | Actor4
     """Who an entry's event was done by."""
+
+
+class AddCookiesParams(BaseModel):
+    """What `session.add_cookies` takes: the Session and the cookies to add."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    cookies: list[NewCookie]
+    """
+    The cookies to set. On a domain-bound Session, any cookie outside the
+    source's `domains` fails the whole call with `domain_not_allowed`
+    without writing any cookie.
+    """
+    session_id: SessionId
+    """The Session to add cookies to."""
 
 
 class AddInitScriptParams(BaseModel):
@@ -6395,6 +8491,40 @@ class CapabilityUnavailableDetails(BaseModel):
     """What it asks for, such as a Session source's kind."""
     layer: SettingsLayer
     """The layer that set it."""
+
+
+class CdpEndpointCloseParams(BaseModel):
+    """What `cdp_endpoint.close` takes: the lending endpoint to close."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    cdp_endpoint_id: CdpEndpointId
+    """The lending endpoint."""
+
+
+class CdpSessionCloseParams(BaseModel):
+    """What `cdp_session.close` takes: the CDP session to close."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    cdp_session_id: CdpSessionId
+    """The CDP session."""
+
+
+class CdpSessionEvent(BaseModel):
+    """What `cdp_session.event` carries: one raw CDP event from the page's target."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    cdp_session_id: CdpSessionId
+    """The CDP session."""
+    method: str
+    """The CDP event method name."""
+    params: Any
+    """The event's raw JSON parameters."""
 
 
 class CdpUrlNotAllowedDetails(BaseModel):
@@ -6614,6 +8744,53 @@ class Chunk(BaseModel):
     """Where its bytes start in the body."""
 
 
+class CleanUpRulesReport(BaseModel):
+    """
+    What a Run's report records of the Clean-up rules it held to (ADRs 0047
+    and 0139): the digest and publication date of the current version, and
+    each switch adopted at a Safe point under `clean_up.follow_latest`.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    published_at: PointInTime
+    """When that version was published, in RFC 3339."""
+    switches: list[CleanUpRulesSwitch] | None = None
+    """
+    Every switch to a newer Clean-up rules version adopted at a Safe point
+    under `clean_up.follow_latest`, in order; absent when none occurred.
+    """
+    version: str
+    """
+    The digest, `sha256:<hex>`, of the Clean-up rules version the Run held
+    to (the latest version adopted when `clean_up.follow_latest` switched).
+    """
+
+
+class ClearCookiesParams(BaseModel):
+    """
+    What `session.clear_cookies` takes: the Session and optional exact-match
+    filters (`name`, `domain`, `path`).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    domain: str | None = None
+    """
+    Clear only cookies for this domain. On a domain-bound Session, a domain
+    outside the source's `domains` fails with `domain_not_allowed`.
+    """
+    name: str | None = None
+    """Clear only cookies with this exact name."""
+    path: str | None = None
+    """Clear only cookies with this exact path."""
+    session_id: SessionId
+    """The Session whose cookies to clear."""
+
+
 class Concurrency(BaseModel):
     """Every kind's concurrency."""
 
@@ -6665,6 +8842,44 @@ class ConfigExplainParams(BaseModel):
     Run-layer values to explain with, as a Run's `settings` would give
     them.
     """
+
+
+class ConfinementUnavailableDetails(BaseModel):
+    """
+    What `confinement_unavailable` details, where the engine's startup
+    probe found the host cannot confine a Plugin (ADRs 0033 and 0049).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    environment: SandboxEnvironment
+    """
+    What keeps the host from confining it: the same environment that
+    explains the browser's sandbox.
+    """
+
+
+class ConformanceResult(BaseModel):
+    """
+    One conformance suite outcome recorded for a Plugin in the index or by a
+    local `plugin test` run.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    capabilities: dict[str, Outcome] | None = None
+    """
+    Outcome of each capability the suite declares (`proved`, `unproved` or
+    `failed`), in capability name order (ADR 0033).
+    """
+    engine_version: str
+    """The engine version the suite ran against."""
+    passed: bool
+    """Whether the Plugin passed the suite."""
+    suite: str
+    """The conformance suite name, such as `extract`."""
 
 
 class ConnectionOverloadedDetails(BaseModel):
@@ -6741,6 +8956,34 @@ class Contacts(BaseModel):
     """Its telephone numbers, from `tel:` links and from text."""
     social: list[SocialProfile]
     """Its social profiles, from links to the extractor's list of networks."""
+
+
+class Cookie(BaseModel):
+    """
+    One cookie of a Session, carrying Playwright's fields with an RFC 3339
+    UTC expiry (`null` for a session cookie; ADR 0092).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    domain: str
+    """The domain it is sent to, with a leading `.` for its subdomains too."""
+    expires: PointInTime | None = None
+    """When it expires, in RFC 3339 UTC; `null` for a session cookie."""
+    http_only: bool
+    """Whether scripts cannot read it."""
+    name: str
+    """Its name."""
+    path: str
+    """The path it is sent under."""
+    same_site: CookieSameSite
+    """Its `SameSite` attribute (`strict`, `lax`, or `none`)."""
+    secure: bool
+    """Whether it is sent over HTTPS only."""
+    value: str
+    """Its value."""
 
 
 class CreditParams(BaseModel):
@@ -7170,6 +9413,11 @@ class ExportedAuditEntry(BaseModel):
     What its kind records, such as a Secret reference and the domain it
     was sent to, never a secret's value.
     """
+    group_member: str | None = None
+    """
+    The Group member whose event this entry records, in a Daemon group
+    (ADR 0055); none on a single machine.
+    """
     hash: str
     """
     `SHA-256(previous hash ‖ RFC 8785 canonical JSON of the entry)`, in
@@ -7269,6 +9517,62 @@ class GotoParams(BaseModel):
     """When the navigation answers; `load` when absent."""
 
 
+class GroupFormed(BaseModel):
+    """What `group.init` answers."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    authority_key: str
+    """
+    The SHA-256 of the group's certificate authority's public key, as
+    `sha256/` and its standard base64.
+    """
+    lead_epoch: LeadEpoch
+    """The group's lead epoch: 1, the first."""
+    peer_address: str
+    """The `host:port` the peer listener took, which `group join` dials."""
+
+
+class GroupJoined(BaseModel):
+    """What `group.join` answers."""
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    certificate_expires_at: PointInTime
+    """
+    When the Group member certificate the Lead Daemon signed stops
+    being valid, in RFC 3339, UTC; the Daemon renews it before.
+    """
+    lead_epoch: LeadEpoch
+    """The group's lead epoch."""
+    peer_address: str
+    """The `host:port` the peer listener took."""
+
+
+class GroupLeadStatus(BaseModel):
+    """What `group.lead` answers."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    confirmed: bool
+    """Whether this Lead Daemon has confirmed its lead epoch and may act."""
+    confirmed_by_operator: bool
+    """
+    Whether an operator confirmed it with `--confirm` rather than a
+    majority of its last-known Group members.
+    """
+    lead_epoch: LeadEpoch
+    """The lead epoch this Lead Daemon leads at."""
+    name: str
+    """The Lead Daemon's Group member name."""
+    warning: str | None = None
+    """The warning ADR 0055 requires after hand confirmation."""
+
+
 class HelloParams(BaseModel):
     """What a `hello` says."""
 
@@ -7364,6 +9668,121 @@ class HumanPause(BaseModel):
     """Since when it waits."""
     until: str | None = None
     """The condition that ends it by itself, as text."""
+
+
+class HumanPauseResult(BaseModel):
+    """
+    What `page.pause` answers once its condition holds or a person answers
+    "Done" or "Hand back" (ADR 0092).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    person: str | None = None
+    """Who answered, when a person ended it; absent when `until` ended it."""
+    resolved_by: PauseResolvedBy
+    """Whether the `until` condition or a person's answer ended the pause."""
+    waited: Annotated[int, Field(ge=0)]
+    """How long the pause waited, in milliseconds."""
+
+
+class IdentityList(BaseModel):
+    """
+    What `identity.list` answers: every non-expired Saved identity in this
+    Product major's store, ordered by name.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    identities: list[SavedIdentityInfo]
+    """Every non-expired Saved identity, metadata only."""
+
+
+class IndexEntry(BaseModel):
+    """One Plugin listed in the Plugin index (ADR 0033)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    conformance: Annotated[
+        list[ConformanceResult] | None, Field(validate_default=True)
+    ] = []
+    """The conformance suite results CI recorded for this release."""
+    digest: str
+    """
+    The digest of its latest multi-platform OCI image index,
+    `sha256:<hex>`.
+    """
+    kinds: list[PluginKindName]
+    """The Plugin kinds it implements."""
+    name: str
+    """The Plugin's name."""
+    origin: Origin | None = Origin.third_party
+    """Whether it is first-party, third-party or a Private component."""
+    reference: str
+    """
+    Its OCI reference without digest, such as
+    `ghcr.io/goodfetch/plugins/kettle`.
+    """
+    signer: SignerIdentity
+    """
+    The repository and CI workflow identity expected to sign its
+    provenance attestation.
+    """
+
+
+class InstalledPluginInfo(BaseModel):
+    """
+    One installed Plugin in the shared Plugin store (ADRs 0033 and 0098;
+    issue 928).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    approvals: InstalledPluginApprovals | None = None
+    """
+    The Operator policy approval state for this Plugin, when any policy
+    fields are set.
+    """
+    available_in_product: bool
+    """
+    Whether at least one of the Plugin's kinds is carried by the running
+    Product (`false` marks e.g. a Sink or Fetch backend Plugin on Collie).
+    """
+    conformance: Annotated[
+        list[ConformanceResult] | None, Field(validate_default=True)
+    ] = []
+    """
+    Conformance suite results recorded in the cached Plugin index for this
+    Plugin, when listed.
+    """
+    digest: str | None = None
+    """The image index digest recorded beside its bundle, when known."""
+    kinds: list[PluginKindName]
+    """The Plugin kinds its manifest declares."""
+    name: str
+    """The Plugin's name."""
+    network_level: NetworkLevel
+    """What its manifest lets it reach on the network."""
+    settings_schema: Any | None = None
+    """
+    The JSON Schema of the Plugin's settings from its manifest, so a
+    surface can render its fields (ADR 0033).
+    """
+    signer: str | None = None
+    """
+    The signer identity recorded in the lockfile or Plugin index, when
+    known.
+    """
+    unsupported_kinds: list[PluginKindName] | None = None
+    """Kinds declared by the Plugin that the running Product does not carry."""
+    version: str
+    """Its installed version, from its manifest."""
 
 
 class KeyValueStoreBytes(BaseModel):
@@ -7487,6 +9906,79 @@ class KeyValueStoreSetParams(BaseModel):
     The value: any JSON but a top-level null, which `value_invalid`
     refuses; a nested null is kept.
     """
+
+
+class KeyboardInsertTextParams(BaseModel):
+    """What `page.keyboard.insert_text` takes: the page and the text."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    page_id: PageId
+    """The page."""
+    text: str
+    """The text, inserted whole."""
+
+
+class KeyboardKeyParams(BaseModel):
+    """
+    What `page.keyboard.down` and `page.keyboard.up` take: the page, and one
+    key.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    key: str
+    """
+    One key, by Playwright's key names, such as `Shift`, `ArrowLeft` or
+    `a`.
+    """
+    page_id: PageId
+    """The page."""
+
+
+class KeyboardPressParams(BaseModel):
+    """
+    What `page.keyboard.press` takes: the page, a key or a combination, and
+    how long each key stays down.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    delay: Annotated[int | None, Field(ge=0)] = None
+    """
+    The milliseconds between its keys going down and coming up; none
+    for no wait.
+    """
+    key: str
+    """
+    A key or a combination, such as `Enter`, `a` or `Shift+Tab`, by
+    Playwright's key names.
+    """
+    page_id: PageId
+    """The page."""
+
+
+class KeyboardTypeParams(BaseModel):
+    """
+    What `page.keyboard.type` takes: the page, the text, and how long each
+    key stays down.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    delay: Annotated[int | None, Field(ge=0)] = None
+    """
+    The milliseconds each key stays down, or a character with no key
+    waits before it is inserted; none for no wait.
+    """
+    page_id: PageId
+    """The page."""
+    text: str
+    """The text, typed one character at a time."""
 
 
 class LastRead(BaseModel):
@@ -7683,6 +10175,30 @@ class LogEvent(BaseModel):
     """
 
 
+class LoggedOutDetails(BaseModel):
+    """What `logged_out` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    judged_by: JudgedBy
+    """What judged it a login page."""
+    login_error: str | None = None
+    """
+    The exception raised by the program's `login` function, when it ran
+    and failed and no later step recovered (ADR 0092).
+    """
+    recoveries: Annotated[int | None, Field(ge=0)] = 0
+    """How many recovery attempts were made on this page (capped at 2)."""
+    status: Annotated[int, Field(ge=0, le=65535)]
+    """Its HTTP status."""
+    steps: Annotated[list[RecoveryStepRecord] | None, Field(validate_default=True)] = []
+    """
+    Each step of the recovery ladder and why it was skipped or did not
+    recover (ADRs 0006 and 0092; ticket #747).
+    """
+
+
 class MarkdownFormat(RootModel[Asked | MarkdownOptions]):
     root: Asked | MarkdownOptions
     """The `markdown` format of a request: `true`, or its options."""
@@ -7796,6 +10312,118 @@ class ModelUsage(BaseModel):
     The tokens, input and output, what the `model_tokens` Usage kind
     counts.
     """
+
+
+class MouseButtonParams(BaseModel):
+    """
+    What `page.mouse.down` and `page.mouse.up` take: the page, the button,
+    and which of a run of clicks it is.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    button: MouseButton | None = None
+    """The button; none for the left one."""
+    click_count: Annotated[int | None, Field(ge=1)] = None
+    """
+    Which of a run of clicks it is, from 1, as `UIEvent.detail`; none
+    for 1.
+    """
+    page_id: PageId
+    """The page."""
+
+
+class MouseClickParams(BaseModel):
+    """
+    What `page.mouse.click` takes: the page, the point, the button, how many
+    clicks, and how long the button stays down.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    button: MouseButton | None = None
+    """The button; none for the left one."""
+    click_count: Annotated[int | None, Field(ge=1, le=10)] = None
+    """How many clicks, one after the other; none for 1. At most 10."""
+    delay: Annotated[int | None, Field(ge=0)] = None
+    """
+    The milliseconds the button stays down at each click, and between
+    two clicks; none for no wait.
+    """
+    page_id: PageId
+    """The page."""
+    x: float
+    """The point's distance from the viewport's left edge."""
+    y: float
+    """The point's distance from the viewport's top edge."""
+
+
+class MouseDblclickParams(BaseModel):
+    """
+    What `page.mouse.dblclick` takes: the page, the point, the button, and
+    how long the button stays down.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    button: MouseButton | None = None
+    """The button; none for the left one."""
+    delay: Annotated[int | None, Field(ge=0)] = None
+    """
+    The milliseconds the button stays down at each click, and between
+    the two; none for no wait.
+    """
+    page_id: PageId
+    """The page."""
+    x: float
+    """The point's distance from the viewport's left edge."""
+    y: float
+    """The point's distance from the viewport's top edge."""
+
+
+class MouseMoveParams(BaseModel):
+    """
+    What `page.mouse.move` takes: the page, the point, and how many moves
+    the mouse makes to it.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    page_id: PageId
+    """The page."""
+    steps: Annotated[int | None, Field(ge=0, le=1000)] = None
+    """
+    The moves, evenly spaced from where the mouse is to the point, the
+    last on the point; none for one, as `0` is. At most 1000.
+    """
+    x: float
+    """The point's distance from the viewport's left edge."""
+    y: float
+    """The point's distance from the viewport's top edge."""
+
+
+class MouseWheelParams(BaseModel):
+    """What `page.mouse.wheel` takes: the page, and how far the wheel scrolls."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    delta_x: float
+    """
+    How far it scrolls right, in CSS pixels; a negative value scrolls
+    left.
+    """
+    delta_y: float
+    """
+    How far it scrolls down, in CSS pixels; a negative value scrolls
+    up.
+    """
+    page_id: PageId
+    """The page."""
 
 
 class NameLookupFailedDetails(BaseModel):
@@ -7979,12 +10607,17 @@ class NotInProductDetails(BaseModel):
     """
     install: str | None = None
     """
-    The command that installs the Product `needs` from the engine's own
-    channel, which `fix` names; none behind Goodfetch Cloud's gateway,
-    where an install would not help (ADR 0096).
+    The command that installs, from the engine's own channel, the
+    Product `fix` names: `needs`, or for a Group member the group's
+    Product, `product`; none behind Goodfetch Cloud's gateway, where an
+    install would not help (ADR 0096).
     """
     needs: Product
-    """The Product that carries what was asked."""
+    """
+    The Product that carries what was asked; for a Group member's
+    `hello` on the peer link, the Product that Group member runs (ADR
+    0095).
+    """
     product: Product
     """The running engine's Product."""
     product_version: ProductVersion
@@ -8147,6 +10780,23 @@ class PageOpened(BaseModel):
     """Its Session: the Run's default Session for `run.new_page`."""
 
 
+class PagePauseAnswerParams(BaseModel):
+    """
+    What `page.pause_answer` takes: the paused page, the person's answer, and
+    an optional note for `decline`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    answer: PauseAnswer
+    """The person's answer."""
+    note: str | None = None
+    """The person's note, carried by `human_pause_declined` when declining."""
+    page_id: PageId
+    """The paused page."""
+
+
 class PagePopup(BaseModel):
     """
     What `page.popup` reports: the page that opened a popup, and the
@@ -8230,6 +10880,21 @@ class PageRouteParams(BaseModel):
     """The URLs it answers."""
 
 
+class PageStorageParams(BaseModel):
+    """
+    What `page.local_storage` and `page.session_storage` take: the page and
+    the `WebStorage` action to perform on its current origin.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    action: WebStorageAction
+    """The `WebStorage` action to perform."""
+    page_id: PageId
+    """The page whose current origin's storage to access."""
+
+
 class PageValueInvalidDetails(BaseModel):
     """What `page_value_invalid` details."""
 
@@ -8249,6 +10914,25 @@ class PageValueInvalidDetails(BaseModel):
     """
 
 
+class PauseUntil2(BaseModel):
+    """The page's URL matches `url`."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["url"]
+    url: UrlMatcher
+    """The URL matcher, as `page.wait_for_url` takes it."""
+
+
+class PauseUntil(RootModel[PauseUntil1 | PauseUntil2]):
+    root: PauseUntil1 | PauseUntil2
+    """
+    The condition that ends a Human pause by itself (ADR 0092): a locator
+    becoming visible on the page, or the page's URL matching a `UrlMatcher`.
+    """
+
+
 class Period(BaseModel):
     """
     The period a Limit counts over, in an explicit IANA time zone, so that
@@ -8262,6 +10946,39 @@ class Period(BaseModel):
     """How long it counts."""
     time_zone: str
     """The IANA time zone its midnights are in, such as `Europe/Paris`."""
+
+
+class PermissionDiff(BaseModel):
+    """
+    The diff of permissions between an installed Plugin manifest and a target
+    release manifest (ADR 0033, issue 924).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    added: list[StatedPermission] | None = None
+    """
+    Permissions declared by the new release that were not in the installed
+    manifest.
+    """
+    removed: list[StatedPermission] | None = None
+    """
+    Permissions declared by the installed manifest that are no longer
+    requested by the new release.
+    """
+    requires_approval: bool
+    """
+    Whether this diff adds or widens any permission and therefore requires
+    explicit person approval before applying.
+    """
+    widened: list[WidenedPermission] | None = None
+    """
+    Permissions or capabilities that became wider in the new release (for
+    example a higher `network_level`, a broader wildcard domain, a Secret
+    escalated from injected reference to raw `secret_value`, or a changed
+    browser download digest).
+    """
 
 
 class Pinner1(BaseModel):
@@ -8300,6 +11017,352 @@ class PlanReport(BaseModel):
     """The steps that changed, each Agent task one entry (ADR 0100)."""
     version: Annotated[int | None, Field(ge=0)] = None
     """The version it used."""
+
+
+class PluginAddParams(BaseModel):
+    """What `plugin.add` takes."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    approve: bool | None = None
+    """
+    Whether the person approved the Plugin and each permission its
+    manifest declares, as they were shown before the call (ADR 0033):
+    the engine then allows it, pins it to its digest and approves those
+    permissions in the Operator policy, or answers the entry to put in
+    a policy managed elsewhere.
+    """
+    project: ProjectSettings | None = None
+    """
+    The project configuration the Client found, layer 3 (ADR 0083): the
+    lockfile goes beside it, else in the Goodfetch home's configuration
+    folder.
+    """
+    reference: str
+    """
+    The Plugin's OCI reference,
+    `<registry>/<repository>@sha256:<hex>` (where the repository's last
+    segment is `goodfetch-plugin-<name>` and the digest is its image
+    index's), or a Plugin name listed in the Plugin index (which resolves
+    to its pinned digest; a look-alike or ambiguous name without an exact
+    digest is refused with `plugin_name_ambiguous`). No tag names one,
+    since a tag moves.
+    """
+
+
+class PluginAdded(BaseModel):
+    """What `plugin.add` answers once the Plugin is installed and pinned."""
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    approval: PluginApproval | None = None
+    """Where the person's approval went, when they gave one."""
+    browsers: list[ManifestBrowser] | None = None
+    """
+    The browsers its manifest adds, each with its downloads per
+    platform.
+    """
+    digest: str
+    """
+    The digest of its multi-platform image index, `sha256:<hex>`, which
+    the lockfile pins.
+    """
+    env: dict[str, str] | None = None
+    """
+    The environment variables its manifest names, each by the setting
+    that values it.
+    """
+    files: list[str] | None = None
+    """The paths outside its bundle its manifest declares it may read."""
+    kinds: list[PluginKindName] | None = None
+    """The Plugin kinds its manifest declares."""
+    lockfile: str
+    """The lockfile that pins it."""
+    name: str
+    """The Plugin's name."""
+    network_level: NetworkLevel | None = NetworkLevel.none
+    """What its manifest lets it reach on the network."""
+    permissions: list[StatedPermission] | None = None
+    """
+    Each permission its manifest declares, with what it lets the Plugin
+    do and what the engine cannot check.
+    """
+    processes: list[str] | None = None
+    """The executables its manifest declares it may start."""
+    signer: SignerIdentity | None = None
+    """
+    The verified signer identity recorded from the artifact's provenance
+    attestation, when verified.
+    """
+    spend: dict[str, Spend] | None = None
+    """
+    The spend units its manifest declares outside the engine, each with
+    its maximum per call and optional price (ADR 0033).
+    """
+    version: str
+    """Its version, as its manifest names it."""
+
+
+class PluginAttestationInvalidDetails(BaseModel):
+    """What `plugin_attestation_invalid` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    digest: str
+    """The artifact's image index digest, `sha256:<hex>`."""
+    expected_signer: SignerIdentity | None = None
+    """The signer identity recorded in the Plugin index, when listed."""
+    found_signer: SignerIdentity | None = None
+    """The signer identity carried by the attestation, when readable."""
+    name: str
+    """The Plugin's name."""
+    reason: AttestationFailureReason
+    """Why verification failed."""
+
+
+class PluginLimitExceededDetails(BaseModel):
+    """What `plugin_limit_exceeded` details (ADR 0033)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    limit: Annotated[int, Field(ge=0)]
+    """
+    The enforced limit value (bytes for `memory`, seconds for `cpu_time`,
+    count for `processes` and `open_files`).
+    """
+    plugin: str
+    """The Plugin's name."""
+    resource: PluginResourceLimit
+    """Which resource limit was exceeded."""
+
+
+class PluginListParams(BaseModel):
+    """What `plugin.list` takes (ADR 0098, issue 928)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    project: ProjectSettings | None = None
+    """
+    The project configuration the Client found, layer 3 (ADR 0083): used
+    to read the project's lockfile and settings when present.
+    """
+
+
+class PluginListResult(BaseModel):
+    """What `plugin.list` answers (ADR 0098, issue 928)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    plugins: Annotated[
+        list[InstalledPluginInfo] | None, Field(validate_default=True)
+    ] = []
+    """Every installed Plugin in the shared Plugin store, sorted by name."""
+    product: Product
+    """The Product that answered the list (`collie` or `foxhound`)."""
+
+
+class PluginRemoveParams(BaseModel):
+    """What `plugin.remove` takes (ADR 0033, issue 928)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    name: str
+    """The name of the Plugin to remove."""
+    project: ProjectSettings | None = None
+    """
+    The project configuration the Client found, layer 3 (ADR 0083): the
+    lockfile beside it is updated, else the one in the Goodfetch home's
+    configuration folder.
+    """
+
+
+class PluginSearchResult(BaseModel):
+    """What `plugin.search` answers (ADR 0033, issue 919)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    expired: bool | None = None
+    """
+    Whether the cached Plugin index is past its expiry at the query
+    instant.
+    """
+    expires_at: str | None = None
+    """RFC 3339 expiry timestamp of the cached Plugin index, when present."""
+    index_version: Annotated[int | None, Field(ge=0)] = None
+    """
+    Freshness version of the cached Plugin index, when one has been
+    loaded or imported.
+    """
+    plugins: Annotated[list[IndexEntry] | None, Field(validate_default=True)] = []
+    """
+    Matching Plugins from the index, each carrying its kinds, signer
+    identity and conformance results.
+    """
+
+
+class PluginSetupResult(BaseModel):
+    """
+    What `plugin.setup` answers once the helper or Windows filter broker is
+    verified and installed (ADRs 0033 and 0039; issues 884 and 879).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    component: PluginSetupComponent
+    """Which component was verified and installed."""
+    helper_digest: str
+    """The SHA-256 digest (`sha256:<hex>`) of the verified binary bytes."""
+    helper_path: str
+    """
+    Where the verified `goodfetch-sandbox` helper or
+    `goodfetch-filter-broker.exe` binary was installed.
+    """
+    profile_loaded: bool
+    """
+    Whether `apparmor_parser --replace` loaded the Linux profile into the
+    kernel.
+    """
+    profile_path: str
+    """
+    Where the Linux AppArmor profile was installed (empty for Windows
+    `filter_broker`).
+    """
+    service_installed: bool | None = False
+    """Whether the Windows filter broker service was registered and started."""
+    service_name: str | None = None
+    """
+    Windows Service Control Manager name registered for `filter_broker`, if
+    applicable.
+    """
+    signer: SignerIdentity
+    """The verified signer identity carried by the attestation."""
+
+
+class PluginSignerChangedDetails(BaseModel):
+    """What `plugin_signer_changed` details (ADR 0033, issue 924)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    digest: str
+    """The target release's image index digest, `sha256:<hex>`."""
+    found_signer: SignerIdentity
+    """The verified signer identity of the target release."""
+    name: str
+    """The Plugin's name."""
+    previous_signer: str
+    """The signer identity previously recorded for the installed Plugin."""
+
+
+class PluginUnitUsage(BaseModel):
+    """
+    What a Run used of one spend unit a Plugin reported, and its price when
+    priced (ADR 0033).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    from_plugin: bool | None = True
+    """
+    Marks that this figure came from a Plugin rather than engine
+    measurement (ADRs 0016 and 0033).
+    """
+    plugin: str
+    """The Plugin's name."""
+    price: UsageAmount | None = None
+    """The price of those units, when priced, in millionths of its currency."""
+    quantity: Annotated[int, Field(ge=0)]
+    """The raw quantity reported, recorded in full."""
+    unit: str
+    """The spend unit's name, as declared in the manifest's `spend` table."""
+
+
+class PluginUpdateParams(BaseModel):
+    """What `plugin.update` takes (ADR 0033, issue 924)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    approve: bool | None = None
+    """
+    Whether the person approved any added or widened permissions shown in
+    the diff (writes the updated Operator policy entry).
+    """
+    approve_signer_change: bool | None = None
+    """
+    Whether the person explicitly approved a changed signer identity when
+    the new release's verified signer differs from the previously recorded
+    signer.
+    """
+    preview: bool | None = None
+    """
+    When `true`, inspect the target release and return its new digest,
+    signer identity and permission diff without modifying the Plugin store,
+    lockfile or Operator policy.
+    """
+    project: ProjectSettings | None = None
+    """
+    The project configuration the Client found, layer 3 (ADR 0083): the
+    lockfile beside it is updated, else the Goodfetch home's lockfile.
+    """
+    reference: str
+    """
+    The target release: either a digest-pinned OCI reference
+    `<registry>/<repository>@sha256:<hex>`, or a Plugin name listed in the
+    cached Plugin index (which resolves to its pinned digest).
+    """
+
+
+class PluginUpdated(BaseModel):
+    """What `plugin.update` answers (ADR 0033, issue 924)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    applied: bool
+    """
+    Whether the update was applied to the Plugin store and lockfile
+    (`false` on a `preview` call).
+    """
+    approval: PluginApproval | None = None
+    """Where the person's updated approval went, when written or managed."""
+    diff: PermissionDiff
+    """
+    The added, widened and removed permissions between the installed
+    release and the target release.
+    """
+    digest: str
+    """The target release's image index digest, `sha256:<hex>`."""
+    lockfile: str
+    """The lockfile that pins this Plugin."""
+    name: str
+    """The Plugin's name."""
+    previous_digest: str | None = None
+    """The previously installed image index digest, when recorded."""
+    previous_signer: str | None = None
+    """The signer identity previously recorded in the lockfile, when any."""
+    previous_version: str
+    """The previously installed version."""
+    signer: SignerIdentity | None = None
+    """The verified signer identity of the target release, when attested."""
+    signer_changed: bool
+    """
+    Whether the target release's signer differs from the previously
+    recorded signer.
+    """
+    version: str
+    """The target release's version."""
 
 
 class PolicyChange(BaseModel):
@@ -8361,6 +11424,32 @@ class PolicyWritten(BaseModel):
     """
     digest: str
     """The file's digest after the write, the version new Runs name."""
+
+
+class PolitenessStoreDegraded(BaseModel):
+    """
+    Payload of `politeness.store_degraded` (ADRs 0024 and 0053): emitted on
+    each affected Run's event stream when the Politeness store becomes
+    unreachable, when degraded admission stops at `politeness.degraded_max`,
+    and when the store reconnects.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    admission_stopped: bool
+    """
+    Whether `politeness.degraded_max` has elapsed and admission to shared
+    keys is stopped until the store reconnects.
+    """
+    degraded: bool
+    """Whether the Politeness store is currently unreachable (degraded)."""
+    degraded_max_ms: Annotated[int, Field(ge=0)]
+    """The configured `politeness.degraded_max` window in milliseconds."""
+    reason: str | None = None
+    """Why the Politeness store became unreachable, when `degraded` is `true`."""
+    run_id: RunId
+    """The affected Run's ID."""
 
 
 class PressParams(BaseModel):
@@ -8482,6 +11571,25 @@ class ResponseOrigin1(BaseModel):
 class ResponseOrigin(RootModel[ResponseOrigin1 | ResponseOrigin2]):
     root: ResponseOrigin1 | ResponseOrigin2
     """What answered a Record's request in place of the network."""
+
+
+class Revocation(BaseModel):
+    """
+    One entry of the Plugin index's revocation list (ADR 0033): revokes a
+    specific artifact digest, a signer identity, or both.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    digest: str | None = None
+    """The revoked multi-platform OCI image index digest, `sha256:<hex>`."""
+    reason: str
+    """Why the digest or signer was revoked."""
+    revoked_at: str
+    """When the revocation was issued, in RFC 3339."""
+    signer: SignerIdentity | None = None
+    """A revoked signer identity: revokes every Plugin attested by it."""
 
 
 class RouteAbortParams(BaseModel):
@@ -8617,6 +11725,37 @@ class RunAxes(BaseModel):
     """Whether its own checks prove what it committed, once it ended."""
 
 
+class RunBorrowParams(BaseModel):
+    """
+    What `run.borrow` takes: the Run to borrow into, the browser family, and
+    optionally a specific page target and browser context ID.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    browser: str | None = None
+    """
+    The browser engine kind the client is borrowing (`chromium`, `firefox`,
+    `webkit`). Defaults to `chromium`; Firefox and WebKit are refused with
+    `borrow_requires_cdp`.
+    """
+    browser_context_id: str | None = None
+    """
+    Optional CDP `BrowserContextID` of the borrowed page or context.
+    Multiple borrows in the same Run with the same `browser_context_id`
+    share one Session of the Run.
+    """
+    run_id: RunId
+    """The Run whose Session (and optional Page) the borrowed browser serves."""
+    target_id: str | None = None
+    """
+    Optional CDP target ID of an existing page to borrow immediately
+    (`run.borrow(page)`). Omitting it borrows the browser/context alone
+    (`run.borrow(browser)`).
+    """
+
+
 class RunCheckpointParams(BaseModel):
     """What `run.checkpoint` takes."""
 
@@ -8625,10 +11764,11 @@ class RunCheckpointParams(BaseModel):
     )
     location: str | None = None
     """
-    Where to write the Checkpoint, a path on the engine's machine; by
-    default where the engine keeps the Run's Checkpoints, its own folder.
-    The catalog's caller alone gives it, such as Goodfetch Cloud: an
-    SDK's `checkpoint()` takes no path, which would break on a Daemon or
+    Where to write the Checkpoint, a path on the engine's machine or an
+    object-storage URL (`s3://`, `gs://`, `az://`); by default where the
+    engine keeps the Run's Checkpoints, its own folder. The catalog's
+    caller alone gives it, such as Goodfetch Cloud: an SDK's
+    `checkpoint()` takes no path, which would break on a Daemon or
     Goodfetch Cloud (ADR 0102).
     """
     run_id: RunId
@@ -8753,6 +11893,11 @@ class RunStartParams(BaseModel):
     resumes the Run accepts (ADR 0033), where it would otherwise refuse
     the resume.
     """
+    group_member: str | None = None
+    """
+    Optional Group member pin in a Daemon group (ADR 0055): the Lead Daemon
+    places the Run on this named Group member when eligible.
+    """
     limits: list[RunLimit] | None = None
     """
     The Run's own Limits (ADRs 0041 and 0080): at most one per Usage
@@ -8816,7 +11961,7 @@ class RunStarted(BaseModel):
     catalog marks Foxhound's, Foxhound from then on.
     """
     run_id: RunId
-    """The Run's ID."""
+    """The Run's ID (or the Partitioned crawl ID for a Partitioned crawl)."""
     started_as: StartedAs
     """Whether the start began it."""
 
@@ -8849,6 +11994,21 @@ class RunStorage(BaseModel):
     """The space left on it to the engine's user, in bytes."""
     level: StorageLevel
     """The level."""
+
+
+class SaveIdentityParams(BaseModel):
+    """
+    What `session.save_identity` takes: the Session and the name under which
+    to save its cookies and storage (ADR 0092).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    name: str
+    """The Saved identity's name."""
+    session_id: SessionId
+    """The Session whose login is saved."""
 
 
 class ScheduleCreated(BaseModel):
@@ -9019,11 +12179,11 @@ class SecretInputRefusedDetails(BaseModel):
     """The Secret reference."""
 
 
-class Seed(RootModel[RequestSeed | SitemapSeed]):
-    root: RequestSeed | SitemapSeed
+class Seed(RootModel[RequestSeed | SitemapSeed | SyndicationSeed]):
+    root: RequestSeed | SitemapSeed | SyndicationSeed
     """
-    What a crawl starts from (ADR 0093): a request, or a sitemap seed, which
-    seeds the entries of a site's sitemaps.
+    What a crawl starts from (ADR 0093): a request, a sitemap seed, or a
+    syndication seed, which seeds the entries of an RSS or Atom feed.
     """
 
 
@@ -9045,6 +12205,38 @@ class SeedBatch(BaseModel):
     """The id of the `run.add_seeds` call."""
     seeds: Annotated[list[Seed] | None, Field(validate_default=True)] = []
     """The seeds, in order."""
+
+
+class SessionCookiesParams(BaseModel):
+    """
+    What `session.cookies` takes: the Session and an optional list of URLs to
+    filter cookies by.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    session_id: SessionId
+    """The Session whose cookies to read."""
+    urls: list[str] | None = None
+    """
+    When present, return only cookies that would be sent to at least one of
+    these URLs. On a domain-bound Session, any URL outside the source's
+    `domains` fails with `domain_not_allowed`.
+    """
+
+
+class SessionCookiesResult(BaseModel):
+    """What `session.cookies` answers: the matching cookies."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    cookies: list[Cookie]
+    """
+    The matching cookies, bounded to the Session source's `domains` when
+    bound.
+    """
 
 
 class SessionRouteParams(BaseModel):
@@ -9279,6 +12471,7 @@ class StopReason(
         | StopReason9
         | StopReason10
         | StopReason11
+        | StopReason12
     ]
 ):
     root: (
@@ -9293,6 +12486,7 @@ class StopReason(
         | StopReason9
         | StopReason10
         | StopReason11
+        | StopReason12
     )
     """Why a Run stopped (ADRs 0029, 0080 and 0102)."""
 
@@ -9656,6 +12850,8 @@ class CatalogRunStartParams(BaseModel):
     then frees only the value, `run.finish` waits for its end and
     `run.stop` stops it.
     """
+    group_member: str | None = None
+    """Optional Group member pin in a Daemon group (ADR 0055)."""
     limits: list[RunLimit] | None = None
     """The Run's own Limits, as `run.start`'s."""
     project: ProjectSettings | None = None
@@ -9746,6 +12942,12 @@ class EventsSubscribeParams(BaseModel):
     the engine no longer holds it or another engine instance gave it, as
     after a Daemon restart. Absent, it starts with the next event.
     """
+    run_id: RunId | None = None
+    """
+    The Run whose events are subscribed to in a Daemon group (ADR 0055):
+    when another Group member owns it, the stream redirects to its
+    `daemon.advertise_url` when set or forwards over the peer link.
+    """
     system_info: bool | None = None
     """
     Whether it also takes `engine.system_info`, the Resource governor's
@@ -9772,6 +12974,12 @@ class ExplainedSetting(BaseModel):
     Whether it is fixed for a Run's life: a resume that changes it is
     refused with `setting_not_applicable`, and only a new Run takes
     another value (ADRs 0102 and 0120).
+    """
+    inactive: list[str] | None = None
+    """
+    For `sinks`, the names of inherited Sinks that are inactive for this
+    Run because none of their Datasets are declared by the crawl (or the
+    Run is a Collie Run), in name order (ADR 0103).
     """
     key: str
     """Its key."""
@@ -9822,7 +13030,7 @@ class ExplainedSetting(BaseModel):
 class FillParams(BaseModel):
     """
     What `locator.fill` takes: the locator whose field it fills, and the
-    text.
+    text or Secret placeholder name.
     """
 
     model_config = ConfigDict(
@@ -9830,8 +13038,17 @@ class FillParams(BaseModel):
     )
     locator: Locator
     """The locator."""
+    secret: str | None = None
+    """
+    A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):
+    resolved at the moment of use only when the target field's frame is on
+    the placeholder's bound domains and no other code may read the browser.
+    """
     value: str
-    """The text the field holds afterwards; an empty text clears it."""
+    """
+    The text the field holds afterwards, or a `%name%` Secret placeholder
+    (ADR 0092); an empty text clears it (or accompanies `secret`).
+    """
 
 
 class FormatsRequest(BaseModel):
@@ -9913,6 +13130,46 @@ class HelloResult(BaseModel):
     `calls_in_flight` (ADR 0038's note of 2026-11-21; issue 3193). A
     setting that resolves no timeout is left out; empty from an engine
     that resolves none, such as the Scripted engine.
+    """
+
+
+class IdentityImportParams(BaseModel):
+    """
+    What `identity.import` takes: the Saved identity's name, its Session source,
+    and optional identity/proxy overrides allowed at import time (ADR 0056).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    access_mode: str | None = None
+    """
+    Optional Access mode at import (`standard` by default, or `stealth`;
+    `identified` is refused per ADR 0056). Ignored for a `session_export`
+    bundle, which keeps its saved Access mode.
+    """
+    locale: str | None = None
+    """
+    Optional BCP 47 locale (language) of the source browser; inferred from
+    the host when omitted.
+    """
+    name: str
+    """The name under which to store the imported Saved identity."""
+    proxy_country: str | None = None
+    """Optional ISO 3166-1 alpha-2 country code of the proxy binding."""
+    proxy_kind: ProxyKind | None = None
+    """Optional proxy kind of the proxy binding."""
+    proxy_server: str | None = None
+    """
+    Optional proxy server (`scheme://host:port`, without credentials) bound
+    to this imported identity (ADR 0056).
+    """
+    source: SessionSource
+    """The Session source to import (`state_file`, `cookie_header`, etc.)."""
+    timezone_id: str | None = None
+    """
+    Optional IANA time zone ID of the source browser; inferred from the
+    host when omitted.
     """
 
 
@@ -10159,6 +13416,31 @@ class PageField(RootModel[ValueField | ListField | RowsField]):
     """One named field (ADR 0147): a value field, a list or rows."""
 
 
+class PagePauseParams(BaseModel):
+    """
+    What `page.pause` takes: the page, why it waits, the optional `until`
+    condition, and its optional `timeout`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    page_id: PageId
+    """The page."""
+    reason: str | None = None
+    """Why the program paused, shown to the person."""
+    timeout: Annotated[int | None, Field(ge=0)] = None
+    """
+    How long the pause may wait, in milliseconds, at least 1: absent for
+    `timeout.human_pause`, `null` for no limit (ADR 0080).
+    """
+    until: PauseUntil | None = None
+    """
+    The condition that ends the pause by itself; a person's "Done" or
+    "Hand back" is accepted only while it holds.
+    """
+
+
 class PageRead(BaseModel):
     """
     What `page.read` answers: each field's value by its name, and each
@@ -10195,6 +13477,35 @@ class PageReadParams(BaseModel):
     """The page."""
 
 
+class PluginIndex(BaseModel):
+    """
+    The Plugin index document (`plugin-index/index.json`, ADRs 0033, 0052
+    and 0066): no `major.minor` format version, carrying only its monotonic
+    freshness `version`, signing and expiry timestamps, listed Plugins and
+    revocation list.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    expires_at: str
+    """When this index expires (14 days after signing), in RFC 3339."""
+    plugins: Annotated[list[IndexEntry] | None, Field(validate_default=True)] = []
+    """
+    The Plugins currently listed in the index. Delisting removes an entry
+    here without adding it to `revocations`.
+    """
+    revocations: Annotated[list[Revocation] | None, Field(validate_default=True)] = []
+    """Revoked digests and signer identities."""
+    signed_at: str
+    """When CI signed this index, in RFC 3339."""
+    version: Annotated[int, Field(ge=0)]
+    """
+    Monotonic freshness version: an index with an older version than the
+    last seen is refused as stale.
+    """
+
+
 class RecipeStartParams(BaseModel):
     """What `recipe.start` takes."""
 
@@ -10207,6 +13518,8 @@ class RecipeStartParams(BaseModel):
     then frees only the value, `run.finish` waits for its end and
     `run.stop` stops it.
     """
+    group_member: str | None = None
+    """Optional Group member pin in a Daemon group (ADR 0055)."""
     limits: list[RunLimit] | None = None
     """The Run's own Limits, as `run.start`'s."""
     project: ProjectSettings | None = None
@@ -10483,6 +13796,16 @@ class RunUsage(BaseModel):
     """Its Paid fetches, by currency (ADR 0045)."""
     paid_solves: list[UsageAmount] | None = None
     """Its paid solves, by currency (ADR 0035)."""
+    plugin_streams: list[PluginStreamUsage] | None = None
+    """
+    Its Plugins' opaque `net.connect` and `proxy_tcp` streams, by
+    destination (`host:port`), in destination order (ADR 0033).
+    """
+    plugin_units: list[PluginUnitUsage] | None = None
+    """
+    Its Plugins' reported raw spend units, by Plugin and unit, with each
+    unit's price when priced (ADR 0033), in Plugin then unit order.
+    """
     plugins: list[PluginUsage] | None = None
     """
     Its calls into Plugin kinds' implementations, of every form, and the
@@ -10536,6 +13859,12 @@ class SettingsExplanation(BaseModel):
     )
     files: list[SettingsFile]
     """The files of the configuration layers, lowest first."""
+    plugins: list[PluginSettingsSchema] | None = None
+    """
+    Each installed Plugin whose manifest declares a `settings_schema`,
+    by name, with that schema: what `plugins.<name>.settings` takes
+    (ADR 0033). Explaining keys that leave `plugins` out lists none.
+    """
     policy_version: str | None = None
     """
     The Operator policy's version, `sha256:` and the first 16 hex digits
@@ -10544,6 +13873,21 @@ class SettingsExplanation(BaseModel):
     """
     settings: list[ExplainedSetting]
     """Each setting, by key."""
+
+
+class SignedBundle(BaseModel):
+    """
+    A signed, versioned, expiring set together with its [`SignatureBundle`]
+    (ADRs 0033 and 0047).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    bundle: SignatureBundle
+    """The signature bundle verifying `payload`."""
+    payload: PluginIndex
+    """The signed document."""
 
 
 class UsageListResult(BaseModel):
@@ -10599,6 +13943,19 @@ class FormatsParams(BaseModel):
     """The page."""
 
 
+class PluginIndexImportParams(BaseModel):
+    """What `plugin.index_import` takes (ADR 0033, issue 919)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    bundle: SignedBundle
+    """
+    The signed Plugin index bundle to verify offline against the release's
+    trust root and persist in the Goodfetch home.
+    """
+
+
 class RecordRead(BaseModel):
     """What `$/record` carries: the next Record a `run.records` call reads."""
 
@@ -10628,6 +13985,12 @@ class RunReport(BaseModel):
     """
     checkpoint: Checkpoint | None = None
     """The last Checkpoint written of it in this engine, when one was."""
+    clean_up_rules: CleanUpRulesReport | None = None
+    """
+    The Clean-up rules version and publication date the Run held to, and
+    any switches adopted under `clean_up.follow_latest` (ADRs 0047 and
+    0139).
+    """
     completeness: Completeness
     """Whether its results cover its scope."""
     completeness_reasons: list[AxisReason] | None = None
@@ -10655,6 +14018,12 @@ class RunReport(BaseModel):
     """
     recording: RecordingReport | None = None
     """What it did with the Response recording its start named (ADR 0105)."""
+    redone: RedoneReport | None = None
+    """
+    How much work a resumed Run redid after its prior epoch stopped with
+    uncommitted Run-state batch writes or in-flight attempts (ADRs 0122
+    and 0142). Absent when nothing was redone.
+    """
     run_id: RunId
     """The Run's ID."""
     settings: list[ExplainedSetting] | None = None

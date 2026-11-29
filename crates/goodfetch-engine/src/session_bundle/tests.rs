@@ -28,7 +28,7 @@ const WORK: u8 = 2;
 /// Limits a test's bundle meets or passes at once.
 const LIMITS: Limits = Limits {
     work_factor: WORK,
-    document_bytes: 1_024,
+    document_bytes: 4_096,
 };
 
 fn reference(text: &str) -> SecretReference {
@@ -61,6 +61,7 @@ fn session(cookie: &str) -> SessionExport {
                 value: SessionValue::new("payment"),
             }],
         }],
+        identity: None,
     }
 }
 
@@ -245,7 +246,10 @@ fn bytes_of_no_bundle_are_not_a_bundle(#[case] bundle: Vec<u8>) {
     "excessive_work"
 )]
 #[case::too_large(
-    seal_document(&vec![b' '; 1_025], &passphrase("p")),
+    seal_document(
+        &vec![b' '; usize::try_from(LIMITS.document_bytes).unwrap() + 1],
+        &passphrase("p")
+    ),
     "too_large"
 )]
 fn a_bundle_past_the_import_limits_is_refused(#[case] bundle: Vec<u8>, #[case] failure: &str) {

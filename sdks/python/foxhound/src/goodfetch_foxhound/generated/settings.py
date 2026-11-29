@@ -33,6 +33,35 @@ class BrowserGeolocation(TypedDict):
     """Longitude in degrees, from -180 to 180."""
 
 
+class BrowserHost(TypedDict):
+    """What `browser.host` holds: the Browser host a Run's Sessions drive their
+    browsers through (ADRs 0022, 0056 and 0096).
+    """
+
+    address: str
+    """The Browser host's address, such as `127.0.0.1:9444`,
+    `ws://127.0.0.1:9444` or `wss://browser-host.example:9444`. Under
+    `mode = "personal"`, the engine listens here for the person's
+    `browser-host --connect` process. A non-loopback address without TLS
+    (`wss://`) is refused, as `daemon run` refuses one (ADRs 0017 and 0022).
+    """
+
+    mode: NotRequired[Literal["hosted", "personal"] | None]
+    """Whether this Browser host is operator-hosted (`hosted`, default) or a
+    person's own outbound host (`personal`, ADR 0056).
+    """
+
+    token: NotRequired[str | None]
+    """Secret reference holding the Browser host's authentication token (such
+    as `env:BROWSER_HOST_TOKEN`), never a bare token value.
+    """
+
+    token_file: NotRequired[str | None]
+    """Path to the file holding the Browser host's authentication token (what
+    `browser-host --token-file` reads).
+    """
+
+
 class BrowserViewport(TypedDict):
     """A page's viewport size in CSS pixels (spec #578, SA-23): both dimensions
     at least 1. Default is 1280×720, Playwright's; `null` clears it for the
@@ -103,6 +132,12 @@ class ConnectionBrowserSettings(TypedDict):
     `browser.headless_shell`.
     """
 
+    host: NotRequired[BrowserHost | None]
+    """The Browser host a Run's Sessions drive their browsers through (ADRs 0022 and 0096): `{ address, token_file }` or `{ address, token }`, where `token` is a Secret reference such as `env:BROWSER_HOST_TOKEN`. Left unset (`null`), Sessions launch browsers locally; changing this setting alone moves the same program between a local browser and a Browser host. A non-loopback address without TLS (`wss://`) is refused. Only the program's own code, configuration and Operator policy set it.
+
+    `browser.host`.
+    """
+
     is_mobile: NotRequired[bool]
     """Whether the Session's pages emulate a mobile viewport (`meta viewport` tag and mobile layout): `false` by default (Playwright's `isMobile`). Chromium only: `true` outside Chromium raises `capability_unavailable`. Set where a Session opens or above, never per page, and refused where a Borrowed browser's Session opens.
 
@@ -166,6 +201,94 @@ class ConnectionCacheSettings(TypedDict):
     """
 
 
+class ConnectionCheckpointObjectStorageAzSettings(TypedDict):
+    """The `checkpoint.object_storage.az` settings of `FoxhoundSettings`."""
+
+    account: NotRequired[str | None]
+    """Azure Storage account name used for `az://` Checkpoints.
+
+    `checkpoint.object_storage.az.account`.
+    """
+
+    account_key: NotRequired[str | None]
+    """Secret reference for the Base64-encoded Azure Storage `SharedKey` used for `az://` Checkpoints.
+
+    `checkpoint.object_storage.az.account_key`.
+    """
+
+    endpoint: NotRequired[str | None]
+    """Endpoint URL for `az://` Checkpoints, such as an Azurite emulator URL; defaults to `https://<account>.blob.core.windows.net`.
+
+    `checkpoint.object_storage.az.endpoint`.
+    """
+
+    sas_token: NotRequired[str | None]
+    """Secret reference for the Azure Storage SAS query token used for `az://` Checkpoints when `account_key` is not set.
+
+    `checkpoint.object_storage.az.sas_token`.
+    """
+
+
+class ConnectionCheckpointObjectStorageGsSettings(TypedDict):
+    """The `checkpoint.object_storage.gs` settings of `FoxhoundSettings`."""
+
+    access_token: NotRequired[str | None]
+    """Secret reference for the `OAuth2` bearer access token used for `gs://` Checkpoints.
+
+    `checkpoint.object_storage.gs.access_token`.
+    """
+
+    endpoint: NotRequired[str | None]
+    """Endpoint URL for `gs://` Checkpoints; defaults to `https://storage.googleapis.com`.
+
+    `checkpoint.object_storage.gs.endpoint`.
+    """
+
+
+class ConnectionCheckpointObjectStorageS3Settings(TypedDict):
+    """The `checkpoint.object_storage.s3` settings of `FoxhoundSettings`."""
+
+    access_key_id: NotRequired[str | None]
+    """Secret reference for the AWS access key ID used for `s3://` Checkpoints.
+
+    `checkpoint.object_storage.s3.access_key_id`.
+    """
+
+    endpoint: NotRequired[str | None]
+    """Endpoint URL for `s3://` Checkpoints, for S3-compatible stores such as R2 or `RustFS`; defaults to AWS S3 for the configured region.
+
+    `checkpoint.object_storage.s3.endpoint`.
+    """
+
+    region: NotRequired[str | None]
+    """Signing region for `s3://` Checkpoints; defaults to `us-east-1`.
+
+    `checkpoint.object_storage.s3.region`.
+    """
+
+    secret_access_key: NotRequired[str | None]
+    """Secret reference for the AWS secret access key used for `s3://` Checkpoints.
+
+    `checkpoint.object_storage.s3.secret_access_key`.
+    """
+
+    session_token: NotRequired[str | None]
+    """Optional Secret reference for the AWS session token used for temporary credentials on `s3://` Checkpoints.
+
+    `checkpoint.object_storage.s3.session_token`.
+    """
+
+
+class ConnectionCheckpointObjectStorageSettings(TypedDict):
+    """The `checkpoint.object_storage` settings of `FoxhoundSettings`."""
+
+    az: NotRequired[ConnectionCheckpointObjectStorageAzSettings]
+
+    gs: NotRequired[ConnectionCheckpointObjectStorageGsSettings]
+
+    s3: NotRequired[ConnectionCheckpointObjectStorageS3Settings]
+
+
 class ConnectionCheckpointSettings(TypedDict):
     """The `checkpoint` settings of `FoxhoundSettings`."""
 
@@ -175,6 +298,8 @@ class ConnectionCheckpointSettings(TypedDict):
     `checkpoint.interval`.
     """
 
+    object_storage: NotRequired[ConnectionCheckpointObjectStorageSettings]
+
 
 class ConnectionCleanUpSettings(TypedDict):
     """The `clean_up` settings of `FoxhoundSettings`."""
@@ -183,6 +308,12 @@ class ConnectionCleanUpSettings(TypedDict):
     """How long fetching a version of the Clean-up rules from its sources may take at a Run's start or resume: past it, a Run holds to the newest version this machine has, and a `clean_up.version` it cannot fetch refuses the start. 30 s.
 
     `clean_up.fetch_timeout`.
+    """
+
+    follow_latest: NotRequired[bool | None]
+    """Whether a Run adopts a newly published Clean-up rules version at its next Safe point instead of keeping the version it started with pinned for its whole life. Unset (`null`, the default) is on in a Continuous crawl (`crawl.continuous.enabled: true`) and off elsewhere; `false` keeps the rules pinned even in a Continuous crawl. A `clean_up.version` digest still pins the exact version.
+
+    `clean_up.follow_latest`.
     """
 
     update: NotRequired[Literal["release", "daily", "upstream"]]
@@ -197,6 +328,132 @@ class ConnectionCleanUpSettings(TypedDict):
     `clean_up.version`.
     """
 
+
+class CodeSourcesImap(TypedDict):
+    """An IMAP mailbox, reading recent messages over TCP or TLS."""
+
+    host: str
+    """The IMAP server host."""
+
+    mailbox: NotRequired[str]
+    """The mailbox to examine; defaults to `"INBOX"`."""
+
+    password: str
+    """The IMAP password, as a Secret reference."""
+
+    port: NotRequired[int]
+    """The IMAP server port; defaults to 993."""
+
+    tls: NotRequired[bool | None]
+    """Whether to connect over TLS; defaults to `true` except on loopback
+    non-993 ports when unset.
+    """
+
+    type: Literal["imap"]
+
+    username: str
+    """The IMAP username, as a Secret reference."""
+
+
+class CodeSourcesGmail(TypedDict):
+    """Gmail API messages read using OAuth credentials."""
+
+    credentials: str
+    """The Gmail OAuth credentials (bearer token or JSON with
+    `access_token`), as a Secret reference.
+    """
+
+    endpoint: NotRequired[str | None]
+    """Optional Gmail API base URL override; defaults to
+    `https://gmail.googleapis.com`.
+    """
+
+    type: Literal["gmail"]
+
+
+class CodeSourcesMicrosoftGraph(TypedDict):
+    """Microsoft Graph mail API using client-credentials OAuth."""
+
+    authority: NotRequired[str | None]
+    """Optional Entra token authority base URL override; defaults to
+    `https://login.microsoftonline.com`.
+    """
+
+    client_id: str
+    """The application (client) ID, as a Secret reference."""
+
+    client_secret: str
+    """The application client secret, as a Secret reference."""
+
+    endpoint: NotRequired[str | None]
+    """Optional Graph API base URL override; defaults to
+    `https://graph.microsoft.com`.
+    """
+
+    mailbox: str
+    """The mailbox user principal name or ID."""
+
+    tenant: str
+    """The Microsoft Entra tenant ID or domain."""
+
+    type: Literal["microsoft_graph"]
+
+
+class CodeSourcesWebhook(TypedDict):
+    """A local HTTP webhook path receiving posted email or SMS payloads."""
+
+    listen: NotRequired[str | None]
+    """Optional loopback listen address (`host:port`) for the webhook
+    receiver.
+    """
+
+    path: str
+    """The HTTP path (starting with `/`) that accepts posted code payloads."""
+
+    type: Literal["webhook"]
+
+
+class CodeSourcesEndpoint(TypedDict):
+    """A custom HTTP endpoint polled for messages."""
+
+    headers: NotRequired[Mapping[str, str]]
+    """Additional request headers, each value a Secret reference."""
+
+    type: Literal["endpoint"]
+
+    url: str
+    """The HTTP(S) URL to poll."""
+
+
+class CodeSourcesTwilio(TypedDict):
+    """Twilio SMS Messages API."""
+
+    account_sid: str
+    """The Twilio Account SID, as a Secret reference."""
+
+    auth_token: str
+    """The Twilio Auth Token, as a Secret reference."""
+
+    endpoint: NotRequired[str | None]
+    """Optional Twilio API base URL override; defaults to
+    `https://api.twilio.com`.
+    """
+
+    to: str
+    """The destination phone number receiving the SMS."""
+
+    type: Literal["twilio"]
+
+
+CodeSourcesEntry = TypedDict(
+    "CodeSourcesEntry",
+    {
+        "from": NotRequired[str | None],
+        "kind": CodeSourcesImap | CodeSourcesGmail | CodeSourcesMicrosoftGraph | CodeSourcesWebhook | CodeSourcesEndpoint | CodeSourcesTwilio,
+        "pattern": NotRequired[str | None],
+        "window": NotRequired[int],
+    },
+)
 
 class ConnectionConnectionSettings(TypedDict):
     """The `connection` settings of `FoxhoundSettings`."""
@@ -229,6 +486,12 @@ class ConnectionConsentSettings(TypedDict):
     `consent.domains`.
     """
 
+    gpc: NotRequired[Literal["auto", "on", "off"]]
+    """Whether a browser Session sends Global Privacy Control (`Sec-GPC: 1` and `navigator.globalPrivacyControl`): `auto` (the default) follows the presented browser identity (sent only for browsers that send GPC by default, such as Brave, DuckDuckGo and private Firefox, never for stock Chrome, Edge or Safari); `on` forces it (on a launched Chromium Session, in a browser process of its own with `GlobalPrivacyControlTest` and `Browser.setGlobalPrivacyControl`, warning when the presented browser does not send GPC; on a Borrowed browser, through the `Sec-GPC` header in interception alone, warning that `navigator.globalPrivacyControl` is absent); `off` sends neither.
+
+    `consent.gpc`.
+    """
+
     handling: NotRequired[Literal["answer", "detect", "off"]]
     """What a browser Session does with Consent prompts: `answer` (the default, in every Access mode) refuses each prompt in every frame and hides one with no refusal that leaves the content readable; `detect` only looks: nothing is clicked or hidden, the wall test still runs, and a consent wall is still `consent_required`; `off` registers and starts no Consent prompt runner and lets no cosmetic rule act on the live page or in extracted content, so no consent wall is reported and the page's text is returned as served, while the Filter lists still block requests; the Run report lists `off` in `weakened`. A Recipe, and a Client acting for a model, never set `off` unless the layers below already give it: `setting_locked`; set it in the program's own code, in configuration or in an Operator policy.
 
@@ -249,6 +512,46 @@ class ConnectionContentSettings(TypedDict):
     """The main-content step `page.formats` reads a page's main content with, before its Markdown and its text: `dom_smoothie` (the default), Readability's algorithm, `trafilatura`, the rs-trafilatura port, or the name of an installed Extractor Plugin. A built-in step that finds no text in a document holding text outside its navigation landmarks answers that text. An Extractor Plugin reads the page as the Clean-up rules left it and answers its Markdown and its text; it has no main HTML. Set at any scope down to a page: a Run, a Session's or a page's own `settings`. A Session or a page naming no built-in and no installed Extractor is refused; a Run's name is checked as its page reads with it.
 
     `content.extractor`.
+    """
+
+
+class ConnectionCrawlContinuousSettings(TypedDict):
+    """The `crawl.continuous` settings of `FoxhoundSettings`."""
+
+    enabled: NotRequired[bool]
+    """Whether a crawl's Run is a Continuous crawl (ADR 0139): it stays `running` when its Frontier empties, implies `crawl.keep_alive`, and revisits each URL when due under its Label's `revisit.policy` until `run.finish`, `run.stop`, an abort, a Limit or `timeout.run` ends it. Fixed for the Run's life: a resume that changes it is refused with `setting_not_applicable`. `false` by default.
+
+    `crawl.continuous.enabled`.
+    """
+
+    forget_after: NotRequired[timedelta | None]
+    """How long a visited identity not seen by a Continuous crawl is kept before being forgotten, in whole milliseconds: unset (`null`, never forgotten) by default. Once forgotten, a source that names its URL again adds it as new. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.continuous.forget_after`.
+    """
+
+    max_entry_age: NotRequired[timedelta | None]
+    """Maximum age of a dated sitemap or syndication entry to admit in a Continuous crawl, in whole milliseconds: 30 days (2,592,000,000 ms, CC-NEWS's rule) by default; `null` turns the bound off. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.continuous.max_entry_age`.
+    """
+
+    merged_kept: NotRequired[int]
+    """Maximum number of recent merged URLs kept per Learned rule in a Continuous crawl, beside its total count: 1,000 by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.continuous.merged_kept`.
+    """
+
+    preset: NotRequired[Literal["custom", "news", "monitoring", "archive"]]
+    """Named overlay of default values for a Continuous crawl on ADR 0028's layers: `custom` (the default, no overlay), `news`, `monitoring`, or `archive`. Every key a preset sets stays overridable, and `config explain` names the preset as the origin. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.continuous.preset`.
+    """
+
+    retention: NotRequired[timedelta]
+    """How long a Continuous crawl keeps Records in its run file after every Sink has acknowledged them, in whole milliseconds: 7 days (604,800,000 ms) by default. A Record no Sink acknowledged is never removed. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.continuous.retention`.
     """
 
 
@@ -304,6 +607,22 @@ class ConnectionCrawlRetrySettings(TypedDict):
     """
 
 
+class ConnectionCrawlRevisitSettings(TypedDict):
+    """The `crawl.revisit` settings of `FoxhoundSettings`."""
+
+    domain_share: NotRequired[float]
+    """Maximum share of a domain's starts revisits may take while first visits wait on that domain in a Continuous crawl (0.0 to 1.0, `0.5` by default). Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.revisit.domain_share`.
+    """
+
+    order: NotRequired[list[Literal["sources", "first_visits", "revisits"]]]
+    """Order in which each turn of a domain in a Continuous crawl picks among `sources`, `first_visits` and `revisits`: `["sources", "first_visits", "revisits"]` by default. Within each kind, ADR 0004's priority and `forefront` order holds. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.revisit.order`.
+    """
+
+
 class ConnectionCrawlScopeSettings(TypedDict):
     """The `crawl.scope` settings of `FoxhoundSettings`."""
 
@@ -326,6 +645,320 @@ class ConnectionCrawlScopeSettings(TypedDict):
     """
 
 
+class ConnectionCrawlSitemapLastmodTrustSettings(TypedDict):
+    """The `crawl.sitemap.lastmod_trust` settings of `FoxhoundSettings`."""
+
+    min_claims: NotRequired[int]
+    """Minimum number of judged `<lastmod>` claims before a host can earn trust in a Continuous crawl: `10` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.sitemap.lastmod_trust.min_claims`.
+    """
+
+    min_precision: NotRequired[float]
+    """Minimum share of confirmed `<lastmod>` claims in the rolling window required for a host to earn and keep trust in a Continuous crawl, in `(0, 1]`: `0.9` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.sitemap.lastmod_trust.min_precision`.
+    """
+
+    window: NotRequired[int]
+    """Rolling window size of recent judged `<lastmod>` claims over which a host's precision is measured in a Continuous crawl: `20` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.sitemap.lastmod_trust.window`.
+    """
+
+
+class CrawlSitemapNewsRevisitNever(TypedDict):
+    """Never revisit the URL after its first visit, such as articles."""
+
+    kind: Literal["never"]
+
+
+class CrawlSitemapNewsRevisitEvery(TypedDict):
+    """Revisit at a fixed interval, in whole milliseconds (at least 1)."""
+
+    interval: int
+    """Interval between revisits in milliseconds (at least 1)."""
+
+    kind: Literal["every"]
+
+
+class CrawlSitemapNewsRevisitAdaptive(TypedDict):
+    """Multiplicative adaptive schedule (Nutch / `StormCrawler`, ADR 0139):
+    shrinks by `rate_changed` after a change and grows by `rate_unchanged`
+    after none, clamped to `[min, max]`. Default for pages.
+    """
+
+    initial: NotRequired[int]
+    """Initial revisit interval in milliseconds (default: 1 day)."""
+
+    kind: Literal["adaptive"]
+
+    max: NotRequired[int]
+    """Maximum revisit interval in milliseconds (default: 30 days)."""
+
+    min: NotRequired[int]
+    """Minimum revisit interval in milliseconds (default: 1 hour)."""
+
+    rate_changed: NotRequired[float]
+    """Fractional shrink applied after a changed visit, in `(0, 1]` (default: 0.5)."""
+
+    rate_unchanged: NotRequired[float]
+    """Fractional growth applied after an unchanged visit, in `(0, 1]` (default: 0.5)."""
+
+
+class CrawlSitemapNewsRevisitEstimated(TypedDict):
+    """Change-rate estimator schedule (Cho and Garcia-Molina, ADR 0139):
+    estimates change rate from visits and changes starting from a prior of
+    two intervals of `initial`, and schedules to reach `target_freshness`,
+    clamped to `[min, max]`.
+    """
+
+    initial: NotRequired[int]
+    """Prior interval in milliseconds (default: 1 day)."""
+
+    kind: Literal["estimated"]
+
+    max: NotRequired[int]
+    """Maximum revisit interval in milliseconds (default: 30 days)."""
+
+    min: NotRequired[int]
+    """Minimum revisit interval in milliseconds (default: 1 hour)."""
+
+    target_freshness: NotRequired[float]
+    """Target expected freshness, strictly in `(0, 1)` (default: 0.9)."""
+
+
+class CrawlSitemapNewsRevisitEntryRate(TypedDict):
+    """Entry-rate schedule for syndication sources (ADR 0139): one week
+    divided by the source's new entries per week, clamped to `[min, max]`
+    with validators and `[max(min, 1 hour), max]` without.
+    """
+
+    kind: Literal["entry_rate"]
+
+    max: NotRequired[int]
+    """Maximum revisit interval in milliseconds (default: 24 hours)."""
+
+    min: NotRequired[int]
+    """Minimum revisit interval in milliseconds when the source returns
+    validators (default: 15 minutes).
+    """
+
+
+class CrawlSitemapRevisitNever(TypedDict):
+    """Never revisit the URL after its first visit, such as articles."""
+
+    kind: Literal["never"]
+
+
+class CrawlSitemapRevisitEvery(TypedDict):
+    """Revisit at a fixed interval, in whole milliseconds (at least 1)."""
+
+    interval: int
+    """Interval between revisits in milliseconds (at least 1)."""
+
+    kind: Literal["every"]
+
+
+class CrawlSitemapRevisitAdaptive(TypedDict):
+    """Multiplicative adaptive schedule (Nutch / `StormCrawler`, ADR 0139):
+    shrinks by `rate_changed` after a change and grows by `rate_unchanged`
+    after none, clamped to `[min, max]`. Default for pages.
+    """
+
+    initial: NotRequired[int]
+    """Initial revisit interval in milliseconds (default: 1 day)."""
+
+    kind: Literal["adaptive"]
+
+    max: NotRequired[int]
+    """Maximum revisit interval in milliseconds (default: 30 days)."""
+
+    min: NotRequired[int]
+    """Minimum revisit interval in milliseconds (default: 1 hour)."""
+
+    rate_changed: NotRequired[float]
+    """Fractional shrink applied after a changed visit, in `(0, 1]` (default: 0.5)."""
+
+    rate_unchanged: NotRequired[float]
+    """Fractional growth applied after an unchanged visit, in `(0, 1]` (default: 0.5)."""
+
+
+class CrawlSitemapRevisitEstimated(TypedDict):
+    """Change-rate estimator schedule (Cho and Garcia-Molina, ADR 0139):
+    estimates change rate from visits and changes starting from a prior of
+    two intervals of `initial`, and schedules to reach `target_freshness`,
+    clamped to `[min, max]`.
+    """
+
+    initial: NotRequired[int]
+    """Prior interval in milliseconds (default: 1 day)."""
+
+    kind: Literal["estimated"]
+
+    max: NotRequired[int]
+    """Maximum revisit interval in milliseconds (default: 30 days)."""
+
+    min: NotRequired[int]
+    """Minimum revisit interval in milliseconds (default: 1 hour)."""
+
+    target_freshness: NotRequired[float]
+    """Target expected freshness, strictly in `(0, 1)` (default: 0.9)."""
+
+
+class CrawlSitemapRevisitEntryRate(TypedDict):
+    """Entry-rate schedule for syndication sources (ADR 0139): one week
+    divided by the source's new entries per week, clamped to `[min, max]`
+    with validators and `[max(min, 1 hour), max]` without.
+    """
+
+    kind: Literal["entry_rate"]
+
+    max: NotRequired[int]
+    """Maximum revisit interval in milliseconds (default: 24 hours)."""
+
+    min: NotRequired[int]
+    """Minimum revisit interval in milliseconds when the source returns
+    validators (default: 15 minutes).
+    """
+
+
+class ConnectionCrawlSitemapSettings(TypedDict):
+    """The `crawl.sitemap` settings of `FoxhoundSettings`."""
+
+    lastmod_trust: NotRequired[ConnectionCrawlSitemapLastmodTrustSettings]
+
+    news_revisit: NotRequired[CrawlSitemapNewsRevisitNever | CrawlSitemapNewsRevisitEvery | CrawlSitemapNewsRevisitAdaptive | CrawlSitemapNewsRevisitEstimated | CrawlSitemapNewsRevisitEntryRate]
+    """Revisit policy for Google News sitemaps in a Continuous crawl: `adaptive` (initial 1 hour, 15 minutes to 24 hours) by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.sitemap.news_revisit`.
+    """
+
+    read_lastmod: NotRequired[bool]
+    """Whether sitemap reads read `<lastmod>` and the `news:` extension (`<news:publication_date>`) in any crawl: `true` by default.
+
+    `crawl.sitemap.read_lastmod`.
+    """
+
+    revisit: NotRequired[CrawlSitemapRevisitNever | CrawlSitemapRevisitEvery | CrawlSitemapRevisitAdaptive | CrawlSitemapRevisitEstimated | CrawlSitemapRevisitEntryRate]
+    """Revisit policy for standing sitemaps (other than Google News sitemaps) in a Continuous crawl: `adaptive` (initial 24 hours, 1 hour to 30 days) by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.sitemap.revisit`.
+    """
+
+
+class CrawlSyndicationRevisitNever(TypedDict):
+    """Never revisit the URL after its first visit, such as articles."""
+
+    kind: Literal["never"]
+
+
+class CrawlSyndicationRevisitEvery(TypedDict):
+    """Revisit at a fixed interval, in whole milliseconds (at least 1)."""
+
+    interval: int
+    """Interval between revisits in milliseconds (at least 1)."""
+
+    kind: Literal["every"]
+
+
+class CrawlSyndicationRevisitAdaptive(TypedDict):
+    """Multiplicative adaptive schedule (Nutch / `StormCrawler`, ADR 0139):
+    shrinks by `rate_changed` after a change and grows by `rate_unchanged`
+    after none, clamped to `[min, max]`. Default for pages.
+    """
+
+    initial: NotRequired[int]
+    """Initial revisit interval in milliseconds (default: 1 day)."""
+
+    kind: Literal["adaptive"]
+
+    max: NotRequired[int]
+    """Maximum revisit interval in milliseconds (default: 30 days)."""
+
+    min: NotRequired[int]
+    """Minimum revisit interval in milliseconds (default: 1 hour)."""
+
+    rate_changed: NotRequired[float]
+    """Fractional shrink applied after a changed visit, in `(0, 1]` (default: 0.5)."""
+
+    rate_unchanged: NotRequired[float]
+    """Fractional growth applied after an unchanged visit, in `(0, 1]` (default: 0.5)."""
+
+
+class CrawlSyndicationRevisitEstimated(TypedDict):
+    """Change-rate estimator schedule (Cho and Garcia-Molina, ADR 0139):
+    estimates change rate from visits and changes starting from a prior of
+    two intervals of `initial`, and schedules to reach `target_freshness`,
+    clamped to `[min, max]`.
+    """
+
+    initial: NotRequired[int]
+    """Prior interval in milliseconds (default: 1 day)."""
+
+    kind: Literal["estimated"]
+
+    max: NotRequired[int]
+    """Maximum revisit interval in milliseconds (default: 30 days)."""
+
+    min: NotRequired[int]
+    """Minimum revisit interval in milliseconds (default: 1 hour)."""
+
+    target_freshness: NotRequired[float]
+    """Target expected freshness, strictly in `(0, 1)` (default: 0.9)."""
+
+
+class CrawlSyndicationRevisitEntryRate(TypedDict):
+    """Entry-rate schedule for syndication sources (ADR 0139): one week
+    divided by the source's new entries per week, clamped to `[min, max]`
+    with validators and `[max(min, 1 hour), max]` without.
+    """
+
+    kind: Literal["entry_rate"]
+
+    max: NotRequired[int]
+    """Maximum revisit interval in milliseconds (default: 24 hours)."""
+
+    min: NotRequired[int]
+    """Minimum revisit interval in milliseconds when the source returns
+    validators (default: 15 minutes).
+    """
+
+
+class ConnectionCrawlSyndicationWebsubSettings(TypedDict):
+    """The `crawl.syndication.websub` settings of `FoxhoundSettings`."""
+
+    mode: NotRequired[Literal["off", "auto", "on"]]
+    """Whether a Continuous crawl subscribes to `WebSub` hubs advertised by syndication sources (`Link: rel="hub"` header or `<link rel="hub">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.syndication.websub.mode`.
+    """
+
+    poll_factor: NotRequired[int]
+    """Factor by which a syndication source's polling interval slows while verified `WebSub` pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.syndication.websub.poll_factor`.
+    """
+
+
+class ConnectionCrawlSyndicationSettings(TypedDict):
+    """The `crawl.syndication` settings of `FoxhoundSettings`."""
+
+    discover: NotRequired[bool | None]
+    """Whether pages in scope that link an RSS or Atom feed via `<link rel="alternate" type="application/rss+xml|application/atom+xml">` add that feed as a syndication source. Unset (`null`, the default) is on in a Continuous crawl (`crawl.continuous.enabled: true`) and off elsewhere.
+
+    `crawl.syndication.discover`.
+    """
+
+    revisit: NotRequired[CrawlSyndicationRevisitNever | CrawlSyndicationRevisitEvery | CrawlSyndicationRevisitAdaptive | CrawlSyndicationRevisitEstimated | CrawlSyndicationRevisitEntryRate]
+    """Revisit policy for syndication sources (RSS and Atom feeds) in a Continuous crawl: `entry_rate` (one week divided by new entries per week, clamped to 15 minutes–24 hours with validators and 1 hour–24 hours without) by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.syndication.revisit`.
+    """
+
+    websub: NotRequired[ConnectionCrawlSyndicationWebsubSettings]
+
+
 class ConnectionCrawlTrapLinksSettings(TypedDict):
     """The `crawl.trap_links` settings of `FoxhoundSettings`."""
 
@@ -344,6 +977,8 @@ class ConnectionCrawlSettings(TypedDict):
 
     `crawl.content_types`.
     """
+
+    continuous: NotRequired[ConnectionCrawlContinuousSettings]
 
     domain_keys: NotRequired[Mapping[str, str]]
     """Host names, each with the domain key its requests and those of the hosts under it share, the longest name winning, in place of the registrable domain under the Public Suffix List: a Recipe's override of the key its per-domain queues use. None by default.
@@ -441,6 +1076,8 @@ class ConnectionCrawlSettings(TypedDict):
 
     retry: NotRequired[ConnectionCrawlRetrySettings]
 
+    revisit: NotRequired[ConnectionCrawlRevisitSettings]
+
     sample_pages: NotRequired[int]
     """How many pages the sample crawl visits.
 
@@ -448,6 +1085,10 @@ class ConnectionCrawlSettings(TypedDict):
     """
 
     scope: NotRequired[ConnectionCrawlScopeSettings]
+
+    sitemap: NotRequired[ConnectionCrawlSitemapSettings]
+
+    syndication: NotRequired[ConnectionCrawlSyndicationSettings]
 
     trap_links: NotRequired[ConnectionCrawlTrapLinksSettings]
 
@@ -788,6 +1429,12 @@ class ConnectionFetchSampleSettings(TypedDict):
 class ConnectionFetchSettings(TypedDict):
     """The `fetch` settings of `FoxhoundSettings`."""
 
+    backend: NotRequired[str | None]
+    """The Fetch backend Plugin or registered SDK handler that carries the HTTP fetch tiers' requests of a crawl; unset (`null`) by default, which keeps the engine's own HTTP client (`reqwest` or `wreq`). Every target and every redirect target is checked under the page class and the Run's domain policy before the backend receives it, and a forced tier that does not use the HTTP client (`browser`, `light_browser`, `browser_fetch`) never calls it.
+
+    `fetch.backend`.
+    """
+
     block_classification: NotRequired[bool]
     """Whether each document a tier short of the browser serves, its request's own or one a handler's navigation reaches, is read by the Block classification rules (ADR 0035) for a Challenge or a captcha, which moves its request to the browser under `fetch.tier: auto` and ends it `blocked` under a forced tier. On by default. Off, no document is read by them, so nothing a page holds moves its request or ends it `blocked`, and a Challenge page is handled as the page it is; a status the Politeness rule reads, such as 429, still backs its domain off. It is recorded in the Audit log, listed in the run's result, and the Run report's warning `block_classification_off` says so; the Run's Verdict is then `needs_review`, with a reason naming this key (ADR 0029).
 
@@ -943,6 +1590,41 @@ class ConnectionGovernorSettings(TypedDict):
     """
 
 
+class HooksItemPermissions(TypedDict):
+    """Permissions declared for a Script Hook."""
+
+    domains: NotRequired[list[str]]
+
+    grants: NotRequired[list[Literal["secret_value", "effects", "page_script", "session_credentials"]]]
+
+    secrets: NotRequired[list[str]]
+
+
+class HooksItem(TypedDict):
+    """A value of `HooksItem`."""
+
+    datasets: NotRequired[list[str]]
+    """Foxhound only: crawl Datasets this Hook is scoped to."""
+
+    labels: NotRequired[list[str]]
+    """Foxhound only: crawl Labels this Hook is scoped to."""
+
+    name: str
+    """The Hook's unique name across every layer of the scope."""
+
+    permissions: NotRequired[HooksItemPermissions]
+    """Permissions declared for a Script Hook."""
+
+    plugin: NotRequired[str]
+    """The installed Hook Plugin name (mutually exclusive with `script`)."""
+
+    script: NotRequired[str]
+    """An inline Script Hook (mutually exclusive with `plugin`)."""
+
+    stage: Literal["before_navigation", "after_navigation", "page_ready", "run_started", "checkpoint_taken", "run_migrated", "limit_reached", "run_ended"] | str
+    """The Hook stage, by its single catalog `snake_case` name."""
+
+
 class ConnectionIdentifiedSettings(TypedDict):
     """The `identified` settings of `FoxhoundSettings`."""
 
@@ -1035,6 +1717,66 @@ class ConnectionPaidFetchSettings(TypedDict):
 
     `paid_fetch.max_price_per_page`.
     """
+
+
+class PluginsEntryApproved(TypedDict):
+    """The permissions the Operator policy approved for the Plugin, each on its own. Only an Operator policy sets it."""
+
+    browsers: NotRequired[list[str]]
+    """The digests of the browser downloads it may add."""
+
+    direct: NotRequired[bool]
+    """Whether it may reach the network directly."""
+
+    effects: NotRequired[list[str]]
+    """The domains it may cause Effects on."""
+
+    page_script: NotRequired[list[str]]
+    """The domains whose pages it may run script in."""
+
+    secret_values: NotRequired[list[str]]
+    """The Secret references whose value it may receive."""
+
+    secrets: NotRequired[list[str]]
+    """The Secret references it may use."""
+
+    session_credentials: NotRequired[list[str]]
+    """The domains whose logged-in Session's credentials it may use."""
+
+    target_connections: NotRequired[bool]
+    """Whether a third-party Fetch backend may connect to its call's target itself."""
+
+    unblocker: NotRequired[bool]
+    """Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor."""
+
+
+class PluginsEntrySpendEntry(TypedDict):
+    """A value of `PluginsEntrySpendEntry`."""
+
+    price: NotRequired[str]
+    """Price per unit, such as `0.005 USD`, replacing the manifest's declared price."""
+
+
+class PluginsEntry(TypedDict):
+    """A value of `PluginsEntry`."""
+
+    allow: NotRequired[bool]
+    """Whether the Operator policy allows the Plugin to load (`true`) or denies it (`false`); left out, only a first-party Plugin loads. Only an Operator policy sets it."""
+
+    approved: NotRequired[PluginsEntryApproved]
+    """The permissions the Operator policy approved for the Plugin, each on its own. Only an Operator policy sets it."""
+
+    digest: NotRequired[str]
+    """The digest the Operator policy pins the Plugin to, `sha256:<hex>`: a Plugin of another digest is refused. Only an Operator policy sets it."""
+
+    reduced_confinement: NotRequired[bool]
+    """Whether a first-party Plugin may run with the confinement the host offers when full confinement is unavailable (ADR 0033). Ignored for third-party and Private Plugins. Only an Operator policy sets it."""
+
+    settings: NotRequired[Mapping[str, object]]
+    """The Plugin's settings, which its manifest's `settings_schema` validates."""
+
+    spend: NotRequired[Mapping[str, PluginsEntrySpendEntry]]
+    """Operator price overrides for the Plugin's declared spend units, by unit name (`plugins.<name>.spend.<unit>.price`). Only an Operator policy sets it."""
 
 
 class ConnectionPolitenessBackoffSettings(TypedDict):
@@ -1233,6 +1975,172 @@ class ConnectionResolverSettings(TypedDict):
     """
 
 
+class RevisitPolicyNever(TypedDict):
+    """Never revisit the URL after its first visit, such as articles."""
+
+    kind: Literal["never"]
+
+
+class RevisitPolicyEvery(TypedDict):
+    """Revisit at a fixed interval, in whole milliseconds (at least 1)."""
+
+    interval: int
+    """Interval between revisits in milliseconds (at least 1)."""
+
+    kind: Literal["every"]
+
+
+class RevisitPolicyAdaptive(TypedDict):
+    """Multiplicative adaptive schedule (Nutch / `StormCrawler`, ADR 0139):
+    shrinks by `rate_changed` after a change and grows by `rate_unchanged`
+    after none, clamped to `[min, max]`. Default for pages.
+    """
+
+    initial: NotRequired[int]
+    """Initial revisit interval in milliseconds (default: 1 day)."""
+
+    kind: Literal["adaptive"]
+
+    max: NotRequired[int]
+    """Maximum revisit interval in milliseconds (default: 30 days)."""
+
+    min: NotRequired[int]
+    """Minimum revisit interval in milliseconds (default: 1 hour)."""
+
+    rate_changed: NotRequired[float]
+    """Fractional shrink applied after a changed visit, in `(0, 1]` (default: 0.5)."""
+
+    rate_unchanged: NotRequired[float]
+    """Fractional growth applied after an unchanged visit, in `(0, 1]` (default: 0.5)."""
+
+
+class RevisitPolicyEstimated(TypedDict):
+    """Change-rate estimator schedule (Cho and Garcia-Molina, ADR 0139):
+    estimates change rate from visits and changes starting from a prior of
+    two intervals of `initial`, and schedules to reach `target_freshness`,
+    clamped to `[min, max]`.
+    """
+
+    initial: NotRequired[int]
+    """Prior interval in milliseconds (default: 1 day)."""
+
+    kind: Literal["estimated"]
+
+    max: NotRequired[int]
+    """Maximum revisit interval in milliseconds (default: 30 days)."""
+
+    min: NotRequired[int]
+    """Minimum revisit interval in milliseconds (default: 1 hour)."""
+
+    target_freshness: NotRequired[float]
+    """Target expected freshness, strictly in `(0, 1)` (default: 0.9)."""
+
+
+class RevisitPolicyEntryRate(TypedDict):
+    """Entry-rate schedule for syndication sources (ADR 0139): one week
+    divided by the source's new entries per week, clamped to `[min, max]`
+    with validators and `[max(min, 1 hour), max]` without.
+    """
+
+    kind: Literal["entry_rate"]
+
+    max: NotRequired[int]
+    """Maximum revisit interval in milliseconds (default: 24 hours)."""
+
+    min: NotRequired[int]
+    """Minimum revisit interval in milliseconds when the source returns
+    validators (default: 15 minutes).
+    """
+
+
+class ConnectionRevisitSiteHintsSettings(TypedDict):
+    """The `revisit.site_hints` settings of `FoxhoundSettings`."""
+
+    cache_control: NotRequired[bool]
+    """Whether `Cache-Control: max-age` on a response acts as a floor for the URL's next revisit in a Continuous crawl, set for the Run or for one of its Labels: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.site_hints.cache_control`.
+    """
+
+    changefreq: NotRequired[bool]
+    """Whether a sitemap entry's `<changefreq>` sets its initial revisit interval in a Continuous crawl, set for the Run or for one of its Labels: `false` by default (search engines ignore it). Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.site_hints.changefreq`.
+    """
+
+    expires: NotRequired[bool]
+    """Whether `Expires` on a response acts as a floor for the URL's next revisit in a Continuous crawl, set for the Run or for one of its Labels: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.site_hints.expires`.
+    """
+
+    lastmod: NotRequired[Literal["learned", "always", "off"]]
+    """How a Continuous crawl treats sitemap `<lastmod>` claims, set for the Run or for one of its Labels: `learned` (the default) trusts a host once its claims earn trust, `always` brings revisits forward without waiting for trust, and `off` ignores `<lastmod>` claims. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.site_hints.lastmod`.
+    """
+
+    priority: NotRequired[bool]
+    """Whether a sitemap entry's `<priority>` steers its queue priority in a Continuous crawl, set for the Run or for one of its Labels: `false` by default (search engines ignore it). Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.site_hints.priority`.
+    """
+
+    retry_after: NotRequired[bool]
+    """Whether `Retry-After` on a response acts as a floor for the URL's next revisit in a Continuous crawl, set for the Run or for one of its Labels: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.site_hints.retry_after`.
+    """
+
+    sy_update_period: NotRequired[bool]
+    """Whether an RSS feed's `sy:updatePeriod` (and `sy:updateFrequency`) acts as a floor for the source's next revisit in a Continuous crawl: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.site_hints.sy_update_period`.
+    """
+
+    ttl: NotRequired[bool]
+    """Whether an RSS feed's `<ttl>` element acts as a floor for the source's next revisit in a Continuous crawl: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.site_hints.ttl`.
+    """
+
+
+class ConnectionRevisitSettings(TypedDict):
+    """The `revisit` settings of `FoxhoundSettings`."""
+
+    change_check: NotRequired[Literal["conditional+signature", "conditional", "signature", "none"]]
+    """How a Continuous crawl checks whether a revisited URL changed, set for the Run or for one of its Labels: `conditional+signature` (the default) sends `If-None-Match` and `If-Modified-Since`, treating 304 as unchanged and otherwise comparing the Page signature; `conditional` treats every 200 as changed; `signature` sends no validators and compares the Page signature; `none` treats every revisit as changed. A URL last served by a browser tier always uses `signature`. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.change_check`.
+    """
+
+    gone_after: NotRequired[int]
+    """How many consecutive 404 or 410 revisit responses end a URL `gone` so it is not revisited again, set for the Run or for one of its Labels: 1 by default (at least 1). Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.gone_after`.
+    """
+
+    on_error: NotRequired[timedelta]
+    """How long a Continuous crawl waits before revisiting a URL whose revisit fetch failed retryably, in whole milliseconds, set for the Run or for one of its Labels: 2 hours (7,200,000 ms) by default (`StormCrawler`'s `fetchInterval.fetch.error`). Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.on_error`.
+    """
+
+    on_unchanged: NotRequired[Literal["skip", "handler"]]
+    """What a Continuous crawl does when a revisit finds the page unchanged, set for the Run or for one of its Labels: `skip` (the default) runs no handler, pushes no Record, and ends the request `unchanged`; `handler` runs the handler anyway. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.on_unchanged`.
+    """
+
+    policy: NotRequired[RevisitPolicyNever | RevisitPolicyEvery | RevisitPolicyAdaptive | RevisitPolicyEstimated | RevisitPolicyEntryRate]
+    """How a Continuous crawl schedules revisits of each URL, set for the Run or for one of its Labels: `never` for pages read once, `every` for a fixed interval, `adaptive` (the default for pages: initial 1 day, min 1 hour, max 30 days, both rates 0.5) for multiplicative adjustment, or `estimated` (Cho and Garcia-Molina's estimator targeting `target_freshness`). Accepted on a batch crawl, where `config explain` marks it inactive (`yields_to` `crawl.continuous.enabled`).
+
+    `revisit.policy`.
+    """
+
+    site_hints: NotRequired[ConnectionRevisitSiteHintsSettings]
+
+
 class ConnectionRunStateBatchSettings(TypedDict):
     """The `run_state.batch` settings of `FoxhoundSettings`."""
 
@@ -1391,6 +2299,9 @@ class SecretsPlaceholdersEntry1(TypedDict):
     domains: list[str]
     """The registrable domains, each with its subdomains, its value may go to; `*` for every domain, only when written."""
 
+    form_field: NotRequired[str]
+    """The form field a Plugin's `net.fetch` may insert the value in; never beside `totp`."""
+
     reference: str
     """The Secret reference its value comes from, such as `env:GITHUB_PASSWORD`."""
 
@@ -1412,7 +2323,7 @@ class ConnectionSecretsSettings(TypedDict):
     """The `secrets` settings of `FoxhoundSettings`."""
 
     placeholders: NotRequired[Mapping[str, SecretsPlaceholdersEntry1 | SecretsPlaceholdersEntry2]]
-    """Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
+    """Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `form_field`, the one form field a Plugin's `net.fetch` may insert the value in, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
 
     `secrets.placeholders`.
     """
@@ -1462,6 +2373,23 @@ class ConnectionSecuritySettings(TypedDict):
 
     `security.secure_delete`.
     """
+
+
+class SessionHTTPCredentialsItem(TypedDict):
+    """One entry of `session.http_credentials` (ADR 0092)."""
+
+    domains: list[str]
+    """The registrable domains (or `*`) allowed to receive these credentials
+    on an HTTP 401 challenge; required and non-empty.
+    """
+
+    password: str
+    """The HTTP authentication password, as a Secret reference (`env:`,
+    `keychain:`, `op://`, `caller:`), never a raw value.
+    """
+
+    username: str
+    """The HTTP authentication username."""
 
 
 class SessionPageCheckGlob(TypedDict):
@@ -1576,6 +2504,38 @@ class ConnectionSessionPoolSettings(TypedDict):
     """
 
 
+class SessionRecoveryRefresh(TypedDict):
+    """The `session.recovery.refresh` setting value: `{ url, method }`."""
+
+    method: Literal["GET", "POST"]
+    """The HTTP method to send (`GET` or `POST`)."""
+
+    url: str
+    """The HTTP(S) URL to request on the Session to refresh its login."""
+
+
+class ConnectionSessionRecoverySettings(TypedDict):
+    """The `session.recovery` settings of `FoxhoundSettings`."""
+
+    agent: NotRequired[bool]
+    """Whether the lost-login recovery ladder may run the built-in Agent login step (`true` by default). Set `false` to skip the Agent step so `logged_out` names why immediately.
+
+    `session.recovery.agent`.
+    """
+
+    human_pause: NotRequired[bool]
+    """Whether Session recovery, a Challenge ladder or a two-factor `code_source` with no arriving code may raise a Human pause to wait for a person (`true` by default). Set `false` for unattended programs so missing codes fail with `secret_unavailable` and unresolved logins or Challenges fail fast without waiting up to `timeout.human_pause`.
+
+    `session.recovery.human_pause`.
+    """
+
+    refresh: NotRequired[SessionRecoveryRefresh | None]
+    """An optional `{ url, method }` (`GET` or `POST`) request the engine sends through `page.request` on the Session as the first step of the lost-login recovery ladder before reloading and re-judging the page. `null` by default.
+
+    `session.recovery.refresh`.
+    """
+
+
 class SessionSourceSavedIdentity(TypedDict):
     """A Saved identity, by its name."""
 
@@ -1649,7 +2609,17 @@ class SessionSourceInstalledBrowser(TypedDict):
     domains: list[str]
     """The registrable domains its data is read for."""
 
+    executable: NotRequired[str | None]
+    """Optional explicit path to that installed browser's executable;
+    when omitted, discovers the browser on standard OS install paths.
+    """
+
     kind: Literal["installed_browser"]
+
+    path: NotRequired[str | None]
+    """Optional non-default user data directory for the installed browser;
+    when omitted, resolves the OS default user data directory.
+    """
 
 
 class SessionSourceRunningBrowser(TypedDict):
@@ -1662,6 +2632,11 @@ class SessionSourceRunningBrowser(TypedDict):
     """The registrable domains its navigation is bound to."""
 
     kind: Literal["running_browser"]
+
+    path: NotRequired[str | None]
+    """Optional user data directory holding `DevToolsActivePort`; when
+    omitted, resolves the OS default user data directory for `browser`.
+    """
 
 
 class SessionSourceCDPURL(TypedDict):
@@ -1685,6 +2660,12 @@ class SessionSourceCDPURL(TypedDict):
 class ConnectionSessionSettings(TypedDict):
     """The `session` settings of `FoxhoundSettings`."""
 
+    http_credentials: NotRequired[list[SessionHTTPCredentialsItem]]
+    """HTTP Basic and Digest authentication credentials for a Session, each `{ username, password, domains }` with `password` a Secret reference and `domains` required: answers a site's 401 challenge only from a listed registrable domain (or `*`), never on a browser other code may read or a host reached through `tls.accept_invalid_certs`. Set only by the program's own code, configuration or an Operator policy — never by a Recipe or a Client acting for a model.
+
+    `session.http_credentials`.
+    """
+
     page_check: NotRequired[SessionPageCheck | None]
     """The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`.
 
@@ -1693,10 +2674,40 @@ class ConnectionSessionSettings(TypedDict):
 
     pool: NotRequired[ConnectionSessionPoolSettings]
 
+    recovery: NotRequired[ConnectionSessionRecoverySettings]
+
     source: NotRequired[SessionSourceSavedIdentity | SessionSourceStateFile | SessionSourceCookieHeader | SessionSourceProfileDirectory | SessionSourceInstalledBrowser | SessionSourceRunningBrowser | SessionSourceCDPURL | None]
     """Where a Session's login comes from: exactly one kind of ADR 0056's tagged union, or none for a fresh Session. Set at a Run or a connection, it is the default of the Sessions opened beneath; opening a Session takes its own as the call's `source`, and in that Session's own `settings` it is refused with `setting_not_applicable`. A Recipe never sets or locks it; it may only expose it to its users.
 
     `session.source`.
+    """
+
+
+class ConnectionSinkFilesSettings(TypedDict):
+    """The `sink.files` settings of `FoxhoundSettings`."""
+
+    rotate_after: NotRequired[timedelta]
+    """Maximum age in milliseconds of an open Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 24 hours (86400000) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_age` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `sink.files.rotate_after`.
+    """
+
+    rotate_size: NotRequired[int]
+    """Maximum size in bytes of a Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 1 GiB (1073741824) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_bytes` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `sink.files.rotate_size`.
+    """
+
+
+class ConnectionSinkSettings(TypedDict):
+    """The `sink` settings of `FoxhoundSettings`."""
+
+    files: NotRequired[ConnectionSinkFilesSettings]
+
+    reprobe_interval: NotRequired[timedelta]
+    """How often a Continuous crawl probes its Sinks again while the Run goes on, in milliseconds: 24 hours (86400000) by default (ADR 0139). A failing reprobe follows `crawl.on_sink_failure` (`continue` marks the Sink failed and keeps collecting; `stop` stops the Run at the next safe point). Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `sink.reprobe_interval`.
     """
 
 
@@ -1971,7 +2982,7 @@ class ConnectionTimeoutSettings(TypedDict):
     """
 
     close: NotRequired[timedelta]
-    """One bound for a stop of a Run: how long `run.stop` or a scope's close waits for its next safe point before it fails with `deadline_exceeded`, the Run still stopping there, and how long that safe point then waits for each running Effect body's `effect.close` before it cuts the body short, in a drain no later than half of `daemon.drain_grace` from the drain's start: 30 s.
+    """How long each phase of a Run's stop may wait: how long `run.stop` or a scope's close waits for the Run's next safe point before failing with `deadline_exceeded` (the Run still stopping there), and how long that safe point then waits for each running Effect body's `effect.close` before cutting the body short (in a drain, no later than half of `daemon.drain_grace` from the drain's start): 30 s.
 
     `timeout.close`.
     """
@@ -2000,8 +3011,8 @@ class ConnectionTimeoutSettings(TypedDict):
     `timeout.hook`.
     """
 
-    human_pause: NotRequired[timedelta]
-    """How long a Human pause may wait for a person before it fails with `deadline_exceeded`: 24 h; in a scheduled run, ADR 0036's pause timeout governs too, and the first to expire acts.
+    human_pause: NotRequired[timedelta | None]
+    """How long a Human pause may wait for a person before it fails with `deadline_exceeded`: 24 h, `null` for no limit; in a scheduled run, ADR 0036's pause timeout governs too, and the first to expire acts.
 
     `timeout.human_pause`.
     """
@@ -2090,6 +3101,12 @@ class ConnectionWallSettings(TypedDict):
     `wall.domains`.
     """
 
+    on_wall: NotRequired[Literal["report", "ask"]]
+    """What a Wall on a domain outside `wall.domains` does: `report` (the default) leaves the page as served; `ask` raises a Human pause for a person's answer (never on a domain in `wall.denied_domains`, where it acts as `report`).
+
+    `wall.on_wall`.
+    """
+
     refetch_domains: NotRequired[list[str]]
     """The domains on which reading past a Wall may fetch a page again. A Recipe or a run only narrows it; it is widened only in configuration, never by an answer.
 
@@ -2115,6 +3132,12 @@ class FoxhoundSettings(TypedDict):
     checkpoint: NotRequired[ConnectionCheckpointSettings]
 
     clean_up: NotRequired[ConnectionCleanUpSettings]
+
+    code_sources: NotRequired[Mapping[str, CodeSourcesEntry]]
+    """Email or SMS two-factor code sources, as `code_sources.<name>`: `{ kind, from?, pattern?, window? }`, where `kind` is one of `imap`, `gmail`, `microsoft_graph`, `webhook`, `endpoint` or `twilio` with every credential a Secret reference, and `window` defaults to 5 minutes (`300000` ms) from the login attempt. Bound to a placeholder via `secrets.placeholders.<name> = { code_source, domains }`. Each matching code is used once; when none arrives, a Human pause is raised unless `session.recovery.human_pause` is `false`, in which case the call fails with `secret_unavailable`. Only configuration, Operator policy and the program's own run layer set `code_sources`: a Recipe or a Client acting for a model receives `setting_locked`.
+
+    `code_sources`.
+    """
 
     connection: NotRequired[ConnectionConnectionSettings]
 
@@ -2150,6 +3173,12 @@ class FoxhoundSettings(TypedDict):
 
     governor: NotRequired[ConnectionGovernorSettings]
 
+    hooks: NotRequired[list[HooksItem]]
+    """Hooks named in settings: each entry names `{ name, stage, plugin | script, permissions? }`. Layers append in order from Operator policy to the run layer, never removing an earlier layer's Hooks; a lock on `hooks` in Operator policy forbids adding more, and a repeated `name` fails with `hook_duplicate`.
+
+    `hooks`.
+    """
+
     identified: NotRequired[ConnectionIdentifiedSettings]
 
     live_view: NotRequired[ConnectionLiveViewSettings]
@@ -2158,6 +3187,12 @@ class FoxhoundSettings(TypedDict):
 
     paid_fetch: NotRequired[ConnectionPaidFetchSettings]
 
+    plugins: NotRequired[Mapping[str, PluginsEntry]]
+    """Each Plugin's settings, by its name, as `plugins.<name>.settings`: the fields its manifest's `settings_schema` declares, which the engine checks as it starts the Plugin, a value the schema refuses being `setting_invalid` naming its key, as `plugins.<name>.settings.<field>`, and a field left out taking the schema's `default`. A field the schema marks `"secret": true` takes only a Secret reference, such as `env:NAME`, a value given in its place being refused with `setting_invalid`; the engine resolves it, and passes it into the Plugin's environment only for a Plugin whose manifest's `permissions.grants` holds `secret_value`. The nearest layer's entry for a Plugin wins, and a Plugin it leaves out keeps the entry beneath. The engine reads a Plugin's settings from the Run's settings as the first call naming the Plugin starts it, and they hold for the rest of the Run: the setting is fixed for the Run's life, a start under the Run's ID that changes it being refused, and a page's value changes nothing. None by default. `config explain` returns each installed Plugin's schema. An Operator policy's entry also says whether the Plugin loads, as `plugins.<name>.allow` and `plugins.<name>.digest`, and approves each permission its manifest asks for on its own, as `plugins.<name>.approved`: a Plugin that is not first-party loads only when `allow` is `true`, `false` refuses any Plugin, and a pin refuses another digest, each with `plugin_not_allowed`; a call that needs a permission not approved fails with `plugin_permission_denied`. Those three fields are set in an Operator policy only, a lower layer that sets them being refused with `setting_not_applicable`, and a lower layer's entry for the Plugin keeps them. `goodfetch plugin add` writes them after a person approves the Plugin.
+
+    `plugins`.
+    """
+
     politeness: NotRequired[ConnectionPolitenessSettings]
 
     provenance: NotRequired[ConnectionProvenanceSettings]
@@ -2165,6 +3200,8 @@ class FoxhoundSettings(TypedDict):
     proxy: NotRequired[ConnectionProxySettings]
 
     resolver: NotRequired[ConnectionResolverSettings]
+
+    revisit: NotRequired[ConnectionRevisitSettings]
 
     run_state: NotRequired[ConnectionRunStateSettings]
 
@@ -2177,6 +3214,8 @@ class FoxhoundSettings(TypedDict):
     security: NotRequired[ConnectionSecuritySettings]
 
     session: NotRequired[ConnectionSessionSettings]
+
+    sink: NotRequired[ConnectionSinkSettings]
 
     sinks: NotRequired[Mapping[str, SinksEntry]]
     """The Sinks a crawl's Run delivers its Records to, each by its name, as `sinks.<name>.*`: `type`, the catalog destination, left out for a program's own Sink handler of that name; `datasets`, the Datasets it receives; `mode`, `append` (the default), `upsert`, `insert_only`, `replace` or `history`; `key`, the fields a keyed mode uses, each Dataset's own key when left out; `deliver`, `records`, `files` or `both`; `destination`, the Secret reference of its DSN, URL or credentials, a value given in its place being refused with `setting_invalid`; `target`, its table, collection, index, topic, queue, sheet or object prefix; and `files`, `schema`, `rate`, `batch`, `webhook`, `embedding` and `image`, which only some types take. Every delivery carries its delivery ID, the Record's Dataset and number and the run epoch. None by default. Set on a connection or a crawl's Run, from code, the project file, the CLI or a Recipe; a Label refuses it with `setting_not_applicable`.
@@ -2262,6 +3301,12 @@ class RunBrowserSettings(TypedDict):
     `browser.headless_shell`.
     """
 
+    host: NotRequired[BrowserHost | None]
+    """The Browser host a Run's Sessions drive their browsers through (ADRs 0022 and 0096): `{ address, token_file }` or `{ address, token }`, where `token` is a Secret reference such as `env:BROWSER_HOST_TOKEN`. Left unset (`null`), Sessions launch browsers locally; changing this setting alone moves the same program between a local browser and a Browser host. A non-loopback address without TLS (`wss://`) is refused. Only the program's own code, configuration and Operator policy set it.
+
+    `browser.host`.
+    """
+
     is_mobile: NotRequired[bool]
     """Whether the Session's pages emulate a mobile viewport (`meta viewport` tag and mobile layout): `false` by default (Playwright's `isMobile`). Chromium only: `true` outside Chromium raises `capability_unavailable`. Set where a Session opens or above, never per page, and refused where a Borrowed browser's Session opens.
 
@@ -2325,6 +3370,94 @@ class RunCacheSettings(TypedDict):
     """
 
 
+class RunCheckpointObjectStorageAzSettings(TypedDict):
+    """The `checkpoint.object_storage.az` settings of `CrawlSettings`."""
+
+    account: NotRequired[str | None]
+    """Azure Storage account name used for `az://` Checkpoints.
+
+    `checkpoint.object_storage.az.account`.
+    """
+
+    account_key: NotRequired[str | None]
+    """Secret reference for the Base64-encoded Azure Storage `SharedKey` used for `az://` Checkpoints.
+
+    `checkpoint.object_storage.az.account_key`.
+    """
+
+    endpoint: NotRequired[str | None]
+    """Endpoint URL for `az://` Checkpoints, such as an Azurite emulator URL; defaults to `https://<account>.blob.core.windows.net`.
+
+    `checkpoint.object_storage.az.endpoint`.
+    """
+
+    sas_token: NotRequired[str | None]
+    """Secret reference for the Azure Storage SAS query token used for `az://` Checkpoints when `account_key` is not set.
+
+    `checkpoint.object_storage.az.sas_token`.
+    """
+
+
+class RunCheckpointObjectStorageGsSettings(TypedDict):
+    """The `checkpoint.object_storage.gs` settings of `CrawlSettings`."""
+
+    access_token: NotRequired[str | None]
+    """Secret reference for the `OAuth2` bearer access token used for `gs://` Checkpoints.
+
+    `checkpoint.object_storage.gs.access_token`.
+    """
+
+    endpoint: NotRequired[str | None]
+    """Endpoint URL for `gs://` Checkpoints; defaults to `https://storage.googleapis.com`.
+
+    `checkpoint.object_storage.gs.endpoint`.
+    """
+
+
+class RunCheckpointObjectStorageS3Settings(TypedDict):
+    """The `checkpoint.object_storage.s3` settings of `CrawlSettings`."""
+
+    access_key_id: NotRequired[str | None]
+    """Secret reference for the AWS access key ID used for `s3://` Checkpoints.
+
+    `checkpoint.object_storage.s3.access_key_id`.
+    """
+
+    endpoint: NotRequired[str | None]
+    """Endpoint URL for `s3://` Checkpoints, for S3-compatible stores such as R2 or `RustFS`; defaults to AWS S3 for the configured region.
+
+    `checkpoint.object_storage.s3.endpoint`.
+    """
+
+    region: NotRequired[str | None]
+    """Signing region for `s3://` Checkpoints; defaults to `us-east-1`.
+
+    `checkpoint.object_storage.s3.region`.
+    """
+
+    secret_access_key: NotRequired[str | None]
+    """Secret reference for the AWS secret access key used for `s3://` Checkpoints.
+
+    `checkpoint.object_storage.s3.secret_access_key`.
+    """
+
+    session_token: NotRequired[str | None]
+    """Optional Secret reference for the AWS session token used for temporary credentials on `s3://` Checkpoints.
+
+    `checkpoint.object_storage.s3.session_token`.
+    """
+
+
+class RunCheckpointObjectStorageSettings(TypedDict):
+    """The `checkpoint.object_storage` settings of `CrawlSettings`."""
+
+    az: NotRequired[RunCheckpointObjectStorageAzSettings]
+
+    gs: NotRequired[RunCheckpointObjectStorageGsSettings]
+
+    s3: NotRequired[RunCheckpointObjectStorageS3Settings]
+
+
 class RunCheckpointSettings(TypedDict):
     """The `checkpoint` settings of `CrawlSettings`."""
 
@@ -2334,6 +3467,8 @@ class RunCheckpointSettings(TypedDict):
     `checkpoint.interval`.
     """
 
+    object_storage: NotRequired[RunCheckpointObjectStorageSettings]
+
 
 class RunCleanUpSettings(TypedDict):
     """The `clean_up` settings of `CrawlSettings`."""
@@ -2342,6 +3477,12 @@ class RunCleanUpSettings(TypedDict):
     """How long fetching a version of the Clean-up rules from its sources may take at a Run's start or resume: past it, a Run holds to the newest version this machine has, and a `clean_up.version` it cannot fetch refuses the start. 30 s.
 
     `clean_up.fetch_timeout`.
+    """
+
+    follow_latest: NotRequired[bool | None]
+    """Whether a Run adopts a newly published Clean-up rules version at its next Safe point instead of keeping the version it started with pinned for its whole life. Unset (`null`, the default) is on in a Continuous crawl (`crawl.continuous.enabled: true`) and off elsewhere; `false` keeps the rules pinned even in a Continuous crawl. A `clean_up.version` digest still pins the exact version.
+
+    `clean_up.follow_latest`.
     """
 
     update: NotRequired[Literal["release", "daily", "upstream"]]
@@ -2366,6 +3507,12 @@ class RunConsentSettings(TypedDict):
     `consent.domains`.
     """
 
+    gpc: NotRequired[Literal["auto", "on", "off"]]
+    """Whether a browser Session sends Global Privacy Control (`Sec-GPC: 1` and `navigator.globalPrivacyControl`): `auto` (the default) follows the presented browser identity (sent only for browsers that send GPC by default, such as Brave, DuckDuckGo and private Firefox, never for stock Chrome, Edge or Safari); `on` forces it (on a launched Chromium Session, in a browser process of its own with `GlobalPrivacyControlTest` and `Browser.setGlobalPrivacyControl`, warning when the presented browser does not send GPC; on a Borrowed browser, through the `Sec-GPC` header in interception alone, warning that `navigator.globalPrivacyControl` is absent); `off` sends neither.
+
+    `consent.gpc`.
+    """
+
     handling: NotRequired[Literal["answer", "detect", "off"]]
     """What a browser Session does with Consent prompts: `answer` (the default, in every Access mode) refuses each prompt in every frame and hides one with no refusal that leaves the content readable; `detect` only looks: nothing is clicked or hidden, the wall test still runs, and a consent wall is still `consent_required`; `off` registers and starts no Consent prompt runner and lets no cosmetic rule act on the live page or in extracted content, so no consent wall is reported and the page's text is returned as served, while the Filter lists still block requests; the Run report lists `off` in `weakened`. A Recipe, and a Client acting for a model, never set `off` unless the layers below already give it: `setting_locked`; set it in the program's own code, in configuration or in an Operator policy.
 
@@ -2386,6 +3533,46 @@ class RunContentSettings(TypedDict):
     """The main-content step `page.formats` reads a page's main content with, before its Markdown and its text: `dom_smoothie` (the default), Readability's algorithm, `trafilatura`, the rs-trafilatura port, or the name of an installed Extractor Plugin. A built-in step that finds no text in a document holding text outside its navigation landmarks answers that text. An Extractor Plugin reads the page as the Clean-up rules left it and answers its Markdown and its text; it has no main HTML. Set at any scope down to a page: a Run, a Session's or a page's own `settings`. A Session or a page naming no built-in and no installed Extractor is refused; a Run's name is checked as its page reads with it.
 
     `content.extractor`.
+    """
+
+
+class RunCrawlContinuousSettings(TypedDict):
+    """The `crawl.continuous` settings of `CrawlSettings`."""
+
+    enabled: NotRequired[bool]
+    """Whether a crawl's Run is a Continuous crawl (ADR 0139): it stays `running` when its Frontier empties, implies `crawl.keep_alive`, and revisits each URL when due under its Label's `revisit.policy` until `run.finish`, `run.stop`, an abort, a Limit or `timeout.run` ends it. Fixed for the Run's life: a resume that changes it is refused with `setting_not_applicable`. `false` by default.
+
+    `crawl.continuous.enabled`.
+    """
+
+    forget_after: NotRequired[timedelta | None]
+    """How long a visited identity not seen by a Continuous crawl is kept before being forgotten, in whole milliseconds: unset (`null`, never forgotten) by default. Once forgotten, a source that names its URL again adds it as new. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.continuous.forget_after`.
+    """
+
+    max_entry_age: NotRequired[timedelta | None]
+    """Maximum age of a dated sitemap or syndication entry to admit in a Continuous crawl, in whole milliseconds: 30 days (2,592,000,000 ms, CC-NEWS's rule) by default; `null` turns the bound off. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.continuous.max_entry_age`.
+    """
+
+    merged_kept: NotRequired[int]
+    """Maximum number of recent merged URLs kept per Learned rule in a Continuous crawl, beside its total count: 1,000 by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.continuous.merged_kept`.
+    """
+
+    preset: NotRequired[Literal["custom", "news", "monitoring", "archive"]]
+    """Named overlay of default values for a Continuous crawl on ADR 0028's layers: `custom` (the default, no overlay), `news`, `monitoring`, or `archive`. Every key a preset sets stays overridable, and `config explain` names the preset as the origin. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.continuous.preset`.
+    """
+
+    retention: NotRequired[timedelta]
+    """How long a Continuous crawl keeps Records in its run file after every Sink has acknowledged them, in whole milliseconds: 7 days (604,800,000 ms) by default. A Record no Sink acknowledged is never removed. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.continuous.retention`.
     """
 
 
@@ -2431,6 +3618,22 @@ class RunCrawlRetrySettings(TypedDict):
     """
 
 
+class RunCrawlRevisitSettings(TypedDict):
+    """The `crawl.revisit` settings of `CrawlSettings`."""
+
+    domain_share: NotRequired[float]
+    """Maximum share of a domain's starts revisits may take while first visits wait on that domain in a Continuous crawl (0.0 to 1.0, `0.5` by default). Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.revisit.domain_share`.
+    """
+
+    order: NotRequired[list[Literal["sources", "first_visits", "revisits"]]]
+    """Order in which each turn of a domain in a Continuous crawl picks among `sources`, `first_visits` and `revisits`: `["sources", "first_visits", "revisits"]` by default. Within each kind, ADR 0004's priority and `forefront` order holds. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.revisit.order`.
+    """
+
+
 class RunCrawlScopeSettings(TypedDict):
     """The `crawl.scope` settings of `CrawlSettings`."""
 
@@ -2453,6 +3656,86 @@ class RunCrawlScopeSettings(TypedDict):
     """
 
 
+class RunCrawlSitemapLastmodTrustSettings(TypedDict):
+    """The `crawl.sitemap.lastmod_trust` settings of `CrawlSettings`."""
+
+    min_claims: NotRequired[int]
+    """Minimum number of judged `<lastmod>` claims before a host can earn trust in a Continuous crawl: `10` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.sitemap.lastmod_trust.min_claims`.
+    """
+
+    min_precision: NotRequired[float]
+    """Minimum share of confirmed `<lastmod>` claims in the rolling window required for a host to earn and keep trust in a Continuous crawl, in `(0, 1]`: `0.9` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.sitemap.lastmod_trust.min_precision`.
+    """
+
+    window: NotRequired[int]
+    """Rolling window size of recent judged `<lastmod>` claims over which a host's precision is measured in a Continuous crawl: `20` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.sitemap.lastmod_trust.window`.
+    """
+
+
+class RunCrawlSitemapSettings(TypedDict):
+    """The `crawl.sitemap` settings of `CrawlSettings`."""
+
+    lastmod_trust: NotRequired[RunCrawlSitemapLastmodTrustSettings]
+
+    news_revisit: NotRequired[CrawlSitemapNewsRevisitNever | CrawlSitemapNewsRevisitEvery | CrawlSitemapNewsRevisitAdaptive | CrawlSitemapNewsRevisitEstimated | CrawlSitemapNewsRevisitEntryRate]
+    """Revisit policy for Google News sitemaps in a Continuous crawl: `adaptive` (initial 1 hour, 15 minutes to 24 hours) by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.sitemap.news_revisit`.
+    """
+
+    read_lastmod: NotRequired[bool]
+    """Whether sitemap reads read `<lastmod>` and the `news:` extension (`<news:publication_date>`) in any crawl: `true` by default.
+
+    `crawl.sitemap.read_lastmod`.
+    """
+
+    revisit: NotRequired[CrawlSitemapRevisitNever | CrawlSitemapRevisitEvery | CrawlSitemapRevisitAdaptive | CrawlSitemapRevisitEstimated | CrawlSitemapRevisitEntryRate]
+    """Revisit policy for standing sitemaps (other than Google News sitemaps) in a Continuous crawl: `adaptive` (initial 24 hours, 1 hour to 30 days) by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.sitemap.revisit`.
+    """
+
+
+class RunCrawlSyndicationWebsubSettings(TypedDict):
+    """The `crawl.syndication.websub` settings of `CrawlSettings`."""
+
+    mode: NotRequired[Literal["off", "auto", "on"]]
+    """Whether a Continuous crawl subscribes to `WebSub` hubs advertised by syndication sources (`Link: rel="hub"` header or `<link rel="hub">`): `off` (the default), `auto` (starts with a warning when no public HTTP listener address is configured and subscribes only when hub verification succeeds), or `on` (refuses the start with `websub_listener_required` when no public listener address is configured). Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.syndication.websub.mode`.
+    """
+
+    poll_factor: NotRequired[int]
+    """Factor by which a syndication source's polling interval slows while verified `WebSub` pushes are active: `12` by default (at least 1). A push only brings the source's next read forward and never replaces the read. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.syndication.websub.poll_factor`.
+    """
+
+
+class RunCrawlSyndicationSettings(TypedDict):
+    """The `crawl.syndication` settings of `CrawlSettings`."""
+
+    discover: NotRequired[bool | None]
+    """Whether pages in scope that link an RSS or Atom feed via `<link rel="alternate" type="application/rss+xml|application/atom+xml">` add that feed as a syndication source. Unset (`null`, the default) is on in a Continuous crawl (`crawl.continuous.enabled: true`) and off elsewhere.
+
+    `crawl.syndication.discover`.
+    """
+
+    revisit: NotRequired[CrawlSyndicationRevisitNever | CrawlSyndicationRevisitEvery | CrawlSyndicationRevisitAdaptive | CrawlSyndicationRevisitEstimated | CrawlSyndicationRevisitEntryRate]
+    """Revisit policy for syndication sources (RSS and Atom feeds) in a Continuous crawl: `entry_rate` (one week divided by new entries per week, clamped to 15 minutes–24 hours with validators and 1 hour–24 hours without) by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `crawl.syndication.revisit`.
+    """
+
+    websub: NotRequired[RunCrawlSyndicationWebsubSettings]
+
+
 class RunCrawlTrapLinksSettings(TypedDict):
     """The `crawl.trap_links` settings of `CrawlSettings`."""
 
@@ -2471,6 +3754,8 @@ class RunCrawlSettings(TypedDict):
 
     `crawl.content_types`.
     """
+
+    continuous: NotRequired[RunCrawlContinuousSettings]
 
     domain_keys: NotRequired[Mapping[str, str]]
     """Host names, each with the domain key its requests and those of the hosts under it share, the longest name winning, in place of the registrable domain under the Public Suffix List: a Recipe's override of the key its per-domain queues use. None by default.
@@ -2568,6 +3853,8 @@ class RunCrawlSettings(TypedDict):
 
     retry: NotRequired[RunCrawlRetrySettings]
 
+    revisit: NotRequired[RunCrawlRevisitSettings]
+
     sample_pages: NotRequired[int]
     """How many pages the sample crawl visits.
 
@@ -2575,6 +3862,10 @@ class RunCrawlSettings(TypedDict):
     """
 
     scope: NotRequired[RunCrawlScopeSettings]
+
+    sitemap: NotRequired[RunCrawlSitemapSettings]
+
+    syndication: NotRequired[RunCrawlSyndicationSettings]
 
     trap_links: NotRequired[RunCrawlTrapLinksSettings]
 
@@ -2895,6 +4186,12 @@ class RunFetchSampleSettings(TypedDict):
 
 class RunFetchSettings(TypedDict):
     """The `fetch` settings of `CrawlSettings`."""
+
+    backend: NotRequired[str | None]
+    """The Fetch backend Plugin or registered SDK handler that carries the HTTP fetch tiers' requests of a crawl; unset (`null`) by default, which keeps the engine's own HTTP client (`reqwest` or `wreq`). Every target and every redirect target is checked under the page class and the Run's domain policy before the backend receives it, and a forced tier that does not use the HTTP client (`browser`, `light_browser`, `browser_fetch`) never calls it.
+
+    `fetch.backend`.
+    """
 
     block_classification: NotRequired[bool]
     """Whether each document a tier short of the browser serves, its request's own or one a handler's navigation reaches, is read by the Block classification rules (ADR 0035) for a Challenge or a captcha, which moves its request to the browser under `fetch.tier: auto` and ends it `blocked` under a forced tier. On by default. Off, no document is read by them, so nothing a page holds moves its request or ends it `blocked`, and a Challenge page is handled as the page it is; a status the Politeness rule reads, such as 429, still backs its domain off. It is recorded in the Audit log, listed in the run's result, and the Run report's warning `block_classification_off` says so; the Run's Verdict is then `needs_review`, with a reason naming this key (ADR 0029).
@@ -3323,6 +4620,94 @@ class RunResolverSettings(TypedDict):
     """
 
 
+class RunRevisitSiteHintsSettings(TypedDict):
+    """The `revisit.site_hints` settings of `CrawlSettings`."""
+
+    cache_control: NotRequired[bool]
+    """Whether `Cache-Control: max-age` on a response acts as a floor for the URL's next revisit in a Continuous crawl, set for the Run or for one of its Labels: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.site_hints.cache_control`.
+    """
+
+    changefreq: NotRequired[bool]
+    """Whether a sitemap entry's `<changefreq>` sets its initial revisit interval in a Continuous crawl, set for the Run or for one of its Labels: `false` by default (search engines ignore it). Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.site_hints.changefreq`.
+    """
+
+    expires: NotRequired[bool]
+    """Whether `Expires` on a response acts as a floor for the URL's next revisit in a Continuous crawl, set for the Run or for one of its Labels: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.site_hints.expires`.
+    """
+
+    lastmod: NotRequired[Literal["learned", "always", "off"]]
+    """How a Continuous crawl treats sitemap `<lastmod>` claims, set for the Run or for one of its Labels: `learned` (the default) trusts a host once its claims earn trust, `always` brings revisits forward without waiting for trust, and `off` ignores `<lastmod>` claims. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.site_hints.lastmod`.
+    """
+
+    priority: NotRequired[bool]
+    """Whether a sitemap entry's `<priority>` steers its queue priority in a Continuous crawl, set for the Run or for one of its Labels: `false` by default (search engines ignore it). Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.site_hints.priority`.
+    """
+
+    retry_after: NotRequired[bool]
+    """Whether `Retry-After` on a response acts as a floor for the URL's next revisit in a Continuous crawl, set for the Run or for one of its Labels: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.site_hints.retry_after`.
+    """
+
+    sy_update_period: NotRequired[bool]
+    """Whether an RSS feed's `sy:updatePeriod` (and `sy:updateFrequency`) acts as a floor for the source's next revisit in a Continuous crawl: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.site_hints.sy_update_period`.
+    """
+
+    ttl: NotRequired[bool]
+    """Whether an RSS feed's `<ttl>` element acts as a floor for the source's next revisit in a Continuous crawl: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.site_hints.ttl`.
+    """
+
+
+class RunRevisitSettings(TypedDict):
+    """The `revisit` settings of `CrawlSettings`."""
+
+    change_check: NotRequired[Literal["conditional+signature", "conditional", "signature", "none"]]
+    """How a Continuous crawl checks whether a revisited URL changed, set for the Run or for one of its Labels: `conditional+signature` (the default) sends `If-None-Match` and `If-Modified-Since`, treating 304 as unchanged and otherwise comparing the Page signature; `conditional` treats every 200 as changed; `signature` sends no validators and compares the Page signature; `none` treats every revisit as changed. A URL last served by a browser tier always uses `signature`. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.change_check`.
+    """
+
+    gone_after: NotRequired[int]
+    """How many consecutive 404 or 410 revisit responses end a URL `gone` so it is not revisited again, set for the Run or for one of its Labels: 1 by default (at least 1). Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.gone_after`.
+    """
+
+    on_error: NotRequired[timedelta]
+    """How long a Continuous crawl waits before revisiting a URL whose revisit fetch failed retryably, in whole milliseconds, set for the Run or for one of its Labels: 2 hours (7,200,000 ms) by default (`StormCrawler`'s `fetchInterval.fetch.error`). Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.on_error`.
+    """
+
+    on_unchanged: NotRequired[Literal["skip", "handler"]]
+    """What a Continuous crawl does when a revisit finds the page unchanged, set for the Run or for one of its Labels: `skip` (the default) runs no handler, pushes no Record, and ends the request `unchanged`; `handler` runs the handler anyway. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.on_unchanged`.
+    """
+
+    policy: NotRequired[RevisitPolicyNever | RevisitPolicyEvery | RevisitPolicyAdaptive | RevisitPolicyEstimated | RevisitPolicyEntryRate]
+    """How a Continuous crawl schedules revisits of each URL, set for the Run or for one of its Labels: `never` for pages read once, `every` for a fixed interval, `adaptive` (the default for pages: initial 1 day, min 1 hour, max 30 days, both rates 0.5) for multiplicative adjustment, or `estimated` (Cho and Garcia-Molina's estimator targeting `target_freshness`). Accepted on a batch crawl, where `config explain` marks it inactive (`yields_to` `crawl.continuous.enabled`).
+
+    `revisit.policy`.
+    """
+
+    site_hints: NotRequired[RunRevisitSiteHintsSettings]
+
+
 class RunRunStateBatchSettings(TypedDict):
     """The `run_state.batch` settings of `CrawlSettings`."""
 
@@ -3479,7 +4864,7 @@ class RunSecretsSettings(TypedDict):
     """The `secrets` settings of `CrawlSettings`."""
 
     placeholders: NotRequired[Mapping[str, SecretsPlaceholdersEntry1 | SecretsPlaceholdersEntry2]]
-    """Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
+    """Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `form_field`, the one form field a Plugin's `net.fetch` may insert the value in, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
 
     `secrets.placeholders`.
     """
@@ -3577,8 +4962,36 @@ class RunSessionPoolSettings(TypedDict):
     """
 
 
+class RunSessionRecoverySettings(TypedDict):
+    """The `session.recovery` settings of `CrawlSettings`."""
+
+    agent: NotRequired[bool]
+    """Whether the lost-login recovery ladder may run the built-in Agent login step (`true` by default). Set `false` to skip the Agent step so `logged_out` names why immediately.
+
+    `session.recovery.agent`.
+    """
+
+    human_pause: NotRequired[bool]
+    """Whether Session recovery, a Challenge ladder or a two-factor `code_source` with no arriving code may raise a Human pause to wait for a person (`true` by default). Set `false` for unattended programs so missing codes fail with `secret_unavailable` and unresolved logins or Challenges fail fast without waiting up to `timeout.human_pause`.
+
+    `session.recovery.human_pause`.
+    """
+
+    refresh: NotRequired[SessionRecoveryRefresh | None]
+    """An optional `{ url, method }` (`GET` or `POST`) request the engine sends through `page.request` on the Session as the first step of the lost-login recovery ladder before reloading and re-judging the page. `null` by default.
+
+    `session.recovery.refresh`.
+    """
+
+
 class RunSessionSettings(TypedDict):
     """The `session` settings of `CrawlSettings`."""
+
+    http_credentials: NotRequired[list[SessionHTTPCredentialsItem]]
+    """HTTP Basic and Digest authentication credentials for a Session, each `{ username, password, domains }` with `password` a Secret reference and `domains` required: answers a site's 401 challenge only from a listed registrable domain (or `*`), never on a browser other code may read or a host reached through `tls.accept_invalid_certs`. Set only by the program's own code, configuration or an Operator policy — never by a Recipe or a Client acting for a model.
+
+    `session.http_credentials`.
+    """
 
     page_check: NotRequired[SessionPageCheck | None]
     """The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`.
@@ -3588,10 +5001,40 @@ class RunSessionSettings(TypedDict):
 
     pool: NotRequired[RunSessionPoolSettings]
 
+    recovery: NotRequired[RunSessionRecoverySettings]
+
     source: NotRequired[SessionSourceSavedIdentity | SessionSourceStateFile | SessionSourceCookieHeader | SessionSourceProfileDirectory | SessionSourceInstalledBrowser | SessionSourceRunningBrowser | SessionSourceCDPURL | None]
     """Where a Session's login comes from: exactly one kind of ADR 0056's tagged union, or none for a fresh Session. Set at a Run or a connection, it is the default of the Sessions opened beneath; opening a Session takes its own as the call's `source`, and in that Session's own `settings` it is refused with `setting_not_applicable`. A Recipe never sets or locks it; it may only expose it to its users.
 
     `session.source`.
+    """
+
+
+class RunSinkFilesSettings(TypedDict):
+    """The `sink.files` settings of `CrawlSettings`."""
+
+    rotate_after: NotRequired[timedelta]
+    """Maximum age in milliseconds of an open Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 24 hours (86400000) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_age` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `sink.files.rotate_after`.
+    """
+
+    rotate_size: NotRequired[int]
+    """Maximum size in bytes of a Files-mode Sink part in a Continuous crawl before rolling to a new complete, independently readable part: 1 GiB (1073741824) by default (ADR 0139). A per-Sink `sinks.<name>.files.part.max_bytes` overrides this. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `sink.files.rotate_size`.
+    """
+
+
+class RunSinkSettings(TypedDict):
+    """The `sink` settings of `CrawlSettings`."""
+
+    files: NotRequired[RunSinkFilesSettings]
+
+    reprobe_interval: NotRequired[timedelta]
+    """How often a Continuous crawl probes its Sinks again while the Run goes on, in milliseconds: 24 hours (86400000) by default (ADR 0139). A failing reprobe follows `crawl.on_sink_failure` (`continue` marks the Sink failed and keeps collecting; `stop` stops the Run at the next safe point). Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `sink.reprobe_interval`.
     """
 
 
@@ -3721,7 +5164,7 @@ class RunTimeoutSettings(TypedDict):
     """
 
     close: NotRequired[timedelta]
-    """One bound for a stop of a Run: how long `run.stop` or a scope's close waits for its next safe point before it fails with `deadline_exceeded`, the Run still stopping there, and how long that safe point then waits for each running Effect body's `effect.close` before it cuts the body short, in a drain no later than half of `daemon.drain_grace` from the drain's start: 30 s.
+    """How long each phase of a Run's stop may wait: how long `run.stop` or a scope's close waits for the Run's next safe point before failing with `deadline_exceeded` (the Run still stopping there), and how long that safe point then waits for each running Effect body's `effect.close` before cutting the body short (in a drain, no later than half of `daemon.drain_grace` from the drain's start): 30 s.
 
     `timeout.close`.
     """
@@ -3750,8 +5193,8 @@ class RunTimeoutSettings(TypedDict):
     `timeout.hook`.
     """
 
-    human_pause: NotRequired[timedelta]
-    """How long a Human pause may wait for a person before it fails with `deadline_exceeded`: 24 h; in a scheduled run, ADR 0036's pause timeout governs too, and the first to expire acts.
+    human_pause: NotRequired[timedelta | None]
+    """How long a Human pause may wait for a person before it fails with `deadline_exceeded`: 24 h, `null` for no limit; in a scheduled run, ADR 0036's pause timeout governs too, and the first to expire acts.
 
     `timeout.human_pause`.
     """
@@ -3824,6 +5267,12 @@ class RunWallSettings(TypedDict):
     `wall.domains`.
     """
 
+    on_wall: NotRequired[Literal["report", "ask"]]
+    """What a Wall on a domain outside `wall.domains` does: `report` (the default) leaves the page as served; `ask` raises a Human pause for a person's answer (never on a domain in `wall.denied_domains`, where it acts as `report`).
+
+    `wall.on_wall`.
+    """
+
     refetch_domains: NotRequired[list[str]]
     """The domains on which reading past a Wall may fetch a page again. A Recipe or a run only narrows it; it is widened only in configuration, never by an answer.
 
@@ -3849,6 +5298,12 @@ class CrawlSettings(TypedDict):
     checkpoint: NotRequired[RunCheckpointSettings]
 
     clean_up: NotRequired[RunCleanUpSettings]
+
+    code_sources: NotRequired[Mapping[str, CodeSourcesEntry]]
+    """Email or SMS two-factor code sources, as `code_sources.<name>`: `{ kind, from?, pattern?, window? }`, where `kind` is one of `imap`, `gmail`, `microsoft_graph`, `webhook`, `endpoint` or `twilio` with every credential a Secret reference, and `window` defaults to 5 minutes (`300000` ms) from the login attempt. Bound to a placeholder via `secrets.placeholders.<name> = { code_source, domains }`. Each matching code is used once; when none arrives, a Human pause is raised unless `session.recovery.human_pause` is `false`, in which case the call fails with `secret_unavailable`. Only configuration, Operator policy and the program's own run layer set `code_sources`: a Recipe or a Client acting for a model receives `setting_locked`.
+
+    `code_sources`.
+    """
 
     consent: NotRequired[RunConsentSettings]
 
@@ -3882,6 +5337,12 @@ class CrawlSettings(TypedDict):
 
     governor: NotRequired[RunGovernorSettings]
 
+    hooks: NotRequired[list[HooksItem]]
+    """Hooks named in settings: each entry names `{ name, stage, plugin | script, permissions? }`. Layers append in order from Operator policy to the run layer, never removing an earlier layer's Hooks; a lock on `hooks` in Operator policy forbids adding more, and a repeated `name` fails with `hook_duplicate`.
+
+    `hooks`.
+    """
+
     identified: NotRequired[RunIdentifiedSettings]
 
     live_view: NotRequired[RunLiveViewSettings]
@@ -3890,6 +5351,12 @@ class CrawlSettings(TypedDict):
 
     paid_fetch: NotRequired[RunPaidFetchSettings]
 
+    plugins: NotRequired[Mapping[str, PluginsEntry]]
+    """Each Plugin's settings, by its name, as `plugins.<name>.settings`: the fields its manifest's `settings_schema` declares, which the engine checks as it starts the Plugin, a value the schema refuses being `setting_invalid` naming its key, as `plugins.<name>.settings.<field>`, and a field left out taking the schema's `default`. A field the schema marks `"secret": true` takes only a Secret reference, such as `env:NAME`, a value given in its place being refused with `setting_invalid`; the engine resolves it, and passes it into the Plugin's environment only for a Plugin whose manifest's `permissions.grants` holds `secret_value`. The nearest layer's entry for a Plugin wins, and a Plugin it leaves out keeps the entry beneath. The engine reads a Plugin's settings from the Run's settings as the first call naming the Plugin starts it, and they hold for the rest of the Run: the setting is fixed for the Run's life, a start under the Run's ID that changes it being refused, and a page's value changes nothing. None by default. `config explain` returns each installed Plugin's schema. An Operator policy's entry also says whether the Plugin loads, as `plugins.<name>.allow` and `plugins.<name>.digest`, and approves each permission its manifest asks for on its own, as `plugins.<name>.approved`: a Plugin that is not first-party loads only when `allow` is `true`, `false` refuses any Plugin, and a pin refuses another digest, each with `plugin_not_allowed`; a call that needs a permission not approved fails with `plugin_permission_denied`. Those three fields are set in an Operator policy only, a lower layer that sets them being refused with `setting_not_applicable`, and a lower layer's entry for the Plugin keeps them. `goodfetch plugin add` writes them after a person approves the Plugin.
+
+    `plugins`.
+    """
+
     politeness: NotRequired[RunPolitenessSettings]
 
     provenance: NotRequired[RunProvenanceSettings]
@@ -3897,6 +5364,8 @@ class CrawlSettings(TypedDict):
     proxy: NotRequired[RunProxySettings]
 
     resolver: NotRequired[RunResolverSettings]
+
+    revisit: NotRequired[RunRevisitSettings]
 
     run_state: NotRequired[RunRunStateSettings]
 
@@ -3909,6 +5378,8 @@ class CrawlSettings(TypedDict):
     security: NotRequired[RunSecuritySettings]
 
     session: NotRequired[RunSessionSettings]
+
+    sink: NotRequired[RunSinkSettings]
 
     sinks: NotRequired[Mapping[str, SinksEntry]]
     """The Sinks a crawl's Run delivers its Records to, each by its name, as `sinks.<name>.*`: `type`, the catalog destination, left out for a program's own Sink handler of that name; `datasets`, the Datasets it receives; `mode`, `append` (the default), `upsert`, `insert_only`, `replace` or `history`; `key`, the fields a keyed mode uses, each Dataset's own key when left out; `deliver`, `records`, `files` or `both`; `destination`, the Secret reference of its DSN, URL or credentials, a value given in its place being refused with `setting_invalid`; `target`, its table, collection, index, topic, queue, sheet or object prefix; and `files`, `schema`, `rate`, `batch`, `webhook`, `embedding` and `image`, which only some types take. Every delivery carries its delivery ID, the Record's Dataset and number and the run epoch. None by default. Set on a connection or a crawl's Run, from code, the project file, the CLI or a Recipe; a Label refuses it with `setting_not_applicable`.
@@ -4011,11 +5482,87 @@ class LabelFetchSettings(TypedDict):
     """
 
 
+class LabelRevisitSiteHintsSettings(TypedDict):
+    """The `revisit.site_hints` settings of `LabelSettings`."""
+
+    cache_control: NotRequired[bool]
+    """Whether `Cache-Control: max-age` on a response acts as a floor for the URL's next revisit in a Continuous crawl, set for the Run or for one of its Labels: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.site_hints.cache_control`.
+    """
+
+    changefreq: NotRequired[bool]
+    """Whether a sitemap entry's `<changefreq>` sets its initial revisit interval in a Continuous crawl, set for the Run or for one of its Labels: `false` by default (search engines ignore it). Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.site_hints.changefreq`.
+    """
+
+    expires: NotRequired[bool]
+    """Whether `Expires` on a response acts as a floor for the URL's next revisit in a Continuous crawl, set for the Run or for one of its Labels: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.site_hints.expires`.
+    """
+
+    lastmod: NotRequired[Literal["learned", "always", "off"]]
+    """How a Continuous crawl treats sitemap `<lastmod>` claims, set for the Run or for one of its Labels: `learned` (the default) trusts a host once its claims earn trust, `always` brings revisits forward without waiting for trust, and `off` ignores `<lastmod>` claims. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.site_hints.lastmod`.
+    """
+
+    priority: NotRequired[bool]
+    """Whether a sitemap entry's `<priority>` steers its queue priority in a Continuous crawl, set for the Run or for one of its Labels: `false` by default (search engines ignore it). Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.site_hints.priority`.
+    """
+
+    retry_after: NotRequired[bool]
+    """Whether `Retry-After` on a response acts as a floor for the URL's next revisit in a Continuous crawl, set for the Run or for one of its Labels: `true` by default. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.site_hints.retry_after`.
+    """
+
+
+class LabelRevisitSettings(TypedDict):
+    """The `revisit` settings of `LabelSettings`."""
+
+    change_check: NotRequired[Literal["conditional+signature", "conditional", "signature", "none"]]
+    """How a Continuous crawl checks whether a revisited URL changed, set for the Run or for one of its Labels: `conditional+signature` (the default) sends `If-None-Match` and `If-Modified-Since`, treating 304 as unchanged and otherwise comparing the Page signature; `conditional` treats every 200 as changed; `signature` sends no validators and compares the Page signature; `none` treats every revisit as changed. A URL last served by a browser tier always uses `signature`. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.change_check`.
+    """
+
+    gone_after: NotRequired[int]
+    """How many consecutive 404 or 410 revisit responses end a URL `gone` so it is not revisited again, set for the Run or for one of its Labels: 1 by default (at least 1). Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.gone_after`.
+    """
+
+    on_error: NotRequired[timedelta]
+    """How long a Continuous crawl waits before revisiting a URL whose revisit fetch failed retryably, in whole milliseconds, set for the Run or for one of its Labels: 2 hours (7,200,000 ms) by default (`StormCrawler`'s `fetchInterval.fetch.error`). Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.on_error`.
+    """
+
+    on_unchanged: NotRequired[Literal["skip", "handler"]]
+    """What a Continuous crawl does when a revisit finds the page unchanged, set for the Run or for one of its Labels: `skip` (the default) runs no handler, pushes no Record, and ends the request `unchanged`; `handler` runs the handler anyway. Accepted on a batch crawl, where `config explain` marks it inactive.
+
+    `revisit.on_unchanged`.
+    """
+
+    policy: NotRequired[RevisitPolicyNever | RevisitPolicyEvery | RevisitPolicyAdaptive | RevisitPolicyEstimated | RevisitPolicyEntryRate]
+    """How a Continuous crawl schedules revisits of each URL, set for the Run or for one of its Labels: `never` for pages read once, `every` for a fixed interval, `adaptive` (the default for pages: initial 1 day, min 1 hour, max 30 days, both rates 0.5) for multiplicative adjustment, or `estimated` (Cho and Garcia-Molina's estimator targeting `target_freshness`). Accepted on a batch crawl, where `config explain` marks it inactive (`yields_to` `crawl.continuous.enabled`).
+
+    `revisit.policy`.
+    """
+
+    site_hints: NotRequired[LabelRevisitSiteHintsSettings]
+
+
 class LabelSecretsSettings(TypedDict):
     """The `secrets` settings of `LabelSettings`."""
 
     placeholders: NotRequired[Mapping[str, SecretsPlaceholdersEntry1 | SecretsPlaceholdersEntry2]]
-    """Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
+    """Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `form_field`, the one form field a Plugin's `net.fetch` may insert the value in, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
 
     `secrets.placeholders`.
     """
@@ -4060,6 +5607,8 @@ class LabelSettings(TypedDict):
 
     fetch: NotRequired[LabelFetchSettings]
 
+    revisit: NotRequired[LabelRevisitSettings]
+
     secrets: NotRequired[LabelSecretsSettings]
 
     session: NotRequired[LabelSessionSettings]
@@ -4071,3 +5620,11 @@ DEPRECATED_SETTINGS: Final[Mapping[str, str]] = {
     "sample.echo_repeats": "Since 0.1, removed no earlier than 1.0: A sample setting, which the real catalog replaces.",
 }
 """Each deprecated setting, by its dotted wire key, with its deprecation's one text."""
+
+
+SinkSettings = SinksEntry
+"""One Sink's entry in `sinks.<name>.*` (ADRs 0026 and 0103)."""
+
+
+DatasetSettings = DatasetsEntry
+"""One Dataset's entry in `datasets.<name>.*` (ADR 0016)."""

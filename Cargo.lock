@@ -2939,6 +2939,7 @@ dependencies = [
  "loom",
  "proptest",
  "rstest",
+ "rustls",
  "schemars",
  "secrecy",
  "serde",
@@ -2947,6 +2948,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
  "tracing",
@@ -2954,12 +2956,15 @@ dependencies = [
  "tracing-log",
  "tracing-subscriber",
  "trybuild",
+ "webpki-roots",
 ]
 
 [[package]]
 name = "goodfetch-confinement"
 version = "0.0.0"
 dependencies = [
+ "data-encoding",
+ "ed25519-dalek 2.2.0",
  "goodfetch-dev-workspace-hack",
  "goodfetch-protocol",
  "goodfetch-workspace-hack",
@@ -2969,9 +2974,12 @@ dependencies = [
  "seccompiler",
  "serde",
  "serde_json",
+ "serde_json_canonicalizer",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "toml 1.1.8+spec-1.1.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3007,9 +3015,12 @@ dependencies = [
  "dom_query",
  "glob",
  "goodfetch-dev-workspace-hack",
+ "goodfetch-test-support",
  "goodfetch-workspace-hack",
+ "html5ever 0.39.0",
  "lol_html",
  "moka",
+ "proptest",
  "regex",
  "tempfile",
 ]
@@ -3310,6 +3321,7 @@ dependencies = [
  "indexmap",
  "insta",
  "jiff 0.2.38",
+ "jsonschema",
  "keyring-core",
  "libc",
  "loom",
@@ -3337,8 +3349,10 @@ dependencies = [
  "socket2",
  "sqlite-plugin",
  "subtle",
+ "tar",
  "tempfile",
  "thiserror 2.0.21",
+ "time",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
@@ -3455,6 +3469,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "goodfetch-filter-broker"
+version = "0.0.0"
+dependencies = [
+ "goodfetch-confinement",
+ "goodfetch-dev-workspace-hack",
+ "goodfetch-protocol",
+ "goodfetch-workspace-hack",
+ "serde_json",
+ "thiserror 2.0.21",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "goodfetch-foxhound"
 version = "0.0.0"
 dependencies = [
@@ -3483,7 +3510,9 @@ dependencies = [
  "goodfetch-foxhound",
  "goodfetch-frontier",
  "goodfetch-memory-site",
+ "goodfetch-notification",
  "goodfetch-page",
+ "goodfetch-partitioned-crawl",
  "goodfetch-protocol",
  "goodfetch-runtime",
  "goodfetch-session-pool",
@@ -3499,6 +3528,7 @@ dependencies = [
  "parquet",
  "pulldown-cmark",
  "quick-xml 0.41.0",
+ "rcgen",
  "rstest",
  "rusqlite",
  "schemars",
@@ -3751,6 +3781,34 @@ dependencies = [
  "toml 1.1.8+spec-1.1.0",
  "tracing",
  "url",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "goodfetch-partitioned-crawl"
+version = "0.0.0"
+dependencies = [
+ "goodfetch-crawl",
+ "goodfetch-dataset",
+ "goodfetch-dev-workspace-hack",
+ "goodfetch-engine",
+ "goodfetch-frontier",
+ "goodfetch-memory-site",
+ "goodfetch-protocol",
+ "goodfetch-session-pool",
+ "goodfetch-simulation",
+ "goodfetch-sink",
+ "goodfetch-test-support",
+ "goodfetch-workspace-hack",
+ "proptest",
+ "proptest-state-machine",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -3846,6 +3904,19 @@ dependencies = [
  "goodfetch-dev-workspace-hack",
  "goodfetch-workspace-hack",
  "tokio",
+]
+
+[[package]]
+name = "goodfetch-sandbox"
+version = "0.0.0"
+dependencies = [
+ "goodfetch-confinement",
+ "goodfetch-dev-workspace-hack",
+ "goodfetch-protocol",
+ "goodfetch-workspace-hack",
+ "libc",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -3966,6 +4037,7 @@ dependencies = [
  "goodfetch-dataset",
  "goodfetch-dev-workspace-hack",
  "goodfetch-engine",
+ "goodfetch-notification",
  "goodfetch-protocol",
  "goodfetch-simulation",
  "goodfetch-test-support",
@@ -4088,6 +4160,7 @@ dependencies = [
  "proptest-state-machine",
  "rcgen",
  "regex",
+ "rmcp",
  "rstest",
  "rusqlite",
  "rustls",
@@ -4102,6 +4175,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "toml 1.1.8+spec-1.1.0",
  "tracing",
  "tracing-subscriber",

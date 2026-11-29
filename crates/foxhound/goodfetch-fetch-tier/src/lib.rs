@@ -16,6 +16,7 @@
 //! and Collie's `cargo-deny` ban list keeps its HTTP transports out of
 //! Collie's executable (STYLE.md, reason 2).
 
+mod backend;
 mod cached;
 mod canonical;
 mod chain;
@@ -47,12 +48,18 @@ mod sniffing;
 #[cfg(test)]
 #[path = "sniffing/tests.rs"]
 mod sniffing_tests;
+mod sync;
 mod tiers;
 mod transports;
 mod untouched;
 mod use_signals;
 mod xpath;
 
+pub use backend::{
+    BackendFuture, FetchBackendDriver, FetchBackendPrimitives, ProcessFetchBackend,
+    RunFetchBackend, SdkFetchBackend, handler_failed as fetch_handler_failed,
+    unavailable as fetch_backend_unavailable,
+};
 pub use cached::over as cached_transport;
 pub use chain::{Following, Gating, HopGate, Redirected, Skip, Stop, Unfollowed, follow};
 #[doc(hidden)]
@@ -64,12 +71,12 @@ pub use document::{
     Matched, SelectorInvalid, check_fields, check_selector, check_xpath, value_locators,
 };
 pub use driver::{
-    Body, FetchBounds, FetchFailure, Fetched, Hop, Reuse, Sending, Sent, Transport,
+    Body, CallFailure, FetchBounds, FetchFailure, Fetched, Hop, Reuse, Sending, Sent, Transport,
     TransportFailure, fetch, met,
 };
 pub use gate::{
-    ChainHop, FetchAdmission, HandOver, HopAnswer, HopChecks, ReservedSend, RobotsTxtFetch,
-    RunHandOver, room_taken,
+    ChainHop, ConditionalRevisit, FetchAdmission, HandOver, HopAnswer, HopChecks, ReservedSend,
+    RobotsTxtFetch, RunHandOver, room_taken,
 };
 pub use goodfetch_extractor::BuiltIn;
 pub use goodfetch_page::BrowserRun;
@@ -92,8 +99,8 @@ pub use sniffing::sniff;
 pub use tiers::calls::markup::compile_selectors as compile_served_call_selectors;
 pub use tiers::{
     Chosen, FetchTiers, FieldsFound, HandedOver, HttpTier, Judged, Lesson, LinksUnread,
-    PAGE_CHECK_CALL, PageFacts, Race, RaceEnd, ServedLinks, Signed, record_race, record_tier,
-    tier_provenance,
+    PAGE_CHECK_CALL, PageFacts, Race, RaceEnd, ServedLinks, Signed, SourceHeaders,
+    SyndicationFetched, WebSubSubscribeError, record_race, record_tier, tier_provenance,
 };
 pub use transports::{
     AddressCheck, LocalSource, Reqwest, TransportConfig, TransportUnavailable, Wreq,

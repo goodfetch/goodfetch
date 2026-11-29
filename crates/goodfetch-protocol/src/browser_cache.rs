@@ -42,17 +42,31 @@ pub enum ArtifactKind {
     CleanUpRules,
     /// Recorded mouse movements (ADR 0035).
     MouseMovements,
+    /// A Plugin's artifact (ADR 0033), which the Plugin store keeps rather
+    /// than the Browser cache.
+    Plugin,
+    /// A Plugin's language runtime (Node.js or Python, ADR 0033), kept in
+    /// the shared per-user cache and pinned by the installed Plugins that
+    /// declare it.
+    PluginRuntime,
+    /// The Proving ground binary and seed downloaded on first use by `plugin
+    /// test` or prepared beforehand with `browser install proving-ground`
+    /// (ADRs 0025, 0033, 0043 and 0098).
+    ProvingGround,
 }
 
 impl ArtifactKind {
     /// Every value, in declaration order.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 9] = [
         Self::Browser,
         Self::Driver,
         Self::ExecutableCopy,
         Self::EngineExecutable,
         Self::CleanUpRules,
         Self::MouseMovements,
+        Self::Plugin,
+        Self::PluginRuntime,
+        Self::ProvingGround,
     ];
 
     /// Its name on disk and on the wire.
@@ -367,6 +381,11 @@ pub const READ_ONLY: Setting = Setting {
 pub const CHROME_FOR_TESTING_STORAGE: &str =
     "https://storage.googleapis.com/chrome-for-testing-public";
 
+/// Where Goodfetch publishes the pinned Proving ground binary and seed that
+/// `plugin test` fetches on first use or `browser install proving-ground`
+/// prepares beforehand (ADRs 0025, 0033 and 0043).
+pub const PROVING_GROUND_STORAGE: &str = "https://releases.goodfetch.dev/proving-ground";
+
 /// What `browser.mirror` holds.
 const MIRROR_FORM: &str = "an `https://` URL with a host and no query, fragment or credentials";
 
@@ -419,6 +438,25 @@ pub const BROWSER_MIRROR: Setting = Setting {
     default: chrome_for_testing_storage,
     clearable: false,
     authority: Authority::Configuration,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+fn no_executable_path() -> serde_json::Value {
+    serde_json::Value::Null
+}
+
+/// `browser.executable_path` (ADRs 0024, 0028 and 0055; #1617).
+pub const BROWSER_EXECUTABLE_PATH: Setting = Setting {
+    name: "browser.executable_path",
+    description: "The path of an installed Chromium-family browser executable on this machine, launched in place of the Browser cache's pinned Chrome for Testing build: `null` by default. Set in user configuration, an Operator policy, or a Group member's scope.",
+    kind: ValueKind::Text,
+    default: no_executable_path,
+    clearable: true,
+    authority: Authority::Machine,
     weakens: None,
     fixed_for_run: false,
     unbuilt: None,
@@ -515,7 +553,12 @@ pub const ENTRIES: Entries = Entries {
     ],
     plugin_kinds: &[],
     metrics: &[],
-    settings: &[MAX_UNUSED_AGE, READ_ONLY, BROWSER_MIRROR],
+    settings: &[
+        MAX_UNUSED_AGE,
+        READ_ONLY,
+        BROWSER_MIRROR,
+        BROWSER_EXECUTABLE_PATH,
+    ],
     hook_stages: &[],
     shared_type_values: &[],
 };

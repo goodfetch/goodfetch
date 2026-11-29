@@ -42,6 +42,7 @@ export {
   Label,
   seed,
   sitemap,
+  syndication,
   type AttemptRun,
   type CrawlContext,
   type DatasetOptions,
@@ -68,6 +69,7 @@ export {
   type RejectedRecordsOptions,
   type RetryFailedOptions,
 } from "./crawl-run.ts";
+export { CrawlRunView } from "./crawl-run-view.ts";
 export {
   Export,
   type ExportOptions,
@@ -90,6 +92,7 @@ export type {
   CrawlRunReport,
   CrawlSettings,
   DatasetRecords,
+  DatasetSettings,
   Enqueued,
   EnqueuedLink,
   EnqueuedLinks,
@@ -110,7 +113,13 @@ export type {
   RequestProgress,
   RequestSeed,
   Seed,
+  SinkReport,
+  SinkSettings,
+  SinkStatus,
   SitemapRule,
   SitemapSeed,
   SkipReason,
+  SourceFailure,
+  SourceReport,
+  SyndicationSeed,
 } from "./generated/index.ts";

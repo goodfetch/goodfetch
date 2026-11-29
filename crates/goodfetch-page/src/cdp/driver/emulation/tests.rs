@@ -90,8 +90,12 @@ fn reapply_after_attach_restores_every_emulation_command() {
             }),
             mode: SessionMode::Headless,
         };
-        let session_driver =
-            SessionDriver::new(Played(browser.clone()), SessionEgress::default(), emulation);
+        let session_driver = SessionDriver::new(
+            Played(browser.clone()),
+            SessionEgress::default(),
+            emulation,
+            None,
+        );
 
         let (_, result, sent) = tokio::join!(
             driver.run(),

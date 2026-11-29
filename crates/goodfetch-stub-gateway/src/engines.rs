@@ -36,7 +36,9 @@ use goodfetch_protocol::settings::HOME_VARIABLE;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
 use tokio::process::Command;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::sync::AsyncMutex as Mutex;
 
 /// How long the gateway waits for an engine to answer its `hello`: a
 /// loaded machine's first start of a fresh build can take this long, as
@@ -339,7 +341,7 @@ impl Line {
         let id = {
             let mut calls = self.calls.lock().await;
             *calls += 1;
-            format!("{CALL_ID}{calls}")
+            format!("{CALL_ID}{}", *calls)
         };
         let (answer, answered) = oneshot::channel();
         self.waits

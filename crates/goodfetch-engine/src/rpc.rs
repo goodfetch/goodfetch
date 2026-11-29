@@ -25,7 +25,7 @@ mod stream;
 mod websocket;
 
 pub use self::stream::send_events;
-pub(crate) use self::stream::{SseStream, open_sse_stream};
+pub(crate) use self::stream::{SseStream, open_forwarded_sse_stream, open_sse_stream};
 
 use std::num::NonZeroU64;
 
@@ -34,19 +34,20 @@ use goodfetch_protocol::connection::{
     CALL_CANCELLED, CallCancelledDetails, CancelledBy, Form, NOT_IN_PRODUCT,
 };
 
-use goodfetch_protocol::jsonrpc::{ErrorResponse, RequestId, Version};
+use goodfetch_protocol::jsonrpc::RequestId;
 use goodfetch_protocol::log::{CONNECTION_SET_LOG_LEVEL, LogLevelSet, SetLogLevelParams};
 
 use crate::call_error::CallError;
 use crate::composition::{CallContext, Handler};
 use crate::product::{Identity, Requested};
-use crate::wire::line;
+use crate::wire;
 
 pub(crate) use crate::wire::{Line, notification_line, success_line};
 
 pub(crate) use connection::{
-    Access, Dispatch, HttpAnswer, HttpContext, HttpRequest, HttpStatus, check_http_hello,
-    http_error_bytes, serve, serve_http_request, terminate_tls,
+    Access, Dispatch, HttpAnswer, HttpContext, HttpRecordsRequest, HttpRequest, HttpStatus,
+    check_http_hello, http_error_bytes, local_dispatcher, serve, serve_http_records,
+    serve_http_request, terminate_tls,
 };
 pub use handshake::version_refusal;
 
@@ -128,9 +129,5 @@ fn cancelled_by_client() -> CallError {
 /// The line of a failure, the one conversion of an error for the wire, its
 /// names spelled in `form`, the Connection's (ADR 0099).
 fn failure_line(id: Option<RequestId>, error: &CallError, form: Form) -> Vec<u8> {
-    line(&ErrorResponse {
-        jsonrpc: Version,
-        id,
-        error: error.to_error_object_in(form),
-    })
+    wire::failure_line(id, error.to_error_object_in(form))
 }

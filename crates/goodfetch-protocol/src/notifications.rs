@@ -342,6 +342,19 @@ impl ChannelSettings {
         }
         Ok(settings)
     }
+
+    /// For a configured `webhook` channel, returns its destination URL Secret
+    /// reference, signing-secret reference, and payload form (`Full` by default).
+    #[must_use]
+    pub fn webhook_delivery(&self) -> Option<(&str, &str, WebhookPayload)> {
+        if self.channel_type.as_deref() != Some(WEBHOOK) {
+            return None;
+        }
+        let url = self.url.as_deref()?;
+        let webhook = self.webhook.as_ref()?;
+        let secret = webhook.secret.as_deref()?;
+        Some((url, secret, webhook.payload.unwrap_or_default()))
+    }
 }
 
 /// Whether an `email` channel's keys name its provider, its addresses and
@@ -484,7 +497,7 @@ pub const NOTIFICATIONS_CHANNELS: Setting = Setting {
     authority: Authority::Machine,
     weakens: None,
     fixed_for_run: false,
-    unbuilt: Some("notifications"),
+    unbuilt: None,
     deprecated: None,
     arrived_in: ARRIVED_IN,
 };
@@ -562,9 +575,10 @@ impl JsonSchema for NotificationEvent {
 }
 
 impl NotificationEvent {
-    /// The attention set: the events a channel with no `events` receives
-    /// (ADRs 0027 and 0029), what needs a person rather than what went
-    /// well.
+    /// The attention set: the Collie events a channel with no `events` receives
+    /// (ADRs 0027, 0029 and 0095), what needs a person rather than what went
+    /// well. Foxhound's own attention-set additions live in
+    /// `goodfetch_protocol::foxhound::notifications::ATTENTION`.
     pub const ATTENTION: [Self; 13] = [
         Self::RUN_FAILED,
         Self::RUN_STOPPED,
@@ -606,6 +620,73 @@ impl NotificationEvent {
     }
 }
 
+/// The resolved delivery target of a [`ChannelSettings`] entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelTarget<'a> {
+    /// A `webhook` channel with its URL and signing secret references.
+    Webhook {
+        /// The Secret reference of the destination URL.
+        url: &'a str,
+        /// The Secret reference of the signing secret.
+        secret: &'a str,
+        /// The payload shape (`full` by default).
+        payload: WebhookPayload,
+    },
+    /// A `telegram` channel with its chat ID and bot token reference.
+    Telegram {
+        /// The chat ID to post to.
+        chat_id: &'a str,
+        /// The Secret reference of the bot token.
+        bot_token: &'a str,
+    },
+    /// A `slack` channel with its webhook URL reference.
+    Slack {
+        /// The Secret reference of the webhook URL.
+        url: &'a str,
+    },
+    /// A `teams` channel with its webhook URL reference.
+    Teams {
+        /// The Secret reference of the webhook URL.
+        url: &'a str,
+    },
+    /// A `discord` channel with its webhook URL reference.
+    Discord {
+        /// The Secret reference of the webhook URL.
+        url: &'a str,
+    },
+    /// An `email` channel with its provider configuration.
+    Email(&'a ChannelEmail),
+    /// A built-in channel type whose required fields are missing.
+    Incomplete,
+    /// Any other channel type (such as `sns` or a Plugin short name).
+    Other(&'a str),
+}
+
+/// Event names Foxhound adds to the default attention set (kept in sync with
+/// `crate::foxhound::notifications::ATTENTION` by a unit test there, so this
+/// module stays free of a `notifications -> foxhound` import).
+const FOXHOUND_ATTENTION_NAMES: [&str; 3] = ["sink_failed", "sink_behind", "sink_auth_expired"];
+
+/// Whether `event` belongs to the default attention set for `product`:
+/// Collie's 13 attention events for both Products, plus Foxhound's Sink
+/// attention events when `product` is [`Product::Foxhound`] (ADRs 0027, 0029
+/// and 0095).
+#[must_use]
+pub fn is_attention_for(event: NotificationEvent, product: crate::catalog::Product) -> bool {
+    NotificationEvent::ATTENTION.contains(&event)
+        || (product == crate::catalog::Product::Foxhound
+            && FOXHOUND_ATTENTION_NAMES.contains(&event.as_str()))
+}
+
+/// Whether `event` belongs to any Product's default attention set (ADRs 0027,
+/// 0029 and 0095). Kept as a free function rather than on
+/// [`NotificationEvent`] so Collie's SDK surface stays Collie-only.
+#[must_use]
+pub fn is_default_attention(event: NotificationEvent) -> bool {
+    NotificationEvent::ATTENTION.contains(&event)
+        || FOXHOUND_ATTENTION_NAMES.contains(&event.as_str())
+}
+
 impl ChannelSettings {
     /// Whether the channel receives `event`: one its `events` names, or
     /// one of the attention set when it names none.
@@ -614,6 +695,76 @@ impl ChannelSettings {
         match &self.events {
             Some(events) => events.iter().any(|name| name == event.as_str()),
             None => NotificationEvent::ATTENTION.contains(&event),
+        }
+    }
+
+    /// Resolves this channel's configured delivery target, or `None` when no
+    /// channel `type` is set (an SDK-only handler).
+    #[must_use]
+    pub fn target(&self) -> Option<ChannelTarget<'_>> {
+        match self.channel_type.as_deref()? {
+            "webhook" => {
+                let (Some(url), Some(webhook)) = (self.url.as_deref(), self.webhook.as_ref())
+                else {
+                    return Some(ChannelTarget::Incomplete);
+                };
+                let Some(secret) = webhook.secret.as_deref() else {
+                    return Some(ChannelTarget::Incomplete);
+                };
+                Some(ChannelTarget::Webhook {
+                    url,
+                    secret,
+                    payload: webhook.payload.unwrap_or(WebhookPayload::Full),
+                })
+            }
+            "telegram" => {
+                let Some(telegram) = self.telegram.as_ref() else {
+                    return Some(ChannelTarget::Incomplete);
+                };
+                let (Some(chat_id), Some(bot_token)) =
+                    (telegram.chat_id.as_deref(), telegram.bot_token.as_deref())
+                else {
+                    return Some(ChannelTarget::Incomplete);
+                };
+                Some(ChannelTarget::Telegram { chat_id, bot_token })
+            }
+            "slack" => Some(
+                self.url
+                    .as_deref()
+                    .map_or(ChannelTarget::Incomplete, |url| ChannelTarget::Slack {
+                        url,
+                    }),
+            ),
+            "teams" => Some(
+                self.url
+                    .as_deref()
+                    .map_or(ChannelTarget::Incomplete, |url| ChannelTarget::Teams {
+                        url,
+                    }),
+            ),
+            "discord" => Some(
+                self.url
+                    .as_deref()
+                    .map_or(ChannelTarget::Incomplete, |url| ChannelTarget::Discord {
+                        url,
+                    }),
+            ),
+            "email" => Some(
+                self.email
+                    .as_ref()
+                    .map_or(ChannelTarget::Incomplete, ChannelTarget::Email),
+            ),
+            other => Some(ChannelTarget::Other(other)),
+        }
+    }
+
+    /// Whether the channel receives `event` on `product`: one its `events`
+    /// names, or `product`'s default attention set when it names none.
+    #[must_use]
+    pub fn receives_for(&self, event: NotificationEvent, product: crate::catalog::Product) -> bool {
+        match &self.events {
+            Some(events) => events.iter().any(|name| name == event.as_str()),
+            None => is_attention_for(event, product),
         }
     }
 }

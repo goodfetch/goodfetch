@@ -61,8 +61,10 @@
 )]
 
 use std::fmt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::metrics::{Level, Metrics, Occurrences};
@@ -585,7 +587,9 @@ impl Drop for Pending {
         if self.done || self.inserted.is_empty() {
             return;
         }
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(mut held) = self.held.lock_on_drop() else {
+            return;
+        };
         for (space, identity) in self.inserted.drain(..) {
             if let Some(id) = held.entries.find(space, &identity)
                 && held.entries.state(id) == State::Pending
@@ -603,29 +607,31 @@ impl UnwrittenVisits {
     /// has acknowledged `committed` commits as it is called, measured on
     /// `metrics`. Until it reads the file's seeds and visits
     /// ([`Self::read`]), a miss reads the file.
-    pub(crate) fn new(
+    pub(crate) fn owned(
         budget: SharedBudget,
         committed: impl Fn() -> u64 + Send + Sync + 'static,
         metrics: &Metrics,
+        owner: goodfetch_engine::sync::StateOwner,
     ) -> Self {
+        let state = Held {
+            entries: Entries::new(),
+            counts: None,
+            rules: None,
+            rules_changed: rules::unchanged(),
+            journal: Journal::default(),
+            budget,
+            widened: None,
+            every_visit: Whole::default(),
+            every_seed: Whole::default(),
+            every_learned: Whole::default(),
+            learned_read: false,
+            marks: Marks::default(),
+            lookups: Lookups::default(),
+            reported: metrics.level(&RUN_STATE_MEMORY),
+        };
         Self {
             committed: Box::new(committed),
-            held: Arc::new(Mutex::new(Held {
-                entries: Entries::new(),
-                counts: None,
-                rules: None,
-                rules_changed: rules::unchanged(),
-                journal: Journal::default(),
-                budget,
-                widened: None,
-                every_visit: Whole::default(),
-                every_seed: Whole::default(),
-                every_learned: Whole::default(),
-                learned_read: false,
-                marks: Marks::default(),
-                lookups: Lookups::default(),
-                reported: metrics.level(&RUN_STATE_MEMORY),
-            })),
+            held: Arc::new(Mutex::owned(state, owner)),
             spilled_lookups: metrics.occurrences(&RUN_STATE_SPILLED_LOOKUPS),
             work: metrics.counted_work().clone(),
         }
@@ -666,7 +672,7 @@ impl UnwrittenVisits {
     /// snapshot holds each one forgotten.
     pub(crate) fn lock(&self) -> Holding<'_> {
         let committed = (self.committed)();
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = self.held.lock();
         held.prune(committed);
         Holding {
             visits: self,
@@ -682,6 +688,24 @@ impl UnwrittenVisits {
         let mut holding = self.lock();
         holding.admitting = false;
         holding
+    }
+
+    /// Removes forgotten identities from the in-memory visited and learned
+    /// caches (`crawl.continuous.forget_after`, ADR 0139).
+    pub fn forget(&self, identities: &[String]) {
+        if identities.is_empty() {
+            return;
+        }
+        let mut held = self.held.lock();
+        for identity in identities {
+            if let Some(id) = held.entries.find(Space::Visited, identity) {
+                held.entries.remove(id);
+            }
+            if let Some(id) = held.entries.find(Space::Learned, identity) {
+                held.entries.remove(id);
+            }
+        }
+        held.report();
     }
 
     /// The bytes held, as of the commits acknowledged now.
@@ -711,9 +735,41 @@ impl UnwrittenVisits {
     pub fn widened_since(&self, committed: u64) -> bool {
         self.held
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .widened
             .is_some_and(|widened| widened >= committed)
+    }
+
+    /// Notes transferred `identities` (from a Partition handoff or `runs adopt`,
+    /// ADR 0054) in memory alongside the run file's `visited` table so in-memory
+    /// duplicate checks never miss a handed-off seen fingerprint.
+    pub fn note_transferred_visits(&self, identities: &[String]) {
+        if identities.is_empty() {
+            return;
+        }
+        let mut holding = self.lock();
+        let tag = holding.committed;
+        for identity in identities {
+            holding
+                .held
+                .write(Space::Visited, (identity.as_str(), 0), "handoff", tag);
+        }
+        holding.held.report();
+    }
+
+    /// Evicts `identities` (pending visits removed when their domain was handed
+    /// off to another Partition, ADR 0054) from memory so returning domains are
+    /// not falsely deduplicated against deleted pending rows.
+    pub fn forget_visited(&self, identities: &[String]) {
+        if identities.is_empty() {
+            return;
+        }
+        let mut holding = self.lock();
+        for identity in identities {
+            if let Some(id) = holding.held.entries.find(Space::Visited, identity.as_str()) {
+                holding.held.entries.remove(id);
+            }
+        }
+        holding.held.report();
     }
 }
 
@@ -739,13 +795,13 @@ impl fmt::Debug for Watch {
 
 impl Watch {
     fn began_on(held: &Mutex<Held>) {
-        let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = held.lock();
         held.journal.clear();
         held.entries.reuse();
     }
 
     fn failed_on(held: &Mutex<Held>) {
-        let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = held.lock();
         held.undo();
         held.report();
     }

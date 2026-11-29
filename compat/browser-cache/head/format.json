@@ -60,6 +60,21 @@
             "const": "mouse_movements",
             "description": "Recorded mouse movements (ADR 0035).",
             "type": "string"
+          },
+          {
+            "const": "plugin",
+            "description": "A Plugin's artifact (ADR 0033), which the Plugin store keeps rather\nthan the Browser cache.",
+            "type": "string"
+          },
+          {
+            "const": "plugin_runtime",
+            "description": "A Plugin's language runtime (Node.js or Python, ADR 0033), kept in\nthe shared per-user cache and pinned by the installed Plugins that\ndeclare it.",
+            "type": "string"
+          },
+          {
+            "const": "proving_ground",
+            "description": "The Proving ground binary and seed downloaded on first use by `plugin\ntest` or prepared beforehand with `browser install proving-ground`\n(ADRs 0025, 0033, 0043 and 0098).",
+            "type": "string"
           }
         ]
       },

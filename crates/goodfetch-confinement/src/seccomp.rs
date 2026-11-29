@@ -6,8 +6,8 @@
 //!
 //! Some refusals are rules too, though the default refuses them already:
 //! ADR 0033 names them, and a rule of their own gives each its probe, so a
-//! later allow rule that lets one through fails that probe. Only `none` is
-//! built (#813); `proxy_tcp` and `direct` come with #833 and #855.
+//! later allow rule that lets one through fails that probe. `none` (#813),
+//! `proxy_tcp` (#833) and `direct` (#855) are built.
 
 use goodfetch_protocol::plugin::NetworkLevel;
 use serde::{Deserialize, Serialize};
@@ -224,8 +224,25 @@ const fn allow_when(name: &'static str, call: Call, when: Condition) -> Rule {
 
 /// `CLONE_THREAD`: a `clone` that makes a thread, not a process.
 pub const CLONE_THREAD: u64 = 0x0001_0000;
-/// `AF_UNIX`, the one family `socketpair` makes at any level.
+/// Linux `CLONE_NEW*` namespace creation flags refused by `goodfetch-sandbox`'s
+/// baseline seccomp filter (ADR 0033, issue 884).
+pub const CLONE_NEWTIME: u64 = 0x0000_0080;
+pub const CLONE_NEWNS: u64 = 0x0002_0000;
+pub const CLONE_NEWCGROUP: u64 = 0x0200_0000;
+pub const CLONE_NEWUTS: u64 = 0x0400_0000;
+pub const CLONE_NEWIPC: u64 = 0x0800_0000;
+pub const CLONE_NEWUSER: u64 = 0x1000_0000;
+pub const CLONE_NEWPID: u64 = 0x2000_0000;
+pub const CLONE_NEWNET: u64 = 0x4000_0000;
+/// `AF_UNIX`, the one family `socketpair` makes at any level; refused to
+/// `socket` at `none` and `proxy_tcp`.
 pub const AF_UNIX: u64 = 1;
+/// `AF_INET`, IPv4 sockets allowed inside `proxy_tcp`'s network namespace.
+pub const AF_INET: u64 = 2;
+/// `AF_INET6`, IPv6 sockets allowed inside `proxy_tcp`'s network namespace.
+pub const AF_INET6: u64 = 10;
+/// `AF_NETLINK`, refused to `socket` at `proxy_tcp` (and every level).
+pub const AF_NETLINK: u64 = 16;
 
 /// The `ioctl` requests a runtime makes on its standard streams and pipes:
 /// `FIONBIO`, `FIOCLEX`, `FIONCLEX`, `FIONREAD`, `TCGETS` and `TIOCGWINSZ`.
@@ -409,7 +426,6 @@ const REFUSED: &[Rule] = &[
     refuse("accept", Call::Accept),
     refuse("accept4", Call::Accept4),
     refuse("bind", Call::Bind),
-    refuse("connect", Call::Connect),
     refuse_when(
         "clone.process",
         Call::Clone,
@@ -430,35 +446,170 @@ const REFUSED: &[Rule] = &[
     ),
 ];
 
-/// At `none`, no socket of any family: the probe table holds one case per
-/// family number Linux has.
-const NONE: &[Rule] = &[refuse("socket", Call::Socket)];
+/// At `none`, no socket of any family and no `connect`: the probe table holds
+/// one case per family number Linux has.
+const NONE: &[Rule] = &[
+    refuse("connect", Call::Connect),
+    refuse("socket", Call::Socket),
+];
 
-/// The rules of the seccomp list at `level`; none for a level not built
-/// yet, which the applier refuses.
+/// At `proxy_tcp` (inside a loopback-only network namespace with `plugin-shim`)
+/// and `direct` (directly on the host network), outgoing IP sockets (`AF_INET`,
+/// `AF_INET6`) and `connect` are allowed, while Unix-domain and netlink sockets
+/// (plus `bind`/`listen`/`accept` in [`REFUSED`]) are refused (ADR 0033,
+/// issues 833 and 855).
+const OUTGOING_IP: &[Rule] = &[
+    allow("connect", Call::Connect),
+    allow_when(
+        "socket.inet",
+        Call::Socket,
+        Condition::Equals {
+            arg: 0,
+            value: AF_INET,
+        },
+    ),
+    allow_when(
+        "socket.inet6",
+        Call::Socket,
+        Condition::Equals {
+            arg: 0,
+            value: AF_INET6,
+        },
+    ),
+    refuse_when(
+        "socket.unix",
+        Call::Socket,
+        Condition::Equals {
+            arg: 0,
+            value: AF_UNIX,
+        },
+    ),
+    refuse_when(
+        "socket.netlink",
+        Call::Socket,
+        Condition::Equals {
+            arg: 0,
+            value: AF_NETLINK,
+        },
+    ),
+];
+
+/// The `goodfetch-sandbox` helper's own baseline seccomp filter (ADR 0033,
+/// issue 884): applied unconditionally before the caller's policy filter so
+/// that no program started through the helper can create further namespaces or
+/// open a netlink socket, whatever its caller passes.
+const SANDBOX_BASELINE: &[Rule] = &[
+    refuse("unshare", Call::Unshare),
+    refuse("setns", Call::Setns),
+    Rule {
+        name: "clone3",
+        call: Call::Clone3,
+        when: None,
+        verdict: Verdict::NotImplemented,
+    },
+    refuse_when(
+        "clone.newns",
+        Call::Clone,
+        Condition::HasAll {
+            arg: 0,
+            mask: CLONE_NEWNS,
+        },
+    ),
+    refuse_when(
+        "clone.newcgroup",
+        Call::Clone,
+        Condition::HasAll {
+            arg: 0,
+            mask: CLONE_NEWCGROUP,
+        },
+    ),
+    refuse_when(
+        "clone.newuts",
+        Call::Clone,
+        Condition::HasAll {
+            arg: 0,
+            mask: CLONE_NEWUTS,
+        },
+    ),
+    refuse_when(
+        "clone.newipc",
+        Call::Clone,
+        Condition::HasAll {
+            arg: 0,
+            mask: CLONE_NEWIPC,
+        },
+    ),
+    refuse_when(
+        "clone.newuser",
+        Call::Clone,
+        Condition::HasAll {
+            arg: 0,
+            mask: CLONE_NEWUSER,
+        },
+    ),
+    refuse_when(
+        "clone.newpid",
+        Call::Clone,
+        Condition::HasAll {
+            arg: 0,
+            mask: CLONE_NEWPID,
+        },
+    ),
+    refuse_when(
+        "clone.newnet",
+        Call::Clone,
+        Condition::HasAll {
+            arg: 0,
+            mask: CLONE_NEWNET,
+        },
+    ),
+    refuse_when(
+        "clone.newtime",
+        Call::Clone,
+        Condition::HasAll {
+            arg: 0,
+            mask: CLONE_NEWTIME,
+        },
+    ),
+    refuse_when(
+        "socket.netlink",
+        Call::Socket,
+        Condition::Equals {
+            arg: 0,
+            value: AF_NETLINK,
+        },
+    ),
+];
+
+/// The rules of `goodfetch-sandbox`'s unconditional baseline seccomp filter
+/// (ADR 0033, issue 884).
+pub fn sandbox_baseline_rules() -> Vec<Rule> {
+    SANDBOX_BASELINE.to_vec()
+}
+
+/// The rules of the seccomp list at `level`.
 pub fn rules(level: NetworkLevel) -> Vec<Rule> {
-    match level {
-        NetworkLevel::None => {
-            let ioctls = IOCTLS.iter().map(|&(name, request)| {
-                allow_when(
-                    name,
-                    Call::Ioctl,
-                    Condition::Equals {
-                        arg: 1,
-                        value: request,
-                    },
-                )
-            });
-            BASELINE
-                .iter()
-                .copied()
-                .chain(ioctls)
-                .chain(REFUSED.iter().copied())
-                .chain(NONE.iter().copied())
-                .collect()
-        }
-        NetworkLevel::ProxyTcp | NetworkLevel::Direct => Vec::new(),
-    }
+    let extra = match level {
+        NetworkLevel::None => NONE,
+        NetworkLevel::ProxyTcp | NetworkLevel::Direct => OUTGOING_IP,
+    };
+    let ioctls = IOCTLS.iter().map(|&(name, request)| {
+        allow_when(
+            name,
+            Call::Ioctl,
+            Condition::Equals {
+                arg: 1,
+                value: request,
+            },
+        )
+    });
+    BASELINE
+        .iter()
+        .copied()
+        .chain(ioctls)
+        .chain(REFUSED.iter().copied())
+        .chain(extra.iter().copied())
+        .collect()
 }
 
 #[cfg(test)]

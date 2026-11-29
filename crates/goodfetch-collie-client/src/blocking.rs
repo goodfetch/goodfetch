@@ -24,14 +24,16 @@ use crate::connection::BlockingRuntime;
 use crate::error::Error;
 use crate::field_values::FieldValues;
 pub use effect::DeclareEffect;
+pub use identities::Identities;
 pub use key_value_store::{KeyValueStore, KeyValueStoreView};
 pub use run_copies::{Checkpoint, RunTrace};
 pub use run_view::RunView;
 pub use schedules::{CreatedSchedule, Schedules};
 pub use start::{HandlerlessStart, Start};
-pub use twins::{Locator, Page, Run, Schedule, Session, WebSocket};
+pub use twins::{Locator, Page, Run, Schedule, Session, WebSocket, events};
 
 mod effect;
+mod identities;
 mod key_value_store;
 mod run_copies;
 mod run_view;
@@ -324,6 +326,10 @@ pub trait Connection {
     /// The Connection's Schedules, as [`crate::Connection::schedules`]'s,
     /// reached without I/O.
     fn schedules(&self) -> Schedules;
+
+    /// The Connection's Saved identities, as
+    /// [`crate::Connection::identities`]'s, reached without I/O.
+    fn identities(&self) -> Identities;
 
     /// The raw call of `operation`, as [`crate::Connection::call`]'s,
     /// which `send()` sends.

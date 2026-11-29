@@ -63,6 +63,7 @@
 //! A task that waits for the connection's end awaits
 //! [`Connection::closed`], reading no event.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::pin::Pin;
@@ -129,7 +130,7 @@ fn count_interception(work: &CountedWork, method: &str) {
 pub struct SessionId(pub String);
 
 struct Request {
-    method: &'static str,
+    method: Cow<'static, str>,
     session: Option<SessionId>,
     params: Value,
     answer: oneshot::Sender<Result<Value, Failure>>,
@@ -156,7 +157,7 @@ pub trait CommandLogImpl: Debug + Send + Sync {
     /// # Cancel safety
     ///
     /// Dropping the future may lose the record.
-    fn record(&self, method: &'static str) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+    fn record<'a>(&'a self, method: &'a str) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 }
 
 /// A handle to the browser's connection, which any task may clone.
@@ -222,9 +223,45 @@ impl Connection {
         R: AsyncRead + Unpin + Send,
         W: AsyncWrite + Unpin + Send,
     {
+        Self::build(reader, writer, work, log, None)
+    }
+
+    /// As [`Self::new`], notifying `on_interrupted` if a panic interrupts the
+    /// connection's shared subscription table (ADR 0148).
+    pub fn new_owned<R, W>(
+        reader: R,
+        writer: W,
+        work: CountedWork,
+        log: Option<CommandLog>,
+        on_interrupted: crate::sync::OwnerHook,
+    ) -> (Self, Driver<R, W>)
+    where
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
+    {
+        Self::build(reader, writer, work, log, Some(on_interrupted))
+    }
+
+    fn build<R, W>(
+        reader: R,
+        writer: W,
+        work: CountedWork,
+        log: Option<CommandLog>,
+        on_interrupted: Option<crate::sync::OwnerHook>,
+    ) -> (Self, Driver<R, W>)
+    where
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
+    {
         let (requests, receiver) = mpsc::channel(REQUESTS);
         let (left, told) = mpsc::channel(1);
-        let joining = Shared::default();
+        let joining = match on_interrupted {
+            Some(owner) => Arc::new(crate::sync::Mutex::owned(
+                readers::Joining::default(),
+                owner,
+            )),
+            None => Shared::default(),
+        };
         let (ended, closed) = watch::channel(false);
         (
             Self {
@@ -286,15 +323,29 @@ impl Connection {
     /// # Cancel safety
     ///
     /// As [`Connection::send`].
-    #[tracing::instrument(name = "cdp_command", level = "trace", skip_all, fields(cdp.method = method))]
     pub async fn send_raw(
         &self,
-        method: &'static str,
+        method: impl Into<Cow<'static, str>>,
         session: Option<&SessionId>,
         params: Value,
         timeout: Duration,
     ) -> Result<Value, Failure> {
-        let (request, mut waiting) = self.request(method, session, params);
+        self.send_named(method.into(), session, params, timeout)
+            .await
+    }
+
+    /// [`Connection::send_raw`] once its method is named, so its span opens
+    /// with the method recorded (a layer reading a span's fields as it opens
+    /// sees it).
+    #[tracing::instrument(name = "cdp_command", level = "trace", skip_all, fields(cdp.method = method.as_ref()))]
+    async fn send_named(
+        &self,
+        method: Cow<'static, str>,
+        session: Option<&SessionId>,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, Failure> {
+        let (request, mut waiting) = self.request(method.clone(), session, params);
         let sent = async {
             self.queue(request).await?;
             waiting.answer().await
@@ -343,7 +394,7 @@ impl Connection {
                 self.work.count(Row::CdpEncodes);
                 let params =
                     serde_json::to_value(params).expect("invariant: a command's params serialize");
-                self.request(method, session, params)
+                self.request(Cow::Borrowed(method), session, params)
             })
             .unzip();
         let sent = async {
@@ -366,7 +417,9 @@ impl Connection {
         };
         tokio::time::timeout(timeout, sent)
             .await
-            .unwrap_or(Err(Failure::TimedOut { method }))
+            .unwrap_or(Err(Failure::TimedOut {
+                method: Cow::Borrowed(method),
+            }))
     }
 
     /// Starts `C` on `session` (the browser's own when `None`) without
@@ -393,7 +446,7 @@ impl Connection {
         // A serialization of its own before the frame's, as `send`'s.
         self.work.count(Row::CdpEncodes);
         let params = serde_json::to_value(params).expect("invariant: a command's params serialize");
-        let (request, mut waiting) = self.request(method, session, params);
+        let (request, mut waiting) = self.request(Cow::Borrowed(method), session, params);
         let unqueued = if self.log.is_some() {
             Some(request)
         } else {
@@ -415,7 +468,9 @@ impl Connection {
         let answer = async move {
             answered
                 .await
-                .unwrap_or(Err(Failure::TimedOut { method }))
+                .unwrap_or(Err(Failure::TimedOut {
+                    method: Cow::Borrowed(method),
+                }))
                 .and_then(|answer| read(method, answer))
         };
         Answer::new(answer.instrument(tracing::trace_span!("cdp_command", cdp.method = method)))
@@ -425,7 +480,7 @@ impl Connection {
     /// wait for its answer.
     fn request(
         &self,
-        method: &'static str,
+        method: Cow<'static, str>,
         session: Option<&SessionId>,
         params: Value,
     ) -> (Request, Waiting) {
@@ -453,7 +508,7 @@ impl Connection {
     async fn record(&self, request: &Request) {
         if let Some(log) = &self.log {
             self.work.count(Row::CdpLogSendsOff);
-            log.0.record(request.method).await;
+            log.0.record(&request.method).await;
         }
     }
 
@@ -496,13 +551,13 @@ impl Connection {
 
 fn read<T: DeserializeOwned>(method: &'static str, answer: Value) -> Result<T, Failure> {
     serde_json::from_value(answer).map_err(|error| Failure::Unreadable {
-        method,
+        method: Cow::Borrowed(method),
         message: PartyText::new(error.to_string()),
     })
 }
 
 struct Pending {
-    method: &'static str,
+    method: Cow<'static, str>,
     /// The target's session it was sent on, if any.
     session: Option<SessionId>,
     answer: oneshot::Sender<Result<Value, Failure>>,
@@ -545,17 +600,43 @@ where
     ///
     /// # Cancel safety
     ///
-    /// Dropping the future closes the client's end: the commands in flight,
-    /// and any queued as it drops, get no answer while a handle lives.
-    pub async fn run(mut self) -> Ended {
+    /// Dropping or unwinding the future runs its clean-up: every command in
+    /// flight and every already-queued command fails with
+    /// [`Failure::Disconnected`], every subscription ends with
+    /// [`SubscriptionEnd::Disconnected`], and the connection marks itself
+    /// closed. Use [`Self::run_until`] when a supervisor needs to stop the
+    /// driver early (issue 2594).
+    pub async fn run(self) -> Ended {
+        self.run_until(std::future::pending::<()>()).await
+    }
+
+    /// Runs the connection as [`Self::run`] does, stopping cleanly once `stop`
+    /// resolves so its requests channel is closed and drained before returning
+    /// (issue 2594).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping or unwinding the future runs the same clean-up as
+    /// [`Self::run`].
+    pub async fn run_until<F: Future>(mut self, stop: F) -> Ended {
+        tokio::pin!(stop);
         let mut framer = Framer::with_limit(self.frame_limit);
-        let mut pending: BTreeMap<u64, Pending> = BTreeMap::new();
-        let mut readers = Readers::new(self.event_bytes);
+        let mut cleanup = DriverCleanup {
+            pending: BTreeMap::new(),
+            readers: Readers::new(self.event_bytes),
+            joining: self.joining,
+            closed: self.closed,
+            requests: self.requests,
+            left: self.left,
+            work: self.work,
+            cleaned: false,
+        };
         let mut next_id: u64 = 1;
         let mut buffer = vec![0; READ];
         let ended = loop {
             tokio::select! {
-                request = self.requests.recv() => {
+                _ = &mut stop => break Ended::Closed,
+                request = cleanup.requests.recv() => {
                     let Some(Request { method, session, params, answer }) = request else {
                         break Ended::Dropped;
                     };
@@ -565,11 +646,11 @@ where
                     if let Some(session) = &session {
                         message["sessionId"] = Value::String(session.0.clone());
                     }
-                    tracing::trace!(target: "goodfetch::cdp::command", method, id, "sending");
-                    self.work.count(Row::CdpEncodes);
+                    tracing::trace!(target: "goodfetch::cdp::command", method = method.as_ref(), id, "sending");
+                    cleanup.work.count(Row::CdpEncodes);
                     let bytes = frame(&message);
-                    self.work.count(Row::CdpSends);
-                    count_interception(&self.work, method);
+                    cleanup.work.count(Row::CdpSends);
+                    count_interception(&cleanup.work, &method);
                     if let Err(error) = self.writer.write_all(&bytes).await {
                         let _ = answer.send(Err(Failure::Disconnected));
                         break Ended::Broken(error.kind());
@@ -577,10 +658,10 @@ where
                     // A caller that left before its command was written was
                     // already looked for: its command does not wait.
                     if !answer.is_closed() {
-                        pending.insert(id, Pending { method, session, answer });
+                        cleanup.pending.insert(id, Pending { method, session, answer });
                     }
                 }
-                Some(()) = self.left.recv() => forget(&mut pending),
+                Some(()) = cleanup.left.recv() => forget(&mut cleanup.pending),
                 read = self.reader.read(&mut buffer) => {
                     match read {
                         Ok(0) => break Ended::Closed,
@@ -590,40 +671,91 @@ where
                     loop {
                         match framer.next_frame() {
                             Ok(Some(bytes)) => {
-                                dispatch(bytes, &mut pending, &mut readers, &self.joining, &self.work);
+                                dispatch(
+                                    bytes,
+                                    &mut cleanup.pending,
+                                    &mut cleanup.readers,
+                                    &cleanup.joining,
+                                    &cleanup.work,
+                                );
                             }
                             Ok(None) => break,
                             Err(FramingError::TooLarge { answering }) => {
-                                dropped(answering, &mut pending);
+                                dropped(answering, &mut cleanup.pending);
                             }
                         }
                     }
                 }
             }
         };
+        cleanup.finish().await;
+        ended
+    }
+}
+
+/// Clean-up guard for [`Driver::run`]: runs on normal exit and on unwind or
+/// drop so pending commands are answered and every subscription ends even if
+/// the driver panics (ADR 0148).
+struct DriverCleanup {
+    pending: BTreeMap<u64, Pending>,
+    readers: Readers,
+    joining: Shared,
+    closed: watch::Sender<bool>,
+    requests: mpsc::Receiver<Request>,
+    left: mpsc::Receiver<()>,
+    work: CountedWork,
+    cleaned: bool,
+}
+
+impl DriverCleanup {
+    /// Answers every pending command, ends every subscription (including those
+    /// still waiting to join), marks the connection closed, and closes the
+    /// request queue.
+    fn clean_sync(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        self.cleaned = true;
         // A caller that left before the end told the driver before its
         // handle went: its word is taken first, so its command is no orphan.
         if self.left.try_recv().is_ok() {
-            forget(&mut pending);
+            forget(&mut self.pending);
         }
-        for (_, Pending { answer, .. }) in pending {
+        for (_, Pending { answer, .. }) in std::mem::take(&mut self.pending) {
             if answer.is_closed() {
                 self.work.count(Row::CdpPendingOrphans);
             }
             let _ = answer.send(Err(Failure::Disconnected));
         }
-        readers.end(SubscriptionEnd::Disconnected, &self.joining);
+        self.readers
+            .end(SubscriptionEnd::Disconnected, &self.joining);
         self.closed.send_replace(true);
+        self.requests.close();
+    }
+
+    /// Normal end: cleans up synchronously, then waits for any in-flight
+    /// request queue permits to flush and fails each (#2525).
+    async fn finish(mut self) {
+        self.clean_sync();
         // A send takes its place in the queue, then queues its request: a
         // request queued after the receiver dropped is never dropped while a
         // handle lives, so its command would wait for good, and every one
         // queued behind it (#2525). After `close`, `recv` waits for each
         // place taken to be filled and then answers `None`.
-        self.requests.close();
         while let Some(Request { answer, .. }) = self.requests.recv().await {
             let _ = answer.send(Err(Failure::Disconnected));
         }
-        ended
+    }
+}
+
+impl Drop for DriverCleanup {
+    fn drop(&mut self) {
+        if !self.cleaned {
+            self.clean_sync();
+            while let Ok(Request { answer, .. }) = self.requests.try_recv() {
+                let _ = answer.send(Err(Failure::Disconnected));
+            }
+        }
     }
 }
 
@@ -633,7 +765,7 @@ fn dropped(answering: Option<u64>, pending: &mut BTreeMap<u64, Pending>) {
     match answering.and_then(|id| pending.remove(&id)) {
         Some(Pending { method, answer, .. }) => {
             tracing::warn!(
-                method,
+                method = method.as_ref(),
                 "the browser's answer was past the framing's limit and was dropped"
             );
             let _ = answer.send(Err(Failure::TooLarge { method }));
@@ -716,7 +848,7 @@ fn dispatch(
 
 /// What a command's answer says: the browser's refusal, or what it returned,
 /// decoded from the browser's message.
-fn answered(method: &'static str, envelope: Envelope<'_>) -> Result<Value, Failure> {
+fn answered(method: Cow<'static, str>, envelope: Envelope<'_>) -> Result<Value, Failure> {
     if let Some(error) = envelope.error {
         let error = serde_json::from_str::<Value>(error.get()).unwrap_or(Value::Null);
         return Err(Failure::refused(method, &error));
@@ -786,7 +918,7 @@ pub fn fuzz_pipe(data: &[u8]) {
         pending.insert(
             id,
             Pending {
-                method: "Browser.getVersion",
+                method: Cow::Borrowed("Browser.getVersion"),
                 session: on,
                 answer,
             },

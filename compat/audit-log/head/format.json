@@ -94,6 +94,14 @@
             "arrived_in": "0.1",
             "description": "What its kind records, such as a Secret reference and the domain it\nwas sent to, never a secret's value."
           },
+          "group_member": {
+            "arrived_in": "0.1",
+            "description": "The Group member whose event this entry records, in a Daemon group\n(ADR 0055); none on a single machine.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "kind": {
             "arrived_in": "0.1",
             "description": "Its kind, a value of the shared type `audit_kind`.",
@@ -183,6 +191,11 @@
           {
             "const": "user_configuration",
             "description": "User configuration.",
+            "type": "string"
+          },
+          {
+            "const": "group_member",
+            "description": "A Group member's own scope for machine-specific settings (ADRs 0028\nand 0055): local addresses, TLS files and browser paths, applied only\non the named Group member.",
             "type": "string"
           },
           {

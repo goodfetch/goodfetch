@@ -1,0 +1,20 @@
+{
+  "labels": [
+    {
+      "name": "article",
+      "extract": [
+        {
+          "dataset": "articles",
+          "fields": {
+            "title": { "locator": { "kind": "css", "selector": "h1" } }
+          }
+        }
+      ]
+    }
+  ],
+  "datasets": [
+    {
+      "name": "articles"
+    }
+  ]
+}

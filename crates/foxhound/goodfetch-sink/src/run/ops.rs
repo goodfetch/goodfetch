@@ -66,6 +66,8 @@ async fn probe_configured(
         write_timeout: DEFAULT_WRITE_TIMEOUT,
         run_id: None,
         endpoint: &endpoint,
+        http_listener_origin: context.engine().http_listener_origin(),
+        files_rotation: None,
     };
     let run = RunCopy {
         run_id: String::new(),

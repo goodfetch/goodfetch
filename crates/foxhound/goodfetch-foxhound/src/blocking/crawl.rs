@@ -18,7 +18,7 @@ use goodfetch_protocol::foxhound::export::ExportFormat;
 use goodfetch_protocol::foxhound::frontier::{Enqueued, EnqueuedLinks, HttpMethod};
 use goodfetch_protocol::foxhound::progress::CrawlRunProgress;
 use goodfetch_protocol::foxhound::rejections::RejectedRecord;
-use goodfetch_protocol::foxhound::report::CrawlRunReport;
+use goodfetch_protocol::foxhound::report::{CrawlRunReport, RUN_REPORT_SO_FAR, RunReportSoFar};
 use goodfetch_protocol::run::{RunFinishParams, RunId, RunParams, RunStopParams, Tags};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -515,6 +515,15 @@ impl StartCrawl {
         }
     }
 
+    /// Resumes the crawl from the Checkpoint at `path`, as
+    /// [`crate::StartCrawl::checkpoint`] does.
+    pub fn checkpoint(self, path: impl Into<String>) -> Self {
+        Self {
+            start: self.start.checkpoint(path),
+            ..self
+        }
+    }
+
     /// Tags the Run, as [`crate::StartCrawl::tags`] does.
     pub fn tags(self, tags: Tags) -> Self {
         Self {
@@ -821,11 +830,13 @@ impl CrawlRun {
 
     /// Stops a Run at its next safe point with a Checkpoint, `stopped` and
     /// `incomplete` as an abort by its program, resumable by its Run ID, and
-    /// answers its Run report; an ended Run's report is answered as it is. The
-    /// wait is bounded by `timeout.close`, or the call's `timeout`: past it,
-    /// the call fails with `deadline_exceeded` and the Run still stops at its
-    /// next safe point. A Run that ended `failed` fails the call as
-    /// `run.finish` does.
+    /// answers its Run report; an ended Run's report is answered as it is. By
+    /// default, waiting for the safe point is bounded by `timeout.close` and
+    /// the safe point then waits up to `timeout.close` for any running Effect
+    /// bodies to settle; an explicit `timeout` bounds the whole wait (or
+    /// `null` for no bound). Past the bound, the call fails with
+    /// `deadline_exceeded` and the Run still stops. A Run that ended `failed`
+    /// fails the call as `run.finish` does.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
@@ -856,6 +867,29 @@ impl CrawlRun {
     /// Once sent, as [`crate::CrawlRun::report`].
     pub fn report(&self) -> Call<Answer<CrawlRunReport>, RunParams> {
         self.run.report().typed()
+    }
+
+    /// Reads a Continuous crawl's report while it runs: its Lifecycle, Usage,
+    /// Learned rules, Sinks, warnings and Freshness, built from the same parts
+    /// as the Run report, with no Verdict and no Completeness. A Run another
+    /// engine works is read through that engine, and one no engine works from
+    /// its committed state, never taking its writer lock. On a Run that is not
+    /// a Continuous crawl, fails with `run_not_continuous`; on a Run ID the Run
+    /// index does not list, fails with `run_not_found`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, fails with `run_not_continuous` on any Run that is not a
+    /// Continuous crawl, or `run_not_found` if the Run does not exist.
+    pub fn report_so_far(&self) -> Call<Answer<RunReportSoFar>> {
+        self.connection.call(
+            RUN_REPORT_SO_FAR.name,
+            &RunParams {
+                run_id: self.id().clone(),
+            },
+        )
     }
 
     /// Reads a Run's progress: what it does and why it waits. Without `after`,
@@ -913,6 +947,17 @@ impl CrawlRun {
         ReadRecords::new(self.inner.records(dataset), self.connection.clone())
     }
 
+    /// Reads the committed Records of `dataset` numbered past `after`, as
+    /// [`crate::CrawlRun::records_after`].
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn records_after<I>(&self, dataset: &Dataset<I>, after: u64) -> ReadRecords<I> {
+        ReadRecords::new(
+            self.inner.records_after(dataset, after),
+            self.connection.clone(),
+        )
+    }
+
     /// Reads one Dataset's rejection table from a crawl's committed state:
     /// each Record rejected rather than committed, numbered from 1 in
     /// commit order, with the Record as JSON, the reason, each issue's
@@ -941,6 +986,21 @@ impl CrawlRun {
     pub fn rejected_records<I>(&self, dataset: &Dataset<I>) -> ReadRejectedRecords {
         ReadRejectedRecords::new(
             self.inner.rejected_records(dataset),
+            self.connection.clone(),
+        )
+    }
+
+    /// Reads `dataset`'s rejection table past entry `after`, as
+    /// [`crate::CrawlRun::rejected_records_after`].
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    pub fn rejected_records_after<I>(
+        &self,
+        dataset: &Dataset<I>,
+        after: u64,
+    ) -> ReadRejectedRecords {
+        ReadRejectedRecords::new(
+            self.inner.rejected_records_after(dataset, after),
             self.connection.clone(),
         )
     }
@@ -1003,7 +1063,7 @@ pub struct ReadRecords<I> {
 }
 
 impl<I> ReadRecords<I> {
-    fn new(read: crate::ReadRecords<I>, connection: blocking::ClientConnection) -> Self {
+    pub(super) fn new(read: crate::ReadRecords<I>, connection: blocking::ClientConnection) -> Self {
         Self {
             unsent: Some(read),
             sent: None,
@@ -1048,7 +1108,10 @@ pub struct ReadRejectedRecords {
 }
 
 impl ReadRejectedRecords {
-    fn new(read: crate::ReadRejectedRecords, connection: blocking::ClientConnection) -> Self {
+    pub(super) fn new(
+        read: crate::ReadRejectedRecords,
+        connection: blocking::ClientConnection,
+    ) -> Self {
         Self {
             unsent: Some(read),
             sent: None,

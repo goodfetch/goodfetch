@@ -59,7 +59,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use catalog_commands::{Call, Generated, Joined, Joining};
-pub use catalog_commands::{OwnCall, OwnCommand, OwnCommands};
+pub use catalog_commands::{
+    Confirmation, ItemAnswer, ItemPrompt, OwnCall, OwnCommand, OwnCommands,
+};
 use clap::{CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
 pub use daemon::Machine;
 use daemon_command::{DaemonCommand, daemon_command};
@@ -81,7 +83,7 @@ use goodfetch_engine::tasks::BlockingPolicy;
 use goodfetch_engine::transport::{self, Network};
 use goodfetch_engine::{Composition, Dependencies, Engine, Identity};
 use goodfetch_protocol::catalog::Product;
-use goodfetch_protocol::cli::ATTACHED_ENGINE;
+use goodfetch_protocol::cli::{ATTACHED_ENGINE, BROWSER_HOST};
 use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::daemon::DRAIN_GRACE;
 use goodfetch_protocol::governor::HUGE_PAGES;
@@ -90,9 +92,9 @@ use output::{ColourChoice, ColourFlag, Human};
 use settings_flags::SettingsFlags;
 
 pub use crate::deploy_templates::{DeployFile, DeployTemplateError, DeployTemplates};
+pub use crate::plugin_suites::{EmbeddedPluginSuite, PluginSuiteLoadError, PluginSuites};
 pub use command_line::printed_command_line;
 pub use init::{StarterFile, Starters};
-pub use needs_you::{Confirmation, ItemAnswer, ItemPrompt};
 pub use skills::{SkillFile, Skills};
 
 use crate::linked::home;
@@ -102,6 +104,7 @@ mod allocator;
 mod attached_ops;
 mod audit;
 mod audit_events;
+mod browser_host;
 mod browsers;
 pub mod catalog_commands;
 mod certs;
@@ -115,6 +118,7 @@ pub mod exit_codes;
 mod identity;
 mod init;
 mod limit_flags;
+mod link;
 mod log_file;
 mod logs;
 mod mcp;
@@ -124,9 +128,12 @@ pub mod operation;
 mod other_product;
 mod otlp;
 pub mod output;
+mod plugin;
+mod plugin_test;
 pub mod prompts;
 mod recipe;
 mod runs;
+mod saved_identities;
 mod service;
 mod settings_flags;
 mod skills;
@@ -182,6 +189,9 @@ enum Command {
         #[command(flatten)]
         _colour: ColourFlag,
     },
+    /// `browser-host`, whose help is its arguments' doc comment.
+    #[command(name = BROWSER_HOST)]
+    BrowserHost(browser_host::Arguments),
     /// Exports and verifies the user's Audit log.
     Audit {
         #[command(subcommand)]
@@ -194,6 +204,22 @@ enum Command {
     Certs {
         #[command(subcommand)]
         command: certs::CertsCommand,
+        #[command(flatten)]
+        _colour: ColourFlag,
+    },
+    /// Lists, imports, deletes and exports Saved identities in this Product
+    /// major's encrypted store.
+    Identity {
+        #[command(subcommand)]
+        command: saved_identities::IdentityCommand,
+        #[command(flatten)]
+        _colour: ColourFlag,
+    },
+    /// Installs Plugins into the Plugin store and pins them in the Plugin
+    /// lockfile.
+    Plugin {
+        #[command(subcommand)]
+        command: plugin::PluginCommand,
         #[command(flatten)]
         _colour: ColourFlag,
     },
@@ -354,6 +380,18 @@ enum RunsCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Brings checkpointed Runs from a removed Group member's kept volume
+    /// into another Group member of the Daemon group (ADR 0055).
+    Adopt {
+        /// Kept Run folders, or folders of Run folders, to adopt.
+        paths: Vec<std::path::PathBuf>,
+        /// Group member name the kept volume belonged to, when known.
+        #[arg(long)]
+        from_member: Option<String>,
+        /// Prints the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -437,6 +475,10 @@ pub struct Start {
     /// The deployment templates it carries, which `init --deploy` writes:
     /// [`DeployTemplates::COLLIE`] for Collie's.
     pub deploy_templates: DeployTemplates,
+    /// The zstd-compressed Plugin conformance suites it embeds, which
+    /// `plugin test` runs: [`PluginSuites::COLLIE`] for Collie's, Foxhound's
+    /// own (including Foxhound-only kinds) from Foxhound's crate (ADR 0087).
+    pub plugin_suites: PluginSuites,
     /// Its command line, as the OS gave it.
     pub arguments: Vec<OsString>,
     /// Its environment, which `main` reads once (ADR 0059).
@@ -448,7 +490,9 @@ pub struct Start {
 /// # Examples
 ///
 /// ```no_run
-/// use goodfetch_collie::executable::{DeployTemplates, OwnCommands, Skills, Start, Starters, main};
+/// use goodfetch_collie::executable::{
+///     DeployTemplates, OwnCommands, PluginSuites, Skills, Start, Starters, main,
+/// };
 /// use goodfetch_protocol::catalog::Product;
 ///
 /// let exit_code = main(&Start {
@@ -460,6 +504,7 @@ pub struct Start {
 ///     skills: Skills::COLLIE,
 ///     starters: Starters::COLLIE,
 ///     deploy_templates: DeployTemplates::COLLIE,
+///     plugin_suites: PluginSuites::COLLIE,
 ///     arguments: vec!["goodfetch-collie".into(), "--version".into()],
 ///     environment: Default::default(),
 /// });
@@ -522,36 +567,32 @@ pub fn main(start: &Start) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let engine = match Engine::new(identity, &(start.composition)()) {
-        // Settings that cannot be read keep the drain grace's default.
-        Ok(engine) => instrumented(engine, log_events, logs.audit_events())
-            .with_masks(masks)
-            .with_driver_slot(keys)
-            .with_drain_grace(get_or_default(read, &DRAIN_GRACE)),
-        Err(error) => {
-            tracing::error!(%error, "the composition cannot start an engine");
-            return ExitCode::FAILURE;
-        }
+    let Ok(engine) = build_engine(
+        start,
+        &parsed,
+        identity,
+        read,
+        log_events,
+        logs.audit_events(),
+        masks,
+        keys,
+    ) else {
+        return ExitCode::FAILURE;
     };
-    // Both are found once the Product version parsed, as `identity` asks.
     let Some((home, settings)) = home.zip(settings) else {
         tracing::error!("no Goodfetch home: set GOODFETCH_HOME, or a home folder the OS knows");
         return ExitCode::FAILURE;
     };
-    // An Attached engine sends the calls its major's Daemon keeps to it,
-    // starting it as a relay does; a Daemon serves them itself.
-    let reach = daemon::DaemonOfTheMajor {
-        identity: engine.identity().clone(),
-        home: home.clone(),
-        environment: environment.clone(),
-        executable: std::env::current_exe().ok(),
+    let engine = attach_daemon_and_age_notice(
+        engine,
+        start.release_date,
+        &parsed,
+        launched,
+        &home,
+        &environment,
         clock,
-        settings: settings.clone(),
-    };
-    let engine = engine.with_daemon_reach(Arc::new(reach));
-    if !launched && !matches!(parsed, Parsed::HandWritten(Command::Mcp { .. })) {
-        age_notice(start.release_date, &home, engine.identity(), clock);
-    }
+        &settings,
+    );
     let Ok(entropy) = entropy.inspect_err(|error| {
         tracing::error!(%error, "the engine has no seed for its random choices");
     }) else {
@@ -576,6 +617,79 @@ pub fn main(start: &Start) -> ExitCode {
         &environment,
         &human,
     )
+}
+
+/// Builds the process's [`Engine`], choosing the minimal Browser host
+/// composition (as Collie) for `browser-host` and the executable's full
+/// composition for every other command.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "assembles Engine from main's already-initialized handles"
+)]
+fn build_engine(
+    start: &Start,
+    parsed: &Parsed,
+    identity: Identity,
+    read: Option<&Resolved>,
+    log_events: LogEvents,
+    audit_events: Option<AuditEvents>,
+    masks: Masks,
+    keys: DriverSlot,
+) -> Result<Engine, ()> {
+    let (engine_identity, composition) = match parsed {
+        Parsed::HandWritten(Command::BrowserHost(arguments)) => (
+            identity,
+            crate::composition::browser_host_composition(
+                arguments.listen.is_some(),
+                arguments.allow_raw_cdp,
+            ),
+        ),
+        _ => (identity, (start.composition)()),
+    };
+    match Engine::new(engine_identity, &composition) {
+        Ok(engine) => Ok(instrumented(engine, log_events, audit_events)
+            .with_masks(masks)
+            .with_driver_slot(keys)
+            .with_drain_grace(get_or_default(read, &DRAIN_GRACE))),
+        Err(error) => {
+            tracing::error!(%error, "the composition cannot start an engine");
+            Err(())
+        }
+    }
+}
+
+/// Attaches the major's Daemon reach and prints any release-age notice for
+/// normal commands, omitting both on a Browser host.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "passes main's already-initialized home, environment, clock and settings"
+)]
+fn attach_daemon_and_age_notice(
+    engine: Engine,
+    release_date: Option<&'static str>,
+    parsed: &Parsed,
+    launched: bool,
+    home: &Home,
+    environment: &BTreeMap<OsString, OsString>,
+    clock: Clock,
+    settings: &Result<Resolved, SettingsError>,
+) -> Engine {
+    if matches!(parsed, Parsed::HandWritten(Command::BrowserHost(_))) {
+        return engine;
+    }
+    let reach = daemon::DaemonOfTheMajor {
+        identity: engine.identity().clone(),
+        home: home.clone(),
+        environment: environment.clone(),
+        executable: std::env::current_exe().ok(),
+        clock,
+        settings: settings.clone(),
+    };
+    let engine = engine.with_daemon_reach(Arc::new(reach));
+    if !launched && !matches!(parsed, Parsed::HandWritten(Command::Mcp { .. })) {
+        age_notice(release_date, home, engine.identity(), clock);
+    }
+    engine
 }
 
 /// The hidden `plugin-shim` mode, a Plugin's launcher (ADR 0033), which
@@ -777,20 +891,18 @@ fn with_passed_variables(
 fn records_the_executable(parsed: &Parsed) -> bool {
     !matches!(
         parsed,
-        Parsed::HandWritten(Command::Daemon {
-            command: DaemonCommand::Launched { .. },
-            ..
-        })
+        Parsed::HandWritten(
+            Command::Daemon {
+                command: DaemonCommand::Launched { .. },
+                ..
+            } | Command::BrowserHost(_)
+        )
     )
 }
 
 /// Runs the command `parsed` asks for on `engine`, once the executable is
 /// set up, among `own` commands, with the `skills` and `starters` it
 /// carries.
-#[expect(
-    clippy::too_many_lines,
-    reason = "top-level CLI subcommand dispatch table"
-)]
 fn run(
     parsed: Parsed,
     (engine, dependencies): (&Engine, Dependencies),
@@ -821,41 +933,20 @@ fn run(
             command_line::print(engine.identity().product, start.commands)
         }
         Command::AttachedEngine { .. } => run_attached(engine, dependencies, &machine),
-        Command::Browser {
-            command: BrowserCommand::Install { names, json },
-            ..
-        } => browsers::install(&machine, (&names, json), human),
-        Command::Browser {
-            command: BrowserCommand::Clean { dry_run, json },
-            ..
-        } => browsers::clean(&machine, (dry_run, json), human),
-        Command::Config {
-            command:
-                ConfigCommand::Explain {
-                    keys,
-                    settings,
-                    project,
-                    json,
-                    daemon,
-                    attached: _,
-                },
-            ..
-        } => config::explain(
-            (engine, dependencies),
-            &machine,
-            if daemon {
-                Choice::Daemon
-            } else {
-                Choice::Attached
-            },
-            &config::Explain {
-                keys,
-                settings: settings.run_layer(),
-                project,
-                json,
-            },
-            human,
-        ),
+        Command::Browser { command, .. } => match command {
+            BrowserCommand::Install { names, json } => {
+                browsers::install(&machine, (&names, json), human)
+            }
+            BrowserCommand::Clean { dry_run, json } => {
+                browsers::clean(&machine, (dry_run, json), human)
+            }
+        },
+        Command::BrowserHost(arguments) => {
+            browser_host::run(&arguments, engine, dependencies, &machine)
+        }
+        Command::Config { command, .. } => {
+            config_command(command, (engine, dependencies), &machine, human)
+        }
         Command::Doctor {
             json, include_urls, ..
         } => doctor::doctor(&machine, json, include_urls),
@@ -872,16 +963,7 @@ fn run(
         Command::Mcp { arguments, .. } => {
             mcp::run(&arguments, engine, dependencies, &machine, start.skills)
         }
-        Command::Runs {
-            command: RunsCommand::Reindex { paths, json },
-            ..
-        } => {
-            let Ok(folder) = std::env::current_dir() else {
-                tracing::error!("the working folder cannot be read");
-                return ExitCode::FAILURE;
-            };
-            runs::reindex(&machine, &folder, paths, json, human)
-        }
+        Command::Runs { command, .. } => runs_command(command, &machine, engine, human),
         Command::Usage { command, .. } => {
             warn_of_a_temporary_ledger(&home, human);
             usage_command(command, engine, dependencies, &machine, human)
@@ -892,6 +974,17 @@ fn run(
         Command::Certs { command, .. } => {
             certs::run(command, engine, dependencies, &machine, human)
         }
+        Command::Identity { command, .. } => {
+            saved_identities::run(command, engine, dependencies, &machine, human)
+        }
+        Command::Plugin { command, .. } => plugin::run(
+            command,
+            engine,
+            dependencies,
+            &machine,
+            start.plugin_suites,
+            human,
+        ),
         Command::NeedsYou { command, .. } => needs_you::run(
             command,
             (engine, dependencies),
@@ -907,6 +1000,39 @@ fn run(
             upgrade::upgrade(engine.identity(), &home, from.as_deref(), json, human)
         }
     }
+}
+
+fn config_command(
+    command: ConfigCommand,
+    engine_deps: (&Engine, Dependencies),
+    machine: &daemon::Machine<'_>,
+    human: &Human,
+) -> ExitCode {
+    let ConfigCommand::Explain {
+        keys,
+        settings,
+        project,
+        json,
+        daemon,
+        attached: _,
+    } = command;
+    let choice = if daemon {
+        Choice::Daemon
+    } else {
+        Choice::Attached
+    };
+    config::explain(
+        engine_deps,
+        machine,
+        choice,
+        &config::Explain {
+            keys,
+            settings: settings.run_layer(),
+            project,
+            json,
+        },
+        human,
+    )
 }
 
 /// Runs the `usage` command `command`.
@@ -948,6 +1074,34 @@ fn usage_command(
         (&params, json),
         human,
     )
+}
+
+fn runs_command(
+    command: RunsCommand,
+    machine: &Machine,
+    engine: &Engine,
+    human: &Human,
+) -> ExitCode {
+    let Ok(folder) = std::env::current_dir() else {
+        tracing::error!("the working folder cannot be read");
+        return ExitCode::FAILURE;
+    };
+    match command {
+        RunsCommand::Reindex { paths, json } => runs::reindex(machine, &folder, paths, json, human),
+        RunsCommand::Adopt {
+            paths,
+            from_member,
+            json,
+        } => runs::adopt(
+            machine,
+            &folder,
+            paths,
+            from_member.as_deref(),
+            engine,
+            json,
+            human,
+        ),
+    }
 }
 
 /// Warns when the Usage ledger sits on a temporary filesystem, where it is

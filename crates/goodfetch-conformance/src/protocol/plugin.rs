@@ -42,6 +42,9 @@ use crate::proving_ground::{ProvingGround, ProvingGroundError};
 use crate::writer::{WriteError, write_document};
 
 mod extract;
+mod fetch;
+mod notification;
+mod secret;
 
 /// The `sample_store` kind's suite, embedded so it runs wherever the harness
 /// does.
@@ -49,6 +52,15 @@ const SAMPLE_STORE_CASES: &str = include_str!("../../../../conformance/sample-st
 
 /// The Extractor's suite, embedded the same way.
 const EXTRACT_CASES: &str = include_str!("../../../../conformance/extract/cases.toml");
+
+/// The Fetch backend's suite, embedded the same way.
+const FETCH_BACKEND_CASES: &str = include_str!("../../../../conformance/fetch-backend/cases.toml");
+
+/// The Secret provider's suite, embedded the same way.
+const SECRET_CASES: &str = include_str!("../../../../conformance/secret/cases.toml");
+
+/// The Notification channel's suite, embedded the same way.
+const NOTIFICATION_CASES: &str = include_str!("../../../../conformance/notification/cases.toml");
 
 /// The run ID the harness's `hello` names.
 const RUN_ID: &str = "conformance";
@@ -99,6 +111,21 @@ impl PluginSuite {
     /// `conformance/extract/cases.toml`: the Extractor's.
     pub fn extract() -> Self {
         Self::read(EXTRACT_CASES).expect("invariant: the embedded case list is valid")
+    }
+
+    /// `conformance/secret/cases.toml`: the Secret provider's.
+    pub fn secret() -> Self {
+        Self::read(SECRET_CASES).expect("invariant: the embedded case list is valid")
+    }
+
+    /// `conformance/notification/cases.toml`: the Notification channel's.
+    pub fn notification() -> Self {
+        Self::read(NOTIFICATION_CASES).expect("invariant: the embedded case list is valid")
+    }
+
+    /// `conformance/fetch-backend/cases.toml`: the Fetch backend's.
+    pub fn fetch_backend() -> Self {
+        Self::read(FETCH_BACKEND_CASES).expect("invariant: the embedded case list is valid")
     }
 
     /// Reads a Plugin kind's case list.
@@ -400,6 +427,21 @@ enum Case {
     /// `extract.content` with a field a newer engine adds is answered as
     /// without it.
     ExtractNewerField,
+    /// `secret.resolve` answers a reference in the kind's shape.
+    SecretResolve,
+    /// `secret.resolve` with a field a newer engine adds is answered as
+    /// without it.
+    SecretNewerField,
+    /// `notification.send` answers delivered in the kind's shape.
+    NotificationSend,
+    /// `notification.send` with a field a newer engine adds is answered as
+    /// without it.
+    NotificationNewerField,
+    /// `fetch.request` answers a GET in the kind's shape.
+    FetchRequest,
+    /// `fetch.request` with a field a newer engine adds is answered as without
+    /// it.
+    FetchNewerField,
 }
 
 /// The ID of each kind's case of params from a newer engine.
@@ -416,6 +458,18 @@ impl Case {
                 Some(Self::ExtractArticle)
             }
             ("extract", NEWER_PARAMS) => Some(Self::ExtractNewerField),
+            ("secret", "a-secret-reference-is-resolved-in-the-kinds-shape") => {
+                Some(Self::SecretResolve)
+            }
+            ("secret", NEWER_PARAMS) => Some(Self::SecretNewerField),
+            ("notification", "a-notification-is-delivered-in-the-kinds-shape") => {
+                Some(Self::NotificationSend)
+            }
+            ("notification", NEWER_PARAMS) => Some(Self::NotificationNewerField),
+            (kind, "a-request-is-answered-in-the-kinds-shape") if kind == fetch::KIND => {
+                Some(Self::FetchRequest)
+            }
+            (kind, NEWER_PARAMS) if kind == fetch::KIND => Some(Self::FetchNewerField),
             _ => None,
         }
     }
@@ -462,6 +516,21 @@ impl Case {
                 let newer = self == Self::ExtractNewerField;
                 let answer = calls.call(extract::METHOD, &extract::params(newer))?;
                 checks.extend(extract::checks(&answer));
+            }
+            Self::SecretResolve | Self::SecretNewerField => {
+                let newer = self == Self::SecretNewerField;
+                let answer = calls.call(secret::METHOD, &secret::params(newer))?;
+                checks.extend(secret::checks(&answer));
+            }
+            Self::NotificationSend | Self::NotificationNewerField => {
+                let newer = self == Self::NotificationNewerField;
+                let answer = calls.call(notification::METHOD, &notification::params(newer))?;
+                checks.extend(notification::checks(&answer));
+            }
+            Self::FetchRequest | Self::FetchNewerField => {
+                let newer = self == Self::FetchNewerField;
+                let answer = calls.call(fetch::METHOD, &fetch::params(newer))?;
+                checks.extend(fetch::checks(&answer));
             }
         }
         Ok(())

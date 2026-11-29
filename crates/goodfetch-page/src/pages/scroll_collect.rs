@@ -7,13 +7,10 @@
 //! `idle_steps` steps in a row without one, or `max_rows` once it kept
 //! that many, all under the call's `timeout`, else the Run's `timeout.wait`,
 //! whose `deadline_exceeded` says what it kept. No other read scrolls.
-#![expect(
-    clippy::disallowed_types,
-    reason = "a collection's kept rows' one lock guards one read or write, never held across another lock or an `.await`, so there is no lock order to test under loom (ADR 0060)"
-)]
 
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
+
+use crate::sync::Mutex;
 
 use goodfetch_engine::{CallContext, CallError, Contribution, Handler};
 use goodfetch_protocol::connection::{Form, WaitedFor};
@@ -48,7 +45,7 @@ pub(super) fn with_scroll_collect_handler(
             let pages = collecting.clone();
             in_call((LOCATOR_SCROLL_COLLECT.name, context.form()), async move {
                 let bounds = Bounds::of(&params)?;
-                Box::pin(pages.scroll_collect(params, bounds, context.form())).await
+                Box::pin(pages.scroll_collect(params, bounds, &context)).await
             })
         },
     ))
@@ -95,17 +92,18 @@ impl Collection<'_> {
             self.form,
         )
         .await
+        .map(|_| ())
     }
 
     /// Reads and scrolls until the list ends, keeping its rows in `kept`.
     async fn run(&self, bounds: Bounds, kept: &Mutex<Kept>) -> Result<ScrollCollected, CallError> {
         let keep = |collected: Collected| {
-            let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut kept = kept.lock();
             let added = kept.keep(collected, bounds.max_rows);
             (added, kept.full(bounds.max_rows))
         };
         let answer = |ended: ListEnded, declared: Option<Declared>| ScrollCollected {
-            rows: std::mem::take(&mut kept.lock().unwrap_or_else(PoisonError::into_inner).rows),
+            rows: std::mem::take(&mut kept.lock().rows),
             ended,
             declared,
         };
@@ -156,14 +154,19 @@ impl Pages {
         &self,
         params: LocatorScrollCollectParams,
         bounds: Bounds,
-        form: Form,
+        context: &CallContext,
     ) -> Result<ScrollCollected, CallError> {
+        let form = context.form();
         let page_id = &params.locator.page_id;
         let (page, spent) = self
-            .open(page_id, |_| {
-                let deadline = self.events(page_id)?.wait_deadline(params.timeout)?;
-                Ok(deadline.deadline().cloned())
-            })
+            .open(
+                page_id,
+                |_| {
+                    let deadline = self.events(page_id)?.wait_deadline(params.timeout)?;
+                    Ok(deadline.deadline().cloned())
+                },
+                Some(context),
+            )
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         let deadline = self
@@ -198,13 +201,7 @@ impl Pages {
             .within_seeing(
                 WaitedFor::LIST_END,
                 Box::pin(collection.run(bounds, &kept)),
-                || {
-                    Some(
-                        kept.lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .observed(),
-                    )
-                },
+                || Some(kept.lock().observed()),
             )
             .await?
     }

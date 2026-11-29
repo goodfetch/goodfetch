@@ -1,8 +1,7 @@
 """A Connection's first page on an empty Browser cache, on the real engine.
 
 The engine is Collie's executable of the same commit (#3100), three ways:
-async on asyncio, async on Trio and through the sync `Collie` (the download
-not yet on Trio, #3372). Its Browser
+async on asyncio, async on Trio and through the sync `Collie`. Its Browser
 cache is empty and its `browser.mirror` is the Proving ground's
 `browser-builds.test`, never the internet (`goodfetch-test-env
 --browser-download`): the first page downloads the pinned build and opens,
@@ -111,17 +110,7 @@ async def first_page_failure(
 @pytest.mark.covers("story:11-13", "setting:browser.mirror")
 @pytest.mark.parametrize("browser_download", [BrowserDownload.SERVED])
 @CASE
-# Not on Trio until #3372: Trio starts the engine from a worker thread that
-# ends after 10 idle seconds, and on Linux the engine's parent-death signal
-# follows that thread, so it dies mid-download.
-@pytest.mark.parametrize(
-    ("anyio_backend", "way"),
-    [
-        pytest.param("asyncio", Way.ASYNCIO, id="asyncio"),
-        pytest.param("asyncio", Way.SYNC, id="sync"),
-    ],
-)
-@pytest.mark.anyio
+@three_ways
 async def test_downloads_the_pinned_build_from_the_mirror_and_opens_the_page(
     way: Way,
     env: Mapping[str, str],

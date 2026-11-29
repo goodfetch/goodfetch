@@ -80,6 +80,7 @@ class Refused:
 
     operation: GoodfetchError
     setting: GoodfetchError
+    notification: GoodfetchError
     not_installed: GoodfetchError
     offline: GoodfetchError
     download_failed: GoodfetchError
@@ -97,10 +98,21 @@ async def refused_calls(collie: AsyncCollie) -> Refused:
     setting = await failure(
         collie.call("run.start", {"settings": {"crawl": {"max_requests": 10}}})
     )
+    notification = await failure(
+        collie.call(
+            "notification.subscribe",
+            {
+                "channel": "alerts",
+                "url": "https://hooks.example.test/sink",
+                "events": ["sink_failed"],
+            },
+        )
+    )
     run = await collie.start()
     refused = Refused(
         operation=operation,
         setting=setting,
+        notification=notification,
         not_installed=await failure(run.new_page()),
         offline=await failure(run.new_page()),
         download_failed=await failure(run.new_page()),
@@ -148,6 +160,20 @@ def check_refused(
         assert setting.details["needs"] == "foxhound"
         assert setting.details["requested"] == "crawl.max_requests"
         assert setting.details["install"] == install
+    notification = refused.notification
+    with client_case.check(
+        "a Foxhound Notification event raises NotInProductError naming the event"
+    ):
+        assert isinstance(notification, NotInProductError)
+        assert isinstance(notification, UnavailableError)
+        assert not notification.retryable
+        assert notification.fix == (
+            "Run it with Foxhound, which contains everything Collie does"
+            f" (`{install}`), or connect to a Foxhound engine."
+        )
+        assert notification.details["needs"] == "foxhound"
+        assert notification.details["requested"] == "sink_failed"
+        assert notification.details["install"] == install
     not_installed = refused.not_installed
     with client_case.check(
         "a build absent from a cache the engine cannot write raises"

@@ -18,6 +18,10 @@ pub const RPC_PATH: &str = "/v1/rpc";
 /// (`GET /v1/events?run=<id>&after=<position>`, ADRs 0027 and 0024).
 pub const EVENTS_PATH: &str = "/v1/events";
 
+/// The route prefix that receives `WebSub` hub verification (`GET`) and
+/// signed push deliveries (`POST`) at `/v1/websub/<id>` (ADR 0139, issue 1880).
+pub const WEBSUB_PATH: &str = "/v1/websub";
+
 /// The HTTP header carrying the Client's protocol version (`major.minor`),
 /// matching `hello`'s `protocol_version` (ADRs 0027 and 0030).
 pub const HEADER_PROTOCOL: &str = "goodfetch-protocol";
@@ -69,6 +73,10 @@ fn port_of_this_version() -> serde_json::Value {
     serde_json::json!(port)
 }
 
+fn none() -> serde_json::Value {
+    serde_json::Value::Null
+}
+
 /// `http_listener.enabled` (ADR 0027): whether the Daemon serves its HTTP
 /// JSON-RPC listener.
 pub const ENABLED: Setting = Setting {
@@ -117,6 +125,22 @@ pub const PORT: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// `http_listener.public_url` (ADR 0027 and ADR 0139): the public base URL
+/// external services such as `WebSub` hubs use to reach the HTTP listener.
+pub const PUBLIC_URL: Setting = Setting {
+    name: "http_listener.public_url",
+    description: "Public base URL external hubs use to reach the Daemon's HTTP listener (for example `https://crawler.example.com`), used for WebSub callbacks (`/v1/websub/<id>`, ADR 0139). Unset (`null`) by default. Set in user configuration or an Operator policy only.",
+    kind: ValueKind::Text,
+    default: none,
+    clearable: true,
+    authority: Authority::Machine,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// Parses a `Goodfetch-Product` header value into a [`Product`].
 #[must_use]
 pub fn parse_product(value: &str) -> Option<Product> {
@@ -140,7 +164,7 @@ pub const ENTRIES: Entries = Entries {
     error_codes: &[],
     plugin_kinds: &[],
     metrics: &[],
-    settings: &[ENABLED, ADDRESS, PORT],
+    settings: &[ENABLED, ADDRESS, PORT, PUBLIC_URL],
     hook_stages: &[],
     shared_type_values: &[],
 };

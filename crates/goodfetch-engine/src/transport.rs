@@ -9,7 +9,8 @@
 //! Daemon a service manager started at the first connection takes the
 //! listening socket it was handed instead (launchd's, systemd's).
 //! This is the only module that opens stdin, stdout, the protocol's sockets,
-//! the Stub gateway's listener, the ops listener (ADR 0050) and the Politeness
+//! the Stub gateway's listener, the ops listener (ADR 0050), the peer
+//! listener and peer links of a Daemon group (ADR 0055) and the Politeness
 //! file's wake endpoints (a Unix socket on macOS and Linux, a named pipe on
 //! Windows, ADR 0053); the other listeners join here with the tickets that
 //! add them.
@@ -95,6 +96,15 @@ impl Connection {
     /// Its two directions, which separate tasks may own.
     pub fn split(self) -> (ConnectionReader, ConnectionWriter) {
         (self.reader, self.writer)
+    }
+
+    /// Rejoins a split reader and writer back into a [`Connection`].
+    pub fn rejoin(reader: ConnectionReader, writer: ConnectionWriter) -> Self {
+        Self {
+            reader,
+            writer,
+            addresses: None,
+        }
     }
 }
 
@@ -495,6 +505,56 @@ pub async fn connect_daemon(endpoint: &DaemonEndpoint) -> io::Result<Connection>
     }
 }
 
+/// A Client's TLS-wrapped newline-delimited JSON-RPC Connection to an Exposed
+/// Daemon (ADR 0049), trusting `webpki-roots` plus any PEM certificates in
+/// `ca_file`.
+///
+/// # Errors
+///
+/// When the host cannot be reached, the certificate file cannot be read, or
+/// the TLS handshake fails.
+pub async fn connect_daemon_tls(
+    dial_host: &str,
+    port: u16,
+    sni_host: &str,
+    ca_file: Option<&Path>,
+) -> io::Result<Connection> {
+    use std::sync::Arc;
+
+    use rustls::pki_types::pem::PemObject as _;
+    use rustls::pki_types::{CertificateDer, ServerName};
+    use rustls::{ClientConfig, RootCertStore};
+    use tokio_rustls::TlsConnector;
+
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the transport module is the one place that opens sockets (ADR 0060)"
+    )]
+    let stream = tokio::net::TcpStream::connect((dial_host, port)).await?;
+    stream.set_nodelay(true)?;
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(path) = ca_file {
+        let certs = CertificateDer::pem_file_iter(path).map_err(io::Error::other)?;
+        for cert in certs {
+            let cert = cert.map_err(io::Error::other)?;
+            roots.add(cert).map_err(io::Error::other)?;
+        }
+    }
+    let config =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(io::Error::other)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    let server_name = ServerName::try_from(sni_host.to_owned()).map_err(io::Error::other)?;
+    let tls_stream = TlsConnector::from(Arc::new(config))
+        .connect(server_name, stream)
+        .await?;
+    let (reader, writer) = tokio::io::split(tls_stream);
+    Ok(Connection::new(reader, writer))
+}
+
 /// The OS's stdin and stdout, the Attached engine's Connection.
 fn stdio() -> Connection {
     #[expect(
@@ -632,33 +692,47 @@ impl GatewayListener {
     }
 }
 
-impl AsyncRead for GatewayStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(context, buffer)
-    }
+/// Reads and writes each of the TCP connections `$stream`, a newtype over
+/// its socket, through that socket.
+macro_rules! tcp_stream_io {
+    ($($stream:ident),+) => {$(
+        impl AsyncRead for $stream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                context: &mut Context<'_>,
+                buffer: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.0).poll_read(context, buffer)
+            }
+        }
+
+        impl AsyncWrite for $stream {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                context: &mut Context<'_>,
+                buffer: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Pin::new(&mut self.0).poll_write(context, buffer)
+            }
+
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                context: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.0).poll_flush(context)
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                context: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.0).poll_shutdown(context)
+            }
+        }
+    )+};
 }
 
-impl AsyncWrite for GatewayStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(context, buffer)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(context)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(context)
-    }
-}
+tcp_stream_io!(GatewayStream, OpsStream, PeerStream);
 
 /// The ops listener (ADR 0050): TCP at `ops.address`, on which a Daemon
 /// serves its probes and `/metrics` over HTTP.
@@ -721,30 +795,83 @@ impl OpsListener {
     }
 }
 
-impl AsyncRead for OpsStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(context, buffer)
-    }
+/// The peer listener of a Group member (ADR 0055): TCP at the `host:port`
+/// it formed or joined its Daemon group with, under the peer link's TLS.
+pub struct PeerListener(
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the transport module is the one place that opens sockets (ADR 0060)"
+    )]
+    tokio::net::TcpListener,
+);
+
+/// One peer link, opened by another Group member or to one, before its TLS.
+pub struct PeerStream(
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the transport module is the one place that opens sockets (ADR 0060)"
+    )]
+    tokio::net::TcpStream,
+);
+
+/// Listens for peer links at `address`, a `host:port`; port 0 takes a free
+/// port, which [`PeerListener::local_address`] answers.
+///
+/// # Errors
+///
+/// When the address resolves to nothing or the OS refuses it, such as a
+/// port another program holds (`AddrInUse`).
+///
+/// # Cancel safety
+///
+/// Dropping the future before it resolves leaves no listener.
+pub async fn listen_peer(address: &str) -> io::Result<PeerListener> {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the transport module is the one place that opens sockets (ADR 0060)"
+    )]
+    let bound = tokio::net::TcpListener::bind(address).await?;
+    Ok(PeerListener(bound))
 }
 
-impl AsyncWrite for OpsStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(context, buffer)
+/// Opens a peer link to the Group member listening at `address`, a
+/// `host:port`.
+///
+/// # Errors
+///
+/// When the address resolves to nothing or no listener answers there.
+///
+/// # Cancel safety
+///
+/// Dropping the future before it resolves leaves no connection.
+pub async fn connect_peer(address: &str) -> io::Result<PeerStream> {
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the transport module is the one place that opens sockets (ADR 0060)"
+    )]
+    let opened = tokio::net::TcpStream::connect(address).await?;
+    opened.set_nodelay(true)?;
+    Ok(PeerStream(opened))
+}
+
+impl PeerListener {
+    /// The address it listens at, its port the one the OS chose for port 0.
+    ///
+    /// # Errors
+    ///
+    /// When the OS cannot say.
+    pub fn local_address(&self) -> io::Result<SocketAddr> {
+        self.0.local_addr()
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(context)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(context)
+    /// The next peer link another Group member opened.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future loses no connection.
+    pub(crate) async fn accept(&self) -> io::Result<PeerStream> {
+        let (opened, _) = self.0.accept().await?;
+        opened.set_nodelay(true)?;
+        Ok(PeerStream(opened))
     }
 }

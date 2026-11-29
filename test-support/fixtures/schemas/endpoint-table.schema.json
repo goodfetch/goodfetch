@@ -135,6 +135,11 @@
           "const": "mcp_http",
           "description": "The MCP server's Streamable HTTP listener (`POST /mcp`, ADRs 0017 and\n0070): loopback by default, checked for `Host`, `Origin` and a\nper-launch bearer token.",
           "type": "string"
+        },
+        {
+          "const": "lent_page",
+          "description": "A Lent page's scoped WebSocket CDP listener (ADRs 0017, 0067 and 0089):\nloopback only, checked for `Host`, `Origin` and a per-attach bearer\ntoken on the WebSocket upgrade handshake.",
+          "type": "string"
         }
       ]
     },

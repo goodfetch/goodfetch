@@ -413,6 +413,7 @@ impl PageEvents {
             deadline,
             spent: Duration::ZERO,
             clock: self.shared.clock,
+            progress: self.shared.run.progress.clone(),
         })
     }
 }
@@ -424,6 +425,7 @@ pub(crate) struct WaitDeadline {
     /// What the wait's call spent of it before the wait began.
     spent: Duration,
     clock: Clock,
+    progress: Option<goodfetch_engine::runs::Progress>,
 }
 
 impl WaitDeadline {
@@ -480,13 +482,19 @@ impl WaitDeadline {
         let Some(deadline) = &self.deadline else {
             return Ok(work.await);
         };
+        let left = deadline.duration().saturating_sub(self.spent);
         let started = self.clock.now();
-        let end = started + deadline.duration().saturating_sub(self.spent);
+        let sleep_fut = async {
+            match &self.progress {
+                Some(progress) => progress.sleep_unpaused(&self.clock, left).await,
+                None => self.clock.sleep_until(started + left).await,
+            }
+        };
         tokio::select! {
             biased;
             answer = work => Ok(answer),
-            () = self.clock.sleep_until(end) => {
-                let elapsed = self.clock.now() - started + self.spent;
+            () = sleep_fut => {
+                let elapsed = deadline.duration();
                 Err(deadline.exceeded_seeing(waited_for, elapsed, observe()))
             }
         }

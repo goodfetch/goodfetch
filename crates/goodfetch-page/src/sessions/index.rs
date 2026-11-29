@@ -220,7 +220,12 @@ impl Index {
 
 /// The pages a Session holds, by ID, until it ends.
 #[derive(Default)]
-pub(super) struct HeldPages(crate::sync::Mutex<Held>);
+pub(super) struct HeldPages {
+    held: crate::sync::Mutex<Held>,
+    /// Whether this Session holds a login for ADR 0006's built-in detector
+    /// (ticket #2447), shared by every page of the Session.
+    login: Arc<crate::recovery::LoginState>,
+}
 
 #[derive(Default)]
 struct Held {
@@ -233,12 +238,30 @@ impl HeldPages {
     /// An empty table of a Session's pages whose lock notifies `owner` on
     /// panic (ADR 0148).
     pub(super) fn owned(owner: goodfetch_engine::sync::StateOwner) -> Self {
-        Self(crate::sync::Mutex::owned(Held::default(), owner))
+        Self {
+            held: crate::sync::Mutex::owned(Held::default(), owner),
+            login: Arc::default(),
+        }
+    }
+
+    /// Marks that the Session holds a login, for ADR 0006's built-in
+    /// detector.
+    pub(super) fn mark_login_held(&self) {
+        self.login.mark_held();
+    }
+
+    /// The Session's shared login state for one page's built-in detector,
+    /// marked held first when `held`.
+    pub(super) fn login_for_page(&self, held: bool) -> Arc<crate::recovery::LoginState> {
+        if held {
+            self.login.mark_held();
+        }
+        Arc::clone(&self.login)
     }
 
     /// The pages, for one operation.
     fn held(&self) -> crate::sync::MutexGuard<'_, Held> {
-        self.0.lock()
+        self.held.lock()
     }
 
     /// Whether the Session has not ended yet.

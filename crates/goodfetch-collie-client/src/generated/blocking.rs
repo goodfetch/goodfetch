@@ -275,6 +275,39 @@ impl Session {
         crate::blocking::RawCall::new(self.inner.call(operation), self.inner.host.runtime())
     }
 
+    /// Adds cookies to a Session's browser context, affecting subsequent navigations and `page.request` calls. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn add_cookies(
+        &self,
+        cookies: Vec<::goodfetch_protocol::page::storage::NewCookie>,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::page::storage::SessionCookiesChanged>,
+        ::goodfetch_protocol::page::storage::AddCookiesParams,
+    > {
+        crate::blocking::Call::new(self.inner.add_cookies(cookies), self.inner.host.runtime())
+    }
+
+    /// Clears cookies from a Session's browser context, optionally filtered by `name`, `domain`, or `path`. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn clear_cookies(
+        &self,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::page::storage::SessionCookiesChanged>,
+        ::goodfetch_protocol::page::storage::ClearCookiesParams,
+    > {
+        crate::blocking::Call::new(self.inner.clear_cookies(), self.inner.host.runtime())
+    }
+
     /// Closes the Session: its pages and its browser context close, and its pages' admissions go back to the Resource governor; a Borrowed browser is never closed. A later call on the Session or one of its pages raises `closed`, and closing it again changes nothing.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
@@ -286,6 +319,22 @@ impl Session {
         &self,
     ) -> crate::blocking::Call<(), ::goodfetch_protocol::page::session::SessionParams> {
         crate::blocking::Call::new(self.inner.close(), self.inner.host.runtime())
+    }
+
+    /// Reads a Session's cookies carrying Playwright's fields with RFC 3339 UTC expiries (`null` for session cookies). Offered in the SDKs only so cookies never reach a model, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn cookies(
+        &self,
+    ) -> crate::blocking::Call<
+        Vec<::goodfetch_protocol::page::storage::Cookie>,
+        ::goodfetch_protocol::page::storage::SessionCookiesParams,
+    > {
+        crate::blocking::Call::new(self.inner.cookies(), self.inner.host.runtime())
     }
 
     /// Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises `closed`.
@@ -321,6 +370,21 @@ impl Session {
         crate::blocking::Call::new(self.inner.pages(), self.inner.host.runtime())
     }
 
+    /// Saves the Session's cookies and storage as a named Saved identity (ADR 0092). Refused with `session_not_savable` on a Profile directory used in place, naming the import that would work.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn save_identity(
+        &self,
+        name: impl Into<String>,
+    ) -> crate::blocking::Call<String, ::goodfetch_protocol::page::session::SaveIdentityParams>
+    {
+        crate::blocking::Call::new(self.inner.save_identity(name), self.inner.host.runtime())
+    }
+
     /// Listens to one of the Session's events, armed when the call arrives: the call stays in flight, and the engine publishes that event of the Session on its event stream, lossless, which `events.subscribe` reads under its credits. Cancelling the call removes the listener; it answers when the Session closes or its Run ends.
     ///
     /// In Rust, the marker type of `event`, from [`crate::events`], names the event read, and the stream answered, its call already sent, hands its events in order. It reads them from the Connection's own Subscription, which the first such stream sends before its call and the last one dropped cancels; an event it has not read holds one of the Subscription's credits. Dropping the stream cancels its call without blocking and without a warning.
@@ -340,6 +404,240 @@ impl Session {
                 .map(<E as crate::blocking::events::sealed::SessionEvent>::blocking),
             self.inner.host.runtime(),
         )
+    }
+}
+
+/// The `keyboard` of a `page` (ADR 0099).
+#[derive(Clone, Debug)]
+pub struct PageKeyboard {
+    pub(crate) inner: crate::generated::handles::PageKeyboard,
+}
+
+impl PageKeyboard {
+    /// Presses a key down, as a keyboard does, on whatever has focus, and holds it until `page.keyboard.up` releases it: a modifier held so is held for every later input. A key already down repeats. Marked unguarded in Provenance: no element is checked (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn down(
+        &self,
+        key: impl Into<String>,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::page::Acted>,
+        ::goodfetch_protocol::page::input::KeyboardKeyParams,
+    > {
+        crate::blocking::Call::new(self.inner.down(key), self.inner.host.runtime())
+    }
+
+    /// Inserts a text where the focused element's selection is, as an input method commits it: an `input` event, and no key event. Marked unguarded in Provenance: no element is checked (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn insert_text(
+        &self,
+        text: impl Into<String>,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::page::Acted>,
+        ::goodfetch_protocol::page::input::KeyboardInsertTextParams,
+    > {
+        crate::blocking::Call::new(self.inner.insert_text(text), self.inner.host.runtime())
+    }
+
+    /// Presses a key or a combination, as a keyboard does, on whatever has focus: each key goes down in order, then comes up in the reverse order, with the keys `page.keyboard.down` holds. Marked unguarded in Provenance: no element is checked (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn press(
+        &self,
+        key: impl Into<String>,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::page::Acted>,
+        ::goodfetch_protocol::page::input::KeyboardPressParams,
+    > {
+        crate::blocking::Call::new(self.inner.press(key), self.inner.host.runtime())
+    }
+
+    /// Types a text into whatever has focus, one character at a time: a character a US keyboard has is pressed as a key, a line break as `Enter`, and any other is inserted as an input method commits it. Marked unguarded in Provenance: no element is checked (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn r#type(
+        &self,
+        text: impl Into<String>,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::page::Acted>,
+        ::goodfetch_protocol::page::input::KeyboardTypeParams,
+    > {
+        crate::blocking::Call::new(self.inner.r#type(text), self.inner.host.runtime())
+    }
+
+    /// Releases a key, as a keyboard does, on whatever has focus. Marked unguarded in Provenance: no element is checked (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn up(
+        &self,
+        key: impl Into<String>,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::page::Acted>,
+        ::goodfetch_protocol::page::input::KeyboardKeyParams,
+    > {
+        crate::blocking::Call::new(self.inner.up(key), self.inner.host.runtime())
+    }
+}
+
+/// The `mouse` of a `page` (ADR 0099).
+#[derive(Clone, Debug)]
+pub struct PageMouse {
+    pub(crate) inner: crate::generated::handles::PageMouse,
+}
+
+impl PageMouse {
+    /// Moves the mouse to a point of the page's viewport and clicks there: the button goes down and up `click_count` times. Marked unguarded in Provenance: no element is checked (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn click(
+        &self,
+        x: f64,
+        y: f64,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::page::Acted>,
+        ::goodfetch_protocol::page::input::MouseClickParams,
+    > {
+        crate::blocking::Call::new(self.inner.click(x, y), self.inner.host.runtime())
+    }
+
+    /// Moves the mouse to a point of the page's viewport and double-clicks there: two clicks, the second a `dblclick`. Marked unguarded in Provenance: no element is checked (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn dblclick(
+        &self,
+        x: f64,
+        y: f64,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::page::Acted>,
+        ::goodfetch_protocol::page::input::MouseDblclickParams,
+    > {
+        crate::blocking::Call::new(self.inner.dblclick(x, y), self.inner.host.runtime())
+    }
+
+    /// Presses a mouse button where the mouse is, and holds it until `page.mouse.up` releases it. Marked unguarded in Provenance: no element is checked (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn down(
+        &self,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::page::Acted>,
+        ::goodfetch_protocol::page::input::MouseButtonParams,
+    > {
+        crate::blocking::Call::new(self.inner.down(), self.inner.host.runtime())
+    }
+
+    /// Moves the mouse to a point of the page's viewport, through `steps` moves, with the buttons and keys held down. Marked unguarded in Provenance: no element is checked (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn r#move(
+        &self,
+        x: f64,
+        y: f64,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::page::Acted>,
+        ::goodfetch_protocol::page::input::MouseMoveParams,
+    > {
+        crate::blocking::Call::new(self.inner.r#move(x, y), self.inner.host.runtime())
+    }
+
+    /// Releases a mouse button where the mouse is. Marked unguarded in Provenance: no element is checked (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn up(
+        &self,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::page::Acted>,
+        ::goodfetch_protocol::page::input::MouseButtonParams,
+    > {
+        crate::blocking::Call::new(self.inner.up(), self.inner.host.runtime())
+    }
+
+    /// Turns the mouse wheel where the mouse is: a `wheel` event, which scrolls what is under the mouse unless the page cancels it. Marked unguarded in Provenance: no element is checked (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn wheel(
+        &self,
+        delta_x: f64,
+        delta_y: f64,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::page::Acted>,
+        ::goodfetch_protocol::page::input::MouseWheelParams,
+    > {
+        crate::blocking::Call::new(
+            self.inner.wheel(delta_x, delta_y),
+            self.inner.host.runtime(),
+        )
+    }
+}
+
+/// The `touchscreen` of a `page` (ADR 0099).
+#[derive(Clone, Debug)]
+pub struct PageTouchscreen {
+    pub(crate) inner: crate::generated::handles::PageTouchscreen,
+}
+
+impl PageTouchscreen {
+    /// Taps a point of the page's viewport with one finger: a touch starts there and ends. Marked unguarded in Provenance: no element is checked (ADR 0085).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn tap(
+        &self,
+        x: f64,
+        y: f64,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::page::Acted>,
+        ::goodfetch_protocol::page::input::TouchscreenTapParams,
+    > {
+        crate::blocking::Call::new(self.inner.tap(x, y), self.inner.host.runtime())
     }
 }
 
@@ -363,6 +661,30 @@ impl Page {
     /// closed value does with `closed`. It is never retried.
     pub fn call(&self, operation: &str) -> crate::blocking::RawCall {
         crate::blocking::RawCall::new(self.inner.call(operation), self.inner.host.runtime())
+    }
+
+    /// Its `keyboard`.
+    #[must_use]
+    pub fn keyboard(&self) -> PageKeyboard {
+        PageKeyboard {
+            inner: self.inner.keyboard(),
+        }
+    }
+
+    /// Its `mouse`.
+    #[must_use]
+    pub fn mouse(&self) -> PageMouse {
+        PageMouse {
+            inner: self.inner.mouse(),
+        }
+    }
+
+    /// Its `touchscreen`.
+    #[must_use]
+    pub fn touchscreen(&self) -> PageTouchscreen {
+        PageTouchscreen {
+            inner: self.inner.touchscreen(),
+        }
     }
 
     /// Its `session`, which every answer that opens a `page` names,
@@ -422,7 +744,7 @@ impl Page {
         crate::blocking::Call::new(self.inner.formats(formats), self.inner.host.runtime())
     }
 
-    /// Goes back one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go back to. The back/forward cache is off, so a document always loads again (ADR 0121).
+    /// Goes back one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go back to. The back/forward cache is off, so a document always loads again (ADR 0121). A navigation past its `timeout`, or `timeout.navigation` without one, raises `deadline_exceeded`.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
@@ -443,7 +765,7 @@ impl Page {
         )
     }
 
-    /// Goes forward one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go forward to. The back/forward cache is off, so a document always loads again (ADR 0121).
+    /// Goes forward one entry in the page's history and waits for its `load` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go forward to. The back/forward cache is off, so a document always loads again (ADR 0121). A navigation past its `timeout`, or `timeout.navigation` without one, raises `deadline_exceeded`.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
@@ -486,6 +808,76 @@ impl Page {
         )
     }
 
+    /// Opens a scoped WebSocket CDP endpoint for a third-party automation library (Playwright, Puppeteer, Browser Use) showing only the lent page's Session (ADR 0089). Checks `Host`, `Origin` and a per-attach header token, marks the Session `Lent` (refusing a second lend on the Session with `session_reserved`), marks program results unguarded, stops Secret typing while attached, and re-applies Session state when the attach ends. Raises `capability_unavailable` on Firefox, WebKit, or a `stealth` Session without `stealth.allow_runtime`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn lend(
+        &self,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::page::lend::CdpEndpointOpened>,
+        ::goodfetch_protocol::page::lend::PageLendParams,
+    > {
+        crate::blocking::Call::new(self.inner.lend(), self.inner.host.runtime())
+    }
+
+    /// Reads or mutates `window.localStorage` (`items`, `get_item`, `set_item`, `remove_item`, `clear`) on the page's current origin. Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn local_storage(
+        &self,
+        action: ::goodfetch_protocol::page::storage::WebStorageAction,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::page::storage::PageStorageResult>,
+        ::goodfetch_protocol::page::storage::PageStorageParams,
+    > {
+        crate::blocking::Call::new(self.inner.local_storage(action), self.inner.host.runtime())
+    }
+
+    /// Opens a raw CDP session on the page over the program's own connection, reaching only its page's target (ADR 0085). Marks results unguarded, records the attach in the Audit log, stops Secret typing while open, holds the page for the browser pool, and binds to a handler's lease check. Raises `capability_unavailable` on Firefox and WebKit.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn new_cdp_session(
+        &self,
+    ) -> crate::blocking::Call<
+        CdpSession,
+        ::goodfetch_protocol::page::cdp_session::PageNewCdpSessionParams,
+    > {
+        crate::blocking::Call::new(
+            self.inner
+                .new_cdp_session()
+                .map(|inner| CdpSession { inner }),
+            self.inner.host.runtime(),
+        )
+    }
+
+    /// Waits for a person in the headful window or the Live view, stopping every enclosing clock while Limits keep counting, holding the page's later Gestures while reads and waits run, and ending when `until` holds or a person answers `page.pause_answer` (ADRs 0092 and 0113). Closing the page's window or quitting the browser ends the pause with `call_cancelled` naming what closed, never `human_pause_declined`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn pause(
+        &self,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::page::pause::HumanPauseResult>,
+        ::goodfetch_protocol::page::pause::PagePauseParams,
+    > {
+        crate::blocking::Call::new(self.inner.pause(), self.inner.host.runtime())
+    }
+
     /// Reads the named fields from the page's current document in one call and answers each one's value: a value field's from the first element its CSS or XPath locator finds, its text or one attribute, optionally a `match` group, then its Value transform; a list's from every element its locator finds; rows' from each element a base locator finds, each row one object of its fields read under that element. A value the page does not give is null, and `unread` names it with why: a row lacking a field keeps its other fields. It never waits: an absent element is an answer. It needs neither layout nor pixels, so every tier serves it, and in the browser it is one read of the page whatever the number of fields.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
@@ -503,7 +895,7 @@ impl Page {
         crate::blocking::Query::new(self.inner.read(fields), self.inner.host.runtime())
     }
 
-    /// Loads the page's document again and waits for its `load` event, answering the document's response: a 404 or a 500 is a response, a value. A navigation that reaches no document raises `navigation_failed`, and one another navigation supersedes before it committed `navigation_interrupted`.
+    /// Loads the page's document again and waits for its `load` event, answering the document's response: a 404 or a 500 is a response, a value. A navigation that reaches no document raises `navigation_failed`, one another navigation supersedes before it committed `navigation_interrupted`, and one past its `timeout`, or `timeout.navigation` without one, `deadline_exceeded`.
     ///
     /// Experimental: outside semver until it is promoted (ADR 0030).
     ///
@@ -540,6 +932,26 @@ impl Page {
     > {
         crate::blocking::Call::new(
             self.inner.request(url).map(crate::blocking::Response::new),
+            self.inner.host.runtime(),
+        )
+    }
+
+    /// Reads or mutates `window.sessionStorage` (`items`, `get_item`, `set_item`, `remove_item`, `clear`) on the page's current origin (per-page tab storage). Offered in the SDKs only, and bounded to a source's `domains` (`domain_not_allowed` outside; ADR 0092).
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn session_storage(
+        &self,
+        action: ::goodfetch_protocol::page::storage::WebStorageAction,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::page::storage::PageStorageResult>,
+        ::goodfetch_protocol::page::storage::PageStorageParams,
+    > {
+        crate::blocking::Call::new(
+            self.inner.session_storage(action),
             self.inner.host.runtime(),
         )
     }
@@ -944,19 +1356,84 @@ impl Schedule {
     }
 }
 
+/// A `cdp_session` a program holds: the members the catalog gives it (ADR 0099).
+#[derive(Clone, Debug)]
+pub struct CdpSession {
+    pub(crate) inner: crate::generated::handles::CdpSession,
+}
+
+impl CdpSession {
+    /// Its ID, which names it to the engine.
+    #[must_use]
+    pub fn id(&self) -> &::goodfetch_protocol::page::cdp_session::CdpSessionId {
+        self.inner.id()
+    }
+
+    /// The raw call of `operation`, an operation of `cdp_session` the SDK may not
+    /// generate (ADR 0099), its params and its result the wire's JSON in
+    /// snake case: its ID fills `cdp_session_id`. An operation of another namespace
+    /// fails with `invalid_params` before it is sent, as a call on a
+    /// closed value does with `closed`. It is never retried.
+    pub fn call(&self, operation: &str) -> crate::blocking::RawCall {
+        crate::blocking::RawCall::new(self.inner.call(operation), self.inner.host.runtime())
+    }
+
+    /// Closes the raw CDP session, releasing its page hold and external-reader mark; closing an already-closed CDP session succeeds.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn close(
+        &self,
+    ) -> crate::blocking::Call<
+        crate::Answer<::goodfetch_protocol::page::cdp_session::CdpSessionClosed>,
+        ::goodfetch_protocol::page::cdp_session::CdpSessionCloseParams,
+    > {
+        crate::blocking::Call::new(self.inner.close(), self.inner.host.runtime())
+    }
+
+    /// Sends a raw CDP command on the CDP session's page target without queuing behind a Collie call (ADR 0085). Refuses commands that attach or close other targets, close the target, or close a Borrowed browser with `cdp_command_refused`.
+    ///
+    /// Experimental: outside semver until it is promoted (ADR 0030).
+    ///
+    /// # Errors
+    ///
+    /// Once sent, `closed` when its handle or the Connection is closed, the engine's error, `deadline_exceeded` once its timeout runs out, and `internal` when its reply does not fit its type.
+    pub fn send(
+        &self,
+        method: impl Into<String>,
+    ) -> crate::blocking::Call<
+        ::serde_json::Value,
+        ::goodfetch_protocol::page::cdp_session::CdpSessionSendParams,
+    > {
+        crate::blocking::Call::new(self.inner.send(method), self.inner.host.runtime())
+    }
+}
+
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::checkpoint::RunMigrateParams> {
     /// Where to write the Checkpoint the Run is resumed from, a path on the
     /// engine's machine or an object-storage URL (`s3://`, `gs://`, `az://`);
     /// by default where the engine keeps the Run's Checkpoints, its own folder.
     pub fn location(self, location: impl Into<String>) -> Self {
-        self.edit(move |params| params.location = Some(location.into()))
+        self.edit(move |request| request.location = Some(location.into()))
+    }
+}
+
+impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::FillParams> {
+    /// A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):
+    /// resolved at the moment of use only when the target field's frame is on
+    /// the placeholder's bound domains and no other code may read the browser.
+    pub fn secret(self, secret: impl Into<String>) -> Self {
+        self.edit(move |request| request.secret = Some(secret.into()))
     }
 }
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::GotoParams> {
     /// When the navigation answers; `load` when absent.
     pub fn wait_until(self, wait_until: ::goodfetch_protocol::page::WaitUntil) -> Self {
-        self.edit(move |params| params.wait_until = Some(wait_until))
+        self.edit(move |request| request.wait_until = Some(wait_until))
     }
 }
 
@@ -969,39 +1446,47 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::NewPageParams> {
     ///
     /// A key of [`crate::settings`] this scope does not set fails the call before it is sent.
     pub fn settings(self, settings: crate::settings::Settings) -> Self {
-        self.try_edit(move |params| {
-            params.settings = settings.within(::goodfetch_protocol::catalog::SettingScope::Page)?;
+        self.try_edit(move |request| {
+            request.settings =
+                settings.within(::goodfetch_protocol::catalog::SettingScope::Page)?;
             Ok(())
         })
+    }
+}
+
+impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::cdp_session::CdpSessionSendParams> {
+    /// The command's JSON parameters; omitted or `null` sends an empty object.
+    pub fn params(self, params: ::serde_json::Value) -> Self {
+        self.edit(move |request| request.params = Some(params))
     }
 }
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::events::WaitForRequestFinishedParams> {
     /// The URLs it waits for.
     pub fn url(self, url: ::goodfetch_protocol::page::route::UrlMatcher) -> Self {
-        self.edit(move |params| params.url = Some(url))
+        self.edit(move |request| request.url = Some(url))
     }
 }
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::functions::EvaluateParams> {
     /// Its one argument, JSON; absent for none.
     pub fn arg(self, arg: ::serde_json::Value) -> Self {
-        self.edit(move |params| params.arg = Some(arg))
+        self.edit(move |request| request.arg = Some(arg))
     }
     /// Where it runs; the main world when absent.
     pub fn world(self, world: ::goodfetch_protocol::page::functions::World) -> Self {
-        self.edit(move |params| params.world = Some(world))
+        self.edit(move |request| request.world = Some(world))
     }
 }
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::functions::LocatorEvaluateAllParams> {
     /// Its one argument, JSON; absent for none.
     pub fn arg(self, arg: ::serde_json::Value) -> Self {
-        self.edit(move |params| params.arg = Some(arg))
+        self.edit(move |request| request.arg = Some(arg))
     }
     /// Where it runs; the main world when absent.
     pub fn world(self, world: ::goodfetch_protocol::page::functions::World) -> Self {
-        self.edit(move |params| params.world = Some(world))
+        self.edit(move |request| request.world = Some(world))
     }
 }
 
@@ -1010,26 +1495,102 @@ impl<T>
 {
     /// Its one argument, JSON; absent for none.
     pub fn arg(self, arg: ::serde_json::Value) -> Self {
-        self.edit(move |params| params.arg = Some(arg))
+        self.edit(move |request| request.arg = Some(arg))
     }
     /// The steps in a row without a new key at which it ends
     /// `end_of_list`, at least 1; 3 when absent.
     pub fn idle_steps(self, idle_steps: u64) -> Self {
-        self.edit(move |params| params.idle_steps = Some(idle_steps))
+        self.edit(move |request| request.idle_steps = Some(idle_steps))
     }
     /// The rows at which the collection ends `max_rows`, at least 1;
     /// 10,000 when absent.
     pub fn max_rows(self, max_rows: u64) -> Self {
-        self.edit(move |params| params.max_rows = Some(max_rows))
+        self.edit(move |request| request.max_rows = Some(max_rows))
     }
     /// How long a step waits for an element with a new key after its
     /// scroll, in milliseconds, at least 1; 2,000 when absent.
     pub fn step_wait(self, step_wait: u64) -> Self {
-        self.edit(move |params| params.step_wait = Some(step_wait))
+        self.edit(move |request| request.step_wait = Some(step_wait))
     }
     /// Where it runs; the isolated world when absent.
     pub fn world(self, world: ::goodfetch_protocol::page::functions::World) -> Self {
-        self.edit(move |params| params.world = Some(world))
+        self.edit(move |request| request.world = Some(world))
+    }
+}
+
+impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::input::KeyboardPressParams> {
+    /// The milliseconds between its keys going down and coming up; none
+    /// for no wait.
+    pub fn delay(self, delay: u64) -> Self {
+        self.edit(move |request| request.delay = Some(delay))
+    }
+}
+
+impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::input::KeyboardTypeParams> {
+    /// The milliseconds each key stays down, or a character with no key
+    /// waits before it is inserted; none for no wait.
+    pub fn delay(self, delay: u64) -> Self {
+        self.edit(move |request| request.delay = Some(delay))
+    }
+}
+
+impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::input::MouseButtonParams> {
+    /// The button; none for the left one.
+    pub fn button(self, button: ::goodfetch_protocol::page::input::MouseButton) -> Self {
+        self.edit(move |request| request.button = Some(button))
+    }
+    /// Which of a run of clicks it is, from 1, as `UIEvent.detail`; none
+    /// for 1.
+    pub fn click_count(self, click_count: u32) -> Self {
+        self.edit(move |request| request.click_count = Some(click_count))
+    }
+}
+
+impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::input::MouseClickParams> {
+    /// The button; none for the left one.
+    pub fn button(self, button: ::goodfetch_protocol::page::input::MouseButton) -> Self {
+        self.edit(move |request| request.button = Some(button))
+    }
+    /// How many clicks, one after the other; none for 1. At most 10.
+    pub fn click_count(self, click_count: u32) -> Self {
+        self.edit(move |request| request.click_count = Some(click_count))
+    }
+    /// The milliseconds the button stays down at each click, and between
+    /// two clicks; none for no wait.
+    pub fn delay(self, delay: u64) -> Self {
+        self.edit(move |request| request.delay = Some(delay))
+    }
+}
+
+impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::input::MouseDblclickParams> {
+    /// The button; none for the left one.
+    pub fn button(self, button: ::goodfetch_protocol::page::input::MouseButton) -> Self {
+        self.edit(move |request| request.button = Some(button))
+    }
+    /// The milliseconds the button stays down at each click, and between
+    /// the two; none for no wait.
+    pub fn delay(self, delay: u64) -> Self {
+        self.edit(move |request| request.delay = Some(delay))
+    }
+}
+
+impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::input::MouseMoveParams> {
+    /// The moves, evenly spaced from where the mouse is to the point, the
+    /// last on the point; none for one, as `0` is. At most 1000.
+    pub fn steps(self, steps: u32) -> Self {
+        self.edit(move |request| request.steps = Some(steps))
+    }
+}
+
+impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::pause::PagePauseParams> {
+    /// Why the program paused, shown to the person.
+    pub fn reason(self, reason: impl Into<String>) -> Self {
+        self.edit(move |request| request.reason = Some(reason.into()))
+    }
+    /// The condition that ends the pause by itself; a person's "Done" or
+    /// "Hand back" is accepted only while it holds.
+    pub fn until(self, until: ::goodfetch_protocol::page::pause::PauseUntil) -> Self {
+        self.edit(move |request| request.until = Some(until))
     }
 }
 
@@ -1037,7 +1598,7 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::request::PageReques
     /// Headers set over those the browser sends, each name matched without
     /// regard to case.
     pub fn headers(self, headers: ::std::collections::BTreeMap<String, String>) -> Self {
-        self.edit(move |params| params.headers = Some(headers))
+        self.edit(move |request| request.headers = Some(headers))
     }
     /// Strings of its body, which is then JSON, that hold a Secret
     /// placeholder's value, each set at its JSON Pointer by the engine at
@@ -1047,21 +1608,21 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::request::PageReques
         self,
         json_secrets: Vec<::goodfetch_protocol::page::request::JsonSecret>,
     ) -> Self {
-        self.edit(move |params| params.json_secrets = Some(json_secrets))
+        self.edit(move |request| request.json_secrets = Some(json_secrets))
     }
     /// How many redirects it follows, from 0, which answers the 3xx itself,
     /// to 19, the default; past its count it raises `too_many_redirects`,
     /// and a count above 19 is refused with `setting_invalid`.
     pub fn max_redirects(self, max_redirects: u32) -> Self {
-        self.edit(move |params| params.max_redirects = Some(max_redirects))
+        self.edit(move |request| request.max_redirects = Some(max_redirects))
     }
     /// Its method; `GET` when absent.
     pub fn method(self, method: impl Into<String>) -> Self {
-        self.edit(move |params| params.method = Some(method.into()))
+        self.edit(move |request| request.method = Some(method.into()))
     }
     /// Its body, in Base64.
     pub fn post_data(self, post_data: impl Into<String>) -> Self {
-        self.edit(move |params| params.post_data = Some(post_data.into()))
+        self.edit(move |request| request.post_data = Some(post_data.into()))
     }
     /// Headers whose value holds a Secret placeholder, set over the
     /// browser's own and named in none of `headers`: the engine adds each
@@ -1075,7 +1636,7 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::request::PageReques
             ::goodfetch_protocol::page::request::SecretHeader,
         >,
     ) -> Self {
-        self.edit(move |params| params.secret_headers = Some(secret_headers))
+        self.edit(move |request| request.secret_headers = Some(secret_headers))
     }
 }
 
@@ -1089,8 +1650,9 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::session::NewSession
     ///
     /// A key of [`crate::settings`] this scope does not set fails the call before it is sent.
     pub fn settings(self, settings: crate::settings::Settings) -> Self {
-        self.try_edit(move |params| {
-            params.settings = settings.within(::goodfetch_protocol::catalog::SettingScope::Page)?;
+        self.try_edit(move |request| {
+            request.settings =
+                settings.within(::goodfetch_protocol::catalog::SettingScope::Page)?;
             Ok(())
         })
     }
@@ -1112,8 +1674,8 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::session::NewSession
     ///
     /// A key of [`crate::settings`] this scope does not set fails the call before it is sent.
     pub fn settings(self, settings: crate::settings::Settings) -> Self {
-        self.try_edit(move |params| {
-            params.settings =
+        self.try_edit(move |request| {
+            request.settings =
                 settings.within(::goodfetch_protocol::catalog::SettingScope::Session)?;
             Ok(())
         })
@@ -1125,7 +1687,7 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::session::NewSession
         self,
         source: Option<::goodfetch_protocol::settings::session_source::SessionSource>,
     ) -> Self {
-        self.edit(move |params| params.source = Some(source))
+        self.edit(move |request| request.source = Some(source))
     }
 }
 
@@ -1133,60 +1695,85 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::session_pages::Page
     /// Runs the page's `beforeunload` handlers first, whose dialog goes to
     /// the page's dialog handlers; false when absent.
     pub fn run_before_unload(self, run_before_unload: bool) -> Self {
-        self.edit(move |params| params.run_before_unload = Some(run_before_unload))
+        self.edit(move |request| request.run_before_unload = Some(run_before_unload))
+    }
+}
+
+impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::storage::ClearCookiesParams> {
+    /// Clear only cookies for this domain. On a domain-bound Session, a domain
+    /// outside the source's `domains` fails with `domain_not_allowed`.
+    pub fn domain(self, domain: impl Into<String>) -> Self {
+        self.edit(move |request| request.domain = Some(domain.into()))
+    }
+    /// Clear only cookies with this exact name.
+    pub fn name(self, name: impl Into<String>) -> Self {
+        self.edit(move |request| request.name = Some(name.into()))
+    }
+    /// Clear only cookies with this exact path.
+    pub fn path(self, path: impl Into<String>) -> Self {
+        self.edit(move |request| request.path = Some(path.into()))
+    }
+}
+
+impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::storage::SessionCookiesParams> {
+    /// When present, return only cookies that would be sent to at least one of
+    /// these URLs. On a domain-bound Session, any URL outside the source's
+    /// `domains` fails with `domain_not_allowed`.
+    pub fn urls(self, urls: Vec<String>) -> Self {
+        self.edit(move |request| request.urls = Some(urls))
     }
 }
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::waits::LocatorWaitForFunctionParams> {
     /// Its one argument, JSON; absent for none.
     pub fn arg(self, arg: ::serde_json::Value) -> Self {
-        self.edit(move |params| params.arg = Some(arg))
+        self.edit(move |request| request.arg = Some(arg))
     }
     /// The milliseconds between two checks, at least 1; absent, about one
     /// frame's, 16.
     pub fn polling_interval(self, polling_interval: u64) -> Self {
-        self.edit(move |params| params.polling_interval = Some(polling_interval))
+        self.edit(move |request| request.polling_interval = Some(polling_interval))
     }
     /// Where it runs; the main world when absent.
     pub fn world(self, world: ::goodfetch_protocol::page::functions::World) -> Self {
-        self.edit(move |params| params.world = Some(world))
+        self.edit(move |request| request.world = Some(world))
     }
 }
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::waits::LocatorWaitForParams> {
     /// The state; `visible` when absent.
     pub fn state(self, state: ::goodfetch_protocol::page::waits::ElementState) -> Self {
-        self.edit(move |params| params.state = Some(state))
+        self.edit(move |request| request.state = Some(state))
     }
 }
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::waits::WaitForExchangeParams> {
     /// The URLs it waits for.
     pub fn url(self, url: ::goodfetch_protocol::page::route::UrlMatcher) -> Self {
-        self.edit(move |params| params.url = Some(url))
+        self.edit(move |request| request.url = Some(url))
     }
 }
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::waits::WaitForFunctionParams> {
     /// Its one argument, JSON; absent for none.
     pub fn arg(self, arg: ::serde_json::Value) -> Self {
-        self.edit(move |params| params.arg = Some(arg))
+        self.edit(move |request| request.arg = Some(arg))
     }
     /// The milliseconds between two checks, at least 1; absent, about one
     /// frame's, 16.
     pub fn polling_interval(self, polling_interval: u64) -> Self {
-        self.edit(move |params| params.polling_interval = Some(polling_interval))
+        self.edit(move |request| request.polling_interval = Some(polling_interval))
     }
     /// Where it runs; the main world when absent.
     pub fn world(self, world: ::goodfetch_protocol::page::functions::World) -> Self {
-        self.edit(move |params| params.world = Some(world))
+        self.edit(move |request| request.world = Some(world))
     }
 }
 
 impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::waits::WaitForLoadStateParams> {
     /// The state; `load` when absent.
     pub fn state(self, state: ::goodfetch_protocol::page::waits::LoadState) -> Self {
-        self.edit(move |params| params.state = Some(state))
+        self.edit(move |request| request.state = Some(state))
     }
 }
 
@@ -1194,7 +1781,7 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::page::waits::WaitForUrlPa
     /// The state a new document at that URL must reach; `load` when
     /// absent. A change within the document waits for none.
     pub fn wait_until(self, wait_until: ::goodfetch_protocol::page::waits::LoadState) -> Self {
-        self.edit(move |params| params.wait_until = Some(wait_until))
+        self.edit(move |request| request.wait_until = Some(wait_until))
     }
 }
 
@@ -1203,7 +1790,7 @@ impl<T> crate::blocking::Call<T, ::goodfetch_protocol::run::RunAbortParams> {
     /// names (ADR 0031): an engine that does not own the Run then answers
     /// `run_not_owned` instead of taking its writer role.
     pub fn forwarded(self, forwarded: bool) -> Self {
-        self.edit(move |params| params.forwarded = forwarded)
+        self.edit(move |request| request.forwarded = forwarded)
     }
 }
 

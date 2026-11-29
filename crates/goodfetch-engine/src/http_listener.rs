@@ -6,6 +6,10 @@
 //! `POST /v1/rpc` hands its body and header-derived `hello` fields straight to
 //! `rpc::serve_http_request` as one more carriage of a Connection (ADR 0140's
 //! E1).
+//!
+//! Size: one concern — the Daemon's HTTP listener transport, route dispatch
+//! (`/v1/rpc`, `/v1/events`, records, `WebSub`, and code-source webhooks),
+//! authentication, and TLS termination.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -165,6 +169,8 @@ pub(crate) async fn serve(options: HttpListenerOptions, daemon: DaemonContext, o
     } = options;
     let clock = daemon.engine.clock();
     let exposed = !matches!(exposure.termination, Termination::Plain) || !bound.ip().is_loopback();
+    daemon.engine.set_http_listener_active(true);
+    let active_engine = daemon.engine.clone();
     let serving = Arc::new(Serving {
         token,
         exposure,
@@ -217,6 +223,7 @@ pub(crate) async fn serve(options: HttpListenerOptions, daemon: DaemonContext, o
     serving.owner.cancel();
     owner.stop().await;
     serving.owner.stop().await;
+    active_engine.set_http_listener_active(false);
 }
 
 /// Terminates TLS when configured, then serves HTTP/1.1 requests on `connection`.
@@ -338,12 +345,67 @@ impl Serving {
             {
                 self.answer_websub(request).await
             }
-            _ => self.json_error(
-                StatusCode::NOT_FOUND,
-                &CallError::protocol(ProtocolFailure::InvalidRequest, "route not found"),
-                Form::Catalog,
-            ),
+            _ => self.answer_webhook_or_not_found(request).await,
         }
+    }
+
+    async fn answer_webhook_or_not_found(&self, request: Request<Incoming>) -> Response<HttpBody> {
+        const MAX_WEBHOOK_BYTES: usize = 256 * 1024;
+        if request.method() == Method::POST {
+            let path = request.uri().path().to_owned();
+            let headers = request.headers();
+            let header_from = header_str(headers, "x-from")
+                .or_else(|| header_str(headers, "from"))
+                .map(str::to_owned);
+            let header_id = header_str(headers, "x-message-id").map(str::to_owned);
+            match Limited::new(request.into_body(), MAX_WEBHOOK_BYTES)
+                .collect()
+                .await
+            {
+                Ok(collected) => {
+                    let bytes = collected.to_bytes();
+                    if self.daemon.engine.deliver_code_source_webhook(
+                        &path,
+                        header_from,
+                        header_id,
+                        &bytes,
+                    ) {
+                        let mut response =
+                            Response::new(HttpBody::Full(Full::new(Bytes::from_static(b"OK"))));
+                        *response.status_mut() = StatusCode::OK;
+                        response
+                            .headers_mut()
+                            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                        return response;
+                    }
+                }
+                Err(error) if error.downcast_ref::<LengthLimitError>().is_some() => {
+                    return self.json_error(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        &CallError::protocol(
+                            ProtocolFailure::MessageTooLarge,
+                            format!("webhook body exceeds {MAX_WEBHOOK_BYTES} bytes"),
+                        ),
+                        Form::Catalog,
+                    );
+                }
+                Err(_) => {
+                    return self.json_error(
+                        StatusCode::BAD_REQUEST,
+                        &CallError::protocol(
+                            ProtocolFailure::ParseError,
+                            "the webhook request body could not be read",
+                        ),
+                        Form::Catalog,
+                    );
+                }
+            }
+        }
+        self.json_error(
+            StatusCode::NOT_FOUND,
+            &CallError::protocol(ProtocolFailure::InvalidRequest, "route not found"),
+            Form::Catalog,
+        )
     }
 
     async fn answer_websub(&self, request: Request<Incoming>) -> Response<HttpBody> {

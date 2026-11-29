@@ -112,6 +112,7 @@ pub mod run_state;
 pub mod run_trace;
 pub mod runs;
 pub mod sandbox_probe;
+pub mod saved_identities;
 mod sdk_handlers;
 pub mod secret_endpoint;
 pub mod secrets;
@@ -137,7 +138,7 @@ pub mod user_store;
 pub mod warc;
 pub mod webhook_signing;
 pub mod websub;
-mod wire;
+pub mod wire;
 
 pub use call_error::{CallError, named};
 pub use composition::{
@@ -147,9 +148,9 @@ pub use composition::{
     PeerExtensionHandler, ReadParams, RunAdoptHook, RunOfCall,
 };
 pub use engine::{AttachedFailure, Dependencies, Engine};
-pub use engine_context::{CALLER, EngineContext, GroupPeer};
+pub use engine_context::{CALLER, CodeSourceWebhookHandler, EngineContext, GroupPeer};
 pub use forward::DaemonReach;
-pub use info::contribution;
+pub use info::{browser_host_contribution, contribution};
 pub use kept_by_the_daemon::kept_by_the_daemon;
 pub use product::{Channel, Identity, Requested};
 pub use run_index::{RefetchStopped, RunIndex};

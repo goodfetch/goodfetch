@@ -1,0 +1,312 @@
+{
+  "$comment": "ADR 0089 Lent page CDP command classification table. Single source of truth used at runtime by goodfetch-page and checked/generated into docs/lent-page-commands.md by xtask codegen.",
+  "domains": {
+    "Accessibility": { "class": "pass_target", "note": "Accessibility reads on visible targets." },
+    "Ads": { "class": "pass_target", "note": "Ad tagging on visible targets." },
+    "Animation": { "class": "pass_target", "note": "Animation inspection on visible targets." },
+    "Audits": { "class": "pass_target", "note": "Audit events on visible targets." },
+    "Autofill": { "class": "pass_target", "note": "Autofill triggers on visible targets." },
+    "BackgroundService": {
+      "class": "pass_target",
+      "note": "Background service inspection on visible targets."
+    },
+    "BluetoothEmulation": {
+      "class": "pass_target",
+      "note": "Bluetooth emulation on visible targets."
+    },
+    "Browser": {
+      "class": "refuse",
+      "note": "Browser-level commands fail closed unless explicitly classed below."
+    },
+    "CSS": {
+      "class": "pass_target",
+      "note": "Stylesheet inspection and editing on visible targets."
+    },
+    "CacheStorage": {
+      "class": "pass_target",
+      "note": "Cache storage inspection on visible targets."
+    },
+    "Cast": { "class": "pass_target", "note": "Cast inspection on visible targets." },
+    "Console": { "class": "pass_target", "note": "Console events on visible targets." },
+    "CrashReportContext": {
+      "class": "pass_target",
+      "note": "Crash report context on visible targets."
+    },
+    "DOM": { "class": "pass_target", "note": "DOM inspection and mutation on visible targets." },
+    "DOMDebugger": { "class": "pass_target", "note": "DOM breakpoints on visible targets." },
+    "DOMSnapshot": { "class": "pass_target", "note": "DOM snapshots on visible targets." },
+    "DOMStorage": { "class": "pass_target", "note": "Web Storage on visible targets." },
+    "Debugger": { "class": "pass_target", "note": "Script debugging on visible targets." },
+    "DeviceAccess": { "class": "pass_target", "note": "Device access prompts on visible targets." },
+    "DeviceOrientation": {
+      "class": "pass_target",
+      "note": "Device orientation emulation on visible targets."
+    },
+    "DigitalCredentials": {
+      "class": "pass_target",
+      "note": "Digital credentials prompts on visible targets."
+    },
+    "Emulation": {
+      "class": "pass_target",
+      "note": "Emulation on visible targets (re-applied when the attach ends)."
+    },
+    "EventBreakpoints": { "class": "pass_target", "note": "Event breakpoints on visible targets." },
+    "Extensions": {
+      "class": "refuse",
+      "note": "Installing or driving extensions goes around the Lent page endpoint and egress relay (ADR 0089)."
+    },
+    "FedCm": { "class": "pass_target", "note": "FedCM dialog inspection on visible targets." },
+    "Fetch": {
+      "class": "pass_target",
+      "note": "Scoped to the library's own CDP session; never removes the engine's interception session (ADR 0089)."
+    },
+    "FileSystem": {
+      "class": "pass_target",
+      "note": "Origin-private file system inspection on visible targets."
+    },
+    "FindInPage": { "class": "pass_target", "note": "Find-in-page on visible targets." },
+    "HeadlessExperimental": {
+      "class": "pass_target",
+      "note": "Headless frame capture on visible targets."
+    },
+    "HeapProfiler": { "class": "pass_target", "note": "Heap profiling on visible targets." },
+    "IO": {
+      "class": "pass_target",
+      "note": "Stream reads on visible targets; IO.read and IO.close also pass at browser level."
+    },
+    "IndexedDB": { "class": "pass_target", "note": "IndexedDB inspection on visible targets." },
+    "Input": { "class": "pass_target", "note": "User input synthesis on visible targets." },
+    "Inspector": { "class": "pass_target", "note": "Inspector notifications on visible targets." },
+    "LayerTree": {
+      "class": "pass_target",
+      "note": "Compositor layer inspection on visible targets."
+    },
+    "Log": { "class": "pass_target", "note": "Browser log entries on visible targets." },
+    "Media": { "class": "pass_target", "note": "Media player inspection on visible targets." },
+    "Memory": { "class": "pass_target", "note": "Memory metrics on visible targets." },
+    "Network": { "class": "pass_target", "note": "Network observation on visible targets." },
+    "Overlay": { "class": "pass_target", "note": "Highlight overlays on visible targets." },
+    "PWA": { "class": "pass_target", "note": "PWA state on visible targets." },
+    "Page": { "class": "pass_target", "note": "Page lifecycle and rendering on visible targets." },
+    "Performance": { "class": "pass_target", "note": "Performance metrics on visible targets." },
+    "PerformanceTimeline": {
+      "class": "pass_target",
+      "note": "Performance timeline on visible targets."
+    },
+    "Preload": { "class": "pass_target", "note": "Preload inspection on visible targets." },
+    "Profiler": { "class": "pass_target", "note": "CPU profiling on visible targets." },
+    "Runtime": {
+      "class": "pass_target",
+      "note": "JS evaluation on visible targets (disabled again on attach end)."
+    },
+    "Schema": { "class": "pass_target", "note": "Protocol schema queries on visible targets." },
+    "Security": {
+      "class": "pass_target",
+      "note": "Security state inspection on visible targets; certificate error overrides are refused."
+    },
+    "ServiceWorker": {
+      "class": "pass_target",
+      "note": "Service worker inspection on visible targets."
+    },
+    "SmartCardEmulation": {
+      "class": "pass_target",
+      "note": "Smart card emulation on visible targets."
+    },
+    "Storage": {
+      "class": "pass_target",
+      "note": "Origin storage on visible targets; cookie methods rescope browserContextId."
+    },
+    "SystemInfo": {
+      "class": "refuse",
+      "note": "SystemInfo fails closed except SystemInfo.getInfo."
+    },
+    "Target": {
+      "class": "refuse",
+      "note": "Target commands fail closed unless explicitly handled against the visible target tree."
+    },
+    "Tethering": { "class": "refuse", "note": "Port tethering is refused on a Lent page." },
+    "Tracing": { "class": "refuse", "note": "Browser-wide tracing is refused on a Lent page." },
+    "WebAudio": { "class": "pass_target", "note": "WebAudio inspection on visible targets." },
+    "WebAuthn": {
+      "class": "pass_target",
+      "note": "Virtual authenticator emulation on visible targets."
+    },
+    "WebMCP": { "class": "pass_target", "note": "WebMCP inspection on visible targets." }
+  },
+  "methods": {
+    "Browser.close": {
+      "class": "end_attach",
+      "note": "Answers {} and ends only the library's attach; never closes the browser."
+    },
+    "Browser.setDownloadBehavior": {
+      "class": "no_op",
+      "note": "Answered without effect; downloads stay the Run's."
+    },
+    "Browser.cancelDownload": {
+      "class": "no_op",
+      "note": "Answered without effect; downloads stay the Run's."
+    },
+    "Page.setDownloadBehavior": {
+      "class": "no_op",
+      "note": "Answered without effect; downloads stay the Run's."
+    },
+    "Browser.crash": {
+      "class": "refuse",
+      "note": "Crashing the browser is refused on a Lent page."
+    },
+    "Browser.crashGpuProcess": {
+      "class": "refuse",
+      "note": "Crashing the GPU process is refused on a Lent page."
+    },
+    "Target.createBrowserContext": {
+      "class": "refuse",
+      "note": "Creating a browser context could carry its own proxy and is refused."
+    },
+    "Target.disposeBrowserContext": {
+      "class": "refuse",
+      "note": "Disposing a browser context is refused on a Lent page."
+    },
+    "Target.attachToBrowserTarget": {
+      "class": "refuse",
+      "note": "Attaching to the browser target is refused on a Lent page."
+    },
+    "Target.exposeDevToolsProtocol": {
+      "class": "refuse",
+      "note": "Exposing the raw DevTools protocol to page script is refused."
+    },
+    "Security.setIgnoreCertificateErrors": {
+      "class": "refuse",
+      "note": "Ignoring certificate errors is never switchable (ADRs 0016, 0042, 0089)."
+    },
+    "Security.handleCertificateError": {
+      "class": "refuse",
+      "note": "Overriding certificate errors is refused on a Lent page."
+    },
+    "Security.setOverrideCertificateErrors": {
+      "class": "refuse",
+      "note": "Overriding certificate errors is refused on a Lent page."
+    },
+    "Browser.grantPermissions": {
+      "class": "rescope_context",
+      "note": "Injects the lent Session's browserContextId; refuses another context."
+    },
+    "Browser.setPermission": {
+      "class": "rescope_context",
+      "note": "Injects the lent Session's browserContextId; refuses another context."
+    },
+    "Browser.resetPermissions": {
+      "class": "rescope_context",
+      "note": "Injects the lent Session's browserContextId; refuses another context."
+    },
+    "Storage.getCookies": {
+      "class": "rescope_context",
+      "note": "Injects the lent Session's browserContextId; refuses another context."
+    },
+    "Storage.setCookies": {
+      "class": "rescope_context",
+      "note": "Injects the lent Session's browserContextId; refuses another context."
+    },
+    "Storage.clearCookies": {
+      "class": "rescope_context",
+      "note": "Injects the lent Session's browserContextId; refuses another context."
+    },
+    "Target.getTargets": {
+      "class": "handle_targets",
+      "note": "Filtered to the lent page, library-created pages, and their descendants."
+    },
+    "Target.getBrowserContexts": {
+      "class": "handle_targets",
+      "note": "Returns only the lent Session's browserContextId."
+    },
+    "Target.setDiscoverTargets": {
+      "class": "handle_targets",
+      "note": "Emits Target.* discovery events only for visible targets."
+    },
+    "Target.setAutoAttach": {
+      "class": "handle_targets",
+      "note": "Auto-attaches only to visible targets."
+    },
+    "Target.attachToTarget": {
+      "class": "handle_targets",
+      "note": "Allows attaching only to visible targets; refuses outside targets."
+    },
+    "Target.detachFromTarget": {
+      "class": "handle_targets",
+      "note": "Detaches only sessions belonging to this attach."
+    },
+    "Target.createTarget": {
+      "class": "handle_targets",
+      "note": "Rescoped into the lent Session's browserContextId and tracked for cleanup on attach end."
+    },
+    "Target.closeTarget": {
+      "class": "handle_targets",
+      "note": "Closes only visible targets; closing the lent page makes the program's Page report closed."
+    },
+    "Target.activateTarget": {
+      "class": "handle_targets",
+      "note": "Activates only visible targets."
+    },
+    "Target.getTargetInfo": {
+      "class": "handle_targets",
+      "note": "Returns info only for visible targets."
+    },
+    "Target.sendMessageToTarget": {
+      "class": "refuse",
+      "note": "Legacy message tunneling is refused; use flattened sessions with top-level sessionId (ADR 0089)."
+    },
+    "Network.clearBrowserCache": {
+      "class": "refuse",
+      "note": "Browser-wide cache clearing affects other Sessions in the same browser and is refused (ADR 0089)."
+    },
+    "Network.clearBrowserCookies": {
+      "class": "refuse",
+      "note": "Browser-wide cookie clearing affects other Sessions; use Storage.clearCookies instead (ADR 0089)."
+    },
+    "Network.getAllCookies": {
+      "class": "refuse",
+      "note": "Browser-wide cookie reads cross Sessions; use Storage.getCookies instead (ADR 0089)."
+    },
+    "Browser.getVersion": {
+      "class": "pass_browser",
+      "note": "Read-only browser version query needed during library connect."
+    },
+    "Browser.getWindowForTarget": {
+      "class": "handle_targets",
+      "note": "Window lookup restricted to visible targets; records windowId for scoped bounds calls."
+    },
+    "Browser.getWindowBounds": {
+      "class": "handle_targets",
+      "note": "Window bounds read restricted to windows of visible targets."
+    },
+    "Browser.setWindowBounds": {
+      "class": "handle_targets",
+      "note": "Window bounds adjustment restricted to windows of visible targets."
+    },
+    "Browser.setDockTile": {
+      "class": "refuse",
+      "note": "Browser-wide dock tile affects all Sessions and is refused (ADR 0089)."
+    },
+    "SystemInfo.getInfo": { "class": "pass_browser", "note": "Read-only system info query." },
+    "IO.read": {
+      "class": "pass_browser",
+      "note": "Reads a CDP stream handle (e.g. PDF or screenshot stream)."
+    },
+    "IO.close": { "class": "pass_browser", "note": "Closes a CDP stream handle." },
+    "DOM.setFileInputFiles": {
+      "class": "shared_host_restricted",
+      "note": "Refused with a path on a Daemon with accounts, an Exposed Daemon, a Daemon group, or Goodfetch Cloud."
+    },
+    "DOM.getFileInfo": {
+      "class": "shared_host_restricted",
+      "note": "Reading local file metadata is refused on a Daemon with accounts, an Exposed Daemon, a Daemon group, or Goodfetch Cloud."
+    },
+    "PWA.launchFilesInApp": {
+      "class": "shared_host_restricted",
+      "note": "Launching local files is refused on a Daemon with accounts, an Exposed Daemon, a Daemon group, or Goodfetch Cloud."
+    },
+    "Page.navigate": {
+      "class": "shared_host_restricted",
+      "note": "file: navigations are refused on a Daemon with accounts, an Exposed Daemon, a Daemon group, or Goodfetch Cloud."
+    }
+  }
+}

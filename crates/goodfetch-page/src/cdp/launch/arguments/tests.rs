@@ -10,7 +10,10 @@ use goodfetch_engine::pinned_download::{CHROMIUM_BACKGROUND_TRAFFIC_OFF, Chromiu
 
 #[cfg(target_os = "linux")]
 use super::shared_memory_of;
-use super::{Arguments, Launch, Warning, arguments};
+use super::{
+    Arguments, Disposition, GlobalPrivacyControl, Launch, PLAYWRIGHT_SWITCHES, ProfileMode,
+    SwitchKind, Warning, arguments,
+};
 
 const MEBIBYTE: u64 = 1024 * 1024;
 
@@ -32,7 +35,24 @@ fn launch(headless: bool, shared_memory: Option<u64>) -> Launch<'static> {
         proxy_script: None,
         sandbox: true,
         relay_authority: None,
+        gpc: GlobalPrivacyControl::Off,
+        profile_mode: ProfileMode::Fresh,
     }
+}
+
+/// Covers: story:5-66
+#[test]
+fn in_place_profile_omits_mock_keychain_and_basic_password_store_and_passes_profile_dir() {
+    let built = arguments(&Launch {
+        profile_mode: ProfileMode::InPlace {
+            chromium_profile: Some("Profile 2"),
+        },
+        ..launch(false, None)
+    });
+    assert!(!has(&built, "--use-mock-keychain"));
+    assert!(!has(&built, "--password-store=basic"));
+    assert!(has(&built, "--profile-directory=Profile 2"));
+    assert!(has(&built, "--user-data-dir=/runs/r/browser-data/1"));
 }
 
 fn has(built: &Arguments, flag: &str) -> bool {
@@ -65,6 +85,27 @@ fn only_a_launch_with_the_sandbox_off_passes_no_sandbox() {
         (
             has(&sandboxed, "--no-sandbox"),
             has(&unsandboxed, "--no-sandbox")
+        ),
+        (false, true)
+    );
+}
+
+/// Chromium's `GlobalPrivacyControlTest` feature is passed only for a
+/// dedicated GPC browser launch, never for a stock browser (ADR 0048,
+/// issue 758).
+/// Covers: story:5-103, setting:consent.gpc
+#[test]
+fn only_a_gpc_launch_enables_global_privacy_control_test_feature() {
+    let stock = arguments(&launch(true, None));
+    let with_gpc = arguments(&Launch {
+        gpc: GlobalPrivacyControl::On,
+        ..launch(true, None)
+    });
+
+    assert_eq!(
+        (
+            has(&stock, "--enable-features=GlobalPrivacyControlTest"),
+            has(&with_gpc, "--enable-features=GlobalPrivacyControlTest"),
         ),
         (false, true)
     );
@@ -283,6 +324,33 @@ fn every_launch_carries_every_entry_of_the_background_traffic_table() {
     );
 }
 
+/// Every Chromium launch disables Speculation Rules prerendering and its
+/// fallback prefetch inside its single `--disable-features` switch
+/// (ADR 0121, #730).
+/// Covers: story:5-25
+#[test]
+fn every_launch_disables_prerendering_in_its_one_disable_features_switch() {
+    let has_prerender_off = |built: &Arguments| {
+        let switches: Vec<&str> = built
+            .command_line
+            .iter()
+            .filter_map(|argument| argument.strip_prefix("--disable-features="))
+            .collect();
+        switches.len() == 1
+            && ["Prerender2", "Prerender2FallbackPrefetchSpecRules"]
+                .into_iter()
+                .all(|feature| switches[0].split(',').any(|named| named == feature))
+    };
+
+    assert_eq!(
+        (
+            has_prerender_off(&arguments(&launch(true, None))),
+            has_prerender_off(&arguments(&launch(false, None))),
+        ),
+        (true, true)
+    );
+}
+
 /// The Run's domain policy reaches the browser as the proxy auto-config
 /// script it gives, whole, and only when it gives one; WebRTC sends no UDP
 /// a proxy could not carry either way (ADRs 0014 and 0044).
@@ -388,4 +456,191 @@ fn every_linux_launch_gives_the_browser_a_utf8_character_type_whatever_the_hosts
     let built = arguments(&launch(true, None));
 
     assert_eq!(built.environment, [("LC_ALL", "C.UTF-8")]);
+}
+
+/// Every switch of Playwright 1.64.1's `chromiumSwitches.ts` (`disabledFeatures`
+/// and `chromiumSwitches`), plus `--enable-automation` which Playwright adds
+/// outside that file, pinned here so the reconciliation table must answer every
+/// one with a disposition and a non-empty reason (issue 2330).
+const PLAYWRIGHT_1_64_1_SWITCHES: [SwitchKind; 53] = [
+    // `disabledFeatures` in Playwright 1.64.1 `chromiumSwitches.ts`
+    SwitchKind::DisabledFeature("AvoidUnnecessaryBeforeUnloadCheckSync"),
+    SwitchKind::DisabledFeature("DestroyProfileOnBrowserClose"),
+    SwitchKind::DisabledFeature("DialMediaRouteProvider"),
+    SwitchKind::DisabledFeature("GlobalMediaControls"),
+    SwitchKind::DisabledFeature("HttpsUpgrades"),
+    SwitchKind::DisabledFeature("LensOverlay"),
+    SwitchKind::DisabledFeature("MediaRouter"),
+    SwitchKind::DisabledFeature("PaintHolding"),
+    SwitchKind::DisabledFeature("ThirdPartyStoragePartitioning"),
+    SwitchKind::DisabledFeature("BlockOriginHeaderModificationOnRedirect"),
+    SwitchKind::DisabledFeature("AvoidCorsURLLoaderRestartOnRedirect"),
+    SwitchKind::DisabledFeature("Translate"),
+    SwitchKind::DisabledFeature("AutoDeElevate"),
+    SwitchKind::DisabledFeature("OptimizationHints"),
+    SwitchKind::DisabledFeature("NetworkTimeServiceQuerying"),
+    SwitchKind::DisabledFeature("AimEnabled"),
+    SwitchKind::DisabledFeature("msForceBrowserSignIn"),
+    SwitchKind::DisabledFeature("msEdgeUpdateLaunchServicesPreferredVersion"),
+    // `chromiumSwitches` in Playwright 1.64.1 `chromiumSwitches.ts`
+    SwitchKind::Flag("--disable-field-trial-config"),
+    SwitchKind::Flag("--disable-background-networking"),
+    SwitchKind::Flag("--disable-background-timer-throttling"),
+    SwitchKind::Flag("--disable-backgrounding-occluded-windows"),
+    SwitchKind::Flag("--disable-back-forward-cache"),
+    SwitchKind::Flag("--disable-breakpad"),
+    SwitchKind::Flag("--disable-client-side-phishing-detection"),
+    SwitchKind::Flag("--disable-component-extensions-with-background-pages"),
+    SwitchKind::Flag("--disable-component-update"),
+    SwitchKind::Flag("--no-default-browser-check"),
+    SwitchKind::Flag("--disable-default-apps"),
+    SwitchKind::Flag("--disable-dev-shm-usage"),
+    SwitchKind::Flag("--disable-edgeupdater"),
+    SwitchKind::Flag("--disable-extensions"),
+    SwitchKind::EnabledFeature("CDPScreenshotNewSurface"),
+    SwitchKind::Flag("--allow-pre-commit-input"),
+    SwitchKind::Flag("--disable-hang-monitor"),
+    SwitchKind::Flag("--disable-ipc-flooding-protection"),
+    SwitchKind::Flag("--disable-popup-blocking"),
+    SwitchKind::Flag("--disable-prompt-on-repost"),
+    SwitchKind::Flag("--disable-renderer-backgrounding"),
+    SwitchKind::Flag("--disable-updater-scheduler"),
+    SwitchKind::Flag("--force-color-profile=srgb"),
+    SwitchKind::Flag("--metrics-recording-only"),
+    SwitchKind::Flag("--no-first-run"),
+    SwitchKind::Flag("--password-store=basic"),
+    SwitchKind::Flag("--use-mock-keychain"),
+    SwitchKind::Flag("--no-service-autorun"),
+    SwitchKind::Flag("--export-tagged-pdf"),
+    SwitchKind::Flag("--disable-search-engine-choice-screen"),
+    SwitchKind::Flag("--unsafely-disable-devtools-self-xss-warnings"),
+    SwitchKind::Flag("--edge-skip-compat-layer-relaunch"),
+    SwitchKind::Flag("--disable-infobars"),
+    SwitchKind::Flag("--disable-sync"),
+    // Passed by Playwright outside `chromiumSwitches.ts` unless ignored
+    SwitchKind::Flag("--enable-automation"),
+];
+
+/// Every switch in Playwright 1.64.1's `chromiumSwitches.ts` is answered once
+/// in [`PLAYWRIGHT_SWITCHES`] with a written reason, and the table holds no
+/// duplicate or unanswered entries (issue 2330).
+#[test]
+fn every_playwright_chromium_switch_is_answered_in_the_reconciliation_table() {
+    let missing: Vec<SwitchKind> = PLAYWRIGHT_1_64_1_SWITCHES
+        .into_iter()
+        .filter(|expected| {
+            !PLAYWRIGHT_SWITCHES
+                .iter()
+                .any(|entry| entry.switch == *expected)
+        })
+        .collect();
+    let unexpected: Vec<SwitchKind> = PLAYWRIGHT_SWITCHES
+        .iter()
+        .map(|entry| entry.switch)
+        .filter(|entry| !PLAYWRIGHT_1_64_1_SWITCHES.contains(entry))
+        .collect();
+    let empty_reasons: Vec<SwitchKind> = PLAYWRIGHT_SWITCHES
+        .iter()
+        .filter(|entry| entry.reason.trim().is_empty())
+        .map(|entry| entry.switch)
+        .collect();
+    let mut seen = Vec::with_capacity(PLAYWRIGHT_SWITCHES.len());
+    let mut duplicates = Vec::new();
+    for entry in PLAYWRIGHT_SWITCHES {
+        if seen.contains(&entry.switch) {
+            duplicates.push(entry.switch);
+        } else {
+            seen.push(entry.switch);
+        }
+    }
+
+    assert_eq!(
+        (missing, unexpected, empty_reasons, duplicates),
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+    );
+}
+
+/// Every switch marked [`Disposition::Taken`] in [`PLAYWRIGHT_SWITCHES`] is
+/// passed on every Chromium launch (headless and headful), with no duplicate
+/// flags or features and a single `--disable-features` argument; every
+/// [`Disposition::Refused`] switch stays off stock launches (issue 2330).
+#[test]
+fn every_taken_playwright_switch_is_passed_and_every_refused_switch_stays_off() {
+    let check = |built: &Arguments| {
+        let disable_features: Vec<&str> = built
+            .command_line
+            .iter()
+            .filter_map(|argument| argument.strip_prefix("--disable-features="))
+            .collect();
+        let enable_features: Vec<&str> = built
+            .command_line
+            .iter()
+            .filter_map(|argument| argument.strip_prefix("--enable-features="))
+            .collect();
+        let disabled: Vec<&str> = disable_features
+            .last()
+            .map(|list| list.split(',').collect())
+            .unwrap_or_default();
+        let enabled: Vec<&str> = enable_features
+            .last()
+            .map(|list| list.split(',').collect())
+            .unwrap_or_default();
+
+        let missing_taken: Vec<SwitchKind> = PLAYWRIGHT_SWITCHES
+            .iter()
+            .filter(|entry| entry.disposition == Disposition::Taken)
+            .map(|entry| entry.switch)
+            .filter(|switch| match *switch {
+                SwitchKind::Flag(flag) => !has(built, flag),
+                SwitchKind::DisabledFeature(feature) => !disabled.contains(&feature),
+                SwitchKind::EnabledFeature(feature) => !enabled.contains(&feature),
+            })
+            .collect();
+        let leaked_refused: Vec<SwitchKind> = PLAYWRIGHT_SWITCHES
+            .iter()
+            .filter(|entry| entry.disposition == Disposition::Refused)
+            .map(|entry| entry.switch)
+            .filter(|switch| match *switch {
+                SwitchKind::Flag(flag) => has(built, flag),
+                SwitchKind::DisabledFeature(feature) => disabled.contains(&feature),
+                SwitchKind::EnabledFeature(feature) => enabled.contains(&feature),
+            })
+            .collect();
+        let mut unique_args = Vec::with_capacity(built.command_line.len());
+        let mut dup_args = Vec::new();
+        for arg in &built.command_line {
+            if unique_args.contains(arg) {
+                dup_args.push(arg.clone());
+            } else {
+                unique_args.push(arg.clone());
+            }
+        }
+        let mut unique_disabled = Vec::with_capacity(disabled.len());
+        let mut dup_disabled = Vec::new();
+        for feature in &disabled {
+            if unique_disabled.contains(feature) {
+                dup_disabled.push((*feature).to_owned());
+            } else {
+                unique_disabled.push(*feature);
+            }
+        }
+        (
+            disable_features.len(),
+            missing_taken,
+            leaked_refused,
+            dup_args,
+            dup_disabled,
+        )
+    };
+
+    assert_eq!(
+        (
+            check(&arguments(&launch(true, None))),
+            check(&arguments(&launch(false, None))),
+        ),
+        (
+            (1, Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+            (1, Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+        )
+    );
 }

@@ -187,6 +187,9 @@ pub(crate) fn logged_out(url: &str, status: u16) -> CallError {
             url: url.to_owned(),
             status,
             judged_by: JudgedBy::PageCheck,
+            steps: Vec::new(),
+            login_error: None,
+            recoveries: 0,
         },
     )
 }

@@ -53,7 +53,7 @@ case "$part" in
       # archive holding `goodfetch-<product>`, or that file itself; a set
       # without it fails the job, never skips the check.
       version=$(jq -r .version <<<"$job")
-      products=$(jq -r '.steps[] | .older_engine // empty' <<<"$job")
+      products=$(jq -r '[.steps[] | (.older_engine // empty), (if .browser_host_skew then "collie" else empty end)] | unique | .[]' <<<"$job")
       if [[ -n "$products" ]]; then
         listed=$(just artifacts)
         set_folder=$(dirname "$(tail -n 1 <<<"$listed")")
@@ -97,10 +97,14 @@ case "$part" in
       step=$(jq -c --argjson index "$index" '.steps[$index]' <<<"$job")
       checks=$(jq -r '.checks | join("+")' <<<"$step")
       older=$(jq -r '.older_engine // ""' <<<"$step")
+      bh_skew=$(jq -r '.browser_host_skew // ""' <<<"$step")
       environment=()
       if [[ -n "$older" ]]; then
         command=(just older-engine "$older")
         [[ -z "$tag" ]] || command+=(--engine "$kept/older/goodfetch-$older")
+      elif [[ -n "$bh_skew" ]]; then
+        command=(just browser-host-skew "$bh_skew")
+        [[ -z "$tag" ]] || command+=(--older "$kept/older/goodfetch-collie")
       else
         command=(just journeys)
         [[ -z "$tag" ]] || command+=(--tag "$tag")

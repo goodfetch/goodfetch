@@ -190,11 +190,10 @@ fn a_scope_beneath_a_run_that_sets_an_unbuilt_setting_is_refused() {
 /// feature, never accepted and ignored (ADRs 0080 and 0083).
 ///
 /// Covers: story:11-41, setting:timeout.agent,
-/// setting:timeout.ai, setting:timeout.human_pause
+/// setting:timeout.ai
 #[rstest::rstest]
 #[case::agent("agent", "timeout.agent", 600_000, "agent")]
 #[case::ai("ai", "timeout.ai", 120_000, "ai_verbs")]
-#[case::human_pause("human_pause", "timeout.human_pause", 86_400_000, "human_pause")]
 fn each_unbuilt_phase_timeout_shows_its_default_and_is_refused_away_from_it(
     #[case] phase: &str,
     #[case] key: &str,

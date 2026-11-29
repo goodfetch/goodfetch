@@ -33,6 +33,35 @@ class BrowserGeolocation(TypedDict):
     """Longitude in degrees, from -180 to 180."""
 
 
+class BrowserHost(TypedDict):
+    """What `browser.host` holds: the Browser host a Run's Sessions drive their
+    browsers through (ADRs 0022, 0056 and 0096).
+    """
+
+    address: str
+    """The Browser host's address, such as `127.0.0.1:9444`,
+    `ws://127.0.0.1:9444` or `wss://browser-host.example:9444`. Under
+    `mode = "personal"`, the engine listens here for the person's
+    `browser-host --connect` process. A non-loopback address without TLS
+    (`wss://`) is refused, as `daemon run` refuses one (ADRs 0017 and 0022).
+    """
+
+    mode: NotRequired[Literal["hosted", "personal"] | None]
+    """Whether this Browser host is operator-hosted (`hosted`, default) or a
+    person's own outbound host (`personal`, ADR 0056).
+    """
+
+    token: NotRequired[str | None]
+    """Secret reference holding the Browser host's authentication token (such
+    as `env:BROWSER_HOST_TOKEN`), never a bare token value.
+    """
+
+    token_file: NotRequired[str | None]
+    """Path to the file holding the Browser host's authentication token (what
+    `browser-host --token-file` reads).
+    """
+
+
 class BrowserViewport(TypedDict):
     """A page's viewport size in CSS pixels (spec #578, SA-23): both dimensions
     at least 1. Default is 1280×720, Playwright's; `null` clears it for the
@@ -101,6 +130,12 @@ class ConnectionBrowserSettings(TypedDict):
     """Whether the Session's Chromium is Chrome for Testing's `chrome-headless-shell` build, of the same pinned release, in place of the full browser: `false` by default. The shell runs only headless and differs from the full browser in fingerprint and features: a site sees its own identity, `HeadlessChrome` in its user agent and client hints, where the full build shows its window's. It starts where the full browser's headless mode cannot, such as on macOS with no GUI session (`browser_needs_gui_session`). It is downloaded on first use, as the full build is. Refused with `setting_not_applicable` beside `browser.headless: false`, and under the `stealth` Access mode, which launches its own build; a Borrowed browser launches nothing, so it takes no effect there.
 
     `browser.headless_shell`.
+    """
+
+    host: NotRequired[BrowserHost | None]
+    """The Browser host a Run's Sessions drive their browsers through (ADRs 0022 and 0096): `{ address, token_file }` or `{ address, token }`, where `token` is a Secret reference such as `env:BROWSER_HOST_TOKEN`. Left unset (`null`), Sessions launch browsers locally; changing this setting alone moves the same program between a local browser and a Browser host. A non-loopback address without TLS (`wss://`) is refused. Only the program's own code, configuration and Operator policy set it.
+
+    `browser.host`.
     """
 
     is_mobile: NotRequired[bool]
@@ -294,6 +329,132 @@ class ConnectionCleanUpSettings(TypedDict):
     """
 
 
+class CodeSourcesImap(TypedDict):
+    """An IMAP mailbox, reading recent messages over TCP or TLS."""
+
+    host: str
+    """The IMAP server host."""
+
+    mailbox: NotRequired[str]
+    """The mailbox to examine; defaults to `"INBOX"`."""
+
+    password: str
+    """The IMAP password, as a Secret reference."""
+
+    port: NotRequired[int]
+    """The IMAP server port; defaults to 993."""
+
+    tls: NotRequired[bool | None]
+    """Whether to connect over TLS; defaults to `true` except on loopback
+    non-993 ports when unset.
+    """
+
+    type: Literal["imap"]
+
+    username: str
+    """The IMAP username, as a Secret reference."""
+
+
+class CodeSourcesGmail(TypedDict):
+    """Gmail API messages read using OAuth credentials."""
+
+    credentials: str
+    """The Gmail OAuth credentials (bearer token or JSON with
+    `access_token`), as a Secret reference.
+    """
+
+    endpoint: NotRequired[str | None]
+    """Optional Gmail API base URL override; defaults to
+    `https://gmail.googleapis.com`.
+    """
+
+    type: Literal["gmail"]
+
+
+class CodeSourcesMicrosoftGraph(TypedDict):
+    """Microsoft Graph mail API using client-credentials OAuth."""
+
+    authority: NotRequired[str | None]
+    """Optional Entra token authority base URL override; defaults to
+    `https://login.microsoftonline.com`.
+    """
+
+    client_id: str
+    """The application (client) ID, as a Secret reference."""
+
+    client_secret: str
+    """The application client secret, as a Secret reference."""
+
+    endpoint: NotRequired[str | None]
+    """Optional Graph API base URL override; defaults to
+    `https://graph.microsoft.com`.
+    """
+
+    mailbox: str
+    """The mailbox user principal name or ID."""
+
+    tenant: str
+    """The Microsoft Entra tenant ID or domain."""
+
+    type: Literal["microsoft_graph"]
+
+
+class CodeSourcesWebhook(TypedDict):
+    """A local HTTP webhook path receiving posted email or SMS payloads."""
+
+    listen: NotRequired[str | None]
+    """Optional loopback listen address (`host:port`) for the webhook
+    receiver.
+    """
+
+    path: str
+    """The HTTP path (starting with `/`) that accepts posted code payloads."""
+
+    type: Literal["webhook"]
+
+
+class CodeSourcesEndpoint(TypedDict):
+    """A custom HTTP endpoint polled for messages."""
+
+    headers: NotRequired[Mapping[str, str]]
+    """Additional request headers, each value a Secret reference."""
+
+    type: Literal["endpoint"]
+
+    url: str
+    """The HTTP(S) URL to poll."""
+
+
+class CodeSourcesTwilio(TypedDict):
+    """Twilio SMS Messages API."""
+
+    account_sid: str
+    """The Twilio Account SID, as a Secret reference."""
+
+    auth_token: str
+    """The Twilio Auth Token, as a Secret reference."""
+
+    endpoint: NotRequired[str | None]
+    """Optional Twilio API base URL override; defaults to
+    `https://api.twilio.com`.
+    """
+
+    to: str
+    """The destination phone number receiving the SMS."""
+
+    type: Literal["twilio"]
+
+
+CodeSourcesEntry = TypedDict(
+    "CodeSourcesEntry",
+    {
+        "from": NotRequired[str | None],
+        "kind": CodeSourcesImap | CodeSourcesGmail | CodeSourcesMicrosoftGraph | CodeSourcesWebhook | CodeSourcesEndpoint | CodeSourcesTwilio,
+        "pattern": NotRequired[str | None],
+        "window": NotRequired[int],
+    },
+)
+
 class ConnectionConnectionSettings(TypedDict):
     """The `connection` settings of `FoxhoundSettings`."""
 
@@ -323,6 +484,12 @@ class ConnectionConsentSettings(TypedDict):
     """The registrable domains on which a run accepts a consent wall, a Consent prompt with no refusal that covers the content or offers payment instead, rather than raising `blocked` with `consent_required`; `*` only when written. A prompt that offers a refusal is still refused there. A Recipe or a run only narrows it; it is widened only in an Operator policy, user or project configuration, or by a person's answer.
 
     `consent.domains`.
+    """
+
+    gpc: NotRequired[Literal["auto", "on", "off"]]
+    """Whether a browser Session sends Global Privacy Control (`Sec-GPC: 1` and `navigator.globalPrivacyControl`): `auto` (the default) follows the presented browser identity (sent only for browsers that send GPC by default, such as Brave, DuckDuckGo and private Firefox, never for stock Chrome, Edge or Safari); `on` forces it (on a launched Chromium Session, in a browser process of its own with `GlobalPrivacyControlTest` and `Browser.setGlobalPrivacyControl`, warning when the presented browser does not send GPC; on a Borrowed browser, through the `Sec-GPC` header in interception alone, warning that `navigator.globalPrivacyControl` is absent); `off` sends neither.
+
+    `consent.gpc`.
     """
 
     handling: NotRequired[Literal["answer", "detect", "off"]]
@@ -2208,6 +2375,23 @@ class ConnectionSecuritySettings(TypedDict):
     """
 
 
+class SessionHTTPCredentialsItem(TypedDict):
+    """One entry of `session.http_credentials` (ADR 0092)."""
+
+    domains: list[str]
+    """The registrable domains (or `*`) allowed to receive these credentials
+    on an HTTP 401 challenge; required and non-empty.
+    """
+
+    password: str
+    """The HTTP authentication password, as a Secret reference (`env:`,
+    `keychain:`, `op://`, `caller:`), never a raw value.
+    """
+
+    username: str
+    """The HTTP authentication username."""
+
+
 class SessionPageCheckGlob(TypedDict):
     """The document's URL matches a glob, as Playwright reads one."""
 
@@ -2320,6 +2504,38 @@ class ConnectionSessionPoolSettings(TypedDict):
     """
 
 
+class SessionRecoveryRefresh(TypedDict):
+    """The `session.recovery.refresh` setting value: `{ url, method }`."""
+
+    method: Literal["GET", "POST"]
+    """The HTTP method to send (`GET` or `POST`)."""
+
+    url: str
+    """The HTTP(S) URL to request on the Session to refresh its login."""
+
+
+class ConnectionSessionRecoverySettings(TypedDict):
+    """The `session.recovery` settings of `FoxhoundSettings`."""
+
+    agent: NotRequired[bool]
+    """Whether the lost-login recovery ladder may run the built-in Agent login step (`true` by default). Set `false` to skip the Agent step so `logged_out` names why immediately.
+
+    `session.recovery.agent`.
+    """
+
+    human_pause: NotRequired[bool]
+    """Whether Session recovery, a Challenge ladder or a two-factor `code_source` with no arriving code may raise a Human pause to wait for a person (`true` by default). Set `false` for unattended programs so missing codes fail with `secret_unavailable` and unresolved logins or Challenges fail fast without waiting up to `timeout.human_pause`.
+
+    `session.recovery.human_pause`.
+    """
+
+    refresh: NotRequired[SessionRecoveryRefresh | None]
+    """An optional `{ url, method }` (`GET` or `POST`) request the engine sends through `page.request` on the Session as the first step of the lost-login recovery ladder before reloading and re-judging the page. `null` by default.
+
+    `session.recovery.refresh`.
+    """
+
+
 class SessionSourceSavedIdentity(TypedDict):
     """A Saved identity, by its name."""
 
@@ -2393,7 +2609,17 @@ class SessionSourceInstalledBrowser(TypedDict):
     domains: list[str]
     """The registrable domains its data is read for."""
 
+    executable: NotRequired[str | None]
+    """Optional explicit path to that installed browser's executable;
+    when omitted, discovers the browser on standard OS install paths.
+    """
+
     kind: Literal["installed_browser"]
+
+    path: NotRequired[str | None]
+    """Optional non-default user data directory for the installed browser;
+    when omitted, resolves the OS default user data directory.
+    """
 
 
 class SessionSourceRunningBrowser(TypedDict):
@@ -2406,6 +2632,11 @@ class SessionSourceRunningBrowser(TypedDict):
     """The registrable domains its navigation is bound to."""
 
     kind: Literal["running_browser"]
+
+    path: NotRequired[str | None]
+    """Optional user data directory holding `DevToolsActivePort`; when
+    omitted, resolves the OS default user data directory for `browser`.
+    """
 
 
 class SessionSourceCDPURL(TypedDict):
@@ -2429,6 +2660,12 @@ class SessionSourceCDPURL(TypedDict):
 class ConnectionSessionSettings(TypedDict):
     """The `session` settings of `FoxhoundSettings`."""
 
+    http_credentials: NotRequired[list[SessionHTTPCredentialsItem]]
+    """HTTP Basic and Digest authentication credentials for a Session, each `{ username, password, domains }` with `password` a Secret reference and `domains` required: answers a site's 401 challenge only from a listed registrable domain (or `*`), never on a browser other code may read or a host reached through `tls.accept_invalid_certs`. Set only by the program's own code, configuration or an Operator policy — never by a Recipe or a Client acting for a model.
+
+    `session.http_credentials`.
+    """
+
     page_check: NotRequired[SessionPageCheck | None]
     """The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`.
 
@@ -2436,6 +2673,8 @@ class ConnectionSessionSettings(TypedDict):
     """
 
     pool: NotRequired[ConnectionSessionPoolSettings]
+
+    recovery: NotRequired[ConnectionSessionRecoverySettings]
 
     source: NotRequired[SessionSourceSavedIdentity | SessionSourceStateFile | SessionSourceCookieHeader | SessionSourceProfileDirectory | SessionSourceInstalledBrowser | SessionSourceRunningBrowser | SessionSourceCDPURL | None]
     """Where a Session's login comes from: exactly one kind of ADR 0056's tagged union, or none for a fresh Session. Set at a Run or a connection, it is the default of the Sessions opened beneath; opening a Session takes its own as the call's `source`, and in that Session's own `settings` it is refused with `setting_not_applicable`. A Recipe never sets or locks it; it may only expose it to its users.
@@ -2772,8 +3011,8 @@ class ConnectionTimeoutSettings(TypedDict):
     `timeout.hook`.
     """
 
-    human_pause: NotRequired[timedelta]
-    """How long a Human pause may wait for a person before it fails with `deadline_exceeded`: 24 h; in a scheduled run, ADR 0036's pause timeout governs too, and the first to expire acts.
+    human_pause: NotRequired[timedelta | None]
+    """How long a Human pause may wait for a person before it fails with `deadline_exceeded`: 24 h, `null` for no limit; in a scheduled run, ADR 0036's pause timeout governs too, and the first to expire acts.
 
     `timeout.human_pause`.
     """
@@ -2862,6 +3101,12 @@ class ConnectionWallSettings(TypedDict):
     `wall.domains`.
     """
 
+    on_wall: NotRequired[Literal["report", "ask"]]
+    """What a Wall on a domain outside `wall.domains` does: `report` (the default) leaves the page as served; `ask` raises a Human pause for a person's answer (never on a domain in `wall.denied_domains`, where it acts as `report`).
+
+    `wall.on_wall`.
+    """
+
     refetch_domains: NotRequired[list[str]]
     """The domains on which reading past a Wall may fetch a page again. A Recipe or a run only narrows it; it is widened only in configuration, never by an answer.
 
@@ -2887,6 +3132,12 @@ class FoxhoundSettings(TypedDict):
     checkpoint: NotRequired[ConnectionCheckpointSettings]
 
     clean_up: NotRequired[ConnectionCleanUpSettings]
+
+    code_sources: NotRequired[Mapping[str, CodeSourcesEntry]]
+    """Email or SMS two-factor code sources, as `code_sources.<name>`: `{ kind, from?, pattern?, window? }`, where `kind` is one of `imap`, `gmail`, `microsoft_graph`, `webhook`, `endpoint` or `twilio` with every credential a Secret reference, and `window` defaults to 5 minutes (`300000` ms) from the login attempt. Bound to a placeholder via `secrets.placeholders.<name> = { code_source, domains }`. Each matching code is used once; when none arrives, a Human pause is raised unless `session.recovery.human_pause` is `false`, in which case the call fails with `secret_unavailable`. Only configuration, Operator policy and the program's own run layer set `code_sources`: a Recipe or a Client acting for a model receives `setting_locked`.
+
+    `code_sources`.
+    """
 
     connection: NotRequired[ConnectionConnectionSettings]
 
@@ -3048,6 +3299,12 @@ class RunBrowserSettings(TypedDict):
     """Whether the Session's Chromium is Chrome for Testing's `chrome-headless-shell` build, of the same pinned release, in place of the full browser: `false` by default. The shell runs only headless and differs from the full browser in fingerprint and features: a site sees its own identity, `HeadlessChrome` in its user agent and client hints, where the full build shows its window's. It starts where the full browser's headless mode cannot, such as on macOS with no GUI session (`browser_needs_gui_session`). It is downloaded on first use, as the full build is. Refused with `setting_not_applicable` beside `browser.headless: false`, and under the `stealth` Access mode, which launches its own build; a Borrowed browser launches nothing, so it takes no effect there.
 
     `browser.headless_shell`.
+    """
+
+    host: NotRequired[BrowserHost | None]
+    """The Browser host a Run's Sessions drive their browsers through (ADRs 0022 and 0096): `{ address, token_file }` or `{ address, token }`, where `token` is a Secret reference such as `env:BROWSER_HOST_TOKEN`. Left unset (`null`), Sessions launch browsers locally; changing this setting alone moves the same program between a local browser and a Browser host. A non-loopback address without TLS (`wss://`) is refused. Only the program's own code, configuration and Operator policy set it.
+
+    `browser.host`.
     """
 
     is_mobile: NotRequired[bool]
@@ -3248,6 +3505,12 @@ class RunConsentSettings(TypedDict):
     """The registrable domains on which a run accepts a consent wall, a Consent prompt with no refusal that covers the content or offers payment instead, rather than raising `blocked` with `consent_required`; `*` only when written. A prompt that offers a refusal is still refused there. A Recipe or a run only narrows it; it is widened only in an Operator policy, user or project configuration, or by a person's answer.
 
     `consent.domains`.
+    """
+
+    gpc: NotRequired[Literal["auto", "on", "off"]]
+    """Whether a browser Session sends Global Privacy Control (`Sec-GPC: 1` and `navigator.globalPrivacyControl`): `auto` (the default) follows the presented browser identity (sent only for browsers that send GPC by default, such as Brave, DuckDuckGo and private Firefox, never for stock Chrome, Edge or Safari); `on` forces it (on a launched Chromium Session, in a browser process of its own with `GlobalPrivacyControlTest` and `Browser.setGlobalPrivacyControl`, warning when the presented browser does not send GPC; on a Borrowed browser, through the `Sec-GPC` header in interception alone, warning that `navigator.globalPrivacyControl` is absent); `off` sends neither.
+
+    `consent.gpc`.
     """
 
     handling: NotRequired[Literal["answer", "detect", "off"]]
@@ -4699,8 +4962,36 @@ class RunSessionPoolSettings(TypedDict):
     """
 
 
+class RunSessionRecoverySettings(TypedDict):
+    """The `session.recovery` settings of `CrawlSettings`."""
+
+    agent: NotRequired[bool]
+    """Whether the lost-login recovery ladder may run the built-in Agent login step (`true` by default). Set `false` to skip the Agent step so `logged_out` names why immediately.
+
+    `session.recovery.agent`.
+    """
+
+    human_pause: NotRequired[bool]
+    """Whether Session recovery, a Challenge ladder or a two-factor `code_source` with no arriving code may raise a Human pause to wait for a person (`true` by default). Set `false` for unattended programs so missing codes fail with `secret_unavailable` and unresolved logins or Challenges fail fast without waiting up to `timeout.human_pause`.
+
+    `session.recovery.human_pause`.
+    """
+
+    refresh: NotRequired[SessionRecoveryRefresh | None]
+    """An optional `{ url, method }` (`GET` or `POST`) request the engine sends through `page.request` on the Session as the first step of the lost-login recovery ladder before reloading and re-judging the page. `null` by default.
+
+    `session.recovery.refresh`.
+    """
+
+
 class RunSessionSettings(TypedDict):
     """The `session` settings of `CrawlSettings`."""
+
+    http_credentials: NotRequired[list[SessionHTTPCredentialsItem]]
+    """HTTP Basic and Digest authentication credentials for a Session, each `{ username, password, domains }` with `password` a Secret reference and `domains` required: answers a site's 401 challenge only from a listed registrable domain (or `*`), never on a browser other code may read or a host reached through `tls.accept_invalid_certs`. Set only by the program's own code, configuration or an Operator policy — never by a Recipe or a Client acting for a model.
+
+    `session.http_credentials`.
+    """
 
     page_check: NotRequired[SessionPageCheck | None]
     """The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`.
@@ -4709,6 +5000,8 @@ class RunSessionSettings(TypedDict):
     """
 
     pool: NotRequired[RunSessionPoolSettings]
+
+    recovery: NotRequired[RunSessionRecoverySettings]
 
     source: NotRequired[SessionSourceSavedIdentity | SessionSourceStateFile | SessionSourceCookieHeader | SessionSourceProfileDirectory | SessionSourceInstalledBrowser | SessionSourceRunningBrowser | SessionSourceCDPURL | None]
     """Where a Session's login comes from: exactly one kind of ADR 0056's tagged union, or none for a fresh Session. Set at a Run or a connection, it is the default of the Sessions opened beneath; opening a Session takes its own as the call's `source`, and in that Session's own `settings` it is refused with `setting_not_applicable`. A Recipe never sets or locks it; it may only expose it to its users.
@@ -4900,8 +5193,8 @@ class RunTimeoutSettings(TypedDict):
     `timeout.hook`.
     """
 
-    human_pause: NotRequired[timedelta]
-    """How long a Human pause may wait for a person before it fails with `deadline_exceeded`: 24 h; in a scheduled run, ADR 0036's pause timeout governs too, and the first to expire acts.
+    human_pause: NotRequired[timedelta | None]
+    """How long a Human pause may wait for a person before it fails with `deadline_exceeded`: 24 h, `null` for no limit; in a scheduled run, ADR 0036's pause timeout governs too, and the first to expire acts.
 
     `timeout.human_pause`.
     """
@@ -4974,6 +5267,12 @@ class RunWallSettings(TypedDict):
     `wall.domains`.
     """
 
+    on_wall: NotRequired[Literal["report", "ask"]]
+    """What a Wall on a domain outside `wall.domains` does: `report` (the default) leaves the page as served; `ask` raises a Human pause for a person's answer (never on a domain in `wall.denied_domains`, where it acts as `report`).
+
+    `wall.on_wall`.
+    """
+
     refetch_domains: NotRequired[list[str]]
     """The domains on which reading past a Wall may fetch a page again. A Recipe or a run only narrows it; it is widened only in configuration, never by an answer.
 
@@ -4999,6 +5298,12 @@ class CrawlSettings(TypedDict):
     checkpoint: NotRequired[RunCheckpointSettings]
 
     clean_up: NotRequired[RunCleanUpSettings]
+
+    code_sources: NotRequired[Mapping[str, CodeSourcesEntry]]
+    """Email or SMS two-factor code sources, as `code_sources.<name>`: `{ kind, from?, pattern?, window? }`, where `kind` is one of `imap`, `gmail`, `microsoft_graph`, `webhook`, `endpoint` or `twilio` with every credential a Secret reference, and `window` defaults to 5 minutes (`300000` ms) from the login attempt. Bound to a placeholder via `secrets.placeholders.<name> = { code_source, domains }`. Each matching code is used once; when none arrives, a Human pause is raised unless `session.recovery.human_pause` is `false`, in which case the call fails with `secret_unavailable`. Only configuration, Operator policy and the program's own run layer set `code_sources`: a Recipe or a Client acting for a model receives `setting_locked`.
+
+    `code_sources`.
+    """
 
     consent: NotRequired[RunConsentSettings]
 

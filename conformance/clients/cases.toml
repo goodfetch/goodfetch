@@ -26,7 +26,7 @@
 
 [suite]
 name = "clients"
-version = "75"
+version = "76"
 
 [[capability]]
 name = "lifecycle"
@@ -275,6 +275,32 @@ modes = { sdk-rust = ["daemon"] }
 [[capability.case]]
 id = "a-page-reaches-its-session"
 covers = ["story:11-92"]
+surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
+modes = { sdk-rust = ["daemon"] }
+
+# Saving and managing Saved identities (ADRs 0056, 0092 and 0078; issue 1311):
+# `collie.identities` (Rust `collie.identities()`) is reached without I/O and
+# exposes `list`, `import` (Python `import_`), `delete` and `export` (to an
+# `age`-encrypted bundle, never clear-text `storageState`); `session.saveIdentity`
+# saves a Session's login, refuses a Session whose cookies live outside run
+# state with `session_not_savable` naming the import, and a Client acting for a
+# model waits in a Human pause when it saves, imports, deletes or exports (and
+# surfaces `human_pause_declined` when declined). No Secret canary appears in
+# the saved identity, a `repr`, an error or a log. Played by the Scripted
+# engine: attached and daemon in TypeScript and Python (asyncio, Trio and the
+# sync API), and as the Daemon Rust's client crate reaches.
+[[capability.case]]
+id = "identities-save-manage-and-pause"
+covers = [
+  "story:11-93",
+  "operation:session.save_identity",
+  "operation:identity.list",
+  "operation:identity.import",
+  "operation:identity.delete",
+  "operation:identity.export",
+  "error:session_not_savable",
+  "error:human_pause_declined",
+]
 surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
 modes = { sdk-rust = ["daemon"] }
 

@@ -1,6 +1,28 @@
 # @goodfetch/collie-client
 
-The TypeScript Collie client package, which both Products' SDKs share (ADR 0095). It has no executable.
+Goodfetch Collie is the Product that drives one browser page at a time: the CDP driver and its guard, the page API, AI actions, and Extraction from the page it is on. This is the TypeScript Collie client package, which both Products' SDKs share (ADR 0095). It has no executable.
+
+A program installs a Product's package (`@goodfetch/collie` or `@goodfetch/foxhound`). Only a library serving both Products installs `@goodfetch/collie-client` directly.
+
+```sh
+npm install @goodfetch/collie-client
+```
+
+```ts
+import type { Connection } from "@goodfetch/collie-client";
+import { Collie } from "@goodfetch/collie";
+
+async function finishRun(connection: Connection) {
+  const run = await connection.start();
+  return run.finish();
+}
+
+const collie = await Collie.connect();
+await finishRun(collie);
+await collie.close();
+```
+
+Read [Goodfetch Collie's docs](https://goodfetch.dev/docs/collie/), or [choose between Goodfetch Collie and Goodfetch Foxhound](https://goodfetch.dev/docs/).
 
 - `.`: what a program holds: `Run`, `Session`, `Page` and `Locator`, whose members `xtask codegen` writes from the catalog, each in the form its kind gives it (ADR 0099), the `Connection` interface `Collie` and `Foxhound` implement, `EngineInfo`, `ConnectOptions` and `ConnectOverOptions`, the error classes (`GoodfetchError`, the seven group classes and one per Collie Error code, each with `code`, `group`, `retryable`, `fix` and `details`) and the Run's types.
 - `./runtime`: what each Product's package builds its Connection on, never for programs: `openEngine` and `openOver` (a Product's `connect()` and `connectOver`) and `locateEngine`, each given what tells the Product's package from the other's (the Product `hello` names, its executable, its one engine-path variable and its platform packages), the `ClientConnection` type they answer, `holdInRealm`, `COLLIE_ENGINE_PATH_VARIABLE`, `COLLIE_EXECUTABLE` and `PRODUCT_VERSION`. Behind them, inside the package: the engine choice (`engine-choice.ts`: `auto`, `attached`, `daemon` or a remote Daemon's `{ url, token }`, the Daemon's runtime file and the bytes to it), whether the Client's executable would be its major's pick, which a refusal's `fix` follows (`installed-executables.ts`, reading the list of installed executables in Goodfetch home), `AttachedEngine` (the engine's process, its stderr piped and kept) and `ClientConnection`'s work (`hello`, request correlation, `$/cancel` on an aborted call, `closed`, `engine_exited`, also for a write the engine's side rejected, `engine_output_invalid` for a line that is not JSON-RPC, `connection_overloaded` past its bounds on calls waiting and bytes waiting to be written).

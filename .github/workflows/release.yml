@@ -453,16 +453,30 @@ jobs:
             --out target/release-size-files.toml
           cargo run --quiet --locked --bin xtask -- size ceilings \
             --files target/release-size-files.toml > target/release-size-table.md
-      - name: Scan release size table for secrets
+          cargo run --quiet --locked --bin xtask -- release size-manifest \
+            --packaged target/release-attested \
+            --include-browser \
+            --out target/docs-size-files.toml
+          cargo run --quiet --locked --bin xtask -- size ceilings \
+            --files target/docs-size-files.toml \
+            --save target/release-sizes.json > /dev/null
+      - name: Scan release size table and report for secrets
         id: leaks
         if: always()
-        run: ci/leaks.sh target/release-size-table.md
+        run: ci/leaks.sh target/release-size-table.md target/release-sizes.json
       - name: Upload release size table for release notes
         if: always() && steps.leaks.outcome == 'success'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-size-table
           path: target/release-size-table.md
+          if-no-files-found: error
+      - name: Upload release sizes report for docs site (ADR 0097)
+        if: always() && steps.leaks.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-sizes
+          path: target/release-sizes.json
           if-no-files-found: error
 
   draft-github-release:

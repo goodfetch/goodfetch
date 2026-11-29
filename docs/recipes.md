@@ -32,7 +32,7 @@ maximum = 60000
 
 - `version`: the version of the manifest format, `0.1`. An engine refuses a manifest newer than it reads with `format_version_unsupported`, which names the version to upgrade to.
 - `name`: lowercase ASCII letters, digits, `-` and `_`, opening with a letter, at most 64 characters.
-- `product`: the Product the Recipe needs, `collie` or `foxhound`. Collie's engine refuses a Recipe that needs Foxhound.
+- `product`: the Product the Recipe needs, `collie` or `foxhound`. Goodfetch Collie's engine refuses a Recipe that needs Foxhound.
 - `entry`: exactly one of the three kinds below, each the path of a file of the package from its root, with `/` between its parts.
 - `runtime`: the language and version a program runs on. A step list and a crawl declaration name none.
 - `settings`: the settings the Recipe sets, nested by key, each locked for its users.

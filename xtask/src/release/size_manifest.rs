@@ -38,6 +38,10 @@ pub(crate) struct Arguments {
     /// Cargo profile name recorded in the manifest (`release` for ceilings).
     #[arg(long, default_value = "release")]
     profile: String,
+    /// Include Goodfetch Chromium archives (`browser-archive`, no ceiling) for
+    /// docs-site install page download-size tables (ADR 0097).
+    #[arg(long)]
+    include_browser: bool,
 }
 
 pub(super) fn run(root: &Path, arguments: &Arguments) -> Result<ExitCode> {
@@ -53,6 +57,9 @@ pub(super) fn run(root: &Path, arguments: &Arguments) -> Result<ExitCode> {
     }
 
     append_release_archives(root, &packaged.join("assets"), &mut manifest);
+    if arguments.include_browser {
+        append_browser_archives(root, &packaged.join("assets"), &mut manifest)?;
+    }
     append_wheels(root, &packaged.join("wheels"), &mut manifest)?;
     append_npm_tarballs(root, &packaged.join("npm"), &mut manifest)?;
     append_crate_tarballs(root, &packaged.join("crates"), &mut manifest)?;
@@ -143,6 +150,32 @@ fn append_release_archives(root: &Path, assets_dir: &Path, out: &mut String) {
             }
         }
     }
+}
+
+fn append_browser_archives(root: &Path, assets_dir: &Path, out: &mut String) -> Result<()> {
+    for path in sorted_files(assets_dir)? {
+        let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        let Some(target) = name
+            .strip_prefix("goodfetch-chromium-")
+            .and_then(|rest| rest.strip_suffix(".tar.xz"))
+        else {
+            continue;
+        };
+        if target.ends_with("-debug") {
+            continue;
+        }
+        push_entry(
+            out,
+            Product::Collie,
+            "browser-archive",
+            Some(target),
+            name,
+            &display_path(root, &path),
+        );
+    }
+    Ok(())
 }
 
 fn sorted_files(dir: &Path) -> Result<Vec<PathBuf>> {

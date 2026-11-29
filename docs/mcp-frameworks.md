@@ -6,7 +6,7 @@ products: [collie]
 
 # Frameworks reached through MCP
 
-Frameworks that do not ship a dedicated Collie adapter connect directly to Collie's MCP server over stdio using their own MCP client (ADRs 0011 and 0070).
+Frameworks that do not ship a dedicated Goodfetch Collie adapter connect directly to Collie's MCP server over stdio using their own MCP client (ADRs 0011 and 0070).
 
 ## Install Collie
 

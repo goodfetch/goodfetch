@@ -47,6 +47,9 @@ pub(crate) enum Kind {
     Crate,
     /// An OCI image tag, measured as the compressed sizes its manifest lists.
     OciImage,
+    /// A Goodfetch Chromium release bundle archive (ADR 0074, ADR 0097); no
+    /// ceiling here, reported beside the Product's executable on install pages.
+    BrowserArchive,
 }
 
 /// What a file is held to in one mode.
@@ -70,7 +73,7 @@ pub(crate) fn increase(kind: Kind) -> Limit {
         }
         Kind::OciImage => Limit::Increase(OCI_IMAGE_INCREASE),
         Kind::Crate => Limit::Ceiling(CRATE_CEILING),
-        Kind::Executable => Limit::None,
+        Kind::Executable | Kind::BrowserArchive => Limit::None,
     }
 }
 
@@ -86,7 +89,7 @@ pub(crate) fn ceiling(product: Product, kind: Kind) -> Limit {
         (Kind::Executable, Product::Collie) => Limit::Ceiling(COLLIE_EXECUTABLE_CEILING),
         (Kind::Executable, Product::Foxhound) => Limit::Ceiling(FOXHOUND_EXECUTABLE_CEILING),
         (Kind::Crate, _) => Limit::Ceiling(CRATE_CEILING),
-        (Kind::OciImage, _) => Limit::None,
+        (Kind::OciImage | Kind::BrowserArchive, _) => Limit::None,
     }
 }
 

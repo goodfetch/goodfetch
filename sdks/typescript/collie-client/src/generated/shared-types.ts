@@ -174,6 +174,16 @@ export type NotificationEvent = "approval_requested" | "effect_reconciled" | "ef
 export type RunWarningCode = "baseline_unavailable" | "block_resources_visible" | "browser_build_firefox" | "browser_build_outdated" | "browser_build_plugin" | "browser_build_third_party" | "clean_up_rules_fallback" | "clean_up_rules_stale" | "cpu_throttled" | "device_bound_session_excluded" | "device_bound_session_probe_unavailable" | "engine_panicked" | "file_write_failed" | "filter_vendor_flagged" | "fingerprint_basic" | "fingerprint_basic_fallback" | "fingerprint_js_injection" | "fingerprint_none" | "gpc_forced" | "human_input_fallback" | "imported_identity_family_differs" | "no_trace" | "path_not_writable" | "personal_data_notice" | "plugin_figures" | "plugin_quantity_above_maximum" | "politeness_store_degraded" | "proxy_exit_may_change" | "stealth_runtime_allowed" | "storage_low" | (string & {});
 
 /**
+ * A `sampled_folder`, a type both Products share (ADR 0095): Collie's values below; a value this package does not know is kept as received (ADR 0079).
+ *
+ * - `home`: The Goodfetch home: the Usage ledger and the Politeness file.
+ * - `run_state`: The run folders: the run files and their Checkpoints.
+ * - `temp`: The engine's temporary folder.
+ * - `trace`: A Run trace's folder.
+ */
+export type SampledFolder = "home" | "run_state" | "temp" | "trace" | (string & {});
+
+/**
  * A `usage_kind`, a type both Products share (ADR 0095): Collie's values below; a value this package does not know is kept as received (ADR 0079).
  *
  * - `browser_time`: The time a run held a browser, in milliseconds (ADR 0101).

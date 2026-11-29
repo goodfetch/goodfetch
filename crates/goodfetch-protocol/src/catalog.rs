@@ -860,6 +860,9 @@ pub enum SharedType {
     /// `mcp.profile`; a Collie profile offers the same tools in both
     /// Products' servers (ADR 0095).
     McpProfile,
+    /// What a folder the Resource governor samples holds, the `holds` label of
+    /// the storage metrics (ADR 0122).
+    SampledFolder,
 }
 
 impl SharedType {
@@ -875,6 +878,7 @@ impl SharedType {
             Self::CompletenessReasonCode => "completeness_reason_code",
             Self::NeedsYouKind => "needs_you_kind",
             Self::McpProfile => "mcp_profile",
+            Self::SampledFolder => "sampled_folder",
         }
     }
 }

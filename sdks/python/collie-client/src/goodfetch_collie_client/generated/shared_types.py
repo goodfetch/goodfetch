@@ -196,6 +196,18 @@ received (ADR 0079).
 - `storage_low`: The Run met the `low` storage level: the folder, its free space and what was shed.
 """
 
+SampledFolder: TypeAlias = Literal["home", "run_state", "temp", "trace"] | str
+"""A `sampled_folder`, a type both Products share (ADR 0095).
+
+Collie's values below; a value this package does not know is kept as
+received (ADR 0079).
+
+- `home`: The Goodfetch home: the Usage ledger and the Politeness file.
+- `run_state`: The run folders: the run files and their Checkpoints.
+- `temp`: The engine's temporary folder.
+- `trace`: A Run trace's folder.
+"""
+
 UsageKind: TypeAlias = Literal["browser_time", "cache_hits", "model_calls", "model_tokens", "page_crashes", "paid_solves", "plugin_calls", "plugin_stream_bytes", "plugin_stream_time", "plugin_time", "plugin_units", "proxy_bytes", "requests", "sample_echoes"] | str
 """A `usage_kind`, a type both Products share (ADR 0095).
 

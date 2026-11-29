@@ -211,6 +211,24 @@ fn render_propagates_names_part_product_onto_fenced_blocks() {
     );
 }
 
+#[test]
+fn render_expands_product_brand_name_marker() {
+    let workspace = Workspace::from_fixture("docs-site");
+    workspace.append("docs/runs.md", "\nWelcome to {{product}}.\n");
+
+    let outcome = workspace.xtask(&["docs-site", "render"]);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert!(
+        rendered(&workspace, "docs/collie/runs.md").contains("Welcome to Goodfetch Collie."),
+        "Collie rendering should expand {{{{product}}}} to Goodfetch Collie"
+    );
+    assert!(
+        rendered(&workspace, "docs/foxhound/runs.md").contains("Welcome to Goodfetch Foxhound."),
+        "Foxhound rendering should expand {{{{product}}}} to Goodfetch Foxhound"
+    );
+}
+
 /// Every file under `folder`, relative to it, with `/` between its parts.
 fn walk(folder: &std::path::Path) -> Vec<String> {
     let mut files = Vec::new();

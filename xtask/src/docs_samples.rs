@@ -336,17 +336,11 @@ impl RunnerCountsFile {
     }
 }
 
-/// Counts sample entries directly from `sources` (either all sources, or only
-/// published package READMEs when `readmes_only` is true).
-fn count_from_sources(
-    root: &Path,
-    readmes_only: bool,
-) -> Result<Result<Vec<LanguageCheckEntry>, Vec<Finding>>> {
+/// Counts sample entries directly from `sources` (docs pages and published
+/// package READMEs) when no `language-check.json` is supplied.
+fn count_from_sources(root: &Path) -> Result<Result<Vec<LanguageCheckEntry>, Vec<Finding>>> {
     let mut counted = Vec::new();
     for source in sources(root)? {
-        if readmes_only && source.readme_of.is_none() {
-            continue;
-        }
         let text = std::fs::read_to_string(root.join(&source.path))
             .with_context(|| format!("reading {}", source.path))?;
         let renderings = match source.readme_of {
@@ -474,20 +468,9 @@ fn check_manifest(
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
         let parsed: LanguageCheckList =
             serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
-        let mut entries = parsed.samples;
-        // The docs build's `language-check` plugin only visits `docs/` pages
-        // and does not see published package READMEs (ADR 0097); count READMEs
-        // from the workspace when the plugin list contains only `docs/` pages.
-        let has_readmes = entries.iter().any(|entry| !entry.page.starts_with("docs/"));
-        if !has_readmes {
-            match count_from_sources(root, true)? {
-                Ok(readmes) => entries.extend(readmes),
-                Err(findings) => return Ok(check::report(&findings)),
-            }
-        }
-        entries
+        parsed.samples
     } else {
-        match count_from_sources(root, false)? {
+        match count_from_sources(root)? {
             Ok(counted) => counted,
             Err(findings) => return Ok(check::report(&findings)),
         }

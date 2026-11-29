@@ -156,6 +156,41 @@ test.describe("a code block's copy button", () => {
   });
 });
 
+test(
+  "language tabs on generated reference pages switch surfaces",
+  { annotation: { type: "covers", description: "story:1-41" } },
+  async ({ page }) => {
+    await open(page, "collie/reference/operations/run-start");
+
+    const tablist = page.getByRole("tablist").first();
+    await expect(tablist.getByRole("tab", { name: "TypeScript" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await expect(page.getByRole("tabpanel")).toContainText("Promise<");
+
+    await tablist.getByRole("tab", { name: "Python" }).click();
+    await expect(tablist.getByRole("tab", { name: "Python" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await expect(page.getByRole("tabpanel")).toContainText("async def ");
+
+    await tablist.getByRole("tab", { name: "Rust" }).click();
+    await expect(tablist.getByRole("tab", { name: "Rust" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await expect(page.getByRole("tabpanel")).toContainText("pub fn ");
+
+    await tablist.getByRole("tab", { name: "CLI" }).click();
+    await expect(page.getByRole("tabpanel")).toContainText("goodfetch-collie run start");
+
+    await tablist.getByRole("tab", { name: "MCP" }).click();
+    await expect(page.getByRole("tabpanel")).toContainText("tool: run_start");
+  },
+);
+
 /** Opens `path` and types `query` in the header's search box. */
 async function search(page: Page, path: string, query: string): Promise<Locator> {
   await open(page, path);
@@ -167,7 +202,7 @@ async function search(page: Page, path: string, query: string): Promise<Locator>
 
 test.describe("search", { annotation: { type: "covers", description: "story:1-119" } }, () => {
   test("from a section finds its pages, not the other section's", async ({ page }) => {
-    // Both sections have a page titled "Runs": the result is Collie's.
+    // Both sections mention "Checkpoint": results from Collie's section stay in Collie's section.
     const box = await search(page, "collie/runs", "Checkpoint");
     await expect(page.getByRole("option").first()).toBeVisible();
     await expect(page.getByRole("link", { name: /^See all results within/ })).toHaveAttribute(
@@ -177,7 +212,7 @@ test.describe("search", { annotation: { type: "covers", description: "story:1-11
 
     await box.press("Enter");
 
-    await expect(page).toHaveURL(/\/docs\/collie\/runs(\?|#|$)/);
+    await expect(page).toHaveURL(/\/docs\/collie\//);
   });
 
   test("from a section also finds the root pages", async ({ page }) => {

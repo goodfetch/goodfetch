@@ -37,20 +37,41 @@ fn docs_site_render_generates_scoped_reference_pages_for_each_product() {
         assert!(index.contains(pkg), "{product}: {index}");
     }
 
-    // Collie operation (`run.start`) appears in both Collie and Foxhound references.
+    // Collie operation (`run.start`) appears in both Collie and Foxhound references
+    // as `.mdx` with `<Tabs>` / `<TabItem>` and real schema-derived signatures.
     let collie_op =
-        fs::read_to_string(docs.join("collie/reference/operations/run-start.md")).unwrap();
+        fs::read_to_string(docs.join("collie/reference/operations/run-start.mdx")).unwrap();
     let foxhound_op =
-        fs::read_to_string(docs.join("foxhound/reference/operations/run-start.md")).unwrap();
+        fs::read_to_string(docs.join("foxhound/reference/operations/run-start.mdx")).unwrap();
     assert!(collie_op.contains("Goodfetch Collie"));
     assert!(collie_op.contains("Added in:"));
-    assert!(collie_op.contains("### TypeScript"));
-    assert!(collie_op.contains("### Python"));
-    assert!(collie_op.contains("### Rust"));
+    assert!(collie_op.contains("import Tabs from \"@theme/Tabs\";"));
+    assert!(collie_op.contains("import TabItem from \"@theme/TabItem\";"));
+    assert!(collie_op.contains("<Tabs groupId=\"surface\">"));
+    assert!(collie_op.contains("label=\"TypeScript\""));
+    assert!(collie_op.contains("label=\"Python\""));
+    assert!(collie_op.contains("label=\"Rust\""));
+    assert!(collie_op.contains("label=\"CLI\""));
+    assert!(collie_op.contains("label=\"MCP\""));
+    assert!(
+        !collie_op.contains("(params)\n") && !collie_op.contains("(...)\n"),
+        "operation page must show real catalog signatures, not placeholders:\n{collie_op}"
+    );
+    assert!(collie_op.contains("Promise<"), "{collie_op}");
+    assert!(collie_op.contains("async def "), "{collie_op}");
+    assert!(collie_op.contains("pub fn "), "{collie_op}");
     assert!(collie_op.contains("goodfetch-collie run start"));
     assert!(foxhound_op.contains("goodfetch-foxhound run start"));
 
-    // Foxhound-only setting (`crawl.max_requests`) appears ONLY in Foxhound's reference.
+    // An `SdkOnly` operation (`page.lend`) omits CLI and MCP tabs.
+    let page_lend =
+        fs::read_to_string(docs.join("collie/reference/operations/page-lend.mdx")).unwrap();
+    assert!(page_lend.contains("label=\"TypeScript\""));
+    assert!(!page_lend.contains("label=\"CLI\""));
+    assert!(!page_lend.contains("label=\"MCP\""));
+
+    // Foxhound-only setting (`crawl.max_requests`) appears ONLY in Foxhound's reference,
+    // with its type and authority from the settings schema.
     assert!(
         !docs
             .join("collie/reference/settings/crawl-max-requests.md")
@@ -61,6 +82,8 @@ fn docs_site_render_generates_scoped_reference_pages_for_each_product() {
         fs::read_to_string(docs.join("foxhound/reference/settings/crawl-max-requests.md")).unwrap();
     assert!(fox_setting.contains("Goodfetch Foxhound"));
     assert!(fox_setting.contains("Added in:"));
+    assert!(fox_setting.contains("**Type:**"));
+    assert!(fox_setting.contains("**Authority:**"));
 
     // Metrics appear under `reference/metrics/`.
     let collie_metrics: Vec<_> = fs::read_dir(docs.join("collie/reference/metrics"))

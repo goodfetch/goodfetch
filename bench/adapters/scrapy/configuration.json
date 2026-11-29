@@ -1,0 +1,21 @@
+{
+  "tool": "Scrapy",
+  "version": "2.19.0",
+  "language": "python",
+  "packages": {
+    "scrapy": "2.19.0",
+    "scrapy-playwright": "0.0.48",
+    "playwright": "1.64.1"
+  },
+  "compare_side": "xtask/compare-scrapy",
+  "configuration": {
+    "http_crawl": "CrawlerProcess with ROBOTSTXT_OBEY=False and configured CONCURRENT_REQUESTS",
+    "rendered_crawl": "CrawlerProcess with scrapy-playwright",
+    "extraction": "CSS selector extraction via Scrapy Response.css"
+  },
+  "defaults": {
+    "filter_list_blocking": false,
+    "consent_prompt_handling": false
+  },
+  "notes": "Wraps xtask/compare-scrapy's pinned Scrapy 2.19.0 environment so Scrapy is pinned once (#2252 Q1)."
+}

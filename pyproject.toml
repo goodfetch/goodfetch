@@ -22,6 +22,10 @@ dev = [
   # `v2a` vectors with (ADR 0017); the standard library has none.
   "cryptography>=50.0.2",
   "datamodel-code-generator==0.86.0",
+  "goodfetch-bench-crawlee-py",
+  "goodfetch-bench-py-common",
+  "goodfetch-bench-scrapling",
+  "goodfetch-bench-scrapy",
   "goodfetch-collie",
   "goodfetch-collie-client",
   "goodfetch-foxhound",
@@ -69,6 +73,10 @@ default-groups = ["dev", "langchain"]
 [tool.uv.workspace]
 members = [
   "adapters/collie/langchain",
+  "bench/adapters/crawlee-py",
+  "bench/adapters/py-common",
+  "bench/adapters/scrapling",
+  "bench/adapters/scrapy",
   "conformance/mcp/python",
   "sdks/python/collie",
   "sdks/python/collie-client",
@@ -81,6 +89,10 @@ members = [
 
 [tool.uv.sources]
 connection-library = { workspace = true }
+goodfetch-bench-crawlee-py = { workspace = true }
+goodfetch-bench-py-common = { workspace = true }
+goodfetch-bench-scrapling = { workspace = true }
+goodfetch-bench-scrapy = { workspace = true }
 goodfetch-collie = { workspace = true }
 goodfetch-collie-client = { workspace = true }
 goodfetch-collie-langchain = { workspace = true }

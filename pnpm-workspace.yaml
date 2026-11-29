@@ -6,6 +6,8 @@ packages:
   - adapters/*/*/tests/lowest-version
   - integrations/*/*
   - bench
+  - bench/adapters/crawlee-js
+  - bench/adapters/firecrawl
   - website
   - conformance/*
   - test-support/typescript

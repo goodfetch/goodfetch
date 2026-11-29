@@ -1721,7 +1721,7 @@ fn a_gate_waits_for_no_run_that_died(#[case] held: HeldBy) {
 }
 
 /// [`pull_request_behind_main`] where the pull request branch also adds a
-/// commit writing `pr_content` to `pr_file` before `main` advances with
+/// commit writing `"on pr\n"` to `pr_file` before `main` advances with
 /// `main_file`.
 fn pull_request_behind_main_with_files(
     pr_file: Option<&str>,
@@ -1828,17 +1828,7 @@ fn a_clean_merge_without_codegen_inputs_skips_codegen() {
     );
 }
 
-/// When either side of a clean merge with the base's tip touched an input of
-/// `xtask codegen` — whether the pull request or `main` — the gate runs
-/// `just codegen` on the merge before pushing and gating it (ADR 0135's notes
-/// of 2026-11-26 and 2026-11-29).
-#[rstest]
-#[case::pr_touches_codegen_input(Some(CODEGEN_INPUT), "main.txt")]
-#[case::main_touches_codegen_input(None, CODEGEN_INPUT)]
-fn a_merge_with_the_bases_tip_holds_what_codegen_writes_on_it(
-    #[case] pr_file: Option<&str>,
-    #[case] main_file: &str,
-) {
+fn assert_merge_with_bases_tip_runs_codegen(pr_file: Option<&str>, main_file: &str) {
     let (workspace, head, tip) =
         pull_request_behind_main_with_files(pr_file, main_file, b"on main\n");
     let stand_in = stand_ins(&workspace, &head);
@@ -1864,8 +1854,25 @@ fn a_merge_with_the_bases_tip_holds_what_codegen_writes_on_it(
     assert!(call(&run, "just codegen") < call(&run, "just pre-merge"));
 }
 
+/// When the pull request side of a clean merge with the base's tip touched an
+/// input of `xtask codegen`, the gate runs `just codegen` on the merge before
+/// pushing and gating it (ADR 0135's notes of 2026-11-26 and 2026-11-29).
+#[test]
+fn a_merge_with_the_bases_tip_holds_what_codegen_writes_on_it() {
+    assert_merge_with_bases_tip_runs_codegen(Some(CODEGEN_INPUT), "main.txt");
+}
+
+/// When `main`'s side of a clean merge with the base's tip touched an input of
+/// `xtask codegen`, the gate runs `just codegen` on the merge before pushing
+/// and gating it (ADR 0135's notes of 2026-11-26 and 2026-11-29).
+#[test]
+fn a_merge_where_main_touches_a_codegen_input_holds_what_codegen_writes_on_it() {
+    assert_merge_with_bases_tip_runs_codegen(None, CODEGEN_INPUT);
+}
+
 /// If `xtask codegen --matching-inputs` fails on a clean merge, the gate errs
-/// on the side of running `just codegen` rather than skipping it.
+/// on the side of running `just codegen` rather than skipping it, and logs the
+/// fail-open fallback.
 #[test]
 fn a_clean_merge_runs_codegen_when_input_detection_fails() {
     let (workspace, head, _) = pull_request_behind_main("main.txt", b"on main\n");
@@ -1881,6 +1888,13 @@ fn a_clean_merge_runs_codegen_when_input_detection_fails() {
 
     assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
     assert!(call(&run, "just codegen") < call(&run, "just pre-merge"));
+    assert!(
+        run.stdout.contains(
+            "Could not determine whether the merge touched an input of `xtask codegen`: running `just codegen` to be safe"
+        ),
+        "{}",
+        run.stdout
+    );
 }
 
 /// [`pull_request_behind_main`] where the head wrote its own contents to

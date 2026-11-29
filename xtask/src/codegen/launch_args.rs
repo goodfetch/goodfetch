@@ -31,7 +31,7 @@ use serde_json::Value;
 pub(super) const LAUNCH_ARGS: &str = "chromium/launch-args.json";
 
 /// The owning crate folder.
-pub(super) const PAGE_CRATE: &str = "crates/goodfetch-page";
+const PAGE_CRATE: &str = "crates/goodfetch-page";
 
 /// The example in `goodfetch-page` that emits the engine's launch arguments.
 pub(super) const EXAMPLE_SOURCE: &str = "crates/goodfetch-page/examples/launch-arguments.rs";

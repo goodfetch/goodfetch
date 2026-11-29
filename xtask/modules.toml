@@ -310,11 +310,11 @@ handles = ["layer"]
 helpers = []
 inputs = [
   "cdp",
-  "counted_work",
   "deny",
   "facts",
   "launch_args",
   "lent_commands",
+  "plugin_suites",
   "rust",
   "skills",
   "special_purpose",

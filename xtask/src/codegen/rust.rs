@@ -54,7 +54,7 @@ use self::holders::{HeldModel, Holder};
 use self::index::{Field, Index};
 use self::listeners::ListenerModel;
 use self::reads::ReadsModel;
-pub(super) use self::settings::{FOXHOUND_FOLDER, generate_foxhound};
+pub(super) use self::settings::{FOXHOUND_FOLDER, FOXHOUND_MANIFEST, generate_foxhound};
 use super::EXPERIMENTAL;
 use super::cdp::rustfmt;
 use super::handles::{self, Builder, Form, Handle, HandleId, Member, Parameters};

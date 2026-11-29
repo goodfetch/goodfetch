@@ -4,9 +4,9 @@
 # merge: this command is the lock instead. In a clean checkout of the pull
 # request's head, which it first makes the merge of that head and the base's
 # tip when the head lacks it (ADR 0135's amendment of 2026-11-17), with what
-# `just codegen` writes on that merge and a conflict only in codegen's
-# folders settled (its note of 2026-11-26), it runs one gate and merges only
-# when it passes.
+# `just codegen` writes on that merge when a conflict only in codegen's
+# folders was settled or either side touched a codegen input (its notes of
+# 2026-11-26 and 2026-11-29), it runs one gate and merges only when it passes.
 # Which gate (ADR 0135's note of 2026-11-26: the full gate only when the
 # owner asks for it):
 #   - `just pre-merge all`, the full gate, which starts with `just quick
@@ -457,7 +457,7 @@ echo "The gate's target/ is on $mount, with $free_gb GB free (at least $min_free
 # forward: one that moved since it was read refuses it. The pre-push hook's
 # checks are the gate's own first steps, so the push skips them.
 merge_the_bases_tip() {
-  local merge signed folders outside tree regenerated="" run_codegen=1
+  local merge signed folders outside tree regenerated="" run_codegen=1 codegen_reason=""
   local merge_base changed_pr changed_main changed_both matching
   signed="Signed-off-by: $(git config user.name) <$(git config user.email)>"
   merge=$(git commit-tree "$with_base" -p "$head" -p "origin/$base" \
@@ -474,21 +474,31 @@ merge_the_bases_tip() {
       echo "  ${outside//$'\n'/$'\n'  }" >&2
       exit 1
     fi
+    codegen_reason="settled"
   else
     if merge_base=$(git merge-base "$head" "origin/$base") &&
       changed_pr=$(git -c core.quotePath=false diff --name-only --no-renames "$merge_base..$head") &&
-      changed_main=$(git -c core.quotePath=false diff --name-only --no-renames "$merge_base..origin/$base"); then
-      changed_both=$(printf '%s\n%s\n' "$changed_pr" "$changed_main" | sed '/^$/d' | sort -u)
+      changed_main=$(git -c core.quotePath=false diff --name-only --no-renames "$merge_base..origin/$base") &&
+      changed_both=$(printf '%s\n%s\n' "$changed_pr" "$changed_main" | sed '/^$/d' | sort -u); then
       if [[ -z $changed_both ]]; then
         run_codegen=""
       elif matching=$(cd "$worktree" && codegen_matching_inputs <<<"$changed_both"); then
         if [[ -z $matching ]]; then
           run_codegen=""
+        else
+          codegen_reason="matched"
         fi
+      else
+        codegen_reason="fallback"
       fi
+    else
+      codegen_reason="fallback"
     fi
   fi
   if [[ -n $run_codegen ]]; then
+    if [[ $codegen_reason == fallback ]]; then
+      echo "Could not determine whether the merge touched an input of \`xtask codegen\`: running \`just codegen\` to be safe"
+    fi
     if ! (cd "$worktree" && just codegen); then
       echo "error: \`just codegen\` failed on the merge of pull request #$number and the tip of $base, so the gate merges nothing; merge $base into it and run \`just codegen\` there" >&2
       exit 1
@@ -517,6 +527,18 @@ merge_the_bases_tip() {
     echo "The merge holds what \`just codegen\` wrote again on it"
   elif [[ -z $run_codegen ]]; then
     echo "Neither side of the merge touched an input of \`xtask codegen\`: skipped \`just codegen\` (\`xtask codegen --check\` in \`gate lint\` still enforces the invariant)"
+  else
+    case $codegen_reason in
+      settled)
+        echo "Ran \`just codegen\` after settling a conflict in codegen's folders; no files changed"
+        ;;
+      matched)
+        echo "Ran \`just codegen\` because the merge touched an input of \`xtask codegen\`; no files changed"
+        ;;
+      *)
+        echo "Ran \`just codegen\` after codegen-input detection failed; no files changed"
+        ;;
+    esac
   fi
   head=$merge
 }

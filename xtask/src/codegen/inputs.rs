@@ -6,8 +6,8 @@
 //! --matching-inputs`. When nothing matches, `just merge` skips `just codegen`
 //! (and `xtask codegen --check` in `gate lint` still enforces the invariant).
 //!
-//! Every path constant is imported directly from the module that reads it so
-//! this predicate cannot drift from `xtask codegen`. When a rule is uncertain,
+//! Path constants defined by codegen modules are imported directly so this
+//! predicate cannot drift from `xtask codegen`. When a rule is uncertain,
 //! prefer matching (false positive -> runs `just codegen`) over missing a real
 //! input (false negative -> `gate lint` fails).
 
@@ -15,12 +15,12 @@ use std::io::{self, BufRead};
 
 use anyhow::{Context as _, Result};
 
-use crate::{compat, deploy_templates, features, license_allowlist, products};
+use crate::{compat, deploy_templates, features, license_allowlist, products, wording};
 
 /// Fixed files and folders `xtask codegen` reads directly or builds through
 /// Cargo, besides the per-module slices and structural rules checked in
 /// [`is_input`].
-const FIXED_INPUTS: [&str; 39] = [
+const FIXED_INPUTS: [&str; 45] = [
     // Workspace manifests, lockfiles, toolchain, cargo-deny and license allowlist.
     "Cargo.toml",
     "Cargo.lock",
@@ -30,6 +30,7 @@ const FIXED_INPUTS: [&str; 39] = [
     super::DENY,
     super::deny::COLLIE,
     license_allowlist::PATH,
+    wording::LIST,
     // `xtask` codegen implementation and the helpers it imports.
     "xtask/Cargo.toml",
     "xtask/src/main.rs",
@@ -42,20 +43,26 @@ const FIXED_INPUTS: [&str; 39] = [
     "xtask/src/deploy_templates.rs",
     "xtask/src/docs_samples.rs",
     "xtask/src/docs_samples",
+    "xtask/src/journeys.rs",
+    "xtask/src/journeys",
     "xtask/src/license_allowlist.rs",
+    "xtask/src/markdown.rs",
     "xtask/src/product_version.rs",
     "xtask/src/products.rs",
+    "xtask/src/release_suite.rs",
+    "xtask/src/release_suite",
     "xtask/src/rust_source.rs",
     "xtask/src/rust_source",
     "xtask/src/tree.rs",
     "xtask/src/wording.rs",
     "xtask/src/wording",
     // Protocol, counted work, test support (`goodfetch-test-env`), CDP,
-    // lent commands, launch arguments, IANA special-purpose registries.
+    // lent commands, launch arguments, identity profile, IANA special-purpose
+    // registries.
     "crates/goodfetch-protocol",
     "crates/goodfetch-counted-work",
-    super::counted_work::ROWS,
     "crates/goodfetch-test-support",
+    "crates/goodfetch-identity-profile",
     super::cdp::PROTOCOL,
     "crates/goodfetch-cdp/Cargo.toml",
     super::lent_commands::TABLE,
@@ -72,7 +79,7 @@ const EXECUTABLE_INPUTS: [&str; 7] = [
     concat!(products::collie_folder!(), "/Cargo.toml"),
     concat!(products::collie_folder!(), "/src/executable.rs"),
     concat!(products::collie_folder!(), "/src/executable"),
-    concat!(products::foxhound_folder!(), "/Cargo.toml"),
+    super::rust::FOXHOUND_MANIFEST,
     concat!(products::foxhound_folder!(), "/src/executable.rs"),
     concat!(products::foxhound_folder!(), "/src/executable"),
     concat!(products::foxhound_folder!(), "/examples/command-lines.rs"),
@@ -93,7 +100,13 @@ const CATALOG_AND_COMPAT_INPUTS: [&str; 9] = [
 
 /// Whether `path` (relative to the repository root) is an input of
 /// `xtask codegen`.
-pub(crate) fn is_input(path: &str) -> bool {
+fn is_input(path: &str) -> bool {
+    // Git C-quotes paths containing `"`, `\`, or control characters even under
+    // `core.quotePath=false`; treat any C-quoted path as a conservative match
+    // so the gate fails open rather than skipping `just codegen`.
+    if path.starts_with('"') {
+        return true;
+    }
     let normalized = path.replace('\\', "/");
     let path = normalized
         .strip_prefix("./")
@@ -122,7 +135,8 @@ pub(crate) fn is_input(path: &str) -> bool {
 
     // `deny::foxhound_crates` walks `crates/foxhound/` for subdirectories
     // holding a `Cargo.toml`.
-    if matches_path_or_folder(path, "crates/foxhound") && file_name(path) == "Cargo.toml" {
+    if matches_path_or_folder(path, super::deny::FOXHOUND_CRATES) && file_name(path) == "Cargo.toml"
+    {
         return true;
     }
 
@@ -150,13 +164,12 @@ pub(crate) fn is_input(path: &str) -> bool {
 
 /// Filters repository-relative paths read line-by-line from `reader` down to
 /// those matching [`is_input`].
-pub(super) fn matching(reader: impl BufRead) -> Result<Vec<String>> {
+fn matching(reader: impl BufRead) -> Result<Vec<String>> {
     let mut matched = Vec::new();
     for line in reader.lines() {
         let line = line.context("reading paths from stdin")?;
-        let trimmed = line.trim();
-        if !trimmed.is_empty() && is_input(trimmed) {
-            matched.push(trimmed.to_owned());
+        if !line.is_empty() && is_input(&line) {
+            matched.push(line);
         }
     }
     Ok(matched)
@@ -182,13 +195,16 @@ fn file_name(path: &str) -> &str {
 }
 
 fn is_conformance_cases(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix("conformance/") else {
+    let Some(rest) = path
+        .strip_prefix(super::plugin_suites::CONFORMANCE_DIR)
+        .and_then(|rest| rest.strip_prefix('/'))
+    else {
         return false;
     };
     let Some((suite, file)) = rest.split_once('/') else {
         return false;
     };
-    !suite.is_empty() && file == "cases.toml"
+    !suite.is_empty() && file == super::plugin_suites::CASES_FILE
 }
 
 #[cfg(test)]
@@ -239,6 +255,14 @@ mod tests {
     #[case::pnpm_lock("pnpm-lock.yaml", true)]
     #[case::uv_lock("uv.lock", true)]
     #[case::xtask_codegen("xtask/src/codegen/typescript.rs", true)]
+    #[case::xtask_release_suite("xtask/src/release_suite/skew.rs", true)]
+    #[case::xtask_markdown("xtask/src/markdown.rs", true)]
+    #[case::xtask_journeys("xtask/src/journeys/variants.rs", true)]
+    #[case::wording_list("wording.toml", true)]
+    #[case::identity_profile("crates/goodfetch-identity-profile/src/lib.rs", true)]
+    #[case::git_c_quoted_path("\"skills/a\\\"b.md\"", true)]
+    #[case::path_with_spaces("skills/my skill/SKILL.md", true)]
+    #[case::leading_space_not_trimmed(" crates/goodfetch-protocol/src/lib.rs", false)]
     #[case::unrelated_adr("docs/adr/0135-while-the-repository-is-private.md", false)]
     #[case::unrelated_engine_file("crates/goodfetch-engine/src/scheduler.rs", false)]
     #[case::unrelated_page_file("crates/goodfetch-page/src/navigation.rs", false)]
@@ -255,19 +279,24 @@ mod tests {
 
     #[test]
     fn matching_filters_stdin_lines() {
-        let input = Cursor::new(
-            "\n\
-             ci/merge-pr.sh\n\
-             crates/goodfetch-protocol/src/lib.rs\n\
-             crates/goodfetch-engine/src/scheduler.rs\n\
-             skills/collie/SKILL.md\n",
-        );
+        let input = Cursor::new(concat!(
+            "\n",
+            "ci/merge-pr.sh\n",
+            "crates/goodfetch-protocol/src/lib.rs\n",
+            " crates/goodfetch-protocol/src/lib.rs\n",
+            "crates/goodfetch-engine/src/scheduler.rs\n",
+            "skills/collie/SKILL.md\n",
+            "skills/my skill/SKILL.md\n",
+            "\"skills/a\\\"b.md\"\n",
+        ));
         let matched = matching(input).unwrap();
         assert_eq!(
             matched,
             vec![
                 "crates/goodfetch-protocol/src/lib.rs".to_owned(),
                 "skills/collie/SKILL.md".to_owned(),
+                "skills/my skill/SKILL.md".to_owned(),
+                "\"skills/a\\\"b.md\"".to_owned(),
             ]
         );
     }

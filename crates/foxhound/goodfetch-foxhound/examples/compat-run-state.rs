@@ -95,7 +95,7 @@ use goodfetch_protocol::connection::ProductVersion;
 use goodfetch_protocol::connection::Surface;
 use goodfetch_protocol::foxhound::frontier::HttpMethod;
 use goodfetch_protocol::home::{OPERATOR_POLICY_FILE, RUN_FILE, RUNS, per_major};
-use goodfetch_protocol::run::{NothingDone, RunId, RunKind, RunWarning, Tags};
+use goodfetch_protocol::run::{NothingDone, RedoneReport, RunId, RunKind, RunWarning, Tags};
 use goodfetch_test_client::Hello;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
@@ -956,10 +956,6 @@ fn seed_paused_rows(
 
 /// Starts the Run `paused` as [`BOUND`] says, with what its owners and its
 /// program left in it.
-#[expect(
-    clippy::too_many_lines,
-    reason = "fixture builder populating every table of the paused run-state corpus"
-)]
 async fn bind(_: Value, context: CallContext) -> Result<Value, CallError> {
     let started = context
         .runs()
@@ -997,56 +993,24 @@ async fn bind(_: Value, context: CallContext) -> Result<Value, CallError> {
             .nothing_done(NothingDone::NothingPending)
             .await
             .expect("`nothingDone` is kept");
+        warnings
+            .record_redone(RedoneReport {
+                attempts: 1,
+                batch_writes: 2,
+            })
+            .await
+            .expect("`redone` is kept");
         run.charging
             .charge_part("proxy_bytes", "datacenter", 4_096, None)
             .await
             .expect("the proxy bytes are counted");
-        let switched_at = std::time::SystemTime::from(context.engine().clock().timestamp());
-        let published_at = switched_at - Duration::from_hours(1);
-        run.state
-            .write(move |connection| {
-                let switch = goodfetch_protocol::clean_up_rules::CleanUpRulesSwitch {
-                    from_version:
-                        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                            .to_owned(),
-                    to_version: CLEAN_UP_DIGEST.to_owned(),
-                    published_at,
-                    switched_at,
-                };
-                goodfetch_engine::run_state::run_row::set_clean_up_version(
-                    connection,
-                    &switch.to_version,
-                    switch.published_at,
-                )?;
-                goodfetch_engine::run_state::run_row::record_clean_up_switch(connection, &switch)
-            })
-            .await
-            .expect("the clean-up rules switch is kept");
-        // Its program's own navigation read two origins' robots.txt
-        // into the Run's own copies (ADR 0098): one the site
-        // answered, one it never did.
-        for (location, answer) in [
-            (
-                "https://shop.test/robots.txt",
-                Answer::Response {
-                    status: 200,
-                    body: b"User-agent: *\nDisallow: /cart/\n".to_vec(),
-                },
-            ),
-            (
-                "https://down.test/robots.txt",
-                Answer::Unreachable(
-                    "the navigation to https://down.test/robots.txt failed: net::ERR_CONNECTION_REFUSED"
-                        .to_owned(),
-                ),
-            ),
-        ] {
-            let location = url::Url::parse(location).expect("a robots.txt URL");
-            run.own_robots_txt
-                .copy_or_fetch(&location, async { Ok(answer) })
-                .await
-                .expect("the copy is read");
-        }
+        write_partitioned_crawl_membership(&run.state).await;
+        write_paused_clean_up_switch(
+            &run.state,
+            std::time::SystemTime::from(context.engine().clock().timestamp()),
+        )
+        .await;
+        write_paused_robots_txt(&run.own_robots_txt).await;
         run.files
             .keep_file(
                 FileKind::Download,
@@ -1072,6 +1036,87 @@ async fn bind(_: Value, context: CallContext) -> Result<Value, CallError> {
             );
     }
     Ok(json!({ "run_id": "paused" }))
+}
+
+/// Records a `partitioned_crawl_membership` row and a `partition_domain_state`
+/// row so the run-state and checkpoint compatibility corpora cover both
+/// (ADRs 0054 and 0066).
+async fn write_partitioned_crawl_membership(state: &RunState) {
+    state
+        .write(|connection| {
+            let crawl_id = RunId::parse("partitioned-1").expect("valid RunId");
+            let map = goodfetch_partitioned_crawl::rendezvous::PartitionMap::new(
+                1,
+                vec![goodfetch_partitioned_crawl::rendezvous::PartitionSlot {
+                    partition: 0,
+                    member: "member-a".to_owned(),
+                    run_id: RunId::parse("paused").expect("valid RunId"),
+                    peer_address: "127.0.0.1:9443".to_owned(),
+                }],
+            );
+            goodfetch_partitioned_crawl::store::write_partition_membership(
+                connection, &crawl_id, 0, &map,
+            )?;
+            goodfetch_partitioned_crawl::handoff::attach_domain_state(
+                connection,
+                "shop.test",
+                "wall_allowance",
+                &json!({ "refetch_stopped": true }),
+            )
+        })
+        .await
+        .expect("partitioned_crawl_membership and partition_domain_state are recorded");
+}
+
+/// Records a Clean-up rules switch on the paused Run (ADR 0139).
+async fn write_paused_clean_up_switch(state: &RunState, switched_at: std::time::SystemTime) {
+    let published_at = switched_at - Duration::from_hours(1);
+    state
+        .write(move |connection| {
+            let switch = goodfetch_protocol::clean_up_rules::CleanUpRulesSwitch {
+                from_version:
+                    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        .to_owned(),
+                to_version: CLEAN_UP_DIGEST.to_owned(),
+                published_at,
+                switched_at,
+            };
+            goodfetch_engine::run_state::run_row::set_clean_up_version(
+                connection,
+                &switch.to_version,
+                switch.published_at,
+            )?;
+            goodfetch_engine::run_state::run_row::record_clean_up_switch(connection, &switch)
+        })
+        .await
+        .expect("the clean-up rules switch is kept");
+}
+
+/// Records two origins' robots.txt copies in the paused Run (ADR 0098):
+/// one answered by the site and one unreachable.
+async fn write_paused_robots_txt(own_robots_txt: &goodfetch_engine::robots_txt::OwnCopies) {
+    for (location, answer) in [
+        (
+            "https://shop.test/robots.txt",
+            Answer::Response {
+                status: 200,
+                body: b"User-agent: *\nDisallow: /cart/\n".to_vec(),
+            },
+        ),
+        (
+            "https://down.test/robots.txt",
+            Answer::Unreachable(
+                "the navigation to https://down.test/robots.txt failed: net::ERR_CONNECTION_REFUSED"
+                    .to_owned(),
+            ),
+        ),
+    ] {
+        let location = url::Url::parse(location).expect("a robots.txt URL");
+        own_robots_txt
+            .copy_or_fetch(&location, async { Ok(answer) })
+            .await
+            .expect("the copy is read");
+    }
 }
 
 fn sample_revisit() -> goodfetch_frontier::revisit::RevisitRow {

@@ -25,7 +25,7 @@ mod stream;
 mod websocket;
 
 pub use self::stream::send_events;
-pub(crate) use self::stream::{SseStream, open_sse_stream};
+pub(crate) use self::stream::{SseStream, open_forwarded_sse_stream, open_sse_stream};
 
 use std::num::NonZeroU64;
 
@@ -46,8 +46,8 @@ pub(crate) use crate::wire::{Line, notification_line, success_line};
 
 pub(crate) use connection::{
     Access, Dispatch, HttpAnswer, HttpContext, HttpRecordsRequest, HttpRequest, HttpStatus,
-    check_http_hello, http_error_bytes, serve, serve_http_records, serve_http_request,
-    terminate_tls,
+    check_http_hello, http_error_bytes, local_dispatcher, serve, serve_http_records,
+    serve_http_request, terminate_tls,
 };
 pub use handshake::version_refusal;
 

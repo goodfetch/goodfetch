@@ -585,8 +585,22 @@ where
     /// flight and every already-queued command fails with
     /// [`Failure::Disconnected`], every subscription ends with
     /// [`SubscriptionEnd::Disconnected`], and the connection marks itself
-    /// closed.
-    pub async fn run(mut self) -> Ended {
+    /// closed. Use [`Self::run_until`] when a supervisor needs to stop the
+    /// driver early (issue 2594).
+    pub async fn run(self) -> Ended {
+        self.run_until(std::future::pending::<()>()).await
+    }
+
+    /// Runs the connection as [`Self::run`] does, stopping cleanly once `stop`
+    /// resolves so its requests channel is closed and drained before returning
+    /// (issue 2594).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping or unwinding the future runs the same clean-up as
+    /// [`Self::run`].
+    pub async fn run_until<F: Future>(mut self, stop: F) -> Ended {
+        tokio::pin!(stop);
         let mut framer = Framer::with_limit(self.frame_limit);
         let mut cleanup = DriverCleanup {
             pending: BTreeMap::new(),
@@ -602,6 +616,7 @@ where
         let mut buffer = vec![0; READ];
         let ended = loop {
             tokio::select! {
+                _ = &mut stop => break Ended::Closed,
                 request = cleanup.requests.recv() => {
                     let Some(Request { method, session, params, answer }) = request else {
                         break Ended::Dropped;

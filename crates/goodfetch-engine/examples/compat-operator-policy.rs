@@ -30,27 +30,46 @@ fn bounded_key(setting: &Setting) -> bool {
     )
 }
 
+fn group_member_key(setting: &Setting) -> bool {
+    goodfetch_protocol::setting_scopes::group_member_sets(setting.name)
+}
+
 fn main() {
     let output = PathBuf::from(
         std::env::args_os()
             .nth(1)
             .expect("invariant: xtask compat passes the output folder"),
     );
-    let mut text = settings_corpus::every_key(&[
-        ("settings", any_key),
-        ("lock", any_key),
-        ("cap", bounded_key),
-    ]);
+    let mut text = settings_corpus::add_keys(
+        settings_corpus::every_key(&[
+            ("settings", any_key),
+            ("lock", any_key),
+            ("cap", bounded_key),
+        ]),
+        "group_member",
+        Some("member-a"),
+        group_member_key,
+    );
     // A managed policy names an install Limit (ADR 0041).
     text.push_str("\n[managed]\ninstall_limits = [{ usage_kind = \"paid_solves\", currency = \"USD\", period = { every = \"month\", time_zone = \"UTC\" }, amount = 20000000 }]\n");
     let version = ProductVersion::parse(env!("CARGO_PKG_VERSION"))
         .expect("invariant: the crate's version is a Product version");
-    let files = std::iter::once((OPERATOR_POLICY_FILE.to_owned(), text)).chain(
-        ["settings", "lock"]
+    let files = std::iter::once((OPERATOR_POLICY_FILE.to_owned(), text))
+        .chain(
+            ["settings", "lock"]
+                .into_iter()
+                .flat_map(|table| settings_corpus::shaped_examples(table, any_key))
+                .map(|(name, text)| (format!("{name}.toml"), text)),
+        )
+        .chain(
+            settings_corpus::shaped_examples_under(
+                "group_member",
+                Some("member-a"),
+                group_member_key,
+            )
             .into_iter()
-            .flat_map(|table| settings_corpus::shaped_examples(table, any_key))
             .map(|(name, text)| (format!("{name}.toml"), text)),
-    );
+        );
     for (name, text) in files {
         operator_policy(&text, Product::Foxhound, &version)
             .expect("invariant: the engine reads what it wrote");

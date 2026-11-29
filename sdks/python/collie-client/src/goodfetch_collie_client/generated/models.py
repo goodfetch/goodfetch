@@ -152,6 +152,8 @@ class Approvals(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
     )
+    bridge_sinks: list[str] | None = None
+    """The digest-pinned Bridge Sink container images it may run."""
     browsers: list[str] | None = None
     """The digests of the browser downloads it may add."""
     direct: bool | None = None
@@ -430,6 +432,16 @@ class BorrowRequiresCdpDetails(BaseModel):
     """The browser family refused (for example `firefox` or `webkit`)."""
 
 
+class BrowserBackendUnavailableDetails(BaseModel):
+    """What `browser_backend_unavailable` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    backend: str
+    """The Browser backend's name."""
+
+
 class BrowserExit(BaseModel):
     """How a browser process ended (ADR 0113)."""
 
@@ -452,6 +464,28 @@ class BrowserLaunchFailedDetails(BaseModel):
     """The browser's executable."""
     exit: BrowserExit | None = None
     """How it ended, when it exited before it was ready."""
+
+
+class BrowserLaunchParams(BaseModel):
+    """What `browser.launch` sends a Browser backend Plugin or SDK handler."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    handler: str | None = None
+    """The registered SDK handler's name; absent for a process Plugin."""
+    session_id: str
+    """The Session ID requesting a browser."""
+
+
+class BrowserLaunchResult(BaseModel):
+    """What a Browser backend Plugin or SDK handler answers to `browser.launch`."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    cdp_url: str
+    """The CDP WebSocket URL of the supplied browser."""
 
 
 class BrowserName(StrEnum):
@@ -836,6 +870,24 @@ class CertificateExceptionMark(BaseModel):
     """
 
 
+class CertificateExceptionUnsupportedDetails(BaseModel):
+    """What `certificate_exception_unsupported` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    setting: str
+    """
+    The setting that names the certificate exception
+    (`tls.accept_invalid_certs` or `tls.trusted_cas`).
+    """
+    source: str
+    """
+    The Session source kind that cannot honour the exception
+    (`cdp_url`, `running_browser` or `client_browser`).
+    """
+
+
 class CertsAcceptParams(BaseModel):
     """
     What `certs.accept` takes: the host, and the changed key the person
@@ -879,6 +931,42 @@ class CertsListParams(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
     )
+
+
+class ChallengeSolveParams(BaseModel):
+    """What `challenge.solve` sends a Challenge solver Plugin or SDK handler."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    handler: str | None = None
+    """The registered SDK handler's name; absent for a process Plugin."""
+    kind: str
+    """The challenge kind identifier."""
+    url: str
+    """The URL where the challenge appeared."""
+
+
+class ChallengeSolveResult(BaseModel):
+    """What a Challenge solver Plugin or SDK handler answers to `challenge.solve`."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    solved: bool
+    """Whether the challenge was solved."""
+    token: str | None = None
+    """Optional token produced by solving the challenge."""
+
+
+class ChallengeSolverUnavailableDetails(BaseModel):
+    """What `challenge_solver_unavailable` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    solver: str
+    """The Challenge solver's name."""
 
 
 class CheckpointSaved(BaseModel):
@@ -949,6 +1037,45 @@ class CleanUpRulesSwitch(BaseModel):
     """When the Run adopted the new version at its Safe point, in RFC 3339."""
     to_version: str
     """The digest, `sha256:<hex>`, the Run adopted at the switch."""
+
+
+class CodeReadParams(BaseModel):
+    """What `code.read` sends a Code source Plugin or SDK handler."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    domain: str | None = None
+    """Optional domain requesting the one-time code."""
+    handler: str | None = None
+    """The registered SDK handler's name; absent for a process Plugin."""
+    metadata: dict[str, str] | None = None
+    """Optional extra filter metadata."""
+    source: str
+    """The code source name from `secrets.placeholders.<name>.code_source`."""
+
+
+class CodeReadResult(BaseModel):
+    """
+    What a Code source Plugin or SDK handler answers to `code.read`.
+    Its `Debug` redacts `code`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    code: str
+    """The one-time code value; held as a zeroizing secret by the engine."""
+
+
+class CodeSourceUnavailableDetails(BaseModel):
+    """What `code_source_unavailable` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    source: str
+    """The Code source's name."""
 
 
 class Completeness(StrEnum):
@@ -1109,6 +1236,30 @@ class DaemonParams(BaseModel):
     )
 
 
+class DaemonSetupParams(BaseModel):
+    """What `daemon.setup` takes: the Exposed Daemon's one-time setup code."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    code: str
+    """
+    The one-time setup code from `daemon.setup_token` or the Daemon's
+    startup log.
+    """
+
+
+class DaemonSetupResult(BaseModel):
+    """What `daemon.setup` answers once one-time setup completes."""
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    completed_at: PointInTime
+    """When setup completed, in RFC 3339, UTC."""
+
+
 class DaemonStopping(BaseModel):
     """What `daemon.stop` answers, before the Daemon stops."""
 
@@ -1125,6 +1276,42 @@ class DaemonUnreachableDetails(BaseModel):
     model_config = ConfigDict(
         extra="allow",
     )
+
+
+class DecisionDecideParams(BaseModel):
+    """What `decision.decide` sends a Decision provider Plugin or SDK handler."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    handler: str | None = None
+    """The registered SDK handler's name; absent for a process Plugin."""
+    options: list[str]
+    """The candidate options to choose from."""
+    prompt: str
+    """The decision prompt."""
+
+
+class DecisionDecideResult(BaseModel):
+    """What a Decision provider Plugin or SDK handler answers to `decision.decide`."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    choice: str
+    """The chosen option."""
+    reason: str | None = None
+    """Optional explanation of the choice."""
+
+
+class DecisionProviderUnavailableDetails(BaseModel):
+    """What `decision_provider_unavailable` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    provider: str
+    """The Decision provider's name."""
 
 
 class Declared1(RootModel[int]):
@@ -1213,6 +1400,23 @@ class DomainCookieExpiry(BaseModel):
     """The normalized cookie domain (without leading `.`)."""
     earliest_expiry: PointInTime
     """The earliest persistent cookie expiry held for this domain."""
+
+
+class DomainNotAllowedDetails(BaseModel):
+    """What `domain_not_allowed` details (ADRs 0056 and 0092; tickets #745 and #746)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    allowed: list[str]
+    """The registrable domains allowed by the Session's source."""
+    domain: str
+    """The registrable domain that was outside the Session source's allowed `domains`."""
+    source: str
+    """
+    The `session.source` kind that bound the Session (`running_browser`,
+    `cdp_url`, `profile_directory`, etc.).
+    """
 
 
 class Download(BaseModel):
@@ -2217,6 +2421,18 @@ class HttpMethod(RootModel[str]):
     """The method a crawl request is sent with (ADR 0093): an RFC 9110 token, `GET` by default; `DELETE`, `GET`, `HEAD`, `OPTIONS`, `POST` and `PUT` are uppercased as Fetch normalizes them, and `CONNECT`, `TRACE` and `TRACK` are refused."""
 
 
+class HumanPauseDeclinedDetails(BaseModel):
+    """What `human_pause_declined` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    note: str | None = None
+    """The note the person gave when declining."""
+    person: str | None = None
+    """Who declined the pause, when known."""
+
+
 class IdentityDeleteParams(BaseModel):
     """What `identity.delete` takes: the Saved identity's name."""
 
@@ -2938,6 +3154,34 @@ class MissingBrowser3(BaseModel):
     """The path."""
 
 
+class ModelCompleteParams(BaseModel):
+    """What `model.complete` sends a Model provider Plugin or SDK handler."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    handler: str | None = None
+    """The registered SDK handler's name; absent for a process Plugin."""
+    model: str
+    """The model name within this provider (the `<model>` part of `<provider>/<model>`)."""
+    prompt: str
+    """The prompt text for the model call."""
+
+
+class ModelCompleteResult(BaseModel):
+    """What a Model provider Plugin or SDK handler answers to `model.complete`."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    input_tokens: Annotated[int | None, Field(ge=0)] = None
+    """Input token count, when reported."""
+    output_tokens: Annotated[int | None, Field(ge=0)] = None
+    """Output token count, when reported."""
+    text: str
+    """The generated response text."""
+
+
 class ModelUnavailableDetails(BaseModel):
     """What `model_unavailable` details (ADR 0101)."""
 
@@ -3228,6 +3472,20 @@ class NotificationHandlerFailedDetails(BaseModel):
     """The channel's name in `notifications.channels.<name>`."""
     event_id: str
     """The event ID of the Notification that was being sent."""
+    exception_message: str | None = None
+    """The exception's message when an SDK handler raised."""
+    exception_stack: str | None = None
+    """The stack trace frames in the program's code; empty from Rust."""
+    exception_type: str | None = None
+    """
+    The exception's type name when an SDK handler raised; `BoxError` or
+    `panic` from Rust (ADR 0109).
+    """
+    handler: str | None = None
+    """
+    The SDK handler's name when an SDK handler failed; absent for a
+    process Plugin.
+    """
 
 
 class NotificationSendParams(BaseModel):
@@ -3246,6 +3504,11 @@ class NotificationSendParams(BaseModel):
     """The Notification event's `snake_case` name, such as `run_failed`."""
     event_id: str
     """The event ID, the channel's idempotency key."""
+    handler: str | None = None
+    """
+    The registered SDK handler's name when routed to a Client's SDK
+    handler; absent for a process Plugin.
+    """
     link: str | None = None
     """Where the Run or Schedule is shown, if anywhere."""
     text: str
@@ -4104,6 +4367,21 @@ class Permission9(BaseModel):
     permission: Literal["unblocker"]
 
 
+class Permission10(BaseModel):
+    """
+    Running a Bridge Sink container image (Airbyte destination or Singer
+    target) named by digest on a rootless container runtime at `direct`
+    network level (ADRs 0026 and 0033).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    image: str
+    """The digest-pinned image reference (`<image>@sha256:<hex>`)."""
+    permission: Literal["bridge_sink"]
+
+
 class Permission(
     RootModel[
         Permission1
@@ -4115,6 +4393,7 @@ class Permission(
         | Permission7
         | Permission8
         | Permission9
+        | Permission10
     ]
 ):
     root: (
@@ -4127,6 +4406,7 @@ class Permission(
         | Permission7
         | Permission8
         | Permission9
+        | Permission10
     )
     """
     One permission a Plugin's manifest asks for, which the Operator policy
@@ -4296,6 +4576,8 @@ class PluginConfinement(StrEnum):
     """
     script_sandbox = "script_sandbox"
     """Confined by the engine's Script sandbox (a Script Hook)."""
+    container = "container"
+    """Confined by a rootless container runtime (a Bridge Sink)."""
 
 
 class PluginDigestMismatchDetails(BaseModel):
@@ -4325,6 +4607,30 @@ class PluginForm(StrEnum):
     """An in-process Rust trait implementation in an embedded engine."""
     script_hook = "script_hook"
     """A Script Hook running in the engine's Script sandbox."""
+    bridge_sink = "bridge_sink"
+    """
+    A Bridge Sink running an Airbyte destination or Singer target image in
+    a rootless container (ADRs 0026 and 0033).
+    """
+
+
+class PluginHandlerFailedDetails(BaseModel):
+    """
+    Shared detail payload for a Plugin kind's `<kind>_handler_failed` Error
+    code when an SDK handler raises a non-`GoodfetchError` (ADR 0104).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    exception_message: str | None = None
+    """The exception's message."""
+    exception_stack: str | None = None
+    """The stack trace frames in the program's code; empty from Rust."""
+    exception_type: str | None = None
+    """The exception's type name (`BoxError` or `panic` from Rust, ADR 0109)."""
+    handler: str
+    """The registered SDK handler's name."""
 
 
 class PluginIndexImported(BaseModel):
@@ -4797,6 +5103,45 @@ class ProtocolVersionUnsupportedDetails(BaseModel):
     pick, which a Client of the major waits for and connects to (ADR
     0098).
     """
+
+
+class ProxyAcquireParams(BaseModel):
+    """
+    What `proxy.acquire` sends a Proxy provider Plugin or SDK handler
+    (ADRs 0021, 0104 and 0129; issue 1354): `{ session_id, domain, replacing }`.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    domain: str | None = None
+    """The target domain, when known before opening the Session."""
+    handler: str | None = None
+    """The registered SDK handler's name; absent for a process Plugin."""
+    replacing: str | None = None
+    """The proxy server URL being replaced on escalation, if any."""
+    session_id: str
+    """The Session ID receiving the proxy."""
+
+
+class ProxyAcquireResult(BaseModel):
+    """
+    What a Proxy provider Plugin or SDK handler answers to `proxy.acquire`:
+    `{ server, username?, password? }`. Its `Debug` redacts `password`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    password: str | None = None
+    """
+    Optional proxy password; held as a zeroizing secret by the engine and
+    never logged.
+    """
+    server: str
+    """The proxy server URL (`http://`, `socks5://`, or `socks5h://`)."""
+    username: str | None = None
+    """Optional proxy username."""
 
 
 class ProxyAuthFailedDetails(BaseModel):
@@ -6284,6 +6629,54 @@ class ScrollCollected(BaseModel):
     """Each new key's value, in the order its key was first seen."""
 
 
+class SearchHit(BaseModel):
+    """One search hit returned by a Search provider."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    snippet: str | None = None
+    """Optional snippet."""
+    title: str | None = None
+    """Optional title."""
+    url: str
+    """The hit's URL."""
+
+
+class SearchProviderUnavailableDetails(BaseModel):
+    """What `search_provider_unavailable` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    provider: str
+    """The Search provider's name."""
+
+
+class SearchQueryParams(BaseModel):
+    """What `search.query` sends a Search provider Plugin or SDK handler."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    handler: str | None = None
+    """The registered SDK handler's name; absent for a process Plugin."""
+    limit: Annotated[int | None, Field(ge=0)] = None
+    """Optional maximum number of hits requested."""
+    query: str
+    """The search query text."""
+
+
+class SearchQueryResult(BaseModel):
+    """What a Search provider Plugin or SDK handler answers to `search.query`."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    results: list[SearchHit]
+    """The ordered search hits."""
+
+
 class SecretDomainNotAllowedDetails(BaseModel):
     """What `secret_domain_not_allowed` details."""
 
@@ -6379,6 +6772,11 @@ class SecretInputRefusedReason(StrEnum):
     `cdp_url`, an open raw CDP session, or a Lent page), which could read
     the typed value or header (ADR 0092).
     """
+    plain_http = "plain_http"
+    """
+    The receiving URL is plain `http:` rather than `https:` (ADR 0092),
+    so credentials would cross the network in clear.
+    """
 
 
 class SecretProviderNotSharedDetails(BaseModel):
@@ -6408,6 +6806,11 @@ class SecretResolveParams(BaseModel):
     model_config = ConfigDict(
         extra="allow",
     )
+    handler: str | None = None
+    """
+    The registered SDK handler's name when routed to a Client's SDK
+    handler; absent for a process Plugin.
+    """
     reference: str
     """The Secret reference to resolve (`plugin:<scheme>:<rest>`)."""
 
@@ -6619,6 +7022,18 @@ class SessionLoginHandled(BaseModel):
     model_config = ConfigDict(
         extra="allow",
     )
+
+
+class SessionNotSavableDetails(BaseModel):
+    """What `session_not_savable` details (ADR 0092; ticket #737)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    alternative: str
+    """The import kind that works instead (e.g. `state_file` or `installed_browser`)."""
+    source: str
+    """The Session source kind that cannot be saved directly."""
 
 
 class SessionOnEnded(BaseModel):
@@ -6873,6 +7288,29 @@ class SettingsLayer(StrEnum):
     The run: a program's settings, a call's argument, a CLI flag or an
     Integration's form.
     """
+
+
+class SetupRefusal(StrEnum):
+    """Why a call failed with `setup_required`."""
+
+    pending = "pending"
+    """Setup has not completed yet; only `daemon.setup` is accepted."""
+    code_wrong = "code_wrong"
+    """The setup code sent to `daemon.setup` does not match."""
+    code_expired = "code_expired"
+    """The setup code expired after 24 hours."""
+    already_completed = "already_completed"
+    """Setup was already completed; a setup code is one-time only."""
+
+
+class SetupRequiredDetails(BaseModel):
+    """What `setup_required` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    reason: SetupRefusal
+    """Why the request was refused."""
 
 
 class SignatureBundle(BaseModel):
@@ -13939,6 +14377,11 @@ class RunProgress(BaseModel):
     """
     The worst storage level among the filesystems the Run writes to,
     once one is above `normal` (ADR 0122).
+    """
+    warning: RunWarning | None = None
+    """
+    Current non-fatal warning on the Run, such as `lead_unreachable` when a
+    Daemon group's Lead Daemon cannot be reached (ADR 0055).
     """
     writer: RunWriter
     """Whether an engine works it."""

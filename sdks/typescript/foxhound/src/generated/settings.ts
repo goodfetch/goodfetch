@@ -32,6 +32,12 @@ export interface FoxhoundSettings {
      */
     readonly accessMode?: "standard" | "identified" | "stealth";
     /**
+     * The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`).
+     *
+     * `browser.backend`.
+     */
+    readonly backend?: string | null;
+    /**
      * The resource kinds the Session's pages never load, failed as `BlockedByClient` by its interception before every navigation: any of `image`, `media`, `font` and `stylesheet`; none by default. The never-block list still loads a challenge's own. In `standard` and `stealth` the Run warns once per Session that the site can see the missing loads.
      *
      * `browser.block_resources`.
@@ -143,6 +149,14 @@ export interface FoxhoundSettings {
      * `cache.mode`.
      */
     readonly mode?: "off" | "revalidate" | "replay";
+  };
+  readonly challenge?: {
+    /**
+     * The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default.
+     *
+     * `challenge.solver`.
+     */
+    readonly solver?: string | null;
   };
   readonly checkpoint?: {
     /**
@@ -814,6 +828,12 @@ export interface FoxhoundSettings {
      */
     readonly backend?: string | null;
     /**
+     * Fetch backend capabilities that must be proved before a crawl Run starts (`http2`, `proxies`, `tls_impersonation`); empty (`[]`) by default. When `fetch.backend` names a Plugin, every listed capability must be recorded as `proved` in its `fetch-backend` conformance result (from `plugin test` or the signed Plugin index); an unproved, failed or missing capability refuses the Run's start with `capability_unavailable`. When `fetch.backend` is unset, the engine's own HTTP client supplies `http2` and `proxies`, and `tls_impersonation` only under `browser.access_mode: stealth`. Set for the Run only.
+     *
+     * `fetch.backend_capabilities`.
+     */
+    readonly backendCapabilities?: readonly ("http2" | "proxies" | "tls_impersonation")[];
+    /**
      * Whether each document a tier short of the browser serves, its request's own or one a handler's navigation reaches, is read by the Block classification rules (ADR 0035) for a Challenge or a captcha, which moves its request to the browser under `fetch.tier: auto` and ends it `blocked` under a forced tier. On by default. Off, no document is read by them, so nothing a page holds moves its request or ends it `blocked`, and a Challenge page is handled as the page it is; a status the Politeness rule reads, such as 429, still backs its domain off. It is recorded in the Audit log, listed in the run's result, and the Run report's warning `block_classification_off` says so; the Run's Verdict is then `needs_review`, with a reason naming this key (ADR 0029).
      *
      * `fetch.block_classification`.
@@ -1079,7 +1099,7 @@ export interface FoxhoundSettings {
    *
    * `plugins`.
    */
-  readonly plugins?: { readonly [key: string]: { readonly allow?: boolean; readonly approved?: { readonly browsers?: readonly string[]; readonly direct?: boolean; readonly effects?: readonly string[]; readonly pageScript?: readonly string[]; readonly secretValues?: readonly string[]; readonly secrets?: readonly string[]; readonly sessionCredentials?: readonly string[]; readonly targetConnections?: boolean; readonly unblocker?: boolean }; readonly digest?: string; readonly reducedConfinement?: boolean; readonly settings?: { readonly [key: string]: unknown }; readonly spend?: { readonly [key: string]: { readonly price?: string } } } };
+  readonly plugins?: { readonly [key: string]: { readonly allow?: boolean; readonly approved?: { readonly bridgeSinks?: readonly string[]; readonly browsers?: readonly string[]; readonly direct?: boolean; readonly effects?: readonly string[]; readonly pageScript?: readonly string[]; readonly secretValues?: readonly string[]; readonly secrets?: readonly string[]; readonly sessionCredentials?: readonly string[]; readonly targetConnections?: boolean; readonly unblocker?: boolean }; readonly digest?: string; readonly reducedConfinement?: boolean; readonly settings?: { readonly [key: string]: unknown }; readonly spend?: { readonly [key: string]: { readonly price?: string } } } };
   readonly politeness?: {
     readonly backoff?: {
       /**
@@ -1459,6 +1479,14 @@ export interface FoxhoundSettings {
        */
       readonly watchRuns?: number;
     };
+  };
+  readonly search?: {
+    /**
+     * The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default.
+     *
+     * `search.provider`.
+     */
+    readonly provider?: string | null;
   };
   readonly secrets?: {
     /**
@@ -1910,6 +1938,12 @@ export interface CrawlSettings {
      */
     readonly accessMode?: "standard" | "identified" | "stealth";
     /**
+     * The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`).
+     *
+     * `browser.backend`.
+     */
+    readonly backend?: string | null;
+    /**
      * The resource kinds the Session's pages never load, failed as `BlockedByClient` by its interception before every navigation: any of `image`, `media`, `font` and `stylesheet`; none by default. The never-block list still loads a challenge's own. In `standard` and `stealth` the Run warns once per Session that the site can see the missing loads.
      *
      * `browser.block_resources`.
@@ -2021,6 +2055,14 @@ export interface CrawlSettings {
      * `cache.mode`.
      */
     readonly mode?: "off" | "revalidate" | "replay";
+  };
+  readonly challenge?: {
+    /**
+     * The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default.
+     *
+     * `challenge.solver`.
+     */
+    readonly solver?: string | null;
   };
   readonly checkpoint?: {
     /**
@@ -2672,6 +2714,12 @@ export interface CrawlSettings {
      */
     readonly backend?: string | null;
     /**
+     * Fetch backend capabilities that must be proved before a crawl Run starts (`http2`, `proxies`, `tls_impersonation`); empty (`[]`) by default. When `fetch.backend` names a Plugin, every listed capability must be recorded as `proved` in its `fetch-backend` conformance result (from `plugin test` or the signed Plugin index); an unproved, failed or missing capability refuses the Run's start with `capability_unavailable`. When `fetch.backend` is unset, the engine's own HTTP client supplies `http2` and `proxies`, and `tls_impersonation` only under `browser.access_mode: stealth`. Set for the Run only.
+     *
+     * `fetch.backend_capabilities`.
+     */
+    readonly backendCapabilities?: readonly ("http2" | "proxies" | "tls_impersonation")[];
+    /**
      * Whether each document a tier short of the browser serves, its request's own or one a handler's navigation reaches, is read by the Block classification rules (ADR 0035) for a Challenge or a captcha, which moves its request to the browser under `fetch.tier: auto` and ends it `blocked` under a forced tier. On by default. Off, no document is read by them, so nothing a page holds moves its request or ends it `blocked`, and a Challenge page is handled as the page it is; a status the Politeness rule reads, such as 429, still backs its domain off. It is recorded in the Audit log, listed in the run's result, and the Run report's warning `block_classification_off` says so; the Run's Verdict is then `needs_review`, with a reason naming this key (ADR 0029).
      *
      * `fetch.block_classification`.
@@ -2937,7 +2985,7 @@ export interface CrawlSettings {
    *
    * `plugins`.
    */
-  readonly plugins?: { readonly [key: string]: { readonly allow?: boolean; readonly approved?: { readonly browsers?: readonly string[]; readonly direct?: boolean; readonly effects?: readonly string[]; readonly pageScript?: readonly string[]; readonly secretValues?: readonly string[]; readonly secrets?: readonly string[]; readonly sessionCredentials?: readonly string[]; readonly targetConnections?: boolean; readonly unblocker?: boolean }; readonly digest?: string; readonly reducedConfinement?: boolean; readonly settings?: { readonly [key: string]: unknown }; readonly spend?: { readonly [key: string]: { readonly price?: string } } } };
+  readonly plugins?: { readonly [key: string]: { readonly allow?: boolean; readonly approved?: { readonly bridgeSinks?: readonly string[]; readonly browsers?: readonly string[]; readonly direct?: boolean; readonly effects?: readonly string[]; readonly pageScript?: readonly string[]; readonly secretValues?: readonly string[]; readonly secrets?: readonly string[]; readonly sessionCredentials?: readonly string[]; readonly targetConnections?: boolean; readonly unblocker?: boolean }; readonly digest?: string; readonly reducedConfinement?: boolean; readonly settings?: { readonly [key: string]: unknown }; readonly spend?: { readonly [key: string]: { readonly price?: string } } } };
   readonly politeness?: {
     readonly backoff?: {
       /**
@@ -3317,6 +3365,14 @@ export interface CrawlSettings {
        */
       readonly watchRuns?: number;
     };
+  };
+  readonly search?: {
+    /**
+     * The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default.
+     *
+     * `search.provider`.
+     */
+    readonly provider?: string | null;
   };
   readonly secrets?: {
     /**
@@ -3932,6 +3988,7 @@ const SPELLING: Spelling = {
   }],
   browser: ["browser", {
     accessMode: "access_mode",
+    backend: "backend",
     blockResources: "block_resources",
     cdpCommandLog: "cdp_command_log",
     colorScheme: "color_scheme",
@@ -3959,6 +4016,9 @@ const SPELLING: Spelling = {
     maxAgeCeiling: "max_age_ceiling",
     maxSize: "max_size",
     mode: "mode",
+  }],
+  challenge: ["challenge", {
+    solver: "solver",
   }],
   checkpoint: ["checkpoint", {
     interval: "interval",
@@ -4078,6 +4138,8 @@ const SPELLING: Spelling = {
     advertiseURL: "advertise_url",
     drainGrace: "drain_grace",
     idleTimeout: "idle_timeout",
+    programTokens: "program_tokens",
+    setupToken: "setup_token",
     tls: ["tls", {
       certFile: "cert_file",
       keyFile: "key_file",
@@ -4154,6 +4216,7 @@ const SPELLING: Spelling = {
   }],
   fetch: ["fetch", {
     backend: "backend",
+    backendCapabilities: "backend_capabilities",
     blockClassification: "block_classification",
     coalesce: "coalesce",
     encoding: "encoding",
@@ -4302,7 +4365,7 @@ const SPELLING: Spelling = {
       url: "url",
     }],
   }],
-  plugins: { setting: "plugins", value: { values: { fields: { "approved": ["approved", { fields: { "page_script": "pageScript", "secret_values": "secretValues", "session_credentials": "sessionCredentials", "target_connections": "targetConnections" } }], "reduced_confinement": "reducedConfinement" } } } },
+  plugins: { setting: "plugins", value: { values: { fields: { "approved": ["approved", { fields: { "bridge_sinks": "bridgeSinks", "page_script": "pageScript", "secret_values": "secretValues", "session_credentials": "sessionCredentials", "target_connections": "targetConnections" } }], "reduced_confinement": "reducedConfinement" } } } },
   politeness: ["politeness", {
     backoff: ["backoff", {
       enabled: "enabled",
@@ -4409,6 +4472,9 @@ const SPELLING: Spelling = {
     }],
     tick: "tick",
     wakeThreshold: "wake_threshold",
+  }],
+  search: ["search", {
+    provider: "provider",
   }],
   secretProviders: ["secret_providers", {
     awsSm: ["aws_sm", {

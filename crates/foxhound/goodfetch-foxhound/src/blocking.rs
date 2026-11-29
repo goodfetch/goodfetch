@@ -21,9 +21,9 @@ pub use crawl::{
 };
 pub use export::{Export, ExportDataset};
 pub use goodfetch_collie_client::blocking::{
-    Call, Checkpoint, Connection, CreatedSchedule, EventIter, Exchange, HandlerlessStart,
-    Identities, KeyValueStore, KeyValueStoreView, Locator, Page, Query, RawCall, Response, Run,
-    RunTrace, RunView, SaveFile, Schedule, Schedules, Session, Start, events,
+    Call, Checkpoint, Connection, CreatedSchedule, DeclareEffect, EventIter, Exchange,
+    HandlerlessStart, Identities, KeyValueStore, KeyValueStoreView, Locator, Page, Query, RawCall,
+    Response, Run, RunTrace, RunView, SaveFile, Schedule, Schedules, Session, Start, events,
 };
 pub use outcomes::{ReadFailedRequests, ReadOutcomes, RetryFailed};
 pub use seeds::{AddSeed, AddSeeds};
@@ -77,6 +77,7 @@ impl Foxhound {
     /// As [`crate::Foxhound::connect`].
     pub fn connect(options: ConnectOptions) -> Result<Self, Error> {
         let linked = ProductConnection::connect_blocking(ENGINE, options.into_collie())?;
+        crate::foxhound::register_handler_kinds(linked.connection());
         Ok(Self {
             connection: blocking::ClientConnection::from(linked.connection().clone()),
             linked,

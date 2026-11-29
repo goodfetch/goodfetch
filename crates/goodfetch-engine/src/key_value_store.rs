@@ -270,14 +270,14 @@ pub fn keys(
 ) -> rusqlite::Result<Vec<String>> {
     let mut statement = match after {
         Some(after) if after >= prefix => {
-            let mut statement =
-                connection.prepare("SELECT key FROM key_values WHERE key > ?1 ORDER BY key")?;
+            let mut statement = connection
+                .prepare_cached("SELECT key FROM key_values WHERE key > ?1 ORDER BY key")?;
             statement.raw_bind_parameter(1, after)?;
             statement
         }
         _ => {
-            let mut statement =
-                connection.prepare("SELECT key FROM key_values WHERE key >= ?1 ORDER BY key")?;
+            let mut statement = connection
+                .prepare_cached("SELECT key FROM key_values WHERE key >= ?1 ORDER BY key")?;
             statement.raw_bind_parameter(1, prefix)?;
             statement
         }

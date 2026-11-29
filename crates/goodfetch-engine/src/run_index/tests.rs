@@ -351,6 +351,10 @@ fn rows_written_survive_a_power_cut_while_the_engine_holds_the_index() {
     vfs.crash(goodfetch_test_support::CrashKind::PowerCut);
     let connection = goodfetch_test_support::after_crash(&vfs, &path.to_string_lossy()).unwrap();
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+    )]
     let runs: Vec<String> = connection
         .prepare("SELECT run_id FROM runs ORDER BY run_id")
         .unwrap()

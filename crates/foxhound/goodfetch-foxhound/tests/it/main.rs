@@ -248,6 +248,7 @@ mod served_calls;
 mod service_manager;
 mod session_pool;
 mod sink_cli;
+mod sink_plugin;
 mod sinks;
 mod sinks_security;
 mod site;

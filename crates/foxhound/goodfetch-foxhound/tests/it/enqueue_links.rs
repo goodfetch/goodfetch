@@ -65,6 +65,10 @@ fn enqueue_links(inside: &mut Inside<'_>, handle: &Value, selector: &str, fields
 }
 
 /// The Records of the Dataset `pages` in the Run `run_id`, in order.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+)]
 fn pages(env: &TestEnv, run_id: &str) -> Vec<Value> {
     let connection = Connection::open(HomeLayout::of(env.home()).run_file(run_id)).unwrap();
     let mut statement = connection

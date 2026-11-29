@@ -69,6 +69,8 @@ address = "example"
 drain_grace = 30000
 trusted_proxies = ["10.0.0.0/8", "192.0.2.7"]
 advertise_url = "example"
+setup_token = "env:EXAMPLE"
+program_tokens = ["env:EXAMPLE"]
 
 [settings.daemon.tls]
 cert_file = "example"
@@ -147,6 +149,7 @@ geolocation = { accuracy = 10.0, latitude = 48.8566, longitude = 2.3522 }
 has_touch = true
 is_mobile = true
 permissions = ["geolocation"]
+backend = "example"
 
 [settings.resolver]
 resolution_delay = 30000
@@ -440,6 +443,12 @@ lease_period = 30000
 [settings.plugin.index]
 url = "https://plugins.example/plugin-index/index.json"
 
+[settings.challenge]
+solver = "example"
+
+[settings.search]
+provider = "example"
+
 [settings.crawl]
 sample_pages = 4
 handle_statuses = [4]
@@ -538,6 +547,7 @@ tier_race = true
 light_browser = true
 http_from = "browser"
 backend = "example"
+backend_capabilities = ["http2"]
 encoding = "example"
 coalesce = true
 block_classification = true

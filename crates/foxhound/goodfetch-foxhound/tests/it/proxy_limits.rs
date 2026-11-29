@@ -80,6 +80,10 @@ type Met = (
 );
 
 /// The Politeness file's ceilings, by proxy key.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+)]
 fn ceilings(file: &Path) -> BTreeSet<(String, Option<i64>)> {
     let connection = Connection::open(file).unwrap();
     let mut statement = connection

@@ -9,6 +9,11 @@ repository.workspace = true
 publish.workspace = true
 readme = "README.md"
 
+[features]
+# The testing kit's shared types and fake constructors (ADRs 0069, 0087 and
+# 0105): builds test values alone, never a capability.
+test-util = []
+
 # No SDK crate and no Foxhound crate (ADR 0095): `goodfetch-collie` and
 # `goodfetch-foxhound` take this one.
 [dependencies]
@@ -62,6 +67,8 @@ goodfetch-workspace-hack.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+# Turns on this crate's own `test-util` items for its unit, integration and doc tests.
+goodfetch-collie-client = { path = ".", features = ["test-util"] }
 # Path-only so `cargo publish` drops it; README doctests connect through
 # Collie (docs/testing/property-tests-fuzzing-and-doctests.md).
 goodfetch-collie = { path = "../goodfetch-collie" }

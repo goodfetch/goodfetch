@@ -541,6 +541,18 @@ impl DriverSlot {
             redaction,
         ))
     }
+
+    /// Resolves machine-scoped Secret references (such as
+    /// `daemon.program_tokens`, ADR 0049) with every configured provider,
+    /// always masked.
+    pub(crate) fn machine_secrets(&self, settings: &Resolved) -> Option<RunSecrets> {
+        let secrets = self.0.get()?;
+        Some(secrets.for_run_under(
+            settings,
+            settings.get::<Duration>(&TIMEOUT_SECRET),
+            Redaction::On,
+        ))
+    }
 }
 
 /// Whether `settings`' `tls.client_certificates` lists any certificate,
@@ -1404,7 +1416,16 @@ impl RunSecrets {
 
     /// Records `kind` by `origin` with `details` in the Audit log every
     /// resolution is recorded in.
-    pub(crate) async fn audit(
+    ///
+    /// # Errors
+    ///
+    /// When writing the entry to the Audit log fails.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future before completion may still leave the audit entry
+    /// written once its blocking write has been dispatched.
+    pub async fn audit(
         &self,
         origin: &Origin,
         kind: &'static SharedTypeValue,

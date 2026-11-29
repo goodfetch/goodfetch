@@ -270,28 +270,19 @@ form = "runtime"
 [[member]]
 crate = "goodfetch-collie-client"
 receiver = "ClientConnection"
-member = "extract_requests"
+member = "register_handler_kind"
 entry = "none"
-reason = "Opens the EventStream of `extract.content` calls for a declared Extractor SDK handler by name (ADRs 0081 and 0104)."
-words = ["extract", "requests"]
+reason = "Registers a Product-specific Plugin kind's wire methods and `<kind>_unavailable` error builder on the Connection so incoming calls route to `named_handler_requests` without coupling `goodfetch-collie-client` to Product kinds (ADRs 0087 and 0104)."
+words = ["register", "handler", "kind"]
 form = "runtime"
 
 [[member]]
 crate = "goodfetch-collie-client"
 receiver = "ClientConnection"
-member = "notification_requests"
+member = "named_handler_requests"
 entry = "none"
-reason = "Opens the EventStream of `notification.send` calls for a declared Notification channel SDK handler by name (ADRs 0081 and 0104)."
-words = ["notification", "requests"]
-form = "runtime"
-
-[[member]]
-crate = "goodfetch-collie-client"
-receiver = "ClientConnection"
-member = "secret_provider_requests"
-entry = "none"
-reason = "Opens the EventStream of `secret.resolve` calls for a declared Secret provider SDK handler by name (ADRs 0081 and 0104)."
-words = ["secret", "provider", "requests"]
+reason = "Opens the EventStream of engine-to-Client calls for a declared SDK handler of a Product-specific Plugin kind by method and handler name (ADRs 0081 and 0104)."
+words = ["named", "handler", "requests"]
 form = "runtime"
 
 [[member]]
@@ -1588,6 +1579,15 @@ form = "read"
 
 [[member]]
 crate = "goodfetch-collie-client"
+receiver = "Start"
+member = "group_member"
+entry = "none"
+reason = "Pins the Run to the named Group member in a Daemon group (ADR 0055)."
+words = ["group", "member"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
 receiver = "(crate)"
 member = "HandlerlessStart"
 entry = "none"
@@ -1666,6 +1666,15 @@ member = "detached"
 entry = "none"
 reason = "Lets the Run outlive the program that started it (ADR 0102): closing its value, or the Connection, then sends no `run.abort` and frees only the value, `run.finish` waits for its end and `run.stop` stops it."
 words = ["detached"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "HandlerlessStart"
+member = "group_member"
+entry = "none"
+reason = "Pins the Run to the named Group member in a Daemon group (ADR 0055)."
+words = ["group", "member"]
 form = "read"
 
 [[member]]
@@ -2642,6 +2651,15 @@ form = "read"
 [[member]]
 crate = "goodfetch-collie-client"
 receiver = "blocking::Start"
+member = "group_member"
+entry = "none"
+reason = "Pins the Run to the named Group member in a Daemon group, as `crate::Start::group_member` does."
+words = ["group", "member"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Start"
 member = "send"
 entry = "none"
 reason = "Starts the Run and blocks the calling thread until it is started."
@@ -2727,6 +2745,15 @@ member = "detached"
 entry = "none"
 reason = "Lets the Run outlive the program that started it, as `crate::HandlerlessStart::detached` does."
 words = ["detached"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::HandlerlessStart"
+member = "group_member"
+entry = "none"
+reason = "Pins the Run to the named Group member in a Daemon group, as `crate::HandlerlessStart::group_member` does."
+words = ["group", "member"]
 form = "read"
 
 [[member]]
@@ -3038,6 +3065,24 @@ form = "read"
 
 [[member]]
 crate = "goodfetch-collie-client"
+receiver = "testing"
+member = "ReconciliationAnswer"
+entry = "none"
+reason = "A person's answer (`Happened` or `DidNotHappen`) about an uncertain Effect on a `TestEngine` (ADRs 0029 and 0106)."
+words = ["reconciliation", "answer"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "testing::TestEngine"
+member = "reconcile"
+entry = "none"
+reason = "Stands for a person's answer about an uncertain Effect on the test engine, in the testing kit only (ADRs 0029 and 0106)."
+words = ["reconcile"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
 receiver = "testing::TestEngine"
 member = "close"
 entry = "none"
@@ -3051,7 +3096,7 @@ receiver = "testing"
 member = "FakeError"
 entry = "none"
 reason = "The errors a program's own tests build (ADR 0105), which each Product's kit re-exports behind its `test-util` feature."
-only = "Rust builds `Error::fake` through a trait of its testing kit, since no struct literal builds an `Error` outside the crate; TypeScript's `fakeError` and Python's `fake_error` take an error class instead and are not built yet (issue 1293)."
+only = "Rust builds `Error::fake` and `Error::fake_with_details` through a trait of its testing kit, since no struct literal builds an `Error` outside the crate; TypeScript's `fakeError` and Python's `fake_error` take an error class instead."
 words = ["fake", "error"]
 form = "type"
 
@@ -3061,7 +3106,47 @@ receiver = "testing::FakeError"
 member = "fake"
 entry = "none"
 reason = "The error the engine would answer with a code, of the group and retryable flag the catalog gives it; a code neither Product knows is `internal` and not retryable."
-only = "Rust builds `Error::fake` through a trait of its testing kit, since no struct literal builds an `Error` outside the crate; TypeScript's `fakeError` and Python's `fake_error` take an error class instead and are not built yet (issue 1293)."
+only = "Rust builds `Error::fake` through a trait of its testing kit, since no struct literal builds an `Error` outside the crate; TypeScript's `fakeError` and Python's `fake_error` take an error class instead."
+words = ["fake"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "testing::FakeError"
+member = "fake_with_details"
+entry = "none"
+reason = "The error the engine would answer with a code and typed details, for a program's unit tests (ADR 0105)."
+only = "Rust's typed-details twin of `Error::fake`; TypeScript's `fakeError` and Python's `fake_error` take optional `details`."
+words = ["fake", "with", "details"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "FieldValues"
+member = "fake"
+entry = "none"
+reason = "Builds a fake `FieldValues` for a program's unit tests behind `test-util`, since it is `#[non_exhaustive]` (ADR 0105)."
+only = "Rust's `test-util` constructor for a `#[non_exhaustive]` result struct; TypeScript uses plain literals and Python constructible models."
+words = ["fake"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "FieldValues"
+member = "with_unread"
+entry = "none"
+reason = "Sets the unread fields on a fake `FieldValues` behind `test-util` (ADR 0105)."
+only = "Rust's `test-util` builder method for `FieldValues`; TypeScript uses plain literals and Python constructible models."
+words = ["with", "unread"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "StoredBytes"
+member = "fake"
+entry = "none"
+reason = "Builds a fake `StoredBytes` for a program's unit tests behind `test-util`, since it is `#[non_exhaustive]` (ADR 0105)."
+only = "Rust's `test-util` constructor for a `#[non_exhaustive]` result struct; TypeScript uses plain literals and Python constructible models."
 words = ["fake"]
 form = "read"
 
@@ -3371,6 +3456,7 @@ entries = [
   "cache.verify",
   "certs.list",
   "daemon.health",
+  "daemon.setup",
   "daemon.status",
   "daemon.stop",
   "engine.info",
@@ -3422,10 +3508,6 @@ reason = "Routes, dialogs and init scripts take a handler or script the program 
 [[unreached]]
 entries = ["download.save_as"]
 reason = "Issue 3288 adds `save_as` to a download kept with the Run."
-
-[[unreached]]
-entries = ["effect.open", "effect.close"]
-reason = "Issue 1287 adds `run.effect`, which declares an Effect through them."
 
 [[unreached]]
 entries = ["page.body"]
@@ -4018,4 +4100,118 @@ receiver = "blocking::RunView"
 member = "save_recording"
 entry = "recording.save_as"
 words = ["save", "recording"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Run"
+member = "effect"
+entry = ["effect.open", "effect.close"]
+words = ["effect"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Run"
+member = "effect"
+entry = ["effect.open", "effect.close"]
+words = ["effect"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "(crate)"
+member = "Effect"
+entry = "none"
+reason = "Context passed to a declared Effect's body, carrying its key and deterministic idempotency key (ADR 0106)."
+words = ["effect"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Effect"
+member = "key"
+entry = "none"
+reason = "The Effect key the program chose (ADR 0106)."
+only = "TypeScript and Python expose key as a field; Rust exposes an accessor method."
+words = ["key"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "Effect"
+member = "idempotency_key"
+entry = "none"
+reason = "The deterministic idempotency key for the Effect's body (ADR 0106)."
+only = "TypeScript and Python expose idempotencyKey/idempotency_key as a field; Rust exposes an accessor method."
+words = ["idempotency", "key"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "(crate)"
+member = "EffectResult"
+entry = "none"
+reason = "What a declared Effect answered: Performed, Journal, Reconciled, or Unknown (ADR 0106)."
+words = ["effect", "result"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "EffectResult"
+member = "output"
+entry = "none"
+reason = "Returns the body's output when Performed or Journal, or None when Reconciled or Unknown (ADR 0106)."
+only = "TypeScript and Python narrow EffectResult's union directly; Rust provides output() on the enum (ADR 0106)."
+words = ["output"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "(crate)"
+member = "DeclareEffect"
+entry = "none"
+reason = "The IntoFuture builder for `run.effect` (ADRs 0080, 0106)."
+only = "Rust's IntoFuture builder for run.effect; TypeScript and Python pass options directly."
+words = ["declare", "effect"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "DeclareEffect"
+member = "repeatable"
+entry = "none"
+reason = "Declares the Effect body safe to run again (ADR 0106)."
+only = "Rust's IntoFuture builder option for run.effect; TypeScript and Python take repeatable as an option."
+words = ["repeatable"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking"
+member = "DeclareEffect"
+entry = "none"
+reason = "The blocking builder for `blocking::Run::effect` (ADRs 0081, 0106)."
+only = "Rust's blocking builder for blocking::Run::effect."
+words = ["declare", "effect"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::DeclareEffect"
+member = "repeatable"
+entry = "none"
+reason = "Declares the Effect body safe to run again (ADR 0106)."
+only = "Rust's blocking builder option for blocking::Run::effect."
+words = ["repeatable"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::DeclareEffect"
+member = "send"
+entry = "none"
+reason = "Declares the Effect and blocks the calling thread until it settles (ADRs 0081, 0106)."
+only = "Rust's blocking builder terminal method (ADR 0081)."
+words = ["send"]
 form = "round_trip"

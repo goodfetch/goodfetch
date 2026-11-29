@@ -472,7 +472,7 @@ pub(super) fn read_recorded(file: &Path, vfs: Option<&str>) -> rusqlite::Result<
     else {
         return Ok(None);
     };
-    let mut statement = connection.prepare("SELECT tag FROM tags ORDER BY position")?;
+    let mut statement = connection.prepare_cached("SELECT tag FROM tags ORDER BY position")?;
     let tags: Vec<String> = statement
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;

@@ -56,6 +56,7 @@ pub(crate) fn reason(rule: Rule) -> Option<&'static str> {
         Rule::CertificateUnknownAuthority => "certificate_unknown_authority",
         Rule::CertificateRevoked => "certificate_revoked",
         Rule::CertificateExpired => "certificate_expired",
+        Rule::SetupRequired => "setup_required",
         Rule::ProbesAnswerStatusOnly => return None,
     })
 }

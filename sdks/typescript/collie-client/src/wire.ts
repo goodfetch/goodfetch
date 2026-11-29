@@ -240,25 +240,27 @@ function isPlain(value: unknown): value is Readonly<Record<string, unknown>> {
   return prototype === Object.prototype || prototype === null;
 }
 
-/**
- * `value`, as a program wrote it, with each field `path` names in the
- * engine's spelling, in new lists and objects; the program's own are left as
- * they are. A field no table knows is sent as written, for the engine to
- * refuse.
- */
-export function toWire(value: unknown, path: WirePath | undefined, types: WireTypes): unknown {
-  if (path === undefined || path === "time") {
+function toWireInner(
+  value: unknown,
+  path: WirePath | undefined,
+  types: WireTypes,
+  formatTime: boolean,
+): unknown {
+  if (path === "time") {
+    return formatTime && value instanceof Date ? value.toISOString() : value;
+  }
+  if (path === undefined) {
     return value;
   }
   if ("type" in path) {
-    return toWire(value, named(path, types), types);
+    return toWireInner(value, named(path, types), types, formatTime);
   }
   if ("union" in path) {
-    return toWire(value, path.union.path, types);
+    return toWireInner(value, path.union.path, types, formatTime);
   }
   if ("items" in path) {
     return Array.isArray(value)
-      ? value.map((item: unknown) => toWire(item, path.items, types))
+      ? value.map((item: unknown) => toWireInner(item, path.items, types, formatTime))
       : value;
   }
   if (!isPlain(value)) {
@@ -267,17 +269,47 @@ export function toWire(value: unknown, path: WirePath | undefined, types: WireTy
   const sent: Record<string, unknown> = {};
   const known = "fields" in path ? camelFields(path.fields) : undefined;
   for (const [key, item] of Object.entries(value)) {
+    if (formatTime && item === undefined) {
+      continue;
+    }
     if (known === undefined) {
-      setOwn(sent, key, toWire(item, "values" in path ? path.values : undefined, types));
+      setOwn(
+        sent,
+        key,
+        toWireInner(item, "values" in path ? path.values : undefined, types, formatTime),
+      );
       continue;
     }
     const field = known.get(key);
-    if (field === undefined) {
-      setOwn(sent, key, item);
-    } else {
+    if (field !== undefined) {
       const [wire, inner] = field;
-      setOwn(sent, wire, toWire(item, inner, types));
+      setOwn(sent, wire, toWireInner(item, inner, types, formatTime));
+    } else if (formatTime && "fields" in path && Object.hasOwn(path.fields, key)) {
+      const wireField = path.fields[key];
+      const inner = wireField === undefined ? undefined : partsOf(wireField)[1];
+      setOwn(sent, key, toWireInner(item, inner, types, formatTime));
+    } else {
+      setOwn(sent, key, item);
     }
   }
   return sent;
+}
+
+/**
+ * `value`, as a program wrote it, with each field `path` names in the
+ * engine's spelling, in new lists and objects; the program's own are left as
+ * they are. A field no table knows is sent as written, for the engine to
+ * refuse.
+ */
+export function toWire(value: unknown, path: WirePath | undefined, types: WireTypes): unknown {
+  return toWireInner(value, path, types, false);
+}
+
+/**
+ * As `toWire`, and also formats `Date` values at `"time"` paths into RFC 3339
+ * strings and omits `undefined` properties, for in-process wire records such as
+ * `fakeError` details that bypass `JSON.stringify`.
+ */
+export function toWireJson(value: unknown, path: WirePath | undefined, types: WireTypes): unknown {
+  return toWireInner(value, path, types, true);
 }

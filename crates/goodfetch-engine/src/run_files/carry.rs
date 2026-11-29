@@ -8,7 +8,7 @@
 //! the owner's blocking policy.
 #![expect(
     clippy::disallowed_methods,
-    reason = "its calls block: their callers run them under their owner's blocking policy"
+    reason = "its calls block under their caller's blocking policy, and the Run files store runs its SQLite statements once per Checkpoint pack/unpack on a short-lived connection (ADR 0138)"
 )]
 
 use std::io::{self, Read as _, Write as _};

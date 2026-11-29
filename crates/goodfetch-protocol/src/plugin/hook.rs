@@ -256,6 +256,11 @@ pub const HOOK: PluginKind = PluginKind {
         result: schema_of::<HookCallResult>,
     }],
     chosen_by: None,
+    sdk_option: None,
+    sdk_builder: None,
+    sdk_stream: None,
+    handler_failed: None,
+    unavailable: None,
     stability: Stability::Experimental,
     arrived_in: ARRIVED_IN,
 };

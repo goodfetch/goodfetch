@@ -1,0 +1,55 @@
+{
+  "description": "Group member B1 serves a redirected run.progress call carrying a lead_unreachable warning (ADR 0055).",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_typescript",
+          "form": "typescript",
+          "needs": "collie",
+          "product_version": "0.0.0",
+          "log_level": "off",
+          "token": "test-group-token"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "collie",
+          "product_version": "0.0.0",
+          "engine_instance": "member-b1"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.progress",
+        "params": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+          "position": 1,
+          "at": "2026-11-29T12:00:00Z",
+          "lifecycle": "running",
+          "writer": "live",
+          "epoch": 1,
+          "pauses": [],
+          "warning": {
+            "code": "lead_unreachable",
+            "message": "The Daemon group's Lead Daemon cannot be reached."
+          },
+          "last": true
+        }
+      }
+    }
+  ]
+}

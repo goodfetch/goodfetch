@@ -164,7 +164,14 @@ use crate::ledger::{
 };
 use crate::local_addresses::{self, Rotation};
 use crate::mask::{Masks, Redaction, Scope};
+pub use crate::metrics::StorageHolds;
 use crate::metrics::{FolderStorage, Metrics};
+
+/// A folder a Product crate contributes to the storage metrics under its own
+/// `holds` label (ADR 0122), resolved from the engine's settings (such as
+/// Foxhound's `warc.folder` under `holds: warc`).
+pub type SampledFolderResolver =
+    Arc<dyn Fn(&crate::settings::Resolved) -> Option<PathBuf> + Send + Sync>;
 use crate::plugin_kinds::SdkHandlers;
 use crate::plugin_kinds::run_plugins::RunPlugins;
 use crate::politeness::{
@@ -321,6 +328,9 @@ pub(crate) struct RunsSetup {
     /// Observers notified once a Run's end is recorded, while its run state is
     /// still open (ADR 0027).
     pub(crate) run_end_observers: Vec<RunEndObserver>,
+    /// Extra folders contributed by Product crates for storage metrics
+    /// reporting under their own `holds` labels (ADR 0122).
+    pub(crate) sampled_folders: Vec<(StorageHolds, SampledFolderResolver)>,
 }
 
 /// How a live action reaches the engine that owns a Run (ADR 0031).
@@ -1405,6 +1415,7 @@ enum Command {
     StopConnection(ConnectionId, oneshot::Sender<ConnectionEnded>),
     Outlive(ConnectionId),
     SetSdkHandlers(Option<ConnectionId>, SdkHandlers),
+    SdkHandlers(Option<ConnectionId>, oneshot::Sender<Option<SdkHandlers>>),
     LiveCount(oneshot::Sender<usize>),
     LivePlugins(oneshot::Sender<Vec<(RunId, Arc<RunPlugins>)>>),
     Health(oneshot::Sender<RegistryHealth>),
@@ -1467,7 +1478,7 @@ enum Command {
 
 /// Per-Run storage action on [`Command::RunStorage`] (ADR 0122).
 enum RunStorageAction {
-    WatchEssential(PathBuf, oneshot::Sender<bool>),
+    WatchEssential(PathBuf, StorageHolds, oneshot::Sender<bool>),
     Failed(PathBuf, oneshot::Sender<()>),
 }
 
@@ -1501,7 +1512,7 @@ impl Command {
             | Self::Discard(run_id, _)
             | Self::Edit(run_id, _)
             | Self::RunStorage(run_id, _) => Reach::Run(run_id.clone()),
-            Self::Outlive(_) | Self::SetSdkHandlers(..) => Reach::InOrder,
+            Self::Outlive(_) | Self::SetSdkHandlers(..) | Self::SdkHandlers(..) => Reach::InOrder,
             Self::Drain(..) | Self::StopAll(..) | Self::StopConnection(..) => Reach::Every,
             Self::Ended(..)
             | Self::Checkpointed(..)
@@ -1989,6 +2000,7 @@ impl Runs {
             sdk_handlers: BTreeMap::new(),
             found_ended: std::collections::BTreeSet::new(),
             sampled: Vec::new(),
+            configured_folders: Vec::new(),
             discarding: std::collections::BTreeSet::new(),
             unrecorded: BTreeMap::new(),
             unrecorded_redone: BTreeMap::new(),
@@ -2050,6 +2062,31 @@ impl Runs {
     /// destination through them (ADR 0026).
     pub fn outside_a_run(&self) -> (&Secrets, RunSecrets) {
         (&self.secrets, run_secrets(&self.secrets, None))
+    }
+
+    /// A scoped [`RunPlugins`] for an on-demand operation outside a live Run
+    /// (such as `sink.probe` or `sink.deliver` against a past Run), using
+    /// `owner` so stopping `owner` stops any Plugin process it started.
+    #[must_use]
+    pub fn outside_a_run_plugins(
+        &self,
+        owner: &Arc<TaskOwner>,
+        run_id: RunId,
+        sdk_handlers: Option<SdkHandlers>,
+    ) -> Arc<RunPlugins> {
+        Arc::new(
+            RunPlugins::new(
+                self.engine.home(),
+                self.engine.places().cloned(),
+                self.limits.product,
+                run_id,
+                (Arc::clone(owner), self.engine.clock()),
+            )
+            .with_audit(self.engine.audit().clone())
+            .with_shim(self.engine.plugin_shim().clone())
+            .with_sdk_handlers(sdk_handlers)
+            .with_sandbox_probe(self.engine.sandbox_probe().clone()),
+        )
     }
 
     /// What a call outside any Run (such as `identity.import` or
@@ -2697,11 +2734,16 @@ impl Runs {
     ///
     /// Dropping the future stops waiting; once queued, the folder stays
     /// watched for the Run's lifetime.
-    pub async fn watch_essential_folder(&self, run_id: RunId, folder: PathBuf) -> bool {
+    pub async fn watch_essential_folder(
+        &self,
+        run_id: RunId,
+        folder: PathBuf,
+        holds: StorageHolds,
+    ) -> bool {
         let (done, rx) = oneshot::channel();
         self.send_now(Command::RunStorage(
             run_id,
-            RunStorageAction::WatchEssential(folder, done),
+            RunStorageAction::WatchEssential(folder, holds, done),
         ));
         rx.await.unwrap_or(false)
     }
@@ -3591,6 +3633,25 @@ impl Runs {
             .await;
     }
 
+    /// Returns the SDK handlers registered on this Connection, if any
+    /// (ADR 0104).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future loses only the answer and leaves no state changed.
+    pub async fn sdk_handlers(&self) -> Option<SdkHandlers> {
+        let (answer, answered) = oneshot::channel();
+        if self
+            .commands
+            .send(Command::SdkHandlers(self.connection, answer))
+            .await
+            .is_err()
+        {
+            return None;
+        }
+        answered.await.ok().flatten()
+    }
+
     /// Live Runs currently using the Plugin `name` (ADR 0033, issue 928).
     pub(crate) async fn runs_using_plugin(&self, name: &str) -> Vec<RunId> {
         let (answer, answered) = oneshot::channel();
@@ -3975,7 +4036,7 @@ struct Live {
     /// Additional essential folder (such as a crawl's WARC folder) sampled by
     /// the governor while the Run lives; `critical` stops the Run resumably
     /// (ADR 0122).
-    essential_folder: Option<(PathBuf, Held)>,
+    essential_folder: Option<WatchedFolder>,
     /// Channel feeding raw ending entries that arrive after the Run's end is
     /// decided into `Closing::end` before the trace writer stops (issue 3183).
     closing_endings: Option<mpsc::Sender<ClosingEnding>>,
@@ -3988,6 +4049,14 @@ struct Live {
 enum ClosingEnding {
     Line(Arc<RawCallLine>),
     Meta(RawCallMeta),
+}
+
+/// A folder sampled by the governor and reported in the storage metrics under
+/// its `holds` label (ADR 0122).
+struct WatchedFolder {
+    folder: PathBuf,
+    holds: StorageHolds,
+    _held: Held,
 }
 
 /// What a discard, which runs beside the registry, needs of it.
@@ -4178,6 +4247,10 @@ struct Registry {
     /// the run folders', the Goodfetch home and the temporary folder (ADR
     /// 0122).
     sampled: Vec<Held>,
+    /// Extra folders contributed by Product crates (such as Foxhound's
+    /// configured `warc.folder`) sampled while the registry lives and reported
+    /// under their `holds` label (ADR 0122).
+    configured_folders: Vec<WatchedFolder>,
     /// The Runs whose stop their run file could not record, left
     /// interrupted until a start with their ID resumes them (ADR 0122).
     unrecorded: BTreeMap<RunId, Box<StorageExhausted>>,
@@ -4381,9 +4454,7 @@ impl Registry {
                 let (resume, _, _, _) = *resume;
                 let _ = answer.send(Err(RunError::Draining(resume.run_id)));
             }
-            Command::Drain(cause, answer) => {
-                let _ = answer.send(self.drain(cause).await);
-            }
+            Command::Drain(cause, answer) => _ = answer.send(self.drain(cause).await),
             Command::Start(start, connection, answer) => self.start(start, connection, answer),
             Command::Finish(run_id, letting, _, answer) => {
                 let finished = self.finish(&run_id, letting).await;
@@ -4410,18 +4481,18 @@ impl Registry {
                 let _ = answer.send(stopped);
             }
             Command::StopConnection(connection, answer) => {
-                let ended = self.connection_ended(connection).await;
-                let _ = answer.send(ended);
+                _ = answer.send(self.connection_ended(connection).await);
             }
             Command::Outlive(connection) => _ = self.outliving.insert(connection),
             Command::SetSdkHandlers(connection, handlers) => {
-                self.sdk_handlers.insert(connection, handlers);
+                _ = self.sdk_handlers.insert(connection, handlers);
+            }
+            Command::SdkHandlers(connection, answer) => {
+                _ = answer.send(self.sdk_handlers.get(&connection).cloned());
             }
             Command::LiveCount(answer) => _ = answer.send(self.live.len()),
             Command::LivePlugins(answer) => _ = answer.send(self.live_plugins()),
-            Command::Health(answer) => {
-                let _ = answer.send(self.health());
-            }
+            Command::Health(answer) => _ = answer.send(self.health()),
             Command::Folder(run_id, answer) => _ = answer.send(self.folder(&run_id)),
             Command::Governor(answer) => _ = answer.send(self.setup.governor.clone()),
             Command::Live(run_id, answer) => _ = answer.send(self.live_run(run_id)),
@@ -4482,21 +4553,86 @@ impl Registry {
         let mut samples = self.setup.governor.storage();
         let registry = self.runs.clone();
         let token = self.owner.token().clone();
+        let resolvers = self.setup.sampled_folders.clone();
+        let settings = self.setup.engine.settings().clone();
         self.owner.spawn(async move {
+            let mut last_configured: Vec<(StorageHolds, PathBuf)> = Vec::new();
+            let mut unread = None;
+            let mut first = true;
             loop {
+                if !resolvers.is_empty() {
+                    let snapshot = settings.snapshot().await;
+                    match snapshot.resolved() {
+                        Ok(resolved) => {
+                            if let Some(configured) = resolve_configured_folders(
+                                resolved,
+                                &resolvers,
+                                &mut last_configured,
+                            ) {
+                                let Some(registry) = registry.upgrade() else {
+                                    return;
+                                };
+                                if registry
+                                    .send(Command::Decide(Box::new(move |registry| {
+                                        registry.watch_configured_folders(configured);
+                                    })))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            if !unread
+                                .as_ref()
+                                .is_some_and(|warned| Arc::ptr_eq(warned, &snapshot))
+                            {
+                                tracing::warn!(
+                                    %error,
+                                    "storage sampling settings cannot be read: keeping previous configured folders"
+                                );
+                                unread = Some(Arc::clone(&snapshot));
+                            }
+                        }
+                    }
+                }
+                if first {
+                    first = false;
+                } else {
+                    let sample = Arc::clone(&samples.borrow_and_update());
+                    let Some(registry) = registry.upgrade() else {
+                        return;
+                    };
+                    if registry.send(Command::Storage(sample)).await.is_err() {
+                        return;
+                    }
+                }
                 tokio::select! {
                     () = token.cancelled() => return,
                     changed = samples.changed() => if changed.is_err() { return },
                 }
-                let sample = Arc::clone(&samples.borrow_and_update());
-                let Some(registry) = registry.upgrade() else {
-                    return;
-                };
-                if registry.send(Command::Storage(sample)).await.is_err() {
-                    return;
-                }
             }
         });
+    }
+
+    /// Registers extra folders contributed by Product crates (such as
+    /// Foxhound's configured `warc.folder`) with the governor so their
+    /// filesystems appear in the storage metrics (ADR 0122).
+    fn watch_configured_folders(&mut self, folders: Vec<(StorageHolds, PathBuf)>) {
+        let held = self
+            .setup
+            .governor
+            .sample_together(folders.iter().map(|(_, folder)| folder.clone()));
+        self.configured_folders = folders
+            .into_iter()
+            .zip(held)
+            .map(|((holds, folder), held)| WatchedFolder {
+                folder,
+                holds,
+                _held: held,
+            })
+            .collect();
     }
 
     /// Hands the governor's storage samples (ADR 0122) and whether each
@@ -4571,6 +4707,24 @@ impl Registry {
         self.memory_stop = MemoryStop::Stopping(run_id);
     }
 
+    /// Records the storage metrics for the engine's own folders plus any
+    /// configured or live-Run extra folders, picking the worst filesystem per
+    /// `holds` label (ADR 0122).
+    fn record_storage_metrics(&self, folders: &EngineFolders, sample: &StorageSample) {
+        let extra = self
+            .configured_folders
+            .iter()
+            .chain(
+                self.live
+                    .values()
+                    .filter_map(|live| live.essential_folder.as_ref()),
+            )
+            .map(|watched| (watched.holds, watched.folder.as_path()));
+        self.setup
+            .metrics
+            .storage(collect_storage_metrics(folders, extra, sample));
+    }
+
     /// Acts on a storage sample (ADR 0122): each live Run with an essential
     /// write on a filesystem at `critical` (its run file, or the Usage
     /// ledger and the Politeness file in the Goodfetch home) stops at its
@@ -4585,20 +4739,7 @@ impl Registry {
     /// several gives each its series.
     fn storage(&mut self, sample: &StorageSample) {
         let folders = self.engine_folders();
-        self.setup.metrics.storage(
-            folders
-                .labelled()
-                .into_iter()
-                .filter_map(|(holds, folder)| {
-                    let filesystem = sample.of(folder)?;
-                    Some(FolderStorage {
-                        holds,
-                        level: filesystem.level,
-                        free: filesystem.free,
-                        free_inodes: filesystem.free_inodes,
-                    })
-                }),
-        );
+        self.record_storage_metrics(&folders, sample);
         let (home, temporary) = (&folders.home, &folders.temporary);
         let install = self
             .setup
@@ -4633,7 +4774,10 @@ impl Registry {
                     }
                 });
             }
-            let extra_essential = live.essential_folder.as_ref().map(|(folder, _)| folder);
+            let extra_essential = live
+                .essential_folder
+                .as_ref()
+                .map(|watched| &watched.folder);
             let essential = [Some(run_state), Some(home), extra_essential];
             if let Some(folder) = essential
                 .into_iter()
@@ -4704,8 +4848,8 @@ impl Registry {
     /// Dispatches a per-Run storage action (ADR 0122).
     fn run_storage(&mut self, run_id: &RunId, action: RunStorageAction) {
         match action {
-            RunStorageAction::WatchEssential(folder, done) => {
-                self.watch_essential_folder(run_id, folder, done);
+            RunStorageAction::WatchEssential(folder, holds, done) => {
+                self.watch_essential_folder(run_id, folder, holds, done);
             }
             RunStorageAction::Failed(folder, done) => {
                 self.run_storage_failed(run_id, &folder);
@@ -4723,6 +4867,7 @@ impl Registry {
         &mut self,
         run_id: &RunId,
         folder: PathBuf,
+        holds: StorageHolds,
         done: oneshot::Sender<bool>,
     ) {
         let Some(live) = self.live.get_mut(run_id) else {
@@ -4730,7 +4875,11 @@ impl Registry {
             return;
         };
         let held = self.setup.governor.sample(folder.clone());
-        live.essential_folder = Some((folder.clone(), held));
+        live.essential_folder = Some(WatchedFolder {
+            folder: folder.clone(),
+            holds,
+            _held: held,
+        });
         let Some(run) = live.run.clone() else {
             let _ = done.send(false);
             return;
@@ -7707,4 +7856,306 @@ fn build_trace_copy(
         size,
         digest,
     }))
+}
+
+/// Resolves extra sampled folders from `resolved` and returns `Some(folders)`
+/// whenever the result differs from `last_configured` (including when cleared
+/// to empty), updating `last_configured`.
+fn resolve_configured_folders(
+    resolved: &Resolved,
+    resolvers: &[(StorageHolds, SampledFolderResolver)],
+    last_configured: &mut Vec<(StorageHolds, PathBuf)>,
+) -> Option<Vec<(StorageHolds, PathBuf)>> {
+    let configured: Vec<(StorageHolds, PathBuf)> = resolvers
+        .iter()
+        .filter_map(|(holds, resolve)| Some((*holds, resolve(resolved)?)))
+        .collect();
+    if configured == *last_configured {
+        return None;
+    }
+    last_configured.clone_from(&configured);
+    Some(configured)
+}
+
+/// Folds the engine's own folders and any configured or live-Run extra folders
+/// into one [`FolderStorage`] series per `holds` label, choosing the worst
+/// [`StorageLevel`] (and lowest free bytes on a tie) so duplicate `holds`
+/// series are never emitted (ADR 0122).
+fn collect_storage_metrics<'a>(
+    folders: &'a EngineFolders,
+    extra: impl IntoIterator<Item = (StorageHolds, &'a Path)>,
+    sample: &StorageSample,
+) -> Vec<FolderStorage> {
+    let mut by_holds: BTreeMap<StorageHolds, &Filesystem> = BTreeMap::new();
+    let all = folders
+        .labelled()
+        .into_iter()
+        .map(|(holds, folder)| (StorageHolds::from(holds), folder.as_path()))
+        .chain(extra);
+    for (holds, folder) in all {
+        let Some(filesystem) = sample.of(folder) else {
+            continue;
+        };
+        by_holds
+            .entry(holds)
+            .and_modify(|kept| {
+                if filesystem.level > kept.level
+                    || (filesystem.level == kept.level && filesystem.free < kept.free)
+                {
+                    *kept = filesystem;
+                }
+            })
+            .or_insert(filesystem);
+    }
+    by_holds
+        .into_iter()
+        .map(|(holds, filesystem)| FolderStorage {
+            holds,
+            level: filesystem.level,
+            free: filesystem.free,
+            free_inodes: filesystem.free_inodes,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod storage_metrics_tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use goodfetch_protocol::catalog::{Product, ProtocolVersion, SharedType, SharedTypeValue};
+    use goodfetch_protocol::ops::ADDRESS;
+    use goodfetch_protocol::settings::SettingsLayer;
+    use goodfetch_protocol::storage::{SampledFolder, StorageLevel};
+    use serde_json::{Value, json};
+
+    use super::{
+        EngineFolders, Filesystem, FolderStorage, SampledFolderResolver, StorageHolds,
+        StorageSample, collect_storage_metrics, resolve_configured_folders,
+    };
+    use crate::settings::{Layers, Values, resolve};
+
+    const EXTRA_SAMPLED_FOLDER: SharedTypeValue = SharedTypeValue {
+        shared_type: SharedType::SampledFolder,
+        name: "extra",
+        description: "Test extra sampled folder.",
+        arrived_in: ProtocolVersion { major: 0, minor: 1 },
+    };
+
+    fn engine_folders() -> EngineFolders {
+        EngineFolders {
+            run_state: PathBuf::from("/disk/run_state"),
+            runs: PathBuf::from("/disk/runs"),
+            home: PathBuf::from("/disk/home"),
+            temporary: PathBuf::from("/disk/temp"),
+        }
+    }
+
+    fn filesystem(
+        folders: &[&str],
+        level: StorageLevel,
+        free: u64,
+        free_inodes: Option<u64>,
+    ) -> Filesystem {
+        Filesystem {
+            folders: folders.iter().map(PathBuf::from).collect(),
+            level,
+            free,
+            free_inodes,
+            limit: None,
+        }
+    }
+
+    fn by_holds(
+        metrics: Vec<FolderStorage>,
+    ) -> Vec<(&'static str, StorageLevel, u64, Option<u64>)> {
+        metrics
+            .into_iter()
+            .map(|entry| {
+                (
+                    entry.holds.as_str(),
+                    entry.level,
+                    entry.free,
+                    entry.free_inodes,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn collect_storage_metrics_picks_worst_level_and_lowest_free_bytes_per_holds() {
+        let folders = engine_folders();
+        let extra = StorageHolds::from_shared_type(&EXTRA_SAMPLED_FOLDER);
+        let run_state = StorageHolds::from(SampledFolder::RunState);
+        let sample = StorageSample {
+            number: 1,
+            filesystems: vec![
+                filesystem(
+                    &["/disk/run_state", "/disk/home", "/disk/temp"],
+                    StorageLevel::Normal,
+                    10_000,
+                    Some(100),
+                ),
+                filesystem(&["/extra/a"], StorageLevel::Low, 500, Some(50)),
+                filesystem(&["/extra/b"], StorageLevel::Critical, 1_000, Some(80)),
+                filesystem(&["/extra/c"], StorageLevel::Low, 200, Some(20)),
+                filesystem(&["/extra/run_state"], StorageLevel::Low, 300, Some(30)),
+            ],
+        };
+
+        // Worst level beats lower free bytes (Critical@1000 beats Low@500), and
+        // extra folder sharing a built-in holds deduplicates into one series.
+        let reported = by_holds(collect_storage_metrics(
+            &folders,
+            [
+                (extra, PathBuf::from("/extra/a").as_path()),
+                (extra, PathBuf::from("/extra/b").as_path()),
+                (run_state, PathBuf::from("/extra/run_state").as_path()),
+            ],
+            &sample,
+        ));
+        assert_eq!(
+            reported,
+            vec![
+                ("extra", StorageLevel::Critical, 1_000, Some(80)),
+                ("home", StorageLevel::Normal, 10_000, Some(100)),
+                ("run_state", StorageLevel::Low, 300, Some(30)),
+                ("temp", StorageLevel::Normal, 10_000, Some(100)),
+            ]
+        );
+
+        // Equal worst level breaks ties by lowest free bytes (Low@200 beats Low@500).
+        let tied = by_holds(collect_storage_metrics(
+            &folders,
+            [
+                (extra, PathBuf::from("/extra/a").as_path()),
+                (extra, PathBuf::from("/extra/c").as_path()),
+            ],
+            &sample,
+        ));
+        assert_eq!(
+            tied,
+            vec![
+                ("extra", StorageLevel::Low, 200, Some(20)),
+                ("home", StorageLevel::Normal, 10_000, Some(100)),
+                ("run_state", StorageLevel::Normal, 10_000, Some(100)),
+                ("temp", StorageLevel::Normal, 10_000, Some(100)),
+            ]
+        );
+    }
+
+    #[test]
+    fn collect_storage_metrics_reports_live_run_extra_without_configured_folder() {
+        let folders = engine_folders();
+        let extra = StorageHolds::from_shared_type(&EXTRA_SAMPLED_FOLDER);
+        let sample = StorageSample {
+            number: 1,
+            filesystems: vec![
+                filesystem(
+                    &["/disk/run_state", "/disk/home", "/disk/temp"],
+                    StorageLevel::Normal,
+                    10_000,
+                    Some(100),
+                ),
+                filesystem(&["/runs/r1/extra"], StorageLevel::Critical, 64, Some(4)),
+            ],
+        };
+
+        let reported = by_holds(collect_storage_metrics(
+            &folders,
+            [(extra, PathBuf::from("/runs/r1/extra").as_path())],
+            &sample,
+        ));
+        assert_eq!(
+            reported,
+            vec![
+                ("extra", StorageLevel::Critical, 64, Some(4)),
+                ("home", StorageLevel::Normal, 10_000, Some(100)),
+                ("run_state", StorageLevel::Normal, 10_000, Some(100)),
+                ("temp", StorageLevel::Normal, 10_000, Some(100)),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_configured_folders_tracks_set_change_and_clear() {
+        let extra = StorageHolds::from_shared_type(&EXTRA_SAMPLED_FOLDER);
+        let resolver: SampledFolderResolver = Arc::new(|settings| {
+            settings
+                .get::<Option<&str>>(&ADDRESS)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        });
+        let resolvers = vec![(extra, resolver)];
+        let mut last = Vec::new();
+
+        let resolve_with = |address: Option<&str>| {
+            let value = match address {
+                Some(addr) => json!({ "ops": { "address": addr } }),
+                None => json!({}),
+            };
+            let Value::Object(set) = value else {
+                panic!("settings are a table");
+            };
+            let layers = Layers {
+                user_configuration: Values::read(
+                    SettingsLayer::UserConfiguration,
+                    &set,
+                    Product::Collie,
+                )
+                .unwrap(),
+                ..Layers::default()
+            };
+            resolve(&layers, Product::Collie, Product::Collie).unwrap()
+        };
+
+        // Initially unset: no change from empty `last`.
+        assert_eq!(
+            resolve_configured_folders(&resolve_with(None), &resolvers, &mut last),
+            None
+        );
+
+        // Set at runtime.
+        assert_eq!(
+            resolve_configured_folders(
+                &resolve_with(Some("127.0.0.1:9001")),
+                &resolvers,
+                &mut last
+            ),
+            Some(vec![(extra, PathBuf::from("127.0.0.1:9001"))])
+        );
+
+        // Unchanged on next sample: no re-registration.
+        assert_eq!(
+            resolve_configured_folders(
+                &resolve_with(Some("127.0.0.1:9001")),
+                &resolvers,
+                &mut last
+            ),
+            None
+        );
+
+        // Changed to a different value.
+        assert_eq!(
+            resolve_configured_folders(
+                &resolve_with(Some("127.0.0.1:9002")),
+                &resolvers,
+                &mut last
+            ),
+            Some(vec![(extra, PathBuf::from("127.0.0.1:9002"))])
+        );
+
+        // Cleared back to unset: returns `Some(vec![])` so old watch is dropped.
+        assert_eq!(
+            resolve_configured_folders(&resolve_with(None), &resolvers, &mut last),
+            Some(vec![])
+        );
+        assert_eq!(last, Vec::new());
+
+        // Still unset: no further update.
+        assert_eq!(
+            resolve_configured_folders(&resolve_with(None), &resolvers, &mut last),
+            None
+        );
+    }
 }

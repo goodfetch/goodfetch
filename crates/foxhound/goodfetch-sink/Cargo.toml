@@ -50,7 +50,7 @@ suppaftp.workspace = true
 thiserror.workspace = true
 # A Sink's driver opens once, whichever delivery reaches it first, and its
 # delivery task waits for a commit, a retry or its stop, whichever comes first.
-tokio = { workspace = true, features = ["macros", "sync"] }
+tokio = { workspace = true, features = ["io-util", "macros", "process", "sync"] }
 # PostgreSQL and Supabase Sinks (ADR 0026; issue 1162).
 rustls = { workspace = true, features = ["ring"] }
 tokio-postgres.workspace = true

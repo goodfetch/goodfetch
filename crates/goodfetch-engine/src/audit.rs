@@ -1231,6 +1231,10 @@ impl Store {
         }
         let failed = |error: &dyn std::fmt::Display| self.failed(error);
         let connection = self.open(false)?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the Audit log store opens a one-off read connection for this scan (ADR 0138)"
+        )]
         let mut statement = connection
             .prepare("SELECT sequence, entry, hash FROM entries ORDER BY sequence")
             .map_err(|error| failed(&error))?;
@@ -1272,6 +1276,10 @@ impl Store {
         }
         let failed = |error: &dyn std::fmt::Display| self.failed(error);
         let connection = self.open(false)?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the Audit log store opens a one-off read connection for this scan (ADR 0138)"
+        )]
         let mut statement = connection
             .prepare("SELECT sequence, entry, hash FROM entries ORDER BY sequence")
             .map_err(|error| failed(&error))?;
@@ -1296,6 +1304,10 @@ impl Store {
         }
         let failed = |error: &dyn std::fmt::Display| self.failed(error);
         let connection = self.open(false)?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the Audit log store opens a one-off read connection for this scan (ADR 0138)"
+        )]
         let mut statement = connection
             .prepare(
                 "SELECT sequence, entry, hash FROM entries WHERE sequence > ?1 ORDER BY sequence",

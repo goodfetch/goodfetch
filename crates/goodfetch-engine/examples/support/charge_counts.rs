@@ -160,6 +160,10 @@ fn plant(planted: &str, outcome: Outcome, ledger: &Ledger, spare: &Connection, w
             ledger.limits().expect("invariant: the ledger opens");
         }
         ("E3.prepares", Outcome::SliceTaken) => {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "the planted prepare the prove run counts, outside the ledger (ADR 0138)"
+            )]
             spare
                 .prepare("SELECT 1")
                 .expect("invariant: a literal statement");

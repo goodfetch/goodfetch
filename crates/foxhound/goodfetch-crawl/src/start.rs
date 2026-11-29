@@ -159,7 +159,9 @@ impl CrawlRuntime {
         options: PartitionStartOptions,
         context: CallContext,
     ) -> Result<RunStarted, CallError> {
-        Box::pin(start_with_options(
+        let future: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<CrawlStarted, CallError>> + Send>,
+        > = Box::pin(start_with_options(
             params,
             Some(initial_seeds),
             Some(options),
@@ -168,9 +170,8 @@ impl CrawlRuntime {
             (self.tiers.clone(), self.sinks),
             self.redeclared.clone(),
             self.pages.clone(),
-        ))
-        .await
-        .map(|started| started.started)
+        ));
+        future.await.map(|started| started.started)
     }
 
     /// Admits links forwarded from another Partition through this Partition's
@@ -235,7 +236,7 @@ impl CrawlRuntime {
                 },
             ));
         };
-        live.run.state.seal().await.map_err(|error| {
+        live.run.browser.state.seal().await.map_err(|error| {
             CallError::protocol(
                 goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
                 format!("failed to flush Run state for `{run_id}`: {error}"),
@@ -257,7 +258,7 @@ impl CrawlRuntime {
         self.crawls
             .live(run_id)
             .await
-            .map(|live| live.run.state.epoch())
+            .map(|live| live.run.browser.state.epoch())
     }
 
     /// Returns the run folder of live Partition `run_id`, if live.
@@ -269,7 +270,7 @@ impl CrawlRuntime {
         self.crawls
             .live(run_id)
             .await
-            .map(|live| live.run.identity.folder().to_path_buf())
+            .map(|live| live.run.browser.identity.folder().to_path_buf())
     }
 
     /// Returns whether Partition `run_id` is currently live on this engine.
@@ -543,7 +544,9 @@ async fn drive_resumed_crawl(
             return;
         }
     };
-    let hooks = redeclared.record(run.identity.id(), &run.state).await;
+    let hooks = redeclared
+        .record(run.browser.identity.id(), &run.browser.state)
+        .await;
     // Boxed: the resumed delivery's future is large.
     Box::pin(delivery::resume(
         run,
@@ -633,6 +636,17 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
         .with_progress_part(Arc::new(crate::progress::CrawlProgress))
         .with_run_of_call(Arc::new(tiers.clone()))
         .with_attempt_staging(Arc::new(staging))
+        .with_sampled_folder(
+            goodfetch_engine::StorageHolds::from_shared_type(
+                &goodfetch_protocol::foxhound::warc::WARC_SAMPLED_FOLDER,
+            ),
+            Arc::new(|settings| {
+                settings
+                    .get::<Option<&str>>(&goodfetch_protocol::foxhound::warc::WARC_FOLDER)
+                    .filter(|path| !path.is_empty())
+                    .map(std::path::PathBuf::from)
+            }),
+        )
         .with_driver(
             RunKind::Crawl,
             Arc::new(move |run, context, settings| {
@@ -786,6 +800,55 @@ fn record_output_path(recording: Option<&goodfetch_protocol::run::Recording>) ->
         .map(|r| r.path.clone())
 }
 
+/// Validates settings, Labels, Datasets, Fetch tiers and Sinks before opening
+/// a crawl Run, returning the resolved Label fragments, trap-link policy,
+/// declared Labels and Dataset declarations.
+async fn validate_crawl_config(
+    params: &CrawlStartParams,
+    settings: &RunSettings,
+    pages: Option<Datasets>,
+    sinks: Sinks,
+    own_sinks: &BTreeSet<String>,
+    context: &CallContext,
+) -> Result<
+    (
+        labels::Fragments,
+        labels::TrapLinksAvoidance,
+        labels::Declared,
+        Datasets,
+    ),
+    CallError,
+> {
+    check_websub_listener(settings.resolved())?;
+    let label_settings = goodfetch_fetch_tier::LabelSettings::of(&params.labels)?;
+    check_label_session_settings(settings, &label_settings, context)?;
+    servable::check(settings.resolved(), &label_settings)?;
+    let fragments = labels::Fragments::of(settings.resolved(), &label_settings);
+    let avoid_trap_links = labels::TrapLinksAvoidance::of(settings.resolved(), &label_settings);
+    let labels = labels::Declared::of(&params.labels, fragments.clone(), settings.resolved())?;
+    labels.sends_from_login_pools(settings.resolved())?;
+    let datasets = pages.map_or_else(|| Datasets::declare(&params.datasets), Ok)?;
+    check_fetch_tiers(settings.resolved(), &labels.settings, context).await?;
+    let registered_sinks: BTreeSet<String> = context
+        .runs()
+        .sdk_handlers()
+        .await
+        .and_then(|handlers| {
+            handlers
+                .declared()
+                .get(goodfetch_protocol::foxhound::sink::SINK_KIND.as_str())
+                .cloned()
+        })
+        .unwrap_or_default();
+    sinks.check(
+        settings.resolved(),
+        datasets.declarations(),
+        own_sinks,
+        &registered_sinks,
+    )?;
+    Ok((fragments, avoid_trap_links, labels, datasets))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper uniting crawl.start and Partitioned crawl member starts without duplicating validation"
@@ -808,17 +871,8 @@ async fn start_with_options(
     let pages = code_free::declare(&mut params, &pages, &work, &context).await?;
     let own_sinks = run_own_sinks(&params.settings);
     let settings = opened_settings(&mut params, &context).await?;
-    check_websub_listener(settings.resolved())?;
-    let label_settings = goodfetch_fetch_tier::LabelSettings::of(&params.labels)?;
-    check_label_session_settings(&settings, &label_settings, &context)?;
-    servable::check(settings.resolved(), &label_settings)?;
-    let fragments = labels::Fragments::of(settings.resolved(), &label_settings);
-    let avoid_trap_links = labels::TrapLinksAvoidance::of(settings.resolved(), &label_settings);
-    let labels = labels::Declared::of(&params.labels, fragments.clone(), settings.resolved())?;
-    labels.sends_from_login_pools(settings.resolved())?;
-    let datasets = pages.map_or_else(|| Datasets::declare(&params.datasets), Ok)?;
-    FetchTiers::check(settings.resolved(), &labels.settings)?;
-    sinks.check(settings.resolved(), datasets.declarations(), &own_sinks)?;
+    let (fragments, avoid_trap_links, labels, datasets) =
+        validate_crawl_config(&params, &settings, pages, sinks, &own_sinks, &context).await?;
     let unpacked = UnpackedPartitionOptions::from_option(partition_options);
     let invariants = Invariants::of_settings(
         settings.resolved(),
@@ -1127,7 +1181,7 @@ async fn notify_personal_data(
         "The Run's schema marks personal-data field(s) {joined} (`\"{PERSONAL_DATA_KEYWORD}\": true`; Purpose: `{purpose}`): review your data-protection obligations (including the CNIL measures for AI training when Purpose is `ai-train`). The Run is not blocked (ADR 0016)."
     );
     tracing::warn!(
-        run_id = %run.identity.id(),
+        run_id = %run.browser.identity.id(),
         fields = %joined,
         purpose = %purpose,
         "{notice}"
@@ -1138,10 +1192,10 @@ async fn notify_personal_data(
         sessions: Vec::new(),
         folder: None,
     };
-    if let Err(error) = run.warnings.warn_once(warning).await {
+    if let Err(error) = run.browser.warnings.warn_once(warning).await {
         tracing::warn!(
             %error,
-            run_id = %run.identity.id(),
+            run_id = %run.browser.identity.id(),
             "the personal-data notice warning was not kept"
         );
     }
@@ -1153,7 +1207,7 @@ async fn notify_personal_data(
         actor: Actor::Engine,
         surface: Some(context.surface()),
         layer: None,
-        run_id: Some(run.identity.id().clone()),
+        run_id: Some(run.browser.identity.id().clone()),
     };
     if let Err(error) = context
         .engine()
@@ -1166,13 +1220,13 @@ async fn notify_personal_data(
                 "datasets": datasets_json,
                 "purpose": purpose,
             }),
-            run.identity.clock().timestamp(),
+            run.browser.identity.clock().timestamp(),
         )
         .await
     {
         tracing::error!(
             %error,
-            run_id = %run.identity.id(),
+            run_id = %run.browser.identity.id(),
             "the personal-data notice was not recorded in the Audit log"
         );
     }
@@ -1222,7 +1276,7 @@ async fn record_label_trap_links_off(
         actor: Actor::Engine,
         surface: Some(context.surface()),
         layer: Some(SettingsLayer::Run),
-        run_id: Some(run.identity.id().clone()),
+        run_id: Some(run.browser.identity.id().clone()),
     };
     if let Err(error) = context
         .engine()
@@ -1235,16 +1289,32 @@ async fn record_label_trap_links_off(
                 "value": false,
                 "default": (CRAWL_TRAP_LINKS_AVOID.default)(),
             }),
-            run.identity.clock().timestamp(),
+            run.browser.identity.clock().timestamp(),
         )
         .await
     {
         tracing::error!(
             %error,
-            run_id = %run.identity.id(),
+            run_id = %run.browser.identity.id(),
             "the Label-level trap-links switch-off was not recorded in the Audit log"
         );
     }
+}
+
+/// Validates `fetch.*` settings and any proved capabilities required by
+/// `fetch.backend_capabilities` (ADRs 0020 and 0033; issue 1124).
+async fn check_fetch_tiers(
+    settings: &Resolved,
+    labels: &goodfetch_fetch_tier::LabelSettings,
+    context: &CallContext,
+) -> Result<(), CallError> {
+    FetchTiers::check(settings, labels)?;
+    FetchTiers::check_backend_capabilities(
+        settings,
+        context.engine().home(),
+        &context.engine().owner().blocking_threads(),
+    )
+    .await
 }
 
 /// Starts delivery for a newly created crawl Run after applying its Limits.
@@ -1291,7 +1361,7 @@ async fn start_new(
     notify_personal_data(&run, &opening, settings.resolved(), context).await;
     record_label_trap_links_off(&run, &labels, settings.resolved(), context).await;
     let started = RunStarted {
-        run_id: run.identity.id().clone(),
+        run_id: run.browser.identity.id().clone(),
         started_as: StartedAs::New,
         lifecycle: Lifecycle::Running,
         needs: Product::Foxhound,
@@ -1299,13 +1369,14 @@ async fn start_new(
     // Its Limits hold it before its driver sends a request; a
     // crawl they cannot hold ends `failed` rather than run unheld.
     if let Err(error) = limits.give(&started, context).await {
-        run.end(delivery::failed(&run.identity, &error)).await;
+        run.end(delivery::failed(&run.browser.identity, &error))
+            .await;
         return Err(error);
     }
     let seeds = new_answers.get().cloned().unwrap_or_default();
     mark_initial_idle(&run, &settings, &seeds);
-    let code_free = CodeFree::of(crawl, &crawls, &tiers, &run.identity);
-    run.identity.spawn(delivery::drive(
+    let code_free = CodeFree::of(crawl, &crawls, &tiers, &run.browser.identity);
+    run.browser.identity.spawn(delivery::drive(
         Arc::clone(&run),
         context.clone(),
         crawls

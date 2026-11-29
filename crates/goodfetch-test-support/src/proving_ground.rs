@@ -330,11 +330,6 @@ impl ProvingGround {
         )
     }
 
-    /// The version and seed recorded in a Journey result document.
-    pub(crate) fn version_and_seed(&self) -> (&str, u64) {
-        (&self.description.version, self.description.seed)
-    }
-
     /// The address it answers on.
     pub fn address(&self) -> SocketAddr {
         self.address

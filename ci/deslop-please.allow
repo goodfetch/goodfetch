@@ -227,6 +227,7 @@ field-leak goodfetch_session_pool::pool::SessionPool::changes
 field-leak goodfetch_session_pool::pool::SessionPool::closable
 field-leak goodfetch_session_pool::pool::SessionPool::rotated
 field-leak goodfetch_test_support::observation::ObservationLog::records
+field-leak goodfetch_test_support::proving_ground::ProvingGround::description
 field-leak xtask::affected::readers::TestsFile::names
 field-leak xtask::affected::readers::TestsFile::path
 field-leak xtask::clients::Case::id

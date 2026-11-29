@@ -94,6 +94,12 @@ struct JourneyFile {
     steps: Vec<StepEntry>,
     #[serde(default)]
     expect: Vec<CheckEntry>,
+    /// The steps recorded, in the order they were.
+    #[serde(skip)]
+    recorded_steps: Vec<Recorded>,
+    /// Checks recorded that the file does not hold.
+    #[serde(skip)]
+    extra_checks: Vec<Recorded>,
 }
 
 #[derive(serde::Deserialize)]
@@ -113,6 +119,69 @@ struct StepEntry {
     text: String,
     #[serde(default)]
     manual: Option<String>,
+    #[serde(skip)]
+    taken: bool,
+}
+
+impl StepEntry {
+    fn is_untaken(&self) -> bool {
+        !self.taken
+    }
+
+    fn is_untaken_worded(&self, wording: &str) -> bool {
+        !self.taken && self.text == wording
+    }
+
+    fn has_wording(&self, wording: &str) -> bool {
+        self.text == wording
+    }
+
+    fn is_taken_or_manual(&self) -> bool {
+        self.taken || self.manual.is_some()
+    }
+
+    fn take(&mut self) {
+        self.taken = true;
+    }
+
+    fn take_if_manual(&mut self) -> Option<Recorded> {
+        if self.taken || self.manual.is_none() {
+            return None;
+        }
+        self.taken = true;
+        Some(Recorded {
+            text: self.text.clone(),
+            task: None,
+            outcome: "manual",
+        })
+    }
+
+    fn finish_if_untaken(&mut self) -> Option<Recorded> {
+        if self.taken {
+            return None;
+        }
+        self.taken = true;
+        let outcome = if self.manual.is_some() {
+            "manual"
+        } else {
+            "not_reached"
+        };
+        Some(Recorded {
+            text: self.text.clone(),
+            task: None,
+            outcome,
+        })
+    }
+}
+
+/// The outcome of claiming a step before running its body.
+enum StepClaim {
+    /// A manual step the run reached, already recorded as `manual`.
+    Manual,
+    /// The next in-order automated step (1-based number for failure messages).
+    InOrder { number: usize },
+    /// An out-of-order, repeated, or unknown step, already recorded as `failed`.
+    Misuse(String),
 }
 
 #[derive(serde::Deserialize)]
@@ -124,6 +193,10 @@ struct CheckEntry {
     /// when empty.
     #[serde(default)]
     surfaces: Vec<String>,
+    #[serde(skip)]
+    recorded: Option<Recorded>,
+    #[serde(skip)]
+    answer: Option<Value>,
 }
 
 impl CheckEntry {
@@ -141,22 +214,52 @@ impl CheckEntry {
         self.text == wording && self.task.is_none()
     }
 
+    fn is_recorded(&self) -> bool {
+        self.recorded.is_some()
+    }
+
     fn task_if_worded(&self, wording: &str) -> Option<&str> {
         (self.text == wording)
             .then_some(self.task.as_deref())
             .flatten()
     }
 
-    fn matches_task(&self, task: &str) -> bool {
-        self.task.as_deref() == Some(task)
+    fn record_plain(&mut self, outcome: &'static str) {
+        self.recorded = Some(Recorded {
+            text: self.text.clone(),
+            task: None,
+            outcome,
+        });
     }
 
-    fn unreached_record(&self) -> Recorded {
-        Recorded {
+    fn record_task(&mut self, verified: bool, answer: Value) -> &Value {
+        self.recorded = Some(Recorded {
             text: self.text.clone(),
             task: self.task.clone(),
-            outcome: "not_reached",
+            outcome: if verified { "passed" } else { "failed" },
+        });
+        self.answer.insert(answer)
+    }
+
+    fn render(&self, render: &impl Fn(&Recorded) -> Value) -> Value {
+        match &self.recorded {
+            Some(done) => render(done),
+            None => render(&Recorded {
+                text: self.text.clone(),
+                task: self.task.clone(),
+                outcome: "not_reached",
+            }),
         }
+    }
+
+    fn render_for_task(&self, task: &str) -> Option<Value> {
+        if self.task.as_deref() != Some(task) {
+            return None;
+        }
+        Some(match &self.answer {
+            Some(answer) => json!({ "id": task, "answer": answer }),
+            None => json!({ "id": task }),
+        })
     }
 }
 
@@ -187,62 +290,146 @@ impl JourneyFile {
         self.proving_ground.as_ref().map(|table| table.seed)
     }
 
-    fn step_count(&self) -> usize {
-        self.steps.len()
-    }
-
-    fn check_count(&self) -> usize {
-        self.expect.len()
-    }
-
-    fn step_is_manual(&self, index: usize) -> bool {
-        self.steps[index].manual.is_some()
-    }
-
-    fn step_text(&self, index: usize) -> &str {
-        &self.steps[index].text
-    }
-
-    fn has_step(&self, wording: &str) -> bool {
-        self.steps.iter().any(|step| step.text == wording)
-    }
-
-    fn untaken_step(&self, wording: &str, taken: &[bool]) -> Option<usize> {
-        self.steps
+    /// Advances any leading manual steps and claims `wording` if it is the
+    /// next automated step in order.
+    fn claim_step(&mut self, wording: &str) -> StepClaim {
+        let found = self
+            .steps
             .iter()
-            .enumerate()
-            .position(|(index, step)| step.text == wording && !taken[index])
+            .position(|step| step.is_untaken_worded(wording));
+        let manual_reached = found.is_some_and(|index| {
+            self.steps[..=index]
+                .iter()
+                .all(StepEntry::is_taken_or_manual)
+        });
+        self.take_manual_steps();
+        if manual_reached {
+            return StepClaim::Manual;
+        }
+        let next = self.steps.iter().position(StepEntry::is_untaken);
+        match (found, next) {
+            (Some(index), Some(next)) if index == next => {
+                self.steps[index].take();
+                StepClaim::InOrder { number: index + 1 }
+            }
+            (Some(index), next) => {
+                self.steps[index].take();
+                self.record_step(wording, "failed");
+                StepClaim::Misuse(format!(
+                    "is called before step {} `{}`",
+                    next.map_or(0, |next| next + 1),
+                    next.map_or("", |next| self.steps[next].text.as_str())
+                ))
+            }
+            (None, _) if self.steps.iter().any(|step| step.has_wording(wording)) => {
+                self.record_step(wording, "failed");
+                StepClaim::Misuse("is called a second time".to_owned())
+            }
+            (None, _) => {
+                self.record_step(wording, "failed");
+                StepClaim::Misuse(format!("is not a step of {}", self.id))
+            }
+        }
     }
 
-    fn find_plain_check(&self, wording: &str) -> Option<usize> {
-        self.expect.iter().position(|check| check.is_plain(wording))
+    fn record_step(&mut self, text: &str, outcome: &'static str) {
+        self.recorded_steps.push(Recorded {
+            text: text.to_owned(),
+            task: None,
+            outcome,
+        });
     }
 
-    fn find_task_check(&self, wording: &str) -> Option<(usize, String)> {
+    /// Records each manual step the run has reached: those before the next
+    /// automated step not yet recorded.
+    fn take_manual_steps(&mut self) {
+        for step in &mut self.steps {
+            if !step.is_untaken() {
+                continue;
+            }
+            let Some(recorded) = step.take_if_manual() else {
+                break;
+            };
+            self.recorded_steps.push(recorded);
+        }
+    }
+
+    /// Records any remaining steps when the run finishes: `manual` for
+    /// manual steps, `not_reached` for automated ones.
+    fn finish_remaining_steps(&mut self) {
+        self.take_manual_steps();
+        for step in &mut self.steps {
+            if let Some(recorded) = step.finish_if_untaken() {
+                self.recorded_steps.push(recorded);
+            }
+        }
+    }
+
+    /// Finds the unrecorded plain check worded `wording`, or records an extra
+    /// failed check and returns the misuse reason.
+    fn claim_plain_check(&mut self, wording: &str) -> Result<usize, String> {
+        let index = self.expect.iter().position(|check| check.is_plain(wording));
+        if let Some(index) = index.filter(|index| !self.expect[*index].is_recorded()) {
+            return Ok(index);
+        }
+        let misuse = if index.is_some() {
+            "is called a second time".to_owned()
+        } else {
+            format!("is not a check of {} that names no task", self.id)
+        };
+        self.extra_checks.push(Recorded {
+            text: wording.to_owned(),
+            task: None,
+            outcome: "failed",
+        });
+        Err(misuse)
+    }
+
+    fn record_plain_check(&mut self, index: usize, outcome: &'static str) {
+        self.expect[index].record_plain(outcome);
+    }
+
+    /// Finds the unrecorded task check worded `wording`, or records an extra
+    /// failed check and returns the misuse reason.
+    fn claim_task_check(&mut self, wording: &str) -> Result<(usize, String), String> {
+        let found =
+            self.expect.iter().enumerate().find_map(|(index, entry)| {
+                Some((index, entry.task_if_worded(wording)?.to_owned()))
+            });
+        let existed = found.is_some();
+        if let Some(pair) = found.filter(|(index, _)| !self.expect[*index].is_recorded()) {
+            return Ok(pair);
+        }
+        let misuse = if existed {
+            "is judged a second time".to_owned()
+        } else {
+            format!("is not a check of {} that names a task", self.id)
+        };
+        self.extra_checks.push(Recorded {
+            text: wording.to_owned(),
+            task: None,
+            outcome: "failed",
+        });
+        Err(misuse)
+    }
+
+    fn record_task_check(&mut self, index: usize, verified: bool, answer: Value) -> &Value {
+        self.expect[index].record_task(verified, answer)
+    }
+
+    fn render_steps(&self, render: impl Fn(&Recorded) -> Value) -> Vec<Value> {
+        self.recorded_steps.iter().map(render).collect()
+    }
+
+    fn render_checks(&self, render: impl Fn(&Recorded) -> Value) -> Vec<Value> {
         self.expect
             .iter()
-            .enumerate()
-            .find_map(|(index, entry)| Some((index, entry.task_if_worded(wording)?.to_owned())))
-    }
-
-    fn render_checks(
-        &self,
-        done: &[Option<Recorded>],
-        extra: &[Recorded],
-        render: impl Fn(&Recorded) -> Value,
-    ) -> Vec<Value> {
-        self.expect
-            .iter()
-            .zip(done)
-            .map(|(check, done)| match done {
-                Some(done) => render(done),
-                None => render(&check.unreached_record()),
-            })
-            .chain(extra.iter().map(&render))
+            .map(|check| check.render(&render))
+            .chain(self.extra_checks.iter().map(&render))
             .collect()
     }
 
-    fn render_tasks(&self, answers: &BTreeMap<usize, Value>) -> Vec<Value> {
+    fn render_tasks(&self) -> Vec<Value> {
         // Each named task, once per check naming it with that check's
         // answer in the checks' order, or once when no check names it.
         self.tasks()
@@ -250,12 +437,7 @@ impl JourneyFile {
                 let judged: Vec<Value> = self
                     .expect
                     .iter()
-                    .enumerate()
-                    .filter(|(_, check)| check.matches_task(task))
-                    .map(|(index, _)| match answers.get(&index) {
-                        Some(answer) => json!({ "id": task, "answer": answer }),
-                        None => json!({ "id": task }),
-                    })
+                    .filter_map(|check| check.render_for_task(task))
                     .collect();
                 if judged.is_empty() {
                     vec![json!({ "id": task })]
@@ -302,17 +484,6 @@ pub struct JourneyRun<C> {
     product: String,
     version: String,
     surface_package: Option<(String, String)>,
-    /// The steps recorded, in the order they were.
-    steps: Vec<Recorded>,
-    /// Which of the file's steps are recorded.
-    taken: Vec<bool>,
-    /// The file's checks, each once recorded.
-    checks: Vec<Option<Recorded>>,
-    /// Checks recorded that the file does not hold.
-    extra_checks: Vec<Recorded>,
-    /// The oracle's answer to each check judged, by the check's place in
-    /// the file.
-    answers: BTreeMap<usize, Value>,
     failures: Vec<String>,
     construct: C,
     agent: ureq::Agent,
@@ -494,17 +665,12 @@ impl<C> JourneyRun<C> {
                 variant: format!("{}@{surface}", journey.id),
                 armed: true,
             },
-            taken: vec![false; journey.step_count()],
-            checks: (0..journey.check_count()).map(|_| None).collect(),
             journey,
             surface: surface.to_owned(),
             engine: engine.to_owned(),
             product,
             version,
             surface_package: None,
-            steps: Vec::new(),
-            extra_checks: Vec::new(),
-            answers: BTreeMap::new(),
             failures: Vec::new(),
             construct,
             agent,
@@ -580,45 +746,21 @@ impl<C> JourneyRun<C> {
     /// drives that surface in its body, through that surface's own helper
     /// (the CLI through [`JourneyRun::command`]).
     pub fn step<R: BodyResult>(&mut self, wording: &str, body: impl FnOnce(&Self) -> R) {
-        let found = self.untaken_step(wording);
-        let manual_reached = found.is_some_and(|index| {
-            (0..=index).all(|before| self.taken[before] || self.journey.step_is_manual(before))
-        });
-        self.take_manual_steps();
-        if manual_reached {
-            // A manual step the run reached: recorded `manual` just above.
-            return;
-        }
-        let next = self.taken.iter().position(|taken| !taken);
-        let misuse = match (found, next) {
-            (Some(index), Some(next)) if index == next => None,
-            (Some(index), _) => {
-                self.taken[index] = true;
-                Some(format!(
-                    "is called before step {} `{}`",
-                    next.map_or(0, |next| next + 1),
-                    next.map_or("", |next| self.journey.step_text(next))
-                ))
+        let number = match self.journey.claim_step(wording) {
+            StepClaim::Manual => return,
+            StepClaim::Misuse(misuse) => {
+                self.fail(format!("step `{wording}` {misuse}"));
+                return;
             }
-            (None, _) if self.journey.has_step(wording) => {
-                Some("is called a second time".to_owned())
-            }
-            (None, _) => Some(format!("is not a step of {}", self.journey.id)),
+            StepClaim::InOrder { number } => number,
         };
-        if let Some(misuse) = misuse {
-            self.fail(format!("step `{wording}` {misuse}"));
-            self.record_step(wording, "failed");
-            return;
-        }
-        let index = found.expect("invariant: an in-order step was found");
-        self.taken[index] = true;
         if self.failed() {
-            self.record_step(wording, "not_reached");
+            self.journey.record_step(wording, "not_reached");
         } else if let Some(failure) = self.run_body(body) {
-            self.fail(format!("step {} `{wording}` failed: {failure}", index + 1));
-            self.record_step(wording, "failed");
+            self.fail(format!("step {number} `{wording}` failed: {failure}"));
+            self.journey.record_step(wording, "failed");
         } else {
-            self.record_step(wording, "passed");
+            self.journey.record_step(wording, "passed");
         }
     }
 
@@ -627,20 +769,12 @@ impl<C> JourneyRun<C> {
     /// `body` panics or returns an error. A check that names a task is
     /// recorded by [`JourneyRun::expect_task`].
     pub fn check<R: BodyResult>(&mut self, wording: &str, body: impl FnOnce(&Self) -> R) {
-        let index = self.journey.find_plain_check(wording);
-        let Some(index) = index.filter(|index| self.checks[*index].is_none()) else {
-            let misuse = if index.is_some() {
-                "is called a second time".to_owned()
-            } else {
-                format!("is not a check of {} that names no task", self.journey.id)
-            };
-            self.fail(format!("check `{wording}` {misuse}"));
-            self.extra_checks.push(Recorded {
-                text: wording.to_owned(),
-                task: None,
-                outcome: "failed",
-            });
-            return;
+        let index = match self.journey.claim_plain_check(wording) {
+            Ok(index) => index,
+            Err(misuse) => {
+                self.fail(format!("check `{wording}` {misuse}"));
+                return;
+            }
         };
         let outcome = if self.failed() {
             "not_reached"
@@ -650,11 +784,7 @@ impl<C> JourneyRun<C> {
         } else {
             "passed"
         };
-        self.checks[index] = Some(Recorded {
-            text: wording.to_owned(),
-            task: None,
-            outcome,
-        });
+        self.journey.record_plain_check(index, outcome);
     }
 
     /// Submits the tool's result for the check the file words `check`, one
@@ -666,21 +796,12 @@ impl<C> JourneyRun<C> {
     /// submission without its `task`: the tool's `status`, its `records`
     /// and any `files`. Returns the answer.
     pub fn expect_task(&mut self, check: &str, submission: &Value) -> Option<&Value> {
-        let found = self.journey.find_task_check(check);
-        let existed = found.is_some();
-        let Some((index, task)) = found.filter(|(index, _)| self.checks[*index].is_none()) else {
-            let misuse = if existed {
-                "is judged a second time".to_owned()
-            } else {
-                format!("is not a check of {} that names a task", self.journey.id)
-            };
-            self.fail(format!("check `{check}` {misuse}"));
-            self.extra_checks.push(Recorded {
-                text: check.to_owned(),
-                task: None,
-                outcome: "failed",
-            });
-            return None;
+        let (index, task) = match self.journey.claim_task_check(check) {
+            Ok(pair) => pair,
+            Err(misuse) => {
+                self.fail(format!("check `{check}` {misuse}"));
+                return None;
+            }
         };
         if self.failed() {
             return None;
@@ -703,13 +824,7 @@ impl<C> JourneyRun<C> {
                 "the oracle answers `{outcome}` for task `{task}` of check `{check}`"
             ));
         }
-        self.checks[index] = Some(Recorded {
-            text: check.to_owned(),
-            task: Some(task),
-            outcome: if verified { "passed" } else { "failed" },
-        });
-        self.answers.insert(index, answer);
-        self.answers.get(&index)
+        Some(self.journey.record_task_check(index, verified, answer))
     }
 
     /// Hands what the run recorded to the constructor and writes the
@@ -730,19 +845,7 @@ impl<C> JourneyRun<C> {
         D: Serialize,
     {
         let mut run = self;
-        run.take_manual_steps();
-        for index in 0..run.journey.step_count() {
-            if !run.taken[index] {
-                let outcome = if run.journey.step_is_manual(index) {
-                    "manual"
-                } else {
-                    "not_reached"
-                };
-                run.taken[index] = true;
-                let text = run.journey.step_text(index).to_owned();
-                run.record_step(&text, outcome);
-            }
-        }
+        run.journey.finish_remaining_steps();
         let facts = run.facts();
         let Self {
             mut guard,
@@ -790,38 +893,12 @@ impl<C> JourneyRun<C> {
         })
     }
 
-    /// The first step of the file worded `wording` that is not recorded yet.
-    fn untaken_step(&self, wording: &str) -> Option<usize> {
-        self.journey.untaken_step(wording, &self.taken)
-    }
-
     fn failed(&self) -> bool {
         !self.failures.is_empty()
     }
 
     fn fail(&mut self, failure: String) {
         self.failures.push(failure);
-    }
-
-    fn record_step(&mut self, text: &str, outcome: &'static str) {
-        self.steps.push(Recorded {
-            text: text.to_owned(),
-            task: None,
-            outcome,
-        });
-    }
-
-    /// Records each manual step the run has reached: those before the next
-    /// automated step not yet recorded.
-    fn take_manual_steps(&mut self) {
-        while let Some(index) = self.taken.iter().position(|taken| !taken) {
-            if !self.journey.step_is_manual(index) {
-                break;
-            }
-            self.taken[index] = true;
-            let text = self.journey.step_text(index).to_owned();
-            self.record_step(&text, "manual");
-        }
     }
 
     fn run_body<R: BodyResult>(&self, body: impl FnOnce(&Self) -> R) -> Option<String> {
@@ -867,17 +944,16 @@ impl<C> JourneyRun<C> {
             }
             entry
         };
-        let checks = self
-            .journey
-            .render_checks(&self.checks, &self.extra_checks, recorded);
-        let tasks = self.journey.render_tasks(&self.answers);
+        let steps = self.journey.render_steps(recorded);
+        let checks = self.journey.render_checks(recorded);
+        let tasks = self.journey.render_tasks();
         let mut facts = json!({
             "journey_id": self.journey.id,
             "surface": self.surface,
             "executable": { "product": self.product, "version": self.version },
             "platform": { "os": std::env::consts::OS, "arch": std::env::consts::ARCH },
             "runtime": RUNTIME,
-            "steps": self.steps.iter().map(recorded).collect::<Vec<_>>(),
+            "steps": steps,
             "checks": checks,
             "tasks": tasks,
         });
@@ -885,8 +961,11 @@ impl<C> JourneyRun<C> {
             facts["surface_package"] = json!({ "name": name, "version": version });
         }
         if let Some(proving_ground) = &self.proving_ground {
-            let (version, seed) = proving_ground.version_and_seed();
-            facts["proving_ground"] = json!({ "version": version, "seed": seed });
+            let description = proving_ground.description();
+            facts["proving_ground"] = json!({
+                "version": description.version,
+                "seed": description.seed,
+            });
         }
         facts
     }

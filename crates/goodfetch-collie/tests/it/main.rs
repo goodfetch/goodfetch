@@ -72,6 +72,7 @@ mod extractor_suite;
 #[cfg(target_os = "linux")]
 mod governor;
 mod group;
+mod group_erasure;
 mod group_limits;
 mod help;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

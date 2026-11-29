@@ -302,12 +302,3 @@ export function parseExtractPageHtml(html: string): readonly CatalogProductRecor
   }
   return [parseCatalogProductHtml(html)];
 }
-
-/** Extracts a single Proving ground catalog product page over HTTP. */
-export async function extractCatalogProductHttp(
-  startUrl: string,
-  provingGroundAddress: string,
-): Promise<readonly CatalogProductRecord[]> {
-  const { body } = await fetchProvingGroundPage(new URL(startUrl), provingGroundAddress);
-  return [parseCatalogProductHtml(body)];
-}

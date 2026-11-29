@@ -1,6 +1,6 @@
 {
   "id": "C-extraction-collie",
-  "statement": "Collie matches or beats extraction competitors on verified latency and field-level extraction quality.",
+  "statement": "Collie matches or beats extraction competitors on verified latency.",
   "decision": "D-extraction",
   "metric": "task_p50_ms_verified",
   "comparator": {

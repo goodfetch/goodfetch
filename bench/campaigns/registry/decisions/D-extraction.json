@@ -15,7 +15,7 @@
   ],
   "baseline": "collie-default",
   "primary_metric": "task_p50_ms_verified",
-  "secondary_metrics": ["verified_tasks_per_second", "pss_peak_bytes"],
+  "secondary_metrics": ["extraction_macro_f1", "verified_tasks_per_second", "pss_peak_bytes"],
   "contract_gates": ["oracle_exact", "false_success_count"],
   "delta": 0.1,
   "rule": { "kind": "non-inferiority", "alpha": 0.05, "power": 0.8, "noisy_blocks": "exclude" },

@@ -179,6 +179,7 @@ if (scenario === "browser") {
     "--password-store=basic",
     "--no-first-run",
     "--no-sandbox",
+    "--no-proxy-server",
     ...(hostName ? [`--host-resolver-rules=MAP ${hostName} 127.0.0.1`] : []),
   ];
   crawler = new PlaywrightCrawler(
@@ -192,11 +193,11 @@ if (scenario === "browser") {
           args: launchArgs,
         },
       },
-      async requestHandler({ page, request, enqueueLinks }) {
+      async requestHandler({ page, request, enqueueLinks, crawler: activeCrawler }) {
         pages += 1;
         const isFeed = (await page.locator("ul.items[data-source]").count()) > 0;
         if (isFeed) {
-          for (let scroll = 0; scroll < 20; scroll += 1) {
+          for (let scroll = 0; scroll < 30; scroll += 1) {
             const done = await page.evaluate(() => {
               const end = document.querySelector(".end");
               if (end) end.scrollIntoView();
@@ -210,7 +211,7 @@ if (scenario === "browser") {
             Array.from(document.querySelectorAll("ul.items li.item a"), (a) => a.href),
           );
           if (hrefs.length > 0 && (limit === undefined || pages < limit)) {
-            await enqueueLinks({ urls: hrefs });
+            await activeCrawler.addRequests(hrefs);
           }
           return;
         }

@@ -1,5 +1,6 @@
 // Field-level extraction quality scoring against seeded Proving ground truth
 // (spec #152, issue 185; read beside #2191's extraction speed reading).
+import type { Judgement } from "./proving-ground.ts";
 
 /** One extracted record as key/value fields. */
 export type ExtractionRecord = Readonly<Record<string, unknown>>;
@@ -33,6 +34,17 @@ function recordKey(record: ExtractionRecord, index: number): string {
   return typeof id === "string" && id.length > 0 ? id : `#${index}`;
 }
 
+function allocateUniqueKey(
+  counts: Map<string, number>,
+  record: ExtractionRecord,
+  index: number,
+): string {
+  const base = recordKey(record, index);
+  const seen = counts.get(base) ?? 0;
+  counts.set(base, seen + 1);
+  return seen === 0 ? base : `${base}#dup${seen}`;
+}
+
 function ratio(numerator: number, denominator: number): number {
   return denominator === 0 ? 1 : numerator / denominator;
 }
@@ -46,8 +58,38 @@ function valuesEqual(left: unknown, right: unknown): boolean {
 }
 
 /**
+ * Computes field-level macro F1 from the Proving ground oracle's `quality`
+ * payload (seeded ground truth per-field expected/correct counts plus missing
+ * and extra records). Returns `null` when the task reports no field quality.
+ */
+export function oracleQualityMacroF1(judgement: Judgement): number | null {
+  const quality = judgement.quality;
+  if (quality === undefined || quality.expected === 0) {
+    return null;
+  }
+  const entries = Object.entries(quality.fields);
+  if (entries.length === 0) {
+    return null;
+  }
+  const missingRecords = judgement.missing.length;
+  const extraRecords = judgement.extra.length;
+  let sumF1 = 0;
+  for (const [, score] of entries) {
+    const recall = ratio(score.correct, score.expected);
+    const presentExpected = Math.max(score.correct, score.expected - missingRecords);
+    const predictedCount = presentExpected + extraRecords;
+    const precision =
+      predictedCount === 0 ? (score.expected === 0 ? 1 : 0) : score.correct / predictedCount;
+    sumF1 += f1Score(precision, recall);
+  }
+  return sumF1 / entries.length;
+}
+
+/**
  * Scores `actual` records against seeded `expected` ground truth at the field
  * level, keyed by each record's `id` (falling back to positional index).
+ * Duplicate IDs are keyed distinctly (`<id>#dup<n>`) so extra duplicates reduce
+ * precision instead of overwriting earlier records.
  */
 export function scoreExtractionQuality(
   expected: readonly ExtractionRecord[],
@@ -55,16 +97,18 @@ export function scoreExtractionQuality(
 ): ExtractionQualityReport {
   const expectedByKey = new Map<string, ExtractionRecord>();
   const actualByKey = new Map<string, ExtractionRecord>();
+  const expectedCounts = new Map<string, number>();
+  const actualCounts = new Map<string, number>();
   const fieldNames = new Set<string>();
 
   for (const [index, record] of expected.entries()) {
-    expectedByKey.set(recordKey(record, index), record);
+    expectedByKey.set(allocateUniqueKey(expectedCounts, record, index), record);
     for (const key of Object.keys(record)) {
       fieldNames.add(key);
     }
   }
   for (const [index, record] of actual.entries()) {
-    actualByKey.set(recordKey(record, index), record);
+    actualByKey.set(allocateUniqueKey(actualCounts, record, index), record);
     for (const key of Object.keys(record)) {
       fieldNames.add(key);
     }

@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import {
   parseCatalogListingHtml,
-  parseCatalogProductHtml,
+  parseExtractPageHtml,
   serveCompetitorAdapter,
   type AdapterRunResult,
   type AdapterTask,
@@ -120,7 +120,7 @@ async function runTask(task: AdapterTask, ctx: PreparedContext): Promise<Adapter
     if (first === undefined) {
       throw new Error(`spider fetched no pages for ${task.start_url}`);
     }
-    return { status: "success", records: [parseCatalogProductHtml(first.html)] };
+    return { status: "success", records: parseExtractPageHtml(first.html) };
   }
   const seen = new Set<string>();
   const records: CatalogProductRecord[] = [];

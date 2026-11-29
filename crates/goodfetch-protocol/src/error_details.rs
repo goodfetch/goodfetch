@@ -154,6 +154,8 @@ details! {
     crate::foxhound::dataset::RecordInvalidDetails => foxhound::RECORD_INVALID,
     crate::foxhound::export::SheetCapacityExceededDetails => foxhound::SHEET_CAPACITY_EXCEEDED,
     crate::foxhound::fetch::BrowserRequiredDetails => foxhound::BROWSER_REQUIRED,
+    crate::foxhound::fetch::FetchBackendUnavailableDetails => foxhound::FETCH_BACKEND_UNAVAILABLE,
+    crate::foxhound::fetch::FetchHandlerFailedDetails => foxhound::FETCH_HANDLER_FAILED,
     crate::foxhound::fetch::ResponseNotDocumentDetails => foxhound::RESPONSE_NOT_DOCUMENT,
     crate::foxhound::frontier::PayloadInvalidDetails => foxhound::PAYLOAD_INVALID,
     crate::foxhound::frontier::PayloadSchemaChangedDetails => foxhound::PAYLOAD_SCHEMA_CHANGED,

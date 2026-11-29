@@ -217,7 +217,10 @@ fn find_widening(
             )),
             _ => None,
         }),
-        Permission::Secret { .. } | Permission::Direct => None,
+        Permission::Secret { .. }
+        | Permission::Direct
+        | Permission::TargetConnections
+        | Permission::Unblocker => None,
     }
 }
 

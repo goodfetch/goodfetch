@@ -8,6 +8,11 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# The testing kit's shared types and fake constructors (ADRs 0069, 0087 and
+# 0105): builds test values alone, never a capability.
+test-util = []
+
 # No SDK crate and no Foxhound crate (ADR 0095): `goodfetch-collie` and
 # `goodfetch-foxhound` take this one.
 [dependencies]
@@ -61,6 +66,8 @@ goodfetch-workspace-hack.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+# Turns on this crate's own `test-util` items for its unit, integration and doc tests.
+goodfetch-collie-client = { path = ".", features = ["test-util"] }
 # A Collie engine with only the engine's own operations, over area 3's
 # in-memory network (ADR 0060).
 goodfetch-engine.workspace = true

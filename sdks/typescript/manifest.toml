@@ -1195,6 +1195,15 @@ form = "read"
 [[member]]
 package = "@goodfetch/collie/testing"
 receiver = "TestEngine"
+member = "reconcile"
+entry = "none"
+reason = "Stands for a person's answer (`happened` or `did_not_happen`) about an uncertain Effect on the test engine, in the testing kit only (ADRs 0029 and 0106)."
+words = ["reconcile"]
+form = "round_trip"
+
+[[member]]
+package = "@goodfetch/collie/testing"
+receiver = "TestEngine"
 member = "close"
 entry = "none"
 reason = "Closes the connection, then removes the temporary Goodfetch home."
@@ -1220,12 +1229,68 @@ words = ["test", "engine", "options"]
 form = "type"
 
 [[member]]
+package = "@goodfetch/collie/testing"
+receiver = "(module)"
+member = "ReconciliationAnswer"
+entry = "none"
+reason = "The client package's `ReconciliationAnswer`, re-exported: a person's answer on `TestEngine.reconcile` (ADRs 0029 and 0106)."
+words = ["reconciliation", "answer"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie/testing"
+receiver = "(module)"
+member = "fakeError"
+entry = "none"
+reason = "The client package's `fakeError`, re-exported: builds a typed error instance for unit tests without an engine (ADRs 0069 and 0105)."
+words = ["fake", "error"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie/testing"
+receiver = "(module)"
+member = "FakeErrorOptions"
+entry = "none"
+reason = "The client package's `FakeErrorOptions`, re-exported: options accepted by `fakeError` (ADR 0105)."
+only = "TypeScript options object for `fakeError`; Python uses keyword arguments and Rust uses `FakeError::fake` / `fake_with_details`."
+words = ["fake", "error", "options"]
+form = "type"
+
+[[member]]
 package = "@goodfetch/collie-client/testing"
 receiver = "(module)"
 member = "TestEngineOptions"
 entry = "none"
 reason = "What a test engine starts with (ADR 0105): the connection's settings over the kit's, the environment map the kit reads, and the project file to read."
 words = ["test", "engine", "options"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-client/testing"
+receiver = "(module)"
+member = "ReconciliationAnswer"
+entry = "none"
+reason = "A person's answer (`happened` or `did_not_happen`) about an uncertain Effect on a `TestEngine` (ADRs 0029 and 0106)."
+words = ["reconciliation", "answer"]
+form = "type"
+
+[[member]]
+package = "@goodfetch/collie-client/testing"
+receiver = "(module)"
+member = "fakeError"
+entry = "none"
+reason = "Builds an instance of a generated GoodfetchError subclass with its group, retryable flag and typed details for unit tests with no engine (ADRs 0069 and 0105)."
+words = ["fake", "error"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/collie-client/testing"
+receiver = "(module)"
+member = "FakeErrorOptions"
+entry = "none"
+reason = "Options accepted by `fakeError(ErrorClass, options)` (ADR 0105)."
+only = "TypeScript options object for `fakeError`; Python uses keyword arguments and Rust uses `FakeError::fake` / `fake_with_details`."
+words = ["fake", "error", "options"]
 form = "type"
 
 [[member]]
@@ -1249,6 +1314,15 @@ form = "read"
 [[member]]
 package = "@goodfetch/collie-client/testing"
 receiver = "TestEngine"
+member = "reconcile"
+entry = "none"
+reason = "Stands for a person's answer about an uncertain Effect on the test engine, in the testing kit only (ADRs 0029 and 0106)."
+words = ["reconcile"]
+form = "round_trip"
+
+[[member]]
+package = "@goodfetch/collie-client/testing"
+receiver = "TestEngine"
 member = "close"
 entry = "none"
 reason = "Closes the connection, then removes the temporary Goodfetch home."
@@ -1263,6 +1337,16 @@ entry = "none"
 reason = "The scoped form of `close()` (ADR 0078)."
 words = ["close"]
 form = "closer"
+
+[[member]]
+package = "@goodfetch/collie-client/runtime"
+receiver = "(module)"
+member = "reconcileRunEffect"
+entry = "none"
+reason = "Reconciles an uncertain Effect in a `TestEngine`'s temporary home Run file (ADRs 0029 and 0106)."
+only = "Internal runtime helper for Product testing kits."
+words = ["reconcile", "run", "effect"]
+form = "runtime"
 
 [[member]]
 package = "@goodfetch/collie-client/runtime"
@@ -1326,6 +1410,25 @@ entry = "none"
 reason = "Opens `Foxhound.connect()`'s Connection over a transport a test holds, such as the Scripted engine's in-memory player, with no process behind it (ADR 0069)."
 words = ["connect", "over"]
 form = "opener"
+
+[[member]]
+package = "@goodfetch/foxhound/testing"
+receiver = "(module)"
+member = "fakeError"
+entry = "none"
+reason = "The client package's `fakeError`, re-exported: builds a typed error instance for unit tests without an engine (ADRs 0069 and 0105)."
+words = ["fake", "error"]
+form = "read"
+
+[[member]]
+package = "@goodfetch/foxhound/testing"
+receiver = "(module)"
+member = "FakeErrorOptions"
+entry = "none"
+reason = "The client package's `FakeErrorOptions`, re-exported: options accepted by `fakeError` (ADR 0105)."
+only = "TypeScript options object for `fakeError`; Python uses keyword arguments and Rust uses `FakeError::fake` / `fake_with_details`."
+words = ["fake", "error", "options"]
+form = "type"
 
 [[member]]
 package = "@goodfetch/collie-client/generated"

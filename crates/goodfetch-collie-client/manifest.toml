@@ -3038,6 +3038,24 @@ form = "read"
 
 [[member]]
 crate = "goodfetch-collie-client"
+receiver = "testing"
+member = "ReconciliationAnswer"
+entry = "none"
+reason = "A person's answer (`Happened` or `DidNotHappen`) about an uncertain Effect on a `TestEngine` (ADRs 0029 and 0106)."
+words = ["reconciliation", "answer"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "testing::TestEngine"
+member = "reconcile"
+entry = "none"
+reason = "Stands for a person's answer about an uncertain Effect on the test engine, in the testing kit only (ADRs 0029 and 0106)."
+words = ["reconcile"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie-client"
 receiver = "testing::TestEngine"
 member = "close"
 entry = "none"
@@ -3051,7 +3069,7 @@ receiver = "testing"
 member = "FakeError"
 entry = "none"
 reason = "The errors a program's own tests build (ADR 0105), which each Product's kit re-exports behind its `test-util` feature."
-only = "Rust builds `Error::fake` through a trait of its testing kit, since no struct literal builds an `Error` outside the crate; TypeScript's `fakeError` and Python's `fake_error` take an error class instead and are not built yet (issue 1293)."
+only = "Rust builds `Error::fake` and `Error::fake_with_details` through a trait of its testing kit, since no struct literal builds an `Error` outside the crate; TypeScript's `fakeError` and Python's `fake_error` take an error class instead."
 words = ["fake", "error"]
 form = "type"
 
@@ -3061,7 +3079,47 @@ receiver = "testing::FakeError"
 member = "fake"
 entry = "none"
 reason = "The error the engine would answer with a code, of the group and retryable flag the catalog gives it; a code neither Product knows is `internal` and not retryable."
-only = "Rust builds `Error::fake` through a trait of its testing kit, since no struct literal builds an `Error` outside the crate; TypeScript's `fakeError` and Python's `fake_error` take an error class instead and are not built yet (issue 1293)."
+only = "Rust builds `Error::fake` through a trait of its testing kit, since no struct literal builds an `Error` outside the crate; TypeScript's `fakeError` and Python's `fake_error` take an error class instead."
+words = ["fake"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "testing::FakeError"
+member = "fake_with_details"
+entry = "none"
+reason = "The error the engine would answer with a code and typed details, for a program's unit tests (ADR 0105)."
+only = "Rust's typed-details twin of `Error::fake`; TypeScript's `fakeError` and Python's `fake_error` take optional `details`."
+words = ["fake", "with", "details"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "FieldValues"
+member = "fake"
+entry = "none"
+reason = "Builds a fake `FieldValues` for a program's unit tests behind `test-util`, since it is `#[non_exhaustive]` (ADR 0105)."
+only = "Rust's `test-util` constructor for a `#[non_exhaustive]` result struct; TypeScript uses plain literals and Python constructible models."
+words = ["fake"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "FieldValues"
+member = "with_unread"
+entry = "none"
+reason = "Sets the unread fields on a fake `FieldValues` behind `test-util` (ADR 0105)."
+only = "Rust's `test-util` builder method for `FieldValues`; TypeScript uses plain literals and Python constructible models."
+words = ["with", "unread"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "StoredBytes"
+member = "fake"
+entry = "none"
+reason = "Builds a fake `StoredBytes` for a program's unit tests behind `test-util`, since it is `#[non_exhaustive]` (ADR 0105)."
+only = "Rust's `test-util` constructor for a `#[non_exhaustive]` result struct; TypeScript uses plain literals and Python constructible models."
 words = ["fake"]
 form = "read"
 

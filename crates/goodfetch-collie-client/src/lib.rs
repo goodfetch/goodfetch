@@ -61,6 +61,7 @@ mod schema;
 mod secrets;
 pub mod settings;
 mod sync;
+#[cfg(feature = "test-util")]
 pub mod testing;
 mod trace_context;
 pub mod transport;

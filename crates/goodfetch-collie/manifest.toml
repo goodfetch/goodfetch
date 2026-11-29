@@ -1770,6 +1770,15 @@ form = "read"
 [[member]]
 crate = "goodfetch-collie"
 receiver = "testing::TestEngine"
+member = "reconcile"
+entry = "none"
+reason = "Stands for a person's answer (`Happened` or `DidNotHappen`) about an uncertain Effect on the test engine, in the testing kit only (ADRs 0029 and 0106)."
+words = ["reconcile"]
+form = "round_trip"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "testing::TestEngine"
 member = "close"
 entry = "none"
 reason = "Closes the connection, then removes the temporary Goodfetch home."

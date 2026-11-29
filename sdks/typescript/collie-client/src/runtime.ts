@@ -74,6 +74,7 @@ export {
   isolated,
   makeHome,
   partsOf,
+  reconcileRunEffect,
   removeHome,
   type TestEngineParts,
 } from "./test-engine.ts";

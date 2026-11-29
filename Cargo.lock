@@ -2924,6 +2924,7 @@ dependencies = [
  "encoding_rs",
  "futures-core",
  "futures-util",
+ "goodfetch-collie-client",
  "goodfetch-conformance",
  "goodfetch-dev-workspace-hack",
  "goodfetch-encoding",

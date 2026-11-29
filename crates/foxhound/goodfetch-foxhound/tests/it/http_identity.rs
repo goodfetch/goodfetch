@@ -10,10 +10,16 @@
 //! the pinned build without launching it: a new pin whose browser sends
 //! another document request fails it.
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use data_encoding::BASE64;
+use goodfetch_engine::browser_cache::{BrowserChoice, BrowserSource, Platform, browser_source};
+use goodfetch_engine::clock::Clock;
 use goodfetch_engine::request_signing::{new_key, public_key};
+use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+use goodfetch_page::document_request::DocumentRequest;
 use goodfetch_test_support::{
     ObservedRequest, ProvingGround, TestEnv, skipped_without_gui_session,
 };
@@ -851,4 +857,101 @@ fn identified_http_crawl_with_missing_signing_secret_fails_with_secret_error() {
         finished["error"]["data"]["failure"], "missing",
         "{finished}"
     );
+}
+
+/// On Linux arm64 and musl Release-suite cells where `ci/host/distribution-chromium.sh`
+/// installs the distribution's Chromium (issue 2556; ADR 0021): a crawl forced
+/// onto `http` sends the `User-Agent` and document request header set a Label
+/// forced onto `browser` sends on its navigation, in the same order.
+///
+/// Where `Platform::current()` selects `BrowserSource::Installed` (Linux arm64
+/// and musl hosts), the engine starts without `GOODFETCH_BROWSERS_PATH` so
+/// both tiers read and launch the distribution's Chromium directly. On a
+/// static `linux-x64-musl` binary running on a glibc host (issue 2740),
+/// `Platform::current()` selects the pinned build for launches, so this also
+/// verifies that the installed distribution Chromium's `--version` derives a
+/// document request through `DocumentRequest::of_source`.
+///
+/// Excluded by `.config/nextest.toml` outside `linux-arm64-gnu`,
+/// `linux-arm64-musl` and `linux-x64-musl`.
+///
+/// Covers: story:5-121
+#[rstest]
+#[case::a_plain_http_site("access.test")]
+#[case::a_site_in_a_secure_context("access.localhost")]
+fn a_standard_sessions_http_tier_sends_the_distribution_chromiums_document_request(
+    #[case] host: &str,
+) {
+    if skipped_without_gui_session(
+        "the `http` tier sends the full build's identity, where the headless shell shows `HeadlessChrome`",
+    ) {
+        return;
+    }
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let default_source = browser_source(
+        Platform::current(),
+        &BrowserChoice::Default,
+        &BTreeMap::new(),
+    );
+    let mut engine = match default_source {
+        BrowserSource::Installed { .. } => {
+            attached_with(&env, Some(Duration::from_secs(60)), |_| {})
+        }
+        BrowserSource::Pinned { .. } => {
+            // Static linux-x64-musl on a glibc runner (#2740): still verify
+            // that the distribution's Chromium installed by
+            // `ci/host/distribution-chromium.sh` answers `--version` and
+            // derives a document request.
+            let candidates: Vec<PathBuf> = [
+                "/usr/bin/chromium",
+                "/usr/bin/chromium-browser",
+                "/usr/lib/chromium/chromium",
+            ]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+            let owner = TaskOwner::root(BlockingPolicy::Inline);
+            let derived = goodfetch_test_support::runtime().block_on(DocumentRequest::of_source(
+                BrowserSource::Installed {
+                    candidates,
+                    notice: None,
+                },
+                &[],
+                &owner.blocking_threads(),
+                &Clock::system(),
+            ));
+            assert!(
+                matches!(derived, Ok(Some(_))),
+                "expected distribution Chromium to derive a document request: {derived:?}"
+            );
+            engine(&env)
+        }
+    };
+
+    let finished = crawl_declaring(
+        &mut engine,
+        "http-identity-distribution-chromium",
+        &[
+            json!({ "url": proving_ground.url(host, "/identity?tier=http"), "label": "http" }),
+            json!({ "url": proving_ground.url(host, "/identity?tier=browser"), "label": "browser" }),
+        ],
+        &json!({
+            "http": { "settings": { "fetch": { "tier": "http" } } },
+            "browser": { "settings": { "fetch": { "tier": "browser" } } },
+        }),
+        &settings(&proving_ground, &json!({})),
+        &mut reads_nothing(),
+    );
+    assert!(engine.finished());
+    assert_eq!(finished["result"]["requests"]["succeeded"], 2, "{finished}");
+
+    let over_http = received(&proving_ground, host, "/identity?tier=http");
+    let navigated = received(&proving_ground, host, "/identity?tier=browser");
+    assert_eq!(navigated.len(), 1, "{navigated:?}");
+    assert!(
+        header(&navigated[0], "user-agent").is_some_and(|agent| agent.contains(" Chrome/")),
+        "{navigated:?}"
+    );
+    assert_eq!(over_http, navigated);
 }

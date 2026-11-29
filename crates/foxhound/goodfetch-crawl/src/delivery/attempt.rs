@@ -1248,9 +1248,14 @@ impl On<'_> {
     ) {
         let guard = self.before_request.lock().await;
         let Some(changes) = guard.as_ref() else {
+            let hand_over = if self.leased.secret_headers.is_empty() {
+                Arc::clone(hand_over)
+            } else {
+                Arc::new(hand_over.with_secret_headers(self.leased.secret_headers.clone()))
+            };
             return (
                 std::borrow::Cow::Borrowed(&self.leased.crawl_request),
-                Arc::clone(hand_over),
+                hand_over,
             );
         };
         let mut request = self.leased.crawl_request.clone();

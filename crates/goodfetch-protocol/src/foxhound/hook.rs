@@ -216,6 +216,68 @@ pub const CRAWL_HOOK_HANDLE: HandlerRequest = HandlerRequest {
 
 pub use crate::hook::{HOOK_DUPLICATE, HookDuplicateDetails};
 
+/// Whether `byte` is an RFC 9110 HTTP token byte (`tchar`).
+const fn is_http_token_byte(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'!' | b'#'
+            | b'$'
+            | b'%'
+            | b'&'
+            | b'\''
+            | b'*'
+            | b'+'
+            | b'-'
+            | b'.'
+            | b'^'
+            | b'_'
+            | b'`'
+            | b'|'
+            | b'~'
+            | b'0'..=b'9'
+            | b'A'..=b'Z'
+            | b'a'..=b'z'
+    )
+}
+
+/// Whether `(name, header)` is allowed in a crawl request's `secret_headers`
+/// (ADRs 0033, 0092 and 0104): any non-forbidden header is allowed, and
+/// `Authorization` is the one exception to ADR 0033's forbidden headers when
+/// its whole value is a Secret placeholder, optionally after an HTTP auth
+/// scheme followed by a single space (such as `Bearer `). Every other
+/// forbidden header (`Host`, `Cookie`, `Proxy-*`, method overrides) and every
+/// other `Authorization` form is refused with `header_forbidden`.
+#[must_use]
+pub fn is_allowed_crawl_secret_header(name: &str, header: &SecretHeader) -> bool {
+    if !crate::hook::is_forbidden_request_header(name) {
+        return true;
+    }
+    if !name.trim().eq_ignore_ascii_case("authorization") {
+        return false;
+    }
+    match header {
+        SecretHeader::Value {
+            prefix: None,
+            placeholder,
+        } => !placeholder.is_empty(),
+        SecretHeader::Value {
+            prefix: Some(prefix),
+            placeholder,
+        } => {
+            if placeholder.is_empty() {
+                return false;
+            }
+            if prefix.is_empty() {
+                return true;
+            }
+            prefix
+                .strip_suffix(' ')
+                .is_some_and(|scheme| !scheme.is_empty() && scheme.bytes().all(is_http_token_byte))
+        }
+        SecretHeader::Basic { .. } => false,
+    }
+}
+
 /// A Hook that can never run (ADR 0104).
 pub const HOOK_INEFFECTIVE: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "hook_ineffective",

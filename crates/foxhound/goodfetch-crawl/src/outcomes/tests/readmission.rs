@@ -85,6 +85,7 @@ fn crawl_of(count: usize) -> Connection {
                     method: goodfetch_protocol::foxhound::frontier::HttpMethod::get(),
                     body: None,
                     headers: std::collections::BTreeMap::new(),
+                    secret_headers: std::collections::BTreeMap::new(),
                     key: None,
                 },
             )
@@ -452,6 +453,7 @@ fn a_seed_added_after_the_crawls_last_look_is_not_admitted() {
             method: goodfetch_protocol::foxhound::frontier::HttpMethod::get(),
             body: None,
             headers: std::collections::BTreeMap::new(),
+            secret_headers: std::collections::BTreeMap::new(),
             key: None,
         },
     );

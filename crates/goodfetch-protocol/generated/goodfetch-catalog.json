@@ -4113,6 +4113,14 @@
           "arrived_in": "0.1",
           "description": "The crawl's Run."
         },
+        "secret_headers": {
+          "additionalProperties": {
+            "$ref": "#/$defs/SecretHeader"
+          },
+          "arrived_in": "0.1",
+          "description": "Extra request headers whose values hold Secret placeholders (ADRs 0092\nand 0104): resolved last at interception step 7, checked against the\nrequest's URL on every hop that keeps them, and never exposed to Hooks,\nroutes, logs or a program's Fetch backend. `Authorization` is allowed\nhere only when its whole value is a Secret placeholder, optionally\nafter an auth scheme such as `Bearer `, and is dropped on every\ncross-origin hop (ADR 0118).",
+          "type": "object"
+        },
         "url": {
           "arrived_in": "0.1",
           "description": "The URL to add, absolute or relative to the document's base URL.",
@@ -21214,6 +21222,14 @@
           "description": "Its priority among the requests of its domain: higher goes first,\nand a priority never orders requests of different domains (ADR\n0004); 0 by default.",
           "format": "int64",
           "type": "integer"
+        },
+        "secret_headers": {
+          "additionalProperties": {
+            "$ref": "#/$defs/SecretHeader"
+          },
+          "arrived_in": "0.1",
+          "description": "Extra request headers whose values hold Secret placeholders (ADRs 0092\nand 0104): resolved last at interception step 7, checked against the\nrequest's URL on every hop that keeps them, and never exposed to Hooks,\nroutes, logs or a program's Fetch backend. `Authorization` is allowed\nhere only when its whole value is a Secret placeholder, optionally\nafter an auth scheme such as `Bearer `, and is dropped on every\ncross-origin hop (ADR 0118).",
+          "type": "object"
         },
         "url": {
           "arrived_in": "0.1",

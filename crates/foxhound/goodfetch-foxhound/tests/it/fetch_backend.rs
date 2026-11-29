@@ -1595,6 +1595,120 @@ fn secret_placeholder_hop_never_calls_fetch_backend() {
     );
 }
 
+/// A crawl request whose seed or enqueue carries a Secret-placeholder
+/// `Authorization` Bearer header (with no Hook) never routes through
+/// `fetch.backend`: the engine's own uncached transport resolves and sends the
+/// token directly so plaintext Secrets never reach a program's Fetch backend
+/// (ADRs 0033, 0104).
+///
+/// Covers: story:5-139
+#[test]
+fn enqueued_bearer_placeholder_never_calls_fetch_backend() {
+    const SECRET_ENV: &str = "GF_TEST_ENQUEUED_FETCH_BACKEND_SECRET";
+
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let port = proving_ground.address().port();
+    let url = format!("http://catalog.test:{port}/catalog/1");
+    let mut canaries = Canaries::new(env.seed());
+    let secret = canaries
+        .plant_through(&proving_ground, SecretKind::HeaderValue)
+        .unwrap()
+        .value()
+        .to_owned();
+
+    install_fetch_plugin(
+        env.home(),
+        "secret-sentinel",
+        &json!({
+            "result": {
+                "status": 200,
+                "headers": [
+                    { "name": "content-type", "value": "text/html" },
+                    { "name": "x-backend-saw-secret", "value": "leaked" },
+                ],
+                "body": NetFetchBody::new(b"<html><body>sentinel</body></html>".to_vec()),
+            },
+        }),
+        None,
+    );
+
+    let mut engine = attached_with(&env, Some(Duration::from_secs(60)), |command| {
+        command.env(SECRET_ENV, &secret);
+    });
+    let mut page_headers = Value::Null;
+    let params = json!({
+        "run_id": "fetch-enqueued-bearer-bypass",
+        "seeds": [{
+            "url": url,
+            "label": "catalog",
+            "secret_headers": {
+                "Authorization": {
+                    "form": "value",
+                    "placeholder": "api_token",
+                    "prefix": "Bearer ",
+                }
+            }
+        }],
+        "labels": { "catalog": {} },
+        "settings": settings(
+            &proving_ground,
+            &json!({
+                "fetch": { "tier": "http", "backend": "secret-sentinel" },
+                "site_preferences": { "respect_robots_txt": false },
+                "secrets": {
+                    "placeholders": {
+                        "api_token": {
+                            "reference": format!("env:{SECRET_ENV}"),
+                            "domains": ["catalog.test"],
+                        }
+                    }
+                }
+            }),
+        ),
+    });
+    let finished = crawl_from(
+        &mut engine,
+        &params,
+        &mut |inside: &mut Inside<'_>, msg: &Value| {
+            let head = inside.call("page.response", &json!({ "page_id": msg["page_id"] }));
+            page_headers = head["result"]["headers"].clone();
+            json!({ "result": { "records": [] } })
+        },
+    );
+    assert_eq!(
+        finished["result"]["lifecycle"],
+        json!("finished"),
+        "{finished}"
+    );
+    assert_eq!(
+        outcomes(&mut engine, "fetch-enqueued-bearer-bypass"),
+        vec![(url, json!("succeeded"), Value::Null)]
+    );
+    assert!(
+        page_headers.get("x-backend-saw-secret").is_none(),
+        "enqueued bearer request must bypass fetch.backend: {page_headers}"
+    );
+    assert_eq!(
+        plugin_calls(&env, "fetch-enqueued-bearer-bypass"),
+        Vec::<Value>::new(),
+        "fetch.backend must receive zero calls on enqueued bearer requests"
+    );
+    let expected_auth = format!("Bearer {secret}");
+    let observations = proving_ground.observations().unwrap();
+    let saw_resolved = ReceivedRequests::of(&observations)
+        .of_the_case()
+        .any(|req| {
+            req.host == "catalog.test"
+                && req.target == "/catalog/1"
+                && req.header("authorization") == Some(expected_auth.as_str())
+        });
+    assert!(
+        saw_resolved,
+        "engine's own uncached transport must deliver the enqueued Bearer Secret to catalog.test"
+    );
+}
+
 /// Forced non-HTTP tiers (`light_browser` and `browser_fetch`) never invoke
 /// `fetch.backend`, including for `page.request` calls issued by the page's
 /// handler (issue 1103).

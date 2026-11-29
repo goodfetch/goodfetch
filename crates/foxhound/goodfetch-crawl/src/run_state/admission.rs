@@ -86,6 +86,7 @@ pub(crate) fn enqueue(
     let adding = Adding {
         method: &params.method,
         headers: (!params.headers.is_empty()).then_some(&params.headers),
+        secret_headers: (!params.secret_headers.is_empty()).then_some(&params.secret_headers),
         body: params.body.as_ref(),
         label: &params.label,
         payload,
@@ -390,6 +391,7 @@ pub(crate) fn links(
                 let adding = Adding {
                     method: &method,
                     headers: None,
+                    secret_headers: None,
                     body: None,
                     label: &params.label,
                     payload: payload.as_ref(),

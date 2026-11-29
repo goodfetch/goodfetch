@@ -446,10 +446,15 @@ impl Held {
     }
 
     /// The request as a route sees it, with Playwright's values (ADR
-    /// 0085's #703 note): without the Session's cookies, its body masked
-    /// with `masks` as the page's events mask it.
-    fn view(&self, masks: &Masks) -> RouteRequest {
-        let headers = self.overrides.headers.as_ref().map_or_else(
+    /// 0085's #703 note): without the Session's cookies or any Secret
+    /// placeholder header owned by the navigation, its body masked with
+    /// `masks` as the page's events mask it.
+    fn view(
+        &self,
+        masks: &Masks,
+        hidden_secrets: Option<&crate::placeholders::HeaderPlaceholders>,
+    ) -> RouteRequest {
+        let mut headers = self.overrides.headers.as_ref().map_or_else(
             || {
                 let mut headers = self.paused.headers().by_name();
                 headers.remove(COOKIE);
@@ -457,6 +462,9 @@ impl Held {
             },
             |headers| headers.iter().cloned().collect(),
         );
+        if let Some(secrets) = hidden_secrets {
+            headers.retain(|name, _| !secrets.contains_header(name));
+        }
         RouteRequest {
             url: self.url().to_owned(),
             method: self.method().to_owned(),
@@ -697,11 +705,12 @@ impl PageContext {
     /// Asks `route`'s handler about `held`, and acts on its first answer.
     async fn ask(&self, route: &Arc<Route>, held: &mut Held) -> Routed {
         let (route_id, mut slot) = self.answers.open();
+        let hidden_secrets = held.navigation.then(|| self.state.own_secrets()).flatten();
         let params = RouteHandleParams {
             id: route.call.clone(),
             route_id: route_id.clone(),
             page_id: self.sender.page_id(),
-            request: held.view(self.run.secrets.mask().masks()),
+            request: held.view(self.run.secrets.mask().masks(), hidden_secrets.as_deref()),
         };
         let Ok(mut sent) = route
             .client
@@ -1043,11 +1052,12 @@ impl PageContext {
                 // Step 6: the page's navigation gate; its lease check is
                 // asked before the command that sends the request on.
                 let gated = self.admit_gate(held, &mut command).await?;
-                // Step 7: Secret placeholder headers from before-request Hooks,
-                // added after routes and navigation gate on every admitted hop
-                // (ADRs 0092 and 0104).
-                if let Some(secrets) = &own_secrets {
-                    self.fill_own_secrets(held, secrets, &mut command).await?;
+                // Step 7: Secret placeholder headers from before-request Hooks
+                // or the crawl request, added after routes and navigation gate
+                // on every admitted hop (ADRs 0092 and 0104).
+                if let Some((secrets, drop_authorization)) = &own_secrets {
+                    self.fill_own_secrets(held, secrets, *drop_authorization, &mut command)
+                        .await?;
                 }
                 self.trace_service_worker(held, None);
                 (command, gated)
@@ -1258,19 +1268,24 @@ impl PageContext {
     }
 
     /// Checks a main-frame navigation's Secret placeholder headers against
-    /// `held`'s URL before any hop is sent, failing with `BlockedByClient` if
-    /// the hop leaves any placeholder's bound domains.
+    /// `held`'s URL before any hop is sent, dropping `Authorization` across
+    /// origins (ADR 0118) and failing with `BlockedByClient` if any remaining
+    /// placeholder leaves its bound domains.
     async fn admit_own_secrets(
         &self,
         held: &Held,
-    ) -> Result<Option<Arc<crate::placeholders::HeaderPlaceholders>>, CallError> {
-        let Some(secrets) = held.navigation.then(|| self.state.own_secrets()).flatten() else {
+    ) -> Result<Option<(Arc<crate::placeholders::HeaderPlaceholders>, bool)>, CallError> {
+        let Some((secrets, drop_authorization)) = held
+            .navigation
+            .then(|| self.state.own_secrets_for_hop(held.url()))
+            .flatten()
+        else {
             return Ok(None);
         };
-        if let Err(error) = secrets.admit(held.url()) {
+        if let Err(error) = secrets.admit_for_hop(held.url(), drop_authorization) {
             return Err(self.fail_own_secrets(held, error).await);
         }
-        Ok(Some(secrets))
+        Ok(Some((secrets, drop_authorization)))
     }
 
     /// Resolves and injects `secrets` into `command` for an admitted hop,
@@ -1280,10 +1295,16 @@ impl PageContext {
         &self,
         held: &Held,
         secrets: &crate::placeholders::HeaderPlaceholders,
+        drop_authorization: bool,
         command: &mut ContinueRequest,
     ) -> Result<(), CallError> {
         if let Err(error) = secrets
-            .fill_command(held.url(), held.paused.headers(), command)
+            .fill_command_for_hop(
+                held.url(),
+                drop_authorization,
+                held.paused.headers(),
+                command,
+            )
             .await
         {
             return Err(self.fail_own_secrets(held, error).await);

@@ -587,6 +587,16 @@ form = "read"
 [[member]]
 crate = "goodfetch-foxhound"
 receiver = "Seed"
+member = "secret_header"
+entry = "none"
+reason = "A Secret-placeholder request header a request seed is sent with, carried by `crawl.start`, with no round trip of its own."
+only = "TypeScript's `seed` takes it as its options' `secretHeaders`."
+words = ["secret", "header"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "Seed"
 member = "body"
 entry = "none"
 reason = "The body a request seed is sent with, carried by `crawl.start`, with no round trip of its own."
@@ -1516,6 +1526,16 @@ entry = "none"
 reason = "An extra request header an enqueued request is sent with, carried by `crawl_request.enqueue`, with no round trip of its own."
 only = "TypeScript's `enqueue` takes it as its options' `headers`."
 words = ["header"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "Enqueue"
+member = "secret_header"
+entry = "none"
+reason = "A Secret-placeholder request header an enqueued request is sent with, carried by `crawl_request.enqueue`, with no round trip of its own."
+only = "TypeScript's `enqueue` takes it as its options' `secretHeaders`."
+words = ["secret", "header"]
 form = "read"
 
 [[member]]
@@ -2661,6 +2681,16 @@ entry = "none"
 reason = "An extra request header an enqueued request is sent with, carried by `crawl_request.enqueue`, with no round trip of its own."
 only = "TypeScript's `enqueue` takes it as its options' `headers`."
 words = ["header"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-foxhound"
+receiver = "blocking::Enqueue"
+member = "secret_header"
+entry = "none"
+reason = "A Secret-placeholder request header an enqueued request is sent with, carried by `crawl_request.enqueue`, with no round trip of its own."
+only = "TypeScript's `enqueue` takes it as its options' `secretHeaders`."
+words = ["secret", "header"]
 form = "read"
 
 [[member]]

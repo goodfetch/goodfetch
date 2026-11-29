@@ -1409,16 +1409,17 @@ impl FetchTiers {
             tier
         };
         let (serve_transport, deferred_cache) = tier.deferred_transport();
-        let secret_hop = bind_secret_hop(run, hand_over, tier, &serve_transport)?;
+        let mut secret_hop = bind_secret_hop(run, hand_over, tier, &serve_transport, &hop.url)?;
         let fetched = follow_reading(hop, &following, &gate, on, |mut hop| {
             let lead = std::mem::replace(&mut first, false);
             let clock = &clock;
             let serve_transport = Arc::clone(&serve_transport);
-            let secret_hop = secret_hop.clone();
+            let secret_hop = secret_hop.as_mut().map(|secret| secret.for_hop(&hop.url));
             async move {
-                if let Some(secret) = &secret_hop {
+                if let Some((secret, drop_authorization)) = secret_hop {
                     return fetch_secret_hop(
                         &secret.placeholders,
+                        drop_authorization,
                         secret.transport.as_ref(),
                         &tier.bounds,
                         &mut hop,
@@ -4005,6 +4006,20 @@ fn forced(settings: &Resolved) -> Option<(FetchTier, SettingsLayer)> {
 struct SecretHop {
     placeholders: Arc<HeaderPlaceholders>,
     transport: Arc<dyn Transport>,
+    last_origin: url::Origin,
+    auth_dropped: bool,
+}
+
+impl SecretHop {
+    /// Advances cross-origin tracking for `url` and returns `(self, drop_authorization)`.
+    fn for_hop(&mut self, url: &Url) -> (Self, bool) {
+        let origin = url.origin();
+        if origin != self.last_origin {
+            self.auth_dropped = true;
+            self.last_origin = origin;
+        }
+        (self.clone(), self.auth_dropped)
+    }
 }
 
 /// Binds `hand_over`'s before-request Hook Secret placeholder headers and
@@ -4018,6 +4033,7 @@ fn bind_secret_hop(
     hand_over: &HandOver,
     tier: &HttpTier,
     serve_transport: &Arc<dyn Transport>,
+    first_url: &Url,
 ) -> Result<Option<SecretHop>, Unfollowed> {
     if hand_over.secret_headers.is_empty() {
         return Ok(None);
@@ -4060,25 +4076,29 @@ fn bind_secret_hop(
     Ok(Some(SecretHop {
         placeholders: Arc::new(placeholders),
         transport,
+        last_origin: first_url.origin(),
+        auth_dropped: false,
     }))
 }
 
-/// Checks `placeholders` against `hop`'s URL, resolves and injects the Secret
-/// headers, and fetches the hop through `transport` (which preserves Session
-/// cookies and replay recordings while bypassing coalescing and the Response
-/// cache on live Runs).
+/// Checks `placeholders` against `hop`'s URL (dropping `Authorization` once a
+/// redirect crosses origins; ADRs 0104 and 0118), resolves and injects the
+/// remaining Secret headers, and fetches the hop through `transport` (which
+/// preserves Session cookies and replay recordings while bypassing coalescing
+/// and the Response cache on live Runs).
 async fn fetch_secret_hop(
     placeholders: &HeaderPlaceholders,
+    drop_authorization: bool,
     transport: &dyn Transport,
     bounds: &FetchBounds,
     hop: &mut Hop,
     clock: &goodfetch_engine::clock::Clock,
     own: OwnDocument<'_>,
 ) -> Result<Fetched, FetchFailure> {
-    placeholders.admit(hop.url.as_str())?;
+    placeholders.admit_for_hop(hop.url.as_str(), drop_authorization)?;
     let mut pairs = std::mem::take(&mut hop.headers).into_pairs();
     placeholders
-        .apply_to_headers(hop.url.as_str(), &mut pairs)
+        .apply_to_headers_for_hop(hop.url.as_str(), drop_authorization, &mut pairs)
         .await?;
     hop.headers = crate::headers::Headers::from_pairs(pairs);
     fetch_accepting(transport, hop, bounds, clock, Some(own)).await

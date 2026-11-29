@@ -11,7 +11,7 @@ product = "foxhound"
 
 [suite]
 name = "fetch"
-version = "11"
+version = "12"
 
 [[capability]]
 name = "fetch.tier.http"
@@ -49,6 +49,10 @@ covers = ["story:5-124", "setting:fetch.redirect.max", "error:too_many_redirects
 [[capability.case]]
 id = "each-redirect-status-sends-its-next-hop-with-the-method-and-body-fetch-specifies"
 covers = ["story:5-124"]
+
+[[capability.case]]
+id = "an-authorization-header-is-dropped-across-origins-and-kept-on-the-same-origin"
+covers = ["story:5-124", "story:5-139"]
 
 [[capability.case]]
 id = "a-3xx-fetch-does-not-follow-fails-with-response-not-ok-unless-crawl-handle-statuses-lists-it"

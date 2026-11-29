@@ -6,6 +6,10 @@
 //! service worker. A hop outside them is never sent: the request fails with
 //! `secret_domain_not_allowed`, so a redirect to another domain carries no
 //! value there. A request with no placeholder costs nothing more.
+//!
+//! Size: one concern, binding, domain-checking and resolving Secret
+//! placeholders for headers and JSON bodies across `page.request`, routes and
+//! crawl navigations.
 
 use std::collections::BTreeMap;
 
@@ -94,6 +98,15 @@ impl HeaderPlaceholders {
         }))
     }
 
+    /// Whether `name` is one of these bound headers, compared ASCII
+    /// case-insensitively.
+    #[must_use]
+    pub fn contains_header(&self, name: &str) -> bool {
+        self.headers
+            .iter()
+            .any(|header| header.name.eq_ignore_ascii_case(name))
+    }
+
     /// Checks whether a hop to `url` may carry every bound header's secret,
     /// before any value is resolved or sent.
     ///
@@ -102,8 +115,26 @@ impl HeaderPlaceholders {
     /// `secret_domain_not_allowed` when the hop's host is outside any bound
     /// placeholder's domains.
     pub fn admit(&self, url: &str) -> Result<(), CallError> {
+        self.admit_for_hop(url, false)
+    }
+
+    /// Checks whether a hop to `url` may carry every bound header's secret
+    /// that survives onto this hop: when `drop_authorization` is set (after a
+    /// cross-origin redirect; ADRs 0104 and 0118), `Authorization` is dropped
+    /// rather than checked against its binding, so a cross-origin hop outside
+    /// its domains drops the header instead of raising
+    /// `secret_domain_not_allowed`.
+    ///
+    /// # Errors
+    ///
+    /// `secret_domain_not_allowed` when the hop's host is outside any
+    /// remaining bound placeholder's domains.
+    pub fn admit_for_hop(&self, url: &str, drop_authorization: bool) -> Result<(), CallError> {
         let host = host_of(url);
         for header in &self.headers {
+            if drop_authorization && header.name.eq_ignore_ascii_case("authorization") {
+                continue;
+            }
             if !secrets::allowed(&host, &header.bound.domains) {
                 return Err(secret_error(&SecretError::DomainNotAllowed {
                     placeholder: header.bound.placeholder.clone(),
@@ -130,9 +161,30 @@ impl HeaderPlaceholders {
     /// Dropping the future abandons pending resolutions; resolved values stay
     /// registered in the Run's `Mask`.
     pub async fn resolve_for(&self, url: &str) -> Result<Vec<(String, SecretString)>, CallError> {
+        self.resolve_for_hop(url, false).await
+    }
+
+    /// Resolves every bound header that survives onto the admitted hop to
+    /// `url`, skipping `Authorization` when `drop_authorization` is set.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::resolve_for`].
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`Self::resolve_for`].
+    pub async fn resolve_for_hop(
+        &self,
+        url: &str,
+        drop_authorization: bool,
+    ) -> Result<Vec<(String, SecretString)>, CallError> {
         let host = host_of(url);
         let mut resolved = Vec::with_capacity(self.headers.len());
         for header in &self.headers {
+            if drop_authorization && header.name.eq_ignore_ascii_case("authorization") {
+                continue;
+            }
             let purpose = Purpose {
                 placeholder: &header.bound.placeholder,
                 domain: Some(&host),
@@ -169,7 +221,29 @@ impl HeaderPlaceholders {
         url: &str,
         headers: &mut Vec<(String, String)>,
     ) -> Result<(), CallError> {
-        let resolved = self.resolve_for(url).await?;
+        self.apply_to_headers_for_hop(url, false, headers).await
+    }
+
+    /// As [`Self::apply_to_headers`], dropping `Authorization` when
+    /// `drop_authorization` is set (after a cross-origin hop; ADRs 0104, 0118).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::resolve_for`].
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`Self::resolve_for`].
+    pub async fn apply_to_headers_for_hop(
+        &self,
+        url: &str,
+        drop_authorization: bool,
+        headers: &mut Vec<(String, String)>,
+    ) -> Result<(), CallError> {
+        if drop_authorization {
+            headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case("authorization"));
+        }
+        let resolved = self.resolve_for_hop(url, drop_authorization).await?;
         if resolved.is_empty() {
             return Ok(());
         }
@@ -200,8 +274,42 @@ impl HeaderPlaceholders {
         sent: RequestHeaders<'_>,
         command: &mut ContinueRequest,
     ) -> Result<(), CallError> {
-        let resolved = self.resolve_for(url).await?;
-        if resolved.is_empty() {
+        self.fill_command_for_hop(url, false, sent, command).await
+    }
+
+    /// Resolves and injects these headers into `command` for the admitted hop
+    /// to `url`, replacing any existing header of the same name (case-insensitively).
+    /// When `drop_authorization` is set, strips any carried `Authorization`
+    /// header and skips injecting it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::resolve_for`].
+    ///
+    /// # Cancel safety
+    ///
+    /// As [`Self::resolve_for`].
+    pub(crate) async fn fill_command_for_hop(
+        &self,
+        url: &str,
+        drop_authorization: bool,
+        sent: RequestHeaders<'_>,
+        command: &mut ContinueRequest,
+    ) -> Result<(), CallError> {
+        let resolved = self.resolve_for_hop(url, drop_authorization).await?;
+        let must_strip_auth = drop_authorization
+            && (command.headers.as_ref().map_or_else(
+                || {
+                    sent.iter()
+                        .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                },
+                |entries| {
+                    entries
+                        .iter()
+                        .any(|entry| entry.name.eq_ignore_ascii_case("authorization"))
+                },
+            ));
+        if resolved.is_empty() && !must_strip_auth {
             return Ok(());
         }
         let mut entries = command.headers.take().unwrap_or_else(|| {
@@ -212,6 +320,9 @@ impl HeaderPlaceholders {
                 })
                 .collect()
         });
+        if drop_authorization {
+            entries.retain(|entry| !entry.name.eq_ignore_ascii_case("authorization"));
+        }
         entries.retain(|entry| {
             !resolved
                 .iter()

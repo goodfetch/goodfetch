@@ -1809,6 +1809,7 @@ class RequestSeed(BaseModel):
 
     model_config = ConfigDict(
         extra="forbid",
+        arbitrary_types_allowed=True,
     )
     body: HttpBody | None = None
     """The body it is sent with, if any."""
@@ -1841,6 +1842,16 @@ class RequestSeed(BaseModel):
     Its priority among the requests of its domain: higher goes first,
     and a priority never orders requests of different domains (ADR
     0004); 0 by default.
+    """
+    secret_headers: dict[str, SecretHeader] | None = None
+    """
+    Extra request headers whose values hold Secret placeholders (ADRs 0092
+    and 0104): resolved last at interception step 7, checked against the
+    request's URL on every hop that keeps them, and never exposed to Hooks,
+    routes, logs or a program's Fetch backend. `Authorization` is allowed
+    here only when its whole value is a Secret placeholder, optionally
+    after an auth scheme such as `Bearer `, and is dropped on every
+    cross-origin hop (ADR 0118).
     """
     url: str
     """Its URL."""
@@ -2907,6 +2918,16 @@ class CrawlRequestEnqueueParams(BaseModel):
     """
     run_id: RunId
     """The crawl's Run."""
+    secret_headers: dict[str, SecretHeader] | None = None
+    """
+    Extra request headers whose values hold Secret placeholders (ADRs 0092
+    and 0104): resolved last at interception step 7, checked against the
+    request's URL on every hop that keeps them, and never exposed to Hooks,
+    routes, logs or a program's Fetch backend. `Authorization` is allowed
+    here only when its whole value is a Secret placeholder, optionally
+    after an auth scheme such as `Bearer `, and is dropped on every
+    cross-origin hop (ADR 0118).
+    """
     url: str
     """The URL to add, absolute or relative to the document's base URL."""
 

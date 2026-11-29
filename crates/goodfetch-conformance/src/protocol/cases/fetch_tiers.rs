@@ -44,6 +44,7 @@ pub(crate) enum Case {
     UnprocessedRequestIsResent,
     RedirectLoopCostsItsCountAndOne,
     RedirectsSendTheFetchMethods,
+    AuthorizationDroppedAcrossOrigins,
     OtherRedirectsAreNotOk,
     HopsGoThroughTheGate,
     HopsGoThroughTheFrontier,
@@ -92,6 +93,9 @@ impl Case {
             }
             "each-redirect-status-sends-its-next-hop-with-the-method-and-body-fetch-specifies" => {
                 Some(Self::RedirectsSendTheFetchMethods)
+            }
+            "an-authorization-header-is-dropped-across-origins-and-kept-on-the-same-origin" => {
+                Some(Self::AuthorizationDroppedAcrossOrigins)
             }
             "a-3xx-fetch-does-not-follow-fails-with-response-not-ok-unless-crawl-handle-statuses-lists-it" => {
                 Some(Self::OtherRedirectsAreNotOk)
@@ -183,6 +187,9 @@ impl Case {
             Self::UnprocessedRequestIsResent => edge::resent(connection, site, checks),
             Self::RedirectLoopCostsItsCountAndOne => chain::redirect_loop(connection, site, checks),
             Self::RedirectsSendTheFetchMethods => chain::redirect_methods(connection, site, checks),
+            Self::AuthorizationDroppedAcrossOrigins => {
+                chain::redirect_authorization(connection, home, site, checks)
+            }
             Self::OtherRedirectsAreNotOk => chain::not_followed(connection, site, checks),
             Self::HopsGoThroughTheGate => chain::gated_hops(connection, site, checks),
             Self::HopsGoThroughTheFrontier => chain::frontier_hops(connection, site, checks),

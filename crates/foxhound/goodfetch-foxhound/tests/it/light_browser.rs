@@ -1012,15 +1012,15 @@ fn the_light_browser_bridge_refuses_a_scripts_cross_host_fetch_while_serving_the
         .flatten()
         .filter(|connection| connection["listener"] == "target")
         .count();
-    let lightpanda_served_page = observations["requests"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let lightpanda_served_page = proving_ground
+        .received_requests()
+        .unwrap()
+        .of_the_case()
         .any(|request| {
-            request["target"] == "/cross-host-refused"
-                && serde_json::to_string(request)
-                    .unwrap()
-                    .contains("Lightpanda/")
+            request.target == "/cross-host-refused"
+                && request
+                    .header("user-agent")
+                    .is_some_and(|ua| ua.contains("Lightpanda/"))
         });
     assert_eq!(handled.len(), 1, "expected one handled page: {report}");
     let (tier, html) = &handled[0];
@@ -1111,18 +1111,16 @@ fn a_forced_light_browser_serves_evaluate_wait_for_function_and_reload_on_one_pr
             json!({ "result": { "records": [] } })
         },
     );
-    let observations = proving_ground.observations().unwrap();
+    let received = proving_ground.received_requests().unwrap();
     assert!(engine.finished());
 
-    let lightpanda_requests = observations["requests"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let lightpanda_requests = received
+        .of_the_case()
         .filter(|request| {
-            matches!(request["target"].as_str(), Some("/blog/1" | "/blog/2"))
-                && serde_json::to_string(request)
-                    .unwrap()
-                    .contains("Lightpanda/")
+            matches!(request.target.as_str(), "/blog/1" | "/blog/2")
+                && request
+                    .header("user-agent")
+                    .is_some_and(|ua| ua.contains("Lightpanda/"))
         })
         .count();
     let expected = |path: &str| {

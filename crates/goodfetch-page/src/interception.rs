@@ -781,10 +781,16 @@ struct OwnSent {
     overrides: Overrides,
     /// Extra headers merged onto the browser's request headers.
     extra_headers: BTreeMap<String, String>,
-    /// Secret placeholder headers returned by `before_request` Hooks, checked
-    /// and resolved at every hop of the main-frame navigation (ADRs 0092 and
-    /// 0104).
+    /// Secret placeholder headers returned by `before_request` Hooks or
+    /// carried on the crawl request, checked and resolved at every hop of the
+    /// main-frame navigation (ADRs 0092 and 0104).
     secret_headers: Option<Arc<HeaderPlaceholders>>,
+    /// The origin of the most recent hop of this navigation, used to drop
+    /// `Authorization` permanently once any hop goes cross-origin (ADR 0118).
+    last_origin: url::Origin,
+    /// Whether a cross-origin hop has already occurred in this navigation's
+    /// redirect chain, so `Authorization` stays dropped on every subsequent hop.
+    authorization_dropped: bool,
 }
 
 impl PageState {
@@ -803,13 +809,15 @@ impl PageState {
     /// main-frame request to `url` that no redirect sent, when the
     /// navigation call going on fetches that document.
     fn own(&self, url: &str, paused_headers: RequestHeaders<'_>) -> Option<Overrides> {
-        let own = lock(&self.own);
-        let own = own.as_ref()?;
+        let mut own = lock(&self.own);
+        let own = own.as_mut()?;
         let mut url = url::Url::parse(url).ok()?;
         url.set_fragment(None);
         if url != own.url {
             return None;
         }
+        own.last_origin = own.url.origin();
+        own.authorization_dropped = false;
         let mut overrides = own.overrides.clone();
         if !own.extra_headers.is_empty() {
             let mut merged = paused_headers.by_name();
@@ -823,11 +831,30 @@ impl PageState {
     }
 
     /// Secret placeholder headers active on the current crawl request's own
-    /// main-frame navigation (every hop, redirects included).
+    /// main-frame navigation, without advancing cross-origin state (used to
+    /// hide secret header names from route views).
     fn own_secrets(&self) -> Option<Arc<HeaderPlaceholders>> {
         lock(&self.own)
             .as_ref()
             .and_then(|own| own.secret_headers.as_ref().map(Arc::clone))
+    }
+
+    /// Secret placeholder headers active on the current crawl request's own
+    /// main-frame navigation for a hop to `url`, together with whether
+    /// `Authorization` has been dropped by a cross-origin hop (ADRs 0104 and
+    /// 0118).
+    fn own_secrets_for_hop(&self, url: &str) -> Option<(Arc<HeaderPlaceholders>, bool)> {
+        let mut guard = lock(&self.own);
+        let own = guard.as_mut()?;
+        let secrets = own.secret_headers.as_ref().map(Arc::clone)?;
+        if let Ok(parsed) = url::Url::parse(url) {
+            let origin = parsed.origin();
+            if origin != own.last_origin {
+                own.authorization_dropped = true;
+                own.last_origin = origin;
+            }
+        }
+        Some((secrets, own.authorization_dropped))
     }
 
     /// Records `Set-Cookie` headers delivered by
@@ -2114,6 +2141,7 @@ impl PageInterception {
         url.set_fragment(None);
         let state = self.held().cloned();
         if let Some(state) = &state {
+            let last_origin = url.origin();
             *lock(&state.own) = Some(OwnSent {
                 url,
                 overrides: Overrides {
@@ -2123,6 +2151,8 @@ impl PageInterception {
                 },
                 extra_headers: own.headers.cloned().unwrap_or_default(),
                 secret_headers: secret_headers.map(Arc::new),
+                last_origin,
+                authorization_dropped: false,
             });
         }
         OwnFetchSent(state)

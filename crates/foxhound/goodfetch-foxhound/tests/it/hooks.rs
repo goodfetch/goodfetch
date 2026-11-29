@@ -196,6 +196,10 @@ fn answer_bound_secret_hook(hook: &str) -> Value {
                         "form": "value",
                         "placeholder": "api_token",
                         "prefix": "Bearer ",
+                    },
+                    "X-Api-Key": {
+                        "form": "value",
+                        "placeholder": "api_token",
                     }
                 }
             }
@@ -203,7 +207,7 @@ fn answer_bound_secret_hook(hook: &str) -> Value {
         "inspect_and_overwrite" => json!({
             "result": {
                 "headers": {
-                    "Authorization": "Bearer plain-overwrite-attempt",
+                    "X-Api-Key": "plain-overwrite-attempt",
                     "X-Added-By-Second": "kept",
                 },
                 "secret_headers": {
@@ -313,17 +317,21 @@ fn a_before_request_hook_secret_placeholder_reaches_bound_domain_and_later_hooks
         json!("api_token")
     );
 
-    // Proving ground saw the exact Label-bound canary in Authorization (never
-    // the Run's fallback or the second Hook's overwrite attempt).
+    // Proving ground saw the exact Label-bound canary in Authorization and
+    // X-Api-Key (never the Run's fallback or the second Hook's overwrite
+    // attempts).
     let sightings = canaries.sightings(&proving_ground).unwrap();
     assert!(
         !sightings.is_empty()
+            && sightings
+                .iter()
+                .any(|s| s.part == "header:authorization" && s.placement == Placement::Planted)
+            && sightings.iter().any(|s| s.part == "header:x-api-key")
             && sightings.iter().all(|s| {
-                s.placement == Placement::Planted
-                    && s.host == HOOK_ENDPOINT_HOST
-                    && s.part == "header:authorization"
+                s.host == HOOK_ENDPOINT_HOST
+                    && matches!(s.part.as_str(), "header:authorization" | "header:x-api-key")
             }),
-        "expected planted canary in Authorization on {HOOK_ENDPOINT_HOST}, got {sightings:?}"
+        "expected canary in Authorization and X-Api-Key on {HOOK_ENDPOINT_HOST}, got {sightings:?}"
     );
 
     assert_no_secret_leaks(&canaries, &env, &replies, &stderr);
@@ -401,7 +409,7 @@ fn a_before_request_hook_secret_placeholder_is_dropped_on_cross_domain_redirect(
                 return json!({
                     "result": {
                         "secret_headers": {
-                            "Authorization": {
+                            "X-Api-Key": {
                                 "form": "value",
                                 "placeholder": "api_token",
                                 "prefix": "Bearer ",
@@ -466,7 +474,7 @@ fn a_before_request_hook_secret_placeholder_is_dropped_on_cross_domain_redirect(
         !sightings.is_empty()
             && sightings
                 .iter()
-                .all(|s| { s.placement == Placement::Planted && s.host == HOOK_ENDPOINT_HOST }),
+                .all(|s| s.host == HOOK_ENDPOINT_HOST && s.part == "header:x-api-key"),
         "secret canary must only appear on {HOOK_ENDPOINT_HOST}, got {sightings:?}"
     );
 }
@@ -659,5 +667,442 @@ fn single_before_request_hook_duplicate_secret_headers_fails_with_invalid_params
         outcome["error"]["code"],
         json!("invalid_params"),
         "{outcome}\n{stderr}"
+    );
+}
+
+fn bearer_placeholder(placeholder: &str, prefix: Option<&str>) -> Value {
+    let mut header = json!({ "form": "value", "placeholder": placeholder });
+    if let Some(prefix) = prefix {
+        header["prefix"] = json!(prefix);
+    }
+    json!({ "Authorization": header })
+}
+
+fn bearer_crawl_settings(proving_ground: &ProvingGround, tier: &str) -> Value {
+    hook_settings(
+        proving_ground,
+        tier,
+        &json!({
+            "api_token": {
+                "reference": format!("env:{HOOK_SECRET_ENV}"),
+                "domains": [HOOK_BOUND_DOMAIN],
+            }
+        }),
+    )
+}
+
+fn secret_audit_domains(engine: &mut goodfetch_test_client::Attached, run_id: &str) -> Vec<String> {
+    let audit = engine.call("audit-export", "audit.export", &json!({}), &mut |_| None);
+    audit["result"]["entries"]
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .filter(|entry| {
+                    entry["kind"] == json!("secret_reference_used")
+                        && entry["run_id"] == json!(run_id)
+                        && entry["details"]["placeholder"] == json!("api_token")
+                })
+                .filter_map(|entry| entry["details"]["domain"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+struct BearerCrawlObserved {
+    replies: Vec<Value>,
+    route_headers: Vec<Value>,
+    hook_plain_headers: Vec<Value>,
+}
+
+fn send_reply(engine: &mut goodfetch_test_client::Attached, id: &Value, result: &Value) {
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    }));
+}
+
+fn drive_bearer_crawl(
+    engine: &mut goodfetch_test_client::Attached,
+    params: &Value,
+    tier: &str,
+    seed_url: &str,
+    enqueued_url: &str,
+) -> BearerCrawlObserved {
+    let mut start_params = params.clone();
+    start_params["settings"]["crawl"]["handler"] = json!({ "concurrency": 1 });
+    let run_id = start_params["run_id"].as_str().unwrap().to_owned();
+    engine.send(&json!({
+        "jsonrpc": "2.0",
+        "id": "start",
+        "method": "crawl.start",
+        "params": start_params,
+    }));
+    let mut replies = Vec::new();
+    let mut route_headers: Vec<Value> = Vec::new();
+    let mut hook_plain_headers: Vec<Value> = Vec::new();
+    let mut routed_sessions: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut call_seq = 0u32;
+    loop {
+        let message = engine
+            .next()
+            .expect("the engine closed before the Run ended");
+        replies.push(message.clone());
+        match message["method"].as_str() {
+            Some("crawl_hook.handle") => {
+                let hook = message["params"]["hook"].as_str().unwrap_or_default();
+                hook_plain_headers.push(message["params"]["crawl_request"]["headers"].clone());
+                let result = if hook == "attach_bearer" {
+                    json!({ "secret_headers": bearer_placeholder("api_token", None) })
+                } else {
+                    json!({})
+                };
+                send_reply(engine, &message["id"], &result);
+            }
+            Some("route.handle") => {
+                route_headers.push(message["params"]["request"]["headers"].clone());
+                call_seq += 1;
+                let req_id = format!("route-cont-{call_seq}");
+                let cont = engine.call(
+                    &req_id,
+                    "route.continue",
+                    &json!({ "route_id": message["params"]["route_id"] }),
+                    &mut |_| None,
+                );
+                replies.push(cont);
+                send_reply(engine, &message["id"], &json!({}));
+            }
+            Some("crawl_request.handle") => {
+                let req_url = message["params"]["crawl_request"]["url"]
+                    .as_str()
+                    .unwrap_or_default();
+                if tier == "browser"
+                    && let Some(session_id) = message["params"]["session"]["id"].as_str()
+                    && routed_sessions.insert(session_id.to_owned())
+                {
+                    call_seq += 1;
+                    let req_id = format!("session-route-{call_seq}");
+                    let routed = engine.call(
+                        &req_id,
+                        "session.route",
+                        &json!({ "session_id": session_id, "pattern": "**/*" }),
+                        &mut |_| None,
+                    );
+                    replies.push(routed);
+                }
+                if req_url == seed_url {
+                    call_seq += 1;
+                    let req_id = format!("enq-{call_seq}");
+                    let enq = engine.call(
+                        &req_id,
+                        "crawl_request.enqueue",
+                        &json!({
+                            "run_id": run_id,
+                            "crawl_request_id": message["params"]["crawl_request"]["id"],
+                            "lease_epoch": message["params"]["lease_epoch"],
+                            "url": enqueued_url,
+                            "label": "enqueued",
+                            "secret_headers": bearer_placeholder("api_token", Some("Bearer ")),
+                        }),
+                        &mut |_| None,
+                    );
+                    assert_eq!(enq["result"]["kind"], json!("added"), "{enq}");
+                    replies.push(enq);
+                }
+                send_reply(engine, &message["id"], &json!({ "records": [] }));
+            }
+            _ if message["id"] == "start" => {
+                assert_eq!(message["result"]["run_id"], json!(run_id), "{message}");
+                engine.send(&json!({
+                    "jsonrpc": "2.0",
+                    "id": "finish",
+                    "method": "run.finish",
+                    "params": { "run_id": run_id },
+                }));
+            }
+            _ if message["id"] == "finish" => {
+                assert_eq!(
+                    message["result"]["lifecycle"],
+                    json!("finished"),
+                    "{message}"
+                );
+                break;
+            }
+            _ => {}
+        }
+    }
+    BearerCrawlObserved {
+        replies,
+        route_headers,
+        hook_plain_headers,
+    }
+}
+
+/// A Secret-placeholder `Authorization` Bearer header from an enqueue and from
+/// a `before_request` Hook reaches the Proving ground's API, stays kept across
+/// a same-origin redirect, is dropped across a cross-origin redirect even when
+/// the target is outside the binding's domains (drop wins over
+/// `secret_domain_not_allowed`), never appears in any Hook's view, route's
+/// view, reply, log or file on disk, and resolves once per Run (ADRs 0092,
+/// 0104, 0118).
+///
+/// Covers: story:5-139, setting:secrets.placeholders
+#[rstest::rstest]
+#[case::http("http")]
+#[case::browser("browser")]
+fn bearer_placeholder_from_enqueue_and_hook_reaches_api_drops_cross_origin_and_never_leaks(
+    #[case] tier: &str,
+) {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 776).unwrap();
+    let mut canaries = Canaries::new(env.seed());
+    let secret_value = canaries
+        .plant_through(&proving_ground, SecretKind::HeaderValue)
+        .unwrap()
+        .value()
+        .to_owned();
+    let cache = (tier == "browser")
+        .then(|| browser_cache(&env).expect("Playwright's Chrome for Testing is installed"));
+    let mut engine = attached_with(&env, Some(Duration::from_secs(90)), |command| {
+        command.env(HOOK_SECRET_ENV, &secret_value);
+        if let Some(cache) = &cache {
+            command.env(BROWSERS_PATH_VARIABLE, cache);
+        }
+    });
+
+    let seed_url = proving_ground.url(HOOK_ENDPOINT_HOST, "/api/record?from=seed");
+    let enqueued_url = proving_ground.url(HOOK_ENDPOINT_HOST, "/api/record?from=enqueue");
+    let hook_url = proving_ground.url(HOOK_ENDPOINT_HOST, "/api/record?from=hook");
+    let cross_origin_url = redirect_url(
+        &proving_ground,
+        302,
+        HOOK_ELSEWHERE_HOST,
+        "/api/record?from=cross",
+    );
+    let same_origin_url = redirect_url(
+        &proving_ground,
+        302,
+        HOOK_ENDPOINT_HOST,
+        "/api/record?from=same",
+    );
+    let run_id = format!("bearer-token-{tier}");
+
+    let params = json!({
+        "run_id": run_id,
+        "seeds": [
+            { "url": seed_url, "label": "enqueued", "secret_headers": bearer_placeholder("api_token", Some("Bearer ")) },
+            { "url": hook_url, "label": "hooked" },
+            { "url": cross_origin_url, "label": "enqueued", "secret_headers": bearer_placeholder("api_token", Some("Bearer ")) },
+            { "url": same_origin_url, "label": "enqueued", "secret_headers": bearer_placeholder("api_token", Some("Bearer ")) },
+        ],
+        "labels": { "enqueued": {}, "hooked": {} },
+        "settings": bearer_crawl_settings(&proving_ground, tier),
+        "hooks": [
+            { "name": "attach_bearer", "stage": "before_request", "labels": ["hooked"] },
+            { "name": "observe_before", "stage": "before_request" },
+            { "name": "observe_after", "stage": "after_response" },
+        ],
+    });
+
+    let mut observed = drive_bearer_crawl(&mut engine, &params, tier, &seed_url, &enqueued_url);
+    let outcome_list = outcomes(&mut engine, &run_id);
+    let audit_domains = secret_audit_domains(&mut engine, &run_id);
+    let (rest, stderr) = engine.finish_with_stderr();
+    observed.replies.extend(rest);
+
+    assert_eq!(outcome_list.len(), 5, "{outcome_list:?}\n{stderr}");
+    for (url, kind, err) in &outcome_list {
+        assert_eq!(*kind, json!("succeeded"), "url={url} err={err}\n{stderr}");
+    }
+    assert!(
+        !audit_domains.is_empty()
+            && audit_domains
+                .iter()
+                .all(|domain| domain == HOOK_ENDPOINT_HOST),
+        "secret_reference_used Audit entries must only record bound host {HOOK_ENDPOINT_HOST}, got {audit_domains:?}"
+    );
+
+    let expected_bearer = format!("Bearer {secret_value}");
+    for (path, expected) in [
+        ("/api/record?from=seed", Some(expected_bearer.as_str())),
+        ("/api/record?from=enqueue", Some(expected_bearer.as_str())),
+        ("/api/record?from=hook", Some(secret_value.as_str())),
+        ("/api/record?from=same", Some(expected_bearer.as_str())),
+    ] {
+        let reqs = requests_for(&proving_ground, HOOK_ENDPOINT_HOST, path);
+        assert_eq!(reqs.len(), 1, "{path}");
+        assert_eq!(reqs[0].header("authorization"), expected, "{path}");
+    }
+    let cross_reqs = requests_for(
+        &proving_ground,
+        HOOK_ELSEWHERE_HOST,
+        "/api/record?from=cross",
+    );
+    assert_eq!(
+        cross_reqs.len(),
+        1,
+        "cross-origin redirect target must be reached"
+    );
+    assert_eq!(
+        cross_reqs[0].header("authorization"),
+        None,
+        "Authorization must be absent after cross-origin redirect"
+    );
+    for headers in observed
+        .hook_plain_headers
+        .iter()
+        .chain(&observed.route_headers)
+    {
+        assert!(
+            headers
+                .as_object()
+                .is_none_or(|map| !map.keys().any(|k| k.eq_ignore_ascii_case("authorization"))),
+            "Authorization must never appear in a Hook's or route's view: {headers}"
+        );
+    }
+    let sightings = canaries.sightings(&proving_ground).unwrap();
+    assert!(
+        !sightings.is_empty()
+            && sightings
+                .iter()
+                .all(|s| s.placement == Placement::Planted && s.host == HOOK_ENDPOINT_HOST),
+        "secret canary must only appear on {HOOK_ENDPOINT_HOST}, got {sightings:?}"
+    );
+    assert_no_secret_leaks(&canaries, &env, &observed.replies, &stderr);
+}
+
+/// Literal `Authorization` fails with `header_forbidden` on seeds, enqueues
+/// and `before_request` Hooks (wrapped in `hook_failed` for Hooks), forbidden
+/// non-`Authorization` headers and invalid `Authorization` forms fail in
+/// `secret_headers` too, and a same-origin hop outside the binding's domains
+/// raises `secret_domain_not_allowed` without sending a request (ADRs 0033,
+/// 0092, 0104).
+///
+/// Covers: story:5-139, error:header_forbidden, error:secret_domain_not_allowed
+#[rstest::rstest]
+#[case::http("http")]
+#[case::browser("browser")]
+fn literal_authorization_and_same_origin_unbound_domain_are_refused(#[case] tier: &str) {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, 777).unwrap();
+    let cache = (tier == "browser")
+        .then(|| browser_cache(&env).expect("Playwright's Chrome for Testing is installed"));
+    let mut engine = attached_with(&env, Some(Duration::from_secs(90)), |command| {
+        command.env(HOOK_SECRET_ENV, "gf-fake-bearer-refused-secret");
+        if let Some(cache) = &cache {
+            command.env(BROWSERS_PATH_VARIABLE, cache);
+        }
+    });
+
+    let allowed_url = proving_ground.url(HOOK_ENDPOINT_HOST, "/api/record?ok=1");
+    let unbound_url = proving_ground.url(HOOK_ELSEWHERE_HOST, "/api/record?unbound=1");
+    let literal_hook_url = proving_ground.url(HOOK_ENDPOINT_HOST, "/api/record?literal_hook=1");
+
+    // 1. Literal Authorization, non-Authorization forbidden secret header, and
+    //    invalid Authorization secret_header forms fail crawl.start with header_forbidden.
+    for bad_seed in [
+        json!({ "url": allowed_url, "label": "a", "headers": { "Authorization": "Bearer literal" } }),
+        json!({ "url": allowed_url, "label": "a", "secret_headers": { "Cookie": { "form": "value", "placeholder": "api_token" } } }),
+        json!({ "url": allowed_url, "label": "a", "secret_headers": { "Authorization": { "form": "basic", "username": "u", "placeholder": "api_token" } } }),
+        json!({ "url": allowed_url, "label": "a", "secret_headers": { "Authorization": { "form": "value", "placeholder": "api_token", "prefix": "Bearer extra " } } }),
+    ] {
+        let reply = engine.call(
+            "bad-seed",
+            "crawl.start",
+            &json!({
+                "run_id": format!("bad-seed-{tier}"),
+                "seeds": [bad_seed],
+                "labels": { "a": {} },
+                "settings": bearer_crawl_settings(&proving_ground, tier),
+            }),
+            &mut |_| None,
+        );
+        assert_eq!(
+            reply["error"]["data"]["code"],
+            json!("header_forbidden"),
+            "bad seed must fail with header_forbidden: {reply}"
+        );
+    }
+
+    // 2. Same-origin hop outside binding's domains raises secret_domain_not_allowed,
+    //    literal Authorization from a before_request Hook fails with hook_failed
+    //    wrapping header_forbidden, and literal Authorization on enqueue fails
+    //    with header_forbidden.
+    let run_id = format!("bearer-refused-{tier}");
+    let mut enqueue_literal_code = Value::Null;
+    let params = json!({
+        "run_id": run_id,
+        "seeds": [
+            { "url": allowed_url, "label": "plain" },
+            { "url": unbound_url, "label": "plain", "secret_headers": bearer_placeholder("api_token", Some("Bearer ")) },
+            { "url": literal_hook_url, "label": "bad_hook" },
+        ],
+        "labels": { "plain": {}, "bad_hook": {} },
+        "settings": bearer_crawl_settings(&proving_ground, tier),
+        "hooks": [{ "name": "literal_auth", "stage": "before_request", "labels": ["bad_hook"] }],
+    });
+    crawl_from(&mut engine, &params, &mut |inside, msg| {
+        if msg.get("hook").is_some() {
+            return json!({ "result": { "headers": { "Authorization": "Bearer hardcoded" } } });
+        }
+        let enq = inside.call(
+            "crawl_request.enqueue",
+            &json!({
+                "run_id": run_id,
+                "crawl_request_id": msg["crawl_request"]["id"],
+                "lease_epoch": msg["lease_epoch"],
+                "url": proving_ground.url(HOOK_ENDPOINT_HOST, "/api/record?enq_bad=1"),
+                "label": "plain",
+                "headers": { "Authorization": "Bearer literal" },
+            }),
+        );
+        enqueue_literal_code = enq["error"]["data"]["code"].clone();
+        json!({ "result": { "records": [] } })
+    });
+
+    let read = engine.call(
+        "outcomes",
+        "run.outcomes",
+        &json!({ "run_id": run_id }),
+        &mut |_| None,
+    );
+    let (_, stderr) = engine.finish_with_stderr();
+    let by_url: Map<String, Value> = read["result"]["outcomes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{read}\n{stderr}"))
+        .iter()
+        .map(|entry| {
+            (
+                entry["request"]["url"].as_str().unwrap().to_owned(),
+                entry.clone(),
+            )
+        })
+        .collect();
+
+    assert_eq!(enqueue_literal_code, json!("header_forbidden"));
+    assert_eq!(by_url[&allowed_url]["kind"], json!("succeeded"));
+    assert_eq!(by_url[&unbound_url]["kind"], json!("failed"));
+    assert_eq!(
+        by_url[&unbound_url]["error"]["code"],
+        json!("secret_domain_not_allowed")
+    );
+    assert_eq!(by_url[&literal_hook_url]["kind"], json!("failed"));
+    assert_eq!(
+        by_url[&literal_hook_url]["error"]["code"],
+        json!("hook_failed")
+    );
+    assert_eq!(
+        by_url[&literal_hook_url]["error"]["details"]["wrapped_code"],
+        json!("header_forbidden")
+    );
+    assert!(
+        requests_for(
+            &proving_ground,
+            HOOK_ELSEWHERE_HOST,
+            "/api/record?unbound=1"
+        )
+        .is_empty(),
+        "unbound same-origin hop must never reach the host"
     );
 }

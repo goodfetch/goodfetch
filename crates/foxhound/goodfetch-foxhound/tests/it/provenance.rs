@@ -344,6 +344,10 @@ fn a_record_holding_a_resolved_secret_value_is_kept_with_its_placeholder() {
     assert_eq!(canaries.leaks(&exported).unwrap(), Vec::new());
 
     let placeholder = "the key is %run_state.key_reference%";
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+    )]
     let kept: Vec<String> = run_file(&env, "reflected")
         .prepare("SELECT data FROM records ORDER BY number")
         .unwrap()
@@ -351,6 +355,10 @@ fn a_record_holding_a_resolved_secret_value_is_kept_with_its_placeholder() {
         .unwrap()
         .map(Result::unwrap)
         .collect();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+    )]
     let rejected: Vec<String> = run_file(&env, "reflected")
         .prepare("SELECT data FROM rejected_records ORDER BY number")
         .unwrap()

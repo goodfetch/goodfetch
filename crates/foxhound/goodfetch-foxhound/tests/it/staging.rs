@@ -75,6 +75,10 @@ fn stage(site: &Site, inside: &mut Inside<'_>, handle: &Value) -> Vec<Value> {
 }
 
 /// The URL of each work item the run file holds, in order.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+)]
 pub(crate) fn work_items(env: &TestEnv, run_id: &str) -> Vec<String> {
     run_file(env, run_id)
         .prepare("SELECT url FROM work_items ORDER BY position")
@@ -86,6 +90,10 @@ pub(crate) fn work_items(env: &TestEnv, run_id: &str) -> Vec<String> {
 }
 
 /// Each key the run file's Key-value store holds, with its value.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+)]
 pub(crate) fn keys(env: &TestEnv, run_id: &str) -> Vec<(String, String)> {
     run_file(env, run_id)
         .prepare("SELECT key, value FROM key_values ORDER BY key")
@@ -231,6 +239,10 @@ fn a_failed_attempts_bytes_inline_or_kept_are_discarded_and_its_retry_commits_it
     );
     assert!(engine.finished());
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+    )]
     let rows: Vec<(String, Option<Vec<u8>>, Option<i64>)> = run_file(&env, "bytes")
         .prepare("SELECT key, content, file FROM key_values ORDER BY key")
         .unwrap()

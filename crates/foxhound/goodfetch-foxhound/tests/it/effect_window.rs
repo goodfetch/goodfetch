@@ -41,6 +41,10 @@ type JournalRow = (
     Option<String>,
 );
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+)]
 fn journal(env: &TestEnv, run_id: &str) -> Vec<JournalRow> {
     Connection::open(HomeLayout::of(env.home()).run_file(run_id))
         .unwrap()

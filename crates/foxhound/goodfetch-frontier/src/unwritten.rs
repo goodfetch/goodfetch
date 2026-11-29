@@ -446,7 +446,7 @@ impl Held {
         queued: usize,
     ) -> rusqlite::Result<(Vec<Id>, bool)> {
         let mut read = Vec::new();
-        let mut statement = connection.prepare(query)?;
+        let mut statement = connection.prepare_cached(query)?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             let identity = row.get_ref(0)?.as_str()?;

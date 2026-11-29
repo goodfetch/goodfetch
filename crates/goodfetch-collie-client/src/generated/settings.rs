@@ -1182,7 +1182,7 @@ pub mod governor {
                 ],
             );
 
-        /// The memory, in bytes, of a browser and its processes past which it is recycled; unset by default, when the cap is twice what the browser used once it had opened its first page.
+        /// The memory, in bytes, of a browser and its processes past which it is recycled, during warm-up included; unset by default.
         ///
         /// `governor.browser.memory_cap`. `None` clears it.
         pub const MEMORY_CAP: crate::settings::Setting<Option<u64>> = crate::settings::Setting::new(
@@ -1192,6 +1192,18 @@ pub mod governor {
                 ::goodfetch_protocol::catalog::SettingScope::Run,
             ],
         );
+
+        /// The percent of a browser's warm-up memory past which it is recycled after its warm-up ends: 200; unset turns growth recycling off.
+        ///
+        /// `governor.browser.memory_growth`. `None` clears it.
+        pub const MEMORY_GROWTH: crate::settings::Setting<Option<u64>> =
+            crate::settings::Setting::new(
+                "governor.browser.memory_growth",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
 
         /// The memory, in bytes, of one page's JavaScript heap and the buffers it holds, past which the Resource governor ends the page while memory is critical: 1 GiB. The page ends at its safe point, once no call on it is in flight, and its calls raise `page_memory_exceeded`, which is retryable.
         ///
@@ -1203,6 +1215,18 @@ pub mod governor {
                 ::goodfetch_protocol::catalog::SettingScope::Run,
             ],
         );
+
+        /// How many browsers of a Run may drain for memory growth or request count at once: 1; unset means no limit. `memory_cap`, idleness and critical shedding never wait.
+        ///
+        /// `governor.browser.recycle_at_once`. `None` clears it.
+        pub const RECYCLE_AT_ONCE: crate::settings::Setting<Option<u64>> =
+            crate::settings::Setting::new(
+                "governor.browser.recycle_at_once",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
 
         /// How long a browser may hold no open page before it closes, each of its Sessions keeping its cookies and storage for the browser that replaces it: 5 minutes.
         ///
@@ -1216,11 +1240,23 @@ pub mod governor {
                 ],
             );
 
-        /// How many pages a browser opens before it is recycled: 100. Recycled, it opens no new page, closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
+        /// How many requests a browser serves before it is recycled; unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
         ///
-        /// `governor.browser.recycle_pages`.
-        pub const RECYCLE_PAGES: crate::settings::Setting<u64> = crate::settings::Setting::new(
-            "governor.browser.recycle_pages",
+        /// `governor.browser.recycle_pages`. `None` clears it.
+        pub const RECYCLE_PAGES: crate::settings::Setting<Option<u64>> =
+            crate::settings::Setting::new(
+                "governor.browser.recycle_pages",
+                &[
+                    ::goodfetch_protocol::catalog::SettingScope::Connection,
+                    ::goodfetch_protocol::catalog::SettingScope::Run,
+                ],
+            );
+
+        /// How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32.
+        ///
+        /// `governor.browser.warm_up_pages`.
+        pub const WARM_UP_PAGES: crate::settings::Setting<u64> = crate::settings::Setting::new(
+            "governor.browser.warm_up_pages",
             &[
                 ::goodfetch_protocol::catalog::SettingScope::Connection,
                 ::goodfetch_protocol::catalog::SettingScope::Run,

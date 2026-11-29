@@ -110,7 +110,7 @@ pub const BROWSER_LABEL: MetricLabel = MetricLabel {
 /// a browser.
 pub const RECYCLE_REASON_LABEL: MetricLabel = MetricLabel {
     name: "reason",
-    values: LabelValues::Static(|| vec!["pages", "memory", "idle", "shed"]),
+    values: LabelValues::Static(|| vec!["pages", "memory_growth", "memory_cap", "idle", "shed"]),
 };
 
 /// The `surface` label of `goodfetch.client.connected`: every [`Surface`].
@@ -178,7 +178,7 @@ pub const BROWSER_RUNNING: Metric = Metric {
 /// `goodfetch.browser.recycled`: the browsers the Runs' pools recycled.
 pub const BROWSER_RECYCLED: Metric = Metric {
     name: "goodfetch.browser.recycled",
-    description: "The browsers the Daemon's Runs' pools recycled, by why: `pages`, after `governor.browser.recycle_pages`; `memory`, past `governor.browser.memory_cap`; `idle`, past `governor.browser.recycle_idle` with no open page; `shed`, by the Resource governor at critical (ADR 0040).",
+    description: "The browsers the Daemon's Runs' pools recycled, by why: `pages`, after `governor.browser.recycle_pages`; `memory_growth`, past `governor.browser.memory_growth` percent of its warm-up size; `memory_cap`, past `governor.browser.memory_cap`; `idle`, past `governor.browser.recycle_idle` with no open page; `shed`, by the Resource governor at critical (ADRs 0040, 0143).",
     instrument: Instrument::Counter,
     unit: "{browser}",
     labels: &[RECYCLE_REASON_LABEL],

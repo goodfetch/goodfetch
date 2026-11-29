@@ -3637,14 +3637,15 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "The browsers the Daemon's Runs' pools recycled, by why: `pages`, after `governor.browser.recycle_pages`; `memory`, past `governor.browser.memory_cap`; `idle`, past `governor.browser.recycle_idle` with no open page; `shed`, by the Resource governor at critical (ADR 0040).",
+      "description": "The browsers the Daemon's Runs' pools recycled, by why: `pages`, after `governor.browser.recycle_pages`; `memory_growth`, past `governor.browser.memory_growth` percent of its warm-up size; `memory_cap`, past `governor.browser.memory_cap`; `idle`, past `governor.browser.recycle_idle` with no open page; `shed`, by the Resource governor at critical (ADRs 0040, 0143).",
       "instrument": "counter",
       "labels": [
         {
           "name": "reason",
           "values": [
             "pages",
-            "memory",
+            "memory_growth",
+            "memory_cap",
             "idle",
             "shed"
           ]
@@ -13508,9 +13509,34 @@
       "clearable": true,
       "default": null,
       "deprecated": null,
-      "description": "The memory, in bytes, of a browser and its processes past which it is recycled; unset by default, when the cap is twice what the browser used once it had opened its first page.",
+      "description": "The memory, in bytes, of a browser and its processes past which it is recycled, during warm-up included; unset by default.",
       "fixed_for_run": false,
       "name": "governor.browser.memory_cap",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": true,
+      "default": 200,
+      "deprecated": null,
+      "description": "The percent of a browser's warm-up memory past which it is recycled after its warm-up ends: 200; unset turns growth recycling off.",
+      "fixed_for_run": false,
+      "name": "governor.browser.memory_growth",
       "product": "collie",
       "products": [
         "collie",
@@ -13536,6 +13562,31 @@
       "description": "The memory, in bytes, of one page's JavaScript heap and the buffers it holds, past which the Resource governor ends the page while memory is critical: 1 GiB. The page ends at its safe point, once no call on it is in flight, and its calls raise `page_memory_exceeded`, which is retryable.",
       "fixed_for_run": false,
       "name": "governor.browser.page_memory_cap",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": true,
+      "default": 1,
+      "deprecated": null,
+      "description": "How many browsers of a Run may drain for memory growth or request count at once: 1; unset means no limit. `memory_cap`, idleness and critical shedding never wait.",
+      "fixed_for_run": false,
+      "name": "governor.browser.recycle_at_once",
       "product": "collie",
       "products": [
         "collie",
@@ -13581,12 +13632,37 @@
     {
       "arrived_in": "0.1",
       "authority": "every",
-      "clearable": false,
-      "default": 100,
+      "clearable": true,
+      "default": null,
       "deprecated": null,
-      "description": "How many pages a browser opens before it is recycled: 100. Recycled, it opens no new page, closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.",
+      "description": "How many requests a browser serves before it is recycled; unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.",
       "fixed_for_run": false,
       "name": "governor.browser.recycle_pages",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": 32,
+      "deprecated": null,
+      "description": "How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32.",
+      "fixed_for_run": false,
+      "name": "governor.browser.warm_up_pages",
       "product": "collie",
       "products": [
         "collie",

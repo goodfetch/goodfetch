@@ -1576,9 +1576,15 @@ class ConnectionGovernorBrowserSettings(TypedDict):
     """
 
     memory_cap: NotRequired[int | None]
-    """The memory, in bytes, of a browser and its processes past which it is recycled; unset by default, when the cap is twice what the browser used once it had opened its first page.
+    """The memory, in bytes, of a browser and its processes past which it is recycled, during warm-up included; unset by default.
 
     `governor.browser.memory_cap`.
+    """
+
+    memory_growth: NotRequired[int | None]
+    """The percent of a browser's warm-up memory past which it is recycled after its warm-up ends: 200; unset turns growth recycling off.
+
+    `governor.browser.memory_growth`.
     """
 
     page_memory_cap: NotRequired[int]
@@ -1587,16 +1593,28 @@ class ConnectionGovernorBrowserSettings(TypedDict):
     `governor.browser.page_memory_cap`.
     """
 
+    recycle_at_once: NotRequired[int | None]
+    """How many browsers of a Run may drain for memory growth or request count at once: 1; unset means no limit. `memory_cap`, idleness and critical shedding never wait.
+
+    `governor.browser.recycle_at_once`.
+    """
+
     recycle_idle: NotRequired[timedelta]
     """How long a browser may hold no open page before it closes, each of its Sessions keeping its cookies and storage for the browser that replaces it: 5 minutes.
 
     `governor.browser.recycle_idle`.
     """
 
-    recycle_pages: NotRequired[int]
-    """How many pages a browser opens before it is recycled: 100. Recycled, it opens no new page, closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
+    recycle_pages: NotRequired[int | None]
+    """How many requests a browser serves before it is recycled; unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
 
     `governor.browser.recycle_pages`.
+    """
+
+    warm_up_pages: NotRequired[int]
+    """How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32.
+
+    `governor.browser.warm_up_pages`.
     """
 
 
@@ -4403,9 +4421,15 @@ class RunGovernorBrowserSettings(TypedDict):
     """
 
     memory_cap: NotRequired[int | None]
-    """The memory, in bytes, of a browser and its processes past which it is recycled; unset by default, when the cap is twice what the browser used once it had opened its first page.
+    """The memory, in bytes, of a browser and its processes past which it is recycled, during warm-up included; unset by default.
 
     `governor.browser.memory_cap`.
+    """
+
+    memory_growth: NotRequired[int | None]
+    """The percent of a browser's warm-up memory past which it is recycled after its warm-up ends: 200; unset turns growth recycling off.
+
+    `governor.browser.memory_growth`.
     """
 
     page_memory_cap: NotRequired[int]
@@ -4414,16 +4438,28 @@ class RunGovernorBrowserSettings(TypedDict):
     `governor.browser.page_memory_cap`.
     """
 
+    recycle_at_once: NotRequired[int | None]
+    """How many browsers of a Run may drain for memory growth or request count at once: 1; unset means no limit. `memory_cap`, idleness and critical shedding never wait.
+
+    `governor.browser.recycle_at_once`.
+    """
+
     recycle_idle: NotRequired[timedelta]
     """How long a browser may hold no open page before it closes, each of its Sessions keeping its cookies and storage for the browser that replaces it: 5 minutes.
 
     `governor.browser.recycle_idle`.
     """
 
-    recycle_pages: NotRequired[int]
-    """How many pages a browser opens before it is recycled: 100. Recycled, it opens no new page, closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
+    recycle_pages: NotRequired[int | None]
+    """How many requests a browser serves before it is recycled; unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.
 
     `governor.browser.recycle_pages`.
+    """
+
+    warm_up_pages: NotRequired[int]
+    """How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32.
+
+    `governor.browser.warm_up_pages`.
     """
 
 

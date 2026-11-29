@@ -1,18 +1,23 @@
-//! The browser pool's rules (ADR 0040, SA-09), pure: which of a Run's
-//! browsers a Session goes to, and when a browser is recycled. A Session
+//! The browser pool's rules (ADRs 0040 and 0143, SA-09), pure: which of a
+//! Run's browsers a Session goes to, and when a browser is recycled. A Session
 //! shares the first browser of its Run with room for one more browser
 //! context, never one being recycled or one that holds a Session of a
 //! per-process Fingerprint method, and gets a new browser otherwise; a
-//! browser is recycled once it opened its pages, or, once it opened one,
-//! past its memory cap: the absolute one when set, else twice what it used
-//! once its first page had run. A browser holding a page under a person or a raw CDP attach is
-//! recycled only once that page is released.
+//! browser is recycled past `governor.browser.memory_cap` at any time, once
+//! it served `governor.browser.recycle_pages` requests when set, or past
+//! `governor.browser.memory_growth` percent of its warm-up size once it has
+//! served `governor.browser.warm_up_pages` requests since its open pages last
+//! reached a new high-water mark. At most `governor.browser.recycle_at_once`
+//! browsers drain for growth or pages at once; `memory_cap` never waits. A
+//! browser holding a page under a person or a raw CDP attach is recycled only
+//! once that page is released.
 
 use std::time::Duration;
 
 use goodfetch_engine::settings::{Resolved, get_or_default};
 use goodfetch_protocol::governor::{
-    BROWSER_CONTEXTS_PER_PROCESS, BROWSER_MEMORY_CAP, BROWSER_RECYCLE_IDLE, BROWSER_RECYCLE_PAGES,
+    BROWSER_CONTEXTS_PER_PROCESS, BROWSER_MEMORY_CAP, BROWSER_MEMORY_GROWTH,
+    BROWSER_RECYCLE_AT_ONCE, BROWSER_RECYCLE_IDLE, BROWSER_RECYCLE_PAGES, BROWSER_WARM_UP_PAGES,
 };
 
 use crate::cdp::launch::Window;
@@ -22,12 +27,18 @@ use crate::cdp::launch::Window;
 pub(crate) struct Limits {
     /// `governor.browser.contexts_per_process`.
     pub(crate) contexts_per_process: u64,
-    /// `governor.browser.recycle_pages`.
-    pub(crate) pages: u64,
+    /// `governor.browser.recycle_pages`, when set.
+    pub(crate) pages: Option<u64>,
     /// `governor.browser.recycle_idle`.
     pub(crate) idle: Duration,
     /// `governor.browser.memory_cap`, when set.
     pub(crate) memory_cap: Option<u64>,
+    /// `governor.browser.warm_up_pages`.
+    pub(crate) warm_up_pages: u64,
+    /// `governor.browser.memory_growth` (percent of warm-up size), when set.
+    pub(crate) memory_growth: Option<u64>,
+    /// `governor.browser.recycle_at_once`, when set.
+    pub(crate) recycle_at_once: Option<u64>,
 }
 
 impl Limits {
@@ -39,63 +50,137 @@ impl Limits {
             pages: get_or_default(settings, &BROWSER_RECYCLE_PAGES),
             idle: get_or_default(settings, &BROWSER_RECYCLE_IDLE),
             memory_cap: get_or_default(settings, &BROWSER_MEMORY_CAP),
+            warm_up_pages: get_or_default(settings, &BROWSER_WARM_UP_PAGES),
+            memory_growth: get_or_default(settings, &BROWSER_MEMORY_GROWTH),
+            recycle_at_once: get_or_default(settings, &BROWSER_RECYCLE_AT_ONCE),
         }
     }
 }
 
 /// What the pool knows of one browser when it decides.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Use {
-    /// How many pages it opened.
+    /// How many requests it served.
     pub(crate) served: u64,
-    /// The memory it and its processes use now, when measured.
+    /// How many pages are open in it now.
+    pub(crate) open_pages: usize,
+    /// The highest number of open pages it has held at once.
+    pub(crate) high_water: usize,
+    /// Requests served since `high_water` last rose.
+    pub(crate) since_high_water: u64,
+    /// The memory it and its processes last used, when measured.
     pub(crate) footprint: Option<u64>,
-    /// What it used once its first page had run, when measured.
+    /// The highest memory read during warm-up, when measured.
     pub(crate) warm_up: Option<u64>,
     /// Whether it holds a page in a Human pause, under a person in the
     /// Live view or under a raw CDP attach bound to its lease.
     pub(crate) held: bool,
 }
 
-/// Why a browser is recycled.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Recycle {
-    /// It opened `governor.browser.recycle_pages` pages.
-    Pages,
-    /// It passed its memory cap.
-    Memory,
-}
+impl Use {
+    /// Records one request served while `open_pages` pages are open in the
+    /// browser; a new high of open pages resets the warm-up window.
+    pub(crate) fn record_request(&mut self, open_pages: usize) {
+        self.served = self.served.saturating_add(1);
+        self.open_pages = open_pages;
+        if open_pages > self.high_water {
+            self.high_water = open_pages;
+            self.since_high_water = 0;
+        } else {
+            self.since_high_water = self.since_high_water.saturating_add(1);
+        }
+    }
 
-impl Recycle {
-    /// Its value of `goodfetch.browser.recycled`'s `reason` label.
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Pages => "pages",
-            Self::Memory => "memory",
+    /// Updates the browser's current open page count.
+    pub(crate) fn set_open_pages(&mut self, open_pages: usize) {
+        self.open_pages = open_pages;
+    }
+
+    /// Records a measured footprint, raising the warm-up size while the
+    /// browser is still warming up.
+    pub(crate) fn record_footprint(&mut self, footprint: u64, limits: &Limits) {
+        self.footprint = Some(footprint);
+        if self.since_high_water < limits.warm_up_pages {
+            self.warm_up = Some(self.warm_up.map_or(footprint, |prev| prev.max(footprint)));
         }
     }
 }
 
-/// Whether `browser` is recycled under `limits`, and why.
-pub(crate) fn recycle(browser: &Use, limits: &Limits) -> Option<Recycle> {
+/// Why a browser is recycled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Recycle {
+    /// It served `governor.browser.recycle_pages` requests.
+    Pages,
+    /// Its footprint grew past `governor.browser.memory_growth` percent of
+    /// its warm-up size after warm-up.
+    MemoryGrowth,
+    /// Its footprint passed `governor.browser.memory_cap`.
+    MemoryCap,
+}
+
+impl Recycle {
+    /// Every reason the recycle rule returns.
+    #[cfg(test)]
+    pub(crate) const ALL: [Self; 3] = [Self::Pages, Self::MemoryGrowth, Self::MemoryCap];
+
+    /// Its value of `goodfetch.browser.recycled`'s `reason` label.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Pages => "pages",
+            Self::MemoryGrowth => "memory_growth",
+            Self::MemoryCap => "memory_cap",
+        }
+    }
+}
+
+/// Whether `browser` is recycled for `recycle_pages` alone, with no memory
+/// read, while `draining` browsers of its Run are already draining.
+pub(crate) fn recycle_pages(browser: &Use, draining: u64, limits: &Limits) -> Option<Recycle> {
     if browser.held {
         return None;
     }
-    if browser.served >= limits.pages {
-        return Some(Recycle::Pages);
-    }
-    // A browser that opened no page has not grown: a replacement would be
-    // past the same cap.
-    if browser.served == 0 {
+    let may_recycle = limits
+        .recycle_at_once
+        .is_none_or(|at_once| draining < at_once);
+    if !may_recycle {
         return None;
     }
-    let cap = limits
-        .memory_cap
-        .or_else(|| browser.warm_up.map(|warm_up| warm_up.saturating_mul(2)))?;
-    browser
-        .footprint
-        .filter(|footprint| *footprint > cap)
-        .map(|_| Recycle::Memory)
+    limits
+        .pages
+        .filter(|pages| browser.served >= *pages)
+        .map(|_| Recycle::Pages)
+}
+
+/// Whether `browser` is recycled under `limits` while `draining` browsers of
+/// its Run are already draining, and why.
+pub(crate) fn recycle(browser: &Use, draining: u64, limits: &Limits) -> Option<Recycle> {
+    if browser.held {
+        return None;
+    }
+    if let (Some(cap), Some(footprint)) = (limits.memory_cap, browser.footprint)
+        && footprint > cap
+    {
+        return Some(Recycle::MemoryCap);
+    }
+    let may_recycle = limits
+        .recycle_at_once
+        .is_none_or(|at_once| draining < at_once);
+    if !may_recycle {
+        return None;
+    }
+    if let Some(pages) = limits.pages
+        && browser.served >= pages
+    {
+        return Some(Recycle::Pages);
+    }
+    if browser.since_high_water >= limits.warm_up_pages
+        && let (Some(growth), Some(warm_up), Some(footprint)) =
+            (limits.memory_growth, browser.warm_up, browser.footprint)
+        && u128::from(footprint) * 100 > u128::from(warm_up) * u128::from(growth)
+    {
+        return Some(Recycle::MemoryGrowth);
+    }
+    None
 }
 
 /// Where a browser of the pool is in its life.

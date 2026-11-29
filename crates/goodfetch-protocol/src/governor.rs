@@ -453,13 +453,13 @@ pub const BROWSER_CONTEXTS_PER_PROCESS: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
-/// `governor.browser.recycle_pages` (ADR 0040).
+/// `governor.browser.recycle_pages` (ADRs 0040, 0143).
 pub const BROWSER_RECYCLE_PAGES: Setting = Setting {
     name: "governor.browser.recycle_pages",
-    description: "How many pages a browser opens before it is recycled: 100. Recycled, it opens no new page, closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.",
+    description: "How many requests a browser serves before it is recycled; unset by default. Recycled, it opens no new program page (only an engine page whose move would race a navigation), closes once its pages are done and is replaced, each of its Sessions keeping its cookies and storage.",
     kind: ValueKind::Count,
-    default: one_hundred,
-    clearable: false,
+    default: unset,
+    clearable: true,
     authority: Authority::Every,
     weakens: None,
     fixed_for_run: false,
@@ -483,12 +483,57 @@ pub const BROWSER_RECYCLE_IDLE: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
-/// `governor.browser.memory_cap` (ADR 0040).
+/// `governor.browser.memory_cap` (ADRs 0040, 0143).
 pub const BROWSER_MEMORY_CAP: Setting = Setting {
     name: "governor.browser.memory_cap",
-    description: "The memory, in bytes, of a browser and its processes past which it is recycled; unset by default, when the cap is twice what the browser used once it had opened its first page.",
+    description: "The memory, in bytes, of a browser and its processes past which it is recycled, during warm-up included; unset by default.",
     kind: ValueKind::Count,
     default: unset,
+    clearable: true,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `governor.browser.warm_up_pages` (ADR 0143).
+pub const BROWSER_WARM_UP_PAGES: Setting = Setting {
+    name: "governor.browser.warm_up_pages",
+    description: "How many requests a browser serves after its open pages reach a new high-water mark before its warm-up ends and growth recycling begins: 32.",
+    kind: ValueKind::Count,
+    default: thirty_two,
+    clearable: false,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `governor.browser.memory_growth` (ADR 0143).
+pub const BROWSER_MEMORY_GROWTH: Setting = Setting {
+    name: "governor.browser.memory_growth",
+    description: "The percent of a browser's warm-up memory past which it is recycled after its warm-up ends: 200; unset turns growth recycling off.",
+    kind: ValueKind::Count,
+    default: two_hundred,
+    clearable: true,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `governor.browser.recycle_at_once` (ADR 0143).
+pub const BROWSER_RECYCLE_AT_ONCE: Setting = Setting {
+    name: "governor.browser.recycle_at_once",
+    description: "How many browsers of a Run may drain for memory growth or request count at once: 1; unset means no limit. `memory_cap`, idleness and critical shedding never wait.",
+    kind: ValueKind::Count,
+    default: one,
     clearable: true,
     authority: Authority::Every,
     weakens: None,
@@ -763,7 +808,7 @@ pub const PRESSURE_SOURCE: Metric = Metric {
 };
 
 /// Every setting of the governor, each under `governor.`.
-pub const SETTINGS: [Setting; 21] = [
+pub const SETTINGS: [Setting; 24] = [
     HTTP_FLOOR,
     HTTP_CEILING,
     BROWSER_PAGE_FLOOR,
@@ -784,6 +829,9 @@ pub const SETTINGS: [Setting; 21] = [
     BROWSER_RECYCLE_PAGES,
     BROWSER_RECYCLE_IDLE,
     BROWSER_MEMORY_CAP,
+    BROWSER_WARM_UP_PAGES,
+    BROWSER_MEMORY_GROWTH,
+    BROWSER_RECYCLE_AT_ONCE,
     BROWSER_PAGE_MEMORY_CAP,
 ];
 

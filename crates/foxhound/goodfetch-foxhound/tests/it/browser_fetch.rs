@@ -261,28 +261,82 @@ fn requests_for(proving_ground: &ProvingGround, host: &str, target: &str) -> usi
         .count()
 }
 
+/// The HTTPS URL of `ordinal.content-coding.test/page` on `proving_ground`.
+fn coding_url(proving_ground: &ProvingGround, ordinal: u64) -> String {
+    proving_ground
+        .url(&format!("{ordinal}.content-coding.test"), "/page")
+        .replacen("http://", "https://", 1)
+}
+
+/// Checks that every `content-coding` page decoded or failed as Chrome does
+/// over HTTPS, and that `http` and `browser` asked for the same codings
+/// including `br` and `zstd`.
+fn assert_content_codings(
+    proving_ground: &ProvingGround,
+    texts: &BTreeMap<String, Value>,
+    failed: &BTreeMap<String, (Value, Value, Value)>,
+) {
+    let decoding_failed = (
+        json!("navigation_failed"),
+        json!("net::ERR_CONTENT_DECODING_FAILED"),
+        Value::Null,
+    );
+    for ordinal in 1..=11 {
+        let url = coding_url(proving_ground, ordinal);
+        if [1, 2, 6, 7].contains(&ordinal) {
+            assert_eq!(failed.get(&url), Some(&decoding_failed), "{url}");
+        } else {
+            let text = texts
+                .get(&url)
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("{url} not served: {failed:?}"));
+            assert!(
+                text.contains(&format!(
+                    "Content coding page {ordinal}, decoded once and as labelled."
+                )),
+                "{url}: {text}"
+            );
+        }
+    }
+    assert_eq!(failed.len(), 4, "{failed:?}");
+    let sampled: Vec<Vec<Value>> = [3, 4, 5, 8, 9, 10, 11]
+        .into_iter()
+        .map(|ordinal| accept_encodings(proving_ground, &format!("{ordinal}.content-coding.test")))
+        .filter(|asked| asked.len() >= 2)
+        .collect();
+    assert!(
+        !sampled.is_empty()
+            && sampled.iter().all(|asked| {
+                asked.iter().all(|coding| coding == &asked[0])
+                    && asked[0]
+                        .as_str()
+                        .is_some_and(|value| value.contains("br") && value.contains("zstd"))
+            }),
+        "on `http` as on `browser`, with `br` and `zstd`: {sampled:?}"
+    );
+}
+
 /// The transport conformance gate (pitfall H13's acceptance test) on
 /// browser-fetch, the `http` tier of a Session that may move: each content
-/// coding page decodes as the browser decodes it, the text served to the
-/// handler, or fails with `navigation_failed` naming
-/// `net::ERR_CONTENT_DECODING_FAILED`, a body compressed twice and labelled
-/// once included; the browser asks for its own codings, as its own
-/// navigation does; a `page.request` asking for no redirect gets the 301
-/// as it came, nothing sent to its `Location`; and a page answering after
-/// 8 s ends at a 1 s `timeout.first_byte` with `deadline_exceeded` naming
-/// it.
+/// coding page, fetched over `https://` with the Proving ground's authority
+/// trusted through `tls.trusted_cas`, decodes as the browser decodes it,
+/// `br` and `zstd` included, the text served to the handler, or fails with
+/// `navigation_failed` naming `net::ERR_CONTENT_DECODING_FAILED`, a body
+/// compressed twice and labelled once included; the browser asks for its
+/// own codings, as its own navigation does; a `page.request` asking for no
+/// redirect gets the 301 as it came, nothing sent to its `Location`; and a
+/// page answering after 8 s ends at a 1 s `timeout.first_byte` with
+/// `deadline_exceeded` naming it.
 ///
-/// **Over plain HTTP:** the browser cannot trust the Proving ground's
-/// authority, so the pages are fetched over `http://`, where Chrome asks
-/// for and decodes only `gzip` and `deflate`: the `br` and `zstd` pages
-/// fail there as Chrome's own navigation fails them, which the browser
-/// tier would too.
-///
-/// Covers: story:5-121, story:5-128
+/// Covers: story:5-121, story:5-128, setting:tls.trusted_cas
 #[test]
 fn browser_fetch_passes_the_transport_conformance_gate() {
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    env.user_configuration(&format!(
+        "tls.trusted_cas.\"content-coding.test\" = ['{}']\n",
+        proving_ground.description().ca.display()
+    ));
     let mut engine = engine(&env);
     let mut settings = settings(&proving_ground, "auto");
     settings["site_preferences"] = json!({ "respect_robots_txt": false });
@@ -292,12 +346,7 @@ fn browser_fetch_passes_the_transport_conformance_gate() {
     let mut texts = BTreeMap::new();
     let mut redirected = None;
     let seeds: Vec<Value> = (1..=11)
-        .map(|ordinal| {
-            json!({
-                "url": proving_ground.url(&format!("{ordinal}.content-coding.test"), "/page"),
-                "label": "page",
-            })
-        })
+        .map(|ordinal| json!({ "url": coding_url(&proving_ground, ordinal), "label": "page" }))
         .collect();
     let finished = crawl_declaring(
         &mut engine,
@@ -347,36 +396,7 @@ fn browser_fetch_passes_the_transport_conformance_gate() {
     let timed_out = failures(&mut engine, "slow");
     assert!(engine.finished());
 
-    let decoding_failed = (
-        json!("navigation_failed"),
-        json!("net::ERR_CONTENT_DECODING_FAILED"),
-        Value::Null,
-    );
-    for ordinal in 1..=11 {
-        let url = proving_ground.url(&format!("{ordinal}.content-coding.test"), "/page");
-        // 3, 10 and 11 hold `br` or `zstd`, which Chrome decodes over
-        // HTTPS only.
-        if [1, 2, 3, 6, 7, 10, 11].contains(&ordinal) {
-            assert_eq!(failed.get(&url), Some(&decoding_failed), "{url}");
-        } else {
-            let text = texts
-                .get(&url)
-                .and_then(Value::as_str)
-                .unwrap_or_else(|| panic!("{url} not served: {failed:?}"));
-            assert!(
-                text.contains(&format!(
-                    "Content coding page {ordinal}, decoded once and as labelled."
-                )),
-                "{url}: {text}"
-            );
-        }
-    }
-    assert_eq!(failed.len(), 7, "{failed:?}");
-    let asked = accept_encodings(&proving_ground, "8.content-coding.test");
-    assert!(
-        asked.len() >= 2 && asked.iter().all(|coding| coding == &asked[0]),
-        "on `http` as on `browser`: {asked:?}"
-    );
+    assert_content_codings(&proving_ground, &texts, &failed);
     assert_eq!(redirected, Some((json!(301), true, 0)));
     assert_eq!(
         timed_out.get(&slow_url),

@@ -572,10 +572,11 @@ async fn assert_peer_placement_and_zero_encode(
         .unwrap();
     assert_eq!(placed.member, "member-b");
 
-    // E1: publishing one event on member-c and forwarding it over the peer link
-    // to member-a must count exactly 1 MessageEncodes on the origin (zero extra
-    // payload re-encodes on the forward path).
-    assert_eq!(events_work.read(Row::MessageEncodes), 1);
+    // E1: publishing two events on member-c (one during a Human pause and one
+    // after) and forwarding them over peer links to member-a (non-model + model
+    // streams) must count exactly 2 MessageEncodes on the origin (one per
+    // published event, zero extra payload re-encodes on the forward path).
+    assert_eq!(events_work.read(Row::MessageEncodes), 2);
 }
 
 async fn assert_events_redirect_and_forward(

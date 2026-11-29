@@ -294,7 +294,7 @@ mod tests {
         let config_path = per_major.join(USER_CONFIGURATION_FILE);
         std::fs::write(
             &config_path,
-            "daemon.program_tokens = [\"op://vault/t1/tok\"]\n",
+            "version = \"0.1\"\n\n[settings]\ndaemon.program_tokens = [\"op://vault/t1/tok\"]\n",
         )
         .unwrap();
 
@@ -351,7 +351,7 @@ mod tests {
                         //    `FileStamp` changes even on coarse mtime filesystems).
                         std::fs::write(
                             &config_path,
-                            "daemon.program_tokens = [\"op://vault/t2/tok\"]\n# updated-v2-stamp\n",
+                            "version = \"0.1\"\n\n[settings]\ndaemon.program_tokens = [\"op://vault/t2/tok\"]\n# updated-v2-stamp\n",
                         )
                         .unwrap();
 

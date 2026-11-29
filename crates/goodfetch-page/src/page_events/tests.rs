@@ -497,6 +497,54 @@ fn human_pause_withholds_model_load_state_and_url_waits_until_release() {
             || UrlPattern::glob("https://login.test/done*").expect("invariant: a valid glob");
 
         let ran = async {
+            let frame_id = driver.main_frame().as_str().to_owned();
+            // Commit an in-progress non-blank navigation first (without `load`)
+            // so `Document::blank()`'s initial `load = true` is cleared before
+            // arming `model_load_before`.
+            assert!(
+                played
+                    .send(&[
+                        event(
+                            "Page.frameNavigated",
+                            json!({
+                                "frame": {
+                                    "id": frame_id,
+                                    "loaderId": "loader-before-pause",
+                                    "url": "https://login.test/start",
+                                    "domainAndRegistry": "login.test",
+                                    "securityOrigin": "https://login.test",
+                                    "mimeType": "text/html",
+                                    "secureContextType": "Secure",
+                                    "crossOriginIsolatedContextType": "NotIsolated",
+                                    "gatedAPIFeatures": [],
+                                },
+                                "type": "Navigation",
+                            }),
+                        ),
+                        event(
+                            "Page.lifecycleEvent",
+                            json!({
+                                "frameId": frame_id,
+                                "loaderId": "loader-before-pause",
+                                "name": "DOMContentLoaded",
+                                "timestamp": 0.5,
+                            }),
+                        ),
+                    ])
+                    .await
+            );
+            let start_pattern =
+                UrlPattern::glob("https://login.test/start").expect("invariant: a valid glob");
+            events
+                .wait_for_url_for(
+                    start_pattern,
+                    LoadState::DomContentLoaded,
+                    deadline(),
+                    false,
+                )
+                .await
+                .expect("initial in-progress navigation commits before pause");
+
             // Arm model waits BEFORE the Human pause starts (S2 & S3).
             let model_load_before =
                 events.wait_for_load_state_for(LoadState::Load, deadline(), true);
@@ -507,9 +555,13 @@ fn human_pause_withholds_model_load_state_and_url_waits_until_release() {
                 events.wait_for_url_for(pattern(), LoadState::DomContentLoaded, deadline(), false);
             tokio::pin!(model_load_before, model_url);
 
-            let hold = events.hold_for_human_pause();
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(
+                model_load_before.as_mut().poll(&mut cx).is_pending(),
+                "model wait_for_load_state must be pending before the pause begins"
+            );
 
-            let frame_id = driver.main_frame().as_str().to_owned();
+            let hold = events.hold_for_human_pause();
             assert!(
                 played
                     .send(&[
@@ -569,7 +621,6 @@ fn human_pause_withholds_model_load_state_and_url_waits_until_release() {
             for _ in 0..4 {
                 tokio::task::yield_now().await;
             }
-            let mut cx = Context::from_waker(Waker::noop());
             assert!(
                 model_load_before.as_mut().poll(&mut cx).is_pending(),
                 "model wait_for_load_state armed before pause must stay pending while paused"

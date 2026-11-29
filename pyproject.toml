@@ -194,9 +194,9 @@ reportUnnecessaryTypeIgnoreComment = "error"
 # As pytest's `pythonpath`: the folder of programs both an SDK's unit and
 # integration tests run.
 extraPaths = ["sdks/python/collie/tests/programs"]
-exclude = ["rnd", "ci/proofs", "**/node_modules", "target", ".venv", "**/fixtures", "xtask/compare-scrapy"]
+exclude = ["rnd", "ci/proofs", "**/node_modules", "target", ".venv", "**/fixtures", "xtask/compare-scrapy", "bench/adapters/*/runtime"]
 
 [tool.mypy]
 strict = true
 enable_error_code = ["deprecated"]
-exclude = ["^rnd/", "^ci/proofs/", "^target/", "/fixtures/", "^xtask/compare-scrapy/"]
+exclude = ["^rnd/", "^ci/proofs/", "^target/", "/fixtures/", "^xtask/compare-scrapy/", "^bench/adapters/[^/]+/runtime/"]

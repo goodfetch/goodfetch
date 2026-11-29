@@ -1,9 +1,9 @@
 {
   "tool": "Crawlee Python",
-  "version": "1.3.0",
+  "version": "1.11.4",
   "language": "python",
   "packages": {
-    "crawlee": "1.3.0"
+    "crawlee": "1.11.4"
   },
   "configuration": {
     "http_crawl": "BeautifulSoupCrawler with persist_storage=False and configured concurrency",
@@ -14,5 +14,5 @@
     "filter_list_blocking": false,
     "consent_prompt_handling": false
   },
-  "notes": "Joins the uv workspace as goodfetch-bench-crawlee-py; uses Crawlee Python when installed in the environment and stdlib HTTP in CI smoke mode."
+  "notes": "Joins the uv workspace as goodfetch-bench-crawlee-py and executes pinned crawlee==1.11.4 in its isolated runtime uv environment; fails explicitly when the runtime is absent."
 }

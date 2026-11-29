@@ -8,7 +8,7 @@
     "scrape_endpoint": "POST /v1/scrape (formats: [\"html\"])",
     "crawl_endpoint": "POST /v1/crawl (scrapeOptions.formats: [\"html\"])",
     "base_url_env": "FIRECRAWL_BASE_URL",
-    "ci_mode": "local HTTP stand-in when FIRECRAWL_BASE_URL is unset"
+    "ci_mode": "local Firecrawl v1 HTTP stand-in passed via FIRECRAWL_BASE_URL; fails explicitly when unset"
   },
   "defaults": {
     "filter_list_blocking": false,

@@ -279,6 +279,30 @@ export function parseCatalogProductHtml(html: string): CatalogProductRecord {
   return { id, name, price };
 }
 
+/** Extracts all product records from an `extraction/5` (`/huge`) table HTML page. */
+export function parseExtractionHugeHtml(html: string): readonly CatalogProductRecord[] {
+  const records: CatalogProductRecord[] = [];
+  const rowPattern =
+    /<tr class="product" data-id="([^"]+)"><td class="name">([^<]+)<\/td><td class="price">\$([0-9]+\.[0-9]{2})<\/td>/g;
+  for (const match of html.matchAll(rowPattern)) {
+    const id = match[1];
+    const name = match[2];
+    const price = match[3];
+    if (id !== undefined && name !== undefined && price !== undefined) {
+      records.push({ id, name, price });
+    }
+  }
+  return records;
+}
+
+/** Extracts records from an `extract` task page (supports `catalog/2` and `extraction/5`). */
+export function parseExtractPageHtml(html: string): readonly CatalogProductRecord[] {
+  if (html.includes('<tr class="product"')) {
+    return parseExtractionHugeHtml(html);
+  }
+  return [parseCatalogProductHtml(html)];
+}
+
 /** Crawls a Proving ground catalog listing from `startUrl` over HTTP. */
 export async function crawlCatalogHttp(
   startUrl: string,

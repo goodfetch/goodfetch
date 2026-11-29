@@ -48,7 +48,17 @@ import { parseArgs } from "node:util";
 
 import { CheerioCrawler, Configuration } from "@crawlee/cheerio";
 
-const SCENARIOS = ["raw", "polite", "extraction", "browser", "auto", "hostile", "handled"];
+const SCENARIOS = [
+  "raw",
+  "polite",
+  "extraction",
+  "browser",
+  "auto",
+  "hostile",
+  "handled",
+  "bench",
+  "bench-browser",
+];
 
 const { values } = parseArgs({
   options: {
@@ -57,20 +67,24 @@ const { values } = parseArgs({
     concurrency: { type: "string" },
     scenario: { type: "string" },
     browser: { type: "string" },
+    limit: { type: "string" },
   },
   strict: true,
 });
 const concurrency = Number(values.concurrency);
+const limit = values.limit === undefined ? undefined : Number(values.limit);
 if (
   !values.url ||
   !Number.isInteger(concurrency) ||
   concurrency < 1 ||
+  (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) ||
   !SCENARIOS.includes(values.scenario) ||
-  (["browser", "auto"].includes(values.scenario) && !values.browser)
+  (["browser", "auto", "bench-browser"].includes(values.scenario) && !values.browser)
 ) {
   process.stderr.write(
     "usage: node crawl.mjs --url <url> [--host <host:port>] --concurrency <n> " +
-      "--scenario <raw|polite|extraction|browser|auto|hostile|handled> [--browser <chrome>]\n",
+      "--scenario <raw|polite|extraction|browser|auto|hostile|handled|bench|bench-browser> " +
+      "[--browser <chrome>] [--limit <n>]\n",
   );
   process.exit(2);
 }
@@ -136,6 +150,7 @@ const options = {
 // but its own pages.
 const enqueued = scenario === "polite" ? { strategy: "all" } : {};
 
+const benchPages = [];
 let crawler;
 if (scenario === "browser") {
   const { PlaywrightCrawler } = await import("@crawlee/playwright");
@@ -152,6 +167,82 @@ if (scenario === "browser") {
       async requestHandler({ enqueueLinks }) {
         pages += 1;
         await enqueueLinks();
+      },
+    },
+    new Configuration({ persistStorage: false }),
+  );
+} else if (scenario === "bench-browser") {
+  const { PlaywrightCrawler } = await import("@crawlee/playwright");
+  const hostName = values.host ? values.host.replace(/:\d+$/, "") : undefined;
+  const launchArgs = [
+    "--use-mock-keychain",
+    "--password-store=basic",
+    "--no-first-run",
+    "--no-sandbox",
+    ...(hostName ? [`--host-resolver-rules=MAP ${hostName} 127.0.0.1`] : []),
+  ];
+  crawler = new PlaywrightCrawler(
+    {
+      maxConcurrency: concurrency,
+      maxRequestRetries: 0,
+      launchContext: {
+        launchOptions: {
+          executablePath: values.browser,
+          headless: true,
+          args: launchArgs,
+        },
+      },
+      async requestHandler({ page, request, enqueueLinks }) {
+        pages += 1;
+        const isFeed = (await page.locator("ul.items[data-source]").count()) > 0;
+        if (isFeed) {
+          for (let scroll = 0; scroll < 20; scroll += 1) {
+            const done = await page.evaluate(() => {
+              const end = document.querySelector(".end");
+              if (end) end.scrollIntoView();
+              window.scrollTo(0, document.body.scrollHeight);
+              return end?.textContent?.includes("End of the feed") ?? false;
+            });
+            if (done) break;
+            await page.waitForTimeout(100);
+          }
+          const hrefs = await page.evaluate(() =>
+            Array.from(document.querySelectorAll("ul.items li.item a"), (a) => a.href),
+          );
+          if (hrefs.length > 0 && (limit === undefined || pages < limit)) {
+            await enqueueLinks({ urls: hrefs });
+          }
+          return;
+        }
+        const isItem = (await page.locator("item-card").count()) > 0;
+        if (isItem) {
+          await page.waitForFunction(() => {
+            const card = document.querySelector("item-card");
+            const name = card?.shadowRoot?.querySelector("h1.name")?.textContent?.trim();
+            const price = document.querySelector(".price")?.getAttribute("data-price");
+            const frame = document.querySelector("iframe.details");
+            const desc = frame?.contentDocument
+              ?.querySelector("p.description")
+              ?.textContent?.trim();
+            return Boolean(name && price && desc);
+          });
+          const record = await page.evaluate(() => {
+            const card = document.querySelector("item-card");
+            const id = card?.getAttribute("data-id") ?? "";
+            const name = card?.shadowRoot?.querySelector("h1.name")?.textContent?.trim() ?? "";
+            const price = document.querySelector(".price")?.getAttribute("data-price") ?? "";
+            const frame = document.querySelector("iframe.details");
+            const description =
+              frame?.contentDocument?.querySelector("p.description")?.textContent?.trim() ?? "";
+            return { id, name, price, description };
+          });
+          benchPages.push({ url: request.url, record });
+          return;
+        }
+        benchPages.push({ url: request.url, html: await page.content() });
+        if (limit === undefined || pages < limit) {
+          await enqueueLinks();
+        }
       },
     },
     new Configuration({ persistStorage: false }),
@@ -207,8 +298,16 @@ if (scenario === "browser") {
     {
       ...options,
       ...(scenario === "polite" ? { sameDomainDelaySecs: 1, respectRobotsTxtFile: true } : {}),
-      async requestHandler({ $, request, enqueueLinks, pushData }) {
+      async requestHandler({ $, body, request, enqueueLinks, pushData }) {
         pages += 1;
+        if (scenario === "bench") {
+          const html = typeof body === "string" ? body : body.toString("utf8");
+          benchPages.push({ url: request.url, html });
+          if (limit === undefined || pages < limit) {
+            await enqueueLinks({ selector: "a[rel=next]" });
+          }
+          return;
+        }
         if (scenario === "extraction") {
           await pushData({
             url: request.url,
@@ -233,5 +332,7 @@ if (scenario === "auto") {
   // A page whose handler ran twice counts once.
   pages = items.length;
   await writeFile("pages.jsonl", items.map((item) => `${JSON.stringify(item)}\n`).join(""));
+} else if (scenario === "bench" || scenario === "bench-browser") {
+  await writeFile("pages.jsonl", benchPages.map((item) => `${JSON.stringify(item)}\n`).join(""));
 }
 process.stdout.write(`pages=${pages}\n`);

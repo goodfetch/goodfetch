@@ -281,6 +281,199 @@ impl Case {
     fn module(&self) -> String {
         self.id.replace('-', "_")
     }
+
+    /// Registers this case in the module/ID indexes or records a duplicate
+    /// finding if an earlier case already claimed its module name.
+    fn register_unique<'a>(
+        &'a self,
+        by_module: &mut BTreeMap<String, &'a Self>,
+        by_id: &mut BTreeMap<&'a str, &'a Self>,
+        unique: &mut Vec<&'a Self>,
+        findings: &mut Vec<Finding>,
+    ) {
+        if let Entry::Vacant(entry) = by_module.entry(self.module()) {
+            entry.insert(self);
+            by_id.insert(self.id.as_str(), self);
+            unique.push(self);
+        } else {
+            findings.push(Finding::new(
+                "duplicate-case",
+                &self.id,
+                "an earlier case of the list has this ID; give each case its own",
+            ));
+        }
+    }
+
+    /// Finds each surface and mode of this case that no test runs, and notes
+    /// each surface whose tests are not read.
+    fn check(&self, tested: &Tested<'_>, findings: &mut Vec<Finding>, notes: &mut Vec<Finding>) {
+        for surface in self.unlisted_with_modes() {
+            findings.push(Finding::new(
+                "modes-unlisted-surface",
+                format!("{} {surface}", self.id),
+                "the case gives this surface modes of its own but does not list it in `surfaces`",
+            ));
+        }
+        for &surface in &self.surfaces {
+            let modes = self.modes_on(surface);
+            if modes.is_empty() {
+                findings.push(Finding::new(
+                    "no-mode-on-surface",
+                    format!("{} {surface}", self.id),
+                    "none of the case's modes is a mode of this surface",
+                ));
+                continue;
+            }
+            let (implemented, carrier) = match (surface, &tested.typescript, &tested.python) {
+                (Surface::Cli, _, _) => (
+                    tested.cli.of(self.product),
+                    format!(
+                        "no test of {}, the executable crate of the case's Product, carries `{CASES_MODULE}::{}`",
+                        self.product.executable().package,
+                        self.module()
+                    ),
+                ),
+                (Surface::SdkTypescript, Some(implemented), _) => (
+                    implemented,
+                    format!(
+                        "no Vitest test of `{TYPESCRIPT_PACKAGES}` carries the tag `{CASE_TAG}{}`",
+                        self.id
+                    ),
+                ),
+                (Surface::SdkPython, _, Some(implemented)) => (
+                    implemented,
+                    format!(
+                        "no pytest test of `{PYTHON_PACKAGES}` carries `{CASE_MARKER}(id=\"{}\", mode=…)`",
+                        self.id
+                    ),
+                ),
+                (Surface::SdkTypescript | Surface::SdkPython, _, _) => {
+                    let runner = if surface == Surface::SdkTypescript {
+                        "Vitest's"
+                    } else {
+                        "pytest's"
+                    };
+                    notes.push(Finding::new(
+                        "unread-surface",
+                        format!("{} {surface}", self.id),
+                        format!("this surface's tests are read from {runner} listing, with --listings (`just clients-tests`)"),
+                    ));
+                    continue;
+                }
+                (Surface::SdkRust, _, _) => (
+                    &tested.rust,
+                    format!(
+                        "no test of {} calls `{CASE_RUN}::start(…, \"{}\", {RUST_MODE}::…)`",
+                        RUST_SDK_CRATES.join(" or "),
+                        self.id
+                    ),
+                ),
+            };
+            for mode in modes {
+                if !implemented.contains(&(self.id.as_str(), mode)) {
+                    findings.push(Finding::new(
+                        "missing",
+                        format!("{} {surface} {mode}", self.id),
+                        format!("{carrier} in this mode"),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Records a `cli` test of `product`'s executable crate carrying this case
+    /// in `mode`, or a finding if the crate does not contain the case's Product
+    /// or the test cannot implement it.
+    fn record_cli<'a>(
+        &'a self,
+        product: Product,
+        mode: Mode,
+        gates: &[String],
+        subject: &str,
+        findings: &mut Vec<Finding>,
+        cli: &mut ByProduct<'a>,
+    ) {
+        if product.contains(self.product) {
+            self.record_gated(
+                Surface::Cli,
+                mode,
+                gates,
+                subject,
+                findings,
+                cli.of_mut(product),
+            );
+        } else {
+            findings.push(Finding::new(
+                "other-product",
+                subject,
+                format!(
+                    "the case's Product is `{}`, whose executable this crate's does not contain; move the test to {}",
+                    self.product.key(),
+                    self.product.executable().package
+                ),
+            ));
+        }
+    }
+
+    /// Records that a Rust test with `gates` implements this case on `surface`
+    /// in `mode`, or the finding that keeps it from doing so.
+    fn record_gated<'a>(
+        &'a self,
+        surface: Surface,
+        mode: Mode,
+        gates: &[String],
+        subject: &str,
+        findings: &mut Vec<Finding>,
+        implemented: &mut BTreeSet<(&'a str, Mode)>,
+    ) {
+        if !self.surfaces.contains(&surface) || !self.modes_on(surface).contains(&mode) {
+            findings.push(Finding::new(
+                "unlisted",
+                subject,
+                format!("the case does not list the {surface} surface in the {mode} mode"),
+            ));
+            return;
+        }
+        if !self.runs_wherever_it_does(gates) {
+            findings.push(Finding::new(
+                "gated",
+                subject,
+                format!(
+                    "behind {}, it may not run where the case does; drop the gate, or list the case's one platform in its `platforms`",
+                    gates.join(" and ")
+                ),
+            ));
+            return;
+        }
+        implemented.insert((self.id.as_str(), mode));
+    }
+
+    /// Records that a TypeScript or Python SDK test implements this case on
+    /// `surface` in `mode`, or a finding if the surface/mode is unlisted or the
+    /// test is skipped.
+    fn record_listed<'a>(
+        &'a self,
+        surface: Surface,
+        mode: Mode,
+        skipped_reason: Option<&str>,
+        subject: &str,
+        findings: &mut Vec<Finding>,
+        implemented: &mut BTreeSet<(&'a str, Mode)>,
+    ) {
+        if !self.surfaces.contains(&surface) || !self.modes_on(surface).contains(&mode) {
+            findings.push(Finding::new(
+                "unlisted",
+                subject,
+                format!("the case does not list the {surface} surface in the {mode} mode"),
+            ));
+            return;
+        }
+        if let Some(reason) = skipped_reason {
+            findings.push(Finding::new("gated", subject, reason));
+            return;
+        }
+        implemented.insert((self.id.as_str(), mode));
+    }
 }
 
 pub(crate) fn run(command: &Command, environment: &Environment) -> Result<ExitCode> {
@@ -321,23 +514,11 @@ fn check(cargo: &OsStr, root: &Path, listings: Option<&Path>) -> Result<Verdict>
         }
     };
     let mut by_module: BTreeMap<String, &Case> = BTreeMap::new();
+    let mut by_id: BTreeMap<&str, &Case> = BTreeMap::new();
     let mut unique = Vec::new();
     for case in &cases {
-        if let Entry::Vacant(entry) = by_module.entry(case.module()) {
-            entry.insert(case);
-            unique.push(case);
-        } else {
-            findings.push(Finding::new(
-                "duplicate-case",
-                &case.id,
-                "an earlier case of the list has this ID; give each case its own",
-            ));
-        }
+        case.register_unique(&mut by_module, &mut by_id, &mut unique, &mut findings);
     }
-    let by_id: BTreeMap<&str, &Case> = unique
-        .iter()
-        .map(|case| (case.id.as_str(), *case))
-        .collect();
     let scanned = scanned_tests(cargo, root, &by_module, &by_id, &mut findings)?;
     let tested = Tested {
         cli: scanned.cli,
@@ -350,7 +531,7 @@ fn check(cargo: &OsStr, root: &Path, listings: Option<&Path>) -> Result<Verdict>
             .transpose()?,
     };
     for case in unique {
-        check_case(case, &tested, &mut findings, &mut notes);
+        case.check(&tested, &mut findings, &mut notes);
     }
     findings.sort_by(|left, right| (left.kind, &left.subject).cmp(&(right.kind, &right.subject)));
     Ok(Verdict { findings, notes })
@@ -363,88 +544,6 @@ struct Tested<'a> {
     rust: BTreeSet<(&'a str, Mode)>,
     typescript: Option<BTreeSet<(&'a str, Mode)>>,
     python: Option<BTreeSet<(&'a str, Mode)>>,
-}
-
-/// Finds each surface and mode of `case` that no test runs, and notes each
-/// surface whose tests are not read.
-fn check_case(
-    case: &Case,
-    tested: &Tested<'_>,
-    findings: &mut Vec<Finding>,
-    notes: &mut Vec<Finding>,
-) {
-    for surface in case.unlisted_with_modes() {
-        findings.push(Finding::new(
-            "modes-unlisted-surface",
-            format!("{} {surface}", case.id),
-            "the case gives this surface modes of its own but does not list it in `surfaces`",
-        ));
-    }
-    for &surface in &case.surfaces {
-        let modes = case.modes_on(surface);
-        if modes.is_empty() {
-            findings.push(Finding::new(
-                "no-mode-on-surface",
-                format!("{} {surface}", case.id),
-                "none of the case's modes is a mode of this surface",
-            ));
-            continue;
-        }
-        let (implemented, carrier) = match (surface, &tested.typescript, &tested.python) {
-            (Surface::Cli, _, _) => (
-                tested.cli.of(case.product),
-                format!(
-                    "no test of {}, the executable crate of the case's Product, carries `{CASES_MODULE}::{}`",
-                    case.product.executable().package,
-                    case.module()
-                ),
-            ),
-            (Surface::SdkTypescript, Some(implemented), _) => (
-                implemented,
-                format!(
-                    "no Vitest test of `{TYPESCRIPT_PACKAGES}` carries the tag `{CASE_TAG}{}`",
-                    case.id
-                ),
-            ),
-            (Surface::SdkPython, _, Some(implemented)) => (
-                implemented,
-                format!(
-                    "no pytest test of `{PYTHON_PACKAGES}` carries `{CASE_MARKER}(id=\"{}\", mode=…)`",
-                    case.id
-                ),
-            ),
-            (Surface::SdkTypescript | Surface::SdkPython, _, _) => {
-                let runner = if surface == Surface::SdkTypescript {
-                    "Vitest's"
-                } else {
-                    "pytest's"
-                };
-                notes.push(Finding::new(
-                        "unread-surface",
-                        format!("{} {surface}", case.id),
-                        format!("this surface's tests are read from {runner} listing, with --listings (`just clients-tests`)"),
-                    ));
-                continue;
-            }
-            (Surface::SdkRust, _, _) => (
-                &tested.rust,
-                format!(
-                    "no test of {} calls `{CASE_RUN}::start(…, \"{}\", {RUST_MODE}::…)`",
-                    RUST_SDK_CRATES.join(" or "),
-                    case.id
-                ),
-            ),
-        };
-        for mode in modes {
-            if !implemented.contains(&(case.id.as_str(), mode)) {
-                findings.push(Finding::new(
-                    "missing",
-                    format!("{} {surface} {mode}", case.id),
-                    format!("{carrier} in this mode"),
-                ));
-            }
-        }
-    }
 }
 
 /// The cases of the case list, in its order, or why it does not parse;
@@ -527,36 +626,16 @@ fn scanned_tests<'a>(
         } = test;
         let subject = format!("{binary} {name}");
         if let Some(product) = Product::of_package(&package)
-            && let Some(carried) = cli_carried(&name, by_module, &subject, findings)
+            && let Some((case, mode)) = cli_carried(&name, by_module, &subject, findings)
         {
-            let (case, _) = carried;
-            if product.contains(case.product) {
-                implement(
-                    carried,
-                    Surface::Cli,
-                    &gates,
-                    &subject,
-                    findings,
-                    scanned.cli.of_mut(product),
-                );
-            } else {
-                findings.push(Finding::new(
-                    "other-product",
-                    &subject,
-                    format!(
-                        "the case's Product is `{}`, whose executable this crate's does not contain; move the test to {}",
-                        case.product.key(),
-                        case.product.executable().package
-                    ),
-                ));
-            }
+            case.record_cli(product, mode, &gates, &subject, findings, &mut scanned.cli);
         }
         if RUST_SDK_CRATES.contains(&package.as_str()) {
             for run in case_runs(body) {
-                if let Some(carried) = rust_carried(run, by_id, &subject, findings) {
-                    implement(
-                        carried,
+                if let Some((case, mode)) = rust_carried(run, by_id, &subject, findings) {
+                    case.record_gated(
                         Surface::SdkRust,
+                        mode,
                         &gates,
                         &subject,
                         findings,
@@ -635,39 +714,6 @@ fn rust_carried<'a>(
         return None;
     };
     Some((case, mode))
-}
-
-/// Records that a test with `gates` implements `case` on `surface` in
-/// `mode`, or the finding that keeps it from doing so: the case does not
-/// list that surface in that mode, or the test may not run where it does.
-fn implement<'a>(
-    (case, mode): (&'a Case, Mode),
-    surface: Surface,
-    gates: &[String],
-    subject: &str,
-    findings: &mut Vec<Finding>,
-    implemented: &mut BTreeSet<(&'a str, Mode)>,
-) {
-    if !case.surfaces.contains(&surface) || !case.modes_on(surface).contains(&mode) {
-        findings.push(Finding::new(
-            "unlisted",
-            subject,
-            format!("the case does not list the {surface} surface in the {mode} mode"),
-        ));
-        return;
-    }
-    if !case.runs_wherever_it_does(gates) {
-        findings.push(Finding::new(
-            "gated",
-            subject,
-            format!(
-                "behind {}, it may not run where the case does; drop the gate, or list the case's one platform in its `platforms`",
-                gates.join(" and ")
-            ),
-        ));
-        return;
-    }
-    implemented.insert((case.id.as_str(), mode));
 }
 
 /// The case and mode of each `ClientCaseRun::start` call in `tokens`, at
@@ -808,25 +854,16 @@ fn typescript_tests<'a>(
                 ));
                 continue;
             };
-            if !case.surfaces.contains(&Surface::SdkTypescript)
-                || !case.modes_on(Surface::SdkTypescript).contains(mode)
-            {
-                findings.push(Finding::new(
-                    "unlisted",
-                    &subject,
-                    format!("the case does not list the sdk-typescript surface in the {mode} mode"),
-                ));
-                continue;
-            }
-            if matches!(test.mode.as_deref(), Some("skip" | "todo")) {
-                findings.push(Finding::new(
-                    "gated",
-                    &subject,
-                    "a skipped or todo test never runs, so it implements no case",
-                ));
-                continue;
-            }
-            implemented.insert((case.id.as_str(), *mode));
+            let skipped = matches!(test.mode.as_deref(), Some("skip" | "todo"))
+                .then_some("a skipped or todo test never runs, so it implements no case");
+            case.record_listed(
+                Surface::SdkTypescript,
+                *mode,
+                skipped,
+                &subject,
+                findings,
+                &mut implemented,
+            );
         }
     }
     Ok(implemented)
@@ -906,25 +943,17 @@ fn python_tests<'a>(
                 ));
                 continue;
             };
-            if !case.surfaces.contains(&Surface::SdkPython)
-                || !case.modes_on(Surface::SdkPython).contains(&mode)
-            {
-                findings.push(Finding::new(
-                    "unlisted",
-                    &subject,
-                    format!("the case does not list the sdk-python surface in the {mode} mode"),
-                ));
-                continue;
-            }
-            if test.skipped {
-                findings.push(Finding::new(
-                    "gated",
-                    &subject,
-                    "a test behind `skip` or `skipif` may never run, so it implements no case",
-                ));
-                continue;
-            }
-            implemented.insert((case.id.as_str(), mode));
+            let skipped = test.skipped.then_some(
+                "a test behind `skip` or `skipif` may never run, so it implements no case",
+            );
+            case.record_listed(
+                Surface::SdkPython,
+                mode,
+                skipped,
+                &subject,
+                findings,
+                &mut implemented,
+            );
         }
     }
     Ok(implemented)

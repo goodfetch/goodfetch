@@ -2870,5 +2870,105 @@ pub(crate) fn auto() -> impl Iterator<Item = (&'static Cell, Config)> {
     running().filter(|(cell, _)| cell.scenario.reading() == Reading::Manifest)
 }
 
+/// The tools the sizes cell crawls with at `concurrency`, each on its
+/// scenario 1 main row: every tool at [`crate::rss::crawl::CONCURRENCY`],
+/// where Foxhound's peak is held to the best competitor's (#2205, #2871), and
+/// Foxhound and Spider alone at the other concurrencies, which carry no bar.
+pub(crate) fn size_tools(concurrency: u32) -> &'static [Tool] {
+    if concurrency == crate::rss::crawl::CONCURRENCY {
+        &Tool::ALL
+    } else {
+        &[Tool::Foxhound, Tool::Spider]
+    }
+}
+
+/// Why the sizes cell runs no trial of `tool` on the site of `pages` at
+/// `concurrency` in flight, where it does not: Spider at 1, whose crawl
+/// stops short of the site, and fastCRW past the 1,000 pages a crawl job
+/// of its reaches (#2871).
+pub(crate) fn size_not_run(tool: Tool, pages: u64, concurrency: u32) -> Option<&'static str> {
+    match tool {
+        Tool::Spider if concurrency == 1 => Some(
+            "Spider 2.53.9 crawls part of the site with one request in flight: its raw crawl \
+             ends once a fetch leaves none in flight and adds no link, though links it has \
+             read wait in its batch (12 of 100, 112 of 1,000 and 1,112 of 10,000 pages on \
+             2026-11-13)",
+        ),
+        Tool::FastCrw if pages > 1_000 => Some(
+            "fastCRW crawls at most 1,000 pages a job: at its pinned version, a crawl job's \
+             `limit` is held to 1,000 whatever the request asks (`max_pages.min(1000)` in \
+             `run_crawl_inner`, `crw-crawl/src/crawl.rs`)",
+        ),
+        _ => None,
+    }
+}
+
+/// A ratio the Callgrind cell gives: a row of the Quality register (ADR
+/// 0140), Foxhound's instructions per page on one of its cells over
+/// Spider's main row's in the same scenario.
+pub(crate) struct RatioRow {
+    pub(crate) row: &'static str,
+    pub(crate) scenario: Scenario,
+    /// Foxhound's cell.
+    pub(crate) foxhound: &'static str,
+    pub(crate) described: &'static str,
+}
+
+/// The Callgrind cell's ratios: scenario 1's two, its first cell's and its
+/// cell's at the catalog's defaults, on the row that sends from the
+/// engine's own HTTP client, `fetch.http_from: learned`, the default since
+/// #3106, since Valgrind follows the engine's process alone (#2175; G-08);
+/// and the extraction scenario's two (#2136; the
+/// owner's decision of 2026-11-10, #2252 Q7). At Foxhound's defaults
+/// Spider does not do the Clean-up rules' work, so that ratio carries no
+/// parity Contract; with Foxhound's Filter lists off both read the same
+/// Main content, and the distance between the two is the clean-up's cost
+/// (ADR 0023).
+pub(crate) const RATIOS: [RatioRow; 4] = [
+    RatioRow {
+        row: "foxhound.spider_instruction_ratio",
+        scenario: Scenario::Raw,
+        foxhound: "foxhound",
+        described: "scenario 1 of ADR 0138's matrix",
+    },
+    RatioRow {
+        row: "foxhound.spider_instruction_ratio_at_defaults",
+        scenario: Scenario::Raw,
+        foxhound: AT_DEFAULTS,
+        described: "scenario 1 of ADR 0138's matrix, Foxhound at the catalog's defaults at the \
+                    scenario's pace",
+    },
+    RatioRow {
+        row: "foxhound.spider_extraction_instruction_ratio",
+        scenario: Scenario::Extraction,
+        foxhound: "foxhound",
+        described: "the extraction scenario of ADR 0138's matrix, Foxhound at its defaults",
+    },
+    RatioRow {
+        row: "foxhound.spider_extraction_instruction_ratio_filter_lists_off",
+        scenario: Scenario::Extraction,
+        foxhound: FILTER_LISTS_OFF,
+        described: "the extraction scenario of ADR 0138's matrix, Foxhound's Filter lists off",
+    },
+];
+
+/// Spider's main row, in every scenario the Callgrind cell counts.
+pub(crate) const SPIDER: &str = "spider";
+
+/// Whether the Callgrind cell counts `cell`: a cell one of [`RATIOS`]
+/// reads, its Foxhound cell (a main row: in scenario 1, its first cell or
+/// its cell at the catalog's defaults) or Spider's main row in its scenario. The
+/// cells are scenario 1's and the extraction scenario's (#2136; the owner's
+/// decision of 2026-11-10, #2252 Q7; #2175); and each default-cost cell,
+/// whose count less scenario 1's first cell's is one default's (#2438).
+pub(crate) fn instruction_counted(cell: &Cell) -> bool {
+    cell.default_on().is_some()
+        || RATIOS.iter().any(|row| {
+            row.scenario == cell.scenario
+                && ((cell.tool == Tool::Foxhound && cell.name == row.foxhound)
+                    || (cell.tool == Tool::Spider && cell.name == SPIDER))
+        })
+}
+
 #[cfg(test)]
 mod tests;

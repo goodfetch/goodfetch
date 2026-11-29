@@ -1059,33 +1059,9 @@ impl FetchTiers {
             .map(|(label, tier)| (tier, SettingsLayer::Run, Some(label)));
         let light = Self::light_allowed(settings);
         for (tier, layer, label) in run.into_iter().chain(by_label) {
-            if matches!(
-                tier,
-                FetchTier::Http | FetchTier::BrowserFetch | FetchTier::Browser
-            ) || (tier == FetchTier::LightBrowser && light)
-            {
-                continue;
-            }
-            if tier == FetchTier::LightBrowser {
+            if tier == FetchTier::LightBrowser && !light {
                 return Err(light_unavailable(settings, layer, label));
             }
-            let name = tier.as_str();
-            let set = label.map_or_else(
-                || layer.as_str().to_owned(),
-                |label| format!("the Label `{label}`"),
-            );
-            return Err(CallError::new(
-                &CAPABILITY_UNAVAILABLE,
-                format!(
-                    "This engine fetches no crawl request on the `{name}` tier, which `fetch.tier` forces in {set}: set `fetch.tier` to `auto`, `http`, `browser_fetch` or `browser`."
-                ),
-                &CapabilityUnavailableDetails {
-                    key: FETCH_TIER.name.to_owned(),
-                    layer,
-                    kind: name.to_owned(),
-                    fix: "`fetch.tier: auto`".to_owned(),
-                },
-            ));
         }
         Ok(())
     }
@@ -1097,6 +1073,15 @@ impl FetchTiers {
     pub fn prepare_served_formats(&self, run: &Arc<BrowserRun>) {
         if let Some(pages) = self.served.browser.get() {
             pages.prepare_served_formats(run);
+        }
+    }
+
+    /// Whether a browser can be started for `run` without downloading a
+    /// missing build into the Browser cache (ADR 0048; issue 1638).
+    pub async fn browser_available(&self, run: &BrowserRun, context: &CallContext) -> bool {
+        match self.served.browser.get() {
+            Some(pages) => pages.browser_available(run, context).await,
+            None => false,
         }
     }
 
@@ -3415,7 +3400,7 @@ pub async fn record_tier(
     trace: &RunTrace,
     request_id: &str,
     label: &str,
-    tier: &TierProvenance,
+    (tier, no_wall_test): (&TierProvenance, bool),
     encoding: Option<EncodingProvenance>,
     origin: Option<&goodfetch_protocol::foxhound::provenance::ResponseOrigin>,
 ) -> Option<EncodingProvenance> {
@@ -3459,6 +3444,9 @@ pub async fn record_tier(
     }
     if let Some(origin) = origin {
         entry["origin"] = serde_json::json!(origin);
+    }
+    if no_wall_test {
+        entry["no_wall_test"] = serde_json::json!(true);
     }
     provenance(trace, entry).await;
     encoding

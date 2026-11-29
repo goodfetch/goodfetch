@@ -203,12 +203,15 @@ impl On<'_> {
                     &run.trace,
                     leased,
                     self.lease,
-                    tier_provenance(
-                        &TierChoice {
-                            tier: sent_on,
-                            forced: None,
-                        },
-                        Chosen::Raced,
+                    (
+                        tier_provenance(
+                            &TierChoice {
+                                tier: sent_on,
+                                forced: None,
+                            },
+                            Chosen::Raced,
+                        ),
+                        false,
                     ),
                     facts.encoding,
                     facts.certificate_exception,
@@ -255,7 +258,7 @@ impl On<'_> {
                     &run.trace,
                     leased,
                     self.lease,
-                    tier_provenance(&BROWSER, Chosen::Raced),
+                    (tier_provenance(&BROWSER, Chosen::Raced), false),
                     encoding,
                     certificate_exception,
                     None,

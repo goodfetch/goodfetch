@@ -73,6 +73,11 @@ impl CacheLocation {
     pub fn root(&self) -> &Path {
         &self.0
     }
+
+    /// The folder where `id`'s unpacked files sit in the cache, if present.
+    pub fn artifact_files(&self, id: &ArtifactId) -> PathBuf {
+        store::files(&store::entry_folder(&self.0, id))
+    }
 }
 
 /// A build in the cache with its pinned digest, held under a shared lock

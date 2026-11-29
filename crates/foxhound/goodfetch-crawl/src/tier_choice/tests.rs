@@ -15,8 +15,8 @@ use goodfetch_session_pool::SendsFrom;
 use rusqlite::Connection;
 
 use super::{
-    AttemptPlan, Between, Replay, Sampled, Sampling, TABLES, TierChoices, Unit, Weighed, encoded,
-    read, record, segment,
+    AttemptPlan, Between, ForcedOutcome, ForcedWallTest, Replay, Sampled, Sampling, TABLES,
+    TierChoices, Unit, Weighed, encoded, read, record, segment,
 };
 
 const KEY: &str = "tiers.test";
@@ -1149,4 +1149,109 @@ fn learned_blocking_off_persists_with_the_tier_choice_and_resets_on_invalidation
 
     assert!(reloaded.invalidate("scripted", KEY).is_some());
     assert!(!reloaded.blocking_off("scripted", KEY));
+}
+
+/// Forced non-browser tiers follow ADR 0048's wall-test rules and
+/// `discovered_api`'s one-shot replay sample (issue 1638):
+/// - `consent.handling: off` skips the wall probe for `http`/`browser_fetch`/`light_browser`,
+///   while forced `discovered_api` still takes its browser sample.
+/// - Without an installed browser, `http` runs with `OnNoWallTest`.
+/// - With a browser installed, the first request probes; `Walled` makes all
+///   later requests `ForcedWalled` (sticky across run-file persistence),
+///   while `Clear` proceeds on the forced tier (replaying its plan on
+///   `discovered_api`).
+#[test]
+fn forced_tier_wall_probe_and_discovered_api_replay_persist() {
+    let forced_http = TierChoice {
+        tier: FetchTier::Http,
+        forced: Some(Forced { label: None }),
+    };
+    let forced_api = TierChoice {
+        tier: FetchTier::DiscoveredApi,
+        forced: Some(Forced {
+            label: Some("api".to_owned()),
+        }),
+    };
+    let forced_browser = TierChoice {
+        tier: FetchTier::Browser,
+        forced: Some(Forced { label: None }),
+    };
+
+    let mut choices = TierChoices::default();
+    assert_eq!(
+        choices.serve_forced("a", KEY, forced_browser.clone(), ForcedWallTest::Probe),
+        AttemptPlan::On(forced_browser),
+    );
+    assert_eq!(
+        choices.serve_forced("a", KEY, forced_http.clone(), ForcedWallTest::Off),
+        AttemptPlan::On(forced_http.clone()),
+    );
+    assert_eq!(
+        choices.serve_forced("a", KEY, forced_http.clone(), ForcedWallTest::NoBrowser),
+        AttemptPlan::OnNoWallTest(forced_http.clone()),
+    );
+
+    // Forced `http` with browser installed probes once, then remembers Clear or Walled.
+    assert!(matches!(
+        choices.serve_forced("clear", KEY, forced_http.clone(), ForcedWallTest::Probe),
+        AttemptPlan::ForcedProbe(_)
+    ));
+    choices.record_forced("clear", KEY, ForcedOutcome::Clear { replay: None });
+    assert_eq!(
+        choices.serve_forced("clear", KEY, forced_http.clone(), ForcedWallTest::Probe),
+        AttemptPlan::On(forced_http.clone()),
+    );
+
+    assert!(matches!(
+        choices.serve_forced("walled", KEY, forced_http.clone(), ForcedWallTest::Probe),
+        AttemptPlan::ForcedProbe(_)
+    ));
+    choices.record_forced("walled", KEY, ForcedOutcome::Walled);
+    // Walled is sticky: a racing Clear cannot overwrite it.
+    choices.record_forced("walled", KEY, ForcedOutcome::Clear { replay: None });
+    assert_eq!(
+        choices.serve_forced("walled", KEY, forced_http.clone(), ForcedWallTest::Probe),
+        AttemptPlan::ForcedWalled(forced_http),
+    );
+
+    // Forced `discovered_api` ALWAYS takes a browser sample, even under `Off` or `NoBrowser`.
+    assert!(matches!(
+        choices.serve_forced("api", KEY, forced_api.clone(), ForcedWallTest::Off),
+        AttemptPlan::ForcedSample(_)
+    ));
+    assert!(matches!(
+        choices.serve_forced("api", KEY, forced_api.clone(), ForcedWallTest::NoBrowser),
+        AttemptPlan::ForcedSample(_)
+    ));
+    let replay = replay(1, SendsFrom::Transport);
+    choices.record_forced(
+        "api",
+        KEY,
+        ForcedOutcome::Clear {
+            replay: Some(replay.clone()),
+        },
+    );
+    assert_eq!(
+        choices.serve_forced("api", KEY, forced_api.clone(), ForcedWallTest::Off),
+        AttemptPlan::ForcedReplayed(forced_api.clone(), Some(replay.clone())),
+    );
+
+    // Persists across run-file reload.
+    let connection = Connection::open_in_memory().unwrap();
+    for statement in TABLES.statements {
+        connection.execute(statement, []).unwrap();
+    }
+    for (label, key) in [("clear", KEY), ("walled", KEY), ("api", KEY)] {
+        let unit = &choices.units[&(label.to_owned(), key.to_owned())];
+        record(&connection, label, key, unit).unwrap();
+    }
+    let reloaded = read(&connection).unwrap();
+    assert_eq!(
+        reloaded.serve_forced("walled", KEY, forced_api.clone(), ForcedWallTest::Probe),
+        AttemptPlan::ForcedWalled(forced_api.clone()),
+    );
+    assert_eq!(
+        reloaded.serve_forced("api", KEY, forced_api.clone(), ForcedWallTest::Probe),
+        AttemptPlan::ForcedReplayed(forced_api, Some(replay)),
+    );
 }

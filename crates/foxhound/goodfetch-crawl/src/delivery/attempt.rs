@@ -145,7 +145,9 @@ use crate::lease::{CommitError, SoFar, WorkItemLease};
 use crate::progress::SharedInFlight;
 use crate::run_state::{Asking, Escalated};
 use crate::tier_choice::weighing::{self, StagedRun};
-use crate::tier_choice::{AttemptPlan, Between, Replay, Sampled, Weighed};
+use crate::tier_choice::{
+    AttemptPlan, Between, ForcedOutcome, ForcedSample, Replay, Sampled, Weighed,
+};
 use crate::tier_race::Raced;
 use crate::work_items::{Fetched, Leased};
 
@@ -366,8 +368,15 @@ impl Tiering {
     pub(super) fn tier(&self) -> Option<FetchTier> {
         match &self.plan {
             AttemptPlan::Sitemap => None,
-            AttemptPlan::On(choice) => Some(choice.tier),
-            AttemptPlan::Replayed(_) => Some(FetchTier::DiscoveredApi),
+            AttemptPlan::On(choice)
+            | AttemptPlan::OnNoWallTest(choice)
+            | AttemptPlan::ForcedWalled(choice) => Some(choice.tier),
+            AttemptPlan::Replayed(_) | AttemptPlan::ForcedReplayed(_, _) => {
+                Some(FetchTier::DiscoveredApi)
+            }
+            AttemptPlan::ForcedProbe(sample) | AttemptPlan::ForcedSample(sample) => {
+                Some(sample.choice.tier)
+            }
             AttemptPlan::Sample(_) | AttemptPlan::Race(_) => Some(FetchTier::Http),
         }
     }
@@ -567,6 +576,9 @@ pub(super) struct Attempt {
     /// The sample it was, with how its runs weighed and whether it needed
     /// Filter-list blocking off, once both answered.
     pub(super) sampled: Option<(Sampled, Weighed, bool)>,
+    /// The forced tier's one-shot browser sample outcome, when this attempt
+    /// ran it (ADRs 0020 and 0048; issue 1638).
+    pub(super) forced: Option<(ForcedSample, ForcedOutcome)>,
     /// The race it was, with its first request's latency, once its
     /// document arrived.
     pub(super) raced: Option<(Raced, Duration)>,
@@ -674,12 +686,13 @@ pub(super) async fn attempt(
     // Boxed: the attempt's future is large, and the watch holds it only
     // while it runs.
     let ran = watch.ended(Box::pin(on.run_plan(&tiering))).await;
-    let (answer, sampled, (raced, transport_answered), ran) = match ran {
-        Ok((answer, sampled, raced)) => (answer, sampled, raced, true),
+    let (answer, sampled, forced, (raced, transport_answered), ran) = match ran {
+        Ok((answer, sampled, forced, raced)) => (answer, sampled, forced, raced, true),
         // What the attempt met before it panicked says nothing of its site:
         // its domain neither backs off nor learns from it.
         Err(panicked) => (
             Answer::failed(AttemptFailure::panicked(&panicked)),
+            None,
             None,
             (None, false),
             false,
@@ -703,6 +716,7 @@ pub(super) async fn attempt(
         lease,
         answer,
         sampled,
+        forced,
         raced,
     }
 }
@@ -879,9 +893,11 @@ impl On<'_> {
     ) -> (
         Answer,
         Option<(Sampled, Weighed, bool)>,
+        Option<(ForcedSample, ForcedOutcome)>,
         (Option<(Raced, Duration)>, bool),
     ) {
         let mut sampled = None;
+        let mut forced = None;
         let mut raced = (None, false);
         let answer = match (&tiering.plan, &tiering.http) {
             (AttemptPlan::Sitemap, Some(http)) => self.sitemap(http).await,
@@ -896,11 +912,46 @@ impl On<'_> {
                 .await
             }
             (AttemptPlan::On(choice), Some(http)) => {
-                self.http(tiering, http, served_as(choice), None).await
+                self.http(tiering, http, (served_as(choice), None, false))
+                    .await
+            }
+            (AttemptPlan::OnNoWallTest(choice), Some(http)) => {
+                self.http(tiering, http, (served_as(choice), None, true))
+                    .await
             }
             (AttemptPlan::Replayed(replay), Some(http)) => {
-                self.http(tiering, http, &REPLAYED, Some(&replay.plan))
+                self.http(tiering, http, (&REPLAYED, Some(&replay.plan), false))
                     .await
+            }
+            (AttemptPlan::ForcedReplayed(choice, replay), Some(http)) => {
+                self.http(
+                    tiering,
+                    http,
+                    (choice, replay.as_ref().map(|replay| &replay.plan), false),
+                )
+                .await
+            }
+            (AttemptPlan::ForcedWalled(_), _) => {
+                record_block(
+                    &self.run.trace,
+                    self.leased,
+                    self.session,
+                    &BlockCause::ConsentRequired,
+                )
+                .await;
+                decoy::consent_walled(&self.leased.crawl_request.url)
+            }
+            (AttemptPlan::ForcedProbe(sample), Some(http)) => {
+                let (answer, outcome, transport_answered) =
+                    Box::pin(self.forced_probe(tiering, http, sample)).await;
+                forced = outcome;
+                raced.1 = transport_answered;
+                answer
+            }
+            (AttemptPlan::ForcedSample(sample), Some(http)) => {
+                let (answer, outcome) = Box::pin(self.forced_sample(tiering, http, sample)).await;
+                forced = outcome;
+                answer
             }
             (AttemptPlan::Sample(sample), Some(http)) => {
                 let (answer, weighed) =
@@ -916,13 +967,22 @@ impl On<'_> {
             }
             (
                 AttemptPlan::On(_)
+                | AttemptPlan::OnNoWallTest(_)
                 | AttemptPlan::Replayed(_)
+                | AttemptPlan::ForcedReplayed(_, _)
+                | AttemptPlan::ForcedProbe(_)
+                | AttemptPlan::ForcedSample(_)
                 | AttemptPlan::Sample(_)
                 | AttemptPlan::Race(_),
                 None,
             ) => without_http_tier("request"),
         };
-        (record_stage_once(self, answer).await, sampled, raced)
+        (
+            record_stage_once(self, answer).await,
+            sampled,
+            forced,
+            raced,
+        )
     }
 
     /// Where the run `how` names on `choice` met a block (`escalation`):
@@ -1096,8 +1156,7 @@ impl On<'_> {
         &self,
         tiering: &Tiering,
         http: &HttpTier,
-        choice: &TierChoice,
-        plan: Option<&ReplayPlan>,
+        (choice, plan, no_wall_test): (&TierChoice, Option<&ReplayPlan>, bool),
     ) -> Answer {
         // Lightpanda sends a bodiless `GET` alone: under `auto` any other
         // request goes to the browser before it is sent (issue 2471).
@@ -1108,7 +1167,12 @@ impl On<'_> {
             return self.escalate(tiering, choice, call).await;
         }
         let run = match self
-            .on_http(tiering, http, (choice, plan), Chosen::AsChosen)
+            .on_http(
+                tiering,
+                http,
+                (choice, plan, no_wall_test),
+                Chosen::AsChosen,
+            )
             .await
         {
             Ok(ran) => ran,
@@ -1248,6 +1312,137 @@ impl On<'_> {
         ))
     }
 
+    /// One-shot blocking-off browser wall probe for a forced `http`,
+    /// `browser_fetch` or `light_browser` tier (ADR 0048; issue 1638).
+    ///
+    /// Navigates once with Filter-list blocking off so the Consent prompt
+    /// runner sees any consent wall. An unapproved wall outside
+    /// `wall_domains` records `ForcedOutcome::Walled` and fails the attempt
+    /// with `consent_required`; otherwise closes the probe page, records
+    /// `ForcedOutcome::Clear`, and runs the request on the forced tier. If no
+    /// browser can start, falls back to the forced tier with
+    /// `no_wall_test: true` in Provenance.
+    async fn forced_probe(
+        &self,
+        tiering: &Tiering,
+        http: &HttpTier,
+        sample: &ForcedSample,
+    ) -> (Answer, Option<(ForcedSample, ForcedOutcome)>, bool) {
+        if let Err(answer) = self.check_browser_start().await {
+            return (answer, None, false);
+        }
+        let handed_over = tiering.tiers.hand_over(Arc::clone(self.hand_over));
+        let opened = self
+            .open_browser_page(
+                &tiering.tiers,
+                self.hand_over,
+                &self.leased.crawl_request,
+                true,
+            )
+            .await;
+        drop(handed_over);
+        let (outcome, no_wall_test) = match opened {
+            Ok((page_id, _)) => {
+                tiering.tiers.close_browser(&page_id).await;
+                (
+                    Some((sample.clone(), ForcedOutcome::Clear { replay: None })),
+                    false,
+                )
+            }
+            Err(answer) if is_consent_wall(&answer) => {
+                if self.wall_allowed() {
+                    (
+                        Some((sample.clone(), ForcedOutcome::Clear { replay: None })),
+                        false,
+                    )
+                } else {
+                    return (answer, Some((sample.clone(), ForcedOutcome::Walled)), false);
+                }
+            }
+            Err(answer) if browser_could_not_start(&answer) => (None, true),
+            Err(answer) => return (answer, None, false),
+        };
+        self.lease.renew(self.lease.length());
+        let (sender, sent_on) = match self.sent_from(tiering, http) {
+            Ok(sender) => sender,
+            Err(answer) => return (answer, outcome, false),
+        };
+        let answer = sender
+            .http(
+                tiering,
+                sent_on,
+                (served_as(&sample.choice), None, no_wall_test),
+            )
+            .await;
+        (answer, outcome, tiering.transport.is_some())
+    }
+
+    /// One-shot blocking-off browser sample for a forced `discovered_api`
+    /// tier (ADRs 0020 and 0048; issue 1638): runs the handler on a
+    /// blocking-off browser page capturing JSON calls to infer the replay
+    /// plan while also running the consent wall test when `consent.handling`
+    /// is not `off`.
+    async fn forced_sample(
+        &self,
+        tiering: &Tiering,
+        http: &HttpTier,
+        sample: &ForcedSample,
+    ) -> (Answer, Option<(ForcedSample, ForcedOutcome)>) {
+        let limits = Limits::of_run(self.run.identity.settings());
+        let capture = Capture::under(limits);
+        let browser = self
+            .browser_run(
+                &tiering.tiers,
+                &BROWSER,
+                Chosen::Sample(None),
+                Some(&capture),
+                true,
+            )
+            .await;
+        if is_consent_wall(&browser.answer) {
+            if self.wall_allowed() {
+                self.lease.renew(self.lease.length());
+                drop(self.lease.restage());
+                let answer = self
+                    .http(tiering, http, (&sample.choice, None, false))
+                    .await;
+                return (
+                    answer,
+                    Some((sample.clone(), ForcedOutcome::Clear { replay: None })),
+                );
+            }
+            return (
+                browser.answer,
+                Some((sample.clone(), ForcedOutcome::Walled)),
+            );
+        }
+        if browser.answer.unanswered() {
+            return (browser.answer, None);
+        }
+        let replay = goodfetch_frontier::Url::parse(&self.leased.crawl_request.url)
+            .ok()
+            .and_then(|document| {
+                let calls = capture.calls();
+                let plan = infer_plan(&document, &calls);
+                tracing::debug!(
+                    run_id = %self.run.identity.id(),
+                    work_item = %self.leased.crawl_request.id,
+                    calls = calls.len(),
+                    ?plan,
+                    "a forced discovered_api browser sample's calls were read as a plan"
+                );
+                plan
+            })
+            .map(|plan| Replay {
+                plan,
+                from: crate::tier_choice::sends_from(&sample.choice),
+            });
+        (
+            browser.answer,
+            Some((sample.clone(), ForcedOutcome::Clear { replay })),
+        )
+    }
+
     /// A sample of the crawl's sample comparison: its run on `http`, sent
     /// from the Session drawn for it when its Label sends its HTTP from the
     /// transport (`fetch.http_from`), else from the attempt's, then, unless
@@ -1273,7 +1468,12 @@ impl On<'_> {
             Err(answer) => return (answer, None),
         };
         let run = match sender
-            .on_http(tiering, sent_on, (&SAMPLED, None), Chosen::Sample(None))
+            .on_http(
+                tiering,
+                sent_on,
+                (&SAMPLED, None, false),
+                Chosen::Sample(None),
+            )
             .await
         {
             Ok(ran) => ran,
@@ -1520,7 +1720,7 @@ impl On<'_> {
         };
         self.lease.renew(self.lease.length());
         let ran = self
-            .on_http(tiering, http, (choice, plan), Chosen::Sample(None))
+            .on_http(tiering, http, (choice, plan, false), Chosen::Sample(None))
             .await;
         let staged = self.lease.restage();
         self.lease.put_back(browsers);
@@ -1541,7 +1741,12 @@ impl On<'_> {
             return Ok(None);
         }
         match self
-            .on_http(tiering, http, (&LIGHT_SAMPLED, None), Chosen::Sample(None))
+            .on_http(
+                tiering,
+                http,
+                (&LIGHT_SAMPLED, None, false),
+                Chosen::Sample(None),
+            )
             .await
         {
             Ok(light) if light.answer.unanswered() => Err(light.answer),
@@ -1587,7 +1792,7 @@ impl On<'_> {
         &self,
         tiering: &Tiering,
         http: &HttpTier,
-        (choice, plan): (&TierChoice, Option<&ReplayPlan>),
+        (choice, plan, no_wall_test): (&TierChoice, Option<&ReplayPlan>, bool),
         how: Chosen,
     ) -> Result<HttpRun, Answer> {
         let (run, leased) = (self.run, self.leased);
@@ -1665,8 +1870,9 @@ impl On<'_> {
                 how,
             )
         };
+        let recorded = (&recorded, no_wall_test);
         if let Some(ended) = self
-            .ended_unhandled(tiering, &page_id, &facts, (choice, how), &recorded)
+            .ended_unhandled(tiering, &page_id, &facts, (choice, how), recorded)
             .await
         {
             return ended;
@@ -1726,7 +1932,7 @@ impl On<'_> {
         page_id: &PageId,
         facts: &PageFacts,
         (choice, how): (&TierChoice, Chosen),
-        recorded: &TierProvenance,
+        (recorded, no_wall_test): (&TierProvenance, bool),
     ) -> Option<Result<HttpRun, Answer>> {
         let (run, leased, lease) = (self.run, self.leased, self.lease);
         let tiers = &tiering.tiers;
@@ -1737,7 +1943,7 @@ impl On<'_> {
                     &run.trace,
                     leased,
                     lease,
-                    recorded.clone(),
+                    (recorded.clone(), no_wall_test),
                     None,
                     None,
                     facts.origin.clone(),
@@ -1752,7 +1958,7 @@ impl On<'_> {
                     &run.trace,
                     leased,
                     lease,
-                    recorded.clone(),
+                    (recorded.clone(), no_wall_test),
                     None,
                     None,
                     facts.origin.clone(),
@@ -1774,7 +1980,7 @@ impl On<'_> {
             &run.trace,
             leased,
             lease,
-            recorded.clone(),
+            (recorded.clone(), no_wall_test),
             facts.encoding.clone(),
             facts.certificate_exception.clone(),
             facts.origin.clone(),
@@ -2168,7 +2374,7 @@ impl On<'_> {
             &run.trace,
             leased,
             lease,
-            tier_provenance(&browser, how),
+            (tier_provenance(&browser, how), false),
             encoding.clone(),
             certificate_exception,
             None,
@@ -2273,6 +2479,31 @@ fn removed_set(
         combined.insert(name.to_owned());
     }
     Cow::Owned(combined)
+}
+
+/// Whether `answer` failed with `blocked` for `consent_required` (ADR 0048).
+fn is_consent_wall(answer: &Answer) -> bool {
+    matches!(
+        answer,
+        Answer::Failed(failure) if failure.block_cause() == Some(&BlockCause::ConsentRequired)
+    )
+}
+
+/// Whether `answer` failed because no browser could be started for the forced
+/// wall probe (ADR 0048; issue 1638).
+fn browser_could_not_start(answer: &Answer) -> bool {
+    matches!(
+        answer,
+        Answer::Failed(failure)
+            if matches!(
+                failure.code.as_str(),
+                "browser_not_installed"
+                    | "artifact_unavailable_offline"
+                    | "artifact_download_failed"
+                    | "browser_launch_failed"
+                    | "capability_unavailable"
+            )
+    )
 }
 
 /// Whether `answer` failed with a Wall Block cause (`consent_required` or
@@ -2524,7 +2755,7 @@ async fn record_tier(
     trace: &RunTrace,
     leased: &Leased,
     lease: &WorkItemLease,
-    tier: TierProvenance,
+    (tier, no_wall_test): (TierProvenance, bool),
     encoding: Option<EncodingProvenance>,
     certificate_exception: Option<CertificateExceptionMark>,
     origin: Option<goodfetch_protocol::foxhound::provenance::ResponseOrigin>,
@@ -2533,7 +2764,7 @@ async fn record_tier(
         trace,
         &leased.crawl_request.id,
         &leased.crawl_request.label,
-        &tier,
+        (&tier, no_wall_test),
         encoding,
         origin.as_ref(),
     )

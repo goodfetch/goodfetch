@@ -827,3 +827,201 @@ fn a_declared_total_mismatch_invalidates_the_learned_tier_and_samples_the_next_r
         )
     );
 }
+
+/// Under a forced `http` tier with default `consent.handling: answer`, a
+/// Label's first request on a domain still runs a blocking-off browser wall
+/// probe (ADR 0048; issue 1638): on `consent.test/wall` outside
+/// `consent.domains`, the wall is recorded for that Label on that domain so
+/// that request and every later request answer `blocked` with
+/// `consent_required`, without fetching later pages.
+///
+/// Covers: story:5-118, setting:fetch.tier, block-cause:consent_required
+#[test]
+fn a_forced_http_tier_still_takes_one_browser_wall_probe_and_blocks_walled_domains_as_consent_required()
+ {
+    const CONSENT_HOST: &str = "consent.test";
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    let first = proving_ground.url(CONSENT_HOST, "/wall");
+    let second = proving_ground.url(CONSENT_HOST, "/wall?page=2");
+    let mut handled = 0_usize;
+    let report = crawl_declaring(
+        &mut engine,
+        "forced-http-walled",
+        &[
+            json!({ "url": first, "label": "page" }),
+            json!({ "url": second, "label": "page" }),
+        ],
+        &json!({ "page": {} }),
+        &settings(
+            &proving_ground,
+            &json!({
+                "fetch": { "tier": "http" },
+                "politeness": { "domain": { "concurrency": 1, "delay": 0 } },
+                "site_preferences": { "respect_robots_txt": false },
+            }),
+        ),
+        &mut |_, _| {
+            handled += 1;
+            json!({ "result": { "records": [] } })
+        },
+    );
+    let outcomes_reply = engine.call(
+        "outcomes",
+        "run.outcomes",
+        &json!({ "run_id": "forced-http-walled" }),
+        &mut |_| None,
+    );
+    assert!(engine.finished());
+
+    let mut outcomes: Vec<(String, Value, Value)> = outcomes_reply["result"]["outcomes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no outcomes: {outcomes_reply}"))
+        .iter()
+        .map(|outcome| {
+            (
+                outcome["request"]["url"].as_str().unwrap().to_owned(),
+                outcome["kind"].clone(),
+                outcome["cause"].clone(),
+            )
+        })
+        .collect();
+    outcomes.sort_by(|left, right| left.0.cmp(&right.0));
+    let choice = stored_tier_choice(&env, "forced-http-walled", "page", CONSENT_HOST);
+    let wall_requests = proving_ground
+        .received_requests()
+        .unwrap()
+        .of_the_case()
+        .filter(|request| {
+            request.host.split(':').next() == Some(CONSENT_HOST)
+                && request.target.starts_with("/wall")
+        })
+        .count();
+    assert_eq!(
+        (
+            &report["result"]["lifecycle"],
+            handled,
+            outcomes,
+            choice,
+            wall_requests,
+        ),
+        (
+            &json!("finished"),
+            0,
+            vec![
+                (first, json!("blocked"), json!("consent_required")),
+                (second, json!("blocked"), json!("consent_required")),
+            ],
+            json!({ "kind": "forced", "outcome": { "kind": "walled" } }),
+            1,
+        )
+    );
+}
+
+/// When `consent.domains` lists `consent.test`, the forced `http` tier's
+/// blocking-off browser wall probe accepts the wall, records `clear`, and
+/// serves that request and later requests on the forced `http` tier (ADR
+/// 0048; issue 1638).
+///
+/// Covers: story:5-118, setting:fetch.tier, setting:consent.domains
+#[test]
+fn a_forced_http_tier_proceeds_when_consent_domains_accepts_the_wall() {
+    const CONSENT_HOST: &str = "consent.test";
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    env.user_configuration(&format!("consent.domains = [\"{CONSENT_HOST}\"]\n"));
+    let mut engine = engine(&env);
+
+    let first = proving_ground.url(CONSENT_HOST, "/wall");
+    let second = proving_ground.url(CONSENT_HOST, "/wall?page=2");
+    let mut tiers_seen = Vec::new();
+    let report = crawl_declaring(
+        &mut engine,
+        "forced-http-consent-domain",
+        &[
+            json!({ "url": first, "label": "page" }),
+            json!({ "url": second, "label": "page" }),
+        ],
+        &json!({ "page": {} }),
+        &settings(
+            &proving_ground,
+            &json!({
+                "fetch": { "tier": "http" },
+                "politeness": { "domain": { "concurrency": 1, "delay": 0 } },
+                "site_preferences": { "respect_robots_txt": false },
+            }),
+        ),
+        &mut |_, handle| {
+            tiers_seen.push(handle["tier"].clone());
+            json!({ "result": { "records": [] } })
+        },
+    );
+    assert!(engine.finished());
+
+    let choice = stored_tier_choice(&env, "forced-http-consent-domain", "page", CONSENT_HOST);
+    assert_eq!(
+        (
+            &report["result"]["lifecycle"],
+            &report["result"]["requests"]["succeeded"],
+            tiers_seen,
+            chosen(&env, "forced-http-consent-domain", &["page"]),
+            choice,
+        ),
+        (
+            &json!("finished"),
+            &json!(2),
+            vec![json!("http"), json!("http")],
+            vec!["page http forced".to_owned(), "page http forced".to_owned()],
+            json!({ "kind": "forced", "outcome": { "kind": "clear" } }),
+        )
+    );
+}
+
+/// Under a forced `http` tier with default `consent.handling: answer` and no
+/// browser installed in the Browser cache, Foxhound downloads nothing and
+/// records `no_wall_test: true` in the Run trace's `fetch_tier` Provenance
+/// entry (ADR 0048; issue 1638).
+///
+/// Covers: story:5-118, setting:fetch.tier
+#[test]
+fn a_forced_http_tier_without_an_installed_browser_records_no_wall_test_in_provenance() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = crate::attached(&env);
+
+    let report = crawl_declaring(
+        &mut engine,
+        "forced-http-no-browser",
+        &seeds(&proving_ground, &[("/products/1", "page")]),
+        &json!({ "page": {} }),
+        &settings(
+            &proving_ground,
+            &json!({
+                "fetch": { "tier": "http" },
+                "site_preferences": { "respect_robots_txt": false },
+            }),
+        ),
+        &mut |_, _| json!({ "result": { "records": [] } }),
+    );
+    assert!(engine.finished());
+
+    let entries = crate::fetch_tiers::provenance(&env, "forced-http-no-browser", "fetch_tier");
+    assert_eq!(
+        (
+            &report["result"]["lifecycle"],
+            entries.len(),
+            entries[0]["tier"].clone(),
+            entries[0]["chosen"].clone(),
+            entries[0]["no_wall_test"].clone(),
+        ),
+        (
+            &json!("finished"),
+            1,
+            json!("http"),
+            json!("forced"),
+            json!(true),
+        )
+    );
+}

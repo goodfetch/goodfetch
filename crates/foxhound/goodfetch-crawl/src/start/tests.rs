@@ -1521,12 +1521,6 @@ fn an_operator_policy_loosened_cap_applies_to_a_new_crawl_only() {
 ///
 /// Covers: story:5-128, story:5-118, setting:fetch.tier
 #[rstest::rstest]
-/// Covers: error:capability_unavailable
-#[case::by_the_run(
-    json!({ "fetch": { "tier": "discovered_api" } }),
-    json!({}),
-    json!(["capability_unavailable", "fetch.tier", "discovered_api"])
-)]
 /// The light-browser tier is built, but only a Run that switches
 /// `fetch.light_browser` on takes it (ADR 0020).
 ///
@@ -1536,11 +1530,11 @@ fn an_operator_policy_loosened_cap_applies_to_a_new_crawl_only() {
     json!({}),
     json!(["capability_unavailable", "fetch.light_browser", "light_browser"])
 )]
-/// Covers: error:capability_unavailable
-#[case::by_a_label(
+/// Covers: error:capability_unavailable, setting:fetch.light_browser
+#[case::light_browser_by_a_label(
     json!({}),
-    json!({ "list": { "settings": { "fetch": { "tier": "discovered_api" } } } }),
-    json!(["capability_unavailable", "fetch.tier", "discovered_api"])
+    json!({ "list": { "settings": { "fetch": { "tier": "light_browser" } } } }),
+    json!(["capability_unavailable", "fetch.light_browser", "light_browser"])
 )]
 /// Covers: error:setting_not_applicable
 #[case::a_key_a_label_does_not_take(

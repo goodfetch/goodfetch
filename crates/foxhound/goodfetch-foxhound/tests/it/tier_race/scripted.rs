@@ -402,6 +402,7 @@ fn labels() -> Value {
 fn start((seeds, labels): (&[Value], &Value), settings: &Value) -> Value {
     let mut racing = json!({
         "fetch": { "tier_race": true, "http_from": "browser", "sample": { "count": 1 } },
+        "consent": { "handling": "off" },
         "politeness": { "domain": { "concurrency": 2, "delay": 0 } },
         "crawl": { "handler": { "concurrency": 1 } },
         "network": { "resolve": { HOST: ["127.0.0.1"] } },
@@ -704,9 +705,10 @@ fn forced_site() -> Site {
     ])
 }
 
-/// The settings of a crawl forced onto `http`, with no tier race.
+/// The settings of a crawl forced onto `http`, with no tier race and no
+/// consent wall probe (`consent.handling: off`, issue 1638).
 fn forced() -> Value {
-    json!({ "fetch": { "tier": "http" } })
+    json!({ "fetch": { "tier": "http" }, "consent": { "handling": "off" } })
 }
 
 /// A crawl forced onto `http` asks its browser for the document request
@@ -756,6 +758,7 @@ fn code_free(seeds: &[Value], extraction: &Value) -> Value {
             "extraction": extraction,
             "settings": {
                 "fetch": { "tier": "http" },
+                "consent": { "handling": "off" },
                 "politeness": { "domain": { "delay": 0 } },
                 "network": { "resolve": { HOST: ["127.0.0.1"] } },
                 "egress": { "private_ranges": [HOST] },

@@ -122,6 +122,7 @@ use goodfetch_protocol::page::proxy::{PROXY_KIND, ProxyKind};
 use goodfetch_protocol::run::{
     EndingError, NothingDone, RUN_STATE_UNAVAILABLE, RunDetails, RunWarning, StopReason,
 };
+use goodfetch_protocol::settings::CONSENT_HANDLING;
 use goodfetch_protocol::settings::page_check::PageCheck;
 use goodfetch_protocol::usage::REQUESTS;
 use goodfetch_session_pool::{
@@ -146,7 +147,7 @@ use crate::run_state::{
     Ran, RunState, StateError, Stored, Unkeyed, Within,
 };
 use crate::serving::{Crawls, Opened, Server};
-use crate::tier_choice::{self, AttemptPlan, Sampling, TierChoices, Unit};
+use crate::tier_choice::{self, AttemptPlan, ForcedWallTest, Sampling, TierChoices, Unit};
 use crate::tier_race::Raced;
 use crate::work_items::{self, Again, AttemptKey, Changed, Failure, Leased, Unsuccessful};
 use goodfetch_protocol::foxhound::progress::{HELD_DOMAINS, InFlightPhase, InFlightRequest};
@@ -272,6 +273,7 @@ pub(crate) async fn drive(
         }
     };
     let untouched = Untouched::of(&run, &labels, code_free.as_ref());
+    let wall_test = forced_wall_test(settings.resolved(), &tiers, &run, &servers[0].context).await;
     let fetching = Fetching {
         tiers: &tiers,
         http: http.as_ref(),
@@ -279,6 +281,7 @@ pub(crate) async fn drive(
         labels: std::sync::Arc::new(labels),
         run_tier,
         http_from: HttpFrom::of_run(settings.resolved()),
+        wall_test,
         run_encoding: settings
             .resolved()
             .get::<Option<&str>>(&FETCH_ENCODING)
@@ -332,6 +335,69 @@ pub(crate) async fn drive(
     )
     .await;
     crawls.close(run.identity.id()).await;
+}
+
+/// How forced non-browser tiers run their one-shot consent wall probe for
+/// this Run, decided once at startup without downloading a browser (ADR 0048;
+/// issue 1638).
+async fn forced_wall_test(
+    settings: &Resolved,
+    tiers: &FetchTiers,
+    run: &CrawlRun,
+    context: &CallContext,
+) -> ForcedWallTest {
+    if settings.get::<&str>(&CONSENT_HANDLING) == "off" {
+        ForcedWallTest::Off
+    } else if tiers.browser_available(&run.browser, context).await {
+        ForcedWallTest::Probe
+    } else {
+        ForcedWallTest::NoBrowser
+    }
+}
+
+/// Records the tier-choice update for a settled `attempt` (sample
+/// classification, forced wall-probe outcome, or invalidation on transport
+/// refusal / declared-total mismatch) for the attempt's outcome batch.
+fn tier_choice_update(
+    run: &CrawlRun,
+    state: &mut RunState,
+    attempt: &mut Attempt,
+) -> Option<(String, String, Unit)> {
+    let was_sample = attempt.sampled.is_some() || attempt.forced.is_some();
+    let mut chosen = attempt
+        .sampled
+        .take()
+        .map(|(sampled, weighed, blocking_off)| {
+            let unit = state.classify(&sampled, weighed, blocking_off, wall_ms(&run.identity));
+            (sampled.label, sampled.domain_key, unit)
+        })
+        .or_else(|| {
+            attempt.forced.take().map(|(sample, outcome)| {
+                let unit = state.record_forced(&sample.label, &sample.domain_key, outcome);
+                (sample.label, sample.domain_key, unit)
+            })
+        });
+    let total_mismatch = !was_sample
+        && matches!(
+            &attempt.answer,
+            Answer::Handled(CrawlRequestHandled {
+                skipped: None,
+                expected_records: Some(expected),
+                records,
+            }) if u64::try_from(
+                attempt.lease.staged_record_count().saturating_add(records.len()),
+            ) != Ok(*expected)
+        );
+    if attempt.refused || total_mismatch {
+        let (label, domain_key) = (
+            &attempt.leased.crawl_request.label,
+            &attempt.leased.waiting.key,
+        );
+        chosen = state
+            .invalidate(label, domain_key)
+            .map(|unit| (label.clone(), domain_key.clone(), unit));
+    }
+    chosen
 }
 
 /// Each per-page feature a crawl switches off with its warning (ADR 0138):
@@ -895,6 +961,9 @@ struct Fetching<'a> {
     run_tier: SetTier,
     /// The Run's own `fetch.http_from`.
     http_from: HttpFrom,
+    /// How forced non-browser tiers run their one-shot consent wall probe
+    /// (ADR 0048; issue 1638).
+    wall_test: ForcedWallTest,
     /// The Run's own `fetch.encoding`, a WHATWG Encoding label.
     run_encoding: Option<String>,
     /// The Run's own `crawl.content_types`.
@@ -1622,36 +1691,7 @@ fn scored(
     let mut settlings = Vec::with_capacity(ended.len());
     let mut scores = Vec::with_capacity(ended.len());
     for mut attempt in ended {
-        let mut chosen = attempt
-            .sampled
-            .take()
-            .map(|(sampled, weighed, blocking_off)| {
-                let unit = state.classify(&sampled, weighed, blocking_off, wall_ms(&run.identity));
-                (sampled.label, sampled.domain_key, unit)
-            });
-        // A refusal of the transport (#2419) or a declared total that stopped
-        // matching (ADR 0020; issue 1639) drops its Label's choice on the
-        // domain, which its outcome writes: never a sample's.
-        let total_mismatch = attempt.sampled.is_none()
-            && matches!(
-                &attempt.answer,
-                Answer::Handled(CrawlRequestHandled {
-                    skipped: None,
-                    expected_records: Some(expected),
-                    records,
-                }) if u64::try_from(
-                    attempt.lease.staged_record_count().saturating_add(records.len()),
-                ) != Ok(*expected)
-            );
-        if attempt.refused || total_mismatch {
-            let (label, domain_key) = (
-                &attempt.leased.crawl_request.label,
-                &attempt.leased.waiting.key,
-            );
-            chosen = state
-                .invalidate(label, domain_key)
-                .map(|unit| (label.clone(), domain_key.clone(), unit));
-        }
+        let chosen = tier_choice_update(run, state, &mut attempt);
         if let Some((raced, latency)) = attempt.raced.take() {
             state.time(&raced.label, &raced.domain_key, latency);
         }
@@ -2201,6 +2241,7 @@ fn drawing<'a>(run: &'a CrawlRun, pooled: &Pooled<'a>) -> Drawing<'a> {
         settings: pooled.settings,
         run_tier: fetching.run_tier,
         http_from: fetching.http_from,
+        wall_test: fetching.wall_test,
         races: fetching.races,
         hooks: &fetching.hooks,
         reads_site_files: fetching.http.is_some()

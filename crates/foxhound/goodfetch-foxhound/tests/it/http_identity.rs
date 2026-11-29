@@ -22,8 +22,21 @@ use secrecy::ExposeSecret as _;
 use serde_json::{Value, json};
 
 use crate::attached_with;
-use crate::fetch_tiers::{engine, settings};
+use crate::fetch_tiers::engine;
 use crate::frontier::{Inside, crawl_declaring, crawl_with};
+
+/// Settings for HTTP identity comparisons: skips the forced-tier browser wall
+/// probe (`consent.handling: off`, issue 1638) so each forced `http` URL
+/// receives exactly one request from the Session's own HTTP transport.
+fn settings(proving_ground: &ProvingGround, more: &Value) -> Value {
+    let mut resolved = crate::fetch_tiers::settings(proving_ground, more);
+    if let Some(object) = resolved.as_object_mut() {
+        object
+            .entry("consent")
+            .or_insert_with(|| json!({ "handling": "off" }));
+    }
+    resolved
+}
 
 /// The Proving ground's seed.
 const SEED: u64 = 2315;

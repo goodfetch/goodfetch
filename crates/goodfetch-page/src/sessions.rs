@@ -630,6 +630,23 @@ impl Sessions {
         DocumentRequest::of_browser(&self.pins, run).await
     }
 
+    /// Whether a browser can be started for `run` without downloading a
+    /// missing build into the Browser cache (ADR 0048; issue 1638).
+    pub(crate) async fn browser_available(&self, run: &BrowserRun, context: &CallContext) -> bool {
+        let pins = Pins {
+            pinned_by: PinnedBy {
+                product: context.identity().product,
+                product_version: context.identity().product_version.clone(),
+            },
+            artifacts: self.pins.clone(),
+        };
+        crate::cdp::launch::is_installed(
+            &run.identity,
+            (&self.launcher, context.engine().home(), &pins),
+        )
+        .await
+    }
+
     /// Opens a Session of the live Run `params` names, from its own source,
     /// else the Run's, under its own settings: its browser context is made
     /// now, launching the Run's browser when no Session has.

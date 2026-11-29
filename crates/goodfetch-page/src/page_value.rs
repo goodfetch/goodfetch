@@ -520,6 +520,16 @@ pub trait BrowserPages: Send + Sync {
     fn sample_facts<'a>(&'a self, _page_id: &'a PageId) -> Opening<'a, BrowserSampleFacts> {
         Box::pin(std::future::ready(BrowserSampleFacts::default()))
     }
+
+    /// Whether a browser can be started for `run` without downloading a
+    /// missing build into the Browser cache (ADR 0048; issue 1638).
+    fn browser_available<'a>(
+        &'a self,
+        _run: &'a BrowserRun,
+        _context: &'a CallContext,
+    ) -> Opening<'a, bool> {
+        Box::pin(std::future::ready(true))
+    }
 }
 
 /// A request a Product sends from inside a Session's browser through

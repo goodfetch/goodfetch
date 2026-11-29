@@ -1169,6 +1169,14 @@ impl BrowserPages for Opener {
         })
     }
 
+    fn browser_available<'a>(
+        &'a self,
+        run: &'a BrowserRun,
+        context: &'a CallContext,
+    ) -> Opening<'a, bool> {
+        Box::pin(self.pages.sessions.browser_available(run, context))
+    }
+
     fn fetch<'a>(
         &'a self,
         run_id: &'a RunId,

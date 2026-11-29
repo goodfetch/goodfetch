@@ -935,3 +935,61 @@ mod linux {
         );
     }
 }
+
+/// Forcing `fetch.tier: discovered_api` is accepted at crawl start, takes one
+/// blocking-off browser sample per Label on a domain to capture the replay
+/// plan (even under `consent.handling: off`), and serves later requests on
+/// forced `discovered_api` replaying that plan (ADRs 0020 and 0048; issue
+/// 1638).
+///
+/// Covers: story:5-119, story:5-118, setting:fetch.tier
+#[test]
+fn a_forced_discovered_api_tier_takes_one_browser_sample_and_replays_its_plan() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    let seeds: Vec<Value> = (1..=4)
+        .map(|n| json!({ "url": proving_ground.url(HOST, &format!("/scroll/{n}")), "label": "scroll" }))
+        .collect();
+    let finished = crawl_declaring(
+        &mut engine,
+        "forced-api-scroll",
+        &seeds,
+        &json!({ "scroll": {} }),
+        &settings(
+            &proving_ground,
+            &json!({
+                "fetch": { "tier": "discovered_api" },
+                "consent": { "handling": "off" },
+                "politeness": { "domain": { "concurrency": 1, "delay": 0 } },
+                "site_preferences": { "respect_robots_txt": false },
+            }),
+        ),
+        &mut read_the_list("scroll"),
+    );
+    assert!(engine.finished());
+
+    let records = committed(&env, "forced-api-scroll");
+    assert_eq!(
+        (
+            &finished["result"]["lifecycle"],
+            chosen(&env, "forced-api-scroll"),
+            records.len(),
+            records
+                .iter()
+                .all(|record| record["items"].as_array().unwrap().len() == 4),
+        ),
+        (
+            &json!("finished"),
+            vec![
+                "browser sample".to_owned(),
+                "discovered_api forced".to_owned(),
+                "discovered_api forced".to_owned(),
+                "discovered_api forced".to_owned(),
+            ],
+            4,
+            true,
+        )
+    );
+}

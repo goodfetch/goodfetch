@@ -32,7 +32,7 @@ fn monthly_install(amount: u64) -> Limit {
 /// `100 %` records one `limit_needs_you` item in the Usage ledger that resolves
 /// once a person raises the Limit or its period restarts.
 ///
-/// Covers: story:3-73, setting:usage.thresholds
+/// Covers: story:3-73, story:11-273, setting:usage.thresholds
 #[test]
 fn crossings_record_at_50_80_and_100_percent_and_100_percent_keeps_a_needs_you_item_in_the_ledger()
 {
@@ -69,7 +69,7 @@ fn crossings_record_at_50_80_and_100_percent_and_100_percent_keeps_a_needs_you_i
 /// Custom `usage.thresholds` override the default notification percentages,
 /// while reaching `100 %` still records the ledger-kept "Needs you" item.
 ///
-/// Covers: story:3-73, setting:usage.thresholds
+/// Covers: story:3-73, story:11-273, setting:usage.thresholds
 #[test]
 fn custom_thresholds_override_notification_percentages_while_100_percent_still_records_needs_you() {
     let env = TestEnv::new();
@@ -138,7 +138,7 @@ fn reclaiming_a_dead_engines_slices_surfaces_unsent_thresholds_once() {
 /// and emit each threshold (`50 %`, `80 %`, `100 %`) exactly once across all
 /// three engines combined (ADR 0041).
 ///
-/// Covers: story:3-73
+/// Covers: story:3-73, story:11-273
 #[test]
 fn three_engines_crossing_thresholds_together_emit_each_threshold_once() {
     let env = TestEnv::new();
@@ -207,7 +207,7 @@ fn three_engines_crossing_thresholds_together_emit_each_threshold_once() {
 /// Slice's own single transaction and sync (`E3.slice_transactions = 1`), and
 /// charges covered by held Slices execute zero SQL statements (`E3.statements = 0`).
 ///
-/// Covers: story:3-73
+/// Covers: story:3-73, story:11-273
 #[test]
 fn threshold_crossing_shares_the_slices_transaction_and_held_charges_run_no_sql() {
     let env = TestEnv::new();

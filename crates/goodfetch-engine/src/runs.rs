@@ -2062,14 +2062,11 @@ impl Runs {
     ///
     /// Dropping the future loses only the answer.
     pub async fn saved_identity_max_unused_age(&self) -> Option<Duration> {
-        use goodfetch_protocol::page::identity::{
-            DEFAULT_MAX_UNUSED_AGE_MS, SAVED_IDENTITY_MAX_UNUSED_AGE,
-        };
-        let snapshot = self.engine.settings().snapshot().await;
-        match snapshot.resolved() {
-            Ok(resolved) => resolved.get::<Option<Duration>>(&SAVED_IDENTITY_MAX_UNUSED_AGE),
-            Err(_) => Some(Duration::from_millis(DEFAULT_MAX_UNUSED_AGE_MS)),
-        }
+        self.engine
+            .settings()
+            .snapshot()
+            .await
+            .saved_identity_max_unused_age()
     }
 
     /// Resolves the key-encryption key for writing to the Saved identity store
@@ -2286,6 +2283,9 @@ impl Runs {
         }
         let (settings, kind) = (start.settings.clone(), start.kind);
         let started = self.start_chosen(start, extra_limit_scopes).await;
+        if matches!(started, Ok(Started::New(_))) && self.limits.daemon.is_none() {
+            crate::notification::warn_attached_cookie_expiries(&self.engine).await;
+        }
         if let (Ok(Started::New(run)), Some(rules)) = (&started, &self.clean_up) {
             rules
                 .versions

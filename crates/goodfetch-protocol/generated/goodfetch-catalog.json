@@ -47875,6 +47875,29 @@
         "arrived_in": "0.1",
         "authority": "machine",
         "clearable": true,
+        "default": 259200000,
+        "deprecated": null,
+        "description": "How far ahead of a Saved identity's earliest persistent cookie expiry a Daemon sends an `identity_cookie_expiry` Notification and an Attached engine warns at run start, in milliseconds: 3 days (259200000 ms) by default; `null` disables cookie-expiry warnings. Set in user configuration or an Operator policy only.",
+        "fixed_for_run": false,
+        "name": "saved_identity.cookie_expiry_window",
+        "product": "collie",
+        "products": [
+          "collie",
+          "foxhound"
+        ],
+        "scopes": [],
+        "value": {
+          "description": "A duration in milliseconds.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "weakening": null,
+        "weakens": false
+      },
+      {
+        "arrived_in": "0.1",
+        "authority": "machine",
+        "clearable": true,
         "default": 2592000000,
         "deprecated": null,
         "description": "How long an unused Saved identity stays in the install's store before it expires and is deleted, in milliseconds: 30 days (2592000000 ms) by default; `null` disables expiry. Each expiry deletion is recorded in the Audit log. Set in user configuration or an Operator policy only.",

@@ -19,6 +19,7 @@ mod checkpoint;
 mod connection_settings;
 mod consent_walls;
 mod controls;
+mod cookie_expiry;
 mod daemon;
 mod discard;
 mod disk_view;
@@ -875,6 +876,30 @@ fn every_failure_takes_a_predefined_code_or_one_of_the_servers_range() {
                 && reply["error"]["data"]["retryable"].is_boolean()),
         "{received:#?}"
     );
+}
+
+/// Recording Notification dispatcher used by engine tests to assert which
+/// [`crate::notification::EngineNotification`]s were delivered.
+#[derive(Clone, Default)]
+struct RecordingNotifier {
+    sent: std::sync::Arc<crate::sync::Mutex<Vec<crate::notification::EngineNotification>>>,
+}
+
+impl RecordingNotifier {
+    fn sent(&self) -> Vec<crate::notification::EngineNotification> {
+        self.sent.lock().clone()
+    }
+}
+
+impl crate::notification::NotificationDispatcher for RecordingNotifier {
+    fn dispatch(
+        &self,
+        _context: crate::EngineContext,
+        notification: crate::notification::EngineNotification,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
+        self.sent.lock().push(notification);
+        Box::pin(async { true })
+    }
 }
 
 /// A `tracing` writer that sends each write to the test.

@@ -736,6 +736,12 @@ fn run(command: Command, environment: &Environment) -> anyhow::Result<ExitCode> 
             }
             Ok(ExitCode::SUCCESS)
         }
+        Command::Codegen(arguments) if arguments.matching_inputs => {
+            for path in codegen::matching_stdin()? {
+                output::line(&path);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Codegen(arguments) => codegen::run(arguments, environment),
         Command::CommitMessages {
             base,

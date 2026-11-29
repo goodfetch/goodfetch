@@ -14150,6 +14150,17 @@
       ]
     },
     {
+      "id": "setting:saved_identity.cookie_expiry_window",
+      "kind": "setting",
+      "area": 5,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "setting:saved_identity.max_unused_age",
       "kind": "setting",
       "area": 5,
@@ -18172,6 +18183,16 @@
       ]
     },
     {
+      "id": "story:11-1079",
+      "kind": "story",
+      "area": 11,
+      "milestone": "M2 Client surfaces",
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "story:11-108",
       "kind": "story",
       "area": 11,
@@ -18214,6 +18235,16 @@
     },
     {
       "id": "story:11-1085",
+      "kind": "story",
+      "area": 11,
+      "milestone": "M2 Client surfaces",
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "story:11-1088",
       "kind": "story",
       "area": 11,
       "milestone": "M2 Client surfaces",

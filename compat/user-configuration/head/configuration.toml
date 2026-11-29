@@ -223,6 +223,7 @@ signature_agent = "https://bot.example"
 
 [settings.saved_identity]
 max_unused_age = 30000
+cookie_expiry_window = 30000
 
 [settings.run_state]
 location = "example"

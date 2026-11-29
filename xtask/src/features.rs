@@ -42,11 +42,14 @@ use goodfetch_protocol::journey::Milestone;
 use crate::environment::Environment;
 use crate::{journeys, output};
 
+pub(crate) use adapter::{ADAPTERS, MANIFESTS as ADAPTER_MANIFESTS};
 pub(crate) use command::{CommandLines, CommandTree, SECTION as COMMANDS};
-pub(crate) use files::{INVENTORY, MATRIX, schemas};
+pub(crate) use files::{AREAS, INVENTORY, MATRIX, ROWS, STORIES, schemas};
+pub(crate) use integration::{INTEGRATIONS, MANIFEST as INTEGRATION_MANIFEST};
 pub(crate) use inventory::{FoxhoundNames, Sources};
 pub(crate) use report::manual_exceptions;
 pub(crate) use scan::{Test, tests};
+pub(crate) use sink::SINKS_FILE;
 
 /// The report's files in its folder.
 const REPORT_JSON: &str = "features.json";

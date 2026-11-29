@@ -1198,3 +1198,13 @@ fn the_members_that_own_a_visual_test_are_known() {
     assert!(members.owns_a_visual_test("widgets"));
     assert!(!members.owns_a_visual_test("test-support/typescript"));
 }
+
+#[test]
+fn package_readme_change_selects_docs_job() {
+    let selection = select_paths(&["sdks/typescript/collie/README.md"]);
+    let rendered = selection.to_string();
+    assert!(
+        rendered.contains("\"docs\""),
+        "package README edit must select Job::Docs:\n{rendered}"
+    );
+}

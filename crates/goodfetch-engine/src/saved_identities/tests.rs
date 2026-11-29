@@ -271,6 +271,95 @@ async fn expiry_after_30_days_unused_and_major_isolation_and_lowest_minor() {
     ));
 }
 
+#[tokio::test]
+async fn cookie_expiry_notifications_deduplicate_until_identity_refreshes_or_deletes() {
+    use goodfetch_protocol::page::identity::DomainCookieExpiry;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = Home::new(dir.path().to_path_buf());
+    let version = product(1, 0);
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Inline));
+    let store = SavedIdentityStore::of(
+        home.saved_identities(&version),
+        home.saved_identities_lock(&version),
+        &version,
+        None,
+        owner,
+    );
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let age = Some(Duration::from_hours(720));
+
+    // Missing store returns empty without creating any file.
+    assert_eq!(
+        store.pending_cookie_expiries(now, age).await.unwrap(),
+        Vec::new()
+    );
+    assert!(!home.saved_identities(&version).exists());
+
+    let expiry_early = now + Duration::from_hours(48);
+    let expiry_later = now + Duration::from_hours(120);
+    let mut id = sample_identity("portal", "tok-1");
+    id.domain_expiries = vec![
+        DomainCookieExpiry {
+            domain: "cdn.portal.test".to_owned(),
+            earliest_expiry: expiry_later,
+        },
+        DomainCookieExpiry {
+            domain: "auth.portal.test".to_owned(),
+            earliest_expiry: expiry_early,
+        },
+    ];
+    store
+        .save(id, "secretfile:k".to_owned(), kek("k"), now, age)
+        .await
+        .unwrap();
+
+    let pending = store.pending_cookie_expiries(now, age).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].name, "portal");
+    assert_eq!(pending[0].domain, "auth.portal.test");
+    assert_eq!(pending[0].earliest_expiry, expiry_early);
+
+    // Mark notified once; second mark returns false and pending is now empty.
+    assert!(
+        store
+            .mark_cookie_expiry_notified("portal".to_owned(), expiry_early, now)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .mark_cookie_expiry_notified("portal".to_owned(), expiry_early, now)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store.pending_cookie_expiries(now, age).await.unwrap(),
+        Vec::new()
+    );
+
+    // Re-saving with a fresh expiry clears the old notification record.
+    let mut refreshed = sample_identity("portal", "tok-2");
+    refreshed.domain_expiries = vec![DomainCookieExpiry {
+        domain: "auth.portal.test".to_owned(),
+        earliest_expiry: expiry_later,
+    }];
+    store
+        .save(refreshed, "secretfile:k".to_owned(), kek("k"), now, age)
+        .await
+        .unwrap();
+    let pending_after_refresh = store.pending_cookie_expiries(now, age).await.unwrap();
+    assert_eq!(pending_after_refresh.len(), 1);
+    assert_eq!(pending_after_refresh[0].earliest_expiry, expiry_later);
+
+    // Deleting removes the identity and its pending entry.
+    assert!(store.delete("portal".to_owned()).await.unwrap());
+    assert_eq!(
+        store.pending_cookie_expiries(now, age).await.unwrap(),
+        Vec::new()
+    );
+}
+
 fn walk(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];

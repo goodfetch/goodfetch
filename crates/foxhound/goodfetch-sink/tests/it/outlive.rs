@@ -16,6 +16,10 @@ fn copy_of(run_id: &str, run_epoch: u64) -> RunCopy {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+)]
 fn target_rows(dest: &Connection) -> Vec<(String, i64, String)> {
     dest.prepare(
         "SELECT _goodfetch_delivery_id, _goodfetch_record_number, url

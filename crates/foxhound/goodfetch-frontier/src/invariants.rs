@@ -462,7 +462,7 @@ impl Rules {
 /// When the run file cannot be read.
 fn kept_rules(connection: &Connection) -> rusqlite::Result<Vec<String>> {
     let kept = connection
-        .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sitemaps'")?
+        .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sitemaps'")?
         .query_row([], |_| Ok(()))
         .optional()?
         .is_some();
@@ -470,7 +470,7 @@ fn kept_rules(connection: &Connection) -> rusqlite::Result<Vec<String>> {
         return Ok(Vec::new());
     }
     connection
-        .prepare("SELECT DISTINCT rules FROM sitemaps")?
+        .prepare_cached("SELECT DISTINCT rules FROM sitemaps")?
         .query_map([], |row| row.get(0))?
         .collect()
 }

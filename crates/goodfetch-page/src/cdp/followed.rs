@@ -13,7 +13,7 @@ use goodfetch_engine::mask::Masks;
 use goodfetch_protocol::page::events::{ConsoleMessage, WebError};
 use goodfetch_protocol::page::{PageId, PageResponse};
 
-use super::driver::cdp_response::{bytes_of, headers, response_of};
+use super::driver::cdp_response::{bytes_of, from_the_network, headers, response_of};
 use super::paused::{LoadingFailed, NotTaken, is_navigation, post_data, resource_type};
 use super::runtime_values::{console_message, web_error};
 use super::{CdpPage, TargetSession};
@@ -32,8 +32,12 @@ pub(crate) enum FollowedEvent {
     /// `length` decoded bytes of the body of the request's hop
     /// `network_id` arrived.
     DataReceived { network_id: String, length: u64 },
-    /// The request's hop `network_id` finished.
-    LoadingFinished { network_id: String },
+    /// The request's hop `network_id` finished, counting `encoded_length`
+    /// bytes on the wire.
+    LoadingFinished {
+        network_id: String,
+        encoded_length: f64,
+    },
     /// A request failed.
     LoadingFailed(LoadingFailed),
     /// The page opened the WebSocket `id` to `url`.
@@ -82,6 +86,7 @@ impl FollowedEvent {
         } else if let Some(finished) = event.read::<network::LoadingFinishedEvent>() {
             Some(Self::LoadingFinished {
                 network_id: finished.request_id,
+                encoded_length: finished.encoded_data_length,
             })
         } else {
             Self::of_document(event).or_else(|| Self::of_other(event))
@@ -215,6 +220,12 @@ impl BrowserResponse<'_> {
     /// The response to the request's hop the engine names `request_id`.
     pub(crate) fn of(&self, request_id: &str) -> PageResponse {
         response_of(request_id, self.0)
+    }
+
+    /// Whether the response came from the network rather than a cache or
+    /// service worker.
+    pub(crate) fn came_from_the_network(&self) -> bool {
+        from_the_network(self.0)
     }
 }
 

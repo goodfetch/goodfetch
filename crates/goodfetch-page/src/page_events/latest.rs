@@ -37,6 +37,27 @@ impl<V, const LIMIT: usize> Latest<V, LIMIT> {
     pub(super) fn get(&self, key: &str) -> Option<&V> {
         self.values.get(key)
     }
+
+    /// Removes and returns the value under `key`, if kept.
+    pub(super) fn remove(&mut self, key: &str) -> Option<V> {
+        let removed = self.values.remove(key)?;
+        if let Some(position) = self.order.iter().position(|kept| kept == key) {
+            self.order.remove(position);
+        }
+        Some(removed)
+    }
+
+    /// Keeps only the entries whose keys `keep` accepts.
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.order.retain(|key| {
+            if keep(key) {
+                true
+            } else {
+                self.values.remove(key);
+                false
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -57,5 +78,18 @@ mod tests {
             (latest.get("a"), latest.get("b"), latest.get("c")),
             (None, Some(&3), Some(&4))
         );
+    }
+
+    #[test]
+    fn remove_and_retain_drop_entries_and_free_capacity() {
+        let mut latest = Latest::<u32, 2>::default();
+        latest.keep("a".to_owned(), 1);
+        latest.keep("b".to_owned(), 2);
+        assert_eq!(latest.remove("a"), Some(1));
+        latest.keep("c".to_owned(), 3);
+        assert_eq!((latest.get("b"), latest.get("c")), (Some(&2), Some(&3)));
+
+        latest.retain(|key| key == "c");
+        assert_eq!((latest.get("b"), latest.get("c")), (None, Some(&3)));
     }
 }

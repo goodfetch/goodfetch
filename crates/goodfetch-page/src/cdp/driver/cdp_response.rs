@@ -229,6 +229,30 @@ pub(crate) async fn body_if_whole(driver: &PageDriver, id: &str) -> Option<Vec<u
     read_whole(driver, id).await.ok()
 }
 
+/// The body of the response `driver`'s page paused at `id`, after any
+/// content coding, as [`whole_body`] reads it: `Ok(None)` when the browser
+/// gave none or gave Base64 that does not decode, and `Err(PastAMessage)`
+/// when the browser's answer was past what one message carries.
+///
+/// # Errors
+///
+/// [`PastAMessage`] when the browser's answer was past what one message
+/// carries.
+///
+/// # Cancel safety
+///
+/// As [`whole_body`]'s.
+pub(crate) async fn whole_body_if_read(
+    driver: &PageDriver,
+    id: &str,
+) -> Result<Option<Vec<u8>>, PastAMessage> {
+    match read_whole(driver, id).await {
+        Ok(body) => Ok(Some(body)),
+        Err(Unread::PastAMessage) => Err(PastAMessage),
+        Err(Unread::Missing) => Ok(None),
+    }
+}
+
 /// Why a paused response's body was not read whole.
 enum Unread {
     /// The browser's answer was past what one message carries.

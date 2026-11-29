@@ -79,6 +79,16 @@ struct Asked {
     kept_out: Option<KeptOut>,
 }
 
+/// What [`PageContext::answered_from_store`] did with a paused response.
+enum StoreOutcome {
+    /// Fulfilled the paused response from the cache.
+    Answered,
+    /// Read the response body once (and staged it for page events if whole).
+    ReadBody,
+    /// Left the response body unread.
+    Unread,
+}
+
 impl PageContext {
     /// Clears any recorded-response truncation tracking for this page.
     pub(super) fn clear_recorded_responses(&self) {
@@ -441,6 +451,7 @@ impl PageContext {
     /// first when `storing` waits for it; a 304 answering a stale entry's
     /// conditions is answered with the stored body instead.
     pub(super) async fn stored_or_sent_on(&self, paused: &PausedRequest, storing: Option<Storing>) {
+        let mut already_read = false;
         if let Some(storing) = storing
             && paused.responded()
         {
@@ -456,9 +467,16 @@ impl PageContext {
                         .record(storing.request, head, Bytes::new(), false)
                         .await;
                 }
-            } else if self.answered_from_store(paused, storing).await {
-                return;
+            } else {
+                match self.answered_from_store(paused, storing).await {
+                    StoreOutcome::Answered => return,
+                    StoreOutcome::ReadBody => already_read = true,
+                    StoreOutcome::Unread => {}
+                }
             }
+        }
+        if !already_read {
+            self.stage_response_body(paused).await;
         }
         self.continue_response(paused.id()).await;
     }
@@ -645,10 +663,10 @@ impl PageContext {
 
     /// Stores the response paused at `paused` for `storing`'s request,
     /// or answers it with the stored body a 304 revalidated: whether it
-    /// answered it.
-    async fn answered_from_store(&self, paused: &PausedRequest, storing: Storing) -> bool {
+    /// answered it, read its body once, or left it unread.
+    async fn answered_from_store(&self, paused: &PausedRequest, storing: Storing) -> StoreOutcome {
         let Some(caching) = self.state.caching.as_ref() else {
-            return false;
+            return StoreOutcome::Unread;
         };
         let status = paused.status();
         let head = self.response_head_with_cookies(paused, storing.network_id.as_ref());
@@ -660,16 +678,21 @@ impl PageContext {
                     url.origin = goodfetch_engine::log::origin(paused.url()),
                     "a stale entry left the cache before its 304 came: the 304 goes on as it came"
                 );
-                return false;
+                return StoreOutcome::Unread;
             };
-            return self
+            return if self
                 .serve_revalidated_hit(paused, &storing.request.method, storing.navigation, hit)
-                .await;
+                .await
+            {
+                StoreOutcome::Answered
+            } else {
+                StoreOutcome::Unread
+            };
         }
         let recording = caching.recording();
         let store_in_cache = caching.stores(&storing.request, &head, storing.kept_out);
         if !recording && !store_in_cache {
-            return false;
+            return StoreOutcome::Unread;
         }
         // The browser gives the body decoded: the head stored says so.
         match cdp_response::body_if_whole(&self.driver, paused.id().as_str()).await {
@@ -680,6 +703,7 @@ impl PageContext {
                     headers: without_codings(head.headers.clone()),
                 };
                 let body_bytes = Bytes::from(body);
+                self.stage_store_body(paused, &body_bytes, short);
                 if recording {
                     let recorded_head = if short {
                         head.clone()
@@ -704,7 +728,7 @@ impl PageContext {
                     if self.is_blocked(paused.url(), &head, &body_bytes, storing.navigation)
                         && !caching.stores(&storing.request, &head, Some(KeptOut::Blocked))
                     {
-                        return false;
+                        return StoreOutcome::ReadBody;
                     }
                     if storing.navigation {
                         // Hold main-frame navigations until Block
@@ -729,15 +753,31 @@ impl PageContext {
                             .await;
                     }
                 }
+                StoreOutcome::ReadBody
             }
             None if recording => {
                 caching
                     .record(storing.request, head, Bytes::new(), true)
                     .await;
+                StoreOutcome::ReadBody
             }
-            None => {}
+            None => StoreOutcome::ReadBody,
         }
-        false
+    }
+
+    /// Stages a response body already read for caching or recording so
+    /// [`PageEvents`](crate::page_events::PageEvents) reuses it without a
+    /// second browser read (issue #2919).
+    fn stage_store_body(&self, paused: &PausedRequest, body: &Bytes, short: bool) {
+        if self.sender.is_pages()
+            && !short
+            && let Some(network_id) = paused.network_id()
+        {
+            self.state.bodies.stage(
+                network_id.as_str().to_owned(),
+                crate::page_events::StagedBody::Whole(body.clone()),
+            );
+        }
     }
 
     /// Whether the Product's Block classifier names a Block cause for this

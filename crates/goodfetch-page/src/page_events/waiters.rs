@@ -20,6 +20,18 @@ pub(super) struct Armed<T> {
     answer: oneshot::Sender<T>,
 }
 
+impl<T> Armed<T> {
+    /// Whether this waiter is still open and its pattern matches `url`
+    /// (any URL when none).
+    pub(super) fn matches_open(&self, url: &str) -> bool {
+        !self.answer.is_closed()
+            && self
+                .pattern
+                .as_ref()
+                .is_none_or(|pattern| pattern.matches(url))
+    }
+}
+
 /// Answers each waiter of `waiters` whose pattern matches `url` with
 /// `value`, and lets go of those whose call went.
 pub(super) fn answer_armed<T: Clone>(waiters: &mut Vec<Armed<T>>, url: &str, value: &T) {

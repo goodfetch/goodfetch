@@ -63,7 +63,7 @@ use crate::cdp::{
     InterceptionEvents, LoadingFailed, NetworkId, PausedId, PausedRequest,
 };
 use crate::errors::{gate_failure, gate_refused};
-use crate::page_events::Refusals;
+use crate::page_events::{Refusals, StagedBody};
 use crate::page_value::{
     DocumentResponse, Navigation, NavigationKind, Permit, ReadDocument, Reader, Reading, Refusal,
     SiteResponse,
@@ -1079,6 +1079,12 @@ impl PageContext {
         // Step 7: route-override Secret placeholders and cross-domain
         // redirect stripping (ADR 0092, ticket #733).
         self.step_seven_secrets(held, &mut command).await?;
+        if self.sender.is_pages()
+            && !held.paused.loads_document()
+            && self.state.bodies.wants_response_body(held.url())
+        {
+            command.intercept_response = true;
+        }
         self.sent_on(held, command, fetch, gated.as_deref()).await
     }
 
@@ -1869,6 +1875,12 @@ impl PageContext {
         let mut reading = reader.read(&document, None);
         if reading == Reading::Body {
             let read = self.body(paused.id()).await;
+            if let Some(network_id) = paused.network_id() {
+                self.state.bodies.stage(
+                    network_id.as_str().to_owned(),
+                    StagedBody::Whole(bytes::Bytes::copy_from_slice(&read)),
+                );
+            }
             reading = reader.read(&document, Some(&read));
             body = Some(read);
         }
@@ -2008,6 +2020,54 @@ impl PageContext {
         cdp_response::whole_body(&self.driver, id.as_str())
             .await
             .unwrap_or_default()
+    }
+
+    /// Reads the response-stage wire bytes of `paused` (after content coding,
+    /// before the renderer's charset decoding) and stages them for
+    /// [`PageEvents`](crate::page_events::PageEvents) when the response is a
+    /// document or matched a page waiter, observer or listener (ADRs 0118 and
+    /// 0119, issue #2919). Skips bodiless, redirect, and declared-oversize
+    /// responses so the browser's navigation and C5 counts stay untouched.
+    pub(super) async fn stage_response_body(&self, paused: &PausedRequest) {
+        if !self.sender.is_pages() || !self.state.bodies.is_attached() || !paused.responded() {
+            return;
+        }
+        let status = paused.status();
+        if cdp_response::redirects(status) || cdp_response::bodiless(Some(paused.method()), status)
+        {
+            return;
+        }
+        if !paused.loads_document() && !self.state.bodies.wants_response_body(paused.url()) {
+            return;
+        }
+        let Some(network_id) = paused.network_id() else {
+            return;
+        };
+        let limits = Limits::of_run(self.run.identity().settings());
+        let declared = paused
+            .response_header("content-length")
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        if let Some(declared) = declared
+            && limits
+                .judge_decoded(paused.url(), declared, Some(declared))
+                .is_err()
+        {
+            return;
+        }
+        match cdp_response::whole_body_if_read(&self.driver, paused.id().as_str()).await {
+            Ok(Some(bytes)) => {
+                self.state.bodies.stage(
+                    network_id.as_str().to_owned(),
+                    StagedBody::Whole(bytes::Bytes::from(bytes)),
+                );
+            }
+            Ok(None) => {}
+            Err(cdp_response::PastAMessage) => {
+                self.state
+                    .bodies
+                    .stage(network_id.as_str().to_owned(), StagedBody::PastAMessage);
+            }
+        }
     }
 
     /// Fails `held`, which step 4 blocked, as `BlockedByClient`, as a

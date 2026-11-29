@@ -74,8 +74,10 @@
 //! so each event changes that state in one place, under one lock.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
+
+use bytes::Bytes;
 
 use crate::sync::{Mutex, MutexGuard};
 
@@ -124,7 +126,9 @@ use self::document::{Document, InFlight, UrlWaiter};
 use self::latest::Latest;
 use self::requests::Requests;
 use self::waiters::{Armed, answer_armed};
-use crate::cdp::driver::cdp_response::{cut_by, declared_length};
+use crate::cdp::driver::cdp_response::{
+    bodiless, coded, cut_by, cut_though_finished, declared_length,
+};
 use crate::cdp::driver::{PageDriver, browser_id, hop_id};
 use crate::cdp::{
     CdpPage, FollowedEvent, FollowedEvents, LoadingFailed, RequestSent, SocketFrame, TargetSession,
@@ -196,6 +200,72 @@ impl Refusals {
                 }
             }
         }
+    }
+}
+
+/// A response body read at the browser's response stage (after content
+/// coding, before the renderer's charset decoding) and staged for
+/// [`PageEvents`] until its request ends or the page navigates away
+/// (ADRs 0118 and 0119, issue #2919).
+#[derive(Clone)]
+pub(crate) enum StagedBody {
+    /// The whole content-decoded body bytes.
+    Whole(Bytes),
+    /// The browser's answer was past what one CDP message carries:
+    /// past any body size limit.
+    PastAMessage,
+}
+
+/// The interception's handle into a page's events for response-stage wire
+/// bodies: tells whether a non-document request's response should be paused
+/// at the response stage (because a waiter, observer or listener matches its
+/// URL), and stages a response-stage body under its browser `network_id`.
+#[derive(Clone, Default)]
+pub(crate) struct PageBodies(Weak<Shared>);
+
+impl PageBodies {
+    /// Whether this handle is attached to a live [`PageEvents`].
+    pub(crate) fn is_attached(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+
+    /// Whether any armed waiter, response observer or response/finished
+    /// listener on the page wants the response body of `url`.
+    pub(crate) fn wants_response_body(&self, url: &str) -> bool {
+        let Some(shared) = self.0.upgrade() else {
+            return false;
+        };
+        if shared
+            .observing
+            .as_ref()
+            .is_some_and(|(_, kept)| kept.urls.iter().any(|pattern| pattern.matches(url)))
+        {
+            return true;
+        }
+        let state = lock(&shared.state);
+        state.listeners.contains_key(&PageEventName::Response)
+            || state
+                .listeners
+                .contains_key(&PageEventName::RequestFinished)
+            || state.waiters.iter().any(|waiter| {
+                !waiter.answer.is_closed()
+                    && waiter
+                        .pattern
+                        .as_ref()
+                        .is_none_or(|pattern| pattern.matches(url))
+            })
+            || state
+                .response_waiters
+                .iter()
+                .any(|waiter| waiter.matches_open(url))
+    }
+
+    /// Stages `body` for the request hop identified by `network_id`.
+    pub(crate) fn stage(&self, network_id: String, body: StagedBody) {
+        let Some(shared) = self.0.upgrade() else {
+            return;
+        };
+        lock(&shared.state).staged.keep(network_id, body);
     }
 }
 
@@ -340,6 +410,10 @@ struct State {
     /// The bodies kept for the latest responses `page.request` answered
     /// from the page's Session, whole or cut.
     requested: Latest<Requested, REQUESTED_LIMIT>,
+    /// Wire-byte bodies read at the browser's response stage by interception,
+    /// keyed by the browser's `network_id`, kept until the page navigates away
+    /// or the request fails/evicts (ADRs 0118 and 0119, issue #2919).
+    staged: Latest<StagedBody, ENDED_LIMIT>,
     waiters: Vec<Waiter>,
     /// The `page.wait_for_request` waiters.
     request_waiters: Vec<Armed<PageRequest>>,
@@ -370,6 +444,9 @@ struct Tracked {
     answered_at: Option<SystemTime>,
     /// The bytes of its body that arrived, decoded.
     received: u64,
+    /// Whether the response came from the network rather than a cache or
+    /// service worker.
+    from_the_network: bool,
     ended: Option<Ended>,
 }
 
@@ -390,6 +467,7 @@ pub(crate) enum Requested {
 #[derive(Clone)]
 enum Ended {
     Finished,
+    Cut,
     Failed(NetError),
 }
 
@@ -537,6 +615,13 @@ async fn enable_runtime_on_frames(shared: &Shared) {
 }
 
 impl PageEvents {
+    /// Returns a weak handle for the page's interception to check whether a
+    /// request's response body is wanted and to stage wire bytes read at the
+    /// response stage.
+    pub(crate) fn bodies(&self) -> PageBodies {
+        PageBodies(Arc::downgrade(&self.shared))
+    }
+
     /// Starts reading the events of the page whose request's Page ID
     /// `page_id` holds, which `driver` drives for `run`, from now,
     /// publishing on `events`; its waiters wait at most `wait`, and each
@@ -927,6 +1012,7 @@ impl PageEvents {
             .get(browser_id(request_id))
             .is_some_and(|tracked| tracked.response.is_some());
         match ended {
+            Ended::Cut => Err(cut(&url, received, expected)),
             Ended::Failed(error) if responded && cut_by(&error) => {
                 Err(cut(&url, received, expected))
             }
@@ -1002,7 +1088,17 @@ async fn judged_body(
     limits
         .judge_decoded(url, received, declared)
         .map_err(past)?;
-    let bytes = body_bytes(shared, request_id).await.ok_or(Unread::Gone)?;
+    let staged = lock(&shared.state)
+        .staged
+        .get(browser_id(request_id))
+        .cloned();
+    let bytes = match staged {
+        Some(StagedBody::Whole(bytes)) => bytes.to_vec(),
+        Some(StagedBody::PastAMessage) => {
+            return Err(Unread::PastLimit(limits.past_the_size(url).error()));
+        }
+        None => body_bytes(shared, request_id).await.ok_or(Unread::Gone)?,
+    };
     limits
         .judge_decoded(
             url,
@@ -1295,6 +1391,7 @@ fn take_in(shared: &Arc<Shared>, event: FollowedEvent, session: Option<&TargetSe
     let how = failure_of(shared, &failed);
     let mut guard = lock(&shared.state);
     let state = &mut *guard;
+    state.staged.remove(failed.network_id());
     failed_request(shared, state, &failed, how);
     ended(shared, state, failed.network_id());
     document::ended(shared, state, failed.network_id());
@@ -1316,6 +1413,7 @@ fn take_in_locked(
                 return;
             };
             let response = received.response().of(&tracked.request.request_id);
+            tracked.from_the_network = received.response().came_from_the_network();
             tracked.response = Some(response.clone());
             tracked.answered_at = Some(shared.clock.wall());
             let exchange = PageExchange {
@@ -1334,8 +1432,34 @@ fn take_in_locked(
                 tracked.received += length;
             }
         }
-        FollowedEvent::LoadingFinished { network_id } => {
-            if let Some(tracked) = state.requests.get_mut(&network_id) {
+        FollowedEvent::LoadingFinished {
+            network_id,
+            encoded_length,
+        } => {
+            let staged_cut = state
+                .staged
+                .get(&network_id)
+                .zip(state.requests.get(&network_id))
+                .is_some_and(|(staged, tracked)| {
+                    tracked.response.as_ref().is_some_and(|response| {
+                        cut_though_finished(
+                            Some(&tracked.request.method),
+                            response.status,
+                            tracked.from_the_network,
+                            encoded_length,
+                        ) || matches!(
+                            staged,
+                            StagedBody::Whole(bytes)
+                                if short_of_declared(&tracked.request.method, response, bytes.len())
+                        )
+                    })
+                });
+            if staged_cut {
+                state.staged.remove(&network_id);
+                if let Some(tracked) = state.requests.get_mut(&network_id) {
+                    tracked.ended = Some(Ended::Cut);
+                }
+            } else if let Some(tracked) = state.requests.get_mut(&network_id) {
                 tracked.ended = Some(Ended::Finished);
                 let (request, response, received) = (
                     tracked.request.clone(),
@@ -1362,6 +1486,18 @@ fn take_in_locked(
         | FollowedEvent::Lifecycle { .. }) => {
             // An out-of-process frame's own document is no page's document.
             if session.is_none() {
+                if let FollowedEvent::FrameNavigated(navigated) = &event
+                    && navigated.main
+                {
+                    let loader = navigated.loader.clone();
+                    let requests = &state.requests;
+                    state.staged.retain(|id| {
+                        id == loader
+                            || requests
+                                .get(id)
+                                .is_some_and(|tracked| tracked.ended.is_none())
+                    });
+                }
                 document::take_in(shared, state, event);
             }
         }
@@ -1434,9 +1570,19 @@ fn sent_request(
             response: None,
             answered_at: None,
             received: 0,
+            from_the_network: false,
             ended: None,
         },
     );
+}
+
+/// Whether `length` bytes of `response` to a `method` request is shorter
+/// than its declared `Content-Length` with no content coding.
+fn short_of_declared(method: &str, response: &PageResponse, length: usize) -> bool {
+    !bodiless(Some(method), response.status)
+        && !coded(&response.headers)
+        && declared_length(&response.headers)
+            .is_some_and(|declared| u64::try_from(length).unwrap_or(u64::MAX) < declared)
 }
 
 /// The request `request_id` ended: the page keeps it among the latest that

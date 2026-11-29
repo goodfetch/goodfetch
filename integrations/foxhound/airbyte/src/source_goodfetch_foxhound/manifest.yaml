@@ -1,10 +1,11 @@
-version: "6.41.0"
+version: "7.49.0"
 type: DeclarativeSource
 
 check:
   type: CheckStream
-  stream_names:
-    - catalog
+  dynamic_streams_check_configs:
+    - type: DynamicStreamCheckConfig
+      dynamic_stream_name: datasets
 
 spec:
   type: Spec
@@ -50,19 +51,11 @@ spec:
           type: string
           minLength: 1
         order: 3
-      page_size:
-        type: integer
-        title: Page Size
-        description: Maximum number of Records requested per page (1 to 1000).
-        default: 1000
-        minimum: 1
-        maximum: 1000
-        order: 4
 
 definitions:
   base_requester:
     type: HttpRequester
-    url_base: "{{ config['url'] }}"
+    url: ""
     http_method: GET
     authenticator:
       type: BearerAuthenticator
@@ -70,21 +63,15 @@ definitions:
     request_headers:
       Goodfetch-Product: foxhound
       Goodfetch-Protocol: "0.1"
+    request_parameters:
+      from: "{{ next_page_token['next_page_token'] if next_page_token else ((stream_slice or {}).get('start', 0) | int) + 1 }}"
 
   dataset_paginator:
     type: DefaultPaginator
-    page_size_option:
-      type: RequestOption
-      inject_into: request_parameter
-      field_name: to
     pagination_strategy:
       type: CursorPagination
       cursor_value: "{{ response.get('next') }}"
       stop_condition: "{{ response.get('next') is none }}"
-    page_token_option:
-      type: RequestOption
-      inject_into: request_parameter
-      field_name: from
 
   dataset_selector:
     type: RecordSelector
@@ -94,22 +81,22 @@ definitions:
         - records
     record_filter:
       type: RecordFilter
-      condition: "{{ record.get('number') is not none }}"
+      condition: "{{ record.get('number') is not none and (record.get('number') | int) > ((stream_slice or {}).get('start', 0) | int) }}"
 
   dataset_incremental_sync:
-    type: CustomIncrementalSync
+    type: IncrementingCountCursor
     cursor_field: number
-    start_from_state_plus_one: true
+    start_value: 0
 
   dataset_stream_template:
     type: DeclarativeStream
+    name: ""
     primary_key:
       - number
     retriever:
       type: SimpleRetriever
       requester:
         $ref: "#/definitions/base_requester"
-        path: "/v1/runs/{{ config['run_id'] }}/datasets/{{ stream_name }}/records"
       record_selector:
         $ref: "#/definitions/dataset_selector"
       paginator:
@@ -117,8 +104,17 @@ definitions:
     incremental_sync:
       $ref: "#/definitions/dataset_incremental_sync"
     transformations:
-      - type: FlattenDatasetRecord
-        value_field: value
+      - type: RemoveFields
+        field_pointers:
+          - [value, number]
+          - [value, request_id]
+          - [value, url]
+          - [value, committed_at]
+          - [value, provenance]
+      - type: DpathFlattenFields
+        field_path:
+          - value
+        delete_origin_value: true
     schema_loader:
       type: InlineSchemaLoader
       schema:
@@ -130,7 +126,6 @@ definitions:
         properties:
           number:
             type: integer
-            minimum: 1
           request_id:
             type: string
           url:
@@ -146,7 +141,23 @@ dynamic_streams:
     name: datasets
     components_resolver:
       type: ConfigComponentsResolver
-      config_key: datasets
+      stream_config:
+        type: StreamConfig
+        configs_pointer:
+          - datasets
+      components_mapping:
+        - type: ComponentMappingDefinition
+          field_path:
+            - name
+          value: "{{ components_values['source_config_0'][1] }}"
+          value_type: string
+        - type: ComponentMappingDefinition
+          field_path:
+            - retriever
+            - requester
+            - url
+          value: "{{ config['url'].rstrip('/') }}/v1/runs/{{ config['run_id'] | urlencode }}/datasets/{{ components_values['source_config_0'][1] | urlencode }}/records"
+          value_type: string
     stream_template:
       $ref: "#/definitions/dataset_stream_template"
 

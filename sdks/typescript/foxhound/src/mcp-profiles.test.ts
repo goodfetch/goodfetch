@@ -3,6 +3,7 @@
 import { COLLIE_MCP_PROFILES, collieMcpTools } from "@goodfetch/collie-client/mcp-tools";
 import { playScript, test } from "@goodfetch/test-support";
 import { describe, expect } from "vitest";
+import { Dataset } from "./crawl.ts";
 import {
   FOXHOUND_MCP_PROFILES,
   FOXHOUND_MCP_TOOLS,
@@ -146,7 +147,7 @@ describe("Foxhound MCP profiles `crawl` and `data` (#1516)", () => {
     "crawl_start, run_records, and run_outcomes result payloads on the Scripted engine match snapshots",
     { tags: ["story:11-1134", "mcp-profile:crawl", "mcp-profile:data"] },
     async () => {
-      const startedScript = playScript("run/foxhound-code-free-crawl.json");
+      const startedScript = playScript("run/foxhound-mcp-results.json");
       const foxhound = await connectOver(startedScript.transport);
       const run = await foxhound.startCrawl(
         {
@@ -170,19 +171,23 @@ describe("Foxhound MCP profiles `crawl` and `data` (#1516)", () => {
           detached: true,
         },
       );
-      const page = await foxhound.call("dataset.page", {
-        run_id: "catalog",
-        dataset: "products",
-      });
+      const streamedRecords = [];
+      for await (const rec of run.records(new Dataset("products", undefined))) {
+        streamedRecords.push(rec);
+      }
+      const outcomes = await foxhound.call("run.outcomes", { run_id: "catalog" });
       await run.close();
       await foxhound.close();
       expect(startedScript.done()).toEqual({ kind: "finished" });
 
       const crawlStartPayload = JSON.stringify({ run_id: run.id() });
-      const recordsPayload = JSON.stringify(page);
+      const recordsResult = { count: streamedRecords.length, records: streamedRecords };
+      const recordsPayload = JSON.stringify(recordsResult);
+      const outcomesPayload = JSON.stringify(outcomes);
       expect({
         crawl_start: { bytes: Buffer.byteLength(crawlStartPayload, "utf8"), run_id: run.id() },
-        run_records: { bytes: Buffer.byteLength(recordsPayload, "utf8"), payload: page },
+        run_records: { bytes: Buffer.byteLength(recordsPayload, "utf8"), payload: recordsResult },
+        run_outcomes: { bytes: Buffer.byteLength(outcomesPayload, "utf8"), payload: outcomes },
       }).toMatchSnapshot("foxhound-mcp-scripted-results");
     },
   );

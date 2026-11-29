@@ -559,7 +559,7 @@ fn in_run_profile(operation: &Operation) -> bool {
 
 /// Whether `operation` belongs to Foxhound's `crawl` profile (spec #611,
 /// issue 1516): Collie's `browser` plus code-free crawl starts, outcomes,
-/// failed requests, retries, Records, rejected/missing Records, Exports,
+/// failed requests, retries, Records, rejected Records, Exports,
 /// single-seed addition and Run reports.
 #[must_use]
 fn in_crawl_profile(operation: &Operation) -> bool {
@@ -572,7 +572,6 @@ fn in_crawl_profile(operation: &Operation) -> bool {
                 | "run.retry_failed"
                 | "run.records"
                 | "run.rejected_records"
-                | "run.missing_records"
                 | "run.export"
                 | "run.add_seed"
                 | "run.report"
@@ -580,7 +579,7 @@ fn in_crawl_profile(operation: &Operation) -> bool {
 }
 
 /// Whether `operation` belongs to Foxhound's read-only `data` profile (spec
-/// #611, issue 1516): Records, rejected/missing Records, Exports,
+/// #611, issue 1516): Records, rejected Records, Exports,
 /// `dataset.query`, and the Run index and Dataset reads that find a Run.
 #[must_use]
 fn in_data_profile(operation: &Operation) -> bool {
@@ -588,7 +587,6 @@ fn in_data_profile(operation: &Operation) -> bool {
         operation.name,
         "run.records"
             | "run.rejected_records"
-            | "run.missing_records"
             | "run.export"
             | "dataset.query"
             | "run.list"
@@ -693,11 +691,11 @@ pub fn code_mode_declarations(product: Product, profile: ProfileName) -> String 
     );
     let _ = writeln!(out, "declare const goodfetch: {{");
     for (ns, members) in by_namespace {
-        let ts_ns = to_camel_case(ns);
+        let ts_ns = crate::naming::camel(ns);
         let _ = writeln!(out, "  readonly {ts_ns}: {{");
         for op in members {
             let member = op.name.split_once('.').map_or(op.name, |(_, m)| m);
-            let ts_member = to_camel_case(member);
+            let ts_member = crate::naming::camel(member);
             let _ = writeln!(
                 out,
                 "    /** Catalog operation `{}` (`{}`). */",
@@ -712,21 +710,5 @@ pub fn code_mode_declarations(product: Product, profile: ProfileName) -> String 
         let _ = writeln!(out, "  }};");
     }
     let _ = writeln!(out, "}};");
-    out
-}
-
-fn to_camel_case(snake: &str) -> String {
-    let mut out = String::with_capacity(snake.len());
-    let mut capitalize = false;
-    for ch in snake.chars() {
-        if ch == '_' {
-            capitalize = true;
-        } else if capitalize {
-            out.push(ch.to_ascii_uppercase());
-            capitalize = false;
-        } else {
-            out.push(ch);
-        }
-    }
     out
 }

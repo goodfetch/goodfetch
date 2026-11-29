@@ -11,6 +11,7 @@ import json
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
+import anyio.to_thread
 from goodfetch_foxhound.crawl import Dataset
 from langchain_core.document_loaders import BaseLoader
 from langchain_core.documents import Document
@@ -89,14 +90,7 @@ def _record_to_document(
     content_field: str | None,
     metadata_fields: Sequence[str] | None,
 ) -> Document:
-    metadata: dict[str, Any] = {
-        "run_id": run_id,
-        "dataset": dataset_name,
-        "number": record.number,
-        "url": record.url,
-        "request_id": record.request_id,
-        "committed_at": _format_committed_at(record.committed_at),
-    }
+    metadata: dict[str, Any] = {}
     value: object = record.value
     content = _extract_content(value, content_field)
     if metadata_fields and isinstance(value, dict):
@@ -104,6 +98,16 @@ def _record_to_document(
         for field in metadata_fields:
             if field in mapping:
                 metadata[field] = mapping[field]
+    metadata.update(
+        {
+            "run_id": run_id,
+            "dataset": dataset_name,
+            "number": record.number,
+            "url": record.url,
+            "request_id": record.request_id,
+            "committed_at": _format_committed_at(record.committed_at),
+        }
+    )
     return Document(
         page_content=content,
         metadata=metadata,
@@ -172,9 +176,7 @@ class FoxhoundDatasetLoader(BaseLoader):
 
     def lazy_load(self) -> Generator[Document, None, None]:
         """Lazily yields one LangChain `Document` per committed Record."""
-        if hasattr(self._foxhound, "call") and inspect.iscoroutinefunction(
-            self._foxhound.call
-        ):
+        if inspect.iscoroutinefunction(self._foxhound.open_crawl_run):
             msg = (
                 "FoxhoundDatasetLoader.lazy_load requires a synchronous `Foxhound` "
                 "client; use `alazy_load` with `AsyncFoxhound`"
@@ -192,7 +194,9 @@ class FoxhoundDatasetLoader(BaseLoader):
             return
 
         with client.open_crawl_run(self.run_id) as view:
-            stream = view.records(Dataset[Any](self.dataset), after=self.after)
+            stream = view.records(
+                Dataset[Any](self.dataset), after=self.after, through=through
+            )
             try:
                 for record in stream:
                     if through is not None and record.number > through:
@@ -213,12 +217,17 @@ class FoxhoundDatasetLoader(BaseLoader):
 
     async def alazy_load(self) -> AsyncIterator[Document]:
         """Asynchronously and lazily yields one LangChain `Document` per Record."""
-        if not (
-            hasattr(self._foxhound, "call")
-            and inspect.iscoroutinefunction(self._foxhound.call)
-        ):
-            for doc in self.lazy_load():
-                yield doc
+        if not inspect.iscoroutinefunction(self._foxhound.open_crawl_run):
+            gen = self.lazy_load()
+            sentinel = object()
+            try:
+                while True:
+                    item = await anyio.to_thread.run_sync(next, gen, sentinel)
+                    if item is sentinel:
+                        break
+                    yield cast("Document", item)
+            finally:
+                await anyio.to_thread.run_sync(gen.close)
             return
 
         client = cast("_AsyncLoaderClient", self._foxhound)
@@ -233,7 +242,9 @@ class FoxhoundDatasetLoader(BaseLoader):
             return
 
         async with await client.open_crawl_run(self.run_id) as view:
-            stream = view.records(Dataset[Any](self.dataset), after=self.after)
+            stream = view.records(
+                Dataset[Any](self.dataset), after=self.after, through=through
+            )
             try:
                 async for record in stream:
                     if through is not None and record.number > through:

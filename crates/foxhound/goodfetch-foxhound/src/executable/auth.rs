@@ -24,8 +24,10 @@ use goodfetch_collie::executable::catalog_commands::{StandaloneCall, StandaloneC
 use goodfetch_collie::executable::exit_codes;
 use goodfetch_collie::executable::output::{self, ColourFlag, Human};
 use goodfetch_collie::executable::prompts;
+use goodfetch_engine::clock::Clock;
 use goodfetch_engine::secrets::{Keychain, write_secret_file};
 use goodfetch_engine::tasks::TaskOwner;
+use goodfetch_engine::tls::{CertificateExceptions, SharedTrust, Trust};
 use goodfetch_engine::{Dependencies, Engine};
 use goodfetch_protocol::cli;
 use goodfetch_protocol::secret_reference::SecretReference;
@@ -141,7 +143,7 @@ fn command() -> Command {
             Arg::new(ARG_CLIENT_SECRET)
                 .long(ARG_CLIENT_SECRET)
                 .value_name("SECRET_REF")
-                .help("Optional Secret reference holding the OAuth client secret (`env:NAME`, `keychain:...`, `secretfile:...`)"),
+                .help("Optional Secret reference holding the OAuth client secret (`env:NAME`, `secretfile:...`)"),
         )
         .arg(
             Arg::new(ARG_AUTHORIZE_URL)
@@ -337,7 +339,7 @@ impl AuthCall {
         };
 
         let client_secret = match config.client_secret.as_deref() {
-            Some(raw_ref) => match resolve_client_secret(raw_ref, &dependencies) {
+            Some(raw_ref) => match resolve_client_secret(raw_ref, &dependencies).await {
                 Ok(secret) => Some(secret),
                 Err(message) => {
                     human.failure(&message, &[]);
@@ -378,7 +380,7 @@ impl AuthCall {
         let code_challenge = BASE64URL_NOPAD.encode(&Sha256::digest(code_verifier.as_bytes()));
         append_authorize_params(&mut config, &redirect_uri, &state, &code_challenge);
 
-        open_browser(config.authorize_url.as_str(), &dependencies.environment);
+        open_browser(&config.authorize_url, &dependencies.environment);
         output::note(&format!(
             "Waiting for OAuth callback on {redirect_uri}. Open this URL if your browser did not open: {}",
             config.authorize_url
@@ -400,6 +402,7 @@ impl AuthCall {
             &code,
             &redirect_uri,
             &code_verifier,
+            dependencies.clock,
         )
         .await
         {
@@ -430,11 +433,24 @@ impl AuthCall {
     }
 }
 
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 fn parse_http_url(raw: &str, flag: &str) -> Result<Url, String> {
     match Url::parse(raw) {
-        Ok(url) if matches!(url.scheme(), "https" | "http") => Ok(url),
+        Ok(url) if url.scheme() == "https" => Ok(url),
+        Ok(url) if url.scheme() == "http" && is_loopback_host(&url) => Ok(url),
+        Ok(url) if url.scheme() == "http" => Err(format!(
+            "`{flag}` must use https for non-loopback hosts, got `{url}`"
+        )),
         Ok(url) => Err(format!(
-            "`{flag}` must use http or https, got `{}`",
+            "`{flag}` must use https (or loopback http), got `{}`",
             url.scheme()
         )),
         Err(error) => Err(format!("invalid `{flag}`: {error}")),
@@ -482,17 +498,22 @@ fn random_token(entropy: &mut goodfetch_engine::entropy::Entropy) -> String {
 }
 
 /// Opens `url` in the system browser (or `$BROWSER` when set in `environment`).
+///
+/// Uses direct process spawning without invoking `cmd.exe` on Windows so query
+/// parameters containing `&` are passed verbatim and cannot be interpreted as
+/// shell metacharacters.
 #[expect(
     clippy::disallowed_methods,
     reason = "CLI `auth <provider>` spawns the system browser once in its interactive command (ADR 0026)"
 )]
-fn open_browser(url: &str, environment: &BTreeMap<OsString, OsString>) {
+fn open_browser(url: &Url, environment: &BTreeMap<OsString, OsString>) {
+    let url_str = url.as_str();
     if let Some(browser) = environment
         .get(OsStr::new("BROWSER"))
         .filter(|value| !value.is_empty())
     {
         let _ = std::process::Command::new(browser)
-            .arg(url)
+            .arg(url_str)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -502,19 +523,19 @@ fn open_browser(url: &str, environment: &BTreeMap<OsString, OsString>) {
     #[cfg(target_os = "macos")]
     let mut cmd = {
         let mut c = std::process::Command::new("open");
-        c.arg(url);
+        c.arg(url_str);
         c
     };
     #[cfg(target_os = "windows")]
     let mut cmd = {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", "", url]);
+        let mut c = std::process::Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", url_str]);
         c
     };
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let mut cmd = {
         let mut c = std::process::Command::new("xdg-open");
-        c.arg(url);
+        c.arg(url_str);
         c
     };
     let _ = cmd
@@ -524,90 +545,138 @@ fn open_browser(url: &str, environment: &BTreeMap<OsString, OsString>) {
         .spawn();
 }
 
-/// Waits for one HTTP GET callback on `listener`, verifies `state`, responds
-/// with a plain HTML page, and returns the authorization `code`.
 #[expect(
     clippy::disallowed_types,
-    reason = "CLI `auth <provider>` accepts one loopback OAuth callback outside any engine Run (ADRs 0026 and 0060)"
+    reason = "CLI `auth <provider>` reads a loopback OAuth callback request outside any engine Run (ADRs 0026 and 0060)"
+)]
+async fn read_callback_target(stream: &mut tokio::net::TcpStream) -> Option<Result<Url, ()>> {
+    let mut buffer = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), stream.read(&mut chunk)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(read)) => {
+                buffer.extend_from_slice(&chunk[..read]);
+                if buffer.windows(4).any(|w| w == b"\r\n\r\n") || buffer.len() >= MAX_CALLBACK_BYTES
+                {
+                    break;
+                }
+            }
+            Ok(Err(_)) | Err(_) => return None,
+        }
+    }
+    if buffer.is_empty() {
+        return None;
+    }
+    let Ok(request) = std::str::from_utf8(&buffer) else {
+        return Some(Err(()));
+    };
+    let target = request
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or_default();
+    Some(Url::parse(&format!("http://127.0.0.1{target}")).map_err(|_| ()))
+}
+
+/// Waits for an HTTP GET `/callback` on `listener` under `CALLBACK_TIMEOUT`,
+/// replying `404 Not Found` to unrelated paths (such as `/favicon.ico`) and
+/// skipping empty speculative browser preconnects, then verifies `state`,
+/// responds with a plain HTML page, and returns the authorization `code`.
+#[expect(
+    clippy::disallowed_types,
+    reason = "CLI `auth <provider>` accepts loopback OAuth callbacks outside any engine Run (ADRs 0026 and 0060)"
 )]
 async fn receive_callback(
     listener: &tokio::net::TcpListener,
     expected_state: &str,
 ) -> Result<String, String> {
-    let (mut stream, _) = tokio::time::timeout(CALLBACK_TIMEOUT, listener.accept())
-        .await
-        .map_err(|_| "timed out waiting for OAuth browser callback".to_owned())?
-        .map_err(|error| format!("OAuth callback accept failed: {error}"))?;
+    tokio::time::timeout(CALLBACK_TIMEOUT, async {
+        loop {
+            let (mut stream, _) = listener
+                .accept()
+                .await
+                .map_err(|error| format!("OAuth callback accept failed: {error}"))?;
 
-    let mut buffer = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 1024];
-    loop {
-        let read = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut chunk))
-            .await
-            .map_err(|_| "timed out reading OAuth callback request".to_owned())?
-            .map_err(|error| format!("OAuth callback read failed: {error}"))?;
-        if read == 0 {
-            break;
+            let parsed = match read_callback_target(&mut stream).await {
+                None => {
+                    let _ = stream.shutdown().await;
+                    continue;
+                }
+                Some(Err(())) => {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = stream.shutdown().await;
+                    continue;
+                }
+                Some(Ok(url)) => url,
+            };
+
+            if parsed.path() != "/callback" {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = stream.shutdown().await;
+                continue;
+            }
+
+            let mut code: Option<String> = None;
+            let mut state: Option<String> = None;
+            let mut oauth_error: Option<String> = None;
+            let mut oauth_error_desc: Option<String> = None;
+            for (key, value) in parsed.query_pairs() {
+                match key.as_ref() {
+                    "code" => code = Some(value.into_owned()),
+                    "state" => state = Some(value.into_owned()),
+                    "error" => oauth_error = Some(value.into_owned()),
+                    "error_description" => oauth_error_desc = Some(value.into_owned()),
+                    _ => {}
+                }
+            }
+
+            let result = if let Some(err) = oauth_error {
+                let detail = oauth_error_desc
+                    .map(|desc| format!(": {desc}"))
+                    .unwrap_or_default();
+                Err(format!(
+                    "OAuth provider refused authorization ({err}{detail})"
+                ))
+            } else if state.as_deref() != Some(expected_state) {
+                Err("OAuth callback state mismatch".to_owned())
+            } else if let Some(code) = code.filter(|c| !c.is_empty()) {
+                Ok(code)
+            } else {
+                Err("OAuth callback did not include an authorization code".to_owned())
+            };
+
+            let (status, body) = match &result {
+                Ok(_) => (
+                    "200 OK",
+                    "<!doctype html><html><body><p>Authentication complete. You may close this tab.</p></body></html>",
+                ),
+                Err(_) => (
+                    "400 Bad Request",
+                    "<!doctype html><html><body><p>Authentication failed. Return to your terminal for details.</p></body></html>",
+                ),
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            return result;
         }
-        buffer.extend_from_slice(&chunk[..read]);
-        if buffer.windows(4).any(|w| w == b"\r\n\r\n") || buffer.len() >= MAX_CALLBACK_BYTES {
-            break;
-        }
-    }
-
-    let request = std::str::from_utf8(&buffer)
-        .map_err(|_| "OAuth callback was not valid UTF-8".to_owned())?;
-    let request_line = request.lines().next().unwrap_or_default();
-    let target = request_line.split_whitespace().nth(1).unwrap_or_default();
-    let parsed = Url::parse(&format!("http://127.0.0.1{target}"))
-        .map_err(|error| format!("invalid OAuth callback URL: {error}"))?;
-
-    let mut code: Option<String> = None;
-    let mut state: Option<String> = None;
-    let mut oauth_error: Option<String> = None;
-    let mut oauth_error_desc: Option<String> = None;
-    for (key, value) in parsed.query_pairs() {
-        match key.as_ref() {
-            "code" => code = Some(value.into_owned()),
-            "state" => state = Some(value.into_owned()),
-            "error" => oauth_error = Some(value.into_owned()),
-            "error_description" => oauth_error_desc = Some(value.into_owned()),
-            _ => {}
-        }
-    }
-
-    let result = if let Some(err) = oauth_error {
-        let detail = oauth_error_desc
-            .map(|desc| format!(": {desc}"))
-            .unwrap_or_default();
-        Err(format!(
-            "OAuth provider refused authorization ({err}{detail})"
-        ))
-    } else if state.as_deref() != Some(expected_state) {
-        Err("OAuth callback state mismatch".to_owned())
-    } else if let Some(code) = code.filter(|c| !c.is_empty()) {
-        Ok(code)
-    } else {
-        Err("OAuth callback did not include an authorization code".to_owned())
-    };
-
-    let (status, body) = match &result {
-        Ok(_) => (
-            "200 OK",
-            "<!doctype html><html><body><p>Authentication complete. You may close this tab.</p></body></html>",
-        ),
-        Err(_) => (
-            "400 Bad Request",
-            "<!doctype html><html><body><p>Authentication failed. Return to your terminal for details.</p></body></html>",
-        ),
-    };
-    let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = stream.write_all(response.as_bytes()).await;
-    let _ = stream.shutdown().await;
-    result
+    })
+    .await
+    .map_err(|_| "timed out waiting for OAuth browser callback".to_owned())?
 }
 
 /// Exchanges the authorization `code` for tokens at `token_url` and returns
@@ -615,6 +684,10 @@ async fn receive_callback(
 #[expect(
     clippy::disallowed_methods,
     reason = "CLI `auth <provider>` exchanges an OAuth code at the provider's token endpoint outside any engine Run (ADR 0026)"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "OAuth 2.0 PKCE token exchange takes the RFC 6749/7636 fields plus the injected Clock"
 )]
 async fn exchange_code(
     token_url: &Url,
@@ -624,6 +697,7 @@ async fn exchange_code(
     code: &str,
     redirect_uri: &str,
     code_verifier: &str,
+    clock: Clock,
 ) -> Result<SecretString, String> {
     use secrecy::ExposeSecret as _;
 
@@ -638,7 +712,10 @@ async fn exchange_code(
     }
     let body = form.finish();
 
+    let tls = SharedTrust::new(Trust::default(), CertificateExceptions::default(), clock)
+        .client_config(None);
     let client = reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
         .timeout(Duration::from_secs(30))
         .build()
         .map_err(|error| format!("could not build HTTP client for token exchange: {error}"))?;
@@ -705,7 +782,7 @@ async fn exchange_code(
 
 /// Resolves an optional `--client-secret` Secret reference from `env:` or
 /// `secretfile:`.
-fn resolve_client_secret(
+async fn resolve_client_secret(
     raw_ref: &str,
     dependencies: &Dependencies,
 ) -> Result<SecretString, String> {
@@ -721,7 +798,10 @@ fn resolve_client_secret(
         goodfetch_protocol::secret_reference::Provider::SecretFile => {
             let folder = dependencies.home.secret_files();
             let name = reference.rest().to_owned();
-            goodfetch_engine::secrets::read_secret_file(&folder, &name)
+            let owner = TaskOwner::root(dependencies.blocking);
+            owner
+                .blocking(move || goodfetch_engine::secrets::read_secret_file(&folder, &name))
+                .await
                 .map_err(|error| format!("could not read `{reference}`: {error:?}"))
         }
         other => Err(format!(
@@ -745,16 +825,21 @@ async fn store_secret(
         SecretStoreChoice::Auto => dependencies.keychain.available().await,
     };
 
+    let owner = Arc::new(TaskOwner::root(dependencies.blocking));
     if use_keychain {
-        let owner = Arc::new(TaskOwner::root(dependencies.blocking));
         store_in_keychain(&dependencies.keychain, secret_name, token_payload, &owner).await?;
         SecretReference::parse(&format!("keychain:goodfetch/{secret_name}"))
             .map_err(|error| format!("invalid keychain reference: {error}"))
     } else {
         let folder = dependencies.home.secret_files();
-        write_secret_file(&folder, secret_name, token_payload).map_err(|error| {
-            format!("could not store token in encrypted secret file: {error:?}")
-        })?;
+        let name = secret_name.to_owned();
+        let payload = token_payload.clone();
+        owner
+            .blocking(move || write_secret_file(&folder, &name, &payload))
+            .await
+            .map_err(|error| {
+                format!("could not store token in encrypted secret file: {error:?}")
+            })?;
         SecretReference::parse(&format!("secretfile:{secret_name}"))
             .map_err(|error| format!("invalid secretfile reference: {error}"))
     }
@@ -770,4 +855,77 @@ async fn store_in_keychain(
         .store("goodfetch", secret_name, token_payload, owner)
         .await
         .map_err(|error| format!("could not store token in OS keychain: {error:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use super::{parse_http_url, receive_callback};
+
+    #[test]
+    fn parse_http_url_requires_https_except_for_loopback_hosts() {
+        assert!(parse_http_url("https://accounts.example.com/auth", "--authorize-url").is_ok());
+        assert!(parse_http_url("http://127.0.0.1:8080/auth", "--authorize-url").is_ok());
+        assert!(parse_http_url("http://localhost:8080/auth", "--authorize-url").is_ok());
+        assert!(parse_http_url("http://[::1]:8080/auth", "--authorize-url").is_ok());
+
+        let remote_http = parse_http_url("http://accounts.example.com/auth", "--authorize-url");
+        assert!(
+            remote_http.is_err(),
+            "remote cleartext http:// URL must be rejected"
+        );
+        assert!(parse_http_url("ftp://127.0.0.1/auth", "--authorize-url").is_err());
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_types,
+        reason = "unit test exercises the loopback callback listener"
+    )]
+    fn receive_callback_ignores_favicon_and_empty_preconnect_before_callback() {
+        let rt = goodfetch_runtime::current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener =
+                tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                    .await
+                    .unwrap();
+            let addr = listener.local_addr().unwrap();
+
+            let client = async {
+                // 1. Speculative empty preconnect that closes without sending bytes.
+                let preconnect = tokio::net::TcpStream::connect(addr).await.unwrap();
+                drop(preconnect);
+
+                // 2. Unrelated `/favicon.ico` request must get 404 and keep listener open.
+                let mut favicon = tokio::net::TcpStream::connect(addr).await.unwrap();
+                favicon
+                    .write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut fav_resp = String::new();
+                favicon.read_to_string(&mut fav_resp).await.unwrap();
+                assert!(fav_resp.starts_with("HTTP/1.1 404"), "{fav_resp}");
+
+                // 3. Real `/callback` request succeeds.
+                let mut cb = tokio::net::TcpStream::connect(addr).await.unwrap();
+                cb.write_all(
+                    b"GET /callback?code=real-code&state=expected-state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                )
+                .await
+                .unwrap();
+                let mut cb_resp = String::new();
+                cb.read_to_string(&mut cb_resp).await.unwrap();
+                assert!(cb_resp.starts_with("HTTP/1.1 200"), "{cb_resp}");
+            };
+
+            let (code, ()) = tokio::join!(receive_callback(&listener, "expected-state"), client);
+            assert_eq!(code.unwrap(), "real-code");
+        });
+    }
 }

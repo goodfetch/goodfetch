@@ -98,14 +98,23 @@ def test_python_mcp_matrix_cell(
 
 
 # Covers: story:11-1134, mcp-profile:crawl
-@pytest.mark.parametrize("transport", ["stdio", "http"])
+@pytest.mark.parametrize(
+    ("transport", "revision"),
+    [
+        ("stdio", "2025-11-25"),
+        ("http", "2025-11-25"),
+        ("stdio", "2026-07-28"),
+        ("http", "2026-07-28"),
+    ],
+)
 def test_python_mcp_matrix_foxhound(
     test_env: TestEnv,
     proving_ground: ProvingGround,
     transport: McpTransportKind,
+    revision: McpRevision,
 ) -> None:
     """Python MCP client connects to `goodfetch-foxhound mcp` over stdio and HTTP."""
-    cell = MatrixCell(client="python", transport=transport, revision="2025-11-25")
+    cell = MatrixCell(client="python", transport=transport, revision=revision)
     target = _target_for(proving_ground)
     foxhound = test_env.tools.path(Tool.FOXHOUND)
 
@@ -116,7 +125,7 @@ def test_python_mcp_matrix_foxhound(
     from goodfetch_mcp_conformance.runner import MatrixCellResult
 
     assert isinstance(result, MatrixCellResult)
-    assert result.negotiated_version == "2025-11-25"
+    assert result.negotiated_version == revision
     assert result.tool_count > 0
     assert result.cancelled_cleanly is True
     assert "Goodfetch Foxhound" in result.docs_preview

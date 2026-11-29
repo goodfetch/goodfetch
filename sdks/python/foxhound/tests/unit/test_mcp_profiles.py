@@ -14,7 +14,7 @@ from goodfetch_collie_client.generated.mcp_tools import (
     COLLIE_MCP_PROFILES,
     collie_mcp_tools,
 )
-from goodfetch_foxhound import CrawlDeclaration, seed
+from goodfetch_foxhound import CrawlDeclaration, Dataset, seed
 from goodfetch_foxhound.generated.mcp_tools import (
     FOXHOUND_MCP_PROFILES,
     FOXHOUND_MCP_TOOLS,
@@ -24,6 +24,7 @@ from goodfetch_foxhound.generated.mcp_tools import (
 )
 from goodfetch_foxhound.testing import async_connect_over
 from goodfetch_test_support import Finished, play_script
+from inline_snapshot import snapshot
 
 MAX_TOOL_NAME_CHARS = 39
 MAX_DESCRIPTION_CHARS = 2048
@@ -66,6 +67,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
         )
         assert foxhound_mcp_tools(collie_profile) == collie_mcp_tools(collie_profile)
 
+    profile_summary: dict[str, dict[str, object]] = {}
     for profile in ALL_FOXHOUND_PROFILES:
         tools = foxhound_mcp_tools(profile)
         wire_payload = json.dumps(
@@ -87,7 +89,13 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
             },
             separators=(",", ":"),
         )
-        assert len(wire_payload.encode("utf-8")) > 0
+        wire_bytes = len(wire_payload.encode("utf-8"))
+        assert wire_bytes > 0
+        profile_summary[profile] = {
+            "count": len(tools),
+            "tools": [t.name for t in tools],
+            "wire_bytes": wire_bytes,
+        }
 
         for tool in tools:
             assert 0 < len(tool.name) <= MAX_TOOL_NAME_CHARS
@@ -95,6 +103,231 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
             assert 0 < len(tool.description) <= MAX_DESCRIPTION_CHARS
             assert tool.operation not in KEPT_OFF_OPERATIONS
             assert tool.name not in FORBIDDEN_TOOLS
+
+    assert profile_summary == snapshot(
+        {
+            "crawl": {
+                "count": 27,
+                "tools": [
+                    "crawl_start",
+                    "locator_click",
+                    "locator_fill",
+                    "locator_press",
+                    "page_close",
+                    "page_formats",
+                    "page_go_back",
+                    "page_go_forward",
+                    "page_goto",
+                    "page_read",
+                    "page_reload",
+                    "run_add_seed",
+                    "run_export",
+                    "run_failed_requests",
+                    "run_finish",
+                    "run_new_session",
+                    "run_outcomes",
+                    "run_progress",
+                    "run_records",
+                    "run_rejected_records",
+                    "run_report",
+                    "run_retry_failed",
+                    "run_start",
+                    "run_stop",
+                    "session_close",
+                    "session_new_page",
+                    "session_pages",
+                ],
+                "wire_bytes": 124932,
+            },
+            "data": {
+                "count": 10,
+                "tools": [
+                    "dataset_list",
+                    "dataset_page",
+                    "dataset_query",
+                    "dataset_search",
+                    "record_search",
+                    "run_export",
+                    "run_list",
+                    "run_records",
+                    "run_rejected_records",
+                    "run_report",
+                ],
+                "wire_bytes": 41105,
+            },
+            "browser": {
+                "count": 19,
+                "tools": [
+                    "locator_click",
+                    "locator_fill",
+                    "locator_press",
+                    "page_close",
+                    "page_formats",
+                    "page_go_back",
+                    "page_go_forward",
+                    "page_goto",
+                    "page_read",
+                    "page_reload",
+                    "run_finish",
+                    "run_new_session",
+                    "run_progress",
+                    "run_report",
+                    "run_start",
+                    "run_stop",
+                    "session_close",
+                    "session_new_page",
+                    "session_pages",
+                ],
+                "wire_bytes": 56049,
+            },
+            "agent": {
+                "count": 19,
+                "tools": [
+                    "locator_click",
+                    "locator_fill",
+                    "locator_press",
+                    "page_close",
+                    "page_formats",
+                    "page_go_back",
+                    "page_go_forward",
+                    "page_goto",
+                    "page_read",
+                    "page_reload",
+                    "run_finish",
+                    "run_new_session",
+                    "run_progress",
+                    "run_report",
+                    "run_start",
+                    "run_stop",
+                    "session_close",
+                    "session_new_page",
+                    "session_pages",
+                ],
+                "wire_bytes": 56049,
+            },
+            "run": {
+                "count": 22,
+                "tools": [
+                    "catalog_run_start",
+                    "recipe_start",
+                    "run_abort",
+                    "run_checkpoint",
+                    "run_finish",
+                    "run_list",
+                    "run_migrate",
+                    "run_pause",
+                    "run_progress",
+                    "run_report",
+                    "run_resume",
+                    "run_start",
+                    "run_stop",
+                    "run_usage",
+                    "schedule_create",
+                    "schedule_delete",
+                    "schedule_get",
+                    "schedule_info",
+                    "schedule_list",
+                    "schedule_preview",
+                    "usage_list",
+                    "usage_set",
+                ],
+                "wire_bytes": 75140,
+            },
+            "code": {"count": 0, "tools": [], "wire_bytes": 12},
+            "full": {
+                "count": 86,
+                "tools": [
+                    "audit_export",
+                    "audit_verify",
+                    "cache_clear",
+                    "cache_stats",
+                    "cache_verify",
+                    "catalog_run_start",
+                    "certs_list",
+                    "config_explain",
+                    "crawl_start",
+                    "daemon_health",
+                    "daemon_status",
+                    "daemon_stop",
+                    "dataset_list",
+                    "dataset_page",
+                    "dataset_query",
+                    "dataset_search",
+                    "engine_info",
+                    "group_init",
+                    "group_join",
+                    "group_lead",
+                    "group_leave",
+                    "group_revoke",
+                    "group_token",
+                    "key_value_store_delete",
+                    "key_value_store_get",
+                    "key_value_store_get_bytes",
+                    "key_value_store_set",
+                    "key_value_store_set_bytes",
+                    "locator_click",
+                    "locator_fill",
+                    "locator_press",
+                    "needs_you_dismiss",
+                    "needs_you_list",
+                    "page_close",
+                    "page_formats",
+                    "page_go_back",
+                    "page_go_forward",
+                    "page_goto",
+                    "page_read",
+                    "page_reload",
+                    "plugin_list",
+                    "plugin_search",
+                    "recipe_start",
+                    "record_search",
+                    "response_body",
+                    "run_abort",
+                    "run_add_seed",
+                    "run_checkpoint",
+                    "run_export",
+                    "run_failed_requests",
+                    "run_finish",
+                    "run_list",
+                    "run_migrate",
+                    "run_new_page",
+                    "run_new_session",
+                    "run_outcomes",
+                    "run_pause",
+                    "run_progress",
+                    "run_records",
+                    "run_rejected_records",
+                    "run_report",
+                    "run_report_so_far",
+                    "run_resume",
+                    "run_retry_failed",
+                    "run_seeds",
+                    "run_start",
+                    "run_stop",
+                    "run_usage",
+                    "sample_crawl",
+                    "sample_echo",
+                    "schedule_create",
+                    "schedule_delete",
+                    "schedule_get",
+                    "schedule_info",
+                    "schedule_list",
+                    "schedule_preview",
+                    "session_close",
+                    "session_new_page",
+                    "session_pages",
+                    "signing_key_create",
+                    "signing_key_directory",
+                    "sink_deliver",
+                    "sink_list",
+                    "sink_probe",
+                    "usage_list",
+                    "usage_set",
+                ],
+                "wire_bytes": 266392,
+            },
+        }
+    )
 
     for expected in (
         "crawl_start",
@@ -139,7 +372,7 @@ def test_foxhound_mcp_profiles_projection_and_invariants() -> None:
 @pytest.mark.covers("story:11-1134", "mcp-profile:crawl", "mcp-profile:data")
 @pytest.mark.anyio
 async def test_foxhound_scripted_crawl_start_and_records_payload_bytes() -> None:
-    """Scripted-engine crawl_start and record reads produce deterministic payloads."""
+    """Scripted-engine crawl_start, run_records, and run_outcomes match snapshots."""
     declaration = CrawlDeclaration.model_validate(
         {
             "labels": [
@@ -164,7 +397,7 @@ async def test_foxhound_scripted_crawl_start_and_records_payload_bytes() -> None
             "datasets": [{"name": "products", "key": ["id"]}],
         }
     )
-    played = play_script("sdk-python/crawl/code-free.json")
+    played = play_script("sdk-python/crawl/mcp-results.json")
     foxhound = await async_connect_over(played.transport)
     run = await foxhound.start_crawl(
         declaration,
@@ -172,12 +405,87 @@ async def test_foxhound_scripted_crawl_start_and_records_payload_bytes() -> None
         run_id="catalog",
         detached=True,
     )
-    page = await foxhound.call(
-        "dataset.page", {"run_id": "catalog", "dataset": "products"}
-    )
+    async with run.records(Dataset[dict[str, object]]("products")) as stream:
+        streamed_records: list[dict[str, object]] = [
+            rec.model_dump(mode="json") async for rec in stream
+        ]
+    outcomes = await foxhound.call("run.outcomes", {"run_id": "catalog"})
     await run.close()
     await foxhound.close()
 
-    assert run.id == "catalog"
-    assert len(json.dumps(page, separators=(",", ":")).encode("utf-8")) > 0
     assert played.done() == Finished()
+
+    crawl_start_payload = json.dumps({"run_id": run.id}, separators=(",", ":"))
+    records_result = {"count": len(streamed_records), "records": streamed_records}
+    records_payload = json.dumps(records_result, separators=(",", ":"))
+    outcomes_payload = json.dumps(outcomes, separators=(",", ":"))
+    assert {
+        "crawl_start": {
+            "bytes": len(crawl_start_payload.encode("utf-8")),
+            "run_id": run.id,
+        },
+        "run_records": {
+            "bytes": len(records_payload.encode("utf-8")),
+            "payload": records_result,
+        },
+        "run_outcomes": {
+            "bytes": len(outcomes_payload.encode("utf-8")),
+            "payload": outcomes,
+        },
+    } == snapshot(
+        {
+            "crawl_start": {"bytes": 20, "run_id": "catalog"},
+            "run_records": {
+                "bytes": 361,
+                "payload": {
+                    "count": 1,
+                    "records": [
+                        {
+                            "committed_at": "2026-01-01T00:00:01Z",
+                            "number": 1,
+                            "provenance": {
+                                "certificate_exception": None,
+                                "clean_up_rules": None,
+                                "encoding": None,
+                                "origin": None,
+                                "payment": None,
+                                "request_id": "1",
+                                "robots_txt": None,
+                                "tier": None,
+                                "unread_fields": None,
+                                "value_transforms": [],
+                                "wall": None,
+                            },
+                            "request_id": "1",
+                            "url": "https://shop.test/catalog/1",
+                            "value": {"id": "p-1"},
+                        }
+                    ],
+                },
+            },
+            "run_outcomes": {
+                "bytes": 254,
+                "payload": {
+                    "outcomes": [
+                        {
+                            "position": 1,
+                            "request": {
+                                "id": "1",
+                                "url": "https://shop.test/catalog/1",
+                                "label": "listing",
+                                "depth": 0,
+                                "method": "GET",
+                            },
+                            "attempts": 1,
+                            "errors": [],
+                            "ended_at": "2026-01-01T00:00:01Z",
+                            "kind": "succeeded",
+                            "records": {"products": 1},
+                        }
+                    ],
+                    "next": 1,
+                    "ended": True,
+                },
+            },
+        }
+    )

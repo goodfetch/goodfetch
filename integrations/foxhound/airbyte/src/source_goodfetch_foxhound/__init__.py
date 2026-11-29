@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 from source_goodfetch_foxhound.source import (
-    AirbyteMessage,
-    CheckResult,
+    MANIFEST_PATH,
+    METADATA_PATH,
     SourceGoodfetchFoxhound,
-    flatten_dataset_record,
     load_manifest,
     load_metadata,
     validate_manifest,
@@ -14,10 +13,9 @@ from source_goodfetch_foxhound.source import (
 )
 
 __all__ = [
-    "AirbyteMessage",
-    "CheckResult",
+    "MANIFEST_PATH",
+    "METADATA_PATH",
     "SourceGoodfetchFoxhound",
-    "flatten_dataset_record",
     "load_manifest",
     "load_metadata",
     "validate_manifest",

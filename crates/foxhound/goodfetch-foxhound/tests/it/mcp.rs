@@ -25,10 +25,21 @@ use std::fmt::Write as _;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpStream;
 use std::process::{ChildStdin, Command, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
+use goodfetch_engine::clock::Clock;
+use goodfetch_engine::tls::{CertificateExceptions, SharedTrust, Trust};
 use goodfetch_test_support::{ProvingGround, StrictStdout, TestEnv};
+use rmcp::ClientHandler;
+use rmcp::model::{ClientConfig, ProtocolVersion, ReadResourceRequestParams, ResourceContents};
+use rmcp::service::{ClientLifecycleMode, ClientServiceExt as _};
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rstest::rstest;
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader as AsyncBufReader};
+use tokio_util::task::TaskTracker;
 
 use crate::FOXHOUND;
 
@@ -254,7 +265,18 @@ fn foxhound_mcp_stdio_runs_crawl_records_outcomes_export_and_dataset_query() {
     );
     let listed = stdout.try_next().unwrap().expect("tools/list reply");
     let tools = listed["result"]["tools"].as_array().unwrap();
+    let crawl_tools_wire_bytes = serde_json::to_vec(&listed["result"]).unwrap().len();
     let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    insta::assert_snapshot!(
+        "foxhound_binary_crawl_tools_list",
+        serde_json::to_string_pretty(&json!({
+            "profile": "crawl",
+            "count": tools.len(),
+            "wire_bytes": crawl_tools_wire_bytes,
+            "tools": tool_names,
+        }))
+        .unwrap()
+    );
     for expected in [
         "crawl_start",
         "run_outcomes",
@@ -399,6 +421,38 @@ fn foxhound_mcp_stdio_runs_crawl_records_outcomes_export_and_dataset_query() {
         "expected at least 1 committed Record: {records}"
     );
 
+    // Snapshot redacted `crawl_start`, `run_records`, and `run_outcomes` results
+    // from the real `goodfetch-foxhound` binary (#1516 AC1).
+    let pg_port = url::Url::parse(&start_url)
+        .ok()
+        .and_then(|u| u.port())
+        .map(|p| format!(":{p}"))
+        .unwrap_or_default();
+    let redacted_crawl_start =
+        redact_binary_payload(&started["result"]["structuredContent"], &run_id, &pg_port);
+    let redacted_outcomes =
+        redact_binary_payload(&outcomes["result"]["structuredContent"], &run_id, &pg_port);
+    let redacted_records =
+        redact_binary_payload(&records["result"]["structuredContent"], &run_id, &pg_port);
+    insta::assert_snapshot!(
+        "foxhound_binary_workload_results",
+        serde_json::to_string_pretty(&json!({
+            "crawl_start": {
+                "redacted_bytes": serde_json::to_vec(&redacted_crawl_start).unwrap().len(),
+                "payload": redacted_crawl_start,
+            },
+            "run_outcomes": {
+                "redacted_bytes": serde_json::to_vec(&redacted_outcomes).unwrap().len(),
+                "payload": redacted_outcomes,
+            },
+            "run_records": {
+                "redacted_bytes": serde_json::to_vec(&redacted_records).unwrap().len(),
+                "payload": redacted_records,
+            },
+        }))
+        .unwrap()
+    );
+
     // Export the Dataset and read its bytes through the returned resource_link.
     send_jsonrpc(
         &mut stdin,
@@ -502,6 +556,16 @@ fn foxhound_mcp_stdio_runs_crawl_records_outcomes_export_and_dataset_query() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
+    insta::assert_snapshot!(
+        "foxhound_binary_data_code_mode_tools_list",
+        serde_json::to_string_pretty(&json!({
+            "profile": "data+code_mode",
+            "count": data_tools.len(),
+            "wire_bytes": serde_json::to_vec(&data_list["result"]).unwrap().len(),
+            "tools": data_tools,
+        }))
+        .unwrap()
+    );
     assert!(data_tools.contains(&"dataset_query"));
     assert!(data_tools.contains(&"code_mode_run"));
     assert!(!data_tools.contains(&"crawl_start"));
@@ -658,5 +722,254 @@ fn foxhound_mcp_http_serves_crawl_and_data_profiles() {
 
         let _ = process.child().kill();
         let _ = process.child().wait();
+    }
+}
+
+fn redact_binary_payload(value: &Value, run_id: &str, pg_port: &str) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (key, val) in map {
+                let next = match key.as_str() {
+                    "run_id" if val.as_str() == Some(run_id) => {
+                        Value::String("<run_id>".to_owned())
+                    }
+                    "committed_at" | "ended_at" | "started_at" | "fetched_at" => {
+                        Value::String("<timestamp>".to_owned())
+                    }
+                    "request_id" => Value::String("<request_id>".to_owned()),
+                    "id" if val.is_string() => Value::String("<id>".to_owned()),
+                    "elapsed_ms" | "duration_ms" | "latency_ms" | "ttfb_ms" => {
+                        Value::String("<duration>".to_owned())
+                    }
+                    _ => redact_binary_payload(val, run_id, pg_port),
+                };
+                out.insert(key.clone(), next);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| redact_binary_payload(item, run_id, pg_port))
+                .collect(),
+        ),
+        Value::String(text) => {
+            let mut replaced = text.replace(run_id, "<run_id>");
+            if !pg_port.is_empty() {
+                replaced = replaced.replace(pg_port, ":<port>");
+            }
+            Value::String(replaced)
+        }
+        other => other.clone(),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum FoxhoundRmcpTransport {
+    Stdio,
+    Http,
+}
+
+#[derive(Clone, Debug)]
+struct FoxhoundPinnedClient {
+    version: ProtocolVersion,
+}
+
+impl ClientHandler for FoxhoundPinnedClient {
+    fn get_info(&self) -> ClientConfig {
+        let mut info = ClientConfig::default();
+        info.protocol_version = self.version.clone();
+        info
+    }
+}
+
+/// Rust `rmcp` client matrix cells against `goodfetch-foxhound mcp` over stdio
+/// and Streamable HTTP on `2025-11-25` and `2026-07-28` (ADR 0070; ticket #1516).
+///
+/// Covers: story:11-1134, mcp-profile:crawl
+#[rstest]
+#[case::stdio_2025_11_25(FoxhoundRmcpTransport::Stdio, "2025-11-25")]
+#[case::http_2025_11_25(FoxhoundRmcpTransport::Http, "2025-11-25")]
+#[case::stdio_2026_07_28(FoxhoundRmcpTransport::Stdio, "2026-07-28")]
+#[case::http_2026_07_28(FoxhoundRmcpTransport::Http, "2026-07-28")]
+fn foxhound_rmcp_client_matrix_cell(
+    #[case] transport: FoxhoundRmcpTransport,
+    #[case] revision: &str,
+) {
+    let env = TestEnv::new();
+    let pg = ProvingGround::start(&env, SEED).unwrap();
+    write_config(&env, Some(&pg));
+
+    let version = match revision {
+        "2025-11-25" => ProtocolVersion::V_2025_11_25,
+        "2026-07-28" => ProtocolVersion::V_2026_07_28,
+        other => panic!("unexpected revision: {other}"),
+    };
+    let lifecycle = if version == ProtocolVersion::V_2026_07_28 {
+        ClientLifecycleMode::Discover {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        }
+    } else {
+        ClientLifecycleMode::Initialize
+    };
+
+    let rt = goodfetch_runtime::multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    match transport {
+        FoxhoundRmcpTransport::Stdio => rt.block_on(async {
+            let mut cmd = tokio::process::Command::new(FOXHOUND);
+            cmd.env_clear()
+                .envs(env.env_os())
+                .args(["mcp", "--attached"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let mut child = cmd.spawn().expect("spawn goodfetch-foxhound mcp");
+            let child_stdin = child.stdin.take().unwrap();
+            let child_stdout = child.stdout.take().unwrap();
+
+            let (client_side, mut proxy_side) = tokio::io::duplex(64 * 1024);
+            let bad_line: Arc<goodfetch_engine::sync::AsyncMutex<Option<String>>> =
+                Arc::new(goodfetch_engine::sync::AsyncMutex::new(None));
+            let bad_clone = Arc::clone(&bad_line);
+            let tasks = TaskTracker::new();
+            tasks.spawn(async move {
+                let mut lines = AsyncBufReader::new(child_stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let parsed: Result<Value, _> = serde_json::from_str(&line);
+                    if parsed
+                        .as_ref()
+                        .ok()
+                        .and_then(|v| v.get("jsonrpc"))
+                        .and_then(Value::as_str)
+                        != Some("2.0")
+                    {
+                        *bad_clone.lock().await = Some(line);
+                        break;
+                    }
+                    if proxy_side.write_all(line.as_bytes()).await.is_err()
+                        || proxy_side.write_all(b"\n").await.is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            tasks.close();
+
+            let client = FoxhoundPinnedClient {
+                version: version.clone(),
+            }
+            .serve_with_lifecycle((client_side, child_stdin), lifecycle)
+            .await
+            .expect("rmcp stdio connect to goodfetch-foxhound");
+
+            let info = client.peer_info().expect("server info");
+            assert_eq!(info.protocol_version, version);
+            assert_eq!(
+                info.server_info.as_ref().expect("server_info").name,
+                "goodfetch-foxhound"
+            );
+
+            let listed = client.list_tools(None).await.expect("list_tools");
+            assert!(listed.tools.iter().any(|t| t.name == "crawl_start"));
+            assert!(listed.tools.iter().any(|t| t.name == "run_records"));
+
+            let docs = client
+                .read_resource(ReadResourceRequestParams::new("goodfetch://docs/llms.txt"))
+                .await
+                .expect("read docs resource");
+            let docs_text = docs
+                .contents
+                .iter()
+                .find_map(|c| match c {
+                    ResourceContents::TextResourceContents { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .expect("text docs resource");
+            assert!(docs_text.contains("Goodfetch Foxhound"), "{docs_text}");
+
+            let _ = client.cancel().await;
+            let _ = child.kill().await;
+            tasks.wait().await;
+            assert!(
+                bad_line.lock().await.is_none(),
+                "non-JSON-RPC stdout emitted under trace logging"
+            );
+        }),
+        FoxhoundRmcpTransport::Http => {
+            let mut cmd = Command::new(FOXHOUND);
+            cmd.env_clear()
+                .envs(env.env_os())
+                .args(["mcp", "--attached", "--http", "127.0.0.1:0"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let process = env.spawn(&mut cmd).unwrap();
+            let mut reader = BufReader::new(process.child().stdout.take().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let startup: Value = serde_json::from_str(line.trim()).unwrap();
+            let url = startup["address"].as_str().unwrap().to_owned();
+            let token = startup["token"].as_str().unwrap().to_owned();
+
+            rt.block_on(async {
+                let tls = SharedTrust::new(
+                    Trust::default(),
+                    CertificateExceptions::default(),
+                    Clock::system(),
+                )
+                .client_config(None);
+                let http = reqwest::Client::builder()
+                    .tls_backend_preconfigured(tls)
+                    .timeout(Duration::from_secs(30))
+                    .build()
+                    .unwrap();
+                let transport = StreamableHttpClientTransport::with_client(
+                    http,
+                    StreamableHttpClientTransportConfig::with_uri(url).auth_header(token),
+                );
+                let client = FoxhoundPinnedClient {
+                    version: version.clone(),
+                }
+                .serve_with_lifecycle(transport, lifecycle)
+                .await
+                .expect("rmcp HTTP connect to goodfetch-foxhound");
+
+                let info = client.peer_info().expect("server info");
+                assert_eq!(info.protocol_version, version);
+                assert_eq!(
+                    info.server_info.as_ref().expect("server_info").name,
+                    "goodfetch-foxhound"
+                );
+
+                let listed = client.list_tools(None).await.expect("list_tools");
+                assert!(listed.tools.iter().any(|t| t.name == "crawl_start"));
+                assert!(listed.tools.iter().any(|t| t.name == "run_records"));
+
+                let docs = client
+                    .read_resource(ReadResourceRequestParams::new("goodfetch://docs/llms.txt"))
+                    .await
+                    .expect("read docs resource");
+                let docs_text = docs
+                    .contents
+                    .iter()
+                    .find_map(|c| match c {
+                        ResourceContents::TextResourceContents { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .expect("text docs resource");
+                assert!(docs_text.contains("Goodfetch Foxhound"), "{docs_text}");
+
+                let _ = client.cancel().await;
+            });
+
+            let _ = process.child().kill();
+            let _ = process.child().wait();
+        }
     }
 }

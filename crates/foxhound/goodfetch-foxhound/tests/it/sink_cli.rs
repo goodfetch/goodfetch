@@ -560,12 +560,29 @@ fn sink_cli_list_probe_and_deliver_forms_against_files_and_webhook_sinks() {
     );
 
     let webhook_count_before_replay = webhook.received_count();
+    let replay_url = s3.url("bucket", "replay");
+    let cfg_replay = crate::fetch_tiers::settings(
+        &proving_ground,
+        &json!({
+            "sinks": {
+                "replay_files": {
+                    "type": "s3",
+                    "datasets": ["pages"],
+                    "destination": "env:GF_TEST_S3_REPLAY",
+                },
+            },
+        }),
+    );
+    let replay_cfg_path = env.folder().join("replay-settings.json");
+    std::fs::write(
+        &replay_cfg_path,
+        serde_json::to_string_pretty(&cfg_replay).unwrap(),
+    )
+    .unwrap();
 
-    // 4c. `sink deliver replay --run <id> --sink files_out` (already delivered: changes nothing).
+    // 4c. `sink deliver replay --run <id> --sink replay_files` delivers undelivered committed Records.
     let replay = cli(&env, FOXHOUND)
-        .env("GF_TEST_S3_PRIMARY", &files_url)
-        .env("GF_TEST_WH_URL", &webhook_url)
-        .env("GF_TEST_WH_SECRET", SIGNING_SECRET)
+        .env("GF_TEST_S3_REPLAY", &replay_url)
         .args([
             "sink",
             "deliver",
@@ -573,9 +590,9 @@ fn sink_cli_list_probe_and_deliver_forms_against_files_and_webhook_sinks() {
             "--run",
             "sink-cli-run",
             "--sink",
-            "files_out",
+            "replay_files",
             "--settings",
-            cfg_path.to_str().unwrap(),
+            replay_cfg_path.to_str().unwrap(),
             "--json",
             "--attached",
         ])
@@ -583,11 +600,24 @@ fn sink_cli_list_probe_and_deliver_forms_against_files_and_webhook_sinks() {
         .unwrap();
     assert_eq!(replay.exit, Some(0), "{replay}");
     let replay_json: Value = serde_json::from_str(&replay.stdout).unwrap();
-    assert_eq!(replay_json["sink"], json!("files_out"));
+    assert_eq!(replay_json["sink"], json!("replay_files"));
+    assert!(
+        replay_json["delivered"].as_u64().unwrap() >= 2,
+        "replay must deliver undelivered committed Records: {replay_json}"
+    );
+    assert!(
+        !s3.keys_under("replay/").is_empty(),
+        "replay_files should have received replayed objects"
+    );
+    assert_eq!(
+        s3.keys_under("primary/"),
+        primary_keys_before_deliver,
+        "replay on replay_files must not touch files_out"
+    );
     assert_eq!(
         webhook.received_count(),
         webhook_count_before_replay,
-        "replay on files_out must not touch hook_out"
+        "replay on replay_files must not touch hook_out"
     );
 
     let primary_keys_before_backfill = s3.keys_under("primary/");
@@ -930,7 +960,30 @@ fn run_erase_is_absent_from_all_generated_surfaces() {
         );
     }
 
-    // 3. Agent skills.
+    // 3. Rust SDK library source (`crates/foxhound/goodfetch-foxhound/src/`,
+    // excluding `executable.rs` / `executable/` where the hand-written CLI
+    // `run erase` command lives).
+    let rust_sdk_src = repo_root.join("crates/foxhound/goodfetch-foxhound/src");
+    let executable_dir = rust_sdk_src.join("executable");
+    let executable_mod = rust_sdk_src.join("executable.rs");
+    for file in collect_files(&rust_sdk_src) {
+        if file == executable_mod || file.starts_with(&executable_dir) {
+            continue;
+        }
+        if file.extension().is_none_or(|ext| ext != "rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            !text.contains("run.erase")
+                && !text.contains("run_erase")
+                && !text.contains("RUN_ERASE"),
+            "run.erase leaked into Rust SDK file {}",
+            file.display()
+        );
+    }
+
+    // 4. Agent skills.
     for file in collect_files(&repo_root.join("skills")) {
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(

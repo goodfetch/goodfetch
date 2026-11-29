@@ -7,7 +7,7 @@ against a local Foxhound Daemon with `http_listener.enabled = true`, supplying \
 `url`, `token` (secret), `run_id` and `datasets` (including `catalog`). \
 Manifest validation and the CDK standard suite (`spec`, `check`, `discover`, \
 `read`) MUST pass; syncing `catalog` MUST page through `next` over \
-`GET /v1/runs/<run>/datasets/<dataset>/records?from=<n>&to=<m>`, flatten each \
+`GET /v1/runs/<run>/datasets/<dataset>/records?from=<n>`, flatten each \
 `DatasetRecord`, match the oracle's Records exactly, and emit stream state \
 advancing by `number`; a subsequent incremental read from saved state MUST \
 request `from = state + 1` and return only Records numbered strictly above the \
@@ -30,7 +30,7 @@ text = "Validate the `source-goodfetch-foxhound` Connector Builder manifest and 
 text = "Start a Foxhound Daemon with `http_listener.enabled = true`, crawl pages into the `catalog` Dataset, and read the oracle's committed Records through the Foxhound SDK"
 
 [[steps]]
-text = "Run `check`, `discover`, and a full incremental `read` of `catalog` through `source-goodfetch-foxhound` with a small page size so `next` pagination advances across multiple pages"
+text = "Run `check`, `discover`, and a full incremental `read` of `catalog` through `source-goodfetch-foxhound` so `next` pagination advances across multiple server pages"
 
 [[steps]]
 text = "Run an incremental `read` from a mid-stream saved state and from the final saved state, verifying `from = state + 1` and that only Records numbered above the cursor are emitted"

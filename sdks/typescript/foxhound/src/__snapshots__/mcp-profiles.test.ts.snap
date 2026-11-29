@@ -6,24 +6,50 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > crawl_start, run
     "bytes": 20,
     "run_id": "catalog",
   },
-  "run_records": {
-    "bytes": 182,
+  "run_outcomes": {
+    "bytes": 254,
     "payload": {
+      "ended": true,
+      "next": 1,
+      "outcomes": [
+        {
+          "attempts": 1,
+          "ended_at": "2026-01-01T00:00:01Z",
+          "errors": [],
+          "kind": "succeeded",
+          "position": 1,
+          "records": {
+            "products": 1,
+          },
+          "request": {
+            "depth": 0,
+            "id": "1",
+            "label": "listing",
+            "method": "GET",
+            "url": "https://shop.test/catalog/1",
+          },
+        },
+      ],
+    },
+  },
+  "run_records": {
+    "bytes": 181,
+    "payload": {
+      "count": 1,
       "records": [
         {
-          "committed_at": "2026-01-01T00:00:01Z",
+          "committedAt": 2026-01-01T00:00:01.000Z,
           "number": 1,
           "provenance": {
-            "request_id": "1",
+            "requestId": "1",
           },
-          "request_id": "1",
+          "requestId": "1",
           "url": "https://shop.test/catalog/1",
           "value": {
             "id": "p-1",
           },
         },
       ],
-      "through": 1,
     },
   },
 }
@@ -54,7 +80,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "session_new_page",
       "session_pages",
     ],
-    "wireBytes": 55635,
+    "wireBytes": 56049,
   },
   "browser": {
     "count": 19,
@@ -79,7 +105,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "session_new_page",
       "session_pages",
     ],
-    "wireBytes": 55635,
+    "wireBytes": 56049,
   },
   "code": {
     "count": 0,
@@ -117,7 +143,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "session_new_page",
       "session_pages",
     ],
-    "wireBytes": 123178,
+    "wireBytes": 124932,
   },
   "data": {
     "count": 10,
@@ -136,7 +162,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
     "wireBytes": 41105,
   },
   "full": {
-    "count": 80,
+    "count": 86,
     "tools": [
       "audit_export",
       "audit_verify",
@@ -155,6 +181,12 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "dataset_query",
       "dataset_search",
       "engine_info",
+      "group_init",
+      "group_join",
+      "group_lead",
+      "group_leave",
+      "group_revoke",
+      "group_token",
       "key_value_store_delete",
       "key_value_store_get",
       "key_value_store_get_bytes",
@@ -219,7 +251,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "usage_list",
       "usage_set",
     ],
-    "wireBytes": 254884,
+    "wireBytes": 266392,
   },
   "run": {
     "count": 22,
@@ -247,7 +279,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "usage_list",
       "usage_set",
     ],
-    "wireBytes": 73606,
+    "wireBytes": 75140,
   },
 }
 `;

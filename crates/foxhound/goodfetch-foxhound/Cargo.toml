@@ -142,7 +142,10 @@ serde_json.workspace = true
 # (tests/it/journeys/).
 toml.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["rt", "io-util", "macros", "time"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "io-util", "macros", "process", "time"] }
+# Rust `rmcp` MCP client matrix tests against `goodfetch-foxhound mcp` (ADR 0070; ticket #1516).
+rmcp = { workspace = true, features = ["client", "transport-async-rw", "transport-child-process", "transport-streamable-http-client", "transport-streamable-http-client-reqwest"] }
+tokio-util = { workspace = true, features = ["rt"] }
 # The tier race on a scripted browser (tests/it/tier_race/scripted.rs): the
 # `BrowserPages` seam its fetch tiers are handed.
 goodfetch-page.workspace = true

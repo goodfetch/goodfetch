@@ -158,11 +158,21 @@ def _format_error(error: GoodfetchError, fallback_operation: str) -> str:
     return json.dumps({"ok": False, "error": payload})
 
 
-_MAX_RECORDS_PER_CALL = 200
+# Maximum committed Records collected per `run_records` tool call, matching
+# `goodfetch-mcp` (`MAX_RECORDS_PER_CALL`).
+_MAX_RECORDS_PER_CALL = 10_000
 
 
 def _clean_params(kwargs: Mapping[str, Any]) -> dict[str, JsonValue]:
     return {key: value for key, value in kwargs.items() if value is not None}
+
+
+def _optional_int(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _optional_bool(value: object) -> bool | None:
+    return value if isinstance(value, bool) else None
 
 
 @runtime_checkable
@@ -171,8 +181,30 @@ class _SyncRunOpener(Protocol):
 
 
 @runtime_checkable
+class _SyncCaller(Protocol):
+    def call(
+        self,
+        operation: str,
+        params: Mapping[str, JsonValue] | None = None,
+        *,
+        form: Form | str | None = None,
+    ) -> JsonValue: ...
+
+
+@runtime_checkable
 class _AsyncRunOpener(Protocol):
     async def open_crawl_run(self, run_id: str) -> AsyncCrawlRunView: ...
+
+
+@runtime_checkable
+class _AsyncCaller(Protocol):
+    async def call(
+        self,
+        operation: str,
+        params: Mapping[str, JsonValue] | None = None,
+        *,
+        form: Form | str | None = None,
+    ) -> JsonValue: ...
 
 
 def _call_records_sync(
@@ -180,16 +212,38 @@ def _call_records_sync(
 ) -> dict[str, Any]:
     run_id = str(params.get("run_id", ""))
     dataset_name = str(params.get("dataset", ""))
-    after_raw = params.get("after")
-    after = after_raw if isinstance(after_raw, int) else None
+    after = _optional_int(params.get("after"))
+    through = _optional_int(params.get("through"))
+    wall = _optional_bool(params.get("wall"))
+
+    if through is None and isinstance(connection, _SyncCaller):
+        page = connection.call(
+            "dataset.page",
+            {"run_id": run_id, "dataset": dataset_name, "columns": [], "limit": 1},
+            form="tool",
+        )
+        if isinstance(page, dict):
+            through = _optional_int(cast("dict[str, object]", page).get("through"))
+
+    if through is not None and (
+        through == 0 or (after is not None and after >= through)
+    ):
+        return {"count": 0, "records": []}
+
     records: list[Any] = []
     truncated = False
     with connection.open_crawl_run(run_id) as view:
-        for record in view.records(Dataset[Any](dataset_name), after=after):
+        for record in view.records(
+            Dataset[Any](dataset_name), after=after, through=through, wall=wall
+        ):
+            if through is not None and record.number > through:
+                break
             if len(records) >= _MAX_RECORDS_PER_CALL:
                 truncated = True
                 break
             records.append(record.model_dump(mode="json"))
+            if through is not None and record.number >= through:
+                break
     out: dict[str, Any] = {"count": len(records), "records": records}
     if truncated:
         out["truncated"] = True
@@ -201,16 +255,38 @@ async def _call_records_async(
 ) -> dict[str, Any]:
     run_id = str(params.get("run_id", ""))
     dataset_name = str(params.get("dataset", ""))
-    after_raw = params.get("after")
-    after = after_raw if isinstance(after_raw, int) else None
+    after = _optional_int(params.get("after"))
+    through = _optional_int(params.get("through"))
+    wall = _optional_bool(params.get("wall"))
+
+    if through is None and isinstance(connection, _AsyncCaller):
+        page = await connection.call(
+            "dataset.page",
+            {"run_id": run_id, "dataset": dataset_name, "columns": [], "limit": 1},
+            form="tool",
+        )
+        if isinstance(page, dict):
+            through = _optional_int(cast("dict[str, object]", page).get("through"))
+
+    if through is not None and (
+        through == 0 or (after is not None and after >= through)
+    ):
+        return {"count": 0, "records": []}
+
     records: list[Any] = []
     truncated = False
     async with await connection.open_crawl_run(run_id) as view:
-        async for record in view.records(Dataset[Any](dataset_name), after=after):
+        async for record in view.records(
+            Dataset[Any](dataset_name), after=after, through=through, wall=wall
+        ):
+            if through is not None and record.number > through:
+                break
             if len(records) >= _MAX_RECORDS_PER_CALL:
                 truncated = True
                 break
             records.append(record.model_dump(mode="json"))
+            if through is not None and record.number >= through:
+                break
     out: dict[str, Any] = {"count": len(records), "records": records}
     if truncated:
         out["truncated"] = True

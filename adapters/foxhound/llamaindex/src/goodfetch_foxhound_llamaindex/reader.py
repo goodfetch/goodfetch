@@ -1,22 +1,21 @@
 """`FoxhoundReader` for `goodfetch-foxhound-llamaindex` (ADRs 0070, 0095).
 
 Lazily reads committed Records from a Foxhound crawl's Dataset through
-`open_crawl_run` without taking a writer lock, with the same arguments as
-`FoxhoundDatasetLoader`. Uses `llama_index.core.schema.Document` when
-`llama-index-core` is installed, and falls back to the structurally compatible
-`FoxhoundDocument` dataclass when running without optional LlamaIndex extras.
+`open_crawl_run` without taking a writer lock, subclassing LlamaIndex's
+`BaseReader` and returning real `llama_index.core.schema.Document` instances.
 """
 
 from __future__ import annotations
 
-import importlib
 import inspect
 import json
-from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
+import anyio.to_thread
 from goodfetch_foxhound.crawl import Dataset
+from llama_index.core.readers.base import BaseReader
+from llama_index.core.schema import Document
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -24,6 +23,7 @@ if TYPE_CHECKING:
         Awaitable,
         Callable,
         Generator,
+        Iterable,
         Mapping,
         Sequence,
     )
@@ -32,29 +32,7 @@ if TYPE_CHECKING:
     from goodfetch_foxhound.crawl_run_view import AsyncCrawlRunView, CrawlRunView
     from pydantic import JsonValue
 
-__all__ = ["FoxhoundDocument", "FoxhoundReader", "FoxhoundReaderClient"]
-
-
-def _empty_metadata() -> dict[str, Any]:
-    return {}
-
-
-@dataclass
-class FoxhoundDocument:
-    """LlamaIndex-compatible Document carrying `text`, `metadata`, and `doc_id`."""
-
-    text: str
-    metadata: dict[str, Any] = field(default_factory=_empty_metadata)
-    doc_id: str = ""
-
-    @property
-    def id_(self) -> str:
-        """Alias matching `llama_index.core.schema.Document.id_`."""
-        return self.doc_id
-
-    def get_content(self) -> str:
-        """Returns the document text, matching LlamaIndex's `Document.get_content()`."""
-        return self.text
+__all__ = ["FoxhoundReader", "FoxhoundReaderClient"]
 
 
 @runtime_checkable
@@ -107,35 +85,14 @@ def _format_committed_at(value: object) -> str:
     return str(value)
 
 
-def _build_document(
-    text: str, metadata: dict[str, Any], doc_id: str
-) -> FoxhoundDocument:
-    try:
-        schema_mod = importlib.import_module("llama_index.core.schema")
-    except ImportError:
-        return FoxhoundDocument(text=text, metadata=metadata, doc_id=doc_id)
-    llama_doc_cls: Any = schema_mod.Document
-    return cast(
-        "FoxhoundDocument",
-        llama_doc_cls(text=text, metadata=metadata, id_=doc_id),
-    )
-
-
 def _record_to_document(
     run_id: str,
     dataset_name: str,
     record: DatasetRecord[Any],
     content_field: str | None,
     metadata_fields: Sequence[str] | None,
-) -> FoxhoundDocument:
-    metadata: dict[str, Any] = {
-        "run_id": run_id,
-        "dataset": dataset_name,
-        "number": record.number,
-        "url": record.url,
-        "request_id": record.request_id,
-        "committed_at": _format_committed_at(record.committed_at),
-    }
+) -> Document:
+    metadata: dict[str, Any] = {}
     value: object = record.value
     content = _extract_content(value, content_field)
     if metadata_fields and isinstance(value, dict):
@@ -143,11 +100,21 @@ def _record_to_document(
         for key in metadata_fields:
             if key in mapping:
                 metadata[key] = mapping[key]
+    metadata.update(
+        {
+            "run_id": run_id,
+            "dataset": dataset_name,
+            "number": record.number,
+            "url": record.url,
+            "request_id": record.request_id,
+            "committed_at": _format_committed_at(record.committed_at),
+        }
+    )
     doc_id = f"{run_id}:{dataset_name}:{record.number}"
-    return _build_document(
+    return Document(
         text=content,
         metadata=metadata,
-        doc_id=doc_id,
+        id_=doc_id,
     )
 
 
@@ -162,7 +129,7 @@ def _read_through_sync(
     )
     if isinstance(page, dict):
         through = page.get("through")
-        if isinstance(through, int):
+        if isinstance(through, int) and not isinstance(through, bool):
             return through
     return None
 
@@ -178,13 +145,13 @@ async def _read_through_async(
     )
     if isinstance(page, dict):
         through = page.get("through")
-        if isinstance(through, int):
+        if isinstance(through, int) and not isinstance(through, bool):
             return through
     return None
 
 
-class FoxhoundReader:
-    """LlamaIndex-compatible lazy reader for a Foxhound crawl's Dataset.
+class FoxhoundReader(BaseReader):
+    """LlamaIndex `BaseReader` for lazily reading a Foxhound crawl's Dataset.
 
     Takes the same arguments as `FoxhoundDatasetLoader`: `run_id`, `dataset`,
     `content_field`, `metadata_fields`, `after`, and `follow`. Reads through
@@ -203,6 +170,7 @@ class FoxhoundReader:
         follow: bool = False,
     ) -> None:
         """Initializes the reader for one Dataset of `run_id`."""
+        super().__init__()
         self._foxhound = foxhound
         self.run_id = run_id
         self.dataset = dataset
@@ -211,11 +179,11 @@ class FoxhoundReader:
         self.after = after
         self.follow = follow
 
-    def lazy_load_data(self) -> Generator[FoxhoundDocument, None, None]:
-        """Lazily yields one Document per committed Record."""
-        if hasattr(self._foxhound, "call") and inspect.iscoroutinefunction(
-            self._foxhound.call
-        ):
+    def lazy_load_data(
+        self, *_args: object, **_load_kwargs: object
+    ) -> Generator[Document, None, None]:
+        """Lazily yields one LlamaIndex `Document` per committed Record."""
+        if inspect.iscoroutinefunction(self._foxhound.open_crawl_run):
             msg = (
                 "FoxhoundReader.lazy_load_data requires a synchronous `Foxhound` "
                 "client; use `alazy_load_data` with `AsyncFoxhound`"
@@ -233,7 +201,9 @@ class FoxhoundReader:
             return
 
         with client.open_crawl_run(self.run_id) as view:
-            stream = view.records(Dataset[Any](self.dataset), after=self.after)
+            stream = view.records(
+                Dataset[Any](self.dataset), after=self.after, through=through
+            )
             try:
                 for record in stream:
                     if through is not None and record.number > through:
@@ -252,18 +222,23 @@ class FoxhoundReader:
                 if callable(close_fn):
                     close_fn()
 
-    def load_data(self) -> list[FoxhoundDocument]:
-        """Loads all matching Records into a list of Documents."""
+    def load_data(self, *_args: object, **_load_kwargs: object) -> list[Document]:
+        """Loads all matching Records into a list of LlamaIndex `Document`s."""
         return list(self.lazy_load_data())
 
-    async def alazy_load_data(self) -> AsyncIterator[FoxhoundDocument]:
-        """Asynchronously and lazily yields one Document per committed Record."""
-        if not (
-            hasattr(self._foxhound, "call")
-            and inspect.iscoroutinefunction(self._foxhound.call)
-        ):
-            for doc in self.lazy_load_data():
-                yield doc
+    async def aiter_data(self) -> AsyncIterator[Document]:
+        """Asynchronously and lazily yields one LlamaIndex `Document` per Record."""
+        if not inspect.iscoroutinefunction(self._foxhound.open_crawl_run):
+            gen = self.lazy_load_data()
+            sentinel = object()
+            try:
+                while True:
+                    item = await anyio.to_thread.run_sync(next, gen, sentinel)
+                    if item is sentinel:
+                        break
+                    yield cast("Document", item)
+            finally:
+                await anyio.to_thread.run_sync(gen.close)
             return
 
         client = cast("_AsyncReaderClient", self._foxhound)
@@ -278,7 +253,9 @@ class FoxhoundReader:
             return
 
         async with await client.open_crawl_run(self.run_id) as view:
-            stream = view.records(Dataset[Any](self.dataset), after=self.after)
+            stream = view.records(
+                Dataset[Any](self.dataset), after=self.after, through=through
+            )
             try:
                 async for record in stream:
                     if through is not None and record.number > through:
@@ -295,8 +272,16 @@ class FoxhoundReader:
             finally:
                 aclose_fn = getattr(stream, "aclose", None)
                 if callable(aclose_fn):
-                    await cast("Callable[[], Awaitable[object]]", aclose_fn)()
+                    await cast("Callable[[], Awaitable[None]]", aclose_fn)()
 
-    async def aload_data(self) -> list[FoxhoundDocument]:
+    async def alazy_load_data(
+        self, *_args: object, **_load_kwargs: object
+    ) -> Iterable[Document]:
+        """Implements `BaseReader.alazy_load_data` without blocking the event loop."""
+        return await self.aload_data()
+
+    async def aload_data(
+        self, *_args: object, **_load_kwargs: object
+    ) -> list[Document]:
         """Asynchronously loads all matching Records into a list of Documents."""
-        return [doc async for doc in self.alazy_load_data()]
+        return [doc async for doc in self.aiter_data()]

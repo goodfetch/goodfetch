@@ -72,8 +72,16 @@ describe("MCP TypeScript client matrix (#416)", () => {
   }
 
   // Covers: story:11-1134, mcp-profile:crawl
-  for (const transport of ["stdio", "http"] as const) {
-    test(`goodfetch-foxhound / typescript-v2 / ${transport} / 2025-11-25`, async ({
+  const foxhoundCells: readonly MatrixCell[] = [
+    { client: "typescript-v1", transport: "stdio", revision: "2025-11-25" },
+    { client: "typescript-v1", transport: "http", revision: "2025-11-25" },
+    { client: "typescript-v2", transport: "stdio", revision: "2025-11-25" },
+    { client: "typescript-v2", transport: "http", revision: "2025-11-25" },
+    { client: "typescript-v2", transport: "stdio", revision: "2026-07-28" },
+    { client: "typescript-v2", transport: "http", revision: "2026-07-28" },
+  ];
+  for (const cell of foxhoundCells) {
+    test(`goodfetch-foxhound / ${cell.client} / ${cell.transport} / ${cell.revision}`, async ({
       provingGround,
       testEnv,
     }) => {
@@ -81,21 +89,18 @@ describe("MCP TypeScript client matrix (#416)", () => {
       const resolve = Object.fromEntries(
         Object.entries(provingGround.resolve).map(([host, addr]) => [host, [addr]]),
       );
-      const result = await runTsMatrixCell(
-        { client: "typescript-v2", transport, revision: "2025-11-25" },
-        {
-          binary: toolPath(testEnv.tools, "foxhound"),
-          provingGround: {
-            url,
-            resolve,
-            privateRanges: Object.keys(provingGround.resolve),
-            countObservations: async () =>
-              (await provingGroundObservations(provingGround)).requests.length,
-          },
+      const result = await runTsMatrixCell(cell, {
+        binary: toolPath(testEnv.tools, "foxhound"),
+        provingGround: {
+          url,
+          resolve,
+          privateRanges: Object.keys(provingGround.resolve),
+          countObservations: async () =>
+            (await provingGroundObservations(provingGround)).requests.length,
         },
-      );
+      });
 
-      expect(result.negotiatedVersion).toBe("2025-11-25");
+      expect(result.negotiatedVersion).toBe(cell.revision);
       expect(result.toolCount).toBeGreaterThan(0);
       expect(result.cancelledCleanly).toBe(true);
       expect(result.docsPreview).toContain("Goodfetch Foxhound");

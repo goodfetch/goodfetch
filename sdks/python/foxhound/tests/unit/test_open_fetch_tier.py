@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+from typing import Literal, NotRequired, get_args, get_origin, get_type_hints
+
 import pytest
 from goodfetch_foxhound.generated.models import (
     BrowserRequiredDetails,
     CrawlRequestHandleParams,
     TierProvenance,
+)
+from goodfetch_foxhound.generated.settings import (
+    ConnectionFetchSettings,
+    LabelFetchSettings,
+    RunFetchSettings,
 )
 
 
@@ -51,3 +58,32 @@ def test_unknown_reported_fetch_tier_reads_as_string() -> None:
         }
     )
     assert details.tier == "future_tier"
+
+
+@pytest.mark.covers("story:11-1085")
+def test_fetch_tier_setting_remains_closed_literal() -> None:
+    """`fetch.tier` settings remain a closed Literal of 6 known values (#3968 AC2)."""
+    expected_tiers = (
+        "auto",
+        "http",
+        "discovered_api",
+        "browser_fetch",
+        "light_browser",
+        "browser",
+    )
+    for settings_cls in (
+        ConnectionFetchSettings,
+        RunFetchSettings,
+        LabelFetchSettings,
+    ):
+        hints = get_type_hints(settings_cls)
+        tier_hint = hints["tier"]
+        if get_origin(tier_hint) is NotRequired:
+            (tier_hint,) = get_args(tier_hint)
+        assert get_origin(tier_hint) is Literal, (
+            f"{settings_cls.__name__}.tier={tier_hint!r}"
+        )
+        args: tuple[object, ...] = get_args(tier_hint)
+        assert tier_hint is not str
+        assert str not in args
+        assert args == expected_tiers

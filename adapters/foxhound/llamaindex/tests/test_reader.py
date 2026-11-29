@@ -1,203 +1,188 @@
-"""Tests for `FoxhoundReader` in `goodfetch-foxhound-llamaindex`.
+"""Unit tests for `FoxhoundReader` in `goodfetch-foxhound-llamaindex`.
 
-Covers story:11-1138 and Journey J-081 (ADRs 0070 and 0095; spec #611, issue 1523).
+Proves (ADRs 0069, 0070 and 0095; spec #611, issue 1523):
+- `FoxhoundReader` subclasses real `llama_index.core.readers.base.BaseReader`
+  and yields real `llama_index.core.schema.Document` instances;
+- 2-record laziness over the Scripted engine (`$/cancel` sent immediately after
+  2 Documents, with zero hand-written SDK fakes);
+- authoritative provenance metadata cannot be clobbered by `metadata_fields`;
+- `aiter_data` / `alazy_load_data` offload sync clients via
+  `anyio.to_thread.run_sync` and detect async clients via `open_crawl_run`.
 """
 
 from __future__ import annotations
 
 import contextlib
 import threading
-import time
-from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, Self, cast
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Self, cast
 
+import anyio
 import pytest
-from goodfetch_foxhound import Crawl, Foxhound, seed
+from goodfetch_foxhound.crawl import DatasetRecord
+from goodfetch_foxhound.generated.models import RecordProvenance
+from goodfetch_foxhound.testing import async_connect_over, connect_over
 from goodfetch_foxhound_llamaindex import FoxhoundReader, FoxhoundReaderClient
-from goodfetch_test_support import Product
+from goodfetch_test_support import Finished, play_script
+from llama_index.core.readers.base import BaseReader
+from llama_index.core.schema import Document
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
-
-    from goodfetch_foxhound import CrawlContext
-    from goodfetch_test_support import ProvingGround
-
-
-@pytest.fixture
-def proving_ground_seed() -> int:
-    """Seed for Journey J-081 Proving ground."""
-    return 81
+    from collections.abc import AsyncIterator, Iterator
 
 
 @pytest.mark.covers("adapter:llamaindex", "story:11-1138")
-def test_llamaindex_reader_reads_only_two_records_lazily() -> None:
-    """Consuming two Documents pulls only two Records and closes the stream."""
-    pulled = 0
-    closed = False
-    view_closed = False
+def test_sync_reader_subclasses_base_reader_and_protects_provenance() -> None:
+    """Sync `lazy_load_data` yields Documents, cancels after 2, keeps provenance."""
+    played = play_script("sdk-python/crawl/loader-lazy.json")
+    with connect_over(played.transport) as foxhound:
+        reader = FoxhoundReader(
+            foxhound,
+            run_id="lazy-run",
+            dataset="catalog",
+            content_field="body",
+            metadata_fields=["category", "url", "number"],
+            follow=False,
+        )
+        assert isinstance(reader, BaseReader)
+        with contextlib.closing(reader.lazy_load_data()) as gen:
+            docs = [next(gen), next(gen)]
 
-    def record_gen() -> Iterator[Any]:
-        nonlocal pulled, closed
-        try:
-            for index in range(1, 11):
-                pulled += 1
-                yield SimpleNamespace(
-                    number=index,
-                    url=f"https://shop.test/item/{index}",
-                    request_id=f"req-{index}",
-                    committed_at=f"2026-11-29T00:00:0{index}Z",
-                    value={"body": f"Item {index}", "category": f"cat-{index}"},
-                )
-        finally:
-            closed = True
-
-    class FakeView:
-        def __enter__(self) -> Self:
-            return self
-
-        def __exit__(self, *_exc: object) -> None:
-            nonlocal view_closed
-            view_closed = True
-
-        def records(
-            self, _dataset: object, *, after: int | None = None
-        ) -> Iterator[Any]:
-            del after
-            return record_gen()
-
-    class FakeFoxhound:
-        def open_crawl_run(self, _run_id: str) -> FakeView:
-            return FakeView()
-
-        def call(self, _op: str, _params: object = None) -> dict[str, int]:
-            return {"through": 10}
-
-    reader = FoxhoundReader(
-        cast("FoxhoundReaderClient", FakeFoxhound()),
-        run_id="lazy-llama",
-        dataset="catalog",
-        content_field="body",
-        metadata_fields=["category"],
-        follow=False,
-    )
-
-    with contextlib.closing(reader.lazy_load_data()) as gen:
-        docs = [next(gen), next(gen)]
-
+    assert played.done() == Finished()
     assert len(docs) == 2
-    assert pulled == 2
-    assert closed is True
-    assert view_closed is True
-    assert docs[0].text == "Item 1"
-    assert docs[0].get_content() == "Item 1"
+    assert all(isinstance(d, Document) for d in docs)
+    assert docs[0].text == "Item 1 body"
+    assert docs[0].get_content() == "Item 1 body"
+    assert docs[0].id_ == "lazy-run:catalog:1"
     assert docs[0].metadata == {
-        "run_id": "lazy-llama",
+        "run_id": "lazy-run",
         "dataset": "catalog",
         "number": 1,
         "url": "https://shop.test/item/1",
         "request_id": "req-1",
-        "committed_at": "2026-11-29T00:00:01Z",
+        "committed_at": "2026-11-29T00:00:01+00:00",
         "category": "cat-1",
     }
+    assert docs[1].text == "Item 2 body"
+    assert docs[1].metadata["number"] == 2
+    assert docs[1].metadata["category"] == "cat-2"
 
 
 @pytest.mark.covers("adapter:llamaindex", "story:11-1138")
-@pytest.mark.parametrize("product", [Product.FOXHOUND])
-def test_j081_llamaindex_reader_sync_live_and_follow(
-    env: dict[str, str],
-    proving_ground: ProvingGround,
-    product: Product,
-) -> None:
-    """Sync FoxhoundReader loads catalog lazily and follows a live Run."""
-    assert product is Product.FOXHOUND
-    host = "shop.test"
-    ip = proving_ground.resolve[host]
-    urls = [proving_ground.url(host, f"/{n}") for n in range(1, 5)]
-    run_id = "j081-py-llama-catalog"
+@pytest.mark.anyio
+async def test_async_reader_cancels_after_two_records_on_scripted_engine() -> None:
+    """Async `aiter_data` cancels after 2 Documents on both asyncio and trio."""
+    played = play_script("sdk-python/crawl/loader-lazy.json")
+    foxhound = await async_connect_over(played.transport)
+    try:
+        reader = FoxhoundReader(
+            foxhound,
+            run_id="lazy-run",
+            dataset="catalog",
+            content_field="body",
+            metadata_fields=["category", "url", "number"],
+            follow=False,
+        )
+        docs: list[Document] = []
+        async for doc in reader.aiter_data():
+            assert isinstance(doc, Document)
+            docs.append(doc)
+            if len(docs) == 2:
+                break
+    finally:
+        await foxhound.close()
 
-    crawl = Crawl()
-    item_label = crawl.label("item")
-    catalog_ds = crawl.dataset("catalog")
+    assert played.done() == Finished()
+    assert len(docs) == 2
+    assert docs[0].metadata["url"] == "https://shop.test/item/1"
+    assert docs[0].metadata["number"] == 1
 
-    @crawl.handle(item_label)
-    def handle_item(context: CrawlContext[None]) -> None:
-        slug = context.request.url.rsplit("/", 1)[-1]
-        item: dict[str, Any] = {
-            "body": f"Catalog item {slug}",
-            "category": f"cat-{slug}",
-        }
-        context.push(catalog_ds, item)
 
-    with Foxhound.connect(env=env) as foxhound:
-        with foxhound.start_crawl(
-            crawl,
-            run_id=run_id,
-            seeds=[seed(url, item_label) for url in urls[:3]],
-            settings={
-                "crawl": {"keep_alive": True},
-                "fetch": {"tier": "http"},
-                "network": {"resolve": {host: [ip]}},
-                "egress": {"private_ranges": [host]},
-                "site_preferences": {"respect_robots_txt": False},
-            },
-        ) as crawl_run:
-            for _ in range(60):
-                page = foxhound.call(
-                    "dataset.page",
-                    {
-                        "run_id": run_id,
-                        "dataset": "catalog",
-                        "columns": [],
-                        "limit": 1,
-                    },
-                )
-                through = page.get("through") if isinstance(page, dict) else None
-                if isinstance(through, int) and through >= 3:
-                    break
-                time.sleep(0.05)
+@pytest.mark.covers("adapter:llamaindex", "story:11-1138")
+@pytest.mark.anyio
+async def test_aiter_data_offloads_sync_client_and_detects_async() -> None:
+    """`aiter_data` offloads sync clients and detects async via `open_crawl_run`."""
+    loop_thread = threading.get_ident()
+    observed_threads: list[int] = []
 
-            reader = FoxhoundReader(
-                foxhound,
-                run_id=run_id,
-                dataset="catalog",
-                content_field="body",
-                metadata_fields=["category"],
-                follow=False,
-            )
-            with contextlib.closing(reader.lazy_load_data()) as gen:
-                first_two = [next(gen), next(gen)]
-            assert len(first_two) == 2
-            for idx, doc in enumerate(first_two, start=1):
-                assert doc.text.startswith("Catalog item ")
-                assert doc.metadata["run_id"] == run_id
-                assert doc.metadata["dataset"] == "catalog"
-                assert doc.metadata["number"] == idx
-                assert isinstance(doc.metadata["url"], str)
-                assert isinstance(doc.metadata["request_id"], str)
-                assert isinstance(doc.metadata["committed_at"], str)
-                assert isinstance(doc.metadata["category"], str)
+    class _SyncView:
+        def __enter__(self) -> Self:
+            observed_threads.append(threading.get_ident())
+            return self
 
-            snapshot = reader.load_data()
-            assert len(snapshot) == 3
+        def __exit__(self, *_exc: object) -> None:
+            return None
 
-            followed: list[Any] = []
-            follow_reader = FoxhoundReader(
-                foxhound,
-                run_id=run_id,
-                dataset="catalog",
-                content_field="body",
-                metadata_fields=["category"],
-                after=2,
-                follow=True,
+        def records(
+            self,
+            _dataset: object,
+            *,
+            after: int | None = None,
+            through: int | None = None,
+        ) -> Iterator[DatasetRecord[dict[str, object]]]:
+            del after, through
+            observed_threads.append(threading.get_ident())
+            yield DatasetRecord(
+                number=1,
+                value={"body": "offloaded-llama"},
+                request_id="req-1",
+                url="https://shop.test/1",
+                committed_at=datetime(2026, 11, 29, tzinfo=UTC),
+                provenance=RecordProvenance(request_id="req-1"),
             )
 
-            def reader_thread() -> None:
-                followed.extend(follow_reader.load_data())
+    class _SyncOnlyClient:
+        def open_crawl_run(self, _run_id: str) -> _SyncView:
+            return _SyncView()
 
-            thread = threading.Thread(target=reader_thread)
-            thread.start()
-            crawl_run.add_seed(seed(urls[3], item_label))
-            crawl_run.finish()
-            thread.join(timeout=20)
-            assert not thread.is_alive()
-            assert [doc.metadata["number"] for doc in followed] == [3, 4]
+    sync_reader = FoxhoundReader(
+        cast("FoxhoundReaderClient", _SyncOnlyClient()),
+        run_id="r-sync",
+        dataset="catalog",
+        content_field="body",
+        follow=True,
+    )
+    sync_docs = list(await sync_reader.alazy_load_data())
+    assert [d.text for d in sync_docs] == ["offloaded-llama"]
+    assert observed_threads and all(tid != loop_thread for tid in observed_threads)
+
+    class _AsyncViewNoCall:
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            return None
+
+        async def records(
+            self,
+            _dataset: object,
+            *,
+            after: int | None = None,
+            through: int | None = None,
+        ) -> AsyncIterator[DatasetRecord[dict[str, object]]]:
+            del after, through
+            await anyio.lowlevel.checkpoint()
+            yield DatasetRecord(
+                number=1,
+                value={"body": "async-llama-no-call"},
+                request_id="req-a1",
+                url="https://shop.test/a1",
+                committed_at=datetime(2026, 11, 29, tzinfo=UTC),
+                provenance=RecordProvenance(request_id="req-a1"),
+            )
+
+    class _AsyncNoCallClient:
+        async def open_crawl_run(self, _run_id: str) -> _AsyncViewNoCall:
+            return _AsyncViewNoCall()
+
+    async_reader = FoxhoundReader(
+        cast("FoxhoundReaderClient", _AsyncNoCallClient()),
+        run_id="r-async",
+        dataset="catalog",
+        content_field="body",
+        follow=False,
+    )
+    with pytest.raises(TypeError, match="alazy_load_data"):
+        list(async_reader.lazy_load_data())
+    async_docs = [doc async for doc in async_reader.aiter_data()]
+    assert [d.text for d in async_docs] == ["async-llama-no-call"]

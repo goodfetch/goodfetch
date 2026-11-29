@@ -1,20 +1,19 @@
-[build-system]
-requires = ["uv_build>=0.8.0,<0.12.0"]
-build-backend = "uv_build"
-
 [project]
 name = "goodfetch-foxhound-llamaindex"
 version = "0.0.0"
-description = "Foxhound dataset reader for LlamaIndex (Python)"
+description = "Foxhound dataset reader for LlamaIndex (ADRs 0070 and 0095)."
 readme = "README.md"
-license = "MIT"
 requires-python = ">=3.11"
 dependencies = [
-  "goodfetch-foxhound>=0.0.0",
+  "goodfetch-foxhound==0.0.0",
+  "llama-index-core>=0.12.0,<1",
 ]
-
-[project.optional-dependencies]
-llamaindex = ["llama-index-core>=0.12.0"]
+# Nothing is published before the first release (AGENTS.md, Release status).
+classifiers = ["Private :: Do Not Upload"]
 
 [tool.uv.sources]
 goodfetch-foxhound = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.9.28,<0.10"]
+build-backend = "uv_build"

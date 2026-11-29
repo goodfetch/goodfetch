@@ -1,0 +1,143 @@
+{
+  "description": "A Foxhound Python Client connects to the Scripted engine and exercises the three MCP crawl workload operations (`crawl.start`, `run.records`, `run.outcomes`) so Quick-suite byte snapshots cover all three payloads (spec #611, issue 1516). TypeScript's `run/foxhound-mcp-results.json` is its twin.",
+  "steps": [
+    {
+      "expect": {
+        "method": "hello",
+        "params": {
+          "protocol_version": "0.1",
+          "surface": "sdk_python",
+          "needs": "foxhound",
+          "product_version": "0.0.0",
+          "form": "python",
+          "log_level": "warn"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "protocol_version": "0.1",
+          "product": "foxhound",
+          "product_version": "0.0.0",
+          "engine_instance": "0123456789abcdef"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "crawl.start",
+        "params": {
+          "declaration": {
+            "labels": [
+              {
+                "name": "listing",
+                "follow": [{ "links": "a.next", "label": "listing", "limit": 10 }],
+                "extract": [
+                  {
+                    "dataset": "products",
+                    "fields": {
+                      "id": { "locator": { "kind": "css", "selector": "article.product .id" } }
+                    }
+                  }
+                ]
+              }
+            ],
+            "datasets": [{ "name": "products", "key": ["id"] }]
+          },
+          "seeds": [{ "url": "https://shop.test/catalog/1", "label": "listing" }],
+          "run_id": "catalog",
+          "detached": true
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "run_id": "catalog",
+          "lifecycle": "finished",
+          "needs": "foxhound",
+          "started_as": "ended"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.records",
+        "params": {
+          "run_id": "catalog",
+          "dataset": "products"
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "$/credit",
+        "params": {
+          "id": 2,
+          "credits": 16
+        }
+      }
+    },
+    {
+      "send": {
+        "notification": {
+          "method": "$/record",
+          "params": {
+            "id": 2,
+            "record": {
+              "number": 1,
+              "value": { "id": "p-1" },
+              "request_id": "1",
+              "url": "https://shop.test/catalog/1",
+              "committed_at": "2026-01-01T00:00:01Z",
+              "provenance": { "request_id": "1" }
+            }
+          }
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "count": 1,
+          "last": 1
+        }
+      }
+    },
+    {
+      "expect": {
+        "method": "run.outcomes",
+        "params": {
+          "_meta": { "raw": true },
+          "run_id": "catalog"
+        }
+      }
+    },
+    {
+      "reply": {
+        "result": {
+          "outcomes": [
+            {
+              "position": 1,
+              "request": {
+                "id": "1",
+                "url": "https://shop.test/catalog/1",
+                "label": "listing",
+                "depth": 0,
+                "method": "GET"
+              },
+              "attempts": 1,
+              "errors": [],
+              "ended_at": "2026-01-01T00:00:01Z",
+              "kind": "succeeded",
+              "records": { "products": 1 }
+            }
+          ],
+          "next": 1,
+          "ended": true
+        }
+      }
+    }
+  ]
+}

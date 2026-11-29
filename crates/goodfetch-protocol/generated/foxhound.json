@@ -47623,7 +47623,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "Foxhound's default MCP profile: Collie's `browser` plus `crawl_start`, `run_outcomes`, `run_failed_requests`, `run_retry_failed`, `run_records`, `run_rejected_records`, `run_missing_records`, `run_export`, `run_add_seed` and `run_report`.",
+      "description": "Foxhound's default MCP profile: Collie's `browser` plus `crawl_start`, `run_outcomes`, `run_failed_requests`, `run_retry_failed`, `run_records`, `run_rejected_records`, `run_export`, `run_add_seed` and `run_report`.",
       "name": "crawl",
       "product": "foxhound",
       "type": "mcp_profile"
@@ -47693,7 +47693,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "Read-only Foxhound MCP profile: `run_records`, `run_rejected_records`, `run_missing_records`, `run_export`, `dataset_query`, and the Run index and Dataset reads that find a Run.",
+      "description": "Read-only Foxhound MCP profile: `run_records`, `run_rejected_records`, `run_export`, `dataset_query`, and the Run index and Dataset reads that find a Run.",
       "name": "data",
       "product": "foxhound",
       "type": "mcp_profile"

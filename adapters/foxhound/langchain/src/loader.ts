@@ -81,17 +81,7 @@ function recordToDocument(
   contentField: string | undefined,
   metadataFields: readonly string[] | undefined,
 ): Document {
-  const metadata: Record<string, unknown> = {
-    run_id: runId,
-    dataset: datasetName,
-    number: record.number,
-    url: record.url,
-    request_id: record.requestId,
-    committed_at:
-      record.committedAt instanceof Date
-        ? record.committedAt.toISOString()
-        : String(record.committedAt),
-  };
+  const metadata: Record<string, unknown> = {};
   if (metadataFields && isPlainRecord(record.value)) {
     for (const field of metadataFields) {
       if (Object.hasOwn(record.value, field)) {
@@ -99,6 +89,15 @@ function recordToDocument(
       }
     }
   }
+  metadata["run_id"] = runId;
+  metadata["dataset"] = datasetName;
+  metadata["number"] = record.number;
+  metadata["url"] = record.url;
+  metadata["request_id"] = record.requestId;
+  metadata["committed_at"] =
+    record.committedAt instanceof Date
+      ? record.committedAt.toISOString()
+      : String(record.committedAt);
   return new Document({
     pageContent: extractContent(record.value, contentField),
     metadata,
@@ -152,7 +151,7 @@ export class FoxhoundDatasetLoader extends BaseDocumentLoader {
     const view = await foxhound.openCrawlRun(runId);
     try {
       const ds = new Dataset<Record<string, unknown>, unknown>(dataset, undefined);
-      for await (const record of view.records(ds, { after, signal })) {
+      for await (const record of view.records(ds, { after, through, signal })) {
         if (through !== undefined && record.number > through) {
           break;
         }

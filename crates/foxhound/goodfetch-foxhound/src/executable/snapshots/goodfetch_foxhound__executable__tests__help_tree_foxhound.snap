@@ -822,7 +822,7 @@ Options:
           OAuth client ID (bring-your-own OAuth client)
 
       --client-secret <SECRET_REF>
-          Optional Secret reference holding the OAuth client secret (`env:NAME`, `keychain:...`, `secretfile:...`)
+          Optional Secret reference holding the OAuth client secret (`env:NAME`, `secretfile:...`)
 
       --authorize-url <URL>
           Authorization endpoint URL (overrides the provider's default)

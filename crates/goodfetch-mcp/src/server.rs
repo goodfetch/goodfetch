@@ -52,6 +52,50 @@ struct RegisteredExport {
     size: u64,
 }
 
+#[derive(Debug)]
+struct TrackedExport {
+    export: RegisteredExport,
+    inserted_seq: u64,
+}
+
+#[derive(Debug, Default)]
+struct ExportRegistry {
+    by_uri: BTreeMap<String, TrackedExport>,
+    next_seq: u64,
+}
+
+impl ExportRegistry {
+    fn get(&self, uri: &str) -> Option<RegisteredExport> {
+        self.by_uri.get(uri).map(|entry| entry.export.clone())
+    }
+
+    fn insert(&mut self, uri: String, export: RegisteredExport) {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        if let Some(existing) = self.by_uri.get_mut(&uri) {
+            existing.export = export;
+            existing.inserted_seq = seq;
+            return;
+        }
+        if self.by_uri.len() >= MAX_TRACKED_EXPORTS
+            && let Some(oldest) = self
+                .by_uri
+                .iter()
+                .min_by_key(|(_, entry)| entry.inserted_seq)
+                .map(|(key, _)| key.clone())
+        {
+            self.by_uri.remove(&oldest);
+        }
+        self.by_uri.insert(
+            uri,
+            TrackedExport {
+                export,
+                inserted_seq: seq,
+            },
+        );
+    }
+}
+
 /// Static configuration for an [`McpServer`] instance.
 #[derive(Clone, Debug)]
 pub struct ServerOptions {
@@ -94,7 +138,7 @@ enum SessionEngine {
 struct SessionState {
     engine: SessionEngine,
     tasks: TaskTracker,
-    exports: AsyncMutex<BTreeMap<String, RegisteredExport>>,
+    exports: AsyncMutex<ExportRegistry>,
 }
 
 impl Drop for SessionState {
@@ -127,7 +171,7 @@ impl McpServer {
             session: Arc::new(SessionState {
                 engine: SessionEngine::Connected(engine),
                 tasks: TaskTracker::new(),
-                exports: AsyncMutex::new(BTreeMap::new()),
+                exports: AsyncMutex::new(ExportRegistry::default()),
             }),
         }
     }
@@ -159,7 +203,7 @@ impl McpServer {
                     stateless_link,
                 },
                 tasks: TaskTracker::new(),
-                exports: AsyncMutex::new(BTreeMap::new()),
+                exports: AsyncMutex::new(ExportRegistry::default()),
             }),
         }
     }
@@ -256,7 +300,7 @@ impl ServerHandler for McpServer {
         if request.uri.starts_with(EXPORTS_URI_PREFIX) {
             let registered = {
                 let guard = self.session.exports.lock().await;
-                guard.get(&request.uri).cloned()
+                guard.get(&request.uri)
             };
             if let Some(export) = registered {
                 return self
@@ -427,11 +471,6 @@ impl McpServer {
                 .with_size(export.size);
             {
                 let mut guard = self.session.exports.lock().await;
-                if guard.len() >= MAX_TRACKED_EXPORTS
-                    && let Some(oldest) = guard.keys().next().cloned()
-                {
-                    guard.remove(&oldest);
-                }
                 guard.insert(uri, export);
             }
             content.push(ContentBlock::resource_link(link));
@@ -466,14 +505,20 @@ impl McpServer {
             .await
             .map_err(|err| McpError::internal_error(err.message, None))?;
 
-        let contents = if export.is_text
-            && let Ok(text) = String::from_utf8(bytes.clone())
-        {
-            ResourceContents::TextResourceContents {
-                uri: uri.to_owned(),
-                mime_type: Some(export.mime_type.to_owned()),
-                text,
-                meta: None,
+        let contents = if export.is_text {
+            match String::from_utf8(bytes) {
+                Ok(text) => ResourceContents::TextResourceContents {
+                    uri: uri.to_owned(),
+                    mime_type: Some(export.mime_type.to_owned()),
+                    text,
+                    meta: None,
+                },
+                Err(error) => ResourceContents::BlobResourceContents {
+                    uri: uri.to_owned(),
+                    mime_type: Some(export.mime_type.to_owned()),
+                    blob: data_encoding::BASE64.encode(error.as_bytes()),
+                    meta: None,
+                },
             }
         } else {
             ResourceContents::BlobResourceContents {
@@ -591,5 +636,55 @@ fn export_mime_type(format: &str, compression: &str) -> (&'static str, bool) {
         "avro" => ("application/avro", false),
         "arrow_ipc" => ("application/vnd.apache.arrow.file", false),
         _ => ("application/octet-stream", false),
+    }
+}
+
+#[cfg(test)]
+mod export_registry_tests {
+    use super::{ExportRegistry, MAX_TRACKED_EXPORTS, RegisteredExport};
+
+    fn dummy_export(id: &str) -> RegisteredExport {
+        RegisteredExport {
+            export_id: id.to_owned(),
+            mime_type: "application/json",
+            is_text: true,
+            size: 16,
+        }
+    }
+
+    #[test]
+    fn evicts_oldest_insertion_not_lexicographically_smallest_and_updates_in_place() {
+        let mut registry = ExportRegistry::default();
+        // First insertion has a lexicographically large URI (`z_oldest`).
+        registry.insert(
+            "goodfetch://exports/z_oldest".to_owned(),
+            dummy_export("z_oldest"),
+        );
+        for index in 1..MAX_TRACKED_EXPORTS {
+            let id = format!("a_{index:03}");
+            registry.insert(format!("goodfetch://exports/{id}"), dummy_export(&id));
+        }
+
+        // Updating an existing URI at capacity must not evict any other entry.
+        registry.insert(
+            "goodfetch://exports/a_001".to_owned(),
+            dummy_export("a_001_updated"),
+        );
+        assert!(registry.get("goodfetch://exports/z_oldest").is_some());
+        assert_eq!(
+            registry
+                .get("goodfetch://exports/a_001")
+                .map(|e| e.export_id),
+            Some("a_001_updated".to_owned())
+        );
+
+        // Inserting a brand-new URI at capacity must evict `z_oldest`, not `a_001`.
+        registry.insert(
+            "goodfetch://exports/m_new".to_owned(),
+            dummy_export("m_new"),
+        );
+        assert!(registry.get("goodfetch://exports/z_oldest").is_none());
+        assert!(registry.get("goodfetch://exports/a_001").is_some());
+        assert!(registry.get("goodfetch://exports/m_new").is_some());
     }
 }

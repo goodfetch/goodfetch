@@ -5,6 +5,7 @@ description = "Airbyte Connector Builder source for Goodfetch Foxhound Datasets 
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+  "airbyte-cdk>=6.41.0,<8",
   "jsonschema>=4.23.0",
   "pyyaml>=6.0.2",
 ]

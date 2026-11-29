@@ -186,3 +186,9 @@ exclude = ["^rnd/", "^ci/proofs/", "^target/", "/fixtures/", "^xtask/compare-scr
 [[tool.mypy.overrides]]
 module = ["yaml"]
 ignore_missing_imports = true
+
+# `airbyte-protocol-models-dataclasses` ships typed dataclasses without a `py.typed`
+# marker, which `airbyte_cdk.models.airbyte_protocol` re-exports via `import *`.
+[[tool.mypy.overrides]]
+module = ["airbyte_protocol_dataclasses", "airbyte_protocol_dataclasses.*"]
+follow_untyped_imports = true

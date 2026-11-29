@@ -3810,11 +3810,26 @@ fn code_mode_flag_adds_code_mode_run_and_trims_declarations_to_profile() {
     });
 
     // `code` profile declarations expose all eligible Foxhound operations (`full`)
-    // and never any kept-off or granting entry.
+    // and never any kept-off or granting entry, spelling every member with ADR 0099's `naming::camel`.
     let code_decls = code_mode_declarations(Product::Foxhound, ProfileName::Code);
     assert!(code_decls.contains("crawl.start"));
     assert!(code_decls.contains("dataset.query"));
     assert!(code_decls.contains("sink.deliver"));
+    for op in goodfetch_protocol::mcp_projection::code_mode_operations(
+        Product::Foxhound,
+        ProfileName::Code,
+    ) {
+        let member = op.name.split_once('.').map_or(op.name, |(_, m)| m);
+        let expected = format!(
+            "{}(params?: Record<string, unknown>)",
+            goodfetch_protocol::naming::camel(member)
+        );
+        assert!(
+            code_decls.contains(&expected),
+            "missing ADR 0099 camel member `{expected}` for `{}`",
+            op.name
+        );
+    }
     assert!(!code_decls.contains("run.erase"));
     assert!(!code_decls.contains("run.add_seeds"));
     assert!(!code_decls.contains("page.lend"));

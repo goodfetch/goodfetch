@@ -18117,6 +18117,16 @@
       ]
     },
     {
+      "id": "story:11-1079",
+      "kind": "story",
+      "area": 11,
+      "milestone": "M2 Client surfaces",
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "story:11-108",
       "kind": "story",
       "area": 11,
@@ -18159,6 +18169,16 @@
     },
     {
       "id": "story:11-1085",
+      "kind": "story",
+      "area": 11,
+      "milestone": "M2 Client surfaces",
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "story:11-1088",
       "kind": "story",
       "area": 11,
       "milestone": "M2 Client surfaces",

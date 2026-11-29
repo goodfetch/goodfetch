@@ -45,7 +45,7 @@ pub(super) fn with_scroll_collect_handler(
             let pages = collecting.clone();
             in_call((LOCATOR_SCROLL_COLLECT.name, context.form()), async move {
                 let bounds = Bounds::of(&params)?;
-                Box::pin(pages.scroll_collect(params, bounds, context.form())).await
+                Box::pin(pages.scroll_collect(params, bounds, &context)).await
             })
         },
     ))
@@ -92,6 +92,7 @@ impl Collection<'_> {
             self.form,
         )
         .await
+        .map(|_| ())
     }
 
     /// Reads and scrolls until the list ends, keeping its rows in `kept`.
@@ -153,14 +154,19 @@ impl Pages {
         &self,
         params: LocatorScrollCollectParams,
         bounds: Bounds,
-        form: Form,
+        context: &CallContext,
     ) -> Result<ScrollCollected, CallError> {
+        let form = context.form();
         let page_id = &params.locator.page_id;
         let (page, spent) = self
-            .open(page_id, |_| {
-                let deadline = self.events(page_id)?.wait_deadline(params.timeout)?;
-                Ok(deadline.deadline().cloned())
-            })
+            .open(
+                page_id,
+                |_| {
+                    let deadline = self.events(page_id)?.wait_deadline(params.timeout)?;
+                    Ok(deadline.deadline().cloned())
+                },
+                Some(context),
+            )
             .await?;
         tracing::Span::current().record("run_id", page.run.identity.id().as_str());
         let deadline = self

@@ -2,6 +2,7 @@ version = "0.1"
 lowest_minor = 0
 
 [settings]
+code_sources = { "example.test" = { from = "noreply@example.test", kind = { host = "imap.example.test", mailbox = "INBOX", password = "env:IMAP_PASS", port = 993, tls = true, type = "imap", username = "env:IMAP_USER" }, pattern = '\b(\d{6})\b', window = 300000 } }
 plugins = { "example.test" = { settings = { language = "fr", token = "env:EXTRACTOR_TOKEN" } } }
 hooks = [{ name = "cookie-setter", plugin = "site-cookies", stage = "before_navigation" }]
 datasets = { "example.test" = { retention = 86400000 } }
@@ -134,6 +135,7 @@ headless_shell = true
 cdp_command_log = true
 block_resources = ["image"]
 service_workers = "allow"
+host = { address = "127.0.0.1:9444", mode = "hosted", token_file = "/run/goodfetch/browser-host.token" }
 access_mode = "standard"
 viewport = { height = 720, width = 1280 }
 device_scale_factor = 1.5
@@ -216,6 +218,9 @@ brand = ["example"]
 [settings.identified]
 signing_key = "env:EXAMPLE"
 signature_agent = "https://bot.example"
+
+[settings.saved_identity]
+max_unused_age = 30000
 
 [settings.run_state]
 location = "example"
@@ -323,11 +328,13 @@ history = 30000
 handling = "answer"
 domains = ["example"]
 on_wall = "report"
+gpc = "auto"
 
 [settings.wall]
 domains = ["example"]
 refetch_domains = ["example"]
 denied_domains = ["example"]
+on_wall = "report"
 
 [settings.filter_lists]
 ads = true
@@ -349,6 +356,12 @@ follow_latest = true
 [settings.session]
 source = { kind = "saved_identity", name = "example" }
 page_check = { expected_page = { kind = "glob", pattern = "**/reports*" }, login_page = { kind = "css", selector = "form#login" } }
+http_credentials = [{ domains = ["example.com"], password = "env:SITE_PASSWORD", username = "alice" }]
+
+[settings.session.recovery]
+human_pause = true
+refresh = { method = "POST", url = "https://app.example/auth/refresh" }
+agent = true
 
 [settings.session.pool]
 max_size = 4

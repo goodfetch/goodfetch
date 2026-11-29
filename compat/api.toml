@@ -575,3 +575,23 @@ reason = "`Seed` gains `SyndicationSeed` for RSS and Atom syndication feed seedi
 [[announced]]
 entry = "typescript @goodfetch/foxhound/generated RunWarningCode"
 reason = "`RunWarningCode` gains the 8 Continuous crawl and WebSub warning codes (`revisit_browser_signature`, `revisit_domain_behind`, `continuous_no_sink`, `lastmod_generated`, `websub_listener_unavailable`, `websub_private_hub`, `websub_bad_signature`, `websub_lease_lapsed`, ADR 0139, spec 1836): the type stays open, and a switch over every code needs their cases."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated RunWarningCode"
+reason = "The `gpc_forced` warning code joins the open list of Run warning codes (ADR 0048, issue 758): the type's closed members gain it; a program that reads any warning code still reads it."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated SessionSource"
+reason = "The `installed_browser` Session source gains optional `path` and `executable` fields for non-default Profile directories and custom browser installs (ADR 0056, issue 738): existing values remain valid."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated/types SessionSource"
+reason = "The `installed_browser` Session source gains optional `path` and `executable` fields for non-default Profile directories and custom browser installs (ADR 0056, issue 738): existing values remain valid."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated EngineStep"
+reason = "`approval` and `browser_offline` join the `EngineStep` union for Human pauses waiting on a person's approval or an offline personal Browser host (ADRs 0056 and 0096, issues 745 and 755): a switch over every step gains those members."
+
+[[announced]]
+entry = "typescript @goodfetch/collie-client/generated/types EngineStep"
+reason = "`approval` and `browser_offline` join the `EngineStep` union for Human pauses waiting on a person's approval or an offline personal Browser host (ADRs 0056 and 0096, issues 745 and 755): a switch over every step gains those members."

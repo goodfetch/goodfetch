@@ -72,6 +72,9 @@ const POPUP: &str = "/popup";
 /// The site's large page: a plain-text body of [`LARGE_BYTES`].
 const LARGE: &str = "/large";
 
+/// The site's page outside a login path showing a single password field.
+const PASSWORD_FORM: &str = "/password-form";
+
 /// The person's own tab, which they open themselves.
 const MINE: &str = "/mine";
 
@@ -248,6 +251,22 @@ fn answer(
     if path == MINE {
         std::thread::sleep(MINE_DELAY);
     }
+    if path == "/gpc" {
+        let gpc = text
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("sec-gpc").then(|| value.trim())
+            })
+            .unwrap_or("none");
+        let body = format!("<!doctype html><p id=\"sec-gpc\">{gpc}</p>");
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        return;
+    }
     if path == LARGE {
         let _ = write!(
             stream,
@@ -267,6 +286,9 @@ fn answer(
         }
         POPUP => {
             "<html><body><button id=leak onclick=\"window.open('http://leak.test:' + location.port + '/leak'); window.close()\">Leak</button></body></html>"
+        }
+        PASSWORD_FORM => {
+            "<html><body><form><input name=\"password\" type=\"password\"></form></body></html>"
         }
         _ => "<html><body><h1>Borrowed</h1></body></html>",
     };
@@ -1213,6 +1235,59 @@ fn going_back_on_a_borrowed_browser_answers_a_page_its_cache_restored() {
     );
 }
 
+/// On a Borrowed browser, which opened from a source carrying a login, the
+/// built-in detector raises `logged_out` immediately on both the redirect
+/// sign and the password-field sign without needing a prior password fill
+/// (ADR 0006, ticket #2447).
+///
+/// Covers: story:5-79, error:logged_out, operation:page.goto
+#[test]
+fn a_borrowed_browsers_built_in_detector_raises_on_redirect_and_password_field() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let lent = Lent::start(&env, &cache);
+    let site = Site::start();
+    site.redirect(
+        "/account",
+        &Redirect::Status {
+            status: 302,
+            location: "/login".to_owned(),
+        },
+    );
+    let mut program = Program::start(&env, &cache, Surface::SdkPython);
+    let started = program.call(
+        "run.start",
+        &json!({
+            "run_id": "borrowed-login-detector",
+            "settings": { "network": { "resolve": { SITE: [PUBLIC] } } },
+        }),
+    );
+    assert!(started.get("result").is_some(), "{started}");
+    let borrowed = program.borrow("borrowed-login-detector", &lent.cdp_url);
+    let page = program.new_page(&borrowed["result"]["session_id"]);
+
+    let redirected = program.goto(&page, &site.url(SITE, "/account"));
+    let password = program.goto(&page, &site.url(SITE, PASSWORD_FORM));
+    program.finish("borrowed-login-detector");
+    lent.stop();
+
+    assert_eq!(
+        (
+            redirected["error"]["data"]["code"].as_str(),
+            redirected["error"]["data"]["judged_by"].as_str(),
+            password["error"]["data"]["code"].as_str(),
+            password["error"]["data"]["judged_by"].as_str(),
+        ),
+        (
+            Some("logged_out"),
+            Some("built_in"),
+            Some("logged_out"),
+            Some("built_in"),
+        ),
+        "redirected={redirected}\npassword={password}"
+    );
+}
+
 /// The person's own CDP connection to the lent browser, as their own tools
 /// would hold one.
 struct Person {
@@ -1648,4 +1723,83 @@ fn every_redirect_case_of_the_ssrf_table_is_refused_at_its_hop_on_a_borrowed_bro
     lent.stop();
 
     assert_eq!(result, Ok(()), "{}", result.clone().unwrap_err());
+}
+
+/// On a Borrowed browser, `consent.gpc: auto` leaves requests untouched,
+/// while `consent.gpc: on` injects `Sec-GPC: 1` via interception step 7,
+/// leaves `navigator.globalPrivacyControl` absent, and records a `gpc_forced`
+/// warning noting that the JavaScript property is absent (ADR 0048,
+/// issue 758).
+///
+/// Covers: story:5-103, setting:consent.gpc
+#[test]
+fn borrowed_browser_gpc_on_sends_sec_gpc_header_without_js_property_and_warns() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let lent = Lent::start(&env, &cache);
+    let site = Site::start();
+    let mut program = Program::start(&env, &cache, Surface::SdkPython);
+    program.run("gpc-borrowed", &[(SITE, &[PUBLIC])]);
+
+    let auto_session = program.borrow("gpc-borrowed", &lent.cdp_url);
+    let auto_page = program.new_page(&auto_session["result"]["session_id"]);
+    let auto_went = program.goto(&auto_page, &site.url(SITE, "/gpc"));
+    assert_eq!(auto_went["result"]["response"]["status"], json!(200));
+    let auto_obs = program.call(
+        "page.evaluate",
+        &json!({
+            "page_id": auto_page,
+            "function": "() => ({ header: document.getElementById('sec-gpc').textContent, has: 'globalPrivacyControl' in navigator })",
+        }),
+    );
+
+    let on_session = program.call(
+        "run.new_session",
+        &json!({
+            "run_id": "gpc-borrowed",
+            "source": { "kind": "cdp_url", "url": lent.cdp_url },
+            "settings": { "consent.gpc": "on" },
+        }),
+    );
+    let on_page = program.new_page(&on_session["result"]["session_id"]);
+    let on_went = program.goto(&on_page, &site.url(SITE, "/gpc"));
+    assert_eq!(on_went["result"]["response"]["status"], json!(200));
+    let on_obs = program.call(
+        "page.evaluate",
+        &json!({
+            "page_id": on_page,
+            "function": "() => ({ header: document.getElementById('sec-gpc').textContent, has: 'globalPrivacyControl' in navigator })",
+        }),
+    );
+
+    let finished = program.call("run.finish", &json!({ "run_id": "gpc-borrowed" }));
+    lent.stop();
+
+    let warnings = finished["result"]["warnings"]
+        .as_array()
+        .expect("warnings array");
+    let gpc_warning = warnings
+        .iter()
+        .find(|warning| warning["code"] == json!("gpc_forced"))
+        .expect("gpc_forced warning recorded");
+
+    assert_eq!(
+        (
+            &auto_obs["result"]["value"]["header"],
+            &auto_obs["result"]["value"]["has"],
+            &on_obs["result"]["value"]["header"],
+            &on_obs["result"]["value"]["has"],
+            gpc_warning["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("navigator.globalPrivacyControl")),
+        ),
+        (
+            &json!("none"),
+            &json!(false),
+            &json!("1"),
+            &json!(false),
+            true,
+        ),
+        "{auto_obs} {on_obs} {finished}"
+    );
 }

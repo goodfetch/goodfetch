@@ -1007,7 +1007,7 @@ impl Opening {
                     (&run_id, kind),
                     state,
                     connection,
-                    settings,
+                    (settings, &tags),
                     keys,
                     &extra_limit_scopes,
                 );
@@ -1293,7 +1293,12 @@ impl Opening {
         let extra_limit_scopes = self
             .read_extra_limit_scopes(&state, &run_id, &folder)
             .await?;
-        let (id, kind, connection) = (run_id.clone(), recorded.kind, self.connection);
+        let (id, kind, connection, tags) = (
+            run_id.clone(),
+            recorded.kind,
+            self.connection,
+            recorded.tags.clone(),
+        );
         let (run, let_finish) = self
             .decisions
             .decide(move |registry| {
@@ -1301,7 +1306,7 @@ impl Opening {
                     (&id, kind),
                     state,
                     connection,
-                    settings,
+                    (settings, &tags),
                     keys,
                     &extra_limit_scopes,
                 )
@@ -1318,7 +1323,7 @@ impl Opening {
         let (writer, needs) = (Arc::clone(&self.writer), recorded.needs);
         let run = self
             .go_live(lifecycle, (timeout, checkpoint_interval), move |registry| {
-                build_resumed_live(
+                Self::build_resumed_live(
                     registry,
                     (run_id, run, let_finish, folder),
                     (recorded, held.fixed_settings, weakened, progress_message),
@@ -1643,47 +1648,54 @@ struct AcceptedPluginChange {
     new_digest: Option<String>,
 }
 
-fn build_resumed_live(
-    registry: &Registry,
-    (run_id, run, let_finish, folder): (RunId, LiveRun, watch::Sender<bool>, PathBuf),
-    (recorded, fixed_settings, weakened, progress_message): (
-        Recorded,
-        String,
-        Vec<goodfetch_protocol::settings::WeakenedSetting>,
-        Option<ProgressMessage>,
-    ),
-    (writer, lock, connection, lifecycle): (Arc<TaskOwner>, File, Option<ConnectionId>, Lifecycle),
-) -> Live {
-    let trace_sampled = registry.setup.governor.sample(folder.join("trace"));
-    let kind = recorded.kind;
-    Live {
-        id: run_id,
-        progress: run.shared.progress.clone(),
-        run: Some(run),
-        let_finish,
-        folder,
-        kind,
-        needs: recorded.needs,
-        tags: recorded.tags,
-        inputs: recorded.inputs,
-        fixed_settings,
-        ended_by: registry.driving(kind).ended_by,
-        started_at: recorded.started_at,
-        policy_version: recorded.policy_version,
-        weakened,
-        report: watch::Sender::new(None),
-        writer,
-        lock: Arc::new(lock),
-        connection,
-        checkpoint: None,
-        progress_message,
-        lifecycle,
-        storage: None,
-        warned_low: std::collections::BTreeSet::new(),
-        sampled_after: registry.setup.governor.storage_samples_begun(),
-        raw_endings: Vec::new(),
-        _trace_sampled: trace_sampled,
-        essential_folder: None,
-        closing_endings: None,
+impl Opening {
+    fn build_resumed_live(
+        registry: &Registry,
+        (run_id, run, let_finish, folder): (RunId, LiveRun, watch::Sender<bool>, PathBuf),
+        (recorded, fixed_settings, weakened, progress_message): (
+            Recorded,
+            String,
+            Vec<goodfetch_protocol::settings::WeakenedSetting>,
+            Option<ProgressMessage>,
+        ),
+        (writer, lock, connection, lifecycle): (
+            Arc<TaskOwner>,
+            File,
+            Option<ConnectionId>,
+            Lifecycle,
+        ),
+    ) -> Live {
+        let trace_sampled = registry.setup.governor.sample(folder.join("trace"));
+        let kind = recorded.kind;
+        Live {
+            id: run_id,
+            progress: run.shared.progress.clone(),
+            run: Some(run),
+            let_finish,
+            folder,
+            kind,
+            needs: recorded.needs,
+            tags: recorded.tags,
+            inputs: recorded.inputs,
+            fixed_settings,
+            ended_by: registry.driving(kind).ended_by,
+            started_at: recorded.started_at,
+            policy_version: recorded.policy_version,
+            weakened,
+            report: watch::Sender::new(None),
+            writer,
+            lock: Arc::new(lock),
+            connection,
+            checkpoint: None,
+            progress_message,
+            lifecycle,
+            storage: None,
+            warned_low: std::collections::BTreeSet::new(),
+            sampled_after: registry.setup.governor.storage_samples_begun(),
+            raw_endings: Vec::new(),
+            _trace_sampled: trace_sampled,
+            essential_folder: None,
+            closing_endings: None,
+        }
     }
 }

@@ -394,11 +394,35 @@ impl ConfiguredEndpoint<'_> {
     pub(crate) async fn send_at<B: RequestBody>(
         &self,
         url: &str,
+        request: Request<B>,
+    ) -> Result<Response, EndpointFailure> {
+        self.send_at_gated(url, request, self.gate).await
+    }
+
+    /// Sends `request` once `gate` allows its URL and resolved addresses
+    /// (ADR 0017): used by `filter_lists.extra` URLs set in a Recipe or Run
+    /// with [`Gate::Session`] (ADR 0047).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future closes any connection it opened.
+    pub(crate) async fn send_gated<B: RequestBody>(
+        &self,
+        request: Request<B>,
+        gate: Gate<'_>,
+    ) -> Result<Response, EndpointFailure> {
+        let url = request.uri().to_string();
+        self.send_at_gated(&url, request, gate).await
+    }
+
+    async fn send_at_gated<B: RequestBody>(
+        &self,
+        url: &str,
         mut request: Request<B>,
+        gate: Gate<'_>,
     ) -> Result<Response, EndpointFailure> {
         let failed = |failure| EndpointFailure::Failed(failure);
-        let passed = self
-            .gate
+        let passed = gate
             .pass(url, async |host, port| {
                 let server = Server {
                     host,

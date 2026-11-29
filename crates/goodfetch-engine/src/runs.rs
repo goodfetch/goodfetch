@@ -119,12 +119,15 @@ pub use self::plugin_effects::RunEffectJournal;
 pub use self::plugin_spend::{
     RunSpendAccountant, RunStreamAccountant, limit_not_understood, limit_reached,
 };
-pub use self::progress::{PartValue, PauseHeld, Progress, ProgressPart, TypedPart, TypedParts};
+pub use self::progress::{
+    PartValue, PauseHeld, PauseWatcher, Progress, ProgressPart, TypedPart, TypedParts,
+};
 pub use self::reader::{CheckpointRead, RunFileOpener, RunReader};
 pub use self::reindex::{Reindexed, reindex};
 pub use self::report::{ExplainPart, ReportPart, ReportWarnings};
+pub(crate) use self::send_window::ExternalDrivers;
 pub(crate) use self::send_window::SendWindow;
-pub use self::send_window::{ActiveEffects, RunSendWindow};
+pub use self::send_window::{ActiveEffects, ExternalDriverGuard, RunSendWindow};
 pub use self::writer::{Writer, test_writer};
 pub use crate::run_state::UnsupportedFolder;
 
@@ -313,6 +316,8 @@ pub(crate) struct RunsSetup {
     /// The switchable controls the composition registered, which each new
     /// Run reports when its settings switch one off.
     pub(crate) controls: Controls,
+    /// Optional Browser-host mirror forwarding Run trace lines to the engine.
+    pub(crate) trace_mirror: Option<run_trace::TraceMirror>,
     /// Observers notified once a Run's end is recorded, while its run state is
     /// still open (ADR 0027).
     pub(crate) run_end_observers: Vec<RunEndObserver>,
@@ -1822,7 +1827,9 @@ fn watch_safe_points(run: &LiveRun, timeout: Option<Duration>, ended_by: EndedBy
             let clock = timed.identity.clock();
             tokio::select! {
                 () = timed.owner.cancelled() => {}
-                () = clock.sleep(timeout) => stop_at_safe_point(&timed, StopReason::Timeout),
+                () = timed.shared.progress.sleep_unpaused(&clock, timeout) => {
+                    stop_at_safe_point(&timed, StopReason::Timeout);
+                }
             }
         });
     }
@@ -2040,6 +2047,148 @@ impl Runs {
     /// destination through them (ADR 0026).
     pub fn outside_a_run(&self) -> (&Secrets, RunSecrets) {
         (&self.secrets, run_secrets(&self.secrets, None))
+    }
+
+    /// What a call outside any Run (such as `identity.import` or
+    /// `identity.export`) resolves Secret references through.
+    pub fn outside_a_run_secrets(&self) -> RunSecrets {
+        run_secrets(&self.secrets, None)
+    }
+
+    /// Configured `saved_identity.max_unused_age` duration from the machine's
+    /// resolved settings (default 30 days; `None` when cleared to `null`).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future loses only the answer.
+    pub async fn saved_identity_max_unused_age(&self) -> Option<Duration> {
+        use goodfetch_protocol::page::identity::{
+            DEFAULT_MAX_UNUSED_AGE_MS, SAVED_IDENTITY_MAX_UNUSED_AGE,
+        };
+        let snapshot = self.engine.settings().snapshot().await;
+        match snapshot.resolved() {
+            Ok(resolved) => resolved.get::<Option<Duration>>(&SAVED_IDENTITY_MAX_UNUSED_AGE),
+            Err(_) => Some(Duration::from_millis(DEFAULT_MAX_UNUSED_AGE_MS)),
+        }
+    }
+
+    /// Resolves the key-encryption key for writing to the Saved identity store
+    /// (ADR 0035): reads `run_state.key_reference` from the machine's settings
+    /// (falling back to the host default `keychain:` or `secretfile:`) and
+    /// creates the engine's own default item if missing.
+    ///
+    /// # Errors
+    ///
+    /// [`SecretError`] when the Secret provider cannot supply or create the key.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future may leave the engine's default key item created.
+    pub async fn saved_identity_save_kek(
+        &self,
+        run_id: Option<&RunId>,
+    ) -> Result<
+        (
+            goodfetch_protocol::secret_reference::SecretReference,
+            secrecy::SecretString,
+        ),
+        crate::secrets::SecretError,
+    > {
+        use crate::secrets::{Purpose, is_engine_key};
+        use goodfetch_protocol::secrets::{RUN_STATE_KEY_REFERENCE, SecretFailure};
+
+        let (reference, layer) = self.saved_identity_key_reference().await;
+        let resolving = self.outside_a_run_secrets();
+        let purpose = Purpose {
+            placeholder: RUN_STATE_KEY_REFERENCE.name,
+            domain: None,
+            domains: &[],
+            layer: Some(layer),
+            run_id,
+        };
+        let kek = match resolving.resolve(&reference, &purpose).await {
+            Err(crate::secrets::SecretError::Unavailable {
+                failure: SecretFailure::Missing | SecretFailure::NotConfigured,
+                ..
+            }) if is_engine_key(&reference) => {
+                self.secrets.make_key(&reference).await?;
+                resolving.resolve(&reference, &purpose).await?
+            }
+            other => other?,
+        };
+        Ok((reference, kek))
+    }
+
+    /// Resolves the key-encryption key for decrypting a Saved identity that
+    /// was wrapped under `wrapped_by` (never creates a new key).
+    ///
+    /// # Errors
+    ///
+    /// [`SecretError`] when the Secret provider cannot supply the key.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future loses only the answer.
+    pub async fn saved_identity_open_kek(
+        &self,
+        wrapped_by: &str,
+        run_id: Option<&RunId>,
+    ) -> Result<secrecy::SecretString, crate::secrets::SecretError> {
+        use crate::secrets::Purpose;
+        use goodfetch_protocol::secret_reference::SecretReference;
+        use goodfetch_protocol::secrets::RUN_STATE_KEY_REFERENCE;
+
+        let (reference, layer) = match SecretReference::parse(wrapped_by) {
+            Ok(reference) => (
+                reference,
+                goodfetch_protocol::settings::SettingsLayer::Default,
+            ),
+            Err(_) => self.saved_identity_key_reference().await,
+        };
+        let resolving = self.outside_a_run_secrets();
+        let purpose = Purpose {
+            placeholder: RUN_STATE_KEY_REFERENCE.name,
+            domain: None,
+            domains: &[],
+            layer: Some(layer),
+            run_id,
+        };
+        resolving.resolve(&reference, &purpose).await
+    }
+
+    async fn saved_identity_key_reference(
+        &self,
+    ) -> (
+        goodfetch_protocol::secret_reference::SecretReference,
+        goodfetch_protocol::settings::SettingsLayer,
+    ) {
+        use goodfetch_protocol::secret_reference::SecretReference;
+        use goodfetch_protocol::secrets::{KEY_REFERENCE_IN_KEYCHAIN, RUN_STATE_KEY_REFERENCE};
+        use goodfetch_protocol::settings::SettingsLayer;
+
+        let snapshot = self.engine.settings().snapshot().await;
+        if let Ok(resolved) = snapshot.resolved()
+            && let Some(effective) = resolved.effective(&RUN_STATE_KEY_REFERENCE)
+            && effective.layer != SettingsLayer::Default
+            && let Some(reference) =
+                resolved.get::<Option<SecretReference>>(&RUN_STATE_KEY_REFERENCE)
+        {
+            return (reference, effective.layer);
+        }
+        let default = self
+            .engine
+            .settings()
+            .host_defaults()
+            .await
+            .of(&RUN_STATE_KEY_REFERENCE);
+        let reference = default
+            .as_str()
+            .and_then(|text| SecretReference::parse(text).ok())
+            .unwrap_or_else(|| {
+                SecretReference::parse(KEY_REFERENCE_IN_KEYCHAIN)
+                    .expect("invariant: the keychain's default is a Secret reference")
+            });
+        (reference, SettingsLayer::Default)
     }
 
     /// How the gate in admission of a Run with the settings `settings`
@@ -5368,10 +5517,11 @@ impl Registry {
         (run_id, kind): (&RunId, RunKind),
         state: RunState,
         connection: Option<ConnectionId>,
-        settings: Option<RunSettings>,
+        (settings, tags): (Option<RunSettings>, &Tags),
         keys: Keys,
         extra_limit_scopes: &[LimitScope],
     ) -> (LiveRun, watch::Sender<bool>) {
+        let recipe_run = tags.reserved(goodfetch_protocol::run::RECIPE_TAG).is_some();
         let folder = &self.folder(run_id);
         let epoch = state.epoch();
         let progress = self.progress(run_id, Progressing::live(epoch, Lifecycle::Running, None));
@@ -5388,6 +5538,7 @@ impl Registry {
             folder: folder.to_owned(),
             clock: self.setup.engine.clock(),
             settings,
+            recipe_run,
             metrics: self.setup.metrics.clone(),
             span: tracing::info_span!(parent: None, "run", run_id = %run_id),
             owner: Arc::clone(&owner),
@@ -5512,12 +5663,13 @@ impl Registry {
             .provenance_log
             .is_none_or(|setting| get_or_default(resolved, setting));
         let trace_owner = Arc::new(self.owner.child_for(OwnerKind::Run));
-        let trace = run_trace::RunTrace::new(
+        let trace = run_trace::RunTrace::new_with_mirror(
             Arc::clone(&trace_owner),
             folder,
             mask,
             self.setup.metrics.counted_work().clone(),
             logs_provenance,
+            self.setup.trace_mirror.clone(),
         );
         (trace_owner, trace)
     }

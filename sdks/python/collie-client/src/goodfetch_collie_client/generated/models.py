@@ -129,6 +129,18 @@ class AllowanceSource(StrEnum):
     """Half of physical memory, when nothing tighter applies."""
 
 
+class ApprovalAnswered(BaseModel):
+    """What `needs_you.answer_approval` answers."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    accepted: bool
+    """Whether the pending approval accepted the answer."""
+    reason: str | None = None
+    """Why the answer was not accepted, when `accepted` is false."""
+
+
 class Approvals(BaseModel):
     """
     The permissions the Operator policy approved for one Plugin,
@@ -338,6 +350,32 @@ class BodyUnavailableDetails(BaseModel):
     """The request."""
 
 
+class BorrowEnded(BaseModel):
+    """
+    What `run.borrow` answers once the borrow ends (by `$/cancel`, browser
+    retirement, or Run end).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    reason: str
+    """Why the borrow ended (`cancelled`, `browser_closed`, `run_ended`)."""
+
+
+class BorrowRequiresCdpDetails(BaseModel):
+    """
+    What `borrow_requires_cdp` details: the non-CDP browser family refused and
+    the suggested fix.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    browser: str
+    """The browser family refused (for example `firefox` or `webkit`)."""
+
+
 class BrowserExit(BaseModel):
     """How a browser process ended (ADR 0113)."""
 
@@ -543,6 +581,133 @@ class CatalogTarget(RootModel[CatalogTarget1 | CatalogTarget2 | CatalogTarget3])
     What a code-free catalog run does (ADR 0036): its verbs come from the
     catalog, so nothing in the program serves it.
     """
+
+
+class CdpCommandRefusedDetails(BaseModel):
+    """
+    What `cdp_command_refused` details: the refused CDP method and why the
+    engine refused it.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    method: str
+    """The refused CDP method name."""
+    reason: str
+    """Why the command was refused."""
+
+
+class CdpEndpointClosed(BaseModel):
+    """
+    What `cdp_endpoint.close` answers once the lending endpoint is closed and
+    the Session's state is re-applied.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+
+
+class CdpEndpointId(RootModel[str]):
+    root: str
+    """A lending endpoint opened on a page via `page.lend`."""
+
+
+class CdpEndpointOpened(BaseModel):
+    """
+    What `page.lend` answers: the lending endpoint's handle ID, WebSocket URL,
+    and authentication headers carrying its per-attach token (ADR 0089).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    cdp_endpoint_id: CdpEndpointId
+    """The opened lending endpoint."""
+    headers: dict[str, str]
+    """
+    The HTTP headers carrying the per-attach token that the library must
+    send on its WebSocket handshake.
+    """
+    url: str
+    """The WebSocket CDP address the library connects to (loopback by default)."""
+
+
+class CdpSessionAnswer(BaseModel):
+    """What `cdp_session.send` answers: the browser's raw JSON result."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    result: Any
+    """The browser's JSON result."""
+
+
+class CdpSessionClosed(BaseModel):
+    """What `cdp_session.close` answers once the CDP session is closed."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+
+
+class CdpSessionId(RootModel[str]):
+    root: str
+    """A raw CDP session opened on a page via `page.new_cdp_session`."""
+
+
+class CdpSessionOnEnded(BaseModel):
+    """What `cdp_session.on` answers when the CDP session or its page ends."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+
+
+class CdpSessionOnParams(BaseModel):
+    """
+    What `cdp_session.on` takes: the CDP session and the CDP event method name
+    to listen to (such as `Network.requestWillBeSent`).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    cdp_session_id: CdpSessionId
+    """The CDP session."""
+    event: str
+    """The CDP event method name."""
+
+
+class CdpSessionOpened(BaseModel):
+    """What `page.new_cdp_session` answers: the opened CDP session's ID."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    cdp_session_id: CdpSessionId
+    """The opened CDP session."""
+
+
+class CdpSessionSendParams(BaseModel):
+    """
+    What `cdp_session.send` takes: the CDP session, the raw CDP method name,
+    and its optional JSON parameters.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    cdp_session_id: CdpSessionId
+    """The CDP session."""
+    method: str
+    """
+    The CDP method, such as `Emulation.setCPUThrottlingRate` or
+    `Runtime.evaluate`.
+    """
+    params: Any | None = None
+    """The command's JSON parameters; omitted or `null` sends an empty object."""
 
 
 class CdpUrlConnectFailure(StrEnum):
@@ -763,6 +928,17 @@ class ConsoleLocation(BaseModel):
     """The script's URL; empty for a script the page evaluated."""
 
 
+class CookieSameSite(StrEnum):
+    """A cookie's `SameSite` attribute (`strict`, `lax`, or `none`)."""
+
+    strict = "strict"
+    """Sent only on requests of its own site."""
+    lax = "lax"
+    """Also sent on top-level navigations from another site."""
+    none = "none"
+    """Sent on every request, which needs `secure`."""
+
+
 class Count(BaseModel):
     """
     A count of matches, bounded on either side or both: an exact count is
@@ -967,6 +1143,22 @@ class DialogsEnded(BaseModel):
     model_config = ConfigDict(
         extra="allow",
     )
+
+
+class DomainCookieExpiry(BaseModel):
+    """
+    Earliest persistent cookie expiry recorded for one domain of a Saved identity
+    (ADR 0056, ADR 0092).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    domain: str
+    """The normalized cookie domain (without leading `.`)."""
+    earliest_expiry: PointInTime
+    """The earliest persistent cookie expiry held for this domain."""
 
 
 class Download(BaseModel):
@@ -1305,6 +1497,10 @@ class EngineStep(StrEnum):
     """A login recovery (ADR 0006)."""
     challenge_ladder = "challenge_ladder"
     """The Challenge ladder (ADR 0035)."""
+    approval = "approval"
+    """A person's approval of a model's or Recipe's unlisted domain or login action (ADR 0056)."""
+    browser_offline = "browser_offline"
+    """A person's own Browser host went offline while serving a Session (ADR 0056)."""
 
 
 class Enqueued1(BaseModel):
@@ -1934,6 +2130,113 @@ class HttpMethod(RootModel[str]):
     """The method a crawl request is sent with (ADR 0093): an RFC 9110 token, `GET` by default; `DELETE`, `GET`, `HEAD`, `OPTIONS`, `POST` and `PUT` are uppercased as Fetch normalizes them, and `CONNECT`, `TRACE` and `TRACK` are refused."""
 
 
+class IdentityDeleteParams(BaseModel):
+    """What `identity.delete` takes: the Saved identity's name."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    name: str
+    """The Saved identity's name to remove from the store."""
+
+
+class IdentityDeleted(BaseModel):
+    """What `identity.delete` answers."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    deleted: bool
+    """Whether a Saved identity of that name existed and was deleted."""
+    name: str
+    """The Saved identity's name."""
+
+
+class IdentityExportParams(BaseModel):
+    """
+    What `identity.export` takes: the Saved identity's name and exactly one
+    `age` recipient (`public_key` or `passphrase`, a Secret reference, ADR 0015).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    name: str
+    """The Saved identity's name to export."""
+    passphrase: str | None = None
+    """
+    A Secret reference whose value is the passphrase to encrypt the session
+    export bundle with.
+    """
+    public_key: str | None = None
+    """An `age` public key (`age1…`) to encrypt the session export bundle to."""
+
+
+class IdentityExportStorageStateParams(BaseModel):
+    """What `identity.export_storage_state` takes (person-only, ADR 0056)."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    name: str
+    """The Saved identity's name to export as clear-text Playwright `storageState`."""
+
+
+class IdentityExported(BaseModel):
+    """
+    What `identity.export` answers: the ASCII-armored `age`-encrypted
+    `session-export` bundle and its SHA-256 digest (ADR 0015).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    bundle: str
+    """The ASCII-armored `age`-encrypted `session-export` bundle."""
+    cookie_count: Annotated[int, Field(ge=0)]
+    """Number of cookies carried in the bundle."""
+    digest: str
+    """Lowercase hex SHA-256 digest of `bundle`, matching the Audit log entry."""
+    name: str
+    """The Saved identity's name."""
+    origin_count: Annotated[int, Field(ge=0)]
+    """Number of origins carried in the bundle."""
+
+
+class IdentityListParams(BaseModel):
+    """What `identity.list` takes: nothing."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+
+
+class IdentitySaved(BaseModel):
+    """What `session.save_identity` answers once the Saved identity is written."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    name: str
+    """The Saved identity's name."""
+
+
+class IdentityStorageStateExported(BaseModel):
+    """What `identity.export_storage_state` answers (person-only, ADR 0056)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    cookie_count: Annotated[int, Field(ge=0)]
+    """Number of cookies carried in the document."""
+    name: str
+    """The Saved identity's name."""
+    origin_count: Annotated[int, Field(ge=0)]
+    """Number of origins carried in the document."""
+    storage_state: str
+    """Clear-text Playwright 1.64 `storageState` JSON document."""
+
+
 class Image(BaseModel):
     """An image of the page: an `<img src>`, in document order."""
 
@@ -2419,18 +2722,6 @@ class LogLevelSet(BaseModel):
     )
 
 
-class LoggedOutDetails(BaseModel):
-    """What `logged_out` details."""
-
-    model_config = ConfigDict(
-        extra="allow",
-    )
-    judged_by: JudgedBy
-    """What judged it a login page."""
-    status: Annotated[int, Field(ge=0, le=65535)]
-    """Its HTTP status."""
-
-
 class MainContent(StrEnum):
     """Whether the extractor found the document's main content."""
 
@@ -2578,6 +2869,17 @@ class ModelUnavailableDetails(BaseModel):
     """
 
 
+class MouseButton(StrEnum):
+    """A mouse button."""
+
+    left = "left"
+    """The left button, the default."""
+    right = "right"
+    """The right button."""
+    middle = "middle"
+    """The middle button."""
+
+
 class NameResolver(StrEnum):
     """Which resolver the engine asked for a name."""
 
@@ -2622,6 +2924,23 @@ class NeedsYouAllowConsentDomainParams(BaseModel):
     The registrable domain whose consent walls the next runs accept, as
     a `consent_wall` item names it, or `*` for every domain.
     """
+
+
+class NeedsYouAnswerApprovalParams(BaseModel):
+    """
+    What `needs_you.answer_approval` takes: the approval item's ID, whether the
+    person approves, and an optional note when declining (ADR 0056; #745).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    approve: bool
+    """`true` to approve and continue; `false` to decline with `human_pause_declined`."""
+    id: str
+    """The pending approval item's ID from `needs_you.list`."""
+    note: str | None = None
+    """Optional note carried by `human_pause_declined` when declining."""
 
 
 class NeedsYouDenyWallDomainParams(BaseModel):
@@ -2713,6 +3032,53 @@ class NetworkLevel(StrEnum):
     """TCP streams through the engine's proxy, to the hosts it may reach."""
     direct = "direct"
     """The network directly."""
+
+
+class NewCookie(BaseModel):
+    """
+    One cookie to add to a Session via `session.add_cookies` (ADR 0092).
+
+    Provide either `url`, or both `domain` and `path`, matching Playwright's
+    `addCookies`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    domain: str | None = None
+    """
+    The domain it is sent to; requires `path` and cannot be combined with
+    `url`.
+    """
+    expires: PointInTime | None = None
+    """
+    When it expires, in RFC 3339 UTC; omitted or `null` for a session
+    cookie.
+    """
+    http_only: bool | None = None
+    """Whether scripts cannot read it; defaults to `false`."""
+    name: str
+    """Its name."""
+    path: str | None = None
+    """
+    The path it is sent under; requires `domain` and cannot be combined
+    with `url`.
+    """
+    same_site: CookieSameSite | None = None
+    """Its `SameSite` attribute; defaults to the browser's default (`lax`)."""
+    secure: bool | None = None
+    """
+    Whether it is sent over HTTPS only; defaults to `true` for `https:`
+    URLs and `false` otherwise.
+    """
+    url: str | None = None
+    """
+    The URL to derive domain, path and `secure` from; mutually exclusive
+    with `domain` and `path`.
+    """
+    value: str
+    """Its value."""
 
 
 class NotADaemonDetails(BaseModel):
@@ -3037,6 +3403,16 @@ class PageId(RootModel[str]):
     """A page of a Run, named by the engine when it opens it."""
 
 
+class PageLendParams(BaseModel):
+    """What `page.lend` takes: the page to lend."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    page_id: PageId
+    """The page to lend."""
+
+
 class PageMemoryExceededDetails(BaseModel):
     """What `page_memory_exceeded` details."""
 
@@ -3060,6 +3436,16 @@ class PageNavigatedDuringCallDetails(BaseModel):
     )
     navigated_to: str
     """The document that replaced it."""
+
+
+class PageNewCdpSessionParams(BaseModel):
+    """What `page.new_cdp_session` takes: the page to attach to."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    page_id: PageId
+    """The page."""
 
 
 class PageOnDialogParams(BaseModel):
@@ -3096,13 +3482,38 @@ class PageOnParams(BaseModel):
 
 
 class PageParams(BaseModel):
-    """What `page.reload`, `page.go_back` and `page.go_forward` take: the page."""
+    """
+    What `page.reload`, `page.go_back` and `page.go_forward` take: the page
+    and when the navigation times out.
+    """
 
     model_config = ConfigDict(
         extra="forbid",
     )
     page_id: PageId
     """The page."""
+    timeout: Annotated[int | None, Field(ge=0)] = None
+    """
+    How long the navigation may take, in milliseconds, at least 1:
+    absent for `timeout.navigation`, `null` for none, though an
+    enclosing timeout still applies (ADR 0080). Its waits for permits
+    count against it no more than against the setting.
+    """
+
+
+class PagePauseAnswered(BaseModel):
+    """What `page.pause_answer` answers."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    accepted: bool
+    """Whether the waiting pause accepted the answer."""
+    reason: str | None = None
+    """
+    Why the answer was not accepted, such as when `until` does not hold
+    yet or no pause waits on the page.
+    """
 
 
 class PageRequestParams(BaseModel):
@@ -3181,6 +3592,44 @@ class PageResponse(BaseModel):
     """Its status text."""
     url: str
     """Its final URL."""
+
+
+class PageStorageResult1(BaseModel):
+    """All key-value pairs of the page's current origin (for `items`)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    items: dict[str, str]
+    """The stored items, ordered by key."""
+    kind: Literal["items"]
+
+
+class PageStorageResult2(BaseModel):
+    """The value of one key, or `null` when absent (for `get_item`)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["item"]
+    value: str | None = None
+    """The stored value, or `null` when the key is absent."""
+
+
+class PageStorageResult3(BaseModel):
+    """Confirmation that `set_item`, `remove_item`, or `clear` completed."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["updated"]
+
+
+class PageStorageResult(
+    RootModel[PageStorageResult1 | PageStorageResult2 | PageStorageResult3]
+):
+    root: PageStorageResult1 | PageStorageResult2 | PageStorageResult3
+    """What `page.local_storage` and `page.session_storage` answer."""
 
 
 class PageValueDirection(StrEnum):
@@ -3369,6 +3818,26 @@ class PatternUnsupportedDetails(BaseModel):
     """The pattern as the call passed it."""
 
 
+class PauseAnswer(StrEnum):
+    """A person's answer to a waiting Human pause (ADR 0092)."""
+
+    done = "done"
+    """
+    The person finished the step: accepted only while `until` holds (or
+    at once when the pause has no `until`).
+    """
+    hand_back = "hand_back"
+    """
+    The person handed control back: ends a program's pause as `done`
+    does.
+    """
+    decline = "decline"
+    """
+    The person declined the step: ends the pause with
+    `human_pause_declined` carrying their note.
+    """
+
+
 class PauseOrigin1(BaseModel):
     """The program, with `page.pause()`."""
 
@@ -3392,6 +3861,26 @@ class PauseOrigin2(BaseModel):
 class PauseOrigin(RootModel[PauseOrigin1 | PauseOrigin2]):
     root: PauseOrigin1 | PauseOrigin2
     """Who raised a Human pause."""
+
+
+class PauseResolvedBy(StrEnum):
+    """What ended a Human pause that succeeded (ADR 0092)."""
+
+    condition = "condition"
+    """Its `until` condition held."""
+    person = "person"
+    """A person answered "Done" or "Hand back"."""
+
+
+class PauseUntil1(BaseModel):
+    """A locator on the page becomes visible."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["visible"]
+    selector: str
+    """The locator's selector."""
 
 
 class PaymentMark(BaseModel):
@@ -4235,6 +4724,22 @@ class ProxyAuthFailedDetails(BaseModel):
     """The username the Session gave, if it gave one."""
 
 
+class ProxyKind(StrEnum):
+    """
+    A proxy kind, the pool a Session's proxy is drawn from (ADR 0021), in
+    the order of the proxy tiers, cheapest first.
+    """
+
+    datacenter = "datacenter"
+    """A data centre's addresses."""
+    isp = "isp"
+    """Addresses an ISP assigns, hosted in a data centre."""
+    residential = "residential"
+    """Home connections' addresses."""
+    mobile = "mobile"
+    """Mobile networks' addresses."""
+
+
 class ProxyKindBytes(BaseModel):
     """The bytes a Run sent and received through proxies of one proxy kind."""
 
@@ -4430,6 +4935,46 @@ class RecordingSaved(BaseModel):
     `$/chunk` notifications before this answer carried every byte, and
     the SDK writes the path.
     """
+
+
+class RecoveryStep(StrEnum):
+    """One step of the lost-login recovery ladder (ADRs 0006 and 0092)."""
+
+    refresh = "refresh"
+    """Declared `session.recovery.refresh` request through `page.request`."""
+    reimport = "reimport"
+    """Re-import from the Session's source."""
+    login = "login"
+    """The program's scripted `login` function."""
+    agent = "agent"
+    """The built-in Agent's login step."""
+    human_pause = "human_pause"
+    """A Human pause waiting for a person to log in."""
+
+
+class RecoveryStepOutcome(StrEnum):
+    """How one step of the lost-login recovery ladder ended."""
+
+    skipped = "skipped"
+    """The step did not run (unconfigured, disabled by setting, or cap reached)."""
+    failed = "failed"
+    """The step ran and did not restore the login."""
+    recovered = "recovered"
+    """The step restored the login and passed the Page check."""
+
+
+class RecoveryStepRecord(BaseModel):
+    """One step recorded in `logged_out`'s details (ADRs 0006 and 0092)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    outcome: RecoveryStepOutcome
+    """How it ended."""
+    reason: str
+    """Why it was skipped or did not recover."""
+    step: RecoveryStep
+    """Which step of the ladder."""
 
 
 class RedirectLimit1(BaseModel):
@@ -4794,6 +5339,13 @@ class RouteOverridesParams(BaseModel):
     """Another body, in Base64."""
     route_id: RouteId
     """The request."""
+    secret_headers: dict[str, Any] | None = None
+    """
+    Headers whose values carry a Secret placeholder (ADR 0092): resolved
+    at interception step 7 only when the request's host is on the
+    placeholder's bound domains, dropped on redirect to another domain,
+    and refused on a browser other code may read.
+    """
     url: str | None = None
     """Another URL, judged again by the domain policy."""
 
@@ -5360,6 +5912,83 @@ class SandboxEnvironment(StrEnum):
     """
 
 
+class SavedIdentityInfo(BaseModel):
+    """Non-secret metadata about one Saved identity in the per-major store."""
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    access_mode: str
+    """The Access mode it was saved under (`standard`, `stealth`, or `identified`)."""
+    browser_family: str
+    """The browser family (`chromium`, `firefox`, or `webkit`)."""
+    cookie_count: Annotated[int, Field(ge=0)]
+    """Number of stored cookies."""
+    created_at: PointInTime
+    """When the Saved identity was first created."""
+    domain_expiries: list[DomainCookieExpiry] | None = None
+    """Earliest persistent cookie expiry per domain, sorted by domain (ADR 0056, ADR 0092)."""
+    domains: list[str]
+    """The distinct cookie and storage domains held (never secret values)."""
+    expires_at: PointInTime | None = None
+    """When the Saved identity will expire if unused; `null` when expiry is disabled."""
+    last_used_at: PointInTime
+    """When the Saved identity was last saved or reused."""
+    locale: str | None = None
+    """Its BCP 47 locale (language), when recorded."""
+    machine_bound: bool
+    """Whether the Saved identity is bound to this machine's identity (ADR 0056)."""
+    name: str
+    """The Saved identity's unique name within this Product major's store."""
+    origin_count: Annotated[int, Field(ge=0)]
+    """Number of stored origins."""
+    proxy_bound: bool
+    """Whether the Saved identity is bound to a proxy (ADR 0035)."""
+    source_kind: str | None = None
+    """The Session source kind it was imported from, when created by import."""
+    timezone_id: str | None = None
+    """Its IANA time zone ID, when recorded."""
+    updated_at: PointInTime
+    """When the Saved identity was last written or replaced."""
+    warnings: list[str] | None = None
+    """
+    Non-fatal warnings produced while importing this Saved identity (such as
+    excluded device-bound session cookies or browser-family differences, ADR 0056).
+    """
+    was_lent: bool
+    """
+    Whether the Saved identity was saved from a Session that was lent via
+    `page.lend()` (ADR 0089).
+    """
+
+
+class SavedIdentityMismatchDetails(BaseModel):
+    """What `saved_identity_mismatch` details (ADR 0035)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    actual: str
+    """What the opening Session asked for."""
+    expected: str
+    """What the Saved identity was saved with."""
+    field: str
+    """Which binding mismatched (`access_mode` or `proxy`)."""
+    name: str
+    """The Saved identity's name."""
+
+
+class SavedIdentityNotFoundDetails(BaseModel):
+    """What `saved_identity_not_found` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    name: str
+    """The Saved identity name that was not found or had expired."""
+
+
 class ScheduleCapExceededDetails(BaseModel):
     """
     What `schedule_cap_exceeded` details: which Operator policy cap was
@@ -5635,6 +6264,12 @@ class SecretInputRefusedReason(StrEnum):
     The receiving host was reached through an invalid-certificate
     exception (ADR 0042), so whoever holds its key may not be the site.
     """
+    other_code_may_read = "other_code_may_read"
+    """
+    The browser is shared with other code (a Borrowed browser, a shared
+    `cdp_url`, an open raw CDP session, or a Lent page), which could read
+    the typed value or header (ADR 0092).
+    """
 
 
 class SecretProviderNotSharedDetails(BaseModel):
@@ -5771,6 +6406,14 @@ class SessionClosed(BaseModel):
     )
 
 
+class SessionCookiesChanged(BaseModel):
+    """What `session.add_cookies` and `session.clear_cookies` answer once applied."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+
+
 class SessionEventName(StrEnum):
     """A Session's event a program listens to."""
 
@@ -5825,6 +6468,50 @@ class SessionId(RootModel[str]):
     """A Session of a Run, named by the engine when it opens it."""
 
 
+class SessionLoginEnded(BaseModel):
+    """What `session.on_login` answers when its Session closes."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+
+
+class SessionLoginHandleParams(BaseModel):
+    """
+    What `session.login` sends to the Client's registered `login` handler when
+    a page of its Session meets a login page (ADR 0092).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    id: RequestId
+    """The id of the `session.on_login` call whose handler is invoked."""
+    page_id: PageId
+    """
+    The page whose call met the login page; its turn is yielded while the
+    handler runs so its Gestures run freely.
+    """
+    session_id: SessionId
+    """The Session whose login expired."""
+    status: Annotated[int, Field(ge=0, le=65535)]
+    """The HTTP status of the login page response."""
+    url: str
+    """The URL of the login page that triggered recovery."""
+
+
+class SessionLoginHandled(BaseModel):
+    """
+    What the Client replies to `session.login` once its `login` function ends;
+    an error reply chains the exception onto `logged_out` if later steps do
+    not recover, or records it in the Run trace and Provenance if they do.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+
+
 class SessionOnEnded(BaseModel):
     """
     What `session.on` answers when its Session goes, closed or with its
@@ -5834,6 +6521,19 @@ class SessionOnEnded(BaseModel):
     model_config = ConfigDict(
         extra="allow",
     )
+
+
+class SessionOnLoginParams(BaseModel):
+    """
+    What `session.on_login` takes: the Session whose lost logins the program's
+    `login` function recovers.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    session_id: SessionId
+    """The Session."""
 
 
 class SessionOnParams(BaseModel):
@@ -5879,6 +6579,19 @@ class SessionParams(BaseModel):
     )
     session_id: SessionId
     """The Session."""
+
+
+class SessionReservedDetails(BaseModel):
+    """
+    What `session_reserved` details: the Session that already has an active
+    lending attach.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    session_id: SessionId
+    """The Session that is already reserved by an open attach."""
 
 
 class SessionSource1(BaseModel):
@@ -5934,7 +6647,17 @@ class SessionSource5(BaseModel):
     """A Chromium-family profile of it."""
     domains: list[str]
     """The registrable domains its data is read for."""
+    executable: str | None = None
+    """
+    Optional explicit path to that installed browser's executable;
+    when omitted, discovers the browser on standard OS install paths.
+    """
     kind: Literal["installed_browser"]
+    path: str | None = None
+    """
+    Optional non-default user data directory for the installed browser;
+    when omitted, resolves the OS default user data directory.
+    """
 
 
 class SessionSource6(BaseModel):
@@ -5948,6 +6671,11 @@ class SessionSource6(BaseModel):
     domains: list[str]
     """The registrable domains its navigation is bound to."""
     kind: Literal["running_browser"]
+    path: str | None = None
+    """
+    Optional user data directory holding `DevToolsActivePort`; when
+    omitted, resolves the OS default user data directory for `browser`.
+    """
 
 
 class SessionSource7(BaseModel):
@@ -6863,6 +7591,20 @@ class TooManyRedirectsDetails(BaseModel):
     """The count it went past, and what set it."""
 
 
+class TouchscreenTapParams(BaseModel):
+    """What `page.touchscreen.tap` takes: the page and the point."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    page_id: PageId
+    """The page."""
+    x: float
+    """The point's distance from the viewport's left edge."""
+    y: float
+    """The point's distance from the viewport's top edge."""
+
+
 class TraceSaveAsParams(BaseModel):
     """What `trace.save_as` takes."""
 
@@ -7317,8 +8059,8 @@ class WallKind(StrEnum):
 
 class WallMarker(BaseModel):
     """
-    The `wall` marker of a Record whose page was read past a Wall (ADR
-    0052), which Dataset queries and every Export format filter on.
+    The `wall` marker of a page read past a Wall (ADR 0052), which Dataset
+    queries and every Export format filter on.
     """
 
     model_config = ConfigDict(
@@ -7408,6 +8150,81 @@ class WebSocketFrame(BaseModel):
     """The socket."""
 
 
+class WebStorageAction1(BaseModel):
+    """Reads all key-value pairs of the page's current origin."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    kind: Literal["items"]
+
+
+class WebStorageAction2(BaseModel):
+    """Reads one key of the page's current origin."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    key: str
+    """The storage key to read."""
+    kind: Literal["get_item"]
+
+
+class WebStorageAction3(BaseModel):
+    """Sets one key-value pair on the page's current origin."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    key: str
+    """The storage key to set."""
+    kind: Literal["set_item"]
+    value: str
+    """The string value to store."""
+
+
+class WebStorageAction4(BaseModel):
+    """Removes one key from the page's current origin."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    key: str
+    """The storage key to remove."""
+    kind: Literal["remove_item"]
+
+
+class WebStorageAction5(BaseModel):
+    """Clears all keys of the page's current origin."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    kind: Literal["clear"]
+
+
+class WebStorageAction(
+    RootModel[
+        WebStorageAction1
+        | WebStorageAction2
+        | WebStorageAction3
+        | WebStorageAction4
+        | WebStorageAction5
+    ]
+):
+    root: (
+        WebStorageAction1
+        | WebStorageAction2
+        | WebStorageAction3
+        | WebStorageAction4
+        | WebStorageAction5
+    )
+    """
+    One `WebStorage` action on `page.local_storage` or `page.session_storage`
+    (ADR 0092): `items`, `get_item`, `set_item`, `remove_item`, or `clear`.
+    """
+
+
 class WebhookInvalidReason(StrEnum):
     """Why a call is no verified delivery."""
 
@@ -7490,6 +8307,22 @@ class Actor3(BaseModel):
 class Actor(RootModel[Actor1 | Actor2 | Actor3 | Actor4]):
     root: Actor1 | Actor2 | Actor3 | Actor4
     """Who an entry's event was done by."""
+
+
+class AddCookiesParams(BaseModel):
+    """What `session.add_cookies` takes: the Session and the cookies to add."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    cookies: list[NewCookie]
+    """
+    The cookies to set. On a domain-bound Session, any cookie outside the
+    source's `domains` fails the whole call with `domain_not_allowed`
+    without writing any cookie.
+    """
+    session_id: SessionId
+    """The Session to add cookies to."""
 
 
 class AddInitScriptParams(BaseModel):
@@ -7658,6 +8491,40 @@ class CapabilityUnavailableDetails(BaseModel):
     """What it asks for, such as a Session source's kind."""
     layer: SettingsLayer
     """The layer that set it."""
+
+
+class CdpEndpointCloseParams(BaseModel):
+    """What `cdp_endpoint.close` takes: the lending endpoint to close."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    cdp_endpoint_id: CdpEndpointId
+    """The lending endpoint."""
+
+
+class CdpSessionCloseParams(BaseModel):
+    """What `cdp_session.close` takes: the CDP session to close."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    cdp_session_id: CdpSessionId
+    """The CDP session."""
+
+
+class CdpSessionEvent(BaseModel):
+    """What `cdp_session.event` carries: one raw CDP event from the page's target."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    cdp_session_id: CdpSessionId
+    """The CDP session."""
+    method: str
+    """The CDP event method name."""
+    params: Any
+    """The event's raw JSON parameters."""
 
 
 class CdpUrlNotAllowedDetails(BaseModel):
@@ -7902,6 +8769,28 @@ class CleanUpRulesReport(BaseModel):
     """
 
 
+class ClearCookiesParams(BaseModel):
+    """
+    What `session.clear_cookies` takes: the Session and optional exact-match
+    filters (`name`, `domain`, `path`).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    domain: str | None = None
+    """
+    Clear only cookies for this domain. On a domain-bound Session, a domain
+    outside the source's `domains` fails with `domain_not_allowed`.
+    """
+    name: str | None = None
+    """Clear only cookies with this exact name."""
+    path: str | None = None
+    """Clear only cookies with this exact path."""
+    session_id: SessionId
+    """The Session whose cookies to clear."""
+
+
 class Concurrency(BaseModel):
     """Every kind's concurrency."""
 
@@ -8067,6 +8956,34 @@ class Contacts(BaseModel):
     """Its telephone numbers, from `tel:` links and from text."""
     social: list[SocialProfile]
     """Its social profiles, from links to the extractor's list of networks."""
+
+
+class Cookie(BaseModel):
+    """
+    One cookie of a Session, carrying Playwright's fields with an RFC 3339
+    UTC expiry (`null` for a session cookie; ADR 0092).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        arbitrary_types_allowed=True,
+    )
+    domain: str
+    """The domain it is sent to, with a leading `.` for its subdomains too."""
+    expires: PointInTime | None = None
+    """When it expires, in RFC 3339 UTC; `null` for a session cookie."""
+    http_only: bool
+    """Whether scripts cannot read it."""
+    name: str
+    """Its name."""
+    path: str
+    """The path it is sent under."""
+    same_site: CookieSameSite
+    """Its `SameSite` attribute (`strict`, `lax`, or `none`)."""
+    secure: bool
+    """Whether it is sent over HTTPS only."""
+    value: str
+    """Its value."""
 
 
 class CreditParams(BaseModel):
@@ -8753,6 +9670,36 @@ class HumanPause(BaseModel):
     """The condition that ends it by itself, as text."""
 
 
+class HumanPauseResult(BaseModel):
+    """
+    What `page.pause` answers once its condition holds or a person answers
+    "Done" or "Hand back" (ADR 0092).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    person: str | None = None
+    """Who answered, when a person ended it; absent when `until` ended it."""
+    resolved_by: PauseResolvedBy
+    """Whether the `until` condition or a person's answer ended the pause."""
+    waited: Annotated[int, Field(ge=0)]
+    """How long the pause waited, in milliseconds."""
+
+
+class IdentityList(BaseModel):
+    """
+    What `identity.list` answers: every non-expired Saved identity in this
+    Product major's store, ordered by name.
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    identities: list[SavedIdentityInfo]
+    """Every non-expired Saved identity, metadata only."""
+
+
 class IndexEntry(BaseModel):
     """One Plugin listed in the Plugin index (ADR 0033)."""
 
@@ -8961,6 +9908,79 @@ class KeyValueStoreSetParams(BaseModel):
     """
 
 
+class KeyboardInsertTextParams(BaseModel):
+    """What `page.keyboard.insert_text` takes: the page and the text."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    page_id: PageId
+    """The page."""
+    text: str
+    """The text, inserted whole."""
+
+
+class KeyboardKeyParams(BaseModel):
+    """
+    What `page.keyboard.down` and `page.keyboard.up` take: the page, and one
+    key.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    key: str
+    """
+    One key, by Playwright's key names, such as `Shift`, `ArrowLeft` or
+    `a`.
+    """
+    page_id: PageId
+    """The page."""
+
+
+class KeyboardPressParams(BaseModel):
+    """
+    What `page.keyboard.press` takes: the page, a key or a combination, and
+    how long each key stays down.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    delay: Annotated[int | None, Field(ge=0)] = None
+    """
+    The milliseconds between its keys going down and coming up; none
+    for no wait.
+    """
+    key: str
+    """
+    A key or a combination, such as `Enter`, `a` or `Shift+Tab`, by
+    Playwright's key names.
+    """
+    page_id: PageId
+    """The page."""
+
+
+class KeyboardTypeParams(BaseModel):
+    """
+    What `page.keyboard.type` takes: the page, the text, and how long each
+    key stays down.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    delay: Annotated[int | None, Field(ge=0)] = None
+    """
+    The milliseconds each key stays down, or a character with no key
+    waits before it is inserted; none for no wait.
+    """
+    page_id: PageId
+    """The page."""
+    text: str
+    """The text, typed one character at a time."""
+
+
 class LastRead(BaseModel):
     """
     The last event a Client read: its position, and the engine instance
@@ -9155,6 +10175,30 @@ class LogEvent(BaseModel):
     """
 
 
+class LoggedOutDetails(BaseModel):
+    """What `logged_out` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    judged_by: JudgedBy
+    """What judged it a login page."""
+    login_error: str | None = None
+    """
+    The exception raised by the program's `login` function, when it ran
+    and failed and no later step recovered (ADR 0092).
+    """
+    recoveries: Annotated[int | None, Field(ge=0)] = 0
+    """How many recovery attempts were made on this page (capped at 2)."""
+    status: Annotated[int, Field(ge=0, le=65535)]
+    """Its HTTP status."""
+    steps: Annotated[list[RecoveryStepRecord] | None, Field(validate_default=True)] = []
+    """
+    Each step of the recovery ladder and why it was skipped or did not
+    recover (ADRs 0006 and 0092; ticket #747).
+    """
+
+
 class MarkdownFormat(RootModel[Asked | MarkdownOptions]):
     root: Asked | MarkdownOptions
     """The `markdown` format of a request: `true`, or its options."""
@@ -9268,6 +10312,118 @@ class ModelUsage(BaseModel):
     The tokens, input and output, what the `model_tokens` Usage kind
     counts.
     """
+
+
+class MouseButtonParams(BaseModel):
+    """
+    What `page.mouse.down` and `page.mouse.up` take: the page, the button,
+    and which of a run of clicks it is.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    button: MouseButton | None = None
+    """The button; none for the left one."""
+    click_count: Annotated[int | None, Field(ge=1)] = None
+    """
+    Which of a run of clicks it is, from 1, as `UIEvent.detail`; none
+    for 1.
+    """
+    page_id: PageId
+    """The page."""
+
+
+class MouseClickParams(BaseModel):
+    """
+    What `page.mouse.click` takes: the page, the point, the button, how many
+    clicks, and how long the button stays down.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    button: MouseButton | None = None
+    """The button; none for the left one."""
+    click_count: Annotated[int | None, Field(ge=1, le=10)] = None
+    """How many clicks, one after the other; none for 1. At most 10."""
+    delay: Annotated[int | None, Field(ge=0)] = None
+    """
+    The milliseconds the button stays down at each click, and between
+    two clicks; none for no wait.
+    """
+    page_id: PageId
+    """The page."""
+    x: float
+    """The point's distance from the viewport's left edge."""
+    y: float
+    """The point's distance from the viewport's top edge."""
+
+
+class MouseDblclickParams(BaseModel):
+    """
+    What `page.mouse.dblclick` takes: the page, the point, the button, and
+    how long the button stays down.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    button: MouseButton | None = None
+    """The button; none for the left one."""
+    delay: Annotated[int | None, Field(ge=0)] = None
+    """
+    The milliseconds the button stays down at each click, and between
+    the two; none for no wait.
+    """
+    page_id: PageId
+    """The page."""
+    x: float
+    """The point's distance from the viewport's left edge."""
+    y: float
+    """The point's distance from the viewport's top edge."""
+
+
+class MouseMoveParams(BaseModel):
+    """
+    What `page.mouse.move` takes: the page, the point, and how many moves
+    the mouse makes to it.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    page_id: PageId
+    """The page."""
+    steps: Annotated[int | None, Field(ge=0, le=1000)] = None
+    """
+    The moves, evenly spaced from where the mouse is to the point, the
+    last on the point; none for one, as `0` is. At most 1000.
+    """
+    x: float
+    """The point's distance from the viewport's left edge."""
+    y: float
+    """The point's distance from the viewport's top edge."""
+
+
+class MouseWheelParams(BaseModel):
+    """What `page.mouse.wheel` takes: the page, and how far the wheel scrolls."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    delta_x: float
+    """
+    How far it scrolls right, in CSS pixels; a negative value scrolls
+    left.
+    """
+    delta_y: float
+    """
+    How far it scrolls down, in CSS pixels; a negative value scrolls
+    up.
+    """
+    page_id: PageId
+    """The page."""
 
 
 class NameLookupFailedDetails(BaseModel):
@@ -9624,6 +10780,23 @@ class PageOpened(BaseModel):
     """Its Session: the Run's default Session for `run.new_page`."""
 
 
+class PagePauseAnswerParams(BaseModel):
+    """
+    What `page.pause_answer` takes: the paused page, the person's answer, and
+    an optional note for `decline`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    answer: PauseAnswer
+    """The person's answer."""
+    note: str | None = None
+    """The person's note, carried by `human_pause_declined` when declining."""
+    page_id: PageId
+    """The paused page."""
+
+
 class PagePopup(BaseModel):
     """
     What `page.popup` reports: the page that opened a popup, and the
@@ -9707,6 +10880,21 @@ class PageRouteParams(BaseModel):
     """The URLs it answers."""
 
 
+class PageStorageParams(BaseModel):
+    """
+    What `page.local_storage` and `page.session_storage` take: the page and
+    the `WebStorage` action to perform on its current origin.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    action: WebStorageAction
+    """The `WebStorage` action to perform."""
+    page_id: PageId
+    """The page whose current origin's storage to access."""
+
+
 class PageValueInvalidDetails(BaseModel):
     """What `page_value_invalid` details."""
 
@@ -9723,6 +10911,25 @@ class PageValueInvalidDetails(BaseModel):
     """
     Where the first value outside JSON is, from `$`, the whole value,
     such as `$.rows[2].cell`.
+    """
+
+
+class PauseUntil2(BaseModel):
+    """The page's URL matches `url`."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    kind: Literal["url"]
+    url: UrlMatcher
+    """The URL matcher, as `page.wait_for_url` takes it."""
+
+
+class PauseUntil(RootModel[PauseUntil1 | PauseUntil2]):
+    root: PauseUntil1 | PauseUntil2
+    """
+    The condition that ends a Human pause by itself (ADR 0092): a locator
+    becoming visible on the page, or the page's URL matching a `UrlMatcher`.
     """
 
 
@@ -10518,6 +11725,37 @@ class RunAxes(BaseModel):
     """Whether its own checks prove what it committed, once it ended."""
 
 
+class RunBorrowParams(BaseModel):
+    """
+    What `run.borrow` takes: the Run to borrow into, the browser family, and
+    optionally a specific page target and browser context ID.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    browser: str | None = None
+    """
+    The browser engine kind the client is borrowing (`chromium`, `firefox`,
+    `webkit`). Defaults to `chromium`; Firefox and WebKit are refused with
+    `borrow_requires_cdp`.
+    """
+    browser_context_id: str | None = None
+    """
+    Optional CDP `BrowserContextID` of the borrowed page or context.
+    Multiple borrows in the same Run with the same `browser_context_id`
+    share one Session of the Run.
+    """
+    run_id: RunId
+    """The Run whose Session (and optional Page) the borrowed browser serves."""
+    target_id: str | None = None
+    """
+    Optional CDP target ID of an existing page to borrow immediately
+    (`run.borrow(page)`). Omitting it borrows the browser/context alone
+    (`run.borrow(browser)`).
+    """
+
+
 class RunCheckpointParams(BaseModel):
     """What `run.checkpoint` takes."""
 
@@ -10758,6 +11996,21 @@ class RunStorage(BaseModel):
     """The level."""
 
 
+class SaveIdentityParams(BaseModel):
+    """
+    What `session.save_identity` takes: the Session and the name under which
+    to save its cookies and storage (ADR 0092).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    name: str
+    """The Saved identity's name."""
+    session_id: SessionId
+    """The Session whose login is saved."""
+
+
 class ScheduleCreated(BaseModel):
     """What `schedule.create` answers."""
 
@@ -10952,6 +12205,38 @@ class SeedBatch(BaseModel):
     """The id of the `run.add_seeds` call."""
     seeds: Annotated[list[Seed] | None, Field(validate_default=True)] = []
     """The seeds, in order."""
+
+
+class SessionCookiesParams(BaseModel):
+    """
+    What `session.cookies` takes: the Session and an optional list of URLs to
+    filter cookies by.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    session_id: SessionId
+    """The Session whose cookies to read."""
+    urls: list[str] | None = None
+    """
+    When present, return only cookies that would be sent to at least one of
+    these URLs. On a domain-bound Session, any URL outside the source's
+    `domains` fails with `domain_not_allowed`.
+    """
+
+
+class SessionCookiesResult(BaseModel):
+    """What `session.cookies` answers: the matching cookies."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    cookies: list[Cookie]
+    """
+    The matching cookies, bounded to the Session source's `domains` when
+    bound.
+    """
 
 
 class SessionRouteParams(BaseModel):
@@ -11745,7 +13030,7 @@ class ExplainedSetting(BaseModel):
 class FillParams(BaseModel):
     """
     What `locator.fill` takes: the locator whose field it fills, and the
-    text.
+    text or Secret placeholder name.
     """
 
     model_config = ConfigDict(
@@ -11753,8 +13038,17 @@ class FillParams(BaseModel):
     )
     locator: Locator
     """The locator."""
+    secret: str | None = None
+    """
+    A Secret placeholder name bound in `secrets.placeholders` (ADR 0092):
+    resolved at the moment of use only when the target field's frame is on
+    the placeholder's bound domains and no other code may read the browser.
+    """
     value: str
-    """The text the field holds afterwards; an empty text clears it."""
+    """
+    The text the field holds afterwards, or a `%name%` Secret placeholder
+    (ADR 0092); an empty text clears it (or accompanies `secret`).
+    """
 
 
 class FormatsRequest(BaseModel):
@@ -11836,6 +13130,46 @@ class HelloResult(BaseModel):
     `calls_in_flight` (ADR 0038's note of 2026-11-21; issue 3193). A
     setting that resolves no timeout is left out; empty from an engine
     that resolves none, such as the Scripted engine.
+    """
+
+
+class IdentityImportParams(BaseModel):
+    """
+    What `identity.import` takes: the Saved identity's name, its Session source,
+    and optional identity/proxy overrides allowed at import time (ADR 0056).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    access_mode: str | None = None
+    """
+    Optional Access mode at import (`standard` by default, or `stealth`;
+    `identified` is refused per ADR 0056). Ignored for a `session_export`
+    bundle, which keeps its saved Access mode.
+    """
+    locale: str | None = None
+    """
+    Optional BCP 47 locale (language) of the source browser; inferred from
+    the host when omitted.
+    """
+    name: str
+    """The name under which to store the imported Saved identity."""
+    proxy_country: str | None = None
+    """Optional ISO 3166-1 alpha-2 country code of the proxy binding."""
+    proxy_kind: ProxyKind | None = None
+    """Optional proxy kind of the proxy binding."""
+    proxy_server: str | None = None
+    """
+    Optional proxy server (`scheme://host:port`, without credentials) bound
+    to this imported identity (ADR 0056).
+    """
+    source: SessionSource
+    """The Session source to import (`state_file`, `cookie_header`, etc.)."""
+    timezone_id: str | None = None
+    """
+    Optional IANA time zone ID of the source browser; inferred from the
+    host when omitted.
     """
 
 
@@ -12080,6 +13414,31 @@ class PageExchange(BaseModel):
 class PageField(RootModel[ValueField | ListField | RowsField]):
     root: ValueField | ListField | RowsField
     """One named field (ADR 0147): a value field, a list or rows."""
+
+
+class PagePauseParams(BaseModel):
+    """
+    What `page.pause` takes: the page, why it waits, the optional `until`
+    condition, and its optional `timeout`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    page_id: PageId
+    """The page."""
+    reason: str | None = None
+    """Why the program paused, shown to the person."""
+    timeout: Annotated[int | None, Field(ge=0)] = None
+    """
+    How long the pause may wait, in milliseconds, at least 1: absent for
+    `timeout.human_pause`, `null` for no limit (ADR 0080).
+    """
+    until: PauseUntil | None = None
+    """
+    The condition that ends the pause by itself; a person's "Done" or
+    "Hand back" is accepted only while it holds.
+    """
 
 
 class PageRead(BaseModel):

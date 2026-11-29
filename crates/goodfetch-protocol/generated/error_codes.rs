@@ -36,6 +36,11 @@ impl ErrorCode {
     /// The browser no longer holds the response's body, as after the page navigated away or once its buffer evicted it, or the response has none, as a redirect's: the engine keeps a body only for a response obtained through `page.wait_for_request_finished`, `route.fetch` or `page.request`, which the fix names. Where Playwright and Puppeteer say "Request content was evicted from inspector cache". A retry finds the body gone all the same.
     pub const BODY_UNAVAILABLE: Self = ErrorCode::from_static("body_unavailable");
 
+    /// `borrow_requires_cdp`, in the `program` group, not retryable.
+    ///
+    /// `run.borrow()` requires a Chromium-family browser speaking CDP: Playwright's Firefox and WebKit expose no CDP and cannot be borrowed (ADRs 0056 and 0089).
+    pub const BORROW_REQUIRES_CDP: Self = ErrorCode::from_static("borrow_requires_cdp");
+
     /// `browser_borrowed`, in the `refused` group, not retryable.
     ///
     /// A Borrowed browser serves one Run at a time and cannot be shared across a second Run or across multiple Partitions of a Partitioned crawl.
@@ -80,6 +85,11 @@ impl ErrorCode {
     ///
     /// A capability this engine cannot provide where a setting asks for it, such as a Session opening from a Session source of a kind this engine does not read: the details name the setting, the layer that set it and what it asked for, and its fix names the value that does without it.
     pub const CAPABILITY_UNAVAILABLE: Self = ErrorCode::from_static("capability_unavailable");
+
+    /// `cdp_command_refused`, in the `refused` group, not retryable.
+    ///
+    /// The engine refused a raw CDP command sent through a CDP session or a Lent page: commands that attach or close other targets, close the target, or on a Borrowed browser close or crash the browser are refused. The details name the `method` and `reason`.
+    pub const CDP_COMMAND_REFUSED: Self = ErrorCode::from_static("cdp_command_refused");
 
     /// `cdp_url_not_allowed`, in the `refused` group, not retryable.
     ///
@@ -170,6 +180,11 @@ impl ErrorCode {
     ///
     /// The dialog was answered already, by an earlier `accept` or `dismiss`, or it closed, its handler having ended or the dialog having got its default: the first answer stands and this one changed nothing.
     pub const DIALOG_ALREADY_HANDLED: Self = ErrorCode::from_static("dialog_already_handled");
+
+    /// `domain_not_allowed`, in the `refused` group, not retryable.
+    ///
+    /// A top-level navigation, new tab, or cookie operation targeted a registrable domain outside the Session source's bound `domains` (ADRs 0056 and 0092).
+    pub const DOMAIN_NOT_ALLOWED: Self = ErrorCode::from_static("domain_not_allowed");
 
     /// `edge_handlers_unsupported`, in the `program` group, not retryable.
     ///
@@ -295,6 +310,11 @@ impl ErrorCode {
     ///
     /// A Hook raised, so its work failed: an attempt commits nothing, and one that failed at the Record stage commits none of what it staged. The message always names the exception. The details name the stage, the Hook, the request's Label (`null` at a lifecycle stage or outside a crawl), the exception's type, message and stack, and the Goodfetch code raised inside (`null` for the program's own exception). A wrapped code is retried when its own retryable flag says so; in a crawl, the program's own exception only when `crawl.retry.handler_failed` is on, since a bug fails the same way every time, and either retry draws on `crawl.retry.max`.
     pub const HOOK_FAILED: Self = ErrorCode::from_static("hook_failed");
+
+    /// `human_pause_declined`, in the `refused` group, not retryable.
+    ///
+    /// A person declined the step `page.pause()` asked for, rather than finishing it. The details name the person and their note, when they gave one; the page stays open.
+    pub const HUMAN_PAUSE_DECLINED: Self = ErrorCode::from_static("human_pause_declined");
 
     /// `internal`, in the `internal` group, not retryable.
     ///
@@ -591,6 +611,21 @@ impl ErrorCode {
     /// The Operator policy's digest changed since it was read, as by a hand edit, so nothing was written; `fix` says to read it again.
     pub const POLICY_CONFLICT: Self = ErrorCode::from_static("policy_conflict");
 
+    /// `profile_directory_browser_mismatch`, in the `program` group, not retryable.
+    ///
+    /// The Profile directory was written by a different browser family than `session.source.browser` names, so launching on it would corrupt it (ADR 0056).
+    pub const PROFILE_DIRECTORY_BROWSER_MISMATCH: Self = ErrorCode::from_static("profile_directory_browser_mismatch");
+
+    /// `profile_directory_in_use`, in the `refused` group, not retryable.
+    ///
+    /// The Profile directory holds an active browser lock (`SingletonLock`, `lockfile`, `parent.lock`, `.parentlock`) or is a browser's default user data directory, which must be reached via `running_browser` instead (ADR 0056).
+    pub const PROFILE_DIRECTORY_IN_USE: Self = ErrorCode::from_static("profile_directory_in_use");
+
+    /// `profile_directory_newer_than_browser`, in the `unavailable` group, not retryable.
+    ///
+    /// The Profile directory was last written by a newer browser version than the engine would launch, so opening it in place would downgrade and corrupt its databases (ADR 0056).
+    pub const PROFILE_DIRECTORY_NEWER_THAN_BROWSER: Self = ErrorCode::from_static("profile_directory_newer_than_browser");
+
     /// `protocol_version_unsupported`, in the `unavailable` group, not retryable.
     ///
     /// The engine does not speak the protocol version the Client's `hello` names: it accepts its own major with the same or an older minor. Upgrade the older side.
@@ -625,6 +660,11 @@ impl ErrorCode {
     ///
     /// The Response recording a start names cannot be read, is not WARC, is a WARC version the engine does not read, or holds a record that is not what it says, so no Run started. The details name the recording and what is wrong with it. Record the file again, or name another.
     pub const RECORDING_INVALID: Self = ErrorCode::from_static("recording_invalid");
+
+    /// `remote_debugging_disabled_by_policy`, in the `refused` group, not retryable.
+    ///
+    /// An administrator policy (such as `RemoteDebuggingAllowed = false` or `DeveloperToolsAvailability = 2`) has disabled consented remote debugging on the named running browser (ADR 0056).
+    pub const REMOTE_DEBUGGING_DISABLED_BY_POLICY: Self = ErrorCode::from_static("remote_debugging_disabled_by_policy");
 
     /// `replay_not_allowed`, in the `program` group, not retryable.
     ///
@@ -731,10 +771,25 @@ impl ErrorCode {
     /// This engine does not run what the start names yet, a Recipe's run or a code-free catalog run's target, so it starts no Run: the details name the start and the target's kind.
     pub const RUN_TARGET_UNBUILT: Self = ErrorCode::from_static("run_target_unbuilt");
 
+    /// `running_browser_unsupported`, in the `program` group, not retryable.
+    ///
+    /// The named running browser does not implement consented remote debugging (for example Firefox, Safari, or Brave); use Chrome or Edge, or import cookies via `installed_browser` or `state_file` (ADR 0056).
+    pub const RUNNING_BROWSER_UNSUPPORTED: Self = ErrorCode::from_static("running_browser_unsupported");
+
     /// `sample_refused`, in the `refused` group, not retryable.
     ///
     /// The sample operation refused the text.
     pub const SAMPLE_REFUSED: Self = ErrorCode::from_static("sample_refused");
+
+    /// `saved_identity_mismatch`, in the `refused` group, not retryable.
+    ///
+    /// The Saved identity cannot be reused under a different Access mode or an inconsistent proxy binding (ADR 0035); details name what it was saved with.
+    pub const SAVED_IDENTITY_MISMATCH: Self = ErrorCode::from_static("saved_identity_mismatch");
+
+    /// `saved_identity_not_found`, in the `program` group, not retryable.
+    ///
+    /// No Saved identity of that name exists in this Product major's store, or it expired after going unused past `saved_identity.max_unused_age` (ADR 0035).
+    pub const SAVED_IDENTITY_NOT_FOUND: Self = ErrorCode::from_static("saved_identity_not_found");
 
     /// `schedule_cap_exceeded`, in the `refused` group, not retryable.
     ///
@@ -795,6 +850,16 @@ impl ErrorCode {
     ///
     /// A session export bundle, encrypted with age to a public key or a passphrase, did not open under the Secret reference given as its `key`: the value opens none of its recipients, is no age identity where the bundle was sealed to a public key, or the file is no bundle, asks more scrypt work than an import does, or holds more than the engine reads. `failure` says which, and the details name the reference, never its value. Give the reference of the identity or passphrase the bundle was exported to, or export it again.
     pub const SESSION_EXPORT_OPEN_FAILED: Self = ErrorCode::from_static("session_export_open_failed");
+
+    /// `session_not_savable`, in the `program` group, not retryable.
+    ///
+    /// This Session's source cannot be saved as a Saved identity directly (for example, a Profile directory used in place or a Borrowed browser); import via the named alternative instead (ADRs 0056 and 0092).
+    pub const SESSION_NOT_SAVABLE: Self = ErrorCode::from_static("session_not_savable");
+
+    /// `session_reserved`, in the `refused` group, not retryable.
+    ///
+    /// The Session already has an open lending attach (`page.lend()`): a second lend on the same Session is refused until the active attach ends so one attach's end never restores state under another (ADR 0089).
+    pub const SESSION_RESERVED: Self = ErrorCode::from_static("session_reserved");
 
     /// `setting_invalid`, in the `program` group, not retryable.
     ///
@@ -857,5 +922,5 @@ impl ErrorCode {
     pub const WEBHOOK_INVALID: Self = ErrorCode::from_static("webhook_invalid");
 
     /// Every Error code of Collie's catalog, in the catalog's order.
-    pub const COLLIE: &[Self] = &[Self::ADDRESS_FAMILY_UNAVAILABLE, Self::ARTIFACT_DOWNLOAD_FAILED, Self::ARTIFACT_UNAVAILABLE_OFFLINE, Self::AUTHORITY_KEY_MISMATCH, Self::BLOCKED, Self::BODY_NOT_FOUND, Self::BODY_UNAVAILABLE, Self::BROWSER_BORROWED, Self::BROWSER_HOST_OUTDATED, Self::BROWSER_HOST_UNREACHABLE, Self::BROWSER_LAUNCH_FAILED, Self::BROWSER_NEEDS_GUI_SESSION, Self::BROWSER_NOT_INSTALLED, Self::BROWSER_SANDBOX_UNAVAILABLE, Self::CALL_CANCELLED, Self::CAPABILITY_UNAVAILABLE, Self::CDP_URL_NOT_ALLOWED, Self::CDP_URL_NOT_BROWSER, Self::CDP_URL_UNAUTHORIZED, Self::CDP_URL_UNREACHABLE, Self::CERTIFICATE_CHANGED, Self::CERTIFICATE_INVALID, Self::CHALLENGE_UNSOLVED, Self::CHECKPOINT_BEHIND, Self::CLOSED, Self::CONFINEMENT_UNAVAILABLE, Self::CONNECTION_FORKED, Self::CONNECTION_LOST, Self::CONNECTION_OVERLOADED, Self::DAEMON_DRAINING, Self::DAEMON_UNREACHABLE, Self::DEADLINE_EXCEEDED, Self::DETACH_UNSUPPORTED, Self::DIALOG_ALREADY_HANDLED, Self::EDGE_HANDLERS_UNSUPPORTED, Self::EFFECT_KEY_INVALID, Self::EFFECT_KEY_REUSED, Self::EFFECT_OUTPUT_INVALID, Self::EFFECT_UNCERTAIN, Self::EGRESS_REFUSED, Self::ENGINE_EXITED, Self::ENGINE_NOT_FOUND, Self::ENGINE_OUTPUT_INVALID, Self::ENGINE_PANICKED, Self::EVENT_LOOP_MISMATCH, Self::EXECUTABLE_BLOCKED_BY_SMART_APP_CONTROL, Self::EXTRACT_HANDLER_FAILED, Self::EXTRACTOR_UNAVAILABLE, Self::FILE_WRITE_FAILED, Self::FORMAT_VERSION_UNSUPPORTED, Self::GROUP_EXISTS, Self::GROUP_LEAD_UNREACHABLE, Self::GROUP_MEMBER_EXISTS, Self::GROUP_MEMBER_UNKNOWN, Self::GROUP_POLITENESS_UNSHARED, Self::HEADER_FORBIDDEN, Self::HEADER_VALUE_INVALID, Self::HOOK_DUPLICATE, Self::HOOK_FAILED, Self::INTERNAL, Self::JOIN_TOKEN_REFUSED, Self::LEAD_CANNOT_LEAVE, Self::LEAD_EPOCH_STALE, Self::LEAD_UNCONFIRMED, Self::LEAD_UNREACHABLE, Self::LIMIT_NOT_UNDERSTOOD, Self::LIMIT_RAISE_REFUSED, Self::LIMIT_REACHED, Self::LISTENER_EVENTS_LOST, Self::LISTENER_FAILED, Self::LIVE_VIEW_VIEWER_LIMIT, Self::LOCAL_ADDRESS_UNAVAILABLE, Self::LOGGED_OUT, Self::MODEL_UNAVAILABLE, Self::NAME_LOOKUP_FAILED, Self::NAME_NOT_RESOLVED, Self::NAVIGATION_FAILED, Self::NAVIGATION_INTERRUPTED, Self::NOT_A_DAEMON, Self::NOT_IN_A_GROUP, Self::NOT_IN_PRODUCT, Self::NOT_LEAD_DAEMON, Self::NOT_VERIFIED, Self::NOTIFICATION_CHANNEL_UNAVAILABLE, Self::NOTIFICATION_HANDLER_FAILED, Self::PAGE_CHECK_FAILED, Self::PAGE_CRASHED, Self::PAGE_EVENTS_LOST, Self::PAGE_FUNCTION_FAILED, Self::PAGE_HANDLER_FAILED, Self::PAGE_MEMORY_EXCEEDED, Self::PAGE_NAVIGATED_DURING_CALL, Self::PAGE_VALUE_INVALID, Self::PATH_NOT_WRITABLE, Self::PATH_UNSAFE, Self::PATTERN_UNSUPPORTED, Self::PERSON_REQUIRED, Self::PLUGIN_ARTIFACT_REFUSED, Self::PLUGIN_ATTESTATION_INVALID, Self::PLUGIN_CALL_BACK_REFUSED, Self::PLUGIN_CHANGED, Self::PLUGIN_CRASHED, Self::PLUGIN_DIGEST_MISMATCH, Self::PLUGIN_FETCH_FAILED, Self::PLUGIN_INDEX_STALE, Self::PLUGIN_INSTALLED, Self::PLUGIN_LIMIT_EXCEEDED, Self::PLUGIN_LOCKFILE_INVALID, Self::PLUGIN_MANIFEST_MISMATCH, Self::PLUGIN_NAME_AMBIGUOUS, Self::PLUGIN_NOT_ALLOWED, Self::PLUGIN_PERMISSION_DENIED, Self::PLUGIN_PRICE_UNKNOWN, Self::PLUGIN_PROTOCOL_UNSUPPORTED, Self::PLUGIN_QUARANTINED, Self::PLUGIN_REVOKED, Self::PLUGIN_SIGNER_CHANGED, Self::POLICY_CONFLICT, Self::PROTOCOL_VERSION_UNSUPPORTED, Self::PROXY_AUTH_FAILED, Self::PROXY_PROVIDER_UNAVAILABLE, Self::PROXY_RELAY_UNAVAILABLE, Self::PROXY_UNAVAILABLE, Self::RECIPE_INVALID, Self::RECORDING_INVALID, Self::REPLAY_NOT_ALLOWED, Self::RESOURCES_EXHAUSTED, Self::RESPONSE_LIMIT_EXCEEDED, Self::RESPONSE_NOT_JSON, Self::RESPONSE_NOT_RECORDED, Self::RESPONSE_TRUNCATED, Self::ROUTE_ALREADY_HANDLED, Self::RUN_BUSY, Self::RUN_CONFLICT, Self::RUN_ENDED, Self::RUN_ID_INVALID, Self::RUN_IN_USE, Self::RUN_INTERRUPTED, Self::RUN_KEY_MISMATCH, Self::RUN_LIVE, Self::RUN_MOVED, Self::RUN_NOT_FOUND, Self::RUN_NOT_OWNED, Self::RUN_STATE_FILESYSTEM_UNSUPPORTED, Self::RUN_STATE_UNAVAILABLE, Self::RUN_TARGET_UNBUILT, Self::SAMPLE_REFUSED, Self::SCHEDULE_CAP_EXCEEDED, Self::SCHEDULE_EXISTS, Self::SCHEDULE_NOT_FOUND, Self::SCHEDULE_TRIGGER_INVALID, Self::SCHEMA_VALIDATOR_FAILED, Self::SECRET_DOMAIN_NOT_ALLOWED, Self::SECRET_INPUT_REFUSED, Self::SECRET_PROVIDER_NOT_SHARED, Self::SECRET_UNAVAILABLE, Self::SECRET_UNBOUND, Self::SESSION_BOUND_TO_MACHINE, Self::SESSION_EXPORT_OPEN_FAILED, Self::SETTING_INVALID, Self::SETTING_LOCKED, Self::SETTING_NOT_APPLICABLE, Self::SETTING_UNKNOWN, Self::SITE_PREFERENCES_REFUSED, Self::SKILL_INSTALL_REFUSED, Self::TARGET_NOT_UNIQUE, Self::TOO_MANY_CALLS, Self::TOO_MANY_REDIRECTS, Self::UPGRADE_SOURCE_UNSUPPORTED, Self::VALUE_INVALID, Self::WEBHOOK_INVALID];
+    pub const COLLIE: &[Self] = &[Self::ADDRESS_FAMILY_UNAVAILABLE, Self::ARTIFACT_DOWNLOAD_FAILED, Self::ARTIFACT_UNAVAILABLE_OFFLINE, Self::AUTHORITY_KEY_MISMATCH, Self::BLOCKED, Self::BODY_NOT_FOUND, Self::BODY_UNAVAILABLE, Self::BORROW_REQUIRES_CDP, Self::BROWSER_BORROWED, Self::BROWSER_HOST_OUTDATED, Self::BROWSER_HOST_UNREACHABLE, Self::BROWSER_LAUNCH_FAILED, Self::BROWSER_NEEDS_GUI_SESSION, Self::BROWSER_NOT_INSTALLED, Self::BROWSER_SANDBOX_UNAVAILABLE, Self::CALL_CANCELLED, Self::CAPABILITY_UNAVAILABLE, Self::CDP_COMMAND_REFUSED, Self::CDP_URL_NOT_ALLOWED, Self::CDP_URL_NOT_BROWSER, Self::CDP_URL_UNAUTHORIZED, Self::CDP_URL_UNREACHABLE, Self::CERTIFICATE_CHANGED, Self::CERTIFICATE_INVALID, Self::CHALLENGE_UNSOLVED, Self::CHECKPOINT_BEHIND, Self::CLOSED, Self::CONFINEMENT_UNAVAILABLE, Self::CONNECTION_FORKED, Self::CONNECTION_LOST, Self::CONNECTION_OVERLOADED, Self::DAEMON_DRAINING, Self::DAEMON_UNREACHABLE, Self::DEADLINE_EXCEEDED, Self::DETACH_UNSUPPORTED, Self::DIALOG_ALREADY_HANDLED, Self::DOMAIN_NOT_ALLOWED, Self::EDGE_HANDLERS_UNSUPPORTED, Self::EFFECT_KEY_INVALID, Self::EFFECT_KEY_REUSED, Self::EFFECT_OUTPUT_INVALID, Self::EFFECT_UNCERTAIN, Self::EGRESS_REFUSED, Self::ENGINE_EXITED, Self::ENGINE_NOT_FOUND, Self::ENGINE_OUTPUT_INVALID, Self::ENGINE_PANICKED, Self::EVENT_LOOP_MISMATCH, Self::EXECUTABLE_BLOCKED_BY_SMART_APP_CONTROL, Self::EXTRACT_HANDLER_FAILED, Self::EXTRACTOR_UNAVAILABLE, Self::FILE_WRITE_FAILED, Self::FORMAT_VERSION_UNSUPPORTED, Self::GROUP_EXISTS, Self::GROUP_LEAD_UNREACHABLE, Self::GROUP_MEMBER_EXISTS, Self::GROUP_MEMBER_UNKNOWN, Self::GROUP_POLITENESS_UNSHARED, Self::HEADER_FORBIDDEN, Self::HEADER_VALUE_INVALID, Self::HOOK_DUPLICATE, Self::HOOK_FAILED, Self::HUMAN_PAUSE_DECLINED, Self::INTERNAL, Self::JOIN_TOKEN_REFUSED, Self::LEAD_CANNOT_LEAVE, Self::LEAD_EPOCH_STALE, Self::LEAD_UNCONFIRMED, Self::LEAD_UNREACHABLE, Self::LIMIT_NOT_UNDERSTOOD, Self::LIMIT_RAISE_REFUSED, Self::LIMIT_REACHED, Self::LISTENER_EVENTS_LOST, Self::LISTENER_FAILED, Self::LIVE_VIEW_VIEWER_LIMIT, Self::LOCAL_ADDRESS_UNAVAILABLE, Self::LOGGED_OUT, Self::MODEL_UNAVAILABLE, Self::NAME_LOOKUP_FAILED, Self::NAME_NOT_RESOLVED, Self::NAVIGATION_FAILED, Self::NAVIGATION_INTERRUPTED, Self::NOT_A_DAEMON, Self::NOT_IN_A_GROUP, Self::NOT_IN_PRODUCT, Self::NOT_LEAD_DAEMON, Self::NOT_VERIFIED, Self::NOTIFICATION_CHANNEL_UNAVAILABLE, Self::NOTIFICATION_HANDLER_FAILED, Self::PAGE_CHECK_FAILED, Self::PAGE_CRASHED, Self::PAGE_EVENTS_LOST, Self::PAGE_FUNCTION_FAILED, Self::PAGE_HANDLER_FAILED, Self::PAGE_MEMORY_EXCEEDED, Self::PAGE_NAVIGATED_DURING_CALL, Self::PAGE_VALUE_INVALID, Self::PATH_NOT_WRITABLE, Self::PATH_UNSAFE, Self::PATTERN_UNSUPPORTED, Self::PERSON_REQUIRED, Self::PLUGIN_ARTIFACT_REFUSED, Self::PLUGIN_ATTESTATION_INVALID, Self::PLUGIN_CALL_BACK_REFUSED, Self::PLUGIN_CHANGED, Self::PLUGIN_CRASHED, Self::PLUGIN_DIGEST_MISMATCH, Self::PLUGIN_FETCH_FAILED, Self::PLUGIN_INDEX_STALE, Self::PLUGIN_INSTALLED, Self::PLUGIN_LIMIT_EXCEEDED, Self::PLUGIN_LOCKFILE_INVALID, Self::PLUGIN_MANIFEST_MISMATCH, Self::PLUGIN_NAME_AMBIGUOUS, Self::PLUGIN_NOT_ALLOWED, Self::PLUGIN_PERMISSION_DENIED, Self::PLUGIN_PRICE_UNKNOWN, Self::PLUGIN_PROTOCOL_UNSUPPORTED, Self::PLUGIN_QUARANTINED, Self::PLUGIN_REVOKED, Self::PLUGIN_SIGNER_CHANGED, Self::POLICY_CONFLICT, Self::PROFILE_DIRECTORY_BROWSER_MISMATCH, Self::PROFILE_DIRECTORY_IN_USE, Self::PROFILE_DIRECTORY_NEWER_THAN_BROWSER, Self::PROTOCOL_VERSION_UNSUPPORTED, Self::PROXY_AUTH_FAILED, Self::PROXY_PROVIDER_UNAVAILABLE, Self::PROXY_RELAY_UNAVAILABLE, Self::PROXY_UNAVAILABLE, Self::RECIPE_INVALID, Self::RECORDING_INVALID, Self::REMOTE_DEBUGGING_DISABLED_BY_POLICY, Self::REPLAY_NOT_ALLOWED, Self::RESOURCES_EXHAUSTED, Self::RESPONSE_LIMIT_EXCEEDED, Self::RESPONSE_NOT_JSON, Self::RESPONSE_NOT_RECORDED, Self::RESPONSE_TRUNCATED, Self::ROUTE_ALREADY_HANDLED, Self::RUN_BUSY, Self::RUN_CONFLICT, Self::RUN_ENDED, Self::RUN_ID_INVALID, Self::RUN_IN_USE, Self::RUN_INTERRUPTED, Self::RUN_KEY_MISMATCH, Self::RUN_LIVE, Self::RUN_MOVED, Self::RUN_NOT_FOUND, Self::RUN_NOT_OWNED, Self::RUN_STATE_FILESYSTEM_UNSUPPORTED, Self::RUN_STATE_UNAVAILABLE, Self::RUN_TARGET_UNBUILT, Self::RUNNING_BROWSER_UNSUPPORTED, Self::SAMPLE_REFUSED, Self::SAVED_IDENTITY_MISMATCH, Self::SAVED_IDENTITY_NOT_FOUND, Self::SCHEDULE_CAP_EXCEEDED, Self::SCHEDULE_EXISTS, Self::SCHEDULE_NOT_FOUND, Self::SCHEDULE_TRIGGER_INVALID, Self::SCHEMA_VALIDATOR_FAILED, Self::SECRET_DOMAIN_NOT_ALLOWED, Self::SECRET_INPUT_REFUSED, Self::SECRET_PROVIDER_NOT_SHARED, Self::SECRET_UNAVAILABLE, Self::SECRET_UNBOUND, Self::SESSION_BOUND_TO_MACHINE, Self::SESSION_EXPORT_OPEN_FAILED, Self::SESSION_NOT_SAVABLE, Self::SESSION_RESERVED, Self::SETTING_INVALID, Self::SETTING_LOCKED, Self::SETTING_NOT_APPLICABLE, Self::SETTING_UNKNOWN, Self::SITE_PREFERENCES_REFUSED, Self::SKILL_INSTALL_REFUSED, Self::TARGET_NOT_UNIQUE, Self::TOO_MANY_CALLS, Self::TOO_MANY_REDIRECTS, Self::UPGRADE_SOURCE_UNSUPPORTED, Self::VALUE_INVALID, Self::WEBHOOK_INVALID];
 }

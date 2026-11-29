@@ -293,6 +293,11 @@ impl FingerprintPlan {
         Some(self.identity.as_deref()?.device.as_str())
     }
 
+    /// The Identity profile's User-Agent string, if any (ADR 0035, ADR 0092).
+    pub(crate) fn user_agent(&self) -> Option<&str> {
+        Some(self.identity.as_deref()?.user_agent.as_str())
+    }
+
     /// The values its pages show through the browser's own overrides,
     /// `basic`'s, and the script they run before each document's own,
     /// `js_injection`'s: its Identity profile at the version of the browser

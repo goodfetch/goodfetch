@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Literal, TypeAlias
 
-AuditKind: TypeAlias = Literal["audit_log_anchor", "audit_log_pruned", "certificate_any_used", "certificate_change_accepted", "certificate_exceptions_used", "certificate_pin_forgotten", "certificate_pinned", "consent_domain_allowed", "effect_reconciled", "endpoint_authentication_failed", "endpoint_refusals_folded", "exposed_daemon_set_up", "fingerprint_method_chosen", "lent_page_attached", "operator_policy_written", "personal_data_notice", "plugin_approved", "plugin_change_accepted", "plugin_direct_started", "plugin_index_imported", "plugin_permission_used", "plugin_quarantined", "plugin_reduced_confinement", "plugin_removed", "plugin_revoked", "plugin_secret_value_released", "politeness_weakened", "pressing_harder_value_set", "private_addresses_allowed", "raw_cdp_attached", "refetch_domain_removed", "run_rolled_back", "secret_reference_used", "security_switch_turned_off", "session_exported", "session_imported", "tls_terminated_upstream", "user_configuration_written", "wall_domain_denied"] | str
+AuditKind: TypeAlias = Literal["audit_log_anchor", "audit_log_pruned", "cdp_session_attached", "certificate_any_used", "certificate_change_accepted", "certificate_exceptions_used", "certificate_pin_forgotten", "certificate_pinned", "consent_domain_allowed", "consent_wall_accepted", "effect_reconciled", "endpoint_authentication_failed", "endpoint_refusals_folded", "exposed_daemon_set_up", "filter_list_extra_scriptlets", "fingerprint_method_chosen", "human_pause_ended", "lent_page_attached", "login_borrowed", "login_imported", "operator_policy_written", "personal_data_notice", "plugin_approved", "plugin_change_accepted", "plugin_direct_started", "plugin_index_imported", "plugin_permission_used", "plugin_quarantined", "plugin_reduced_confinement", "plugin_removed", "plugin_revoked", "plugin_secret_value_released", "politeness_weakened", "pressing_harder_value_set", "private_addresses_allowed", "raw_cdp_attached", "refetch_domain_removed", "run_rolled_back", "saved_identity_deleted", "saved_identity_exported", "saved_identity_reused", "saved_identity_saved", "secret_reference_used", "security_switch_turned_off", "session_exported", "session_imported", "tls_terminated_upstream", "user_configuration_written", "wall_allowance_used", "wall_domain_denied"] | str
 """A `audit_kind`, a type both Products share (ADR 0095).
 
 Collie's values below; a value this package does not know is kept as
@@ -15,18 +15,24 @@ received (ADR 0079).
 
 - `audit_log_anchor`: The first entry of a pruned Audit log, in place of the entries `audit.retention` pruned: the last pruned sequence, its hash, from which the rest chains, and the time and layer of the pruning that left it.
 - `audit_log_pruned`: `audit.retention` pruned the Audit log's beginning: the last pruned sequence and its hash, which the anchor carries, and the retention, with the layer that set it.
+- `cdp_session_attached`: A raw CDP session attached to a page through `page.new_cdp_session` (ADR 0085).
 - `certificate_any_used`: A run reached a host whose domain accepts any certificate, `any` (ADR 0042).
 - `certificate_change_accepted`: A person accepted a pinned host's changed certificate, with both hashes (ADR 0042).
 - `certificate_exceptions_used`: The certificate exceptions a run used, once per run, by host and kind (ADR 0042).
 - `certificate_pin_forgotten`: A person removed their pin of a host, and any change waiting for it, so its next connection under trust on first use pins again (ADR 0042).
 - `certificate_pinned`: A host's certificate was pinned on first use under its domain's exception, with the SHA-256 of its public key (ADR 0042).
 - `consent_domain_allowed`: A person added a domain, or `*`, to `consent.domains` in user configuration, so later runs accept its consent walls (ADR 0048), with the warning of what they take on that they were shown (ADR 0052).
+- `consent_wall_accepted`: A consent wall was accepted under an explicit `consent.domains` approval (ADR 0048), naming the domain and the settings layer that approved it.
 - `effect_reconciled`: A person answered about an uncertain Effect (ADRs 0029 and 0106): "it happened", "it did not happen" or "leave uncertain"; `details` give the Run, the Effect journal `entry`, the `key`, the `crawl_request` and the `answer`.
 - `endpoint_authentication_failed`: A listening endpoint refused a request for a missing, wrong, expired or revoked token, a foreign `Host` or a foreign `Origin`, a Connection whose opening sent no `hello` first, in time or within its size limit, or one opened without TLS where the listener serves TLS. `audit.refusals_per_minute` bounds how many one listener records in a minute.
 - `endpoint_refusals_folded`: A listener refused more attempts in a minute than `audit.refusals_per_minute` records: the count of those not recorded one by one, each still logged.
 - `exposed_daemon_set_up`: An Exposed Daemon's setup completed through its setup link (ADR 0049).
+- `filter_list_extra_scriptlets`: Extra Filter-list scriptlets from `filter_lists.extra` ran on a page, recorded under the configuration layer that set the list rather than as the engine's own acceptance (ADR 0047).
 - `fingerprint_method_chosen`: A `stealth` Session opened with a Fingerprint method: the Session, the method, whether it fell back to `basic` because no Goodfetch Chromium exists for the machine (ADR 0035), and whether `stealth.allow_runtime` let its pages turn on the browser's `Runtime` domain.
+- `human_pause_ended`: A Human pause ended by a person's answer (Done, Hand back or Decline) or by its page or browser closing outside every Client (ADR 0113).
 - `lent_page_attached`: A page was lent to the program's own Playwright client (ADR 0089).
+- `login_borrowed`: A browser login was borrowed (`running_browser`, `cdp_url`, or `client_browser`) for a Session (ADR 0056).
+- `login_imported`: A login was imported from a Session source (`state_file`, `cookie_header`, `installed_browser`, or `profile_directory`) into a Session (ADR 0056).
 - `operator_policy_written`: A person wrote the Operator policy through `config.policy_write`, with its digest before and after and each key's values before and after.
 - `personal_data_notice`: A Run's schema marked one or more fields as personal (`"x-goodfetch-personal": true`): the advisory personal-data notice was shown once for the Run, naming the fields, without blocking it (ADR 0016).
 - `plugin_approved`: A person approved a Plugin through `plugin.add`, which wrote `plugins.<name>` into the Operator policy: its name, its digest and each permission approved, with what it lets the Plugin do and what the engine cannot check.
@@ -45,12 +51,17 @@ received (ADR 0079).
 - `raw_cdp_attached`: A raw CDP client attached to a Session's browser.
 - `refetch_domain_removed`: A person removed a domain on which a Run's refetch stopped from the layer of `wall.refetch_domains` that listed it, or replaced `*` there with a list (ADR 0052); `details` give the `domain` and the layer's `domains` after.
 - `run_rolled_back`: A resume asked to roll back the Run's run file on this machine to a Checkpoint behind it, or one this engine could not read, losing the work done since that Checkpoint: the positions of both, the run file's null when unread. It is written before the run file is replaced, and a replacement that then fails leaves that file as it was (ADR 0002).
+- `saved_identity_deleted`: A Saved identity was deleted from the store, either explicitly or on expiry after going unused (ADR 0035).
+- `saved_identity_exported`: A Saved identity was exported as an encrypted session bundle or, by a person at a terminal, as clear-text `storageState` (ADRs 0015 and 0056).
+- `saved_identity_reused`: A Saved identity was opened and reused by a Session (ADR 0035).
+- `saved_identity_saved`: A Session's login or imported state was encrypted and stored as a named Saved identity (ADR 0035).
 - `secret_reference_used`: A Secret reference was resolved and used: its placeholder, its reference and the domain that received it, never its value.
 - `security_switch_turned_off`: A security control was switched off for a run, once per run, with its setting and the layer that set it (ADR 0016).
 - `session_exported`: A Session was exported to an encrypted bundle.
 - `session_imported`: A Session was imported from an encrypted bundle.
 - `tls_terminated_upstream`: An Exposed Daemon started with `daemon.tls.upstream`, TLS terminated in front of it (ADR 0049).
 - `user_configuration_written`: A person wrote user-level values through `config.user_write`, with each key's values before and after.
+- `wall_allowance_used`: A Run used the Wall allowance on a domain in `wall.domains`, recorded once per Run and domain (ADR 0052); `details` give the `domain`, the Wall `kind`, and the `actions` taken.
 - `wall_domain_denied`: A person added a domain to `wall.denied_domains` in the Operator policy, so no run reads past its Walls or refetches its pages (ADR 0052); `details` give the `domain` and the `reason`.
 """
 
@@ -105,12 +116,13 @@ received (ADR 0079).
 - `run`: Runs, Run reports, `recipe_start`, `catalog_run_start`, `schedule_*`, `usage_*`, and Run index reads, with no page tools.
 """
 
-NeedsYouKind: TypeAlias = Literal["certificate_changed", "consent_wall", "limit_reached", "run_stopped_by_limit", "run_stopped_by_storage", "storage_level", "wall_refetch_stopped"] | str
+NeedsYouKind: TypeAlias = Literal["approval_requested", "certificate_changed", "consent_wall", "limit_reached", "run_stopped_by_limit", "run_stopped_by_storage", "storage_level", "wall_refetch_stopped"] | str
 """A `needs_you_kind`, a type both Products share (ADR 0095).
 
 Collie's values below; a value this package does not know is kept as
 received (ADR 0079).
 
+- `approval_requested`: A Client acting for a model or a Recipe run waits for a person's approval of an unlisted domain navigation or a login import, borrow, save, deletion, or export (ADR 0056).
 - `certificate_changed`: A pinned host whose certificate presented another public key, stopped with `certificate_changed` (ADR 0042); `details` give the `host`, the `person` whose known-certificates store holds the pin, and both keys' SHA-256 as `pinned_spki_sha256` and `presented_spki_sha256`; `run` is the Run that met it. Its actions offer `certs.accept` and `certs.forget`, which that person alone answers. It leaves the list once they answer.
 - `consent_wall`: A domain whose consent wall a Run met and left at `consent_required` (ADR 0048), offered for `consent.domains` with `needs_you.allow_consent_domain`, a domain in `wall.denied_domains` too (ADR 0052); `details` give the `domain`, and `run` the last Run that met it. It leaves the list once `consent.domains` in the Operator policy or user configuration covers the domain, or when a person dismisses it.
 - `limit_reached`: A Limit of the Usage ledger reached 100 % in its current period, recorded in the Usage ledger in the same transaction as the Slice that reached it (ADR 0041). `details` give the `limit` as `limit_reached` names it and the `amount` it allows now. Its actions offer `usage.raise`, a person's answer, and `needs_you.dismiss`. It leaves the list once a person raises the Limit with room left, once its period starts again, or when a person dismisses it.
@@ -146,7 +158,7 @@ received (ADR 0079).
 - `verdict_rejected`: A Run's success check rejected its result.
 """
 
-RunWarningCode: TypeAlias = Literal["baseline_unavailable", "block_resources_visible", "browser_build_firefox", "browser_build_outdated", "browser_build_plugin", "browser_build_third_party", "clean_up_rules_fallback", "clean_up_rules_stale", "cpu_throttled", "engine_panicked", "file_write_failed", "filter_vendor_flagged", "fingerprint_basic", "fingerprint_basic_fallback", "fingerprint_js_injection", "fingerprint_none", "human_input_fallback", "no_trace", "path_not_writable", "personal_data_notice", "plugin_figures", "plugin_quantity_above_maximum", "politeness_store_degraded", "proxy_exit_may_change", "stealth_runtime_allowed", "storage_low"] | str
+RunWarningCode: TypeAlias = Literal["baseline_unavailable", "block_resources_visible", "browser_build_firefox", "browser_build_outdated", "browser_build_plugin", "browser_build_third_party", "clean_up_rules_fallback", "clean_up_rules_stale", "cpu_throttled", "device_bound_session_excluded", "device_bound_session_probe_unavailable", "engine_panicked", "file_write_failed", "filter_vendor_flagged", "fingerprint_basic", "fingerprint_basic_fallback", "fingerprint_js_injection", "fingerprint_none", "gpc_forced", "human_input_fallback", "imported_identity_family_differs", "no_trace", "path_not_writable", "personal_data_notice", "plugin_figures", "plugin_quantity_above_maximum", "politeness_store_degraded", "proxy_exit_may_change", "stealth_runtime_allowed", "storage_low"] | str
 """A `run_warning_code`, a type both Products share (ADR 0095).
 
 Collie's values below; a value this package does not know is kept as
@@ -161,6 +173,8 @@ received (ADR 0079).
 - `clean_up_rules_fallback`: The Run holds to other Clean-up rules than `clean_up.update` or `clean_up.version` ask for, such as the embedded part when the daily channel cannot be reached; Provenance names both.
 - `clean_up_rules_stale`: The Run's Clean-up rules are older than 14 days.
 - `cpu_throttled`: The host throttled the engine's CPU.
+- `device_bound_session_excluded`: Refreshed cookies of device-bound sessions were left out of the import; such a login works only in its own browser (ADR 0056).
+- `device_bound_session_probe_unavailable`: The source browser did not support Network.enableDeviceBoundSessions, so device-bound sessions could not be checked during import (ADR 0056).
 - `engine_panicked`: The engine stopped the Run as it stopped on a bug in a part every Run shares; a start with its Run ID resumes it.
 - `file_write_failed`: A file the Run writes, such as a periodic Checkpoint, could not be written to its storage.
 - `filter_vendor_flagged`: A filter list flags a vendor the Run used.
@@ -168,7 +182,9 @@ received (ADR 0079).
 - `fingerprint_basic_fallback`: A Session fell back to the basic fingerprint.
 - `fingerprint_js_injection`: A Session's fingerprint was injected by JavaScript, which a site can detect.
 - `fingerprint_none`: A Session ran with no fingerprint.
+- `gpc_forced`: A Session's `consent.gpc: on` forces Global Privacy Control on a browser identity that does not send it by default, or on a Borrowed browser where only the `Sec-GPC` header is sent without `navigator.globalPrivacyControl`.
 - `human_input_fallback`: A Session's human input fell back to plain input.
+- `imported_identity_family_differs`: The running browser is not of the family that minted the imported cookies, so the Session presents a different browser identity (ADR 0056).
 - `no_trace`: The Run trace stopped at the `critical` storage level or on a failed write ("no trace" mark).
 - `path_not_writable`: A file the Run writes at its end could not be written at its path.
 - `personal_data_notice`: A schema of the Run marked one or more fields as personal (`"x-goodfetch-personal": true`): the advisory personal-data notice was shown once, naming the fields, without blocking the Run (ADR 0016).

@@ -378,6 +378,102 @@ pub struct Operation {
     pub arrived_in: ProtocolVersion,
 }
 
+impl Operation {
+    /// Reads per-field `arrived_in` minor versions from this operation's
+    /// parameter JSON Schema, recursing into nested object properties, `$defs`
+    /// references, `allOf`/`anyOf`/`oneOf` subschemas, and array `items`
+    /// (ADR 0096; ticket #755).
+    ///
+    /// Nested fields are keyed by dotted paths (e.g. `"options.timeout"`, or
+    /// `"items.*.field"` for properties of objects inside an array).
+    #[must_use]
+    pub fn param_field_minors(&self) -> std::collections::BTreeMap<String, ProtocolVersion> {
+        let mut generator = schemars::generate::SchemaSettings::draft2020_12().into_generator();
+        let schema = (self.params)(&mut generator);
+        let mut out = std::collections::BTreeMap::new();
+        let mut root = serde_json::to_value(schema).unwrap_or_default();
+        if let Some(obj) = root.as_object_mut() {
+            obj.insert(
+                "$defs".to_owned(),
+                serde_json::Value::Object(generator.definitions().clone()),
+            );
+        }
+        let mut visited_refs = std::collections::BTreeSet::new();
+        collect_schema_field_minors(&root, &root, "", &mut visited_refs, &mut out);
+        out
+    }
+}
+
+fn parse_protocol_version(raw: &str) -> Option<ProtocolVersion> {
+    let (major, minor) = raw.split_once('.')?;
+    Some(ProtocolVersion {
+        major: major.parse::<u16>().ok()?,
+        minor: minor.parse::<u16>().ok()?,
+    })
+}
+
+fn resolve_schema_ref<'a>(
+    root: &'a serde_json::Value,
+    reference: &str,
+) -> Option<&'a serde_json::Value> {
+    let pointer = reference.strip_prefix('#')?;
+    root.pointer(pointer)
+}
+
+fn collect_schema_field_minors(
+    root: &serde_json::Value,
+    schema: &serde_json::Value,
+    prefix: &str,
+    visited_refs: &mut std::collections::BTreeSet<String>,
+    out: &mut std::collections::BTreeMap<String, ProtocolVersion>,
+) {
+    let Some(obj) = schema.as_object() else {
+        return;
+    };
+    if let Some(reference) = obj.get("$ref").and_then(serde_json::Value::as_str)
+        && visited_refs.insert(format!("{prefix}->{reference}"))
+        && let Some(target) = resolve_schema_ref(root, reference)
+    {
+        collect_schema_field_minors(root, target, prefix, visited_refs, out);
+    }
+    if let Some(props) = obj.get("properties").and_then(serde_json::Value::as_object) {
+        for (name, prop) in props {
+            let path = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}.{name}")
+            };
+            if let Some(raw) = prop.get("arrived_in").and_then(serde_json::Value::as_str)
+                && let Some(version) = parse_protocol_version(raw)
+            {
+                out.entry(path.clone())
+                    .and_modify(|existing| {
+                        if version > *existing {
+                            *existing = version;
+                        }
+                    })
+                    .or_insert(version);
+            }
+            collect_schema_field_minors(root, prop, &path, visited_refs, out);
+        }
+    }
+    for combiner in ["allOf", "anyOf", "oneOf"] {
+        if let Some(subschemas) = obj.get(combiner).and_then(serde_json::Value::as_array) {
+            for sub in subschemas {
+                collect_schema_field_minors(root, sub, prefix, visited_refs, out);
+            }
+        }
+    }
+    if let Some(items) = obj.get("items") {
+        let item_prefix = if prefix.is_empty() {
+            "*".to_owned()
+        } else {
+            format!("{prefix}.*")
+        };
+        collect_schema_field_minors(root, items, &item_prefix, visited_refs, out);
+    }
+}
+
 /// The stream of values a sequence's call takes from the Client (ADR
 /// 0024): the Client sends them in notifications, never more than the
 /// credits the engine granted the call, and a command line reads them from

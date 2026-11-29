@@ -10,8 +10,6 @@
     reason = "the multi-process seeded-kill scenario verifies join, kill, fail-closed, restart and leave in sequence"
 )]
 
-use std::io::{BufRead as _, BufReader};
-use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use goodfetch_engine::ledger::Ledger;
@@ -19,12 +17,13 @@ use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::Surface;
 use goodfetch_protocol::home::DaemonFile;
 use goodfetch_test_client::{Attached, DaemonClient, Hello, HomeLayout};
-use goodfetch_test_support::{
-    BROWSERS_PATH_VARIABLE, ProvingGround, RuntimeFile, TestEnv, browser_cache, cli,
-};
+use goodfetch_test_support::{BROWSERS_PATH_VARIABLE, ProvingGround, TestEnv, browser_cache, cli};
 use serde_json::{Map, Value, json};
 
 use crate::daemon::{StopsTheDaemon, short_idle};
+use crate::group::{
+    allow_per_daemon_politeness, answered_with_browsers as answered, spawn_launched_daemon,
+};
 use crate::ops::{Browsers, get as ops_get, with_ops};
 
 const COLLIE: &str = env!("CARGO_BIN_EXE_goodfetch-collie");
@@ -40,27 +39,6 @@ fn resolving(proving_ground: &ProvingGround) -> Value {
         "network": { "resolve": resolve },
         "egress": { "private_ranges": resolve.keys().collect::<Vec<_>>() },
     })
-}
-
-fn answered(env: &TestEnv, browsers: &str, args: &[&str], definition: &str) -> Value {
-    let checked = cli(env, COLLIE)
-        .env(BROWSERS_PATH_VARIABLE, browsers)
-        .args(args)
-        .arg("--json")
-        .json(definition)
-        .unwrap();
-    assert_eq!(checked.output.exit, Some(0), "{}", checked.output);
-    checked.documents[0].clone()
-}
-
-fn allow_per_daemon_politeness(env: &TestEnv) {
-    let layout = HomeLayout::of(env.home());
-    std::fs::create_dir_all(layout.per_major()).unwrap();
-    std::fs::write(
-        layout.operator_policy(),
-        "version = \"0.1\"\n\n[settings.politeness]\nsharing = \"per_daemon\"\n",
-    )
-    .unwrap();
 }
 
 /// Kills the Group member at a seeded moment while an Attached engine beside
@@ -105,18 +83,7 @@ fn killed_group_member_at_seeded_moment_prevents_attached_engine_from_passing_gr
     let minted = answered(&lead, &cache, &["group", "token"], "JoinTokenMinted");
 
     // Start worker's Daemon as a tracked child process so we can kill it cleanly by PID.
-    let mut command = worker.process_command(COLLIE);
-    command
-        .env(BROWSERS_PATH_VARIABLE, &cache)
-        .args(["daemon", "launched"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let worker_proc = worker.spawn(&mut command).unwrap();
-    let mut ready_line = String::new();
-    BufReader::new(worker_proc.child().stdout.take().unwrap())
-        .read_line(&mut ready_line)
-        .unwrap();
-    let _worker_runtime: RuntimeFile = serde_json::from_str(&ready_line).unwrap();
+    let worker_proc = spawn_launched_daemon(&worker, &cache);
 
     let _joined = answered(
         &worker,

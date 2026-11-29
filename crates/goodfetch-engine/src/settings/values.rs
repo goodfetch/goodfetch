@@ -15,9 +15,13 @@ use goodfetch_protocol::catalog::{Product, Setting};
 use goodfetch_protocol::entries::others_part;
 use goodfetch_protocol::plugin::hook::HOOKS;
 use goodfetch_protocol::plugin::settings::{PLUGINS, PluginEntry};
+use goodfetch_protocol::secrets::code_sources::CODE_SOURCES;
 use goodfetch_protocol::secrets::placeholders::SECRETS_PLACEHOLDERS;
+use goodfetch_protocol::settings::http_credentials::HttpCredential;
 use goodfetch_protocol::settings::session_source::SessionSource;
-use goodfetch_protocol::settings::{RunOrigin, SESSION_SOURCE, SettingsLayer};
+use goodfetch_protocol::settings::{
+    RunOrigin, SESSION_HTTP_CREDENTIALS, SESSION_SOURCE, SettingsLayer,
+};
 use serde_json::{Map, Value};
 
 use super::error::SettingsError;
@@ -280,6 +284,11 @@ fn leaf(
     {
         check_session_source(&source, Some(layer))?;
     }
+    if name == SESSION_HTTP_CREDENTIALS.name
+        && let Ok(entries) = serde_json::from_value::<Vec<HttpCredential>>(value.clone())
+    {
+        check_http_credentials(&entries, Some(layer))?;
+    }
     let Some(part) = others_part(key.setting, value, engine) else {
         values.applied.insert(name, value.clone());
         return Ok(());
@@ -328,6 +337,40 @@ pub fn check_session_source(
             _ => Ok(()),
         }
     })
+}
+
+/// Checks that each entry of `session.http_credentials` lists only registrable
+/// domains (or `*`, an address, or a host the Public Suffix List gives none,
+/// ADR 0092).
+///
+/// # Errors
+///
+/// [`SettingsError::NotRegistrable`] for the first domain that lies below its
+/// registrable domain, naming that registrable domain.
+pub(super) fn check_http_credentials(
+    entries: &[HttpCredential],
+    layer: Option<SettingsLayer>,
+) -> Result<(), SettingsError> {
+    entries
+        .iter()
+        .flat_map(|entry| entry.domains.iter())
+        .try_for_each(|domain| {
+            if domain == "*" {
+                return Ok(());
+            }
+            let Some(key) = host_name::key(domain) else {
+                return Ok(());
+            };
+            match host_name::registrable(&key) {
+                Some(registrable) if registrable != key => Err(SettingsError::NotRegistrable {
+                    key: SESSION_HTTP_CREDENTIALS.name.to_owned(),
+                    layer,
+                    domain: domain.clone(),
+                    registrable: registrable.to_owned(),
+                }),
+                _ => Ok(()),
+            }
+        })
 }
 
 /// Refuses `plugins`' entries, given in `layer`, which is no Operator
@@ -409,8 +452,10 @@ pub(crate) fn over(setting: &Setting, below: &Value, value: &Value) -> Value {
 }
 
 /// Whether a nearer layer's object for `setting` sets each of its entries
-/// on its own, over the entries beneath it: `secrets.placeholders` and
-/// `plugins` ([`over`]).
+/// on its own, over the entries beneath it: `secrets.placeholders`,
+/// `code_sources`, and `plugins` ([`over`]).
 pub(crate) fn by_entry(setting: &Setting) -> bool {
-    setting.name == SECRETS_PLACEHOLDERS.name || setting.name == PLUGINS.name
+    setting.name == SECRETS_PLACEHOLDERS.name
+        || setting.name == CODE_SOURCES.name
+        || setting.name == PLUGINS.name
 }

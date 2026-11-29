@@ -220,17 +220,43 @@ pub(crate) enum Access {
     LiveView(Arc<dyn DaemonSide>, Arc<Authorities>),
     /// An Attached engine's private endpoint: its token.
     PrivateEndpoint(Arc<str>),
+    /// A Browser host listening for an engine (`browser-host --listen`,
+    /// ADRs 0022 and 0096): requires its token, accepts engines of either
+    /// Product as Collie under `LowerMinor`.
+    BrowserHost(Arc<str>, crate::run_trace::TraceMirror),
+    /// A Browser host that connected out to an engine (`browser-host --connect`,
+    /// ADR 0056): already authenticated by its outbound `hello`, ready to serve
+    /// Session operations.
+    BrowserHostOutbound(crate::run_trace::TraceMirror),
 }
 
 impl Access {
+    /// The Run-trace mirror for a Browser host Connection, if any.
+    fn trace_mirror(&self) -> Option<crate::run_trace::TraceMirror> {
+        match self {
+            Self::BrowserHost(_, mirror) | Self::BrowserHostOutbound(mirror) => {
+                Some(mirror.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// The handshake role this access mode accepts.
+    const fn handshake_role(&self) -> handshake::Role {
+        match self {
+            Self::BrowserHost(..) => handshake::Role::BrowserHost,
+            _ => handshake::Role::Engine,
+        }
+    }
+
     /// The token its `hello` must carry, if any.
     fn token(&self) -> Option<&str> {
         match self {
-            Self::Attached(..) => None,
+            Self::Attached(..) | Self::BrowserHostOutbound(_) => None,
             Self::Daemon(daemon) | Self::Exposed(daemon, _) | Self::LiveView(daemon, _) => {
                 Some(daemon.token())
             }
-            Self::PrivateEndpoint(token) => Some(token),
+            Self::PrivateEndpoint(token) | Self::BrowserHost(token, _) => Some(token),
         }
     }
 
@@ -244,7 +270,11 @@ impl Access {
         let carriage = match self {
             _ if behind_gateway => Carriage::Remote,
             Self::Exposed(..) | Self::LiveView(..) => Carriage::Remote,
-            Self::Attached(..) | Self::Daemon(_) | Self::PrivateEndpoint(_) => Carriage::Local,
+            Self::Attached(..)
+            | Self::Daemon(_)
+            | Self::PrivateEndpoint(_)
+            | Self::BrowserHost(..)
+            | Self::BrowserHostOutbound(_) => Carriage::Local,
         };
         Principal::of(carriage)
     }
@@ -255,7 +285,10 @@ impl Access {
             Self::Daemon(daemon) | Self::Exposed(daemon, _) | Self::LiveView(daemon, _) => {
                 Some(Arc::clone(daemon))
             }
-            Self::Attached(..) | Self::PrivateEndpoint(_) => None,
+            Self::Attached(..)
+            | Self::PrivateEndpoint(_)
+            | Self::BrowserHost(..)
+            | Self::BrowserHostOutbound(_) => None,
         }
     }
 
@@ -266,7 +299,9 @@ impl Access {
         match self {
             Self::Attached(..) => Listener::Stdio,
             Self::Daemon(_) => Listener::DaemonSocket,
-            Self::Exposed(..) => Listener::ExposedDaemon,
+            Self::Exposed(..) | Self::BrowserHost(..) | Self::BrowserHostOutbound(_) => {
+                Listener::ExposedDaemon
+            }
             Self::LiveView(..) => Listener::LiveView,
             Self::PrivateEndpoint(_) => Listener::PrivateEndpoint,
         }
@@ -440,7 +475,11 @@ async fn carriage(
                 Forwarded::Ignored,
                 &[Path::LiveView],
             ),
-            Access::Attached(..) | Access::Daemon(_) | Access::PrivateEndpoint(_) => {
+            Access::Attached(..)
+            | Access::Daemon(_)
+            | Access::PrivateEndpoint(_)
+            | Access::BrowserHost(..)
+            | Access::BrowserHostOutbound(_) => {
                 let (reader, writer) = connection.split();
                 let reader = Prefixed::new(Vec::new(), reader);
                 return Some(Way::Protocol(
@@ -612,6 +651,8 @@ async fn terminated(
 
 /// Serves `connection` until it ends, its tasks those of `owner`, its calls
 /// given `engine`, lingering on its clock after the engine closes it.
+/// Returns `true` when the Connection opened via an accepted `hello` (or was
+/// pre-authenticated outbound).
 ///
 /// # Cancel safety
 ///
@@ -625,7 +666,7 @@ pub(crate) async fn serve(
     events: Events,
     access: Access,
     engine: EngineContext,
-) {
+) -> bool {
     let metrics = dispatch.metrics.clone();
     let serving = async {
         let (opening, machine) = Opening::of(&access, &engine).await.unzip();
@@ -649,9 +690,10 @@ pub(crate) async fn serve(
             Some(Way::Protocol(reading, writing, listener)) => (reading, writing, listener),
             Some(Way::LiveView(socket)) => {
                 let opened = opening.zip(machine);
-                return watch(*socket, &access, dispatch.masks.clone(), opened, &engine).await;
+                watch(*socket, &access, dispatch.masks.clone(), opened, &engine).await;
+                return false;
             }
-            None => return,
+            None => return false,
         };
         serve_carried(
             dispatch,
@@ -667,18 +709,21 @@ pub(crate) async fn serve(
             access,
             engine,
         )
-        .await;
+        .await
     };
     // The serving task's watch (ADR 0148): its own panic, such as one
     // while it handles a message, ends only its Connection, which its
     // caller then stops as when its Client went away.
-    if AssertUnwindSafe(serving).catch_unwind().await.is_err() {
+    if let Ok(authenticated) = AssertUnwindSafe(serving).catch_unwind().await {
+        authenticated
+    } else {
         metrics.panicked(PanicEnded::Connection);
         tracing::error!(
             owner = OwnerKind::Connection.as_str(),
             crash_report = crash_report::take_written().as_deref(),
             "the task that serves a Connection panicked; the Connection ends"
         );
+        false
     }
 }
 
@@ -701,7 +746,7 @@ async fn serve_carried(
     events: Events,
     access: Access,
     engine: EngineContext,
-) {
+) -> bool {
     let clock = engine.clock();
     let Carried {
         mut reading,
@@ -750,6 +795,79 @@ async fn serve_carried(
         }
     });
     let runs = runs.for_client(client.clone());
+    let (connection, state) = open_context(
+        &dispatch, client, runs, events, engine, daemon, &access, log,
+    );
+    let trace_mirror = access.trace_mirror();
+    if let Some(mirror) = &trace_mirror {
+        mirror.attach(outgoing.clone());
+        connection
+            .engine
+            .known_certificates()
+            .attach_mirror(outgoing.clone());
+    }
+    let mut session = Session {
+        dispatch,
+        owner,
+        outgoing,
+        completed,
+        completions,
+        own_task_panicked: false,
+        in_flight: BTreeMap::new(),
+        state,
+        connection,
+        requests,
+        pending: BTreeMap::new(),
+        opened_client: None,
+        access,
+        listener,
+        opening,
+        closing,
+        fallback_trace: None,
+        single_request: false,
+    };
+    let ended = session.run(&mut reading).await;
+    if let Some(mirror) = &trace_mirror {
+        mirror.detach();
+        session
+            .connection
+            .engine
+            .known_certificates()
+            .detach_mirror();
+    }
+    let authenticated = session.connection.surface.get().is_some();
+    logging.cancel();
+    session.cancel_in_flight();
+    session.close_requests().await;
+    drop(session);
+    owner.wait().await;
+    let panicked = owner.has_panicked();
+    if panicked {
+        metrics.panicked(PanicEnded::Connection);
+    }
+    if !ended && !panicked {
+        linger(&mut reading, clock).await;
+    }
+    authenticated
+}
+
+/// Builds the Connection's [`ConnectionContext`] and initial [`ConnectionState`],
+/// pre-authenticating an outbound Browser host connection whose `hello` already
+/// succeeded.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "assembles ConnectionContext's fields from serve_carried"
+)]
+fn open_context(
+    dispatch: &Dispatch,
+    client: Client,
+    runs: Runs,
+    events: Events,
+    engine: EngineContext,
+    daemon: Option<Arc<dyn DaemonSide>>,
+    access: &Access,
+    log: ConnectionLog,
+) -> (Arc<ConnectionContext>, ConnectionState) {
     let connection = Arc::new(ConnectionContext {
         identity: Arc::clone(&dispatch.identity),
         client,
@@ -769,42 +887,18 @@ async fn serve_carried(
         exposed: matches!(access, Access::Exposed(..)),
         log,
     });
-    let mut session = Session {
-        dispatch,
-        owner,
-        outgoing,
-        completed,
-        completions,
-        own_task_panicked: false,
-        in_flight: BTreeMap::new(),
-        state: ConnectionState::Opening,
-        connection,
-        requests,
-        pending: BTreeMap::new(),
-        opened_client: None,
-        access,
-        listener,
-        opening,
-        closing,
-        fallback_trace: None,
-        single_request: false,
+    let state = if matches!(access, Access::BrowserHostOutbound(_)) {
+        let _ = connection.principal.set(Principal::of(Carriage::Local));
+        let _ = connection.surface.set(Surface::Rust);
+        let _ = connection.form.set(Form::Catalog);
+        let _ = connection.behind_gateway.set(false);
+        let _ = connection.settings.set(Map::new());
+        let _ = connection.registered.set(Map::new());
+        ConnectionState::Open
+    } else {
+        ConnectionState::Opening
     };
-    let ended = session.run(&mut reading).await;
-    logging.cancel();
-    session.cancel_in_flight();
-    session.close_requests().await;
-    drop(session);
-    owner.wait().await;
-    // Every task of its owner ended, so a panic among them was told, even
-    // one the serving loop met first as its writer gone (ADR 0148): it
-    // counts once, and the Connection ends without lingering.
-    let panicked = owner.has_panicked();
-    if panicked {
-        metrics.panicked(PanicEnded::Connection);
-    }
-    if !ended && !panicked {
-        linger(&mut reading, clock).await;
-    }
+    (connection, state)
 }
 
 /// Once the engine closed a Connection whose Client still sends, such as
@@ -1174,7 +1268,13 @@ impl Session<'_> {
             (ConnectionEffect::Handshake, Message::Hello(id, call)) => self.open(id, &call).await,
             (ConnectionEffect::Serve, Message::Request(id, call)) => self.request(id, &call).await,
             (ConnectionEffect::Serve, Message::Notification(notification)) => {
-                self.notification(notification);
+                if notification.method() == crate::known_certificates::CERT_PINS_NOTIFICATION
+                    && self.access.trace_mirror().is_some()
+                {
+                    self.seed_cert_pins(&notification).await;
+                } else {
+                    self.notification(notification);
+                }
                 Flow::Continue
             }
             (ConnectionEffect::Serve, Message::Reply { id, answer }) => {
@@ -1353,6 +1453,7 @@ impl Session<'_> {
                 &self.dispatch.identity,
                 self.connection.events.instance(),
                 &hello,
+                self.access.handshake_role(),
             )
             .map(|accepted| {
                 let surface = accepted.surface;
@@ -1957,6 +2058,48 @@ impl Session<'_> {
                 self.in_flight.remove(&id);
             }
             Told::OwnTaskPanicked => self.own_task_panicked = true,
+        }
+    }
+
+    /// Imports certificate pins synced from the driving engine into this
+    /// Browser host's known-certificates store before `run.start` runs
+    /// (ADR 0042; ticket #754).
+    async fn seed_cert_pins(&self, notification: &Call) {
+        #[derive(serde::Deserialize)]
+        struct SeededPin {
+            host: String,
+            spki_sha256: String,
+            pinned_at: String,
+            run_id: Option<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Params {
+            person: String,
+            pins: Vec<SeededPin>,
+        }
+        let Some(Params { person, pins }) = read_params(notification) else {
+            tracing::debug!("a `$/cert_pins` notification was unreadable");
+            return;
+        };
+        let store = self.connection.engine.known_certificates();
+        for entry in pins {
+            let Some(key) = crate::known_certificates::KeyHash::from_text(&entry.spki_sha256)
+            else {
+                continue;
+            };
+            let Ok(pinned_at) = entry.pinned_at.parse::<jiff::Timestamp>() else {
+                continue;
+            };
+            let run_id = entry
+                .run_id
+                .as_deref()
+                .and_then(|raw| goodfetch_protocol::run::RunId::parse(raw).ok());
+            if let Err(error) = store
+                .seed_pin(&person, &entry.host, &key, run_id.as_ref(), pinned_at)
+                .await
+            {
+                tracing::warn!(host = %entry.host, %error, "could not seed synced certificate pin on Browser host");
+            }
         }
     }
 
@@ -2709,7 +2852,12 @@ pub(crate) async fn check_http_hello(
     daemon: &dyn DaemonSide,
     hello: &HelloParams,
 ) -> Result<(), CallError> {
-    match handshake::answer(&dispatch.identity, events.instance(), hello) {
+    match handshake::answer(
+        &dispatch.identity,
+        events.instance(),
+        hello,
+        handshake::Role::Engine,
+    ) {
         Ok(_) => Ok(()),
         Err(refusal) => {
             let handover = if refusal.by_product_or_version() {
@@ -2789,7 +2937,12 @@ async fn resolve_http_records_setup(
 ) -> Result<(handshake::Accepted, Handler, &'static str), HttpAnswer> {
     let accepted = match hello {
         Some(hello) => {
-            match handshake::answer(&context.dispatch.identity, context.events.instance(), hello) {
+            match handshake::answer(
+                &context.dispatch.identity,
+                context.events.instance(),
+                hello,
+                handshake::Role::Engine,
+            ) {
                 Ok(accepted) => {
                     record(HELLO, None);
                     Some(accepted)
@@ -2875,6 +3028,7 @@ async fn resolve_http_records_setup(
             &context.dispatch.identity,
             context.events.instance(),
             &default_hello,
+            handshake::Role::Engine,
         )
         .ok()
         .expect("invariant: default HTTP listener hello matches this engine")
@@ -3081,6 +3235,7 @@ async fn serve_http_inner(
         &context.dispatch.identity,
         context.events.instance(),
         &request.hello,
+        handshake::Role::Engine,
     ) {
         Ok(accepted) => accepted,
         Err(refusal) => {

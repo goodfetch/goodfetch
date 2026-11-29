@@ -135,13 +135,13 @@ awaiting = 1509
 id = "older-engine-current-browser-host"
 product = "collie"
 minutes = 4
-awaiting = 755
+browser_host_skew = "older_engine"
 
 [[check]]
 id = "current-engine-older-browser-host"
 product = "collie"
 minutes = 4
-awaiting = 755
+browser_host_skew = "older_host"
 
 # Older first-party Plugins through their kind's suite.
 

@@ -6,6 +6,7 @@ import type { CollieOperationTypes } from "./operations.ts";
 
 /** The names of the types Collie's table holds. */
 export type CollieWireType =
+  | "AddCookiesParams"
   | "AddInitScriptParams"
   | "AppliedLimit"
   | "Approvals"
@@ -24,6 +25,13 @@ export type CollieWireType =
   | "CacheVerified"
   | "CatalogRunStartParams"
   | "CatalogTarget"
+  | "CdpEndpointCloseParams"
+  | "CdpEndpointOpened"
+  | "CdpSessionCloseParams"
+  | "CdpSessionEvent"
+  | "CdpSessionOnParams"
+  | "CdpSessionOpened"
+  | "CdpSessionSendParams"
   | "CdpUrlNotBrowserDetails"
   | "CertificateChangedDetails"
   | "CertificateExceptionMark"
@@ -38,12 +46,14 @@ export type CollieWireType =
   | "CheckpointStreamed"
   | "CleanUpRulesReport"
   | "CleanUpRulesSwitch"
+  | "ClearCookiesParams"
   | "ClickParams"
   | "Concurrency"
   | "ConfigExplainParams"
   | "ConformanceResult"
   | "ConsoleLocation"
   | "ConsoleMessage"
+  | "Cookie"
   | "CpuReading"
   | "DaemonState"
   | "DaemonStopping"
@@ -54,6 +64,7 @@ export type CollieWireType =
   | "DialogAlreadyHandledDetails"
   | "DialogDismissParams"
   | "DialogHandleParams"
+  | "DomainCookieExpiry"
   | "DownloadProgress"
   | "DownloadSaveAsParams"
   | "EffectAttempt"
@@ -89,6 +100,12 @@ export type CollieWireType =
   | "HelloResult"
   | "HookFailedDetails"
   | "HumanPause"
+  | "HumanPauseResult"
+  | "IdentityExportParams"
+  | "IdentityExported"
+  | "IdentityImportParams"
+  | "IdentityList"
+  | "IdentityStorageStateExported"
   | "IndexEntry"
   | "InstalledPluginApprovals"
   | "InstalledPluginInfo"
@@ -100,6 +117,10 @@ export type CollieWireType =
   | "KeyValueStoreKeysParams"
   | "KeyValueStoreSetBytesParams"
   | "KeyValueStoreSetParams"
+  | "KeyboardInsertTextParams"
+  | "KeyboardKeyParams"
+  | "KeyboardPressParams"
+  | "KeyboardTypeParams"
   | "KindConcurrency"
   | "KindUsage"
   | "LastRead"
@@ -122,12 +143,18 @@ export type CollieWireType =
   | "ModelCounts"
   | "ModelUnavailableDetails"
   | "ModelUsage"
+  | "MouseButtonParams"
+  | "MouseClickParams"
+  | "MouseDblclickParams"
+  | "MouseMoveParams"
+  | "MouseWheelParams"
   | "NameNotResolvedDetails"
   | "Navigated"
   | "NeedsYouChange"
   | "NeedsYouItem"
   | "NeedsYouList"
   | "NeedsYouRemoveRefetchDomainParams"
+  | "NewCookie"
   | "NewPageParams"
   | "NewSessionPageParams"
   | "NewSessionParams"
@@ -147,18 +174,23 @@ export type CollieWireType =
   | "PageField"
   | "PageFired"
   | "PageFormats"
+  | "PageLendParams"
   | "PageMemoryExceededDetails"
   | "PageNavigatedDuringCallDetails"
+  | "PageNewCdpSessionParams"
   | "PageOnDialogParams"
   | "PageOnParams"
   | "PageOpened"
   | "PageParams"
+  | "PagePauseAnswerParams"
+  | "PagePauseParams"
   | "PagePopup"
   | "PageReadParams"
   | "PageRequest"
   | "PageRequestParams"
   | "PageResponse"
   | "PageRouteParams"
+  | "PageStorageParams"
   | "PageWebSocket"
   | "PathNotWritableDetails"
   | "PaymentMark"
@@ -211,6 +243,7 @@ export type CollieWireType =
   | "RunAbortParams"
   | "RunAborting"
   | "RunAxes"
+  | "RunBorrowParams"
   | "RunCheckpointParams"
   | "RunCheckpointing"
   | "RunDiscarded"
@@ -239,6 +272,8 @@ export type CollieWireType =
   | "RunTrace"
   | "RunTraceResult"
   | "RunUsage"
+  | "SaveIdentityParams"
+  | "SavedIdentityInfo"
   | "ScheduleCapExceededDetails"
   | "ScheduleCreateParams"
   | "ScheduleCreated"
@@ -254,9 +289,14 @@ export type CollieWireType =
   | "ScheduleTrigger"
   | "SchemaValidatorFailedDetails"
   | "SecretsResolveParams"
+  | "SessionCookiesParams"
+  | "SessionCookiesResult"
+  | "SessionLoginHandleParams"
+  | "SessionOnLoginParams"
   | "SessionOnParams"
   | "SessionOpened"
   | "SessionParams"
+  | "SessionReservedDetails"
   | "SessionRouteParams"
   | "SessionSource"
   | "SetLogLevelParams"
@@ -276,6 +316,7 @@ export type CollieWireType =
   | "ThinNotification"
   | "TierProvenance"
   | "TimeRange"
+  | "TouchscreenTapParams"
   | "TraceSaveAsParams"
   | "TraceStreamParams"
   | "TransformProvenance"
@@ -299,6 +340,7 @@ export type CollieWireType =
 /** Where Collie's types, operation params and results and event payloads hold fields the engine names otherwise, and points in time, which a program reads as `Date`s (ADRs 0092 and 0099). */
 export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieEventPayloads & string, CollieWireType> = {
   types: {
+    "AddCookiesParams": { fields: { "cookies": ["cookies", { items: { type: "NewCookie" } }], "session_id": "sessionId" } },
     "AddInitScriptParams": { fields: { "page_id": "pageId" } },
     "AppliedLimit": { fields: { "period": ["period", { type: "Period" }], "resets_at": ["resetsAt", "time"], "set_by": "setBy", "usage_kind": "usageKind" } },
     "Approvals": { fields: { "page_script": "pageScript", "secret_values": "secretValues", "session_credentials": "sessionCredentials", "target_connections": "targetConnections" } },
@@ -317,6 +359,13 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "CacheVerified": { fields: { "damaged": ["damaged", { items: { type: "CacheDamage" } }] } },
     "CatalogRunStartParams": { fields: { "group_member": "groupMember", "limits": ["limits", { items: { type: "RunLimit" } }], "recording_bytes": "recordingBytes", "run_id": "runId", "target": ["target", { type: "CatalogTarget" }] } },
     "CatalogTarget": { fields: { "max_steps": "maxSteps" } },
+    "CdpEndpointCloseParams": { fields: { "cdp_endpoint_id": "cdpEndpointId" } },
+    "CdpEndpointOpened": { fields: { "cdp_endpoint_id": "cdpEndpointId" } },
+    "CdpSessionCloseParams": { fields: { "cdp_session_id": "cdpSessionId" } },
+    "CdpSessionEvent": { fields: { "cdp_session_id": "cdpSessionId" } },
+    "CdpSessionOnParams": { fields: { "cdp_session_id": "cdpSessionId" } },
+    "CdpSessionOpened": { fields: { "cdp_session_id": "cdpSessionId" } },
+    "CdpSessionSendParams": { fields: { "cdp_session_id": "cdpSessionId" } },
     "CdpUrlNotBrowserDetails": { fields: { "browser_url": "browserURL" } },
     "CertificateChangedDetails": { fields: { "pinned_spki_sha256": "pinnedSpkiSha256", "presented_spki_sha256": "presentedSpkiSha256" } },
     "CertificateExceptionMark": { fields: { "spki_sha256": "spkiSha256" } },
@@ -331,12 +380,14 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "CheckpointStreamed": { fields: { "run_epoch": "runEpoch" } },
     "CleanUpRulesReport": { fields: { "published_at": ["publishedAt", "time"], "switches": ["switches", { items: { type: "CleanUpRulesSwitch" } }] } },
     "CleanUpRulesSwitch": { fields: { "from_version": "fromVersion", "published_at": ["publishedAt", "time"], "switched_at": ["switchedAt", "time"], "to_version": "toVersion" } },
+    "ClearCookiesParams": { fields: { "session_id": "sessionId" } },
     "ClickParams": { fields: { "locator": ["locator", { type: "Locator" }] } },
     "Concurrency": { fields: { "browser_page": ["browserPage", { type: "KindConcurrency" }], "http": ["http", { type: "KindConcurrency" }], "model_call": ["modelCall", { type: "KindConcurrency" }] } },
     "ConfigExplainParams": { fields: { "missing_project": "missingProject", "run_id": "runId" } },
     "ConformanceResult": { fields: { "engine_version": "engineVersion" } },
     "ConsoleLocation": { fields: { "column_number": "columnNumber", "line_number": "lineNumber" } },
     "ConsoleMessage": { fields: { "location": ["location", { type: "ConsoleLocation" }], "page_id": "pageId" } },
+    "Cookie": { fields: { "expires": ["expires", "time"], "http_only": "httpOnly", "same_site": "sameSite" } },
     "CpuReading": { fields: { "tokio_busy": "tokioBusy" } },
     "DaemonState": { fields: { "http_listener": "httpListener", "idle_timeout": "idleTimeout", "kept_alive": "keptAlive", "live_runs": "liveRuns", "live_view": "liveView", "product_version": "productVersion" } },
     "DaemonStopping": { fields: { "live_runs": "liveRuns" } },
@@ -347,6 +398,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "DialogAlreadyHandledDetails": { fields: { "dialog_id": "dialogId" } },
     "DialogDismissParams": { fields: { "dialog_id": "dialogId" } },
     "DialogHandleParams": { fields: { "dialog": ["dialog", { type: "Dialog" }], "dialog_id": "dialogId", "page_id": "pageId" } },
+    "DomainCookieExpiry": { fields: { "earliest_expiry": ["earliestExpiry", "time"] } },
     "DownloadProgress": { fields: { "received_bytes": "receivedBytes", "total_bytes": "totalBytes" } },
     "DownloadSaveAsParams": { fields: { "download_id": "downloadId" } },
     "EffectAttempt": { fields: { "crawl_request_id": "crawlRequestId", "lease_epoch": "leaseEpoch" } },
@@ -382,6 +434,12 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "HelloResult": { fields: { "engine_instance": "engineInstance", "max_calls_in_flight": "maxCallsInFlight", "private_endpoint": ["privateEndpoint", { type: "PrivateEndpoint" }], "product_version": "productVersion", "protocol_version": "protocolVersion" } },
     "HookFailedDetails": { fields: { "exception_message": "exceptionMessage", "exception_stack": "exceptionStack", "exception_type": "exceptionType", "wrapped_code": "wrappedCode" } },
     "HumanPause": { fields: { "deadline": ["deadline", "time"], "raised_by": "raisedBy", "since": ["since", "time"] } },
+    "HumanPauseResult": { fields: { "resolved_by": "resolvedBy" } },
+    "IdentityExportParams": { fields: { "public_key": "publicKey" } },
+    "IdentityExported": { fields: { "cookie_count": "cookieCount", "origin_count": "originCount" } },
+    "IdentityImportParams": { fields: { "access_mode": "accessMode", "proxy_country": "proxyCountry", "proxy_kind": "proxyKind", "proxy_server": "proxyServer", "source": ["source", { type: "SessionSource" }], "timezone_id": "timezoneId" } },
+    "IdentityList": { fields: { "identities": ["identities", { items: { type: "SavedIdentityInfo" } }] } },
+    "IdentityStorageStateExported": { fields: { "cookie_count": "cookieCount", "origin_count": "originCount", "storage_state": "storageState" } },
     "IndexEntry": { fields: { "conformance": ["conformance", { items: { type: "ConformanceResult" } }] } },
     "InstalledPluginApprovals": { fields: { "approved": ["approved", { type: "Approvals" }] } },
     "InstalledPluginInfo": { fields: { "approvals": ["approvals", { type: "InstalledPluginApprovals" }], "available_in_product": "availableInProduct", "conformance": ["conformance", { items: { type: "ConformanceResult" } }], "network_level": "networkLevel", "settings_schema": "settingsSchema", "unsupported_kinds": "unsupportedKinds" } },
@@ -393,6 +451,10 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "KeyValueStoreKeysParams": { fields: { "run_id": "runId" } },
     "KeyValueStoreSetBytesParams": { fields: { "attempt": ["attempt", { type: "KeyValueStoreAttempt" }], "content_type": "contentType", "run_id": "runId" } },
     "KeyValueStoreSetParams": { fields: { "attempt": ["attempt", { type: "KeyValueStoreAttempt" }], "run_id": "runId" } },
+    "KeyboardInsertTextParams": { fields: { "page_id": "pageId" } },
+    "KeyboardKeyParams": { fields: { "page_id": "pageId" } },
+    "KeyboardPressParams": { fields: { "page_id": "pageId" } },
+    "KeyboardTypeParams": { fields: { "page_id": "pageId" } },
     "KindConcurrency": { fields: { "in_use": "inUse" } },
     "KindUsage": { fields: { "usage_kind": "usageKind" } },
     "LastRead": { fields: { "engine_instance": "engineInstance" } },
@@ -407,7 +469,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "LocatorScrollCollectParams": { fields: { "idle_steps": "idleSteps", "locator": ["locator", { type: "Locator" }], "max_rows": "maxRows", "step_wait": "stepWait" } },
     "LocatorWaitForFunctionParams": { fields: { "locator": ["locator", { type: "Locator" }], "polling_interval": "pollingInterval" } },
     "LocatorWaitForParams": { fields: { "locator": ["locator", { type: "Locator" }] } },
-    "LoggedOutDetails": { fields: { "judged_by": "judgedBy" } },
+    "LoggedOutDetails": { fields: { "judged_by": "judgedBy", "login_error": "loginError" } },
     "MemoryReading": { fields: { "allowance_source": "allowanceSource" } },
     "Metadata": { fields: { "json_ld": "jsonLd", "open_graph": "openGraph" } },
     "MissingBrowser": { fields: { "looked_in": "lookedIn", "pinned_by": "pinnedBy" } },
@@ -415,12 +477,18 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "ModelCounts": { fields: { "cache_read_tokens": "cacheReadTokens", "cache_write_tokens": "cacheWriteTokens", "input_tokens": "inputTokens", "output_tokens": "outputTokens", "reasoning_tokens": "reasoningTokens" } },
     "ModelUnavailableDetails": { fields: { "retry_after": "retryAfter" } },
     "ModelUsage": { fields: { "by_model": ["byModel", { values: { type: "ModelCounts" } }], "cache_read_tokens": "cacheReadTokens", "cache_write_tokens": "cacheWriteTokens", "input_tokens": "inputTokens", "output_tokens": "outputTokens", "reasoning_tokens": "reasoningTokens" } },
+    "MouseButtonParams": { fields: { "click_count": "clickCount", "page_id": "pageId" } },
+    "MouseClickParams": { fields: { "click_count": "clickCount", "page_id": "pageId" } },
+    "MouseDblclickParams": { fields: { "page_id": "pageId" } },
+    "MouseMoveParams": { fields: { "page_id": "pageId" } },
+    "MouseWheelParams": { fields: { "delta_x": "deltaX", "delta_y": "deltaY", "page_id": "pageId" } },
     "NameNotResolvedDetails": { fields: { "multicast_dns_name": "multicastDnsName" } },
     "Navigated": { fields: { "response": ["response", { type: "PageResponse" }] } },
     "NeedsYouChange": { fields: { "item": ["item", { type: "NeedsYouItem" }] } },
     "NeedsYouItem": { fields: { "since": ["since", "time"] } },
     "NeedsYouList": { fields: { "items": ["items", { items: { type: "NeedsYouItem" } }] } },
     "NeedsYouRemoveRefetchDomainParams": { fields: { "instead_of_star": "insteadOfStar" } },
+    "NewCookie": { fields: { "expires": ["expires", "time"], "http_only": "httpOnly", "same_site": "sameSite" } },
     "NewPageParams": { fields: { "run_id": "runId" } },
     "NewSessionPageParams": { fields: { "session_id": "sessionId" } },
     "NewSessionParams": { fields: { "run_id": "runId", "source": ["source", { type: "SessionSource" }] } },
@@ -440,18 +508,23 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "PageField": { fields: { "fields": ["fields", { values: { type: "ValueField" } }], "list": ["list", { type: "ValueField" }], "transform": ["transform", { type: "FieldTransform" }] } },
     "PageFired": { fields: { "page_id": "pageId" } },
     "PageFormats": { fields: { "base_url": "baseURL", "main_content": "mainContent", "metadata": ["metadata", { type: "Metadata" }], "tables": ["tables", { items: { type: "Table" } }] } },
+    "PageLendParams": { fields: { "page_id": "pageId" } },
     "PageMemoryExceededDetails": { fields: { "page_id": "pageId" } },
     "PageNavigatedDuringCallDetails": { fields: { "navigated_to": "navigatedTo" } },
+    "PageNewCdpSessionParams": { fields: { "page_id": "pageId" } },
     "PageOnDialogParams": { fields: { "page_id": "pageId" } },
     "PageOnParams": { fields: { "page_id": "pageId" } },
     "PageOpened": { fields: { "page_id": "pageId", "session_id": "sessionId" } },
     "PageParams": { fields: { "page_id": "pageId" } },
+    "PagePauseAnswerParams": { fields: { "page_id": "pageId" } },
+    "PagePauseParams": { fields: { "page_id": "pageId" } },
     "PagePopup": { fields: { "page_id": "pageId", "popup": ["popup", { type: "PageOpened" }] } },
     "PageReadParams": { fields: { "fields": ["fields", { values: { type: "PageField" } }], "page_id": "pageId" } },
     "PageRequest": { fields: { "failure": ["failure", { type: "RequestFailure" }], "is_navigation_request": "isNavigationRequest", "page_id": "pageId", "post_data": "postData", "redirect_chain": "redirectChain", "redirected_from": "redirectedFrom", "request_id": "requestId", "resource_type": "resourceType" } },
     "PageRequestParams": { fields: { "json_secrets": "jsonSecrets", "max_redirects": "maxRedirects", "page_id": "pageId", "post_data": "postData", "secret_headers": "secretHeaders" } },
     "PageResponse": { fields: { "from_service_worker": "fromServiceWorker", "request_id": "requestId", "status_text": "statusText" } },
     "PageRouteParams": { fields: { "page_id": "pageId" } },
+    "PageStorageParams": { fields: { "page_id": "pageId" } },
     "PageWebSocket": { fields: { "page_id": "pageId", "web_socket_id": "webSocketId" } },
     "PathNotWritableDetails": { fields: { "os_code": "osCode" } },
     "PaymentMark": { fields: { "payee_domain": "payeeDomain" } },
@@ -498,12 +571,13 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "RouteFetched": { fields: { "status_text": "statusText" } },
     "RouteFulfillParams": { fields: { "content_type": "contentType", "route_id": "routeId" } },
     "RouteHandleParams": { fields: { "page_id": "pageId", "request": ["request", { type: "RouteRequest" }], "route_id": "routeId" } },
-    "RouteOverridesParams": { fields: { "post_data": "postData", "route_id": "routeId" } },
+    "RouteOverridesParams": { fields: { "post_data": "postData", "route_id": "routeId", "secret_headers": "secretHeaders" } },
     "RouteRequest": { fields: { "is_navigation_request": "isNavigationRequest", "post_data": "postData", "resource_type": "resourceType" } },
     "RowsField": { fields: { "fields": ["fields", { values: { type: "ValueField" } }] } },
     "RunAbortParams": { fields: { "run_id": "runId" } },
     "RunAborting": { fields: { "run_id": "runId" } },
     "RunAxes": { fields: { "run_id": "runId" } },
+    "RunBorrowParams": { fields: { "browser_context_id": "browserContextId", "run_id": "runId", "target_id": "targetId" } },
     "RunCheckpointParams": { fields: { "run_id": "runId" } },
     "RunCheckpointing": { fields: { "run_epoch": "runEpoch", "run_id": "runId" } },
     "RunDiscarded": { fields: { "run_id": "runId" } },
@@ -532,6 +606,8 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "RunTrace": { fields: { "run_id": "runId" } },
     "RunTraceResult": { fields: { "trace": ["trace", { type: "RunTrace" }] } },
     "RunUsage": { fields: { "browser_time": "browserTime", "cache_hits": "cacheHits", "limits": ["limits", { items: { type: "AppliedLimit" } }], "model": ["model", { type: "ModelUsage" }], "model_allowance": ["modelAllowance", { items: { type: "ModelAllowance" } }], "other": ["other", { items: { type: "KindUsage" } }], "paid_fetches": "paidFetches", "paid_solves": "paidSolves", "plugin_streams": "pluginStreams", "plugin_units": ["pluginUnits", { items: { type: "PluginUnitUsage" } }], "proxy_bytes": "proxyBytes", "proxy_bytes_by_kind": "proxyBytesByKind", "proxy_price": "proxyPrice" } },
+    "SaveIdentityParams": { fields: { "session_id": "sessionId" } },
+    "SavedIdentityInfo": { fields: { "access_mode": "accessMode", "browser_family": "browserFamily", "cookie_count": "cookieCount", "created_at": ["createdAt", "time"], "domain_expiries": ["domainExpiries", { items: { type: "DomainCookieExpiry" } }], "expires_at": ["expiresAt", "time"], "last_used_at": ["lastUsedAt", "time"], "machine_bound": "machineBound", "origin_count": "originCount", "proxy_bound": "proxyBound", "source_kind": "sourceKind", "timezone_id": "timezoneId", "updated_at": ["updatedAt", "time"], "was_lent": "wasLent" } },
     "ScheduleCapExceededDetails": { fields: { "policy_version": "policyVersion" } },
     "ScheduleCreateParams": { fields: { "definition": ["definition", { type: "ScheduleDefinition" }] } },
     "ScheduleCreated": { fields: { "schedule_id": "scheduleId" } },
@@ -547,9 +623,14 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "ScheduleTrigger": { type: "EveryTrigger" },
     "SchemaValidatorFailedDetails": { fields: { "exception_message": "exceptionMessage", "exception_type": "exceptionType" } },
     "SecretsResolveParams": { fields: { "run_id": "runId" } },
+    "SessionCookiesParams": { fields: { "session_id": "sessionId" } },
+    "SessionCookiesResult": { fields: { "cookies": ["cookies", { items: { type: "Cookie" } }] } },
+    "SessionLoginHandleParams": { fields: { "page_id": "pageId", "session_id": "sessionId" } },
+    "SessionOnLoginParams": { fields: { "session_id": "sessionId" } },
     "SessionOnParams": { fields: { "session_id": "sessionId" } },
     "SessionOpened": { fields: { "session_id": "sessionId" } },
     "SessionParams": { fields: { "session_id": "sessionId" } },
+    "SessionReservedDetails": { fields: { "session_id": "sessionId" } },
     "SessionRouteParams": { fields: { "session_id": "sessionId" } },
     "SessionSource": { fields: { "chromium_profile": "chromiumProfile" } },
     "SetLogLevelParams": { fields: { "log_level": "logLevel" } },
@@ -569,6 +650,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "ThinNotification": { fields: { "event_id": "eventId", "run_id": "runId", "schedule_id": "scheduleId" } },
     "TierProvenance": { fields: { "calls_sent_on": "callsSentOn", "forced_by": "forcedBy" } },
     "TimeRange": { fields: { "from": ["from", "time"], "until": ["until", "time"] } },
+    "TouchscreenTapParams": { fields: { "page_id": "pageId" } },
     "TraceSaveAsParams": { fields: { "run_id": "runId" } },
     "TraceStreamParams": { fields: { "run_id": "runId" } },
     "TransformProvenance": { fields: { "anchor": ["anchor", "time"], "time_zone": "timeZone" } },
@@ -592,6 +674,10 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
   params: {
     "cache.clear": { type: "CacheClearParams" },
     "catalog_run.start": { type: "CatalogRunStartParams" },
+    "cdp_endpoint.close": { type: "CdpEndpointCloseParams" },
+    "cdp_session.close": { type: "CdpSessionCloseParams" },
+    "cdp_session.on": { type: "CdpSessionOnParams" },
+    "cdp_session.send": { type: "CdpSessionSendParams" },
     "checkpoint.save_as": { type: "CheckpointSaveAsParams" },
     "checkpoint.stream": { type: "CheckpointStreamParams" },
     "config.explain": { type: "ConfigExplainParams" },
@@ -604,6 +690,8 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "events.subscribe": { type: "EventsSubscribeParams" },
     "group.init": { type: "GroupInitParams" },
     "group.join": { type: "GroupJoinParams" },
+    "identity.export": { type: "IdentityExportParams" },
+    "identity.import": { type: "IdentityImportParams" },
     "key_value_store.delete": { type: "KeyValueStoreKeyParams" },
     "key_value_store.get": { type: "KeyValueStoreKeyParams" },
     "key_value_store.get_bytes": { type: "KeyValueStoreKeyParams" },
@@ -626,12 +714,29 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "page.go_back": { type: "PageParams" },
     "page.go_forward": { type: "PageParams" },
     "page.goto": { type: "GotoParams" },
+    "page.keyboard.down": { type: "KeyboardKeyParams" },
+    "page.keyboard.insert_text": { type: "KeyboardInsertTextParams" },
+    "page.keyboard.press": { type: "KeyboardPressParams" },
+    "page.keyboard.type": { type: "KeyboardTypeParams" },
+    "page.keyboard.up": { type: "KeyboardKeyParams" },
+    "page.lend": { type: "PageLendParams" },
+    "page.local_storage": { type: "PageStorageParams" },
+    "page.mouse.click": { type: "MouseClickParams" },
+    "page.mouse.dblclick": { type: "MouseDblclickParams" },
+    "page.mouse.down": { type: "MouseButtonParams" },
+    "page.mouse.move": { type: "MouseMoveParams" },
+    "page.mouse.up": { type: "MouseButtonParams" },
+    "page.mouse.wheel": { type: "MouseWheelParams" },
+    "page.new_cdp_session": { type: "PageNewCdpSessionParams" },
     "page.on": { type: "PageOnParams" },
     "page.on_dialog": { type: "PageOnDialogParams" },
+    "page.pause": { type: "PagePauseParams" },
     "page.read": { type: "PageReadParams" },
     "page.reload": { type: "PageParams" },
     "page.request": { type: "PageRequestParams" },
     "page.route": { type: "PageRouteParams" },
+    "page.session_storage": { type: "PageStorageParams" },
+    "page.touchscreen.tap": { type: "TouchscreenTapParams" },
     "page.wait_for_function": { type: "WaitForFunctionParams" },
     "page.wait_for_load_state": { type: "WaitForLoadStateParams" },
     "page.wait_for_request": { type: "WaitForExchangeParams" },
@@ -647,6 +752,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "route.fetch": { type: "RouteOverridesParams" },
     "route.fulfill": { type: "RouteFulfillParams" },
     "run.abort": { type: "RunAbortParams" },
+    "run.borrow": { type: "RunBorrowParams" },
     "run.checkpoint": { type: "RunCheckpointParams" },
     "run.discard": { type: "RunParams" },
     "run.finish": { type: "RunFinishParams" },
@@ -668,11 +774,16 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "schedule.delete": { type: "ScheduleParams" },
     "schedule.info": { type: "ScheduleParams" },
     "schedule.preview": { type: "SchedulePreviewParams" },
+    "session.add_cookies": { type: "AddCookiesParams" },
+    "session.clear_cookies": { type: "ClearCookiesParams" },
     "session.close": { type: "SessionParams" },
+    "session.cookies": { type: "SessionCookiesParams" },
     "session.new_page": { type: "NewSessionPageParams" },
     "session.on": { type: "SessionOnParams" },
+    "session.on_login": { type: "SessionOnLoginParams" },
     "session.pages": { type: "SessionParams" },
     "session.route": { type: "SessionRouteParams" },
+    "session.save_identity": { type: "SaveIdentityParams" },
     "signing_key.create": { type: "SigningKeyCreateParams" },
     "signing_key.directory": { type: "SigningKeyDirectoryParams" },
     "trace.save_as": { type: "TraceSaveAsParams" },
@@ -700,12 +811,18 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "group.leave": { type: "GroupLeft" },
     "group.revoke": { type: "GroupMemberRevoked" },
     "group.token": { type: "JoinTokenMinted" },
+    "identity.export": { type: "IdentityExported" },
+    "identity.import": { type: "SavedIdentityInfo" },
+    "identity.list": { type: "IdentityList" },
     "key_value_store.get_bytes": { type: "KeyValueStoreBytesValue" },
     "needs_you.list": { type: "NeedsYouList" },
     "page.formats": { type: "PageFormats" },
     "page.go_back": { type: "Navigated" },
     "page.go_forward": { type: "Navigated" },
     "page.goto": { type: "Navigated" },
+    "page.lend": { type: "CdpEndpointOpened" },
+    "page.new_cdp_session": { type: "CdpSessionOpened" },
+    "page.pause": { type: "HumanPauseResult" },
     "page.reload": { type: "Navigated" },
     "page.request": { type: "PageResponse" },
     "page.wait_for_request": { type: "PageRequest" },
@@ -739,6 +856,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "schedule.info": { type: "ScheduleInfo" },
     "schedule.list": { type: "ScheduleList" },
     "schedule.preview": { type: "SchedulePreview" },
+    "session.cookies": { type: "SessionCookiesResult" },
     "session.new_page": { type: "PageOpened" },
     "signing_key.create": { type: "SigningKeyCreated" },
     "signing_key.directory": { type: "SigningKeyDirectory" },
@@ -747,6 +865,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
   },
   events: {
     "browser_cache.download_progress": { type: "DownloadProgress" },
+    "cdp_session.event": { type: "CdpSessionEvent" },
     "engine.system_info": { type: "SystemInfo" },
     "events.resync": { type: "Resync" },
     "group.lead_reachability_changed": { type: "GroupLeadReachabilityChanged" },

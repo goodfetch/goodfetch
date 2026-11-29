@@ -73,8 +73,9 @@ use std::time::SystemTime;
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::catalog::Event;
 use goodfetch_protocol::home::{
-    RUN_TRACE_CALLS, RUN_TRACE_CDP_COMMANDS, RUN_TRACE_PLUGIN_CALLS, RUN_TRACE_PLUGIN_STREAMS,
-    RUN_TRACE_PROVENANCE, RUN_TRACE_REQUESTS, RUN_TRACE_SETTINGS, RUN_TRACE_STOPPED,
+    RUN_TRACE_CALLS, RUN_TRACE_CDP_COMMANDS, RUN_TRACE_PAUSES, RUN_TRACE_PLUGIN_CALLS,
+    RUN_TRACE_PLUGIN_STREAMS, RUN_TRACE_PROVENANCE, RUN_TRACE_REQUESTS, RUN_TRACE_SETTINGS,
+    RUN_TRACE_STOPPED,
 };
 use goodfetch_protocol::page::events::PAGE_REQUEST_FAILED;
 use goodfetch_protocol::page::{RequestFailed, SERVICE_WORKER_REQUEST, ServiceWorkerRequest};
@@ -88,6 +89,50 @@ use crate::durable;
 use crate::mask::{Mask, Scope};
 use crate::response_recording::SanitizedExchange;
 use crate::tasks::TaskOwner;
+use crate::wire;
+
+/// JSON-RPC notification method carrying one Run trace line from a Browser
+/// host back to its engine's Run trace (ticket #753).
+pub const RUN_TRACE_NOTIFICATION: &str = "$/run_trace";
+
+/// Forwards a Browser host's Run trace lines over its active JSON-RPC
+/// connection so Provenance, request logs and CDP command logs land in the
+/// engine's Run trace in strict happens-before order before each RPC reply.
+#[derive(Clone, Default, Debug)]
+pub(crate) struct TraceMirror(Arc<crate::sync::Mutex<Option<mpsc::Sender<wire::Line>>>>);
+
+impl TraceMirror {
+    pub(crate) fn attach(&self, outgoing: mpsc::Sender<wire::Line>) {
+        *self.0.lock() = Some(outgoing);
+    }
+
+    pub(crate) fn detach(&self) {
+        *self.0.lock() = None;
+    }
+
+    async fn send(&self, file: &'static str, line: &[u8]) {
+        let sender = self.0.lock().clone();
+        if let Some(sender) = sender {
+            let payload = serde_json::json!({
+                "file": file,
+                "line": String::from_utf8_lossy(line),
+            });
+            let bytes = wire::notification_line(RUN_TRACE_NOTIFICATION, &payload);
+            let _ = sender.send(wire::Line::from(bytes)).await;
+        }
+    }
+
+    fn try_send(&self, file: &'static str, line: &[u8]) {
+        if let Some(sender) = self.0.lock().as_ref() {
+            let payload = serde_json::json!({
+                "file": file,
+                "line": String::from_utf8_lossy(line),
+            });
+            let bytes = wire::notification_line(RUN_TRACE_NOTIFICATION, &payload);
+            let _ = sender.try_send(wire::Line::from(bytes));
+        }
+    }
+}
 
 mod warc;
 pub use warc::{CommittedWarcFile, WarcOutputConfig, warc_filename};
@@ -140,6 +185,8 @@ struct Trace {
     /// Whether an entry tried to start the writer: the first try is the
     /// Run's, and one after it failed is the entry's that tries again.
     tried: AtomicBool,
+    /// Optional Browser-host mirror forwarding Run trace lines to the engine.
+    mirror: Option<TraceMirror>,
     /// Whether the trace has stopped for `critical` storage (ADR 0122).
     stopped: AtomicBool,
     /// Details of why and where the trace stopped, once stopped.
@@ -191,10 +238,11 @@ enum Log {
     Settings,
     PluginCalls,
     PluginStreams,
+    Pauses,
 }
 
 impl Log {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Provenance,
         Self::Requests,
         Self::CdpCommands,
@@ -202,6 +250,7 @@ impl Log {
         Self::Settings,
         Self::PluginCalls,
         Self::PluginStreams,
+        Self::Pauses,
     ];
 
     /// How many files the writer holds.
@@ -217,6 +266,7 @@ impl Log {
             Self::Settings => 4,
             Self::PluginCalls => 5,
             Self::PluginStreams => 6,
+            Self::Pauses => 7,
         }
     }
 
@@ -230,6 +280,22 @@ impl Log {
             Self::Settings => RUN_TRACE_SETTINGS,
             Self::PluginCalls => RUN_TRACE_PLUGIN_CALLS,
             Self::PluginStreams => RUN_TRACE_PLUGIN_STREAMS,
+            Self::Pauses => RUN_TRACE_PAUSES,
+        }
+    }
+
+    /// Resolves a trace file name back to its [`Log`] variant.
+    fn from_file(file: &str) -> Option<Self> {
+        match file {
+            RUN_TRACE_PROVENANCE => Some(Self::Provenance),
+            RUN_TRACE_REQUESTS => Some(Self::Requests),
+            RUN_TRACE_CDP_COMMANDS => Some(Self::CdpCommands),
+            RUN_TRACE_CALLS => Some(Self::Calls),
+            RUN_TRACE_SETTINGS => Some(Self::Settings),
+            RUN_TRACE_PLUGIN_CALLS => Some(Self::PluginCalls),
+            RUN_TRACE_PLUGIN_STREAMS => Some(Self::PluginStreams),
+            RUN_TRACE_PAUSES => Some(Self::Pauses),
+            _ => None,
         }
     }
 }
@@ -255,6 +321,19 @@ impl RunTrace {
         work: CountedWork,
         logs_provenance: bool,
     ) -> Self {
+        Self::new_with_mirror(owner, run_folder, mask, work, logs_provenance, None)
+    }
+
+    /// As [`Self::new`], optionally mirroring written lines over a Browser
+    /// host's connection.
+    pub(crate) fn new_with_mirror(
+        owner: Arc<TaskOwner>,
+        run_folder: &Path,
+        mask: Mask,
+        work: CountedWork,
+        logs_provenance: bool,
+        mirror: Option<TraceMirror>,
+    ) -> Self {
         Self(Arc::new(Trace {
             folder: run_folder.to_owned(),
             owner,
@@ -263,9 +342,29 @@ impl RunTrace {
             logs_provenance,
             writer: OnceCell::new(),
             tried: AtomicBool::new(false),
+            mirror,
             stopped: AtomicBool::new(false),
             stop_info: OnceLock::new(),
         }))
+    }
+
+    /// Appends a pre-formatted line mirrored from a Browser host into `file`
+    /// and waits until it is written on disk.
+    ///
+    /// # Errors
+    ///
+    /// When the writer cannot start or the file cannot be written.
+    pub async fn append_mirrored(&self, file: &str, mut line: Vec<u8>) -> io::Result<()> {
+        let Some(log) = Log::from_file(file) else {
+            return Ok(());
+        };
+        if matches!(log, Log::Provenance) && !self.0.logs_provenance {
+            return Ok(());
+        }
+        if !line.ends_with(b"\n") {
+            line.push(b'\n');
+        }
+        self.written(log, line).await
     }
 
     /// Whether the Run trace has stopped at the `critical` storage level
@@ -422,6 +521,23 @@ impl RunTrace {
         self.written_masked(Log::Provenance, &mut entry).await
     }
 
+    /// Appends `entry`, one Human pause record (ADRs 0102 and 0113), as a line
+    /// of `trace/pauses.jsonl`, masked by the Run's `Mask` as a kept output,
+    /// and returns once it is written.
+    ///
+    /// # Errors
+    ///
+    /// When the writer cannot start, or the file cannot be opened or
+    /// written; the next entry opens it again.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future never stops a line being written once it was
+    /// sent to the writer.
+    pub async fn pause(&self, mut entry: serde_json::Value) -> io::Result<()> {
+        self.written_masked(Log::Pauses, &mut entry).await
+    }
+
     /// Appends `change`, a setting a resume changed (ADR 0102), as a line of
     /// the settings log, masked by the Run's `Mask` as a kept output, and
     /// returns once it is written.
@@ -496,11 +612,11 @@ impl RunTrace {
     /// # Cancel safety
     ///
     /// Dropping the future may lose the line.
-    pub async fn cdp_command(&self, method: &'static str) {
+    pub async fn cdp_command(&self, method: &str) {
         /// A line of the CDP command log, encoded as it is.
         #[derive(Serialize)]
-        struct Command {
-            method: &'static str,
+        struct Command<'a> {
+            method: &'a str,
         }
         if self.is_stopped() {
             return;
@@ -511,6 +627,9 @@ impl RunTrace {
             return;
         }
         line.push(b'\n');
+        if let Some(mirror) = &self.0.mirror {
+            mirror.try_send(Log::CdpCommands.file(), &line);
+        }
         match self.writer().await {
             Ok(writer) => {
                 let _ = writer
@@ -629,6 +748,9 @@ impl RunTrace {
     async fn written(&self, log: Log, line: Vec<u8>) -> io::Result<()> {
         if self.is_stopped() {
             return Ok(());
+        }
+        if let Some(mirror) = &self.0.mirror {
+            mirror.send(log.file(), &line).await;
         }
         let writer = self.writer().await?;
         let (written, wrote) = oneshot::channel();
@@ -814,6 +936,9 @@ impl RequestLog {
                 return;
             }
         };
+        if let Some(mirror) = &self.trace.0.mirror {
+            mirror.try_send(Log::Requests.file(), &line);
+        }
         let entry = Entry::Append {
             log: Log::Requests,
             line,

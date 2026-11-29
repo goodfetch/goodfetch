@@ -966,6 +966,7 @@ impl Sink {
                     plugins: &self.plugins,
                     resolved_settings: &self.resolved_settings,
                     accounts: Some(&self.accounts),
+                    bridge_dir: self.identity.folder().join("bridge-sinks"),
                 };
                 destination
                     .open(

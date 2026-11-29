@@ -10,6 +10,7 @@ import {
   SinkHandlerFailedError,
   SinkUnavailableError,
   type SinkPluginRecord,
+  type WriteMode,
 } from "./generated/index.ts";
 
 /** A request the engine hands the program's Fetch backend, with no credential in it (ADRs 0092, 0104). */
@@ -57,6 +58,10 @@ export interface SinkDelivery {
   readonly runEpoch: number;
   /** The Dataset's name. */
   readonly dataset: string;
+  /** The Sink's write mode (`append`, `upsert`, `insert_only`, `replace` or `history`). */
+  readonly writeMode: WriteMode;
+  /** The Sink's key field names under a keyed write mode, when configured. */
+  readonly key?: readonly string[] | undefined;
   /** The Records it delivers, in commit order. */
   readonly records: readonly SinkPluginRecord[];
 }
@@ -205,6 +210,19 @@ function serveSinkProbe(sinks: Readonly<Record<string, SinkHandler>>): Served {
   };
 }
 
+function parseWriteMode(value: unknown): WriteMode {
+  switch (value) {
+    case "append":
+    case "upsert":
+    case "insert_only":
+    case "replace":
+    case "history":
+      return value;
+    default:
+      return "append";
+  }
+}
+
 function serveSinkDeliver(sinks: Readonly<Record<string, SinkHandler>>): Served {
   return async (rawParams: unknown, signal: AbortSignal): Promise<unknown> => {
     const fields = asRecord(rawParams);
@@ -212,6 +230,11 @@ function serveSinkDeliver(sinks: Readonly<Record<string, SinkHandler>>): Served 
     const deliveryId = typeof fields["delivery_id"] === "string" ? fields["delivery_id"] : "";
     const runEpoch = typeof fields["run_epoch"] === "number" ? fields["run_epoch"] : 0;
     const dataset = typeof fields["dataset"] === "string" ? fields["dataset"] : "";
+    const writeMode = parseWriteMode(fields["write_mode"]);
+    const rawKey = fields["key"];
+    const key = Array.isArray(rawKey)
+      ? rawKey.filter((item): item is string => typeof item === "string")
+      : undefined;
 
     const handler = Object.hasOwn(sinks, handlerName) ? sinks[handlerName] : undefined;
     if (handler === undefined) {
@@ -225,24 +248,30 @@ function serveSinkDeliver(sinks: Readonly<Record<string, SinkHandler>>): Served 
     if (Array.isArray(fields["records"])) {
       for (const item of fields["records"]) {
         const entry = asRecord(item);
+        const recordKey = entry["key"];
         const record: SinkPluginRecord = {
           deliveryId: typeof entry["delivery_id"] === "string" ? entry["delivery_id"] : "",
           number: typeof entry["number"] === "number" ? entry["number"] : 0,
           committedAt: typeof entry["committed_at"] === "string" ? entry["committed_at"] : "",
           value: asRecord(entry["value"]),
-          ...(entry["key"] !== undefined && entry["key"] !== null
-            ? {
-                // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- wire `key` is already decoded JSON (an array of key field values under keyed write modes)
-                key: entry["key"] as NonNullable<SinkPluginRecord["key"]>,
-              }
-            : {}),
+          ...(Array.isArray(recordKey) ? { key: recordKey } : {}),
         };
         records.push(record);
       }
     }
 
     try {
-      await handler({ deliveryId, runEpoch, dataset, records }, { signal });
+      await handler(
+        {
+          deliveryId,
+          runEpoch,
+          dataset,
+          writeMode,
+          ...(key !== undefined ? { key } : {}),
+          records,
+        },
+        { signal },
+      );
     } catch (error) {
       if (error instanceof GoodfetchError) {
         throw error;
@@ -282,6 +311,6 @@ function serveSinkFinish(sinks: Readonly<Record<string, SinkHandler>>): Served {
         { details: { sink: handlerName } },
       );
     }
-    return { finalized: true };
+    return { delivered: true };
   };
 }

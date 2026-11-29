@@ -267,7 +267,10 @@ impl PluginSink {
                     number: record.number,
                     committed_at: record.committed_at.clone(),
                     value: record.value.clone(),
-                    key: record.key.clone(),
+                    key: record.key.as_ref().map(|v| match v {
+                        serde_json::Value::Array(items) => items.clone(),
+                        other => vec![other.clone()],
+                    }),
                 })
                 .collect(),
             write_mode: self.mode,
@@ -444,7 +447,7 @@ impl PluginSink {
                 CallFailure::Unavailable(err) if err.code() != SINK_UNAVAILABLE.name => {
                     // Preserve `lease_lost` or other refused codes; normalize transport drops
                     // from process Plugins into `sink_unavailable` (ADR 0104).
-                    if err.code() == "plugin_crashed" || err.code() == "plugin_closed" {
+                    if err.code() == goodfetch_protocol::plugin::PLUGIN_CRASHED.name {
                         unavailable(&self.name)
                     } else {
                         err

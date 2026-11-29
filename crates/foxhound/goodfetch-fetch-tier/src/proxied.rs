@@ -163,6 +163,37 @@ struct Opened {
     transport: Reqwest,
 }
 
+/// How a Session's resolved proxy applies to a Fetch backend hop (ADRs 0033,
+/// 0092 and 0104; spec #597 stories 7-205 and 7-207).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum BackendProxy {
+    /// The Session has no proxy or `proxy.bypass` excludes this URL.
+    None,
+    /// An unauthenticated proxy server URL safe to hand to a Fetch backend.
+    Plain(String),
+    /// A proxy whose route carries credentials (a password or username); the
+    /// engine must send this hop itself instead of handing it to a Fetch backend.
+    Credentialed,
+}
+
+impl BackendProxy {
+    /// Classifies `route` for a Fetch backend hop: any proxy carrying
+    /// `route.credentials` or URL userinfo must stay inside the engine
+    /// (story 7-205); an unauthenticated proxy is forwarded by URL (story 7-207).
+    pub(crate) fn from_route(route: &goodfetch_page::ProxyRoute) -> Self {
+        if route.credentials.is_some() {
+            return Self::Credentialed;
+        }
+        let Ok(parsed) = Url::parse(&route.url) else {
+            return Self::None;
+        };
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Self::Credentialed;
+        }
+        Self::Plain(parsed.to_string())
+    }
+}
+
 impl Proxied {
     /// Whether this Session's proxy has already finished opening.
     pub(crate) fn is_open(&self) -> bool {
@@ -205,27 +236,24 @@ impl Proxied {
         Ok(Some(Opened { proxy, transport }))
     }
 
-    /// The Session's proxy server URL with no credentials for a hop to `url`,
-    /// or `None` when the Session has no proxy or `proxy.bypass` bypasses it
-    /// (ADRs 0033 and 0104; spec #597).
-    pub(crate) async fn proxy_server_for(
+    /// Classifies the Session's proxy for a Fetch backend hop to `url`:
+    /// [`BackendProxy::None`] when unproxied or bypassed,
+    /// [`BackendProxy::Plain`] with the unauthenticated proxy URL, or
+    /// [`BackendProxy::Credentialed`] when the proxy route carries a password
+    /// or username so the engine sends the hop itself (ADRs 0033, 0092 and
+    /// 0104; spec #597 stories 7-205 and 7-207).
+    pub(crate) async fn proxy_for_backend(
         &self,
         url: &Url,
-    ) -> Result<Option<String>, TransportFailure> {
+    ) -> Result<BackendProxy, TransportFailure> {
         let opened = self.opened.get_or_try_init(|| self.open()).await?;
         let Some(opened) = opened
             .as_ref()
             .filter(|opened| !opened.proxy.bypasses(url.as_str()))
         else {
-            return Ok(None);
+            return Ok(BackendProxy::None);
         };
-        let route = opened.proxy.route();
-        let Ok(mut parsed) = Url::parse(&route.url) else {
-            return Ok(None);
-        };
-        let _ = parsed.set_username("");
-        let _ = parsed.set_password(None);
-        Ok(Some(parsed.to_string()))
+        Ok(BackendProxy::from_route(&opened.proxy.route()))
     }
 
     /// Warns the Run, once, when the Session outlived its provider's sticky

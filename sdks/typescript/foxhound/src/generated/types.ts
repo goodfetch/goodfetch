@@ -4813,9 +4813,7 @@ export interface SinkPluginRecord {
    * Under a keyed write mode, the values of its key fields in order; absent
    * under `append`.
    */
-  key?: {
-    [k: string]: unknown;
-  };
+  key?: unknown[] | null;
   /**
    * Its 1-based commit number in its Dataset.
    */

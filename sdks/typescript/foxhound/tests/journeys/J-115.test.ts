@@ -4,6 +4,8 @@
 // issue 1140).
 //
 // Covers: story:7-209, story:7-216
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   Crawl,
   Foxhound,
@@ -182,6 +184,26 @@ test(
         expect(first?.runEpoch).toBe(retry?.runEpoch);
         expect(first?.runEpoch).toBeGreaterThanOrEqual(1);
         expect(first?.dataset).toBe("items");
+        expect(first?.writeMode).toBe("append");
+        expect(first?.key).toBeUndefined();
+
+        const home = run.env["GOODFETCH_HOME"] ?? "";
+        const tracePath = join(home, "runs", report?.runId ?? "", "trace", "plugin-calls.jsonl");
+        const finishCalls = readFileSync(tracePath, "utf8")
+          .split("\n")
+          .filter((line) => line.trim().length > 0)
+          .map((line): unknown => JSON.parse(line))
+          .filter(
+            (entry): entry is Record<string, unknown> =>
+              typeof entry === "object" &&
+              entry !== null &&
+              "method" in entry &&
+              entry.method === "sink.finish",
+          );
+        expect(finishCalls.length).toBeGreaterThanOrEqual(1);
+        for (const call of finishCalls) {
+          expect(call["failed"]).toBeUndefined();
+        }
 
         const skus = [...deduped.values()]
           .map((value) => String(value["sku"]))

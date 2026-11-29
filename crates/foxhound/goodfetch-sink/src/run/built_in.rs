@@ -2,11 +2,13 @@
 //! (`sqlite`, `webhook`, `s3`, `gcs`, `azure_blob`, `postgres`, `supabase`,
 //! `mysql`, `duckdb`, `smtp`, `sftp` and `ftp`, ADRs 0026 and 0103).
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
+use goodfetch_engine::lease::{LeaseCheck, LeaseEnded};
 use goodfetch_engine::mask::Reach;
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
 use goodfetch_engine::plugin_kinds::run_plugins::{RunPlugins, StartError};
@@ -293,6 +295,31 @@ pub(super) struct Destination<'a> {
     pub(super) resolved_settings: &'a Resolved,
     /// Optional Run accounting (`plugin_calls`, `plugin_time`, trace) for live Runs.
     pub(super) accounts: Option<&'a SinkAccounts>,
+    /// Injected parent directory under `Home` or the Run folder for Bridge Sink
+    /// private `0700` read-only mount directories (never `std::env::temp_dir()`).
+    pub(super) bridge_dir: PathBuf,
+}
+
+/// Bounds a Run-scoped [`PluginSink`] to the owning Run or operation's
+/// [`TaskStarter`] so calls never outlive their scope (ADR 0033; story 235).
+#[derive(Debug)]
+struct RunOwnerLease {
+    sink_name: String,
+    owner: TaskStarter,
+}
+
+impl LeaseCheck for RunOwnerLease {
+    fn check(&self) -> Result<(), LeaseEnded> {
+        if self.owner.is_cancelled() {
+            Err(LeaseEnded::Released)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn withheld(&self, _ended: LeaseEnded, _method: &str) -> CallError {
+        plugin_sink::unavailable(&self.sink_name)
+    }
 }
 
 impl Destination<'_> {
@@ -314,9 +341,9 @@ impl Destination<'_> {
             self.write_timeout,
         );
         let built_in = match self.settings.sink_type {
-            None => self.open_plugin_sink(mode, secrets, clock).await?,
+            None => self.open_plugin_sink(mode, secrets, owner, clock).await?,
             Some(sink_type @ (SinkType::Airbyte | SinkType::Singer)) => {
-                self.open_bridge_sink(sink_type, mode, secrets, clock)
+                self.open_bridge_sink(sink_type, mode, secrets, owner, clock)
                     .await?
             }
             Some(_) => {
@@ -357,6 +384,7 @@ impl Destination<'_> {
         &self,
         mode: WriteMode,
         secrets: &RunSecrets,
+        owner: &TaskStarter,
         clock: Clock,
     ) -> Result<BuiltInSink, OpenError> {
         let resolved = self
@@ -373,9 +401,14 @@ impl Destination<'_> {
                 StartError::Refused(call_error) => OpenError::Refused(call_error),
                 StartError::Secret(error) => OpenError::Refused(secret_error(&error)),
             })?;
+        let lease: Arc<dyn LeaseCheck> = Arc::new(RunOwnerLease {
+            sink_name: self.name.to_owned(),
+            owner: owner.clone(),
+        });
         let mut sink =
             PluginSink::from_resolved(self.name, resolved, mode, self.settings.key.clone(), clock)
-                .with_write_timeout(self.write_timeout, self.layer);
+                .with_write_timeout(self.write_timeout, self.layer)
+                .with_lease(lease);
         if let Some(accounts) = self.accounts {
             sink = sink.with_accounts(accounts.clone());
         }
@@ -387,6 +420,7 @@ impl Destination<'_> {
         sink_type: SinkType,
         mode: WriteMode,
         secrets: &RunSecrets,
+        owner: &TaskStarter,
         clock: Clock,
     ) -> Result<BuiltInSink, OpenError> {
         let protocol = BridgeSink::protocol_for(sink_type)
@@ -415,7 +449,7 @@ impl Destination<'_> {
             .await
             .map_err(OpenError::Refused)?;
 
-        let sink = BridgeSink::new(BridgeSinkConfig {
+        let config = BridgeSinkConfig {
             name: self.name.to_owned(),
             protocol,
             image: image.clone(),
@@ -423,14 +457,18 @@ impl Destination<'_> {
             mode,
             key: self.settings.key.clone(),
             config_json,
+            base_dir: self.bridge_dir.clone(),
+            blocking: owner.blocking_threads(),
             masks,
             clock,
             write_timeout: self.write_timeout,
             offline: is_offline(self.resolved_settings),
             accounts: self.accounts.cloned(),
-            entrypoint: None,
-        })
-        .map_err(OpenError::Failed)?;
+        };
+        let sink = owner
+            .blocking(move || BridgeSink::new(config))
+            .await
+            .map_err(OpenError::Failed)?;
 
         self.plugins
             .record_bridge_sink(self.name, image.digest(), Some(self.layer))

@@ -28166,7 +28166,12 @@
         },
         "key": {
           "arrived_in": "0.1",
-          "description": "Under a keyed write mode, the values of its key fields in order; absent\nunder `append`."
+          "description": "Under a keyed write mode, the values of its key fields in order; absent\nunder `append`.",
+          "items": true,
+          "type": [
+            "array",
+            "null"
+          ]
         },
         "number": {
           "arrived_in": "0.1",

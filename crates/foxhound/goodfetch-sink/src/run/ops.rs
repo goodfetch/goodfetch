@@ -9,11 +9,12 @@ use goodfetch_engine::plugin_kinds::SdkHandlers;
 use goodfetch_engine::run::{run_error, run_layer, settings_error};
 use goodfetch_engine::runs::{RunError, Runs};
 use goodfetch_engine::settings::{Opening, Resolved};
+use goodfetch_engine::tasks::{OwnerKind, TaskOwner};
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::foxhound::sink::{
-    SINKS, SinkList, SinkListEntry, SinkListParams, SinkProbe, SinkProbeOutcome, SinkProbeParams,
-    SinkSettings,
+    SINK_KIND, SINKS, SinkList, SinkListEntry, SinkListParams, SinkProbe, SinkProbeOutcome,
+    SinkProbeParams, SinkSettings,
 };
 use goodfetch_protocol::run::{Presence, RunId, RunKind, RunListParams};
 use goodfetch_protocol::settings::{ProjectSettings, RunOrigin, SettingsLayer};
@@ -49,24 +50,44 @@ pub(super) async fn open_settings(
     Ok(opened.resolved().clone())
 }
 
+/// Guard over an on-demand operation's child [`TaskOwner`] (ADR 0148): cancels
+/// immediately on `Drop` so a cancelled RPC future (`$/cancel` or Client
+/// disconnect) tears down any spawned Sink Plugin process instead of leaking it
+/// until Daemon shutdown.
+pub(super) struct ScopedOwner(Arc<TaskOwner>);
+
+impl ScopedOwner {
+    /// Stops all tasks owned by this scoped operation cleanly on normal return.
+    pub(super) async fn stop(self) {
+        self.0.stop().await;
+    }
+}
+
+impl Drop for ScopedOwner {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 /// Builds a scoped [`RunPlugins`] for an on-demand Sink operation outside a
-/// live Run, together with its child [`TaskOwner`] so the caller stops any
-/// spawned Sink Plugin process when done.
+/// live Run, together with its [`OwnerKind::Run`] child [`ScopedOwner`] so a
+/// panic stays contained within the operation (ADR 0148) and cancellation tears
+/// down any spawned Sink Plugin process.
 pub(super) fn scoped_plugins(
     context: &CallContext,
     run_id: RunId,
 ) -> (
-    Arc<goodfetch_engine::tasks::TaskOwner>,
+    ScopedOwner,
     Arc<goodfetch_engine::plugin_kinds::run_plugins::RunPlugins>,
 ) {
-    let scope_owner = Arc::new(context.engine().owner().child());
+    let scope_owner = Arc::new(context.engine().owner().child_for(OwnerKind::Run));
     let handlers = context.sdk_handlers();
     let sdk_handlers = (!handlers.is_empty())
         .then(|| SdkHandlers::new(context.client().clone(), handlers.clone()));
     let plugins = context
         .runs()
         .outside_a_run_plugins(&scope_owner, run_id, sdk_handlers);
-    (scope_owner, plugins)
+    (ScopedOwner(scope_owner), plugins)
 }
 
 /// Probes one configured Sink outside any Run.
@@ -97,6 +118,7 @@ async fn probe_configured(
         plugins: &plugins,
         resolved_settings: resolved,
         accounts: None,
+        bridge_dir: context.engine().home().root().join("bridge-sinks"),
     };
     let run = RunCopy {
         run_id: String::new(),
@@ -144,7 +166,7 @@ pub(super) async fn probe(
     };
     let registered_sinks: BTreeSet<String> = context
         .sdk_handlers()
-        .get("sink")
+        .get(SINK_KIND.as_str())
         .cloned()
         .unwrap_or_default();
     check::registered_sink_without_type(&sink, &entry, layer, &registered_sinks)?;
@@ -182,7 +204,7 @@ pub(super) async fn list(
     let totals = aggregate_sink_counts(context.runs()).await;
     let registered_sinks: BTreeSet<String> = context
         .sdk_handlers()
-        .get("sink")
+        .get(SINK_KIND.as_str())
         .cloned()
         .unwrap_or_default();
     let mut sinks = Vec::new();

@@ -6,7 +6,9 @@ Sink, each Record delivered once under a retried delivery".
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+import json
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
 
 import anyio
 import pytest
@@ -21,20 +23,21 @@ from goodfetch_foxhound import (
     SinkDelivery,
     seed,
 )
+from goodfetch_foxhound.generated.models import WriteMode
 from goodfetch_test_support import JourneyRun, journey
 
 if TYPE_CHECKING:
     from goodfetch_collie_client.generated.models import SettingsExplanation
     from goodfetch_foxhound.generated.models import CrawlRunReport
-    from goodfetch_foxhound.generated.settings import CrawlSettings
+    from goodfetch_foxhound.generated.settings import CrawlSettings, SinksEntry
 
 HOST = "own-site.test"
 FETCH_NAME = "own-http"
 SINK_NAME = "own-sink"
 
 
-def _crawl_settings(sink_type: str | None = None) -> CrawlSettings:
-    sink_entry: dict[str, Any] = {"datasets": ["items"]}
+def _crawl_settings(sink_type: Literal["sqlite"] | None = None) -> CrawlSettings:
+    sink_entry: SinksEntry = {"datasets": ["items"]}
     if sink_type is not None:
         sink_entry["type"] = sink_type
     return {
@@ -42,7 +45,7 @@ def _crawl_settings(sink_type: str | None = None) -> CrawlSettings:
         "network": {"resolve": {HOST: ["127.0.0.1"]}},
         "egress": {"private_ranges": [HOST]},
         "site_preferences": {"respect_robots_txt": False},
-        "sinks": {SINK_NAME: sink_entry},  # type: ignore[dict-item]
+        "sinks": {SINK_NAME: sink_entry},
     }
 
 
@@ -190,6 +193,24 @@ async def test_j115(run: JourneyRun) -> None:
         assert attempts[0].run_epoch == attempts[1].run_epoch
         assert attempts[0].run_epoch >= 1
         assert attempts[0].dataset == "items"
+        assert attempts[0].write_mode == WriteMode.append
+        assert attempts[0].key is None
+
+        trace_path = (
+            Path(run.env["GOODFETCH_HOME"])
+            / "runs"
+            / report.run_id
+            / "trace"
+            / "plugin-calls.jsonl"
+        )
+        finish_calls = [
+            json.loads(line)
+            for line in trace_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        sink_finish = [c for c in finish_calls if c.get("method") == "sink.finish"]
+        assert len(sink_finish) >= 1, finish_calls
+        assert all(c.get("failed") is None for c in sink_finish), sink_finish
 
         skus = sorted(str(value["sku"]) for value in deduped.values())
         assert skus == ["1", "2"], deduped

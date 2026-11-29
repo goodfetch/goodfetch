@@ -14,6 +14,7 @@ import {
   connectLimit,
   type EngineInfo,
   type Reached,
+  type Served,
   type WorkerTarget,
 } from "./client-connection.ts";
 import { checkDeploymentVariables } from "./deployment-variables.ts";
@@ -260,15 +261,16 @@ export function locateEngine<S>(
  * its fix naming this executable's `daemon restart`. A remote Daemon's
  * refusal fails unchanged.
  */
+/** Product-supplied SDK handlers beyond Collie's built-in `extract` kind (ADR 0104). */
+export interface ExtraHandlers {
+  readonly extraHandlers?: Readonly<Record<string, readonly string[]>> | undefined;
+  readonly extraServed?: Readonly<Record<string, Served>> | undefined;
+}
+
 export async function openEngine<S>(
   product: ProductPackage<S>,
   options: ConnectOptions<S>,
-  extra?: {
-    readonly extraHandlers?: Readonly<Record<string, readonly string[]>> | undefined;
-    readonly extraServed?:
-      | Readonly<Record<string, import("./client-connection.ts").Served>>
-      | undefined;
-  },
+  extra?: ExtraHandlers,
 ): Promise<ClientConnection> {
   options.signal?.throwIfAborted();
   // Read before an engine starts, so a refused option leaves none behind.
@@ -535,12 +537,7 @@ export function openOver<S>(
   product: ProductPackage<S>,
   transport: Transport,
   options: ConnectOverOptions<S>,
-  extra?: {
-    readonly extraHandlers?: Readonly<Record<string, readonly string[]>> | undefined;
-    readonly extraServed?:
-      | Readonly<Record<string, import("./client-connection.ts").Served>>
-      | undefined;
-  },
+  extra?: ExtraHandlers,
 ): Promise<ClientConnection> {
   return ClientConnection.open({
     transport,
@@ -562,9 +559,7 @@ interface Opening {
   readonly logger: Logger | undefined;
   readonly extractors: Readonly<Record<string, ExtractHandler>> | undefined;
   readonly extraHandlers: Readonly<Record<string, readonly string[]>> | undefined;
-  readonly extraServed:
-    | Readonly<Record<string, import("./client-connection.ts").Served>>
-    | undefined;
+  readonly extraServed: Readonly<Record<string, Served>> | undefined;
   readonly resolveSecret: SecretResolver | undefined;
   /** The project file `connect()` read, which a Connection over a transport a test holds has none of. */
   readonly project?: ProjectFile | undefined;
@@ -581,12 +576,7 @@ interface Opening {
 function opening<S>(
   product: ProductPackage<S>,
   options: ConnectOverOptions<S>,
-  extra?: {
-    readonly extraHandlers?: Readonly<Record<string, readonly string[]>> | undefined;
-    readonly extraServed?:
-      | Readonly<Record<string, import("./client-connection.ts").Served>>
-      | undefined;
-  },
+  extra?: ExtraHandlers,
 ): Opening {
   const { signal, logger, extractors, resolveSecret } = options;
   const hasExtraHandlers =

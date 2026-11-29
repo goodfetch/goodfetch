@@ -26,6 +26,7 @@ use goodfetch_foxhound::{
     LabelDeclaration, Seed, SinkSettings,
 };
 use goodfetch_protocol::foxhound::sink::SinkPluginDeliverParams;
+use goodfetch_protocol::home::{HomeLayout, RUN_TRACE_PLUGIN_CALLS};
 use goodfetch_protocol::plugin::net::NetFetchBody;
 use goodfetch_protocol::result_document::ResultDocument;
 use goodfetch_protocol::run::Lifecycle;
@@ -102,6 +103,7 @@ fn sdk_rust() {
     let mut fetched_urls: Vec<String> = Vec::new();
     let mut delivery_attempts: Vec<RecordedDelivery> = Vec::new();
     let mut deduped: BTreeMap<String, Value> = BTreeMap::new();
+    let mut finished_run_id: Option<String> = None;
 
     let foxhound = rt
         .block_on(Foxhound::connect(foxhound_options(run.env().home())))
@@ -175,7 +177,7 @@ fn sdk_rust() {
     run.step(
         "Run a crawl through the program's own Fetch backend delivering Records to its own Sink, failing the first delivery attempt so the engine retries with the same delivery ID and run epoch",
         |_| {
-            let (urls, attempts, store) = rt.block_on(async {
+            let step_out = rt.block_on(async {
                 let mut fetch_stream = foxhound
                     .fetch_requests(FETCH_NAME)
                     .expect("fetch_requests stream opens");
@@ -251,7 +253,7 @@ fn sdk_rust() {
                                 }
                             }
                             "sink.finish" => {
-                                let _ = call.answer(json!({ "finalized": true }));
+                                let _ = call.answer(json!({ "delivered": true }));
                             }
                             other => panic!("unexpected sink method `{other}`"),
                         }
@@ -324,17 +326,21 @@ fn sdk_rust() {
                     .await
                     .expect("crawl finishes cleanly");
                 assert_eq!(report.report.lifecycle, Lifecycle::Finished);
+                let run_id = report.report.run_id.clone();
 
                 foxhound.close().await.expect("Foxhound closes cleanly");
                 let _ = fetch_task.await;
                 let _ = sink_task.await;
 
                 (
+                    run_id,
                     fetched_log.lock().unwrap().clone(),
                     attempts_log.lock().unwrap().clone(),
                     deduped_store.lock().unwrap().clone(),
                 )
             });
+            let (run_id, urls, attempts, store) = step_out;
+            finished_run_id = Some(run_id);
             fetched_urls = urls;
             delivery_attempts = attempts;
             deduped = store;
@@ -357,7 +363,7 @@ fn sdk_rust() {
     );
     run.check(
         "The retried delivery carries the identical delivery ID and run epoch, and deduplicating by delivery ID lands each Record exactly once",
-        |_| {
+        |env| {
             assert_eq!(
                 fetched_urls.len(),
                 2,
@@ -377,6 +383,26 @@ fn sdk_rust() {
             );
             assert!(delivery_attempts[0].run_epoch >= 1);
             assert_eq!(delivery_attempts[0].dataset, "items");
+
+            let run_id = finished_run_id.as_deref().expect("crawl returned run_id");
+            let trace_path = HomeLayout::of(env.home()).run_trace(run_id, RUN_TRACE_PLUGIN_CALLS);
+            let trace_content = std::fs::read_to_string(&trace_path).unwrap_or_default();
+            let finish_calls: Vec<Value> = trace_content
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|entry| entry.get("method").and_then(Value::as_str) == Some("sink.finish"))
+                .collect();
+            assert!(
+                !finish_calls.is_empty(),
+                "expected sink.finish in trace/plugin-calls.jsonl: {trace_content}"
+            );
+            assert!(
+                finish_calls
+                    .iter()
+                    .all(|entry| entry.get("failed").is_none_or(Value::is_null)),
+                "sink.finish must succeed without sink_handler_failed: {finish_calls:?}"
+            );
 
             let skus: BTreeSet<String> = deduped
                 .values()
@@ -491,7 +517,7 @@ fn fetch_backend_retry_rules_and_detach_refusal() {
                         }
                     }
                     "sink.finish" => {
-                        let _ = call.answer(json!({ "finalized": true }));
+                        let _ = call.answer(json!({ "delivered": true }));
                     }
                     other => panic!("unexpected sink method `{other}`"),
                 }

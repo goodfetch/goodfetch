@@ -23,7 +23,7 @@ use goodfetch_engine::plugin_kinds::{Accounts, Failure, PluginCall, call_sdk_han
 use goodfetch_engine::plugin_store::PluginStore;
 use goodfetch_engine::run::accounts::RunAccounts;
 use goodfetch_engine::secrets::secret_error;
-use goodfetch_engine::settings::Resolved;
+use goodfetch_engine::settings::{Resolved, Values};
 use goodfetch_engine::tasks::BlockingThreads;
 use goodfetch_engine::{CallError, named};
 use goodfetch_page::BrowserRun;
@@ -39,13 +39,14 @@ use goodfetch_protocol::plugin::net::{NetFetchBody, NetFetchHeader};
 use goodfetch_protocol::result_document::Outcome;
 use goodfetch_protocol::run::PluginConfinement;
 use goodfetch_protocol::settings::{
-    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SettingsLayer,
+    CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SESSION_HTTP_CREDENTIALS, SESSION_SOURCE,
+    SettingsLayer,
 };
 
 use crate::driver::{
     Body, CallFailure as DriverCallFailure, Hop, Reuse, Sending, Sent, Transport, TransportFailure,
 };
-use crate::proxied::Proxied;
+use crate::proxied::{BackendProxy, Proxied};
 use crate::transports::AddressCheck;
 
 /// A boxed future returned by [`FetchBackendPrimitives`].
@@ -684,13 +685,15 @@ pub(crate) struct FetchBackendTransport {
     fallback: Arc<dyn Transport>,
     session_proxy: Option<Arc<Proxied>>,
     lease: Option<Arc<dyn LeaseCheck>>,
+    authenticated_session: bool,
 }
 
 impl FetchBackendTransport {
     /// Creates a transport that delegates every allowed hop to the Fetch
     /// backend `name` for `run`, falling back to `fallback` (the engine's own
     /// client) when a third-party backend requests `target_connections` without
-    /// Operator policy approval (ADR 0033, issue 1108).
+    /// Operator policy approval (ADR 0033, issue 1108) or when the Session
+    /// carries login or HTTP credentials (story 7-205).
     pub(crate) fn new(
         name: String,
         run: Arc<BrowserRun>,
@@ -699,6 +702,7 @@ impl FetchBackendTransport {
         timeout: Deadline,
         fallback: Arc<dyn Transport>,
     ) -> Self {
+        let authenticated_session = resolved_carries_session_credentials(&settings);
         Self {
             name,
             run,
@@ -708,6 +712,7 @@ impl FetchBackendTransport {
             fallback,
             session_proxy: None,
             lease: None,
+            authenticated_session,
         }
     }
 
@@ -727,12 +732,16 @@ impl FetchBackendTransport {
         }
     }
 
-    /// Returns a clone bound to an attempt's lease so every `fetch.request`
-    /// call refuses once the lease ends and never outlives its enclosing bound
-    /// (ADRs 0033 and 0080).
-    pub(crate) fn for_lease(&self, lease: Arc<dyn LeaseCheck>) -> Self {
+    /// Returns a clone bound to an attempt's lease and Label settings so every
+    /// `fetch.request` call refuses once the lease ends, never outlives its
+    /// enclosing bound (ADRs 0033 and 0080), and bypasses the Fetch backend
+    /// whenever the Label sets `session.source` or `session.http_credentials`
+    /// (story 7-205).
+    pub(crate) fn for_attempt(&self, lease: Arc<dyn LeaseCheck>, label_settings: &Values) -> Self {
         Self {
             lease: Some(lease),
+            authenticated_session: self.authenticated_session
+                || values_carry_session_credentials(label_settings),
             ..self.clone()
         }
     }
@@ -749,10 +758,12 @@ impl Transport for FetchBackendTransport {
     fn send<'a>(&'a self, hop: &'a Hop, reuse: Reuse) -> Sending<'a, Sent> {
         Box::pin(async move {
             // A Fetch backend (process Plugin or program's own SDK handler) is
-            // never handed a logged-in or Secret/credential-bearing request:
-            // route any such hop through the engine's own HTTP client
-            // (ADRs 0033, 0092 and 0104; issue 1140).
-            if hop_carries_credentials(hop) {
+            // never handed a logged-in Session, a `session.http_credentials`
+            // Session, or a Secret/credential-bearing hop: route any such hop
+            // through the engine's own HTTP client (ADRs 0033, 0092 and 0104;
+            // stories 7-205 and 7-207). Anonymous Sessions' ordinary cookies
+            // from `WithJar` ARE forwarded.
+            if self.authenticated_session || hop_carries_credentials(hop) {
                 return self.fallback.send(hop, reuse).await;
             }
 
@@ -776,7 +787,11 @@ impl Transport for FetchBackendTransport {
             }
 
             let proxy = match &self.session_proxy {
-                Some(proxied) => proxied.proxy_server_for(&hop.url).await?,
+                Some(proxied) => match proxied.proxy_for_backend(&hop.url).await? {
+                    BackendProxy::None => None,
+                    BackendProxy::Plain(url) => Some(url),
+                    BackendProxy::Credentialed => return self.fallback.send(hop, reuse).await,
+                },
                 None => None,
             };
 
@@ -863,16 +878,40 @@ impl Transport for FetchBackendTransport {
     }
 }
 
-/// Whether `hop` carries session cookies, authorization headers, or URL
-/// credentials that must never be handed to an outside or program Fetch
-/// backend (ADRs 0033, 0092 and 0104).
+/// Whether `resolved` configures a logged-in Session (`session.source`) or
+/// HTTP credentials (`session.http_credentials`), which must never cross into
+/// a Fetch backend (story 7-205).
+fn resolved_carries_session_credentials(resolved: &Resolved) -> bool {
+    !resolved.value(&SESSION_SOURCE).is_null()
+        || resolved
+            .value(&SESSION_HTTP_CREDENTIALS)
+            .as_array()
+            .is_some_and(|entries| !entries.is_empty())
+}
+
+/// Whether a Label's `session.*` overrides set `session.source` or non-empty
+/// `session.http_credentials` (story 7-205).
+fn values_carry_session_credentials(values: &Values) -> bool {
+    values
+        .get(SESSION_SOURCE.name)
+        .is_some_and(|v| !v.is_null())
+        || values
+            .get(SESSION_HTTP_CREDENTIALS.name)
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|entries| !entries.is_empty())
+}
+
+/// Whether `hop` carries authorization headers or URL credentials that must
+/// never be handed to an outside or program Fetch backend (ADRs 0033, 0092 and
+/// 0104). Ordinary `Cookie` headers on an anonymous Session are allowed so
+/// `WithJar` cookies pass through the Fetch backend (story 7-207); logged-in
+/// Sessions bypass via `authenticated_session` (story 7-205).
 fn hop_carries_credentials(hop: &Hop) -> bool {
     if !hop.url.username().is_empty() || hop.url.password().is_some() {
         return true;
     }
     hop.headers.iter().any(|(name, _)| {
-        name.eq_ignore_ascii_case("cookie")
-            || name.eq_ignore_ascii_case("authorization")
+        name.eq_ignore_ascii_case("authorization")
             || name.eq_ignore_ascii_case("proxy-authorization")
     })
 }
@@ -1756,17 +1795,17 @@ mod tests {
         peer.finish().await;
     }
 
-    /// Credential-bearing hops (`Cookie`, `Authorization`, `Proxy-Authorization`,
-    /// or URL userinfo) are identified so `FetchBackendTransport` bypasses the
-    /// Fetch backend and routes them through the engine's own HTTP client
-    /// (ADRs 0033, 0092 and 0104; issue 1140).
+    /// Authorization headers and URL userinfo are identified so
+    /// `FetchBackendTransport` bypasses the Fetch backend (story 7-205), while
+    /// ordinary `Cookie` headers on an anonymous Session pass through to the
+    /// Fetch backend (story 7-207; ADRs 0033, 0092 and 0104; issue 1140).
     ///
-    /// Covers: story:7-209
+    /// Covers: story:7-205, story:7-207, story:7-209
     #[rstest]
     #[case::clean("https://catalog.test/item/1", &[], false)]
     #[case::accept_header("https://catalog.test/item/1", &[("Accept", "text/html")], false)]
-    #[case::cookie_header("https://catalog.test/item/1", &[("Cookie", "sid=abc")], true)]
-    #[case::cookie_lowercase("https://catalog.test/item/1", &[("cookie", "sid=abc")], true)]
+    #[case::anonymous_cookie_header("https://catalog.test/item/1", &[("Cookie", "sid=abc")], false)]
+    #[case::anonymous_cookie_lowercase("https://catalog.test/item/1", &[("cookie", "sid=abc")], false)]
     #[case::authorization("https://catalog.test/item/1", &[("Authorization", "Bearer tok")], true)]
     #[case::proxy_auth("https://catalog.test/item/1", &[("Proxy-Authorization", "Basic x")], true)]
     #[case::url_username("https://user@catalog.test/item/1", &[], true)]
@@ -1782,5 +1821,96 @@ mod tests {
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
         assert_eq!(super::hop_carries_credentials(&hop), expected);
+    }
+
+    /// Credentialed proxy routes (`route.credentials` or URL userinfo) classify
+    /// as `BackendProxy::Credentialed` so `FetchBackendTransport` bypasses the
+    /// Fetch backend (story 7-205), while plain proxies forward their URL
+    /// (story 7-207).
+    ///
+    /// Covers: story:7-205, story:7-207
+    #[rstest]
+    #[case::plain("http://proxy.test:8080", None, super::BackendProxy::Plain("http://proxy.test:8080/".to_owned()))]
+    #[case::route_credentials("http://proxy.test:8080", Some(("alice", "secret")), super::BackendProxy::Credentialed)]
+    #[case::url_userinfo(
+        "http://alice:secret@proxy.test:8080",
+        None,
+        super::BackendProxy::Credentialed
+    )]
+    #[case::url_user_only(
+        "http://alice@proxy.test:8080",
+        None,
+        super::BackendProxy::Credentialed
+    )]
+    fn backend_proxy_classifies_plain_vs_credentialed_routes(
+        #[case] url: &str,
+        #[case] credentials: Option<(&str, &str)>,
+        #[case] expected: super::BackendProxy,
+    ) {
+        let route = goodfetch_page::ProxyRoute {
+            url: url.to_owned(),
+            credentials: credentials
+                .map(|(user, pass)| (user.to_owned(), secrecy::SecretString::from(pass))),
+        };
+        assert_eq!(super::BackendProxy::from_route(&route), expected);
+    }
+
+    /// Logged-in (`session.source`) and `session.http_credentials` Sessions are
+    /// flagged so `FetchBackendTransport` bypasses the Fetch backend even on
+    /// the first request before any cookie exists (story 7-205), while
+    /// anonymous Sessions are not (story 7-207).
+    ///
+    /// Covers: story:7-205, story:7-207
+    #[test]
+    fn session_credentials_detection_flags_logged_in_and_http_credentials() {
+        use goodfetch_engine::settings::{Layers, Values, resolve};
+        use goodfetch_protocol::catalog::Product;
+        use serde_json::{Map, json};
+
+        let anon = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+        assert!(!super::resolved_carries_session_credentials(&anon));
+
+        let mut source_map = Map::new();
+        source_map.insert(
+            "session".to_owned(),
+            json!({ "source": { "kind": "saved", "name": "member" } }),
+        );
+        let source_values =
+            Values::read(SettingsLayer::Run, &source_map, Product::Foxhound).unwrap();
+        assert!(super::values_carry_session_credentials(&source_values));
+        let logged_in = resolve(
+            &Layers {
+                run: source_values,
+                ..Default::default()
+            },
+            Product::Foxhound,
+            Product::Foxhound,
+        )
+        .unwrap();
+        assert!(super::resolved_carries_session_credentials(&logged_in));
+
+        let mut creds_map = Map::new();
+        creds_map.insert(
+            "session".to_owned(),
+            json!({
+                "http_credentials": [{
+                    "origin": "https://private.test",
+                    "username": "alice",
+                    "password": "env:TEST_PASS"
+                }]
+            }),
+        );
+        let creds_values = Values::read(SettingsLayer::Run, &creds_map, Product::Foxhound).unwrap();
+        assert!(super::values_carry_session_credentials(&creds_values));
+        let with_creds = resolve(
+            &Layers {
+                run: creds_values,
+                ..Default::default()
+            },
+            Product::Foxhound,
+            Product::Foxhound,
+        )
+        .unwrap();
+        assert!(super::resolved_carries_session_credentials(&with_creds));
     }
 }

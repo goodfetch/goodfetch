@@ -2457,7 +2457,7 @@ class SinkPluginRecord(BaseModel):
     Its deterministic delivery ID (`<run_id>/<sink>/<dataset>/<number>`),
     identical across retries and Run copies (ADR 0008).
     """
-    key: Any | None = None
+    key: list[Any] | None = None
     """
     Under a keyed write mode, the values of its key fields in order; absent
     under `append`.

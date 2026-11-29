@@ -2091,34 +2091,81 @@ fn crawl_start_requires_proved_fetch_backend_capabilities_and_collie_does_not_em
         json!("finished"),
         "{finished}"
     );
+}
 
-    for (run_id, backend, required) in [
-        ("cap-failed-refused", "proved-fetch", "proxies"),
-        ("cap-unproved-refused", "proved-fetch", "tls_impersonation"),
-        ("cap-untested-refused", "untested-fetch", "http2"),
-    ] {
-        let reply = start_crawl_requiring_capability(
-            &mut engine,
-            &proving_ground,
-            run_id,
-            &page_url,
-            backend,
-            required,
-        );
-        assert_eq!(
-            reply["error"]["data"]["code"],
-            json!("capability_unavailable"),
-            "{run_id}: expected capability_unavailable, got {reply}"
-        );
-        assert_eq!(
-            reply["error"]["data"]["key"],
-            json!("fetch.backend_capabilities"),
-            "{run_id}: {reply}"
-        );
-        assert_eq!(
-            reply["error"]["data"]["kind"],
-            json!(required),
-            "{run_id}: {reply}"
-        );
-    }
+/// A crawl Run requiring a capability via `fetch.backend_capabilities` fails to
+/// start with `capability_unavailable` when that capability is `failed`,
+/// `unproved`, or untested on the chosen Fetch backend (ADR 0033; spec #597,
+/// issue 1124).
+///
+/// Covers: story:7-211, setting:fetch.backend_capabilities, error:capability_unavailable
+#[rstest::rstest]
+#[case::failed_capability("cap-failed-refused", "proved-fetch", "proxies")]
+#[case::unproved_capability("cap-unproved-refused", "proved-fetch", "tls_impersonation")]
+#[case::untested_capability("cap-untested-refused", "untested-fetch", "http2")]
+fn crawl_start_refuses_unproved_or_failed_fetch_backend_capability(
+    #[case] run_id: &str,
+    #[case] backend: &str,
+    #[case] required: &str,
+) {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let ok_html = json!({
+        "result": {
+            "status": 200,
+            "headers": [{ "name": "content-type", "value": "text/html" }],
+            "body": NetFetchBody::new(b"<html><body><h1>Proved</h1></body></html>".to_vec()),
+        }
+    });
+    install_fetch_plugin(env.home(), "proved-fetch", &ok_html, None);
+    install_fetch_plugin(env.home(), "untested-fetch", &ok_html, None);
+
+    let bundle = env
+        .home()
+        .join("plugins")
+        .join("proved-fetch")
+        .join("1.0.0");
+    let capabilities = BTreeMap::from([
+        ("transport".to_owned(), Outcome::Proved),
+        ("http2".to_owned(), Outcome::Proved),
+        ("proxies".to_owned(), Outcome::Failed),
+        ("tls_impersonation".to_owned(), Outcome::Unproved),
+    ]);
+    goodfetch_engine::plugin_store::PluginStore::new(env.home().join("plugins"))
+        .record_conformance(
+            &bundle,
+            goodfetch_protocol::plugin::index::ConformanceResult {
+                suite: "fetch-backend".to_owned(),
+                passed: false,
+                engine_version: env!("CARGO_PKG_VERSION").to_owned(),
+                capabilities,
+            },
+        )
+        .unwrap();
+
+    let mut engine = attached(&env);
+    let page_url = format!("http://1.catalog.test:{}/", proving_ground.address().port());
+    let reply = start_crawl_requiring_capability(
+        &mut engine,
+        &proving_ground,
+        run_id,
+        &page_url,
+        backend,
+        required,
+    );
+    assert_eq!(
+        reply["error"]["data"]["code"],
+        json!("capability_unavailable"),
+        "{run_id}: expected capability_unavailable, got {reply}"
+    );
+    assert_eq!(
+        reply["error"]["data"]["key"],
+        json!("fetch.backend_capabilities"),
+        "{run_id}: {reply}"
+    );
+    assert_eq!(
+        reply["error"]["data"]["kind"],
+        json!(required),
+        "{run_id}: {reply}"
+    );
 }

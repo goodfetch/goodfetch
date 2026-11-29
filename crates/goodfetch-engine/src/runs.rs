@@ -3611,6 +3611,10 @@ impl Runs {
 
     /// Returns the SDK handlers registered on this Connection, if any
     /// (ADR 0104).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future loses only the answer and leaves no state changed.
     pub async fn sdk_handlers(&self) -> Option<SdkHandlers> {
         let (answer, answered) = oneshot::channel();
         if self

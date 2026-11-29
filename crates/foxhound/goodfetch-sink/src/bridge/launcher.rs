@@ -67,6 +67,10 @@ const ROOTFUL_MARKERS: &[&str] = &[
     "rootful container runtime",
 ];
 
+/// Known container stderr markers indicating the container process itself
+/// started and exited with an application error.
+const CONTAINER_EXIT_MARKERS: &[&str] = &["traceback", "error", "exited", "panic"];
+
 /// Opaque failure text from the container runtime (ADR 0127): kept privately
 /// for diagnostics and redacted on both [`fmt::Display`] and [`fmt::Debug`],
 /// with no accessor returning `&str` or `String`.
@@ -117,6 +121,7 @@ impl fmt::Debug for PartyText {
 
 /// Typed failures produced by the Bridge Sink container launcher (ADR 0127).
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum RuntimeFailure {
     /// No container runtime executable (`podman` or `docker`) was found.
     #[error("no container runtime was found on the host: {0}")]
@@ -161,11 +166,24 @@ pub enum RuntimeFailure {
 }
 
 impl RuntimeFailure {
+    /// Logs a `warn` diagnostic when this failure fell outside the known
+    /// runtime failure table (ADR 0127).
+    pub(crate) fn log_if_unrecognized(&self, sink_name: &str) {
+        if let Self::Unrecognized(detail) = self {
+            tracing::warn!(
+                sink = %sink_name,
+                %detail,
+                "Bridge Sink container runtime returned an unrecognized failure"
+            );
+        }
+    }
+
     /// Maps this typed runtime failure to its catalog [`CallError`] (ADR 0127):
     /// `RootfulRuntime` maps to `confinement_unavailable`; every other variant
     /// maps to `sink_unavailable`, logging `Unrecognized` at `warn`.
     #[must_use]
     pub fn into_call_error(&self, sink_name: &str) -> CallError {
+        self.log_if_unrecognized(sink_name);
         match self {
             Self::RootfulRuntime { runtime, .. } => CallError::new(
                 &CONFINEMENT_UNAVAILABLE,
@@ -177,15 +195,8 @@ impl RuntimeFailure {
                     fix: "install or switch to a rootless container runtime (rootless Podman or rootless Docker on Linux; Docker Desktop or Podman machine on macOS and Windows)".to_owned(),
                 },
             ),
-            Self::Unrecognized(detail) => {
-                tracing::warn!(
-                    sink = %sink_name,
-                    %detail,
-                    "Bridge Sink container runtime returned an unrecognized failure"
-                );
-                plugin_sink::unavailable(sink_name)
-            }
-            Self::RuntimeAbsent(_)
+            Self::Unrecognized(_)
+            | Self::RuntimeAbsent(_)
             | Self::RuntimeUnreachable(_)
             | Self::ImageAbsent { .. }
             | Self::StartFailure(_)
@@ -279,17 +290,15 @@ pub struct ReadOnlyMount {
 
 /// Parameters for launching one confined Bridge Sink container invocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ContainerInvocation {
+pub(crate) struct ContainerInvocation {
     /// Digest-pinned image reference (`<image>@sha256:<64 hex>`).
-    pub image: String,
+    pub(crate) image: String,
     /// Read-only file mounts (configuration file and optional catalog file).
-    pub mounts: Vec<ReadOnlyMount>,
-    /// Optional entrypoint override (used only by confinement flag probes).
-    pub entrypoint: Option<String>,
+    pub(crate) mounts: Vec<ReadOnlyMount>,
     /// Arguments passed to the container entrypoint/command.
-    pub container_args: Vec<String>,
+    pub(crate) container_args: Vec<String>,
     /// When `true`, passes `--pull=never` (ADR 0043 `egress.offline`).
-    pub offline: bool,
+    pub(crate) offline: bool,
 }
 
 /// Builds the confined CLI arguments for `podman run` or `docker run`
@@ -301,7 +310,7 @@ pub struct ContainerInvocation {
 /// - outgoing network only, with zero published ports and never `--network=host`;
 /// - configuration file(s) of released values mounted read-only.
 #[must_use]
-pub fn build_run_args(invocation: &ContainerInvocation) -> Vec<String> {
+pub(crate) fn build_run_args(invocation: &ContainerInvocation) -> Vec<String> {
     let mut args = vec![
         "run".to_owned(),
         "--rm".to_owned(),
@@ -321,10 +330,6 @@ pub fn build_run_args(invocation: &ContainerInvocation) -> Vec<String> {
             mount.destination,
         ));
     }
-    if let Some(entrypoint) = &invocation.entrypoint {
-        args.push("--entrypoint".to_owned());
-        args.push(entrypoint.clone());
-    }
     args.push(invocation.image.clone());
     args.extend(invocation.container_args.iter().cloned());
     args
@@ -341,7 +346,12 @@ pub fn build_run_args(invocation: &ContainerInvocation) -> Vec<String> {
 /// # Errors
 ///
 /// Typed [`RuntimeFailure`] translated from the candidate probes.
-pub async fn detect_runtime(
+///
+/// # Cancel safety
+///
+/// Dropping the future terminates the in-flight `<runtime> info` probe
+/// (`kill_on_drop`) with no persistent side effects.
+pub(crate) async fn detect_runtime(
     candidates: &[RuntimeCandidate],
     host_os: HostOs,
     masks: &Masks,
@@ -601,12 +611,7 @@ pub fn translate_run_exit_code(
     }
     if let Some(exit_code) = code
         && exit_code != 0
-        && !lower.contains("unrecognized")
-        && (lower.is_empty()
-            || lower.contains("traceback")
-            || lower.contains("error")
-            || lower.contains("exited")
-            || lower.contains("panic"))
+        && (lower.is_empty() || matches_any(&lower, CONTAINER_EXIT_MARKERS))
     {
         return RuntimeFailure::ContainerExit {
             status: Some(exit_code),

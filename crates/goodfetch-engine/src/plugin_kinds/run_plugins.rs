@@ -1472,6 +1472,11 @@ impl RunPlugins {
     /// started in a rootless container at `direct` network level so
     /// `RunReport::plugins` marks it as a Bridge Sink (ADRs 0016, 0026 and
     /// 0033).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future after the audit entry is recorded may skip recording
+    /// the Bridge Sink row in `RunReport::plugins`.
     pub async fn record_bridge_sink(
         &self,
         name: &str,

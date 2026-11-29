@@ -35,7 +35,7 @@ use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::settings::SettingsLayer;
 use goodfetch_test_support::TestEnv;
 use rstest::rstest;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Map, Value, json};
 
 use super::launcher::{
@@ -56,6 +56,7 @@ const VALID_DIGEST: &str =
 const VALID_IMAGE: &str = "airbyte/destination-postgres@sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
 const OTHER_DIGEST: &str =
     "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const CANARY_PASSWORD: &str = "bridge-canary-password-42";
 
 /// ADR 0127 translation table: one named case per known container runtime
 /// failure (the rootful one giving `confinement_unavailable`) plus an unknown
@@ -330,7 +331,7 @@ fn credential_release_audits_secret_value_and_masks_value() {
             "secret_values": ["env:AIRBYTE_CONFIG"],
         }
     }));
-    let secret_val = r#"{"host":"db.example","password":"bridge-canary-password-42"}"#;
+    let secret_val = format!(r#"{{"host":"db.example","password":"{CANARY_PASSWORD}"}}"#);
     let run_id = RunId::parse("run_bridge_test_1").expect("run id");
 
     goodfetch_test_support::runtime().block_on(async {
@@ -338,7 +339,7 @@ fn credential_release_audits_secret_value_and_masks_value() {
             Carried {
                 environment: BTreeMap::from([(
                     OsString::from("AIRBYTE_CONFIG"),
-                    OsString::from(secret_val),
+                    OsString::from(secret_val.as_str()),
                 )]),
                 keychain: Keychain::absent(),
                 home,
@@ -359,15 +360,12 @@ fn credential_release_audits_secret_value_and_masks_value() {
         )
         .await
         .expect("secret released");
-        assert_eq!(released, secret_val);
+        assert_eq!(released.expose_secret(), secret_val);
 
         // The released value joined the Run's redaction masks.
         let leaked = format!("leaked: {secret_val}");
         let redacted = run_secrets.mask().masks().apply(&leaked, Scope::Kept);
-        assert!(
-            !redacted.contains("bridge-canary-password-42"),
-            "{redacted}"
-        );
+        assert!(!redacted.contains(CANARY_PASSWORD), "{redacted}");
     });
 
     // The Audit log recorded `plugin_secret_value_released` without the secret value.
@@ -386,7 +384,7 @@ fn credential_release_audits_secret_value_and_masks_value() {
         released_entries[0].details["reference"],
         json!("env:AIRBYTE_CONFIG")
     );
-    assert!(!format!("{entries:?}").contains("bridge-canary-password-42"));
+    assert!(!format!("{entries:?}").contains(CANARY_PASSWORD));
 }
 
 /// Covers: story:7-214
@@ -398,7 +396,6 @@ fn build_run_args_enforces_every_confinement_flag() {
             source: PathBuf::from("/tmp/cfg/config.json"),
             destination: "/goodfetch/config.json".to_owned(),
         }],
-        entrypoint: None,
         container_args: vec![
             "check".to_owned(),
             "--config".to_owned(),
@@ -514,4 +511,67 @@ fn airbyte_and_singer_protocol_framing_carries_delivery_id_and_run_epoch() {
         &format!(r#"{{"delivery_id":"{expected_delivery_id}","run_epoch":7}}"#),
         Some(&expected_delivery_id)
     ));
+}
+
+#[test]
+fn bridge_sink_protocol_error_redacts_secrets_and_unrecognized_arg_is_container_exit() {
+    let masks = Masks::new();
+    let run_mask = masks.for_run(Redaction::On);
+    run_mask.register(
+        "bridge_secret",
+        &SecretString::from(CANARY_PASSWORD),
+        Reach::Global,
+    );
+    let err = super::BridgeSinkError::Protocol(PartyText::new(
+        format!("destination failed with password={CANARY_PASSWORD}"),
+        masks.clone(),
+    ));
+    assert!(!err.to_string().contains(CANARY_PASSWORD), "{err}");
+    assert!(!format!("{err:?}").contains(CANARY_PASSWORD), "{err:?}");
+
+    // A container application error whose text contains "unrecognized" classifies as
+    // ContainerExit, not RuntimeFailure::Unrecognized.
+    let classified = translate_run_exit_code(
+        RuntimeKind::Podman,
+        VALID_IMAGE,
+        Some(2),
+        "Error: unrecognized argument --foo",
+        &masks,
+    );
+    assert!(
+        matches!(
+            classified,
+            RuntimeFailure::ContainerExit {
+                status: Some(2),
+                ..
+            }
+        ),
+        "expected ContainerExit, got {classified:?}"
+    );
+}
+
+#[test]
+fn private_config_dir_writes_catalog_repeatedly_without_eacces() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = super::PrivateConfigDir::create(
+        base.path(),
+        "warehouse",
+        &SecretString::from(r#"{"ok":true}"#),
+    )
+    .expect("create private config dir");
+    let first = dir
+        .write_catalog(r#"{"streams":[{"stream":{"name":"a"}}]}"#)
+        .expect("first catalog write succeeds");
+    let second = dir
+        .write_catalog(r#"{"streams":[{"stream":{"name":"b"}}]}"#)
+        .expect("second catalog write replaces 0444 catalog.json without EACCES");
+    assert_eq!(first, second);
+    assert!(std::fs::read_to_string(&second).unwrap().contains(r#""b""#));
+}
+
+mod bridge_messages_fuzz {
+    goodfetch_test_support::fuzz_replay!(
+        super::super::fuzz_bridge_messages,
+        "fuzz/bridge_messages"
+    );
 }

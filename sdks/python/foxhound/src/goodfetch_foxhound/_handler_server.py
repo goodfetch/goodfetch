@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import base64
 import traceback
-from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, Any, cast
+from collections.abc import Awaitable, Callable, Mapping
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import anyio.to_thread
 from goodfetch_collie_client._trace_context import (
@@ -15,6 +15,7 @@ from goodfetch_collie_client._trace_context import (
 from goodfetch_collie_client._trace_context import (
     extract as extract_trace_context,
 )
+from goodfetch_collie_client.caller import result_of
 from goodfetch_collie_client.goodfetch_error import GoodfetchError
 from goodfetch_collie_client.listeners import spawner
 
@@ -24,7 +25,13 @@ from goodfetch_foxhound.generated.errors import (
     SinkHandlerFailedError,
     SinkUnavailableError,
 )
-from goodfetch_foxhound.generated.models import SinkPluginRecord
+from goodfetch_foxhound.generated.models import (
+    FetchRequestParams,
+    SinkPluginDeliverParams,
+    SinkPluginFinishParams,
+    SinkPluginProbeParams,
+    WriteMode,
+)
 from goodfetch_foxhound.handlers import (
     AsyncFetchBackendHandler,
     AsyncSinkHandler,
@@ -38,11 +45,8 @@ from goodfetch_foxhound.handlers import (
 if TYPE_CHECKING:
     from goodfetch_collie_client._rpc import ServedRequest
 
-
-def _as_fields(raw: object) -> Mapping[str, Any]:
-    if isinstance(raw, Mapping):
-        return cast("Mapping[str, Any]", raw)
-    return {}
+_TFetch = TypeVar("_TFetch")
+_TSink = TypeVar("_TSink")
 
 
 def declared_foxhound_handlers(
@@ -59,26 +63,20 @@ def declared_foxhound_handlers(
 
 
 def _parse_backend_request(raw: object) -> tuple[str, BackendRequest]:
-    fields = _as_fields(raw)
-    handler_name = str(fields.get("handler", ""))
-    url = str(fields.get("url", ""))
-    method = str(fields.get("method", "GET"))
-    raw_proxy: object = fields.get("proxy")
-    proxy = raw_proxy if isinstance(raw_proxy, str) else None
-    headers: dict[str, str] = {}
-    raw_headers: object = fields.get("headers")
-    if isinstance(raw_headers, list):
-        for entry in cast("list[object]", raw_headers):
-            if isinstance(entry, Mapping):
-                entry_map = cast("Mapping[str, Any]", entry)
-                name: object = entry_map.get("name")
-                value: object = entry_map.get("value")
-                if isinstance(name, str) and isinstance(value, str):
-                    headers[name] = value
-    raw_body: object = fields.get("body")
-    body = base64.b64decode(raw_body) if isinstance(raw_body, str) else None
+    params = result_of(FetchRequestParams, raw)
+    handler_name = params.handler or ""
+    headers = (
+        {header.name: header.value for header in params.headers}
+        if params.headers
+        else {}
+    )
+    body = base64.b64decode(params.body.root) if params.body is not None else None
     return handler_name, BackendRequest(
-        url=url, method=method, headers=headers, body=body, proxy=proxy
+        url=params.url,
+        method=params.method,
+        headers=headers,
+        body=body,
+        proxy=params.proxy,
     )
 
 
@@ -93,27 +91,15 @@ def _encode_backend_response(response: BackendResponse) -> dict[str, Any]:
 
 
 def _parse_sink_delivery(raw: object) -> tuple[str, SinkDelivery]:
-    fields = _as_fields(raw)
-    handler_name = str(fields.get("handler", ""))
-    delivery_id = str(fields.get("delivery_id", ""))
-    raw_epoch: object = fields.get("run_epoch", 0)
-    run_epoch = raw_epoch if isinstance(raw_epoch, int) else 0
-    dataset = str(fields.get("dataset", ""))
-    raw_records: object = fields.get("records")
-    records = (
-        [
-            SinkPluginRecord.model_validate(item)
-            for item in cast("list[object]", raw_records)
-            if isinstance(item, Mapping)
-        ]
-        if isinstance(raw_records, list)
-        else []
-    )
+    params = result_of(SinkPluginDeliverParams, raw)
+    handler_name = params.handler or ""
     return handler_name, SinkDelivery(
-        delivery_id=delivery_id,
-        run_epoch=run_epoch,
-        dataset=dataset,
-        records=records,
+        delivery_id=params.delivery_id,
+        run_epoch=params.run_epoch,
+        dataset=params.dataset,
+        write_mode=params.write_mode,
+        key=params.key,
+        records=params.records,
     )
 
 
@@ -164,16 +150,17 @@ def _serve_sink_probe(
 
     def handle(request: ServedRequest) -> None:
         async def work() -> dict[str, object]:
-            fields = _as_fields(request.params)
-            handler_name = str(fields.get("handler", ""))
+            params = result_of(SinkPluginProbeParams, request.params)
+            handler_name = params.handler or ""
             if handler_name not in names:
                 raise SinkUnavailableError(
                     f"no Sink SDK handler named `{handler_name}` is registered "
                     "on this Connection",
                     details={"sink": handler_name},
                 )
-            write_mode = str(fields.get("write_mode", "append"))
-            guarantee_class = "at_least_once" if write_mode == "append" else "keyed"
+            guarantee_class = (
+                "at_least_once" if params.write_mode == WriteMode.append else "keyed"
+            )
             return {"guarantee_class": guarantee_class, "delivered": {}}
 
         spawner()(lambda: request.serve(work))
@@ -188,24 +175,32 @@ def _serve_sink_finish(
 
     def handle(request: ServedRequest) -> None:
         async def work() -> dict[str, object]:
-            fields = _as_fields(request.params)
-            handler_name = str(fields.get("handler", ""))
+            params = result_of(SinkPluginFinishParams, request.params)
+            handler_name = params.handler or ""
             if handler_name not in names:
                 raise SinkUnavailableError(
                     f"no Sink SDK handler named `{handler_name}` is registered "
                     "on this Connection",
                     details={"sink": handler_name},
                 )
-            return {"finalized": True}
+            return {"delivered": True}
 
         spawner()(lambda: request.serve(work))
 
     return handle
 
 
-def serve_async_foxhound_handlers(
-    fetch_backends: Mapping[str, AsyncFetchBackendHandler] | None,
-    sinks: Mapping[str, AsyncSinkHandler] | None,
+def _serve_foxhound_handlers(
+    fetch_backends: Mapping[str, _TFetch] | None,
+    sinks: Mapping[str, _TSink] | None,
+    invoke_fetch: Callable[
+        [_TFetch, str, BackendRequest, TraceContext | None],
+        Awaitable[BackendResponse],
+    ],
+    invoke_sink: Callable[
+        [_TSink, str, SinkDelivery, TraceContext | None],
+        Awaitable[None],
+    ],
 ) -> dict[str, Callable[[ServedRequest], None]] | None:
     served: dict[str, Callable[[ServedRequest], None]] = {}
     if fetch_backends:
@@ -223,15 +218,7 @@ def serve_async_foxhound_handlers(
                         "is registered on this Connection",
                         details={"backend": handler_name},
                     )
-                with with_trace_context(meta):
-                    try:
-                        response = await handler(req)
-                    except GoodfetchError:
-                        raise
-                    except Exception as error:
-                        raise _fetch_handler_failed(
-                            handler_name, req.url, error
-                        ) from error
+                response = await invoke_fetch(handler, handler_name, req, meta)
                 return _encode_backend_response(response)
 
             spawner()(lambda: request.serve(work))
@@ -249,19 +236,11 @@ def serve_async_foxhound_handlers(
                 handler = registered_sinks.get(handler_name)
                 if handler is None:
                     raise SinkUnavailableError(
-                        f"no Sink SDK handler named `{handler_name}` "
-                        "is registered on this Connection",
+                        f"no Sink SDK handler named `{handler_name}` is registered "
+                        "on this Connection",
                         details={"sink": handler_name},
                     )
-                with with_trace_context(meta):
-                    try:
-                        await handler(delivery)
-                    except GoodfetchError:
-                        raise
-                    except Exception as error:
-                        raise _sink_handler_failed(
-                            handler_name, delivery.delivery_id, error
-                        ) from error
+                await invoke_sink(handler, handler_name, delivery, meta)
                 return {"delivered": True, "rejected": []}
 
             spawner()(lambda: request.serve(work))
@@ -273,7 +252,39 @@ def serve_async_foxhound_handlers(
     return served or None
 
 
-def _invoke_sync_fetch(
+async def _invoke_async_fetch(
+    handler: AsyncFetchBackendHandler,
+    handler_name: str,
+    req: BackendRequest,
+    meta: TraceContext | None,
+) -> BackendResponse:
+    with with_trace_context(meta):
+        try:
+            return await handler(req)
+        except GoodfetchError:
+            raise
+        except Exception as error:
+            raise _fetch_handler_failed(handler_name, req.url, error) from error
+
+
+async def _invoke_async_sink(
+    handler: AsyncSinkHandler,
+    handler_name: str,
+    delivery: SinkDelivery,
+    meta: TraceContext | None,
+) -> None:
+    with with_trace_context(meta):
+        try:
+            await handler(delivery)
+        except GoodfetchError:
+            raise
+        except Exception as error:
+            raise _sink_handler_failed(
+                handler_name, delivery.delivery_id, error
+            ) from error
+
+
+def _call_sync_fetch(
     handler: FetchBackendHandler,
     handler_name: str,
     req: BackendRequest,
@@ -288,7 +299,7 @@ def _invoke_sync_fetch(
             raise _fetch_handler_failed(handler_name, req.url, error) from error
 
 
-def _invoke_sync_sink(
+def _call_sync_sink(
     handler: SinkHandler,
     handler_name: str,
     delivery: SinkDelivery,
@@ -305,69 +316,53 @@ def _invoke_sync_sink(
             ) from error
 
 
+async def _invoke_sync_fetch(
+    handler: FetchBackendHandler,
+    handler_name: str,
+    req: BackendRequest,
+    meta: TraceContext | None,
+) -> BackendResponse:
+    return await anyio.to_thread.run_sync(
+        _call_sync_fetch,
+        handler,
+        handler_name,
+        req,
+        meta,
+        abandon_on_cancel=True,
+    )
+
+
+async def _invoke_sync_sink(
+    handler: SinkHandler,
+    handler_name: str,
+    delivery: SinkDelivery,
+    meta: TraceContext | None,
+) -> None:
+    await anyio.to_thread.run_sync(
+        _call_sync_sink,
+        handler,
+        handler_name,
+        delivery,
+        meta,
+        abandon_on_cancel=True,
+    )
+
+
+def serve_async_foxhound_handlers(
+    fetch_backends: Mapping[str, AsyncFetchBackendHandler] | None,
+    sinks: Mapping[str, AsyncSinkHandler] | None,
+) -> dict[str, Callable[[ServedRequest], None]] | None:
+    """Builds `ClientConnection.serve` callbacks for async Foxhound SDK handlers."""
+    return _serve_foxhound_handlers(
+        fetch_backends, sinks, _invoke_async_fetch, _invoke_async_sink
+    )
+
+
 def serve_sync_foxhound_handlers(
     fetch_backends: Mapping[str, FetchBackendHandler] | None,
     sinks: Mapping[str, SinkHandler] | None,
 ) -> dict[str, Callable[[ServedRequest], None]] | None:
-    served: dict[str, Callable[[ServedRequest], None]] = {}
-    if fetch_backends:
-        registered_fetch = dict(fetch_backends)
-
-        def handle_fetch(request: ServedRequest) -> None:
-            meta = extract_trace_context(request.params)
-
-            async def work() -> dict[str, Any]:
-                handler_name, req = _parse_backend_request(request.params)
-                handler = registered_fetch.get(handler_name)
-                if handler is None:
-                    raise FetchBackendUnavailableError(
-                        f"no Fetch backend SDK handler named `{handler_name}` "
-                        "is registered on this Connection",
-                        details={"backend": handler_name},
-                    )
-                response = await anyio.to_thread.run_sync(
-                    _invoke_sync_fetch,
-                    handler,
-                    handler_name,
-                    req,
-                    meta,
-                    abandon_on_cancel=True,
-                )
-                return _encode_backend_response(response)
-
-            spawner()(lambda: request.serve(work))
-
-        served["fetch.request"] = handle_fetch
-
-    if sinks:
-        registered_sinks = dict(sinks)
-
-        def handle_deliver(request: ServedRequest) -> None:
-            meta = extract_trace_context(request.params)
-
-            async def work() -> dict[str, Any]:
-                handler_name, delivery = _parse_sink_delivery(request.params)
-                handler = registered_sinks.get(handler_name)
-                if handler is None:
-                    raise SinkUnavailableError(
-                        f"no Sink SDK handler named `{handler_name}` "
-                        "is registered on this Connection",
-                        details={"sink": handler_name},
-                    )
-                await anyio.to_thread.run_sync(
-                    _invoke_sync_sink,
-                    handler,
-                    handler_name,
-                    delivery,
-                    meta,
-                    abandon_on_cancel=True,
-                )
-                return {"delivered": True, "rejected": []}
-
-            spawner()(lambda: request.serve(work))
-
-        served["sink.probe"] = _serve_sink_probe(registered_sinks)
-        served["sink.deliver"] = handle_deliver
-        served["sink.finish"] = _serve_sink_finish(registered_sinks)
-
-    return served or None
+    """Builds `ClientConnection.serve` callbacks for sync Foxhound SDK handlers."""
+    return _serve_foxhound_handlers(
+        fetch_backends, sinks, _invoke_sync_fetch, _invoke_sync_sink
+    )

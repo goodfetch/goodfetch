@@ -50,7 +50,7 @@ pub struct SinkPluginRecord {
     /// under `append`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
-    pub key: Option<Value>,
+    pub key: Option<Vec<Value>>,
 }
 
 /// What `sink.probe` hands a Sink Plugin or SDK handler (ADRs 0026 and 0033).
@@ -359,7 +359,7 @@ mod tests {
                 number: 1,
                 committed_at: "2026-11-29T00:00:00Z".to_owned(),
                 value: json!({ "sku": "k-1" }),
-                key: Some(json!(["k-1"])),
+                key: Some(vec![json!("k-1")]),
             }]
         );
     }

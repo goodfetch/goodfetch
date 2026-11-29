@@ -4,12 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use goodfetch_protocol::catalog::{PluginKind, Product, ProtocolVersion, Stability};
-use goodfetch_protocol::foxhound::fetch::FETCH_BACKEND_KIND;
-use goodfetch_protocol::foxhound::sink::SINK_PLUGIN_KIND;
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use goodfetch_protocol::notifications::NOTIFICATIONS_CHANNELS;
 use goodfetch_protocol::page::CONTENT_EXTRACTOR;
 use goodfetch_protocol::page::proxy::PROXY_PROVIDER;
 use goodfetch_protocol::plugin::extractor::EXTRACTOR;
+use goodfetch_protocol::plugin::notification::NOTIFICATION_CHANNEL;
 use goodfetch_protocol::settings::{SETTING_INVALID, SettingsLayer};
 use serde_json::{Map, Value, json};
 
@@ -164,56 +164,76 @@ fn unknown_extractor_fails_and_registered_sdk_handler_passes() {
     let _ = CONTENT_EXTRACTOR;
 }
 
-/// A lone registered `fetch` SDK handler becomes `fetch.backend` in the
-/// `registered` origin, whereas a lone registered `sink` handler never
-/// overwrites the map-valued `sinks` setting (ADR 0104, issue 1140).
+/// A lone registered handler of a single-setting kind sets its choosing key in
+/// the `registered` origin, whereas a lone registered handler of a map-valued
+/// kind never overwrites the map-valued setting (ADR 0104, issue 1140).
 ///
 /// Covers: story:7-209, story:7-216
 #[test]
-fn lone_fetch_handler_sets_fetch_backend_and_lone_sink_does_not_overwrite_sinks() {
-    let foxhound_kinds: &[&PluginKind] = &[&FETCH_BACKEND_KIND, &SINK_PLUGIN_KIND];
+fn lone_single_key_handler_sets_setting_and_lone_map_kind_does_not_overwrite_map() {
+    let kinds: &[&PluginKind] = &[&CHOSEN_BY_ONE_SETTING, &NOTIFICATION_CHANNEL];
     let given = registered(
-        &handlers(&[("fetch", &["own-http"]), ("sink", &["own-sink"])]),
-        foxhound_kinds,
+        &handlers(&[
+            ("proxy_provider", &["own-pool"]),
+            ("notification", &["own-chan"]),
+        ]),
+        kinds,
     )
     .unwrap();
 
-    assert_eq!(Value::Object(given), json!({ "fetch.backend": "own-http" }));
+    assert_eq!(
+        Value::Object(given),
+        json!({ "proxy.provider": "own-pool" })
+    );
 }
 
-/// Detached Runs refuse any chosen `fetch` or `sink` SDK handler, naming the
-/// choosing setting key (ADR 0104, issue 1140).
+/// Detached Runs refuse any chosen single-key or map-valued SDK handler, naming
+/// the choosing setting key (ADR 0104, issue 1140).
 ///
 /// Covers: story:7-209, story:7-216
 #[test]
-fn chosen_sdk_handler_key_detects_fetch_and_sink_handlers() {
-    let fetch_only = handlers(&[("fetch", &["own-http"])]);
+fn chosen_sdk_handler_key_detects_single_key_and_map_valued_handlers() {
+    let kinds: &[&PluginKind] = &[&CHOSEN_BY_ONE_SETTING, &NOTIFICATION_CHANNEL];
+    let single_only = handlers(&[("proxy_provider", &["own-pool"])]);
     let mut reg = Map::new();
-    reg.insert("fetch.backend".to_owned(), json!("own-http"));
+    reg.insert("proxy.provider".to_owned(), json!("own-pool"));
     assert_eq!(
-        chosen_sdk_handler_key(&fetch_only, &reg, &Map::new(), &Map::new()).as_deref(),
-        Some("fetch.backend")
+        chosen_sdk_handler_key(&single_only, kinds, &reg, &Map::new(), &Map::new()).as_deref(),
+        Some("proxy.provider")
     );
 
-    let sink_only = handlers(&[("sink", &["own-sink"])]);
+    let map_only = handlers(&[("notification", &["own-chan"])]);
     let mut run_settings = Map::new();
     run_settings.insert(
-        "sinks".to_owned(),
-        json!({ "own-sink": { "datasets": ["items"] } }),
+        NOTIFICATIONS_CHANNELS.name.to_owned(),
+        json!({ "own-chan": { "url": "https://example.test" } }),
     );
     assert_eq!(
-        chosen_sdk_handler_key(&sink_only, &Map::new(), &run_settings, &Map::new()).as_deref(),
-        Some("sinks.own-sink")
+        chosen_sdk_handler_key(&map_only, kinds, &Map::new(), &run_settings, &Map::new())
+            .as_deref(),
+        Some("notifications.channels.own-chan")
     );
 
-    // A Sink entry naming a catalog `type` is not the SDK handler.
+    // An entry naming a non-registered `type` does not choose the SDK handler.
     let mut typed_run = Map::new();
     typed_run.insert(
-        "sinks".to_owned(),
-        json!({ "own-sink": { "type": "sqlite", "datasets": ["items"] } }),
+        NOTIFICATIONS_CHANNELS.name.to_owned(),
+        json!({ "own-chan": { "type": "webhook", "url": "https://example.test" } }),
     );
     assert_eq!(
-        chosen_sdk_handler_key(&sink_only, &Map::new(), &typed_run, &Map::new()),
+        chosen_sdk_handler_key(&map_only, kinds, &Map::new(), &typed_run, &Map::new()),
         None
+    );
+
+    // An entry whose `type` explicitly names the registered SDK handler does choose it.
+    let mut explicit_type = Map::new();
+    explicit_type.insert(
+        NOTIFICATIONS_CHANNELS.name.to_owned(),
+        json!({ "alerts": { "type": "own-chan" } }),
+    );
+    assert_eq!(
+        chosen_sdk_handler_key(&map_only, kinds, &Map::new(), &explicit_type, &Map::new())
+            .as_deref(),
+        Some("notifications.channels.alerts")
     );
 }

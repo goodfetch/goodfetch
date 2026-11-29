@@ -1408,7 +1408,7 @@ impl FetchTiers {
         };
         let tier_bound;
         let tier = if tier.backend.is_some() {
-            tier_bound = tier.with_lease(Arc::clone(&hand_over.lease));
+            tier_bound = tier.with_attempt(Arc::clone(&hand_over.lease), &hand_over.label_settings);
             &tier_bound
         } else {
             tier
@@ -3288,14 +3288,19 @@ impl HttpTier {
         (transport, deferred)
     }
 
-    /// Returns a clone whose Fetch backend transport is bound to `lease` so
-    /// every `fetch.request` checks and never outlives the attempt's lease
-    /// (ADRs 0033 and 0080).
-    pub(crate) fn with_lease(&self, lease: Arc<dyn goodfetch_engine::lease::LeaseCheck>) -> Self {
+    /// Returns a clone whose Fetch backend transport is bound to `lease` and
+    /// `label_settings` so every `fetch.request` checks and never outlives the
+    /// attempt's lease (ADRs 0033 and 0080) and bypasses the Fetch backend for
+    /// logged-in or `session.http_credentials` Labels (story 7-205).
+    pub(crate) fn with_attempt(
+        &self,
+        lease: Arc<dyn goodfetch_engine::lease::LeaseCheck>,
+        label_settings: &goodfetch_engine::settings::Values,
+    ) -> Self {
         let Some(backend) = &self.backend else {
             return self.clone();
         };
-        let bound = Arc::new(backend.for_lease(lease));
+        let bound = Arc::new(backend.for_attempt(lease, label_settings));
         let uncached: Arc<dyn Transport> = Arc::clone(&bound) as Arc<dyn Transport>;
         let cached = answering(self.caching.as_ref(), &uncached);
         let transport: Arc<dyn Transport> = match &self.jar {

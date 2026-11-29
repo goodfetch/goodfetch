@@ -19,12 +19,15 @@
 //! 5. Records container elapsed time as `plugin_units` (`qty:<sink>:container_ms`)
 //!    and marks itself in `RunReport::plugins` (`form: bridge_sink`).
 
-pub mod launcher;
-pub mod protocol;
+#[cfg(all(test, target_os = "linux"))]
+mod bridge_sink;
+pub(crate) mod launcher;
+pub(crate) mod protocol;
 #[cfg(test)]
 mod tests;
 
 use std::collections::BTreeMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -36,19 +39,21 @@ use goodfetch_engine::ledger::Counted;
 use goodfetch_engine::mask::Masks;
 use goodfetch_engine::secrets::{Purpose, RunSecrets, SecretError, secret_error};
 use goodfetch_engine::settings::Resolved;
+use goodfetch_engine::tasks::BlockingThreads;
 use goodfetch_protocol::audit::Actor;
 use goodfetch_protocol::egress::EGRESS_OFFLINE;
 use goodfetch_protocol::foxhound::sink::{SINKS, SinkSettings, SinkType, WriteMode};
 use goodfetch_protocol::plugin::approvals::{
     Origin, PLUGIN_NOT_ALLOWED, PLUGIN_PERMISSION_DENIED, PLUGIN_SECRET_VALUE_RELEASED, Permission,
-    PluginNotAllowedDetails, PluginPermissionDeniedDetails, PluginRefusal, admit, fix,
+    PluginNotAllowedDetails, PluginPermissionDeniedDetails, PluginRefusal, admit,
+    bridge_sink_approvals, fix,
 };
 use goodfetch_protocol::plugin::settings::{PLUGINS, PluginEntry};
 use goodfetch_protocol::run::RunId;
 use goodfetch_protocol::secret_reference::SecretReference;
 use goodfetch_protocol::settings::{SETTING_INVALID, SettingInvalidDetails, SettingsLayer};
 use goodfetch_protocol::usage::PLUGIN_UNITS;
-use secrecy::ExposeSecret as _;
+use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -58,13 +63,15 @@ use crate::contract::{
 use crate::plugin_sink::SinkAccounts;
 
 use launcher::{
-    ContainerInvocation, ContainerRuntime, HostOs, ReadOnlyMount, RuntimeCandidate, RuntimeFailure,
-    default_candidates, detect_runtime, start_container, translate_run_exit,
+    ContainerInvocation, ReadOnlyMount, RuntimeCandidate, default_candidates, detect_runtime,
+    start_container, translate_run_exit,
 };
+pub use launcher::{ContainerRuntime, HostOs, PartyText, RuntimeFailure, RuntimeKind};
+pub use protocol::BridgeProtocol;
 use protocol::{
-    AirbyteCheckOutcome, AirbyteWriteOutcome, BridgeProtocol, airbyte_catalog,
-    encode_airbyte_batch, encode_singer_batch, encode_singer_probe, parse_airbyte_check,
-    parse_airbyte_write, singer_state_confirmed,
+    AirbyteCheckOutcome, AirbyteWriteOutcome, airbyte_catalog, encode_airbyte_batch,
+    encode_singer_batch, encode_singer_probe, parse_airbyte_check, parse_airbyte_write,
+    singer_state_confirmed,
 };
 
 #[expect(
@@ -72,6 +79,10 @@ use protocol::{
     reason = "monotonic folder suffix counter never participates in lock ordering (ADR 0060)"
 )]
 static FOLDER_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Maximum bytes read from a Bridge Sink container's stdout or stderr stream
+/// (ADR 0040: bound untrusted third-party output against memory exhaustion).
+const MAX_BRIDGE_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Container path where the read-only Bridge Sink configuration file is mounted.
 pub const CONTAINER_CONFIG_PATH: &str = "/goodfetch/config.json";
@@ -186,38 +197,23 @@ pub fn admit_bridge_sink(
         ));
     }
 
-    let bridge_permission = Permission::BridgeSink {
-        image: image.as_str().to_owned(),
-    };
-    if !entry.approved.covers(&bridge_permission) {
-        return Err(CallError::new(
-            &PLUGIN_PERMISSION_DENIED,
-            format!(
-                "Bridge Sink `{sink_name}` requires Operator policy approval for image `{}`.",
-                image.as_str()
-            ),
-            &PluginPermissionDeniedDetails {
-                plugin: sink_name.to_owned(),
-                permission: bridge_permission,
-                fix: fix(sink_name, "approved.bridge_sinks"),
-            },
-        ));
-    }
-
-    for reference in secret_references {
-        let secret_permission = Permission::SecretValue {
-            reference: reference.clone(),
-        };
-        if !entry.approved.covers(&secret_permission) {
+    for stated in bridge_sink_approvals(image.as_str(), secret_references) {
+        if !entry.approved.covers(&stated.permission) {
+            let key = match &stated.permission {
+                Permission::BridgeSink { .. } => "approved.bridge_sinks",
+                Permission::SecretValue { .. } => "approved.secret_values",
+                _ => "approved",
+            };
             return Err(CallError::new(
                 &PLUGIN_PERMISSION_DENIED,
                 format!(
-                    "Bridge Sink `{sink_name}` requires `needs_secret_value` approval for `{reference}`."
+                    "Bridge Sink `{sink_name}` requires Operator policy approval to {} (cannot check: {}).",
+                    stated.lets, stated.cannot_check
                 ),
                 &PluginPermissionDeniedDetails {
                     plugin: sink_name.to_owned(),
-                    permission: secret_permission,
-                    fix: fix(sink_name, "approved.secret_values"),
+                    permission: stated.permission,
+                    fix: fix(sink_name, key),
                 },
             ));
         }
@@ -286,13 +282,18 @@ pub fn parse_bridge_image(
 ///
 /// [`CallError`] if the Secret cannot be resolved or its release cannot be
 /// audited.
+///
+/// # Cancel safety
+///
+/// Dropping the future before completion cancels secret resolution or auditing
+/// without releasing the configuration JSON to any container.
 pub async fn release_bridge_config(
     sink_name: &str,
     destination_ref: &str,
     secrets: &RunSecrets,
     run_id: Option<&RunId>,
     layer: SettingsLayer,
-) -> Result<String, CallError> {
+) -> Result<SecretString, CallError> {
     let reference = SecretReference::parse(destination_ref).map_err(|reason| {
         let key = format!("{}.{sink_name}.destination", SINKS.name);
         CallError::new(
@@ -343,14 +344,16 @@ pub async fn release_bridge_config(
                 source,
             })
         })?;
-    let text = resolved.expose_secret().to_owned();
+    let text = resolved.expose_secret();
     // Wrap non-JSON strings as `{"destination": ...}` so both raw JSON config
     // documents and plain DSN secrets yield valid JSON for the container's
     // `/goodfetch/config.json`.
-    if serde_json::from_str::<Value>(&text).is_ok() {
-        Ok(text)
+    if serde_json::from_str::<Value>(text).is_ok() {
+        Ok(resolved)
     } else {
-        Ok(json!({ "destination": text }).to_string())
+        Ok(SecretString::from(
+            json!({ "destination": text }).to_string(),
+        ))
     }
 }
 
@@ -362,9 +365,9 @@ pub enum BridgeSinkError {
     #[error("{0}")]
     Runtime(#[from] RuntimeFailure),
     /// A protocol-level failure reported by the Airbyte destination or Singer
-    /// target container.
+    /// target container, always redacted through ADR 0127's [`PartyText`].
     #[error("{0}")]
-    Protocol(String),
+    Protocol(PartyText),
     /// The container invocation exceeded `timeout.sink_write`.
     #[error("Bridge Sink write timed out after {0:?}")]
     TimedOut(Duration),
@@ -385,7 +388,11 @@ struct PrivateConfigDir {
 }
 
 impl PrivateConfigDir {
-    fn create(sink_name: &str, config_json: &str) -> Result<Self, String> {
+    fn create(
+        base_dir: &Path,
+        sink_name: &str,
+        config_json: &SecretString,
+    ) -> Result<Self, String> {
         let seq = FOLDER_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let safe_name: String = sink_name
             .chars()
@@ -397,28 +404,24 @@ impl PrivateConfigDir {
                 }
             })
             .collect();
-        let dir = std::env::temp_dir().join(format!(
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Bridge Sink prepares its injected base directory on a blocking thread"
+        )]
+        std::fs::create_dir_all(base_dir).map_err(|error| error.to_string())?;
+        let dir = base_dir.join(format!(
             "goodfetch-bridge-{safe_name}-{}-{seq}",
             std::process::id()
         ));
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "Bridge Sink creates a private 0700 directory for its read-only container config mount"
-        )]
-        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        }
+        create_private_dir(&dir)?;
         let config_file = dir.join("config.json");
-        write_private_file(&config_file, config_json)?;
+        write_private_file(&dir, &config_file, config_json.expose_secret())?;
         Ok(Self { dir, config_file })
     }
 
     fn write_catalog(&self, catalog_json: &str) -> Result<PathBuf, String> {
         let path = self.dir.join("catalog.json");
-        write_private_file(&path, catalog_json)?;
+        write_private_file(&self.dir, &path, catalog_json)?;
         Ok(path)
     }
 
@@ -441,19 +444,66 @@ impl Drop for PrivateConfigDir {
     }
 }
 
-fn write_private_file(path: &Path, content: &str) -> Result<(), String> {
+fn create_private_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Bridge Sink creates a private 0700 directory atomically on a blocking thread"
+        )]
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir)
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(not(unix))]
+    {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Bridge Sink creates its private config directory on a blocking thread"
+        )]
+        std::fs::create_dir(dir).map_err(|error| error.to_string())
+    }
+}
+
+/// Atomically writes `content` to a new `0o444` file inside `dir` and renames
+/// it onto `target`, avoiding both TOCTOU permission windows and `EACCES` when
+/// replacing an existing `0o444` file such as `catalog.json` across batches.
+fn write_private_file(dir: &Path, target: &Path, content: &str) -> Result<(), String> {
+    let seq = FOLDER_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".tmp-{seq}"));
     #[expect(
         clippy::disallowed_methods,
-        reason = "writing Bridge Sink read-only mounted config/catalog file inside its private 0700 directory"
+        reason = "writing Bridge Sink read-only mounted config/catalog file inside its private 0700 directory on a blocking thread"
     )]
-    std::fs::write(path, content).map_err(|error| error.to_string())?;
+    std::fs::write(&tmp, content).map_err(|error| error.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         // Mode 0o444 inside a 0o700 directory allows the rootless container's
         // mapped UID to read the bind-mounted file while keeping host access
         // restricted to the owning user.
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o444));
+        if let Err(error) = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o444)) {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "removing temp file after failed chmod on a blocking thread"
+            )]
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error.to_string());
+        }
+    }
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "atomically installing read-only Bridge Sink mount file on a blocking thread"
+    )]
+    if let Err(error) = std::fs::rename(&tmp, target) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "removing temp file after failed rename on a blocking thread"
+        )]
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error.to_string());
     }
     Ok(())
 }
@@ -474,7 +524,12 @@ pub struct BridgeSinkConfig {
     /// Optional key fields for keyed write modes.
     pub key: Option<Vec<String>>,
     /// Released configuration JSON text to mount read-only.
-    pub config_json: String,
+    pub config_json: SecretString,
+    /// Injected parent folder under `Home` or the Run folder for the private
+    /// `0700` mount directory (never `std::env::temp_dir()`).
+    pub base_dir: PathBuf,
+    /// Tracked blocking thread pool for filesystem operations (ADR 0060).
+    pub blocking: BlockingThreads,
     /// Redaction masks (includes every released Secret value).
     pub masks: Masks,
     /// Clock for timeout & container-time measurement.
@@ -485,8 +540,6 @@ pub struct BridgeSinkConfig {
     pub offline: bool,
     /// Optional Run accounting for charging container time as `plugin_units`.
     pub accounts: Option<SinkAccounts>,
-    /// Optional entrypoint override (for probes/tests).
-    pub entrypoint: Option<String>,
 }
 
 /// A Bridge Sink running an approved Airbyte destination or Singer target
@@ -499,23 +552,25 @@ pub struct BridgeSink {
     mode: WriteMode,
     key: Option<Vec<String>>,
     config_dir: Arc<PrivateConfigDir>,
+    blocking: BlockingThreads,
     masks: Masks,
     clock: Clock,
     write_timeout: Duration,
     offline: bool,
     accounts: Option<SinkAccounts>,
-    entrypoint: Option<String>,
 }
 
 impl BridgeSink {
     /// Creates a [`BridgeSink`] from a verified runtime, admitted image, and
-    /// released configuration JSON.
+    /// released configuration JSON. Must be called on a blocking thread when
+    /// running inside an async executor.
     ///
     /// # Errors
     ///
     /// When the private read-only configuration mount cannot be created.
     pub fn new(config: BridgeSinkConfig) -> Result<Self, String> {
-        let config_dir = PrivateConfigDir::create(&config.name, &config.config_json)?;
+        let config_dir =
+            PrivateConfigDir::create(&config.base_dir, &config.name, &config.config_json)?;
         Ok(Self {
             name: config.name,
             protocol: config.protocol,
@@ -524,12 +579,12 @@ impl BridgeSink {
             mode: config.mode,
             key: config.key,
             config_dir: Arc::new(config_dir),
+            blocking: config.blocking,
             masks: config.masks,
             clock: config.clock,
             write_timeout: config.write_timeout,
             offline: config.offline,
             accounts: config.accounts,
-            entrypoint: config.entrypoint,
         })
     }
 
@@ -540,6 +595,11 @@ impl BridgeSink {
     ///
     /// Typed [`CallError`] (`confinement_unavailable` for a rootful runtime,
     /// `sink_unavailable` otherwise).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future terminates the in-flight `<runtime> info` probe
+    /// with no persistent side effects.
     pub async fn detect_default_runtime(
         sink_name: &str,
         masks: &Masks,
@@ -548,12 +608,12 @@ impl BridgeSink {
     }
 
     /// Detects a rootless container runtime from explicit `candidates` and
-    /// `host_os` (used by tests and probes).
+    /// `host_os`.
     ///
     /// # Errors
     ///
     /// Typed [`CallError`] mapped through ADR 0127's translation point.
-    pub async fn detect_runtime_with(
+    pub(crate) async fn detect_runtime_with(
         sink_name: &str,
         candidates: &[RuntimeCandidate],
         host_os: HostOs,
@@ -575,8 +635,9 @@ impl BridgeSink {
     }
 
     /// Runs one container invocation, feeds `stdin_bytes`, collects stdout and
-    /// stderr under `timeout`, translates non-zero exits via ADR 0127, and
-    /// records container elapsed time as `plugin_units`.
+    /// stderr concurrently under `timeout` with bounded buffers, translates
+    /// non-zero exits via ADR 0127, and records container elapsed time as
+    /// `plugin_units`.
     async fn run_container(
         &self,
         mounts: Vec<ReadOnlyMount>,
@@ -587,12 +648,11 @@ impl BridgeSink {
         let invocation = ContainerInvocation {
             image: self.image.as_str().to_owned(),
             mounts,
-            entrypoint: self.entrypoint.clone(),
             container_args,
             offline: self.offline,
         };
         let started_at = self.clock.now();
-        let (mut process, mut pipes) = start_container(
+        let (mut process, pipes) = start_container(
             &self.runtime,
             &invocation,
             self.config_dir.dir(),
@@ -600,23 +660,43 @@ impl BridgeSink {
         )?;
 
         let work = async {
-            if let Some(input) = stdin_bytes {
+            let stdin_fut = async {
+                let mut stdin = pipes.stdin;
+                if let Some(input) = stdin_bytes {
+                    match stdin.write_all(input.as_bytes()).await {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
+                        Err(error) => return Err(BridgeSinkError::Io(error.to_string())),
+                    }
+                }
+                drop(stdin);
+                Ok::<(), BridgeSinkError>(())
+            };
+            let stdout_fut = async {
+                let mut buf = Vec::new();
                 pipes
-                    .stdin
-                    .write_all(input.as_bytes())
+                    .stdout
+                    .take(MAX_BRIDGE_OUTPUT_BYTES)
+                    .read_to_end(&mut buf)
                     .await
                     .map_err(|error| BridgeSinkError::Io(error.to_string()))?;
-            }
-            drop(pipes.stdin);
+                Ok::<Vec<u8>, BridgeSinkError>(buf)
+            };
+            let stderr_fut = async {
+                let mut buf = Vec::new();
+                pipes
+                    .stderr
+                    .take(MAX_BRIDGE_OUTPUT_BYTES)
+                    .read_to_end(&mut buf)
+                    .await
+                    .map_err(|error| BridgeSinkError::Io(error.to_string()))?;
+                Ok::<Vec<u8>, BridgeSinkError>(buf)
+            };
 
-            let mut stdout_buf = Vec::new();
-            let mut stderr_buf = Vec::new();
-            let (out_res, err_res) = tokio::join!(
-                pipes.stdout.read_to_end(&mut stdout_buf),
-                pipes.stderr.read_to_end(&mut stderr_buf),
-            );
-            out_res.map_err(|error| BridgeSinkError::Io(error.to_string()))?;
-            err_res.map_err(|error| BridgeSinkError::Io(error.to_string()))?;
+            let (in_res, out_res, err_res) = tokio::join!(stdin_fut, stdout_fut, stderr_fut);
+            in_res?;
+            let stdout_buf = out_res?;
+            let stderr_buf = err_res?;
 
             let ended = process
                 .ended()
@@ -649,7 +729,7 @@ impl BridgeSink {
                     &stderr,
                     &self.masks,
                 );
-                let _ = failure.into_call_error(&self.name);
+                failure.log_if_unrecognized(&self.name);
                 Err(BridgeSinkError::Runtime(failure))
             }
             other => {
@@ -661,7 +741,7 @@ impl BridgeSink {
                     &stderr,
                     &self.masks,
                 );
-                let _ = failure.into_call_error(&self.name);
+                failure.log_if_unrecognized(&self.name);
                 Err(BridgeSinkError::Runtime(failure))
             }
         }
@@ -712,10 +792,15 @@ impl BridgeSink {
                         class: GuaranteeClass::Keyed,
                         delivered: BTreeMap::new(),
                     }),
-                    AirbyteCheckOutcome::Failed(message) => Err(BridgeSinkError::Protocol(message)),
-                    AirbyteCheckOutcome::MissingStatus => Err(BridgeSinkError::Protocol(
-                        "Airbyte destination `check` returned no CONNECTION_STATUS".to_owned(),
+                    AirbyteCheckOutcome::Failed(message) => Err(BridgeSinkError::Protocol(
+                        PartyText::new(message, self.masks.clone()),
                     )),
+                    AirbyteCheckOutcome::MissingStatus => {
+                        Err(BridgeSinkError::Protocol(PartyText::new(
+                            "Airbyte destination `check` returned no CONNECTION_STATUS",
+                            self.masks.clone(),
+                        )))
+                    }
                 }
             }
             BridgeProtocol::Singer => {
@@ -752,10 +837,13 @@ impl BridgeSink {
         };
         match self.protocol {
             BridgeProtocol::Airbyte => {
-                let catalog = airbyte_catalog(&batch.dataset, self.mode, self.key.as_deref());
+                let catalog_json =
+                    airbyte_catalog(&batch.dataset, self.mode, self.key.as_deref()).to_string();
+                let config_dir = Arc::clone(&self.config_dir);
                 let catalog_path = self
-                    .config_dir
-                    .write_catalog(&catalog.to_string())
+                    .blocking
+                    .run(move || config_dir.write_catalog(&catalog_json))
+                    .await
                     .map_err(BridgeSinkError::Io)?;
                 let catalog_mount = ReadOnlyMount {
                     source: catalog_path,
@@ -778,12 +866,15 @@ impl BridgeSink {
                     .await?;
                 match parse_airbyte_write(&stdout) {
                     AirbyteWriteOutcome::StateConfirmed => Ok(Written::Delivered),
-                    AirbyteWriteOutcome::ErrorTrace(message) => {
-                        Err(BridgeSinkError::Protocol(message))
-                    }
-                    AirbyteWriteOutcome::MissingState => Err(BridgeSinkError::Protocol(
-                        "Airbyte destination `write` exited without confirming STATE".to_owned(),
+                    AirbyteWriteOutcome::ErrorTrace(message) => Err(BridgeSinkError::Protocol(
+                        PartyText::new(message, self.masks.clone()),
                     )),
+                    AirbyteWriteOutcome::MissingState => {
+                        Err(BridgeSinkError::Protocol(PartyText::new(
+                            "Airbyte destination `write` exited without confirming STATE",
+                            self.masks.clone(),
+                        )))
+                    }
                 }
             }
             BridgeProtocol::Singer => {
@@ -805,13 +896,36 @@ impl BridgeSink {
                 {
                     Ok(Written::Delivered)
                 } else {
-                    Err(BridgeSinkError::Protocol(
-                        "Singer target exited without confirming STATE".to_owned(),
-                    ))
+                    Err(BridgeSinkError::Protocol(PartyText::new(
+                        "Singer target exited without confirming STATE",
+                        self.masks.clone(),
+                    )))
                 }
             }
         }
     }
+}
+
+/// Fuzz entry exercising every untrusted Bridge Sink decoder (Airbyte/Singer
+/// stdout JSONL parsers and container-runtime info/exit-code decoders; ADR
+/// 0067, `docs/testing/security.md`).
+pub fn fuzz_bridge_messages(data: &[u8]) {
+    let text = String::from_utf8_lossy(data);
+    let _ = parse_airbyte_check(&text);
+    let _ = parse_airbyte_write(&text);
+    let _ = singer_state_confirmed(&text, Some("run_1/sink/items/1"));
+    let _ = singer_state_confirmed(&text, None);
+    let masks = Masks::default();
+    let _ = launcher::verify_rootless_info(RuntimeKind::Podman, HostOs::Linux, &text, &masks);
+    let _ = launcher::verify_rootless_info(RuntimeKind::Docker, HostOs::DesktopVm, &text, &masks);
+    let code = data.first().map(|&b| i32::from(b));
+    let _ = launcher::translate_run_exit_code(
+        RuntimeKind::Podman,
+        "airbyte/destination-test@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+        code,
+        &text,
+        &masks,
+    );
 }
 
 impl Primitives for BridgeSink {
@@ -853,9 +967,10 @@ impl Primitives for BridgeSink {
                 FailureKind::Transient,
                 format!("timed out after {timeout:?}"),
             ),
-            BridgeSinkError::Protocol(message) | BridgeSinkError::Io(message) => {
-                Failure::new(FailureKind::Transient, message)
+            BridgeSinkError::Protocol(message) => {
+                Failure::new(FailureKind::Transient, message.to_string())
             }
+            BridgeSinkError::Io(message) => Failure::new(FailureKind::Transient, message),
             BridgeSinkError::NoRuntime => Failure::new(
                 FailureKind::Permanent,
                 "Bridge Sink requires an active Tokio runtime",

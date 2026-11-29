@@ -142,6 +142,11 @@ impl PluginProcess {
     /// # Errors
     ///
     /// When the OS refuses to start or wait for the command.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future terminates the child's process group (`Children`)
+    /// and discards any buffered output.
     pub async fn run_command(mut command: Command) -> io::Result<std::process::Output> {
         command
             .stdin(Stdio::null())

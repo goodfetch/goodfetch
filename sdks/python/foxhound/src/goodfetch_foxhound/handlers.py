@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypeAlias
 
 if TYPE_CHECKING:
-    from goodfetch_foxhound.generated.models import SinkPluginRecord
+    from goodfetch_foxhound.generated.models import SinkPluginRecord, WriteMode
 
 __all__ = [
     "AsyncFetchBackendHandler",
@@ -73,6 +73,10 @@ class SinkDelivery:
     """The Run's epoch it was made in."""
     dataset: str
     """The Dataset's name."""
+    write_mode: WriteMode
+    """The Sink's write mode (`append`, `upsert`, `insert_only`, `replace` or `history`)."""
+    key: Sequence[str] | None
+    """The Sink's key field names under a keyed write mode, when configured."""
     records: Sequence[SinkPluginRecord]
     """The Records it delivers, in commit order."""
 

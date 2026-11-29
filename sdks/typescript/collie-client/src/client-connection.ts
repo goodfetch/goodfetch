@@ -77,6 +77,7 @@ import { resumable } from "./resumed-stream.ts";
 import { declaredHandlers, serveExtractors } from "./sdk-handlers.ts";
 import {
   carry,
+  extractTraceContext,
   traceContextHooks,
   type TraceContext,
   type TraceContextRunner,
@@ -413,7 +414,9 @@ export class ClientConnection implements AsyncDisposable {
     }
     if (options.extraServed !== undefined) {
       for (const [method, handler] of Object.entries(options.extraServed)) {
-        this.serve(method, handler);
+        this.serve(method, (rawParams, signal) =>
+          this.#traceRunner(extractTraceContext(rawParams), () => handler(rawParams, signal)),
+        );
       }
     }
     if (options.resolveSecret !== undefined) {

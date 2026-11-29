@@ -35,8 +35,9 @@ pub mod throughput;
 pub mod webhook;
 
 pub use bridge::{
-    BridgeSink, BridgeSinkConfig, BridgeSinkError, ImageRef, admit_bridge_sink, parse_bridge_image,
-    release_bridge_config,
+    BridgeProtocol, BridgeSink, BridgeSinkConfig, BridgeSinkError, ContainerRuntime, HostOs,
+    ImageRef, PartyText, RuntimeFailure, RuntimeKind, admit_bridge_sink, fuzz_bridge_messages,
+    parse_bridge_image, release_bridge_config,
 };
 pub use contract::{
     Batch, Delivered, DeliveryId, Failure, FailureKind, GuaranteeClass, Primitives, Probe, RunCopy,

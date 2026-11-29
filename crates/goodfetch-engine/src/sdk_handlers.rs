@@ -27,9 +27,6 @@ use crate::settings::Resolved;
 /// Built-in secret schemes that no Secret provider handler may shadow.
 const BUILT_IN_SECRET_SCHEMES: &[&str] = &["env", "file", "keyring", "caller"];
 
-/// The map-valued setting that names Notification channels.
-const NOTIFICATIONS_CHANNELS_KEY: &str = "notifications.channels";
-
 /// The Plugin kinds an engine of `engine` carries: those of the catalog
 /// modules its Product contains.
 pub(crate) fn carried(engine: Product) -> Vec<&'static PluginKind> {
@@ -260,10 +257,13 @@ fn lookup_dotted<'a>(map: &'a Map<String, Value>, dotted: &str) -> Option<&'a Va
 
 /// Returns the setting key that chooses an SDK handler registered on this
 /// Connection (whether via `run_settings`, `connection_settings`, or the
-/// `registered` origin), if any (ADR 0104). Used to refuse `detached` starts
-/// with `detach_unsupported` naming that choosing key.
+/// `registered` origin), if any (ADR 0104). Driven by the engine's composed
+/// `PluginKind` catalog (`kinds`) so `goodfetch-engine` never names Product-
+/// specific kinds. Used to refuse `detached` starts with `detach_unsupported`
+/// naming that choosing key.
 pub(crate) fn chosen_sdk_handler_key(
     handlers: &BTreeMap<String, BTreeSet<String>>,
+    kinds: &[&'static PluginKind],
     registered: &Map<String, Value>,
     run_settings: &Map<String, Value>,
     connection_settings: &Map<String, Value>,
@@ -271,28 +271,36 @@ pub(crate) fn chosen_sdk_handler_key(
     if handlers.is_empty() {
         return None;
     }
-    if let Some(extractors) = handlers.get("extract") {
-        let effective = lookup_dotted(run_settings, CONTENT_EXTRACTOR.name)
-            .or_else(|| lookup_dotted(connection_settings, CONTENT_EXTRACTOR.name))
-            .or_else(|| registered.get(CONTENT_EXTRACTOR.name));
-        if let Some(name) = effective.and_then(Value::as_str)
-            && extractors.contains(name)
+    for (kind_name, names) in handlers {
+        if let Some(kind) = kinds.iter().find(|kind| kind.name == kind_name)
+            && let Some(setting) = kind.chosen_by
         {
-            return Some(CONTENT_EXTRACTOR.name.to_owned());
-        }
-    }
-    if let Some(channels) = handlers.get("notification") {
-        for map in [run_settings, connection_settings] {
-            if let Some(Value::Object(entries)) = lookup_dotted(map, NOTIFICATIONS_CHANNELS_KEY) {
-                for (channel_name, entry) in entries {
-                    let chosen_type = entry
-                        .as_object()
-                        .and_then(|obj| obj.get("type"))
-                        .and_then(Value::as_str);
-                    if channels.contains(channel_name)
-                        || chosen_type.is_some_and(|t| channels.contains(t))
-                    {
-                        return Some(format!("{NOTIFICATIONS_CHANNELS_KEY}.{channel_name}"));
+            if !matches!(setting.kind, goodfetch_protocol::catalog::ValueKind::Map(_)) {
+                let effective = lookup_dotted(run_settings, setting.name)
+                    .or_else(|| lookup_dotted(connection_settings, setting.name))
+                    .or_else(|| registered.get(setting.name));
+                if let Some(name) = effective.and_then(Value::as_str)
+                    && names.contains(name)
+                {
+                    return Some(setting.name.to_owned());
+                }
+            } else {
+                for map in [run_settings, connection_settings] {
+                    if let Some(Value::Object(entries)) = lookup_dotted(map, setting.name) {
+                        for (entry_name, entry) in entries {
+                            let chosen_type = entry
+                                .as_object()
+                                .and_then(|obj| obj.get("type"))
+                                .filter(|v| !v.is_null());
+                            let selected_by_name =
+                                chosen_type.is_none() && names.contains(entry_name);
+                            let selected_by_type = chosen_type
+                                .and_then(Value::as_str)
+                                .is_some_and(|t| names.contains(t));
+                            if selected_by_name || selected_by_type {
+                                return Some(format!("{}.{entry_name}", setting.name));
+                            }
+                        }
                     }
                 }
             }
@@ -308,31 +316,6 @@ pub(crate) fn chosen_sdk_handler_key(
                         && secrets.contains(scheme)
                     {
                         return Some(format!("secrets.{secret_name}"));
-                    }
-                }
-            }
-        }
-    }
-    if let Some(fetch_backends) = handlers.get("fetch") {
-        let effective = lookup_dotted(run_settings, "fetch.backend")
-            .or_else(|| lookup_dotted(connection_settings, "fetch.backend"))
-            .or_else(|| registered.get("fetch.backend"));
-        if let Some(name) = effective.and_then(Value::as_str)
-            && fetch_backends.contains(name)
-        {
-            return Some("fetch.backend".to_owned());
-        }
-    }
-    if let Some(sinks) = handlers.get("sink") {
-        for map in [run_settings, connection_settings] {
-            if let Some(Value::Object(entries)) = lookup_dotted(map, "sinks") {
-                for (sink_name, entry) in entries {
-                    let has_type = entry
-                        .as_object()
-                        .and_then(|obj| obj.get("type"))
-                        .is_some_and(|v| !v.is_null());
-                    if sinks.contains(sink_name) && !has_type {
-                        return Some(format!("sinks.{sink_name}"));
                     }
                 }
             }

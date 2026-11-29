@@ -569,22 +569,34 @@ fn sink_conformance_suite_passes_and_collie_refuses_foxhound_plugin_kinds() {
         json!("proved"),
         "{foxhound_json}"
     );
+}
 
-    // Install a minimal `fetch` Plugin so Collie's refusal is checked for both Foxhound kinds.
-    let fetch_bundle = env.home().join("plugins").join("toy-fetch").join("1.0.0");
-    fs::create_dir_all(&fetch_bundle).unwrap();
+/// `goodfetch-collie plugin test` refuses Foxhound-only Plugin kinds (`sink`
+/// and `fetch`) with `not_in_product` (exit code 10; ADR 0087, issue 1129).
+///
+/// Covers: story:7-212, error:not_in_product
+#[rstest::rstest]
+#[case::sink("toy-sink", "sink")]
+#[case::fetch("toy-fetch", "fetch")]
+fn collie_plugin_test_refuses_foxhound_only_plugin_kinds(
+    #[case] plugin_name: &str,
+    #[case] kind: &str,
+) {
+    let env = TestEnv::new();
+    let bundle = env.home().join("plugins").join(plugin_name).join("1.0.0");
+    fs::create_dir_all(&bundle).unwrap();
     fs::copy(
         tools().unwrap().path(Tool::ScriptedPlugin).unwrap(),
-        fetch_bundle.join("plugin"),
+        bundle.join("plugin"),
     )
     .unwrap();
     fs::write(
-        fetch_bundle.join("goodfetch-plugin.json"),
+        bundle.join("goodfetch-plugin.json"),
         json!({
             "manifest_version": "0.1",
-            "name": "toy-fetch",
+            "name": plugin_name,
             "version": "1.0.0",
-            "kinds": ["fetch"],
+            "kinds": [kind],
             "protocol": { "min": "0.1", "max": "0.1" },
             "entrypoint": "plugin",
             "network_level": "none",
@@ -594,27 +606,226 @@ fn sink_conformance_suite_passes_and_collie_refuses_foxhound_plugin_kinds() {
     .unwrap();
 
     let collie = tools().unwrap().path(Tool::Collie).unwrap().to_owned();
-    for plugin_name in ["toy-sink", "toy-fetch"] {
-        let collie_out = env
-            .process_command(&collie)
-            .args(["plugin", "test", plugin_name, "--json"])
-            .output()
-            .unwrap();
-        assert_eq!(
-            collie_out.status.code(),
-            Some(10),
-            "collie must refuse `{plugin_name}` with exit code 10: stdout={} stderr={}",
-            String::from_utf8_lossy(&collie_out.stdout),
-            String::from_utf8_lossy(&collie_out.stderr),
-        );
-        let stderr_or_stdout = if collie_out.stdout.is_empty() {
-            String::from_utf8_lossy(&collie_out.stderr)
-        } else {
-            String::from_utf8_lossy(&collie_out.stdout)
-        };
-        assert!(
-            stderr_or_stdout.contains("not_in_product"),
-            "collie refusal for `{plugin_name}` must name not_in_product: {stderr_or_stdout}"
-        );
-    }
+    let collie_out = env
+        .process_command(&collie)
+        .args(["plugin", "test", plugin_name, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        collie_out.status.code(),
+        Some(10),
+        "collie must refuse `{plugin_name}` with exit code 10: stdout={} stderr={}",
+        String::from_utf8_lossy(&collie_out.stdout),
+        String::from_utf8_lossy(&collie_out.stderr),
+    );
+    let stderr_or_stdout = if collie_out.stdout.is_empty() {
+        String::from_utf8_lossy(&collie_out.stderr)
+    } else {
+        String::from_utf8_lossy(&collie_out.stdout)
+    };
+    assert!(
+        stderr_or_stdout.contains("not_in_product"),
+        "collie refusal for `{plugin_name}` must name not_in_product: {stderr_or_stdout}"
+    );
+}
+
+/// End-to-end Bridge Sink Run driving `Destination::open_bridge_sink`:
+/// - Unapproved Bridge Sink fails with `plugin_permission_denied` naming the
+///   stated limit from `bridge_sink_approvals`;
+/// - Approved Bridge Sink releases its `destination` Secret under
+///   `needs_secret_value` (`plugin_secret_value_released` audited, value never
+///   leaked), runs through the container runtime, records `plugin_units`
+///   container time in Run usage, and appears in `RunReport::plugins` with
+///   `form: "bridge_sink"` and `confinement: "container"` (ADR 0033; issue 1134).
+///
+/// Covers: story:7-214, story:7-215
+#[cfg(unix)]
+#[test]
+fn bridge_sink_end_to_end_run_admits_audits_charges_and_reports() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const BRIDGE_IMAGE: &str = "airbyte/destination-test@sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+    const BRIDGE_SECRET: &str = "bridge-e2e-canary-secret-99";
+
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED + 7).unwrap();
+    let shim_dir = env.folder().join("bin");
+    fs::create_dir_all(&shim_dir).unwrap();
+    let fake_podman = shim_dir.join("podman");
+    fs::write(
+        &fake_podman,
+        r#"#!/bin/sh
+if [ "$1" = "info" ]; then
+  echo '{"host":{"security":{"rootless":true}}}'
+  exit 0
+fi
+case "$*" in
+  *--read-only*--cap-drop=ALL*--security-opt=no-new-privileges*) ;;
+  *) echo "missing confinement flags: $*" >&2; exit 2 ;;
+esac
+case "$*" in
+  *" check "*)
+    echo '{"type":"CONNECTION_STATUS","connectionStatus":{"status":"SUCCEEDED"}}'
+    exit 0
+    ;;
+  *" write "*)
+    while IFS= read -r line; do
+      case "$line" in
+        *'"type":"STATE"'*) echo "$line" ;;
+      esac
+    done
+    exit 0
+    ;;
+esac
+echo "unexpected podman args: $*" >&2
+exit 3
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_podman, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path_env = match std::env::var_os("PATH") {
+        Some(existing) => format!("{}:{}", shim_dir.display(), existing.to_string_lossy()),
+        None => shim_dir.display().to_string(),
+    };
+    let secret_json = format!(r#"{{"token":"{BRIDGE_SECRET}"}}"#);
+    let page_url = format!(
+        "http://1.catalog.test:{}/{MARKDOWN_TASK}",
+        proving_ground.address().port()
+    );
+
+    // 1. Unapproved Bridge Sink fails with `plugin_permission_denied` carrying
+    //    `bridge_sink_approvals`'s stated limit.
+    let policy = HomeLayout::of(env.home()).operator_policy();
+    fs::create_dir_all(policy.parent().unwrap()).unwrap();
+    fs::write(
+        &policy,
+        "version = \"0.1\"\n[settings.plugins.warehouse]\nallow = true\n",
+    )
+    .unwrap();
+
+    let sink_settings = settings(
+        &proving_ground,
+        &json!({
+            "fetch": { "tier": "http" },
+            "site_preferences": { "respect_robots_txt": false },
+            "sinks": {
+                "warehouse": {
+                    "type": "airbyte",
+                    "image": BRIDGE_IMAGE,
+                    "destination": "env:BRIDGE_E2E_CFG",
+                    "datasets": ["pages"],
+                }
+            }
+        }),
+    );
+
+    let mut unapproved_engine = goodfetch_test_client::Attached::start(
+        env.process_command(FOXHOUND)
+            .env("PATH", &path_env)
+            .env("BRIDGE_E2E_CFG", &secret_json),
+    )
+    .unwrap();
+    let _ = unapproved_engine.hello("foxhound");
+    let refused = unapproved_engine.call(
+        "sink.probe",
+        json!({
+            "sink": "warehouse",
+            "settings": sink_settings,
+        }),
+    );
+    assert_eq!(
+        refused["error"]["data"]["code"],
+        json!("plugin_permission_denied"),
+        "unapproved bridge sink must fail with plugin_permission_denied: {refused}"
+    );
+    let msg = refused["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("cannot check:") && msg.contains("firewall"),
+        "refusal message must include bridge_sink_approvals stated limit: {msg}"
+    );
+    drop(unapproved_engine);
+
+    // 2. Approved Bridge Sink runs end-to-end through `Destination::open_bridge_sink`.
+    fs::write(
+        &policy,
+        format!(
+            "version = \"0.1\"\n\
+             [settings.plugins.warehouse]\n\
+             allow = true\n\
+             digest = \"sha256:0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0\"\n\
+             [settings.plugins.warehouse.approved]\n\
+             bridge_sinks = [\"{BRIDGE_IMAGE}\"]\n\
+             secret_values = [\"env:BRIDGE_E2E_CFG\"]\n"
+        ),
+    )
+    .unwrap();
+
+    let mut engine = goodfetch_test_client::Attached::start(
+        env.process_command(FOXHOUND)
+            .env("PATH", &path_env)
+            .env("BRIDGE_E2E_CFG", &secret_json),
+    )
+    .unwrap();
+    let _ = engine.hello("foxhound");
+
+    let run_id = "bridge-sink-e2e-run";
+    let finished = crawl_declaring(
+        &mut engine,
+        run_id,
+        &[json!({ "url": page_url, "label": "catalog" })],
+        &json!({ "catalog": {} }),
+        &sink_settings,
+        &mut |_, _| json!({ "result": { "records": [{ "dataset": "pages", "value": { "title": "Widget" } }] } }),
+    );
+    assert_eq!(
+        finished["result"]["lifecycle"],
+        json!("finished"),
+        "crawl with approved Bridge Sink must finish cleanly: {finished}"
+    );
+
+    let report = &finished["result"];
+    let plugins = report["plugins"].as_array().cloned().unwrap_or_default();
+    let bridge_entry = plugins
+        .iter()
+        .find(|entry| entry["name"] == json!("warehouse"))
+        .unwrap_or_else(|| panic!("expected warehouse in RunReport::plugins: {plugins:?}"));
+    assert_eq!(bridge_entry["form"], json!("bridge_sink"), "{bridge_entry}");
+    assert_eq!(
+        bridge_entry["confinement"],
+        json!("container"),
+        "{bridge_entry}"
+    );
+    assert_eq!(
+        bridge_entry["network_level"],
+        json!("direct"),
+        "{bridge_entry}"
+    );
+
+    // Audit log recorded `plugin_secret_value_released` without leaking the secret.
+    let audit = audit_entries(&env);
+    let released: Vec<&Value> = audit
+        .iter()
+        .filter(|entry| entry["kind"] == json!("plugin_secret_value_released"))
+        .collect();
+    assert!(
+        !released.is_empty(),
+        "expected plugin_secret_value_released in Audit log: {audit:?}"
+    );
+    assert!(
+        !format!("{audit:?}").contains(BRIDGE_SECRET),
+        "Bridge Sink secret must never appear in Audit log"
+    );
+
+    // Run usage recorded `plugin_units` container time.
+    let usage = &report["usage"];
+    let plugin_units = usage
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|item| item["kind"] == json!("plugin_units"));
+    assert!(
+        plugin_units.is_some(),
+        "expected plugin_units container time in Run usage: {usage:?}"
+    );
 }

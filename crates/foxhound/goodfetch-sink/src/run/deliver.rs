@@ -280,7 +280,7 @@ async fn open_deliver_driver(
     (
         Arc<Mutex<Driver<BuiltInSink>>>,
         goodfetch_engine::mask::Masks,
-        Arc<goodfetch_engine::tasks::TaskOwner>,
+        super::ops::ScopedOwner,
     ),
     super::OpenError,
 > {
@@ -304,6 +304,7 @@ async fn open_deliver_driver(
         plugins: &plugins,
         resolved_settings: resolved,
         accounts: None,
+        bridge_dir: context.engine().home().root().join("bridge-sinks"),
     };
     let run_copy = RunCopy {
         run_id: run_id.as_str().to_owned(),

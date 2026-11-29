@@ -468,6 +468,7 @@ impl ConfiguredEndpoint<'_> {
 #[derive(Clone, Debug)]
 pub(crate) struct EndpointSettings {
     policy: EndpointPolicy,
+    page_policy: Option<crate::egress::Policy>,
     resolve: HostMapping,
     trusted_cas: TrustedCas,
     client_certificates: ClientCertificates,
@@ -517,6 +518,7 @@ impl EndpointSettings {
     pub(crate) fn of(settings: &Resolved, clock: Clock, blocking: BlockingThreads) -> Self {
         Self {
             policy: EndpointPolicy::of(settings),
+            page_policy: None,
             resolve: HostMapping::of(settings),
             trusted_cas: TrustedCas::of(settings),
             client_certificates: ClientCertificates::default(),
@@ -525,6 +527,14 @@ impl EndpointSettings {
             delays: Delays::of(settings),
             max_body_size: Limits::of(settings).max_body_size,
         }
+    }
+
+    /// Switches this endpoint to the `PageReachable` egress class under
+    /// `policy`, used when the endpoint URL itself was supplied by a Run or
+    /// Recipe layer (ADRs 0017 and 0043).
+    pub(crate) fn with_page_policy(mut self, policy: crate::egress::Policy) -> Self {
+        self.page_policy = Some(policy);
+        self
     }
 
     /// Judges `url`, an endpoint's absolute URL, before any lookup, as a
@@ -613,15 +623,15 @@ impl EndpointSettings {
     ) -> Result<hyper::Response<Bytes>, WholeFailure> {
         let url = request.uri().to_string();
         let trust = self.trust().await;
-        self.send_whole_through(
-            kind,
-            Gate::Endpoint(self.policy),
-            &trust,
-            &url,
-            request,
-            limit,
-        )
-        .await
+        let gate = match self.page_policy.as_ref() {
+            Some(policy) => Gate::Session {
+                policy,
+                kind: crate::egress::RequestKind::Fetch,
+            },
+            None => Gate::Endpoint(self.policy),
+        };
+        self.send_whole_through(kind, gate, &trust, &url, request, limit)
+            .await
     }
 
     /// What the machine's settings let every Operator-configured endpoint

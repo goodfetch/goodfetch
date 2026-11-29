@@ -5,15 +5,13 @@
 //! the governor's sampler reads every registered Plugin's footprint once,
 //! together with the browsers', and publishes it on the handle's `watch`
 //! channel. Dropping the handle when the instance stops unregisters it.
-#![expect(
-    clippy::disallowed_types,
-    reason = "a Plugin leaves the table as its handle drops, which cannot wait: one Mutex guards the table for a few reads and writes, with nothing else under it, so there is no lock order for loom to test (ADR 0060)"
-)]
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 
 use tokio::sync::watch;
+
+use crate::sync::{Mutex, MutexGuard, StateOwner};
 
 /// Every registered process Plugin, shared by the governor and its sampler.
 #[derive(Clone, Debug, Default)]
@@ -41,8 +39,13 @@ pub struct GovernedPlugin {
 }
 
 impl Plugins {
+    /// A plugin table whose interrupted lock notifies `owner` (ADR 0148).
+    pub(crate) fn owned(owner: StateOwner) -> Self {
+        Self(Arc::new(Mutex::owned(Table::default(), owner)))
+    }
+
     fn table(&self) -> MutexGuard<'_, Table> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.lock()
     }
 
     /// Registers `process` to be measured once per governor sample until the
@@ -104,6 +107,8 @@ impl GovernedPlugin {
 
 impl Drop for GovernedPlugin {
     fn drop(&mut self) {
-        self.plugins.table().list.remove(&self.id);
+        if let Some(mut table) = self.plugins.0.lock_on_drop() {
+            table.list.remove(&self.id);
+        }
     }
 }

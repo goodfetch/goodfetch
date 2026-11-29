@@ -13,7 +13,7 @@
 //! `events.resync` rather than wait, and the events in between are gone,
 //! which is logged.
 
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use goodfetch_protocol::error_code::ErrorCode;
@@ -344,10 +344,15 @@ impl Subscription {
     }
 
     /// Lets the reader `key` go, if it has not left yet; the last to leave
-    /// cancels it and stops its task.
+    /// cancels it and stops its task. Safe to call from `Drop`: skips
+    /// interrupted state without double-panicking when unwinding (ADR 0148).
     fn leave(&self, core: &Core, key: u64) {
-        let mut current = lock(&core.current);
-        let mut state = self.lock();
+        let Some(mut current) = core.current.lock_on_drop() else {
+            return;
+        };
+        let Some(mut state) = self.state.lock_on_drop() else {
+            return;
+        };
         let Some(at) = state.readers.iter().position(|reader| reader.key == key) else {
             return;
         };
@@ -483,7 +488,7 @@ fn copied(error: &Error) -> Error {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    mutex.lock()
 }
 
 #[cfg(test)]

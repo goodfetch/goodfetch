@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use crate::sync::AsyncMutex as Mutex;
 use goodfetch_counted_work::CountedWork;
 use goodfetch_dataset::Datasets;
 use goodfetch_engine::run::settings_error;
@@ -53,7 +54,6 @@ use goodfetch_protocol::page::{FormatsRequest, Locator, PageFormats, PageId, pag
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value, json};
-use tokio::sync::Mutex;
 
 use crate::enqueue::links::defer_links;
 use crate::serving::Crawls;

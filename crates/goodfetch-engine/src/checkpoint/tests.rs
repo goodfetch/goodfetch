@@ -154,6 +154,7 @@ fn reading_a_checkpoint_gives_its_run_its_product_lifecycle_and_binding() {
     assert_eq!(
         held.unwrap(),
         Held {
+            run_state_version: "0.1".to_owned(),
             run_id: "kept".to_owned(),
             kind: RunKind::Collie,
             needs: Product::Collie,

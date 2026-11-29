@@ -128,6 +128,12 @@
         product: Product::Collie,
     },
     Namespace {
+        name: "group",
+        spelled: "group",
+        about: "Calls the catalog's `group` operations",
+        product: Product::Collie,
+    },
+    Namespace {
         name: "plugin",
         spelled: "plugin",
         about: "Calls the catalog's `plugin` operations",

@@ -12,7 +12,9 @@
 //! that uses it is written.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+
+use crate::sync::Mutex;
 
 use tokio::sync::watch;
 
@@ -102,7 +104,9 @@ impl Lookup {
 
 impl Drop for Lookup {
     fn drop(&mut self) {
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(mut held) = self.held.lock_on_drop() else {
+            return;
+        };
         for identity in &self.uses {
             let Some(entry) = held.lookups.entries.get_mut(identity) else {
                 continue;
@@ -194,7 +198,7 @@ impl UnwrittenVisits {
             self.reads_state(true);
             answers.push(visitor(identity)?);
         }
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = self.held.lock();
         for (identity, answer) in lookup.reads.iter().zip(answers) {
             if let Some(entry) = held.lookups.entries.get_mut(identity)
                 && matches!(entry.answer, Answer::Reading { batch, .. } if batch == lookup.batch)

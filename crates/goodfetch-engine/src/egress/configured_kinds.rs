@@ -46,16 +46,20 @@ pub enum ConfiguredKind {
     /// A `browser.mirror` the pinned Chrome for Testing builds are
     /// downloaded below in place of Chrome for Testing's storage (ADR 0047).
     BrowserMirror,
+    /// An object-storage endpoint for Run Checkpoints (`s3://`, `gs://`,
+    /// `az://`, issue 3472).
+    CheckpointStorage,
     /// A URL a Plugin's settings hold, which it reaches through `net.fetch`
     /// (ADR 0033): its vendor's API, a vault, a Sink's destination.
     PluginEndpoint,
 }
 
 /// The layers whose value makes a destination Operator-configured: the
-/// Operator policy and user and project configuration.
+/// Operator policy and user, group-member and project configuration.
 const CONFIGURATION: &[SettingsLayer] = &[
     SettingsLayer::OperatorPolicy,
     SettingsLayer::UserConfiguration,
+    SettingsLayer::GroupMember,
     SettingsLayer::ProjectConfiguration,
 ];
 
@@ -98,7 +102,7 @@ impl ConfiguredKindClass {
 /// gives; one from a Recipe or a run is an address a page can reach, since
 /// every Plugin is treated as third-party (ADR 0033), which `plugin_gate`
 /// decides.
-pub const CONFIGURED_KINDS: [ConfiguredKindClass; 10] = [
+pub const CONFIGURED_KINDS: [ConfiguredKindClass; 11] = [
     ConfiguredKindClass {
         kind: ConfiguredKind::ModelProvider,
         name: "Model provider",
@@ -142,6 +146,11 @@ pub const CONFIGURED_KINDS: [ConfiguredKindClass; 10] = [
     ConfiguredKindClass {
         kind: ConfiguredKind::BrowserMirror,
         name: "browser mirror",
+        operator_layers: CONFIGURATION,
+    },
+    ConfiguredKindClass {
+        kind: ConfiguredKind::CheckpointStorage,
+        name: "Checkpoint storage",
         operator_layers: CONFIGURATION,
     },
     ConfiguredKindClass {

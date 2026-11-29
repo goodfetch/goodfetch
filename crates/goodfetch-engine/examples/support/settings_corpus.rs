@@ -36,6 +36,16 @@ pub(crate) fn sample(kind: &ValueKind) -> Value {
 /// the shape is given in some file: each named by the table, the key and
 /// the example's place, from 2.
 pub(crate) fn shaped_examples(table: &str, holds: Holds) -> Vec<(String, String)> {
+    shaped_examples_under(table, None, holds)
+}
+
+/// Same as [`shaped_examples`], nesting each key under `prefix` inside `table`
+/// (such as `group_member` -> `member-a.<key>`).
+pub(crate) fn shaped_examples_under(
+    table: &str,
+    prefix: Option<&str>,
+    holds: Holds,
+) -> Vec<(String, String)> {
     let header = format!("version = \"0.1\"\n{LOWEST_MINOR_KEY} = 0\n");
     MODULES
         .iter()
@@ -61,14 +71,22 @@ pub(crate) fn shaped_examples(table: &str, holds: Holds) -> Vec<(String, String)
         })
         .flat_map(|(setting, examples)| {
             let header = header.clone();
+            let key = match prefix {
+                Some(p) => format!("{p}.{}", setting.name),
+                None => setting.name.to_owned(),
+            };
+            let file_prefix = match prefix {
+                Some(p) => format!("{table}-{p}"),
+                None => table.to_owned(),
+            };
             examples
                 .into_iter()
                 .zip(1_usize..)
                 .skip(1)
                 .map(move |(example, place)| {
-                    let text = rewrite(&header, table, setting.name, &example)
+                    let text = rewrite(&header, table, &key, &example)
                         .expect("invariant: an example value is one TOML holds");
-                    (format!("{table}-{}-{place}", setting.name), text)
+                    (format!("{file_prefix}-{}-{place}", setting.name), text)
                 })
         })
         .collect()
@@ -82,14 +100,29 @@ pub(crate) type Holds = fn(&Setting) -> bool;
 pub(crate) fn every_key(tables: &[(&str, Holds)]) -> String {
     let mut text = format!("version = \"0.1\"\n{LOWEST_MINOR_KEY} = 0\n");
     for (table, holds) in tables {
-        for setting in MODULES
-            .iter()
-            .flat_map(|entries| entries.settings)
-            .filter(|setting| holds(setting))
-        {
-            text = rewrite(&text, table, setting.name, &sample(&setting.kind))
-                .expect("invariant: a sample value is one TOML holds");
-        }
+        text = add_keys(text, table, None, *holds);
+    }
+    text
+}
+
+/// Appends every key `holds` accepts into `table` (optionally under `prefix`).
+pub(crate) fn add_keys(
+    mut text: String,
+    table: &str,
+    prefix: Option<&str>,
+    holds: Holds,
+) -> String {
+    for setting in MODULES
+        .iter()
+        .flat_map(|entries| entries.settings)
+        .filter(|setting| holds(setting))
+    {
+        let key = match prefix {
+            Some(p) => format!("{p}.{}", setting.name),
+            None => setting.name.to_owned(),
+        };
+        text = rewrite(&text, table, &key, &sample(&setting.kind))
+            .expect("invariant: a sample value is one TOML holds");
     }
     text
 }

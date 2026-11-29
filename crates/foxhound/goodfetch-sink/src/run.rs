@@ -13,7 +13,7 @@
 //! settings validation).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use goodfetch_engine::mask::Masks;
@@ -42,7 +42,7 @@ use goodfetch_protocol::settings::{
     CAPABILITY_UNAVAILABLE, CapabilityUnavailableDetails, SettingsLayer, TIMEOUT_SINK_WRITE,
 };
 use rusqlite::Connection;
-use tokio::sync::{Mutex as AsyncMutex, OnceCell, watch};
+use tokio::sync::{OnceCell, watch};
 
 use crate::contract::{Failure, FailureKind, GuaranteeClass, RunCopy};
 use crate::dead_letters;
@@ -50,7 +50,7 @@ use crate::driver::{Driver, RetryOutcome, Status};
 use crate::guarantee;
 use crate::report::{self, SinkExplainPart, SinkReportPart, SinkStateRow};
 use crate::schedule::{SinkNotification, SinkNotificationEvent};
-use crate::sync::Mutex;
+use crate::sync::{AsyncMutex, Mutex};
 use crate::throughput::DEFAULT_WRITE_TIMEOUT;
 
 mod built_in;
@@ -531,10 +531,7 @@ impl Sink {
     async fn pending_retry(&self) -> Option<Duration> {
         let _turn = self.delivering.lock().await;
         let driver = self.driver.get()?.as_ref().ok()?;
-        driver
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pending_retry()
+        driver.lock().pending_retry()
     }
 
     /// Probes its destination, opening it first: the class it proves, or
@@ -546,12 +543,7 @@ impl Sink {
         })?;
         self.identity
             .owner()
-            .blocking(move || {
-                driver
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .probe()
-            })
+            .blocking(move || driver.lock().probe())
             .await
             .map_err(|failure| ProbeError {
                 is_auth: failure.kind() == FailureKind::Auth,
@@ -565,12 +557,7 @@ impl Sink {
         let driver = self.driver().await?;
         self.identity
             .owner()
-            .blocking(move || {
-                driver
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .reprobe()
-            })
+            .blocking(move || driver.lock().reprobe())
             .await
             .map_err(|failure| probe_failed(&failure))
     }
@@ -598,7 +585,7 @@ impl Sink {
                 .get()
                 .and_then(|res| res.as_ref().ok())
                 .map_or((GuaranteeClass::AtLeastOnce, 0), |driver| {
-                    let guard = driver.lock().unwrap_or_else(PoisonError::into_inner);
+                    let guard = driver.lock();
                     (
                         guard.class().unwrap_or(GuaranteeClass::AtLeastOnce),
                         guard.outside_dedup_window(),
@@ -745,10 +732,7 @@ impl Sink {
         register_datasets: bool,
     ) -> (Vec<(i64, SinkNotification)>, Vec<String>) {
         let has_new_ack = {
-            let last = self
-                .last_acknowledged
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let last = self.last_acknowledged.lock();
             acknowledged
                 .iter()
                 .any(|(dataset, &number)| number > last.get(dataset).copied().unwrap_or(0))
@@ -757,12 +741,7 @@ impl Sink {
             && !has_new_ack
             && rejected.is_empty()
             && notifications.is_empty()
-            && self
-                .last_persisted
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_ref()
-                == Some(&state_row)
+            && self.last_persisted.lock().as_ref() == Some(&state_row)
         {
             return (Vec::new(), Vec::new());
         }
@@ -817,14 +796,8 @@ impl Sink {
             .await
         {
             Ok(result) => {
-                *self
-                    .last_persisted
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(persisted_row);
-                let mut last = self
-                    .last_acknowledged
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
+                *self.last_persisted.lock() = Some(persisted_row);
+                let mut last = self.last_acknowledged.lock();
                 for (dataset, number) in ack_for_cache {
                     last.entry(dataset)
                         .and_modify(|prev| *prev = (*prev).max(number))
@@ -930,12 +903,7 @@ impl Sink {
         let finished = self
             .identity
             .owner()
-            .blocking(move || {
-                driver
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .finish()
-            })
+            .blocking(move || driver.lock().finish())
             .await;
         match finished {
             Status::Complete | Status::CompleteWithRejections => {}
@@ -997,7 +965,6 @@ fn retry_in(
     }
     driver
         .lock()
-        .unwrap_or_else(PoisonError::into_inner)
         .retry_dead_letters(run_file, &entries)
         .map(Some)
 }
@@ -1044,11 +1011,9 @@ async fn keep_delivering(sink: Arc<Sink>) {
             next_reprobe_at = sink.reprobe_interval.map(|interval| clock.now() + interval);
         }
         let flush_after = sink.driver.get().and_then(|res| {
-            res.as_ref().ok().and_then(|drv| {
-                drv.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .next_flush_after()
-            })
+            res.as_ref()
+                .ok()
+                .and_then(|drv| drv.lock().next_flush_after())
         });
         let reprobe_after = next_reprobe_at.map(|due| due.saturating_duration_since(clock.now()));
         let wake_after = match (flush_after, reprobe_after) {

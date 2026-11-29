@@ -17,6 +17,7 @@
 mod errors;
 mod sandbox;
 mod search;
+mod sync;
 mod tables;
 
 use std::sync::Arc;

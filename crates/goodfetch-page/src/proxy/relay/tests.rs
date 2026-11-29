@@ -27,13 +27,14 @@ use goodfetch_engine::audit::AuditLog;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::endpoint::{Refusals, new_token};
 use goodfetch_engine::home::Home;
+use goodfetch_engine::sync::AsyncMutex as Mutex;
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_test_support::{Endpoint, EndpointRunner, Listener, ListenerKind, Rule, TestEnv};
 use rstest::rstest;
 use secrecy::SecretString;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use super::{ACCEPT_BACKOFF, Credentials, Mode, Upstream, accepting, basic, relay};

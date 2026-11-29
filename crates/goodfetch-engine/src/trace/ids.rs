@@ -1,14 +1,10 @@
 //! OpenTelemetry's trace and span IDs, drawn from an [`Entropy`] of their
 //! own (ADRs 0059 and 0060), so a test's seed fixes the IDs it exports.
-#![expect(
-    clippy::disallowed_types,
-    reason = "OpenTelemetry's ID generator is synchronous and called from any thread: a draw holds the lock for one generator step, with nothing else under it, which no loom model needs (ADR 0060)"
-)]
-
-use std::sync::{Mutex, PoisonError};
 
 use opentelemetry::trace::{SpanId, TraceId};
 use opentelemetry_sdk::trace::IdGenerator;
+
+use crate::sync::Mutex;
 
 use crate::entropy::Entropy;
 
@@ -25,7 +21,7 @@ impl EntropyIds {
 
     /// `N` draws of 64 bits, in one hold of the lock.
     fn draw<const N: usize>(&self) -> [u64; N] {
-        let mut entropy = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut entropy = self.0.lock();
         std::array::from_fn(|_| entropy.next_u64())
     }
 }

@@ -98,7 +98,9 @@ use goodfetch_protocol::settings::{
 };
 use goodfetch_protocol::usage::PROXY_BYTES;
 use serde_json::{Map, Value, json};
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::OnceCell;
+
+use crate::sync::AsyncMutex as Mutex;
 
 use self::index::{HeldPages, Index};
 use self::life::{Ending, PageLife, SessionLife, session_closed};
@@ -164,6 +166,7 @@ const SESSION_MARK: &str = ".session-";
 /// Connection shares. Clones share them.
 #[derive(Clone)]
 pub(crate) struct Sessions {
+    owner: goodfetch_engine::sync::OwnerSlot,
     /// Each live Run's table of its Sessions, and the pages that ended.
     state: Arc<Mutex<State>>,
     /// The open Sessions and their pages, by ID, to their Session's handle.
@@ -578,16 +581,19 @@ impl Sessions {
         dialogs: Dialogs,
         handler_pages: Arc<dyn HandlerPages>,
     ) -> Self {
+        let owner = goodfetch_engine::sync::OwnerSlot::new();
+        let state_owner = owner.state_owner();
         Self {
-            state: Arc::new(Mutex::new(State::default())),
-            index: Index::default(),
+            owner,
+            state: Arc::new(Mutex::owned(State::default(), state_owner.clone())),
+            index: Index::owned(state_owner.clone()),
             pins,
             launcher,
             interception,
             consent: Consent::default(),
             dialogs,
             handler_pages,
-            page_owners: PageOwners::default(),
+            page_owners: PageOwners::owned(state_owner),
         }
     }
 
@@ -619,6 +625,7 @@ impl Sessions {
         mut params: NewSessionParams,
         context: &CallContext,
     ) -> Result<SessionOpened, CallError> {
+        self.owner.bind(context.engine().owner().state_owner());
         let run = live(&params.run_id, context).await?;
         let named = checked_new_source(&run, &mut params, context)?;
         let settings = self
@@ -672,8 +679,8 @@ impl Sessions {
                 TaskStarter::clone(&owner),
             );
             let open = Arc::new(Session {
+                pages: HeldPages::owned(owner.state_owner()),
                 owner,
-                pages: HeldPages::default(),
                 run: Arc::clone(&run),
                 position,
                 seat,
@@ -864,8 +871,8 @@ impl Sessions {
             (proxy.as_deref(), fingerprint.as_ref(), emulation),
         );
         let held = Arc::new(Session {
+            pages: HeldPages::owned(owner.state_owner()),
             owner,
-            pages: HeldPages::default(),
             run: Arc::clone(run),
             position,
             seat,
@@ -1988,8 +1995,8 @@ async fn reopened_session(
         ),
     };
     Ok(Session {
+        pages: HeldPages::owned(owner.state_owner()),
         owner,
-        pages: HeldPages::default(),
         run: Arc::clone(run),
         position,
         seat,

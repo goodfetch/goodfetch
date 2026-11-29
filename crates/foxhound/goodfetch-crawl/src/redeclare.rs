@@ -13,13 +13,11 @@
 //! stages and scopes recorded in the same write, never their code (ADR
 //! 0104 and its note of #2912). A start under the ID of a crawl this engine
 //! works changes none of its declarations.
-#![expect(
-    clippy::disallowed_types,
-    reason = "Claim and PendingDelivery release or restore their entries on Drop, which cannot wait, and no lock guard crosses an await: one Mutex guards the two in-memory maps alone, so there is no lock order for loom to test (ADR 0060)"
-)]
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
+
+use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_dataset::Datasets;
 use goodfetch_engine::run_state::RunState;
@@ -113,12 +111,10 @@ impl Claim {
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        if let Some(declared) = self.declared.take() {
-            self.redeclared
-                .lock()
-                .kept
-                .entry(self.run_id.clone())
-                .or_insert(declared);
+        if let Some(declared) = self.declared.take()
+            && let Some(mut state) = self.redeclared.0.lock_on_drop()
+        {
+            state.kept.entry(self.run_id.clone()).or_insert(declared);
         }
     }
 }
@@ -180,13 +176,26 @@ impl PendingDelivery {
 
 impl Drop for PendingDelivery {
     fn drop(&mut self) {
-        let _ = self.take_staged();
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let Some(mut state) = self.redeclared.0.lock_on_drop() else {
+            return;
+        };
+        if state
+            .delivering
+            .get(&self.run_id)
+            .is_some_and(|(token, _)| *token == self.token)
+        {
+            let _ = state.delivering.remove(&self.run_id);
+        }
     }
 }
 
 impl Redeclared {
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.lock()
     }
 
     /// Keeps `datasets`, the Labels `labels` and their Payload rules

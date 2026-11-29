@@ -490,10 +490,10 @@ fn run_rmcp_matrix_cell(
             // must be valid JSON-RPC 2.0 before forwarding to rmcp, while
             // stderr is kept apart and attached to any failure diagnostic.
             let (client_side, mut proxy_side) = tokio::io::duplex(64 * 1024);
-            let violation: Arc<tokio::sync::Mutex<Option<String>>> =
-                Arc::new(tokio::sync::Mutex::new(None));
-            let stderr_buf: Arc<tokio::sync::Mutex<String>> =
-                Arc::new(tokio::sync::Mutex::new(String::new()));
+            let violation: Arc<goodfetch_engine::sync::AsyncMutex<Option<String>>> =
+                Arc::new(goodfetch_engine::sync::AsyncMutex::new(None));
+            let stderr_buf: Arc<goodfetch_engine::sync::AsyncMutex<String>> =
+                Arc::new(goodfetch_engine::sync::AsyncMutex::new(String::new()));
             let tasks = TaskTracker::new();
 
             let violation_clone = Arc::clone(&violation);

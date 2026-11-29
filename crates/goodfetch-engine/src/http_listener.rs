@@ -448,6 +448,13 @@ impl Serving {
                 return self.json_error(StatusCode::BAD_REQUEST, &error, Form::Catalog);
             }
         };
+        if let Some(ref run_id) = run
+            && let Some(routed) = self
+                .route_group_events(run_id, after.clone(), request.uri().query())
+                .await
+        {
+            return routed;
+        }
         let Some(stream) = open_sse_stream(
             &self.daemon.events,
             after,
@@ -467,6 +474,56 @@ impl Serving {
             );
         };
         sse_response(stream)
+    }
+
+    async fn route_group_events(
+        &self,
+        run_id: &RunId,
+        after: Option<LastRead>,
+        query: Option<&str>,
+    ) -> Option<Response<HttpBody>> {
+        let router = self.daemon.engine.group_router()?;
+        match router.route_events(run_id.clone()).await {
+            Ok(crate::engine_context::EventsRoute::Local) => None,
+            Ok(crate::engine_context::EventsRoute::Redirect { url, .. }) => {
+                let base = url.trim_end_matches('/');
+                let location = match query {
+                    Some(q) if !q.is_empty() => format!("{base}/v1/events?{q}"),
+                    _ => format!("{base}/v1/events"),
+                };
+                let value = HeaderValue::from_str(&location).ok()?;
+                let mut response = Response::builder()
+                    .status(StatusCode::TEMPORARY_REDIRECT)
+                    .body(HttpBody::Full(Bytes::new().into()))
+                    .expect("invariant: valid 307 redirect response");
+                response.headers_mut().insert(header::LOCATION, value);
+                Some(response)
+            }
+            Ok(crate::engine_context::EventsRoute::Forward {
+                owner,
+                peer_address,
+            }) => {
+                let params = goodfetch_protocol::events::EventsSubscribeParams {
+                    after,
+                    system_info: false,
+                    run_id: Some(run_id.clone()),
+                };
+                match router.forward_events(owner, peer_address, params).await {
+                    Ok(rx) => {
+                        let stream = crate::rpc::open_forwarded_sse_stream(
+                            rx,
+                            self.daemon.dispatch.masks.clone(),
+                            &self.owner,
+                        );
+                        Some(sse_response(stream))
+                    }
+                    Err(error) => {
+                        Some(self.json_error(StatusCode::BAD_GATEWAY, &error, Form::Catalog))
+                    }
+                }
+            }
+            Err(error) => Some(self.json_error(StatusCode::BAD_GATEWAY, &error, Form::Catalog)),
+        }
     }
 
     /// Serves `GET /v1/runs/<run>/datasets/<dataset>/records?from=<n>&to=<m>`

@@ -123,6 +123,14 @@ const BROWSER_PANICKED: Operation = Operation {
     ..STOPPED_OPEN
 };
 
+/// Starts a Run with a browser message reader task and a subscription reader
+/// task that ends only when its subscription ends, then panics the reader task.
+const READER_TASK_PANICKED: Operation = Operation {
+    name: "test.reader_task_panicked",
+    description: "Panics a Run's browser reader task while a subscription reader waits.",
+    ..STOPPED_OPEN
+};
+
 /// Opens a page of a Session and replaces its request part.
 const REQUEST_REPLACED: Operation = Operation {
     name: "test.request_replaced",
@@ -673,6 +681,7 @@ fn engine() -> Engine {
                 .with_handler(Handler::new(&SESSION_ENDED, session_ended))
                 .with_handler(Handler::new(&SESSION_PANICKED, session_panicked))
                 .with_handler(Handler::new(&BROWSER_PANICKED, browser_panicked))
+                .with_handler(Handler::new(&READER_TASK_PANICKED, reader_task_panicked))
                 .with_handler(Handler::new(&REQUEST_REPLACED, request_replaced)),
         );
     Engine::new(identity, &composition).unwrap()
@@ -1008,4 +1017,93 @@ fn a_setting_no_scope_sets_is_refused_with_where_it_is_set(
     #[case] fix: Option<&str>,
 ) {
     assert_eq!(set_outside_code(key), fix);
+}
+
+/// An `AsyncRead` that panics once triggered, standing for a bug in the
+/// browser's message reader.
+struct PanickingPipe {
+    trigger: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl tokio::io::AsyncRead for PanickingPipe {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        _buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match std::pin::Pin::new(&mut self.trigger).poll(context) {
+            Poll::Ready(_) => panic!("browser reader bug"),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+/// `test.reader_task_panicked`: starts the Run `run_id`, starts a CDP message
+/// reader task and a subscription reader task (which ends only when its
+/// subscription ends and keeps a `Connection` handle alive) on the Run,
+/// panics the reader task, and waits for the Run's end within a deadline.
+async fn reader_task_panicked(params: Value, context: CallContext) -> Result<Value, CallError> {
+    let run_id = RunId::parse(params["run_id"].as_str().unwrap()).unwrap();
+    let run = started_under(&run_id, &context, None).await?;
+    let (trigger, triggered) = tokio::sync::oneshot::channel();
+    let (connection, driver) = goodfetch_cdp::Connection::new(
+        PanickingPipe { trigger: triggered },
+        tokio::io::sink(),
+        run.identity.metrics().counted_work().clone(),
+        None,
+    );
+    let mut events = connection.subscribe(None);
+    // A reader that ends only when its subscription ends, keeping a handle to
+    // the connection alive (like `service_workers::follow`).
+    run.identity.spawn(async move {
+        let _keep_connection = connection;
+        while events.next().await.is_some() {}
+    });
+    run.identity.spawn(async move {
+        let _ = driver.run().await;
+    });
+    tokio::task::yield_now().await;
+    let _ = trigger.send(());
+    let deadline = Duration::from_secs(5);
+    let finished = tokio::time::timeout(deadline, context.runs().ended(run_id.clone())).await;
+    Ok(match finished {
+        Ok(Ok(report)) => json!({
+            "completed_within_deadline": true,
+            "lifecycle": report.lifecycle,
+            "error_code": report.error.as_ref().map(|e| e.code.as_str()),
+            "error_ended": report.error.as_ref().and_then(|e| e.details.get("ended")),
+        }),
+        Ok(Err(error)) => json!({
+            "completed_within_deadline": true,
+            "run_error": error.to_string(),
+        }),
+        Err(_) => json!({
+            "completed_within_deadline": false,
+        }),
+    })
+}
+
+/// A Run whose browser's reader task panics ends `failed` within the test's
+/// deadline, even while another task of the Run waits only for its
+/// subscription to end (ADR 0148, #2429).
+#[test]
+fn a_run_whose_browser_reader_task_panics_ends_failed_within_the_deadline() {
+    let env = TestEnv::new();
+
+    let reply = call(
+        &env,
+        "test.reader_task_panicked",
+        json!({ "run_id": "reader-panicked" }),
+    );
+
+    assert_eq!(
+        reply["result"],
+        json!({
+            "completed_within_deadline": true,
+            "lifecycle": "failed",
+            "error_code": "engine_panicked",
+            "error_ended": "run",
+        }),
+        "{reply}"
+    );
 }

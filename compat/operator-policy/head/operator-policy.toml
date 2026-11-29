@@ -67,6 +67,7 @@ idle_timeout = 30000
 address = "example"
 drain_grace = 30000
 trusted_proxies = ["10.0.0.0/8", "192.0.2.7"]
+advertise_url = "example"
 
 [settings.daemon.tls]
 cert_file = "example"
@@ -127,6 +128,7 @@ read_only = true
 
 [settings.browser]
 mirror = "https://mirror.example/chrome-for-testing-public"
+executable_path = "example"
 headless = true
 headless_shell = true
 cdp_command_log = true
@@ -234,6 +236,23 @@ budget = 4
 
 [settings.checkpoint]
 interval = 30000
+
+[settings.checkpoint.object_storage.s3]
+endpoint = "example"
+region = "example"
+access_key_id = "env:EXAMPLE"
+secret_access_key = "env:EXAMPLE"
+session_token = "env:EXAMPLE"
+
+[settings.checkpoint.object_storage.gs]
+endpoint = "example"
+access_token = "env:EXAMPLE"
+
+[settings.checkpoint.object_storage.az]
+endpoint = "example"
+account = "example"
+account_key = "env:EXAMPLE"
+sas_token = "env:EXAMPLE"
 
 [settings.effect.output]
 max_size = 4
@@ -348,6 +367,7 @@ max_requests_per_minute = 4
 
 [settings.usage]
 ledger_read_interval = 30000
+thresholds = [4]
 
 [settings.version]
 age_notice = true
@@ -630,6 +650,7 @@ idle_timeout = 30000
 address = "example"
 drain_grace = 30000
 trusted_proxies = ["10.0.0.0/8", "192.0.2.7"]
+advertise_url = "example"
 
 [lock.daemon.tls]
 cert_file = "example"
@@ -690,6 +711,7 @@ read_only = true
 
 [lock.browser]
 mirror = "https://mirror.example/chrome-for-testing-public"
+executable_path = "example"
 headless = true
 headless_shell = true
 cdp_command_log = true
@@ -797,6 +819,23 @@ budget = 4
 
 [lock.checkpoint]
 interval = 30000
+
+[lock.checkpoint.object_storage.s3]
+endpoint = "example"
+region = "example"
+access_key_id = "env:EXAMPLE"
+secret_access_key = "env:EXAMPLE"
+session_token = "env:EXAMPLE"
+
+[lock.checkpoint.object_storage.gs]
+endpoint = "example"
+access_token = "env:EXAMPLE"
+
+[lock.checkpoint.object_storage.az]
+endpoint = "example"
+account = "example"
+account_key = "env:EXAMPLE"
+sas_token = "env:EXAMPLE"
 
 [lock.effect.output]
 max_size = 4
@@ -911,6 +950,7 @@ max_requests_per_minute = 4
 
 [lock.usage]
 ledger_read_interval = 30000
+thresholds = [4]
 
 [lock.version]
 age_notice = true
@@ -1348,6 +1388,31 @@ max_crawl_delay = 30000
 [cap.dataset.query]
 memory_limit = 4
 max_rows = 4
+
+[group_member.member-a.daemon]
+advertise_url = "example"
+
+[group_member.member-a.daemon.tls]
+cert_file = "example"
+key_file = "example"
+upstream = true
+
+[group_member.member-a.browser]
+executable_path = "example"
+
+[group_member.member-a.egress]
+local_addresses = ["192.0.2.10", "2001:db8::10"]
+
+[group_member.member-a.egress.rotation_block]
+ipv4 = 24
+ipv6 = 64
+
+[group_member.member-a.tls]
+trusted_cas = { "example.test" = ["example"] }
+client_certificates = { "example.test" = { certificate = "client.pem", key = "env:CLIENT_KEY" } }
+
+[group_member.member-a.session]
+source = { kind = "saved_identity", name = "example" }
 
 [managed]
 install_limits = [{ usage_kind = "paid_solves", currency = "USD", period = { every = "month", time_zone = "UTC" }, amount = 20000000 }]

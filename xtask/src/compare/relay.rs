@@ -36,7 +36,7 @@
 use std::io::{Read as _, Write as _};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -364,7 +364,7 @@ impl Relay {
             .shared
             .marks
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .expect("invariant: no holder of the compare relay marks lock panics")
     }
 }
 
@@ -428,7 +428,10 @@ fn mark(shared: &Shared, which: Which) -> &'static str {
     if which == Which::End {
         mark.engine = engine();
     }
-    let mut marks = shared.marks.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut marks = shared
+        .marks
+        .lock()
+        .expect("invariant: no holder of the compare relay marks lock panics");
     let slot = match which {
         Which::Start => &mut marks.0,
         Which::End => &mut marks.1,

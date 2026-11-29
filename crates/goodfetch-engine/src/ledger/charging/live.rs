@@ -20,7 +20,7 @@ use jiff::Timestamp;
 use rusqlite::Connection;
 
 use super::{Change, Charged, Charging, Counted, Refusal, Reservation, Unmade};
-use crate::ledger::{LedgerError, SliceId};
+use crate::ledger::{LedgerError, SliceId, ThresholdCrossing};
 use crate::run_identity::{RunIdentity, StopAsker};
 use crate::run_state::{ReservedWrite, RunState, RunStateError, Syncing};
 use crate::tasks::TaskStarter;
@@ -35,6 +35,11 @@ pub(crate) type Journal = fn(&Connection, u64, &Charged, bool) -> rusqlite::Resu
 /// (ADR 0122).
 pub(crate) type StorageFailed =
     Box<dyn Fn(PathBuf) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// Dispatches threshold crossings recorded by a Slice taken on this engine and
+/// marks each sent in the Usage ledger once delivered (ADR 0041).
+pub(crate) type CrossingsNotifier =
+    Arc<dyn Fn(Vec<ThresholdCrossing>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 /// What the Runs' registry builds a live Run's charging from.
 pub(crate) struct ChargingParts {
@@ -51,6 +56,8 @@ pub(crate) struct ChargingParts {
     pub(crate) journal: Journal,
     /// What a ledger that cannot be stored does.
     pub(crate) storage_failed: StorageFailed,
+    /// What delivers newly recorded Limit threshold crossings.
+    pub(crate) on_crossings: CrossingsNotifier,
 }
 
 /// Why a Run could not charge Usage.
@@ -135,37 +142,28 @@ struct Inner {
     /// waited for, by a change that is a step in memory (a charge or a
     /// reservation its Slices cover, a settlement), which calls nothing
     /// that blocks; never held across an await.
-    #[expect(
-        clippy::disallowed_types,
-        reason = "the ledger's calls block: one Mutex guards a Run's charging, taken inside them, or tried without waiting, with nothing else under it, so there is no lock order for loom to test (ADR 0060)"
-    )]
-    charging: std::sync::Mutex<Option<Charging>>,
+    charging: crate::sync::Mutex<Option<Charging>>,
     identity: RunIdentity,
     state: RunState,
     stop: StopAsker,
     journal: Journal,
     storage_failed: StorageFailed,
+    on_crossings: CrossingsNotifier,
 }
 
 impl Inner {
     /// Its charging, locked: called inside the ledger's blocking calls,
     /// and as the Run is made, before anything else can hold it.
-    fn charging(&self) -> std::sync::MutexGuard<'_, Option<Charging>> {
-        self.charging
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn charging(&self) -> crate::sync::MutexGuard<'_, Option<Charging>> {
+        self.charging.lock()
     }
 
     /// Its charging, when nothing else holds it: for a step in memory,
     /// outside the blocking calls, which never waits for the lock. A
     /// ledger call holds it, a claim's journal as it is queued, and
     /// another task's step in memory on a runtime of several threads.
-    fn charging_if_free(&self) -> Option<std::sync::MutexGuard<'_, Option<Charging>>> {
-        match self.charging.try_lock() {
-            Ok(held) => Some(held),
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-            Err(std::sync::TryLockError::WouldBlock) => None,
-        }
+    fn charging_if_free(&self) -> Option<crate::sync::MutexGuard<'_, Option<Charging>>> {
+        self.charging.try_lock()
     }
 }
 
@@ -179,18 +177,17 @@ impl RunCharging {
             stop,
             journal,
             storage_failed,
+            on_crossings,
         } = parts;
+        let owner = identity.owner().state_owner();
         Self(Arc::new(Inner {
-            #[expect(
-                clippy::disallowed_types,
-                reason = "the Run's charging, the Mutex its field declares (ADR 0060)"
-            )]
-            charging: std::sync::Mutex::new(Some(charging)),
+            charging: crate::sync::Mutex::owned(Some(charging), owner),
             identity,
             state,
             stop,
             journal,
             storage_failed,
+            on_crossings,
         }))
     }
 
@@ -198,6 +195,12 @@ impl RunCharging {
     /// start read its Limits with it.
     pub(crate) fn hold(&self, charging: Charging) {
         *self.0.charging() = Some(charging);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_for_test(&self, work: impl FnOnce()) {
+        let _guard = self.0.charging();
+        work();
     }
 
     /// The wall time now, which places each charge in its period.
@@ -260,7 +263,13 @@ impl RunCharging {
         let now = self.now();
         writer
             .blocking(move || {
-                let Some(mut charging) = inner.charging().take() else {
+                let Some(mut guard) = inner.charging.lock_if_live() else {
+                    tracing::warn!(
+                        "the Run's charging was interrupted by a panic; its Slices are left for the next engine to reclaim"
+                    );
+                    return Ok(Vec::new());
+                };
+                let Some(mut charging) = guard.take() else {
                     return Ok(Vec::new());
                 };
                 if let Err(error) = charging.give_back() {
@@ -391,19 +400,27 @@ impl RunCharging {
                 move |charging, ()| {
                     charging
                         .charge_held(usage_kind, amount, now)
-                        .map(Ok)
+                        .map(|charged| (Ok(charged), Vec::new()))
                         .ok_or(())
                 },
-                move |charging, ()| charging.charge(&kind, amount, now),
+                move |charging, ()| charging.charge_with_crossings(&kind, amount, now),
             )
             .await;
         match made {
             None => Ok(()),
-            Some(Ok(journaled)) => {
+            Some((Ok(journaled), crossings)) => {
                 charges.add(journaled);
+                if !crossings.is_empty() {
+                    (self.0.on_crossings)(crossings).await;
+                }
                 Ok(())
             }
-            Some(Err(refusal)) => Err(self.refused(refusal).await),
+            Some((Err(refusal), crossings)) => {
+                if !crossings.is_empty() {
+                    (self.0.on_crossings)(crossings).await;
+                }
+                Err(self.refused(refusal).await)
+            }
         }
     }
 
@@ -725,28 +742,38 @@ impl RunCharging {
             .on_charging(
                 (change, place),
                 move |charging, (change, place)| match charging.change_held(now, &change) {
-                    Some((value, charged)) => Ok(Ok((
-                        value,
-                        journaled(journal, charging, place, epoch, charged),
-                    ))),
+                    Some((value, charged)) => Ok((
+                        Ok((value, journaled(journal, charging, place, epoch, charged))),
+                        Vec::new(),
+                    )),
                     None => Err((change, place)),
                 },
                 move |charging, (change, place)| {
-                    charging.change(now, &change).map(|(value, charged)| {
+                    let (outcome, crossings) = charging.change_with_crossings(now, &change);
+                    let outcome = outcome.map(|(value, charged)| {
                         (value, journaled(journal, charging, place, epoch, charged))
-                    })
+                    });
+                    (outcome, crossings)
                 },
             )
             .await;
         match changed {
             None => Ok(None),
-            Some(Ok((value, journaling))) => {
+            Some((Ok((value, journaling)), crossings)) => {
                 if let Some(journaling) = journaling {
                     journaling.await?;
                 }
+                if !crossings.is_empty() {
+                    (self.0.on_crossings)(crossings).await;
+                }
                 Ok(Some(value))
             }
-            Some(Err(refusal)) => Err(self.refused(refusal).await),
+            Some((Err(refusal), crossings)) => {
+                if !crossings.is_empty() {
+                    (self.0.on_crossings)(crossings).await;
+                }
+                Err(self.refused(refusal).await)
+            }
         }
     }
 
@@ -841,6 +868,10 @@ impl RunCharging {
                         },
                     )));
                 Refusal::NotUnderstood(limit).into()
+            }
+            Refusal::LeadUnreachable(reason) => {
+                self.0.stop.at_safe_point(StopReason::LeadUnreachable);
+                Refusal::LeadUnreachable(reason).into()
             }
             Refusal::Ledger(LedgerError::Storage { path, message }) => {
                 // The ledger holds every Run's Limits: each Run of the

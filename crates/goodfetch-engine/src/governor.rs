@@ -141,14 +141,16 @@ impl Governor {
         owner: &TaskOwner,
         work: CountedWork,
     ) -> Self {
-        let shares = Shares::new([0; 3]);
-        let plugins = Plugins::default();
+        let blocking = owner.part("Resource governor");
+        let state_owner = blocking.state_owner();
+        let shares = Shares::owned([0; 3], state_owner.clone());
+        let plugins = Plugins::owned(state_owner.clone());
         let (sender, info) = watch::channel(None);
         let (stored, storage) = watch::channel(Arc::new(StorageSample::default()));
         let (beginning, begun) = watch::channel(0);
         let (settling, settled) = watch::channel(Settled::built_in());
         let (resorting, last_resort) = watch::channel(LastResort::default());
-        let folders = Folders::default();
+        let folders = Folders::owned(state_owner);
         let disks = system.disks.clone();
         let sampler = Sampler {
             system: system.counting(work),
@@ -158,7 +160,7 @@ impl Governor {
             shares: shares.clone(),
             plugins: plugins.clone(),
             sender,
-            blocking: owner.part("Resource governor"),
+            blocking,
             folders: folders.clone(),
             stored,
             beginning,

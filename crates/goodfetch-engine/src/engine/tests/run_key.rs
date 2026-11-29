@@ -103,7 +103,7 @@ const VALUE: SecretColumn = SecretColumn {
 
 /// The Runs `test.keep` started, each held by a task of its own, which its
 /// stop ends.
-type Kept = Arc<tokio::sync::Mutex<BTreeMap<String, Weak<RunParts>>>>;
+type Kept = Arc<crate::sync::AsyncMutex<BTreeMap<String, Weak<RunParts>>>>;
 
 /// A Collie Run's settings, opened as a start opens them, when `params`
 /// ask for them.

@@ -5,13 +5,11 @@
 //! to the one that just gave it, so the first Run to grow never starves the
 //! rest; within a Run, its gate in admission orders its domains (ADR 0004).
 //! A Run holds at most its share of a kind's target, at least one.
-#![expect(
-    clippy::disallowed_types,
-    reason = "a Permit gives its admission back as it drops, which cannot wait: one Mutex guards the counts for a few comparisons, with nothing else under it, so there is no lock order for loom to test (ADR 0060)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
+
+use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_protocol::governor::{GovernorLevel, WorkKind};
 use tokio::sync::{Notify, watch};
@@ -115,8 +113,29 @@ impl Shares {
         }
     }
 
+    /// As [`Self::new`], binding the governor's shares and browser table to
+    /// `owner` (ADR 0148).
+    pub(crate) fn owned(targets: [u32; 3], owner: crate::sync::StateOwner) -> Self {
+        let kinds = targets.map(|target| Kind {
+            target,
+            ..Kind::default()
+        });
+        Self {
+            state: Arc::new(Mutex::owned(
+                State {
+                    kinds,
+                    runs: BTreeMap::new(),
+                    next_run: 0,
+                },
+                owner.clone(),
+            )),
+            browsers: Browsers::owned(owner),
+            level: Arc::new(watch::Sender::new(GovernorLevel::Normal)),
+        }
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock()
     }
 
     /// A Run joins with `share`, in percent of each kind's target.
@@ -366,7 +385,9 @@ impl RunShare {
 
 impl Drop for RunShare {
     fn drop(&mut self) {
-        self.shares.state().leave(self.run);
+        if let Some(mut state) = self.shares.state.lock_on_drop() {
+            state.leave(self.run);
+        }
     }
 }
 
@@ -379,7 +400,9 @@ impl Permit {
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.shares.state().give_back(self.run, index(self.kind));
+        if let Some(mut state) = self.shares.state.lock_on_drop() {
+            state.give_back(self.run, index(self.kind));
+        }
     }
 }
 

@@ -630,11 +630,15 @@ echo "cargo $*" >>"{calls}"
 }
 
 /// The hook's static steps for a push of `head` to `spec/<n>`: the floor
-/// guard over what the push adds to `origin/main`, then the module check.
-fn spec_static_steps(head: &str) -> [String; 2] {
+/// guard and the scan for secrets over what the push adds to `origin/main`,
+/// then the module, received-requests and mask-writers checks.
+fn spec_static_steps(head: &str) -> [String; 5] {
     [
         format!("floor-guard origin/main {head} base=unset"),
+        format!("commit-leaks  {head} base=unset"),
         "cargo run --quiet --bin xtask -- modules".to_owned(),
+        "cargo run --quiet --bin xtask -- received-requests".to_owned(),
+        "cargo run --quiet --bin xtask -- mask-writers".to_owned(),
     ]
 }
 
@@ -873,7 +877,10 @@ fn a_push_to_a_spec_branch_checks_its_commits_and_static_steps_and_runs_no_quick
 /// run, so one push names every miss.
 #[rstest]
 #[case::the_floor_guard("floor-guard")]
+#[case::a_secret("commit-leaks")]
 #[case::the_module_check("modules")]
+#[case::the_received_requests_check("received-requests")]
+#[case::the_mask_writers_check("mask-writers")]
 fn a_push_to_a_spec_branch_whose_static_step_fails_is_refused(#[case] failing: &str) {
     let workspace = Workspace::from_fixture("empty");
     let stand_in = hook_stand_in_failing(&workspace, Some(failing));
@@ -892,8 +899,9 @@ fn a_push_to_a_spec_branch_whose_static_step_fails_is_refused(#[case] failing: &
     assert!(run.stderr.contains("error: "), "{}", run.stderr);
 }
 
-/// The module check reads the checkout, so a push to `spec/<n>` of another
-/// commit than the checkout's runs the floor guard over that commit alone.
+/// The checkout static checks read the checkout, so a push to `spec/<n>` of
+/// another commit than the checkout's runs the floor guard and the scan for
+/// secrets over that commit alone.
 #[test]
 fn a_push_to_a_spec_branch_of_another_commit_than_the_checkouts_runs_no_module_check() {
     let workspace = Workspace::from_fixture("empty");
@@ -909,6 +917,7 @@ fn a_push_to_a_spec_branch_of_another_commit_than_the_checkouts_runs_no_module_c
     assert_eq!(run.code, Some(0), "{}", run.stderr);
     let mut calls = commit_checks(&first).to_vec();
     calls.push(format!("floor-guard origin/main {first} base=unset"));
+    calls.push(format!("commit-leaks  {first} base=unset"));
     assert_eq!(run.calls, calls);
 }
 

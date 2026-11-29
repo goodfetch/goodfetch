@@ -12,14 +12,11 @@
 //! up to its own minor. Its one connection is opened with every statement
 //! prepared, so no call prepares one (ADR 0140), and its calls block:
 //! callers run them under their owner's blocking policy.
-#![expect(
-    clippy::disallowed_types,
-    reason = "one Mutex guards the store's one connection for the length of one blocking call, with nothing else under it and never across an `.await`, so there is no lock order for loom to test (ADR 0060)"
-)]
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
+
+use crate::sync::{Mutex, MutexGuard};
 
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
 use goodfetch_protocol::accounts::StoredAccount;
@@ -114,6 +111,21 @@ pub enum AccountsStoreError {
         /// What this engine makes of it.
         compatibility: Compatibility,
     },
+}
+
+/// How a caller identifies a Named token when looking it up in [`AccountsStore`].
+#[derive(Clone, Copy, Debug)]
+pub enum NamedTokenLookup<'a> {
+    /// The raw token secret, hashed before lookup.
+    Secret(&'a SecretString),
+    /// The lowercase hex SHA-256 of the token secret.
+    Sha256(&'a str),
+}
+
+impl<'a> From<&'a SecretString> for NamedTokenLookup<'a> {
+    fn from(secret: &'a SecretString) -> Self {
+        Self::Secret(secret)
+    }
 }
 
 /// The Accounts store, open.
@@ -319,16 +331,27 @@ impl AccountsStore {
         })
     }
 
-    /// The name of its Named token whose value is `value`, if it holds one.
+    /// The name of its Named token matching `key`, if it holds one.
     ///
     /// # Errors
     ///
     /// `Sqlite` when it cannot be read.
-    pub fn named_token(&self, value: &SecretString) -> Result<Option<String>, AccountsStoreError> {
+    pub fn named_token<'a>(
+        &self,
+        key: impl Into<NamedTokenLookup<'a>>,
+    ) -> Result<Option<String>, AccountsStoreError> {
+        let hashed;
+        let sha256 = match key.into() {
+            NamedTokenLookup::Secret(value) => {
+                hashed = hash(value);
+                hashed.as_str()
+            }
+            NamedTokenLookup::Sha256(sha256) => sha256,
+        };
         self.on(|connection| {
             connection
                 .prepare_cached(NAMED_TOKEN)?
-                .query_row([hash(value)], |row| row.get(0))
+                .query_row([sha256], |row| row.get(0))
                 .optional()
         })
     }
@@ -342,16 +365,9 @@ impl AccountsStore {
         work(&connection).map_err(|error| sqlite_error(&self.path, &error))
     }
 
-    /// Its connection. One a call that panicked held is taken back, its
-    /// transaction, if one was left open, rolled back.
+    /// Its connection; an interrupted lock is never read past (ADR 0148).
     fn connection(&self) -> MutexGuard<'_, Connection> {
-        self.connection.lock().unwrap_or_else(|poisoned| {
-            let connection = poisoned.into_inner();
-            if !connection.is_autocommit() {
-                let _ = sqlite_store::run_cached(&connection, ROLLBACK);
-            }
-            connection
-        })
+        self.connection.lock()
     }
 }
 

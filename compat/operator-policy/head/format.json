@@ -771,7 +771,7 @@
                 "type": "object"
               },
               "degraded_max": {
-                "description": "The longest an engine cut off from its Politeness store stays in degraded mode, admitting one request at a time per domain, before it stops admitting new requests until the store answers again: 10 minutes. Set in user configuration or an Operator policy only; a program's `settings` refuses it with `setting_not_applicable`, and `explainSettings` still shows it.",
+                "description": "How long a cut-off engine keeps admitting requests to shared keys within its last granted share when the Politeness store is unreachable, counted on each side's clock from the moment the engine sent its last acknowledged heartbeat: 10 minutes by default. Past it, the cut-off engine admits nothing to shared keys until it reconnects, while its Runs stay live and resumable, and the store frees its reservation once `politeness.degraded_max` plus its longest reported request timeout has passed. Set in user configuration or an Operator policy only.",
                 "minimum": 0,
                 "type": "integer"
               },
@@ -1277,6 +1277,562 @@
         },
         "type": "object"
       },
+      "group_member": {
+        "additionalProperties": {
+          "additionalProperties": false,
+          "description": "Machine-specific settings scoped to one Group member (ADR 0055).",
+          "properties": {
+            "browser": {
+              "additionalProperties": false,
+              "properties": {
+                "executable_path": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "The path of an installed Chromium-family browser executable on this machine, launched in place of the Browser cache's pinned Chrome for Testing build: `null` by default. Set in user configuration, an Operator policy, or a Group member's scope."
+                }
+              },
+              "type": "object"
+            },
+            "daemon": {
+              "additionalProperties": false,
+              "properties": {
+                "advertise_url": {
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "The URL Clients reach this Group member at, such as a per-pod Ingress or a VM address. When set, another Group member redirects a Client's event stream (`events.subscribe`) and Live view channel to this URL instead of forwarding them over the peer link. Unset by default, in which case those streams are forwarded over the peer link. Set in user configuration or an Operator policy, including under `[group_member.<name>]`."
+                },
+                "tls": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "cert_file": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "The certificate chain `daemon run`, the foreground Daemon, serves TLS with on `daemon.address`, a PEM or DER file, set together with `daemon.tls.key_file`. With both set, every Connection opens with a TLS handshake, its JSON-RPC lines and its WebSocket alike, and one that does not is closed and recorded in the Audit log; a replaced file is read again at the next Connection, with no restart. Unset by default, which limits `daemon.address` to loopback unless `daemon.tls.upstream` is set. Set in user configuration or an Operator policy."
+                    },
+                    "key_file": {
+                      "anyOf": [
+                        {
+                          "type": "string"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "The private key of `daemon.tls.cert_file`'s certificate, a PEM file (PKCS #8, PKCS #1 or SEC 1) or a DER file, set together with it. A replaced file is read again at the next Connection, with no restart. Unset by default. Set in user configuration or an Operator policy."
+                    },
+                    "upstream": {
+                      "description": "Whether TLS is terminated in front of `daemon run`, the foreground Daemon, by an ingress or a reverse proxy, which lets `daemon.address` be other than loopback with no `daemon.tls.cert_file`. The Daemon then serves in plain, still requires its token, checks each WebSocket handshake's `Host` and `Origin`, and reads `X-Forwarded-Host` and `X-Forwarded-Proto` only from the addresses `daemon.trusted_proxies` lists. `false` by default, and refused together with the TLS files. A Daemon started with it records `tls_terminated_upstream` in the Audit log. Set in user configuration or an Operator policy.",
+                      "type": "boolean"
+                    }
+                  },
+                  "type": "object"
+                }
+              },
+              "type": "object"
+            },
+            "egress": {
+              "additionalProperties": false,
+              "properties": {
+                "local_addresses": {
+                  "anyOf": [
+                    {
+                      "oneOf": [
+                        {
+                          "description": "IP addresses of the host.",
+                          "items": {
+                            "format": "ip",
+                            "type": "string"
+                          },
+                          "minItems": 1,
+                          "type": "array"
+                        },
+                        {
+                          "description": "An interface's name, such as `eth0`, or an IPv6 prefix, such as `2001:db8:1::/48`.",
+                          "type": "string"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "The addresses a Session's connections and DNS queries leave from (ADR 0044): a list of the host's IP addresses, such as `[\"192.0.2.10\", \"2001:db8::10\"]`, a network interface's name, such as `eth0`, whose addresses are read when each Session starts, or an IPv6 prefix, such as `2001:db8:1::/48`. Each Session binds one address of each IP family for its life, new Sessions spread round-robin across the blocks `egress.rotation_block.ipv4` and `.ipv6` size. Naming an interface also binds each socket to its device on Linux (`SO_BINDTODEVICE`), macOS and illumos (`IP_BOUND_IF`); Windows binds by the interface's address under its strong host model (the interface needs its own route, and an administrator can change this with `WeakHostSend`). A prefix covers the host's addresses inside it, and on Linux any address of it once `net.ipv6.ip_nonlocal_bind` is 1 and the prefix is routed locally. A value that yields no address the host can use refuses the run with `local_address_unavailable`, and a site with no address in a family the Session holds fails with `address_family_unavailable`. None by default: the address the OS chooses. A Recipe may expose it but never sets it, since its addresses are the machine's own."
+                },
+                "rotation_block": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "ipv4": {
+                      "description": "The prefix length of the IPv4 blocks new Sessions are spread across, round-robin, when `egress.local_addresses` gives several: 24 by default, so consecutive Sessions leave from different /24 networks while the addresses allow it. Set for a connection or a Run.",
+                      "maximum": 32,
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "ipv6": {
+                      "description": "The prefix length of the IPv6 blocks new Sessions are spread across, round-robin, when `egress.local_addresses` gives several: 64 by default, the block a rate limiter such as Cloudflare's counts as one client. Set for a connection or a Run.",
+                      "maximum": 128,
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              },
+              "type": "object"
+            },
+            "session": {
+              "additionalProperties": false,
+              "properties": {
+                "source": {
+                  "anyOf": [
+                    {
+                      "description": "Where a Session's login comes from (ADR 0056): exactly one kind.",
+                      "oneOf": [
+                        {
+                          "additionalProperties": false,
+                          "description": "A Saved identity, by its name.",
+                          "properties": {
+                            "kind": {
+                              "const": "saved_identity",
+                              "type": "string"
+                            },
+                            "name": {
+                              "arrived_in": "0.1",
+                              "description": "Its name.",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "name"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "description": "A file of cookies and storage, read on the program's machine and\nsent over the connection.",
+                          "properties": {
+                            "domains": {
+                              "arrived_in": "0.1",
+                              "description": "The registrable domains its navigation is bound to.",
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": [
+                                "array",
+                                "null"
+                              ]
+                            },
+                            "format": {
+                              "anyOf": [
+                                {
+                                  "description": "The format of a `state_file`, detected when left out.",
+                                  "oneOf": [
+                                    {
+                                      "const": "storage_state",
+                                      "description": "Playwright's `storageState`.",
+                                      "type": "string"
+                                    },
+                                    {
+                                      "const": "cookies_txt",
+                                      "description": "A Netscape `cookies.txt`.",
+                                      "type": "string"
+                                    },
+                                    {
+                                      "const": "cdp_cookies",
+                                      "description": "A CDP `Network.Cookie` array.",
+                                      "type": "string"
+                                    },
+                                    {
+                                      "const": "session_export",
+                                      "description": "A session export bundle, opened with `key` (ADR 0015).",
+                                      "type": "string"
+                                    }
+                                  ]
+                                },
+                                {
+                                  "type": "null"
+                                }
+                              ],
+                              "arrived_in": "0.1",
+                              "description": "Its format, detected when left out."
+                            },
+                            "key": {
+                              "arrived_in": "0.1",
+                              "description": "The Secret reference that opens a session export bundle: its\nage identity or its passphrase, never the value itself.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "kind": {
+                              "const": "state_file",
+                              "type": "string"
+                            },
+                            "path": {
+                              "arrived_in": "0.1",
+                              "description": "The file.",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "path"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "description": "A `Cookie` header's cookies, for one domain.",
+                          "properties": {
+                            "domain": {
+                              "arrived_in": "0.1",
+                              "description": "Its domain.",
+                              "type": "string"
+                            },
+                            "header": {
+                              "arrived_in": "0.1",
+                              "description": "The header's value.",
+                              "type": "string"
+                            },
+                            "kind": {
+                              "const": "cookie_header",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "header",
+                            "domain"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "description": "A Profile directory, used in place.",
+                          "properties": {
+                            "browser": {
+                              "arrived_in": "0.1",
+                              "description": "Its browser family.",
+                              "oneOf": [
+                                {
+                                  "const": "chrome",
+                                  "description": "Google Chrome.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "edge",
+                                  "description": "Microsoft Edge.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "brave",
+                                  "description": "Brave.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "chromium",
+                                  "description": "Chromium.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "firefox",
+                                  "description": "Firefox.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "safari",
+                                  "description": "Safari.",
+                                  "type": "string"
+                                }
+                              ]
+                            },
+                            "chromium_profile": {
+                              "arrived_in": "0.1",
+                              "description": "A Chromium-family profile within it.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "domains": {
+                              "arrived_in": "0.1",
+                              "description": "The registrable domains its navigation is bound to.",
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            },
+                            "kind": {
+                              "const": "profile_directory",
+                              "type": "string"
+                            },
+                            "path": {
+                              "arrived_in": "0.1",
+                              "description": "The directory.",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "path",
+                            "browser",
+                            "domains"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "description": "The data of a browser the person installed, read once.",
+                          "properties": {
+                            "browser": {
+                              "arrived_in": "0.1",
+                              "description": "Its browser family.",
+                              "oneOf": [
+                                {
+                                  "const": "chrome",
+                                  "description": "Google Chrome.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "edge",
+                                  "description": "Microsoft Edge.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "brave",
+                                  "description": "Brave.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "chromium",
+                                  "description": "Chromium.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "firefox",
+                                  "description": "Firefox.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "safari",
+                                  "description": "Safari.",
+                                  "type": "string"
+                                }
+                              ]
+                            },
+                            "chromium_profile": {
+                              "arrived_in": "0.1",
+                              "description": "A Chromium-family profile of it.",
+                              "type": [
+                                "string",
+                                "null"
+                              ]
+                            },
+                            "domains": {
+                              "arrived_in": "0.1",
+                              "description": "The registrable domains its data is read for.",
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            },
+                            "kind": {
+                              "const": "installed_browser",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "browser",
+                            "domains"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "description": "A browser the person runs, reached through its consented connection.",
+                          "properties": {
+                            "browser": {
+                              "arrived_in": "0.1",
+                              "description": "Its browser family.",
+                              "oneOf": [
+                                {
+                                  "const": "chrome",
+                                  "description": "Google Chrome.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "edge",
+                                  "description": "Microsoft Edge.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "brave",
+                                  "description": "Brave.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "chromium",
+                                  "description": "Chromium.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "firefox",
+                                  "description": "Firefox.",
+                                  "type": "string"
+                                },
+                                {
+                                  "const": "safari",
+                                  "description": "Safari.",
+                                  "type": "string"
+                                }
+                              ]
+                            },
+                            "domains": {
+                              "arrived_in": "0.1",
+                              "description": "The registrable domains its navigation is bound to.",
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": "array"
+                            },
+                            "kind": {
+                              "const": "running_browser",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "browser",
+                            "domains"
+                          ],
+                          "type": "object"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "description": "A browser at a CDP address (ADR 0115).",
+                          "properties": {
+                            "domains": {
+                              "arrived_in": "0.1",
+                              "description": "The registrable domains its navigation is bound to.",
+                              "items": {
+                                "type": "string"
+                              },
+                              "type": [
+                                "array",
+                                "null"
+                              ]
+                            },
+                            "exclusive": {
+                              "arrived_in": "0.1",
+                              "description": "Whether nothing else drives the browser (ADR 0114).",
+                              "type": [
+                                "boolean",
+                                "null"
+                              ]
+                            },
+                            "headers": {
+                              "additionalProperties": {
+                                "type": "string"
+                              },
+                              "arrived_in": "0.1",
+                              "description": "Headers its connection sends, each value a Secret reference.",
+                              "type": [
+                                "object",
+                                "null"
+                              ]
+                            },
+                            "kind": {
+                              "const": "cdp_url",
+                              "type": "string"
+                            },
+                            "url": {
+                              "arrived_in": "0.1",
+                              "description": "The address.",
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "kind",
+                            "url"
+                          ],
+                          "type": "object"
+                        }
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "Where a Session's login comes from: exactly one kind of ADR 0056's tagged union, or none for a fresh Session. Set at a Run or a connection, it is the default of the Sessions opened beneath; opening a Session takes its own as the call's `source`, and in that Session's own `settings` it is refused with `setting_not_applicable`. A Recipe never sets or locks it; it may only expose it to its users."
+                }
+              },
+              "type": "object"
+            },
+            "tls": {
+              "additionalProperties": false,
+              "properties": {
+                "client_certificates": {
+                  "additionalProperties": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "certificate": {
+                        "description": "The file of the client certificate and its chain, PEM or DER.",
+                        "type": "string"
+                      },
+                      "key": {
+                        "description": "The Secret reference of the certificate's private key, such as `env:CLIENT_KEY`, resolved at the handshake.",
+                        "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "certificate",
+                      "key"
+                    ],
+                    "type": "object"
+                  },
+                  "description": "Client certificates for mutual TLS by domain: a host or a registrable domain with its subdomains, mapped to a table of `certificate`, the file of the certificate and its chain (PEM or DER), and `key`, the Secret reference of its private key, such as `env:CLIENT_KEY`, resolved only when a handshake with a host of that domain starts; a key given as a value is refused with `setting_invalid`. The certificate goes to the domain's hosts and nowhere else, and never to a host reached through an exception of `tls.accept_invalid_certs`. Set from every layer, a Recipe and a run included; nothing is installed on the machine.",
+                  "type": "object"
+                },
+                "trusted_cas": {
+                  "additionalProperties": {
+                    "items": {
+                      "type": "string"
+                    },
+                    "type": "array"
+                  },
+                  "description": "Extra certificate authorities by domain: a host or a registrable domain with its subdomains, mapped to certificate files or Secret references, trusted beside the default roots for that domain and nowhere else. Taken only from an Operator policy and user and project configuration, never from a Recipe or a run; on a Daemon with accounts only the operator role writes it, in the Operator policy.",
+                  "type": "object"
+                }
+              },
+              "type": "object"
+            }
+          },
+          "type": "object"
+        },
+        "arrived_in": "0.1",
+        "description": "Per-Group-member machine-specific settings, keyed by Group member name (ADR 0055).",
+        "type": "object"
+      },
       "lock": {
         "additionalProperties": false,
         "arrived_in": "0.1",
@@ -1384,6 +1940,17 @@
                 "description": "The device pixel ratio (`window.devicePixelRatio`) for every page of the Session: `1` by default. Set where a Session opens or above, never per page (`setting_not_applicable`), and refused where a Borrowed browser's Session opens.",
                 "exclusiveMinimum": 0.0,
                 "type": "number"
+              },
+              "executable_path": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The path of an installed Chromium-family browser executable on this machine, launched in place of the Browser cache's pinned Chrome for Testing build: `null` by default. Set in user configuration, an Operator policy, or a Group member's scope."
               },
               "geolocation": {
                 "anyOf": [
@@ -1611,6 +2178,163 @@
                   }
                 ],
                 "description": "How often a live Run writes a Checkpoint where the engine keeps its Checkpoints, on the engine's clock; none by default locally."
+              },
+              "object_storage": {
+                "additionalProperties": false,
+                "properties": {
+                  "az": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "account": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Azure Storage account name used for `az://` Checkpoints."
+                      },
+                      "account_key": {
+                        "anyOf": [
+                          {
+                            "description": "A Secret reference, such as `env:NAME`.",
+                            "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Secret reference for the Base64-encoded Azure Storage `SharedKey` used for `az://` Checkpoints."
+                      },
+                      "endpoint": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Endpoint URL for `az://` Checkpoints, such as an Azurite emulator URL; defaults to `https://<account>.blob.core.windows.net`."
+                      },
+                      "sas_token": {
+                        "anyOf": [
+                          {
+                            "description": "A Secret reference, such as `env:NAME`.",
+                            "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Secret reference for the Azure Storage SAS query token used for `az://` Checkpoints when `account_key` is not set."
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "gs": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "access_token": {
+                        "anyOf": [
+                          {
+                            "description": "A Secret reference, such as `env:NAME`.",
+                            "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Secret reference for the `OAuth2` bearer access token used for `gs://` Checkpoints."
+                      },
+                      "endpoint": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Endpoint URL for `gs://` Checkpoints; defaults to `https://storage.googleapis.com`."
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "s3": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "access_key_id": {
+                        "anyOf": [
+                          {
+                            "description": "A Secret reference, such as `env:NAME`.",
+                            "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Secret reference for the AWS access key ID used for `s3://` Checkpoints."
+                      },
+                      "endpoint": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Endpoint URL for `s3://` Checkpoints, for S3-compatible stores such as R2 or `RustFS`; defaults to AWS S3 for the configured region."
+                      },
+                      "region": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Signing region for `s3://` Checkpoints; defaults to `us-east-1`."
+                      },
+                      "secret_access_key": {
+                        "anyOf": [
+                          {
+                            "description": "A Secret reference, such as `env:NAME`.",
+                            "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Secret reference for the AWS secret access key used for `s3://` Checkpoints."
+                      },
+                      "session_token": {
+                        "anyOf": [
+                          {
+                            "description": "A Secret reference, such as `env:NAME`.",
+                            "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Optional Secret reference for the AWS session token used for temporary credentials on `s3://` Checkpoints."
+                      }
+                    },
+                    "type": "object"
+                  }
+                },
+                "type": "object"
               }
             },
             "type": "object"
@@ -2636,6 +3360,17 @@
               "address": {
                 "description": "Where `daemon run`, the foreground Daemon, listens, as `host:port`: `127.0.0.1` on port 7900 plus the major (7600 plus the minor during `0.y` previews). Any other Daemon listens there for Live view channels alone, while `live_view.enabled` is on. Port 0 takes a free port, which its log and `daemon.status` name. An address other than loopback needs `daemon.tls.cert_file` and `daemon.tls.key_file`, or `daemon.tls.upstream`, so no token crosses a network in clear. Set in user configuration or an Operator policy, or for `daemon run` through `GOODFETCH_DAEMON_ADDRESS`.",
                 "type": "string"
+              },
+              "advertise_url": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The URL Clients reach this Group member at, such as a per-pod Ingress or a VM address. When set, another Group member redirects a Client's event stream (`events.subscribe`) and Live view channel to this URL instead of forwarding them over the peer link. Unset by default, in which case those streams are forwarded over the peer link. Set in user configuration or an Operator policy, including under `[group_member.<name>]`."
               },
               "drain_grace": {
                 "description": "How long `daemon run`, the foreground Daemon, drains on `SIGTERM` before it exits: 110 seconds, below the 120-second `terminationGracePeriodSeconds` of the Helm chart, which must exceed it. Each run that reaches its next safe point in that time stops with a Checkpoint, resumable by its Run ID; one that does not stays resumable from its run file. Any Daemon whose listener is closed for good drains the same way within it, then exits 1. An Attached engine that stops on a panic in a part every run shares waits as long for its runs to stop, leaving each one not stopped resumable from its run file, then exits 1. Set in user configuration or an Operator policy, or for `daemon run` through `GOODFETCH_DAEMON_DRAIN_GRACE` in milliseconds.",
@@ -4405,7 +5140,7 @@
                 "type": "object"
               },
               "degraded_max": {
-                "description": "The longest an engine cut off from its Politeness store stays in degraded mode, admitting one request at a time per domain, before it stops admitting new requests until the store answers again: 10 minutes. Set in user configuration or an Operator policy only; a program's `settings` refuses it with `setting_not_applicable`, and `explainSettings` still shows it.",
+                "description": "How long a cut-off engine keeps admitting requests to shared keys within its last granted share when the Politeness store is unreachable, counted on each side's clock from the moment the engine sent its last acknowledged heartbeat: 10 minutes by default. Past it, the cut-off engine admits nothing to shared keys until it reconnects, while its Runs stay live and resumable, and the store frees its reservation once `politeness.degraded_max` plus its longest reported request timeout has passed. Set in user configuration or an Operator policy only.",
                 "minimum": 0,
                 "type": "integer"
               },
@@ -7540,6 +8275,15 @@
                 "description": "How long a going Run charges on the Limits it holds before it reads them again from the Usage ledger for the changes an engine of another process made, such as a `usage set` through a Daemon while an SDK's engine crawls: 1000 ms. A change made by an engine of the Run's own process reaches its next charge, and a Run reads them again before each Slice it takes, so a Limit another process sets reaches a going Run at its next Slice or within this long, whichever comes first. A charge its Slices cover reads nothing in between: no SQL statement and no file operation. `0` reads them at every charge, one ledger read per charge. A Run reads it as it opens; set in user configuration or an Operator policy only.",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "thresholds": {
+                "description": "The percentages of each Limit (0 to 100) at which the engine sends a `limit_threshold` Notification once per period (ADR 0041): `[50, 80, 100]` by default. A crossing is recorded in the Usage ledger inside the Slice's transaction so concurrent engines send it once; a 0 entry is ignored, and an empty list disables threshold Notifications. Reaching 100 % always records a `limit_reached` \"Needs you\" item in the Usage ledger. Set in user configuration or an Operator policy only.",
+                "items": {
+                  "maximum": 100,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
               }
             },
             "type": "object"
@@ -7718,6 +8462,17 @@
                 "exclusiveMinimum": 0.0,
                 "type": "number"
               },
+              "executable_path": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The path of an installed Chromium-family browser executable on this machine, launched in place of the Browser cache's pinned Chrome for Testing build: `null` by default. Set in user configuration, an Operator policy, or a Group member's scope."
+              },
               "geolocation": {
                 "anyOf": [
                   {
@@ -7944,6 +8699,163 @@
                   }
                 ],
                 "description": "How often a live Run writes a Checkpoint where the engine keeps its Checkpoints, on the engine's clock; none by default locally."
+              },
+              "object_storage": {
+                "additionalProperties": false,
+                "properties": {
+                  "az": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "account": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Azure Storage account name used for `az://` Checkpoints."
+                      },
+                      "account_key": {
+                        "anyOf": [
+                          {
+                            "description": "A Secret reference, such as `env:NAME`.",
+                            "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Secret reference for the Base64-encoded Azure Storage `SharedKey` used for `az://` Checkpoints."
+                      },
+                      "endpoint": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Endpoint URL for `az://` Checkpoints, such as an Azurite emulator URL; defaults to `https://<account>.blob.core.windows.net`."
+                      },
+                      "sas_token": {
+                        "anyOf": [
+                          {
+                            "description": "A Secret reference, such as `env:NAME`.",
+                            "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Secret reference for the Azure Storage SAS query token used for `az://` Checkpoints when `account_key` is not set."
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "gs": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "access_token": {
+                        "anyOf": [
+                          {
+                            "description": "A Secret reference, such as `env:NAME`.",
+                            "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Secret reference for the `OAuth2` bearer access token used for `gs://` Checkpoints."
+                      },
+                      "endpoint": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Endpoint URL for `gs://` Checkpoints; defaults to `https://storage.googleapis.com`."
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "s3": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "access_key_id": {
+                        "anyOf": [
+                          {
+                            "description": "A Secret reference, such as `env:NAME`.",
+                            "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Secret reference for the AWS access key ID used for `s3://` Checkpoints."
+                      },
+                      "endpoint": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Endpoint URL for `s3://` Checkpoints, for S3-compatible stores such as R2 or `RustFS`; defaults to AWS S3 for the configured region."
+                      },
+                      "region": {
+                        "anyOf": [
+                          {
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Signing region for `s3://` Checkpoints; defaults to `us-east-1`."
+                      },
+                      "secret_access_key": {
+                        "anyOf": [
+                          {
+                            "description": "A Secret reference, such as `env:NAME`.",
+                            "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Secret reference for the AWS secret access key used for `s3://` Checkpoints."
+                      },
+                      "session_token": {
+                        "anyOf": [
+                          {
+                            "description": "A Secret reference, such as `env:NAME`.",
+                            "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+                            "type": "string"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ],
+                        "description": "Optional Secret reference for the AWS session token used for temporary credentials on `s3://` Checkpoints."
+                      }
+                    },
+                    "type": "object"
+                  }
+                },
+                "type": "object"
               }
             },
             "type": "object"
@@ -8969,6 +9881,17 @@
               "address": {
                 "description": "Where `daemon run`, the foreground Daemon, listens, as `host:port`: `127.0.0.1` on port 7900 plus the major (7600 plus the minor during `0.y` previews). Any other Daemon listens there for Live view channels alone, while `live_view.enabled` is on. Port 0 takes a free port, which its log and `daemon.status` name. An address other than loopback needs `daemon.tls.cert_file` and `daemon.tls.key_file`, or `daemon.tls.upstream`, so no token crosses a network in clear. Set in user configuration or an Operator policy, or for `daemon run` through `GOODFETCH_DAEMON_ADDRESS`.",
                 "type": "string"
+              },
+              "advertise_url": {
+                "anyOf": [
+                  {
+                    "type": "string"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The URL Clients reach this Group member at, such as a per-pod Ingress or a VM address. When set, another Group member redirects a Client's event stream (`events.subscribe`) and Live view channel to this URL instead of forwarding them over the peer link. Unset by default, in which case those streams are forwarded over the peer link. Set in user configuration or an Operator policy, including under `[group_member.<name>]`."
               },
               "drain_grace": {
                 "description": "How long `daemon run`, the foreground Daemon, drains on `SIGTERM` before it exits: 110 seconds, below the 120-second `terminationGracePeriodSeconds` of the Helm chart, which must exceed it. Each run that reaches its next safe point in that time stops with a Checkpoint, resumable by its Run ID; one that does not stays resumable from its run file. Any Daemon whose listener is closed for good drains the same way within it, then exits 1. An Attached engine that stops on a panic in a part every run shares waits as long for its runs to stop, leaving each one not stopped resumable from its run file, then exits 1. Set in user configuration or an Operator policy, or for `daemon run` through `GOODFETCH_DAEMON_DRAIN_GRACE` in milliseconds.",
@@ -10738,7 +11661,7 @@
                 "type": "object"
               },
               "degraded_max": {
-                "description": "The longest an engine cut off from its Politeness store stays in degraded mode, admitting one request at a time per domain, before it stops admitting new requests until the store answers again: 10 minutes. Set in user configuration or an Operator policy only; a program's `settings` refuses it with `setting_not_applicable`, and `explainSettings` still shows it.",
+                "description": "How long a cut-off engine keeps admitting requests to shared keys within its last granted share when the Politeness store is unreachable, counted on each side's clock from the moment the engine sent its last acknowledged heartbeat: 10 minutes by default. Past it, the cut-off engine admits nothing to shared keys until it reconnects, while its Runs stay live and resumable, and the store frees its reservation once `politeness.degraded_max` plus its longest reported request timeout has passed. Set in user configuration or an Operator policy only.",
                 "minimum": 0,
                 "type": "integer"
               },
@@ -13873,6 +14796,15 @@
                 "description": "How long a going Run charges on the Limits it holds before it reads them again from the Usage ledger for the changes an engine of another process made, such as a `usage set` through a Daemon while an SDK's engine crawls: 1000 ms. A change made by an engine of the Run's own process reaches its next charge, and a Run reads them again before each Slice it takes, so a Limit another process sets reaches a going Run at its next Slice or within this long, whichever comes first. A charge its Slices cover reads nothing in between: no SQL statement and no file operation. `0` reads them at every charge, one ledger read per charge. A Run reads it as it opens; set in user configuration or an Operator policy only.",
                 "minimum": 0,
                 "type": "integer"
+              },
+              "thresholds": {
+                "description": "The percentages of each Limit (0 to 100) at which the engine sends a `limit_threshold` Notification once per period (ADR 0041): `[50, 80, 100]` by default. A crossing is recorded in the Usage ledger inside the Slice's transaction so concurrent engines send it once; a 0 entry is ignored, and an empty list disables threshold Notifications. Reaching 100 % always records a `limit_reached` \"Needs you\" item in the Usage ledger. Set in user configuration or an Operator policy only.",
+                "items": {
+                  "maximum": 100,
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
               }
             },
             "type": "object"

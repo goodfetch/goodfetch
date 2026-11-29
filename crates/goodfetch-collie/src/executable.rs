@@ -363,6 +363,18 @@ enum RunsCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Brings checkpointed Runs from a removed Group member's kept volume
+    /// into another Group member of the Daemon group (ADR 0055).
+    Adopt {
+        /// Kept Run folders, or folders of Run folders, to adopt.
+        paths: Vec<std::path::PathBuf>,
+        /// Group member name the kept volume belonged to, when known.
+        #[arg(long)]
+        from_member: Option<String>,
+        /// Prints the result as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -796,10 +808,6 @@ fn records_the_executable(parsed: &Parsed) -> bool {
 /// Runs the command `parsed` asks for on `engine`, once the executable is
 /// set up, among `own` commands, with the `skills` and `starters` it
 /// carries.
-#[expect(
-    clippy::too_many_lines,
-    reason = "top-level CLI subcommand dispatch table"
-)]
 fn run(
     parsed: Parsed,
     (engine, dependencies): (&Engine, Dependencies),
@@ -830,41 +838,17 @@ fn run(
             command_line::print(engine.identity().product, start.commands)
         }
         Command::AttachedEngine { .. } => run_attached(engine, dependencies, &machine),
-        Command::Browser {
-            command: BrowserCommand::Install { names, json },
-            ..
-        } => browsers::install(&machine, (&names, json), human),
-        Command::Browser {
-            command: BrowserCommand::Clean { dry_run, json },
-            ..
-        } => browsers::clean(&machine, (dry_run, json), human),
-        Command::Config {
-            command:
-                ConfigCommand::Explain {
-                    keys,
-                    settings,
-                    project,
-                    json,
-                    daemon,
-                    attached: _,
-                },
-            ..
-        } => config::explain(
-            (engine, dependencies),
-            &machine,
-            if daemon {
-                Choice::Daemon
-            } else {
-                Choice::Attached
-            },
-            &config::Explain {
-                keys,
-                settings: settings.run_layer(),
-                project,
-                json,
-            },
-            human,
-        ),
+        Command::Browser { command, .. } => match command {
+            BrowserCommand::Install { names, json } => {
+                browsers::install(&machine, (&names, json), human)
+            }
+            BrowserCommand::Clean { dry_run, json } => {
+                browsers::clean(&machine, (dry_run, json), human)
+            }
+        },
+        Command::Config { command, .. } => {
+            config_command(command, (engine, dependencies), &machine, human)
+        }
         Command::Doctor {
             json, include_urls, ..
         } => doctor::doctor(&machine, json, include_urls),
@@ -881,16 +865,7 @@ fn run(
         Command::Mcp { arguments, .. } => {
             mcp::run(&arguments, engine, dependencies, &machine, start.skills)
         }
-        Command::Runs {
-            command: RunsCommand::Reindex { paths, json },
-            ..
-        } => {
-            let Ok(folder) = std::env::current_dir() else {
-                tracing::error!("the working folder cannot be read");
-                return ExitCode::FAILURE;
-            };
-            runs::reindex(&machine, &folder, paths, json, human)
-        }
+        Command::Runs { command, .. } => runs_command(command, &machine, engine, human),
         Command::Usage { command, .. } => {
             warn_of_a_temporary_ledger(&home, human);
             usage_command(command, engine, dependencies, &machine, human)
@@ -919,6 +894,39 @@ fn run(
             upgrade::upgrade(engine.identity(), &home, from.as_deref(), json, human)
         }
     }
+}
+
+fn config_command(
+    command: ConfigCommand,
+    engine_deps: (&Engine, Dependencies),
+    machine: &daemon::Machine<'_>,
+    human: &Human,
+) -> ExitCode {
+    let ConfigCommand::Explain {
+        keys,
+        settings,
+        project,
+        json,
+        daemon,
+        attached: _,
+    } = command;
+    let choice = if daemon {
+        Choice::Daemon
+    } else {
+        Choice::Attached
+    };
+    config::explain(
+        engine_deps,
+        machine,
+        choice,
+        &config::Explain {
+            keys,
+            settings: settings.run_layer(),
+            project,
+            json,
+        },
+        human,
+    )
 }
 
 /// Runs the `usage` command `command`.
@@ -960,6 +968,34 @@ fn usage_command(
         (&params, json),
         human,
     )
+}
+
+fn runs_command(
+    command: RunsCommand,
+    machine: &Machine,
+    engine: &Engine,
+    human: &Human,
+) -> ExitCode {
+    let Ok(folder) = std::env::current_dir() else {
+        tracing::error!("the working folder cannot be read");
+        return ExitCode::FAILURE;
+    };
+    match command {
+        RunsCommand::Reindex { paths, json } => runs::reindex(machine, &folder, paths, json, human),
+        RunsCommand::Adopt {
+            paths,
+            from_member,
+            json,
+        } => runs::adopt(
+            machine,
+            &folder,
+            paths,
+            from_member.as_deref(),
+            engine,
+            json,
+            human,
+        ),
+    }
 }
 
 /// Warns when the Usage ledger sits on a temporary filesystem, where it is

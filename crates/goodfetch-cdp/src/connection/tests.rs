@@ -1512,6 +1512,171 @@ fn a_connection_is_closed_once_its_driver_ended() {
     });
 }
 
+/// Issue 2594: stopping a driver through `run_until` closes and drains its
+/// requests channel so a send permit reserved beforehand still resolves as
+/// `Failure::Disconnected` while `Connection` handles live.
+#[test]
+fn driver_run_until_drains_a_permit_reserved_before_stop() {
+    runtime().block_on(async {
+        let (connection, driver, _browser) = connected();
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (_ended, result) = tokio::join!(
+            driver.run_until(async {
+                let _ = stop_rx.await;
+            }),
+            async {
+                let permit = connection.requests.reserve().await.unwrap();
+                let _ = stop_tx.send(());
+                tokio::task::yield_now().await;
+                tokio::task::yield_now().await;
+
+                let (answer, answered) = oneshot::channel();
+                permit.send(Request {
+                    method: "Browser.getVersion",
+                    session: None,
+                    params: json!({}),
+                    answer,
+                });
+                tokio::time::timeout(Duration::from_secs(1), answered).await
+            }
+        );
+        assert!(
+            matches!(result, Ok(Ok(Err(Failure::Disconnected)))),
+            "expected Disconnected for reserved permit after run_until stop, got {result:?}"
+        );
+    });
+}
+
+/// A reader that waits for `trigger` and then panics, standing for a bug in
+/// the browser's message reader.
+struct PanickingReader {
+    trigger: oneshot::Receiver<()>,
+}
+
+impl tokio::io::AsyncRead for PanickingReader {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        _buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match std::pin::Pin::new(&mut self.trigger).poll(context) {
+            std::task::Poll::Ready(_) => panic!("browser reader bug"),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+/// When the browser's message reader unwinds on a panic, its clean-up still
+/// runs: every pending command fails with `Disconnected`, every subscription
+/// (including one still waiting in the joining list and any subscribed after)
+/// ends with `Disconnected`, and the connection reports itself closed
+/// (ADR 0148, #2429).
+#[test]
+fn a_driver_that_panics_ends_its_subscriptions_and_pending_commands() {
+    runtime().block_on(async {
+        let (trigger, triggered) = oneshot::channel();
+        let (connection, driver) = Connection::new(
+            PanickingReader { trigger: triggered },
+            tokio::io::sink(),
+            CountedWork::default(),
+            None,
+        );
+        // Never taken in by any event: stays in `joining.list` until clean-up.
+        let mut waiting = connection.subscribe(None);
+        let pending = connection.start(None, &GetVersionParams {}, TIMEOUT);
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(driver.run());
+        // Let the driver write the command into `pending` before it panics.
+        tokio::task::yield_now().await;
+        let _ = trigger.send(());
+        let ended = tasks.join_next().await.unwrap();
+        assert!(ended.unwrap_err().is_panic());
+
+        let command = tokio::time::timeout(TIMEOUT, pending).await.unwrap();
+        let subscription = tokio::time::timeout(TIMEOUT, taken(&mut waiting))
+            .await
+            .unwrap();
+        let mut late = connection.subscribe(None);
+        let late_ended = tokio::time::timeout(TIMEOUT, taken(&mut late))
+            .await
+            .unwrap();
+        let closed = tokio::time::timeout(TIMEOUT, connection.closed())
+            .await
+            .is_ok();
+        assert_eq!(
+            (
+                command,
+                subscription,
+                late_ended,
+                closed,
+                connection.is_closed()
+            ),
+            (
+                Err(Failure::Disconnected),
+                (Vec::new(), Some(SubscriptionEnd::Disconnected)),
+                (Vec::new(), Some(SubscriptionEnd::Disconnected)),
+                true,
+                true,
+            )
+        );
+    });
+}
+
+/// A handing dropped without calling `end` (as when its reader task unwinds)
+/// ends every subscription it hands to and marks its handout ended.
+#[test]
+fn a_handing_dropped_without_end_ends_its_subscriptions() {
+    runtime().block_on(async {
+        let (connection, _driver, _browser) = connected();
+        let (handout, handing) = connection.handout();
+        let mut waiting = handout.subscribe(None);
+        drop(handing);
+        let ended = tokio::time::timeout(TIMEOUT, taken(&mut waiting))
+            .await
+            .unwrap();
+        let mut late = handout.subscribe(None);
+        let late_ended = tokio::time::timeout(TIMEOUT, taken(&mut late))
+            .await
+            .unwrap();
+        assert_eq!(
+            (ended, late_ended),
+            (
+                (Vec::new(), Some(SubscriptionEnd::Disconnected)),
+                (Vec::new(), Some(SubscriptionEnd::Disconnected)),
+            )
+        );
+    });
+}
+
+/// If a joining list's lock was interrupted by a panic, later readers panic
+/// rather than reading past it, and dropping `Handing` during an unwind never
+/// double-panics or aborts (ADR 0148, #2430).
+#[test]
+fn a_poisoned_joining_list_refuses_readers_and_handing_drop_on_unwind_does_not_abort() {
+    runtime().block_on(async {
+        let (connection, _driver, _browser) = connected();
+        let (handout, handing) = connection.handout();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = super::readers::lock(&handout.joining);
+            panic!("interrupted joining list");
+        }));
+        assert!(poisoned.is_err());
+
+        // Later readers refuse to read past the interrupted lock.
+        let later = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = handout.subscribe(None);
+        }));
+        assert!(later.is_err());
+
+        // Dropping `Handing` while unwinding does not double-panic / abort.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _handing = handing;
+            panic!("reader unwinds after joining poisoned");
+        }));
+        assert!(unwound.is_err());
+    });
+}
+
 mod cdp_pipe {
     goodfetch_test_support::fuzz_replay!(crate::connection::fuzz_pipe, "fuzz/cdp_pipe");
 }

@@ -16,6 +16,10 @@
     clippy::disallowed_types,
     reason = "SQLite calls a VFS from any connection's thread: one relaxed count nothing synchronizes on, and one Mutex over the tables an open reads, with no lock order to test under loom"
 )]
+#![expect(
+    clippy::disallowed_methods,
+    reason = "test-only support fixture: a panicking test leaves VFS tables inspectable for cleanup"
+)]
 
 use std::ffi::{CStr, CString, c_char, c_int};
 use std::path::{Path, PathBuf};

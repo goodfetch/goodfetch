@@ -11,14 +11,12 @@
 //! and answers the same held request on the same page; the steps' pure
 //! judgement, the routes, the answers and the pending navigations are in
 //! their own modules.
-#![expect(
-    clippy::disallowed_types,
-    reason = "routes are armed and answers delivered as their call arrives, before any `.await`: each lock guards one table or map for one operation, never across another lock or an `.await`, so there is no lock order to test under loom (ADR 0060)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
+
+use crate::sync::Mutex;
 
 use data_encoding::BASE64;
 use futures_util::StreamExt as _;
@@ -221,6 +219,7 @@ impl PageContext {
         refusals: Refusals,
         run: RunPowers,
     ) -> Self {
+        let owner = run.identity().owner().state_owner();
         Self {
             cdp: CdpPage::of(&driver),
             driver,
@@ -230,14 +229,14 @@ impl PageContext {
             policy,
             blocking,
             refusals,
-            responses: Mutex::new(BTreeMap::new()),
-            storing: Mutex::new(BTreeMap::new()),
-            recorded_responses: Mutex::new(BTreeMap::new()),
-            carried: Mutex::new(BTreeMap::new()),
-            document: Mutex::new(Arc::from("")),
-            authenticated: Mutex::new(Authenticated::default()),
-            permit: Mutex::new(None),
-            proxy_permit: Mutex::new(None),
+            responses: Mutex::owned(BTreeMap::new(), owner.clone()),
+            storing: Mutex::owned(BTreeMap::new(), owner.clone()),
+            recorded_responses: Mutex::owned(BTreeMap::new(), owner.clone()),
+            carried: Mutex::owned(BTreeMap::new(), owner.clone()),
+            document: Mutex::owned(Arc::from(""), owner.clone()),
+            authenticated: Mutex::owned(Authenticated::default(), owner.clone()),
+            permit: Mutex::owned(None, owner.clone()),
+            proxy_permit: Mutex::owned(None, owner),
             lookups: None,
             log: Arc::new(RequestLog::new(&run.lists.trace)),
             run,
@@ -248,8 +247,9 @@ impl PageContext {
     /// named `url` when it attached it: the source the Filter lists judge
     /// its requests without a `Referer` by.
     pub(super) fn with_document(self, url: &str) -> Self {
+        let owner = self.run.identity().owner().state_owner();
         Self {
-            document: Mutex::new(Arc::from(url)),
+            document: Mutex::owned(Arc::from(url), owner),
             ..self
         }
     }

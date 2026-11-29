@@ -45,7 +45,7 @@ const KEY: &str = "run_state.key_reference";
 /// each reference it was asked for.
 #[derive(Default)]
 struct Counting {
-    asked: tokio::sync::Mutex<Vec<String>>,
+    asked: crate::sync::AsyncMutex<Vec<String>>,
 }
 
 impl SecretProvider for Counting {

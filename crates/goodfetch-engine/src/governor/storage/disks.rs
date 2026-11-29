@@ -2,14 +2,12 @@
 //! [`FilesystemSource`] the engine was given in its place; the folders it samples, each held by whoever
 //! writes there; and the storage sample, which reads each filesystem
 //! holding one of those folders once.
-#![expect(
-    clippy::disallowed_types,
-    reason = "a held folder leaves the sample as it drops, which cannot wait: one Mutex guards the folders' counts, with nothing else under it, so there is no lock order for loom to test (ADR 0060)"
-)]
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_protocol::settings::SettingLimit;
 use goodfetch_protocol::storage::StorageLevel;
@@ -226,6 +224,10 @@ fn os_read(_folder: &Path) -> Option<FilesystemReading> {
 pub(crate) struct Folders(Arc<Mutex<BTreeMap<PathBuf, usize>>>);
 
 impl Folders {
+    pub(crate) fn owned(owner: crate::sync::StateOwner) -> Self {
+        Self(Arc::new(Mutex::owned(BTreeMap::new(), owner)))
+    }
+
     /// Samples `folder` until the answer drops.
     pub(crate) fn hold(&self, folder: PathBuf) -> Held {
         self.hold_together([folder])
@@ -271,7 +273,9 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        let mut folders = lock(&self.folders.0);
+        let Some(mut folders) = self.folders.0.lock_on_drop() else {
+            return;
+        };
         if let Some(count) = folders.get_mut(&self.folder) {
             *count -= 1;
             if *count == 0 {
@@ -281,8 +285,6 @@ impl Drop for Held {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock()
 }

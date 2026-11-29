@@ -217,3 +217,104 @@ fn a_kill_between_an_attempts_staging_and_its_commit_leaves_the_frontier_consist
         )
     );
 }
+
+/// A kill after a crawl attempt's lease has committed (`run_state.durability: full`)
+/// recovers the leased work item on `run.resume` and records the redone attempt
+/// count in `report.redone.attempts` (issue 2347, ADR 0024).
+///
+/// Covers: story:6-236, operation:run.resume
+#[rstest]
+#[case::process(CrashKind::Process)]
+#[case::power_cut(CrashKind::PowerCut)]
+fn a_crash_after_committed_lease_records_redone_attempts_on_resume(#[case] kind: CrashKind) {
+    let env = TestEnv::new();
+    let folder = env
+        .folder()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .replace(' ', "-");
+    let vfs = CrashVfs::register(&format!("redone-{folder}"), env.seed()).unwrap();
+    let options = RunStateOptions {
+        vfs: Some(vfs.name().to_owned()),
+        ..RunStateOptions::default()
+    };
+    crawl(
+        || {
+            configure(&env, ONE_AT_A_TIME);
+            default_dependencies(&env, options.clone())
+        },
+        async |client| {
+            let mut sync_while_leased_then_hang = |params: &Value| {
+                // Issue an un-staged `key_value_store.set` while this attempt
+                // holds its lease: under `run_state.durability: "full"`, that
+                // acknowledged write syncs the WAL (including the committed
+                // lease) so it survives both Process crashes and PowerCuts.
+                Reply::Calls(
+                    vec![(
+                        "key_value_store.set",
+                        json!({
+                            "run_id": params["run_id"],
+                            "key": "before-crash",
+                            "value": "leased",
+                        }),
+                    )],
+                    Box::new(Reply::Silent),
+                )
+            };
+            let started = client
+                .call(
+                    "crawl.start",
+                    json!({
+                        "run_id": "redone-run",
+                        "seeds": seeds(1),
+                        "labels": { "page": {} },
+                        "settings": { "run_state": { "durability": "full" } },
+                    }),
+                    &mut sync_while_leased_then_hang,
+                )
+                .await;
+            assert!(started.get("result").is_some(), "{started}");
+            while client.replies.is_empty() {
+                client
+                    .call(
+                        "run.seeds",
+                        json!({ "run_id": "redone-run" }),
+                        &mut sync_while_leased_then_hang,
+                    )
+                    .await;
+            }
+            vfs.crash(kind);
+        },
+    );
+
+    let finished = crawl(
+        || {
+            configure(&env, ONE_AT_A_TIME);
+            default_dependencies(&env, options.clone())
+        },
+        async |client| {
+            let mut commit =
+                |params: &Value| Reply::Records(vec![json!({ "page": page_of(params) })]);
+            client
+                .call("run.resume", json!({ "run_id": "redone-run" }), &mut commit)
+                .await;
+            client
+                .call("run.finish", json!({ "run_id": "redone-run" }), &mut commit)
+                .await
+        },
+    );
+
+    assert_eq!(
+        finished["result"]["lifecycle"],
+        json!("finished"),
+        "{finished}"
+    );
+    let redone_attempts = finished["result"]["redone"]["attempts"]
+        .as_u64()
+        .unwrap_or(0);
+    assert!(
+        redone_attempts >= 1,
+        "resuming after a committed-lease crash must report redone.attempts >= 1: {finished}"
+    );
+}

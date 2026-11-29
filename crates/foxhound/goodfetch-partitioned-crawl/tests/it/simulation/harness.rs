@@ -1,0 +1,958 @@
+//! Shared `turmoil` Simulation harness hosting real Foxhound `Engine` Daemons
+//! with production `goodfetch-crawl` Run state, production
+//! `goodfetch-partitioned-crawl` coordinator handlers, `goodfetch-memory-site`
+//! HTTP pages, and `transport` (`goodfetch_simulation::{listen, connect}`)
+//! (ADRs 0054 and 0060).
+#![expect(
+    clippy::disallowed_methods,
+    reason = "turmoil host servers run on paused simulation clocks and seeded Entropy (ADR 0059 and 0060)"
+)]
+#![expect(
+    clippy::disallowed_types,
+    reason = "simulation harness coordinates in-process cluster membership and counters across turmoil hosts without holding locks across await"
+)]
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::Duration;
+
+use goodfetch_crawl::CrawlRuntime;
+use goodfetch_engine::daemon::{DaemonOptions, Drain, Holds, Succession};
+use goodfetch_engine::entropy::Entropy;
+use goodfetch_engine::home::{Home, RunStateLocation};
+use goodfetch_engine::ops::Ops;
+use goodfetch_engine::politeness::PolitenessOptions;
+use goodfetch_engine::run_state::RunStateOptions;
+use goodfetch_engine::secrets::Keychain;
+use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+use goodfetch_engine::{
+    AdoptPeerClient, CallError, Channel, Composition, Dependencies, Engine, GroupMembershipContext,
+    GroupMembershipHook, GroupPeer, Identity, PeerExtensionHandler, RunAdoptHook, RunIndex,
+};
+use goodfetch_memory_site::{MemorySite, Page};
+use goodfetch_partitioned_crawl::forwarding::PEER_FORWARD_LINKS;
+use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::connection::ProductVersion;
+use goodfetch_protocol::daemon::DaemonEndpoint;
+use goodfetch_protocol::group::{LeadEpoch, MemberRoute, PlacementRequest};
+use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use goodfetch_simulation::{Host, connect, listen};
+use goodfetch_sink::Sinks;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+pub(super) const RPC_PORT: u16 = 9670;
+pub(super) const PEER_PORT: u16 = 9671;
+pub(super) const TOKEN: &str = "sim-partition-token";
+pub(super) const RPC_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const UNARY_RPC_TIMEOUT: Duration = Duration::from_secs(3);
+
+pub(super) fn per_major_runs(root: &std::path::Path, member: &str) -> PathBuf {
+    let version = ProductVersion::parse("0.1.0").expect("valid version");
+    Home::new(root.join(member)).runs(&version)
+}
+
+pub(super) fn per_major_run_index(root: &std::path::Path, member: &str) -> PathBuf {
+    let version = ProductVersion::parse("0.1.0").expect("valid version");
+    Home::new(root.join(member)).run_index(&version)
+}
+
+/// Decision returned by a simulated crawl handler for one `crawl_request.handle`
+/// call delivered by a real `goodfetch-crawl` Partition.
+#[derive(Clone, Debug)]
+pub(super) struct HandlePlan {
+    /// Simulated handler latency on the turmoil clock before answering.
+    pub(super) delay: Duration,
+    /// Additional `(url, label)` links to enqueue via `crawl_request.enqueue`
+    /// during this attempt.
+    pub(super) enqueue: Vec<(String, String)>,
+    /// Record data committed into the `pages` Dataset.
+    pub(super) record: Value,
+}
+
+impl Default for HandlePlan {
+    fn default() -> Self {
+        Self {
+            delay: Duration::ZERO,
+            enqueue: Vec::new(),
+            record: json!({ "ok": true }),
+        }
+    }
+}
+
+pub(super) type HandleCallback = Arc<dyn Fn(&str, &Value) -> HandlePlan + Send + Sync>;
+pub(super) type FetchObserver = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
+
+type LocalCrawlStarter = tokio::sync::mpsc::UnboundedSender<(
+    Value,
+    tokio::sync::oneshot::Sender<Result<Value, CallError>>,
+)>;
+
+struct ClusterInner {
+    lead_member: String,
+    members: Vec<MemberRoute>,
+    forwarded_batches: u64,
+    forward_retries: u64,
+    last_forward_err: Option<String>,
+    handler: HandleCallback,
+    on_start_handle: Option<FetchObserver>,
+    on_end_handle: Option<FetchObserver>,
+    local_starters: BTreeMap<String, LocalCrawlStarter>,
+}
+
+/// Shared cluster directory and instrumentation across `turmoil` hosts.
+#[derive(Clone)]
+pub(super) struct SimCluster {
+    inner: Arc<Mutex<ClusterInner>>,
+}
+
+impl SimCluster {
+    pub(super) fn new(
+        lead_member: &str,
+        initial_members: &[&str],
+        handler: HandleCallback,
+    ) -> Self {
+        let members = initial_members
+            .iter()
+            .map(|name| MemberRoute {
+                member: (*name).to_owned(),
+                peer_address: format!("{name}:{PEER_PORT}"),
+                advertise_url: None,
+            })
+            .collect();
+        Self {
+            inner: Arc::new(Mutex::new(ClusterInner {
+                lead_member: lead_member.to_owned(),
+                members,
+                forwarded_batches: 0,
+                forward_retries: 0,
+                last_forward_err: None,
+                handler,
+                on_start_handle: None,
+                on_end_handle: None,
+                local_starters: BTreeMap::new(),
+            })),
+        }
+    }
+
+    pub(super) fn with_fetch_observers(
+        self,
+        on_start: FetchObserver,
+        on_end: FetchObserver,
+    ) -> Self {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.on_start_handle = Some(on_start);
+            guard.on_end_handle = Some(on_end);
+        }
+        self
+    }
+
+    pub(super) fn add_member(&self, member: &str) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if !guard.members.iter().any(|m| m.member == member) {
+            guard.members.push(MemberRoute {
+                member: member.to_owned(),
+                peer_address: format!("{member}:{PEER_PORT}"),
+                advertise_url: None,
+            });
+        }
+    }
+
+    pub(super) fn remove_member(&self, member: &str) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.members.retain(|m| m.member != member);
+    }
+
+    pub(super) fn members(&self) -> Vec<MemberRoute> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .members
+            .clone()
+    }
+
+    pub(super) fn lead_route(&self) -> MemberRoute {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .members
+            .iter()
+            .find(|m| m.member == guard.lead_member)
+            .cloned()
+            .unwrap_or_else(|| MemberRoute {
+                member: guard.lead_member.clone(),
+                peer_address: format!("{}:{PEER_PORT}", guard.lead_member),
+                advertise_url: None,
+            })
+    }
+
+    pub(super) fn forwarded_batches(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .forwarded_batches
+    }
+
+    pub(super) fn forward_retries(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .forward_retries
+    }
+
+    pub(super) fn last_forward_err(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last_forward_err
+            .clone()
+    }
+
+    fn note_forward_ok(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .forwarded_batches += 1;
+    }
+
+    fn note_forward_retry(&self, err: String) {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.forward_retries += 1;
+        guard.last_forward_err = Some(err);
+    }
+
+    fn handler(&self) -> HandleCallback {
+        Arc::clone(
+            &self
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .handler,
+        )
+    }
+
+    fn observers(&self) -> (Option<FetchObserver>, Option<FetchObserver>) {
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        (guard.on_start_handle.clone(), guard.on_end_handle.clone())
+    }
+
+    fn register_local_starter(&self, member: &str, tx: LocalCrawlStarter) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .local_starters
+            .insert(member.to_owned(), tx);
+    }
+
+    fn local_starter(&self, member: &str) -> Option<LocalCrawlStarter> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .local_starters
+            .get(member)
+            .cloned()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PeerFrame {
+    sender: String,
+    method: String,
+    payload: Value,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum PeerReply {
+    Ok { value: Value },
+    Err { message: String },
+}
+
+/// [`GroupPeer`] and [`AdoptPeerClient`] backed by `transport`
+/// (`goodfetch_simulation::{connect, listen}`) over `turmoil`.
+pub(super) struct SimGroupPeer {
+    member: String,
+    owner: Arc<TaskOwner>,
+    cluster: SimCluster,
+    extensions: OnceLock<Arc<BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>>>,
+}
+
+impl SimGroupPeer {
+    pub(super) fn new(member: &str, owner: TaskOwner, cluster: SimCluster) -> Self {
+        Self {
+            member: member.to_owned(),
+            owner: Arc::new(owner),
+            cluster,
+            extensions: OnceLock::new(),
+        }
+    }
+
+    pub(super) fn set_extensions(
+        &self,
+        extensions: Arc<BTreeMap<&'static str, Arc<dyn PeerExtensionHandler>>>,
+    ) {
+        let _ = self.extensions.set(extensions);
+    }
+
+    async fn dispatch_local_extension(
+        &self,
+        sender: String,
+        method: &str,
+        payload: Value,
+    ) -> Result<Value, CallError> {
+        let Some(handler) = self.extensions.get().and_then(|map| map.get(method)) else {
+            return Err(CallError::protocol(
+                ProtocolFailure::MethodNotFound,
+                format!("unknown peer extension `{method}` on `{}`", self.member),
+            ));
+        };
+        handler.handle(sender, LeadEpoch::new(1), payload).await
+    }
+}
+
+impl GroupPeer for SimGroupPeer {
+    fn member_name(&self) -> &str {
+        &self.member
+    }
+
+    fn is_lead(&self) -> Pin<Box<dyn Future<Output = Result<bool, CallError>> + Send>> {
+        let is = self.cluster.lead_route().member == self.member;
+        Box::pin(async move { Ok(is) })
+    }
+
+    fn eligible_members(
+        &self,
+        _request: PlacementRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<MemberRoute>, CallError>> + Send>> {
+        let members = self.cluster.members();
+        Box::pin(async move { Ok(members) })
+    }
+
+    fn member_route(
+        &self,
+        member: String,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<MemberRoute>, CallError>> + Send>> {
+        let found = self
+            .cluster
+            .members()
+            .into_iter()
+            .find(|m| m.member == member);
+        Box::pin(async move { Ok(found) })
+    }
+
+    fn call_member_extension(
+        &self,
+        member: String,
+        peer_address: String,
+        extension_method: String,
+        payload: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
+        if member == self.member {
+            let local_ext = self.extensions.get().cloned();
+            let sender = self.member.clone();
+            let is_forward = extension_method == PEER_FORWARD_LINKS;
+            let cluster = self.cluster.clone();
+            return Box::pin(async move {
+                let Some(handler) =
+                    local_ext.and_then(|m| m.get(extension_method.as_str()).cloned())
+                else {
+                    return Err(CallError::protocol(
+                        ProtocolFailure::MethodNotFound,
+                        format!("unknown local peer extension `{extension_method}`"),
+                    ));
+                };
+                let res = handler.handle(sender, LeadEpoch::new(1), payload).await;
+                if is_forward && res.is_ok() {
+                    cluster.note_forward_ok();
+                }
+                res
+            });
+        }
+        let owner = self.owner.child();
+        let sender = self.member.clone();
+        let cluster = self.cluster.clone();
+        let is_forward = extension_method == PEER_FORWARD_LINKS;
+        Box::pin(async move {
+            let res =
+                send_peer_extension(&owner, &peer_address, sender, extension_method, payload).await;
+            if is_forward {
+                match &res {
+                    Ok(_) => cluster.note_forward_ok(),
+                    Err(e) => cluster.note_forward_retry(e.to_string()),
+                }
+            }
+            res
+        })
+    }
+
+    fn call_lead_extension(
+        &self,
+        extension_method: String,
+        payload: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
+        let lead = self.cluster.lead_route();
+        GroupPeer::call_member_extension(
+            self,
+            lead.member,
+            lead.peer_address,
+            extension_method,
+            payload,
+        )
+    }
+
+    fn call_member_rpc(
+        &self,
+        member: String,
+        _peer_address: String,
+        method: String,
+        params: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
+        let owner = Arc::clone(&self.owner);
+        let cluster = self.cluster.clone();
+        Box::pin(async move {
+            if method == "crawl.start" {
+                if let Some(starter) = cluster.local_starter(&member) {
+                    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+                    if starter.send((params.clone(), reply_tx)).is_ok() {
+                        return reply_rx.await.unwrap_or_else(|_| {
+                            Err(internal_err(format!(
+                                "local crawl starter dropped on `{member}`"
+                            )))
+                        });
+                    }
+                }
+                start_member_crawl_rpc(&owner, &member, params, cluster).await
+            } else {
+                unary_member_rpc(&owner, &member, &method, params).await
+            }
+        })
+    }
+}
+
+impl AdoptPeerClient for SimGroupPeer {
+    fn member_name(&self) -> &str {
+        &self.member
+    }
+
+    fn call_lead_extension(
+        &self,
+        extension_method: String,
+        payload: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
+        GroupPeer::call_lead_extension(self, extension_method, payload)
+    }
+
+    fn call_member_extension(
+        &self,
+        member: String,
+        peer_address: String,
+        extension_method: String,
+        payload: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Value, CallError>> + Send>> {
+        GroupPeer::call_member_extension(self, member, peer_address, extension_method, payload)
+    }
+}
+
+async fn send_peer_extension(
+    owner: &TaskOwner,
+    peer_address: &str,
+    sender: String,
+    method: String,
+    payload: Value,
+) -> Result<Value, CallError> {
+    let timeout = if method == PEER_FORWARD_LINKS {
+        Duration::from_millis(350)
+    } else {
+        RPC_TIMEOUT
+    };
+    let fut = async {
+        let conn = connect(owner, peer_address)
+            .await
+            .map_err(|e| internal_err(format!("peer connect `{peer_address}`: {e}")))?;
+        let (read, mut write) = conn.split();
+        let mut line = serde_json::to_vec(&PeerFrame {
+            sender,
+            method,
+            payload,
+        })
+        .map_err(|e| internal_err(format!("encode peer frame: {e}")))?;
+        line.push(b'\n');
+        write
+            .write_all(&line)
+            .await
+            .map_err(|e| internal_err(format!("write peer frame: {e}")))?;
+        write
+            .flush()
+            .await
+            .map_err(|e| internal_err(format!("flush peer frame: {e}")))?;
+        let mut lines = BufReader::new(read).lines();
+        let reply_line = lines
+            .next_line()
+            .await
+            .map_err(|e| internal_err(format!("read peer reply: {e}")))?
+            .ok_or_else(|| internal_err("peer closed before reply".to_owned()))?;
+        let reply: PeerReply = serde_json::from_str(&reply_line)
+            .map_err(|e| internal_err(format!("decode peer reply: {e}")))?;
+        match reply {
+            PeerReply::Ok { value } => Ok(value),
+            PeerReply::Err { message } => Err(internal_err(message)),
+        }
+    };
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| internal_err(format!("peer extension to `{peer_address}` timed out")))?
+}
+
+async fn send_json_line(
+    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+    value: &Value,
+) -> Result<(), CallError> {
+    let mut line =
+        serde_json::to_string(value).map_err(|e| internal_err(format!("encode json: {e}")))?;
+    line.push('\n');
+    writer
+        .write_all(line.as_bytes())
+        .await
+        .map_err(|e| internal_err(format!("write json: {e}")))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| internal_err(format!("flush json: {e}")))
+}
+
+async fn open_rpc_connection(
+    owner: &TaskOwner,
+    member: &str,
+) -> Result<
+    (
+        tokio::io::Lines<BufReader<goodfetch_engine::transport::ConnectionReader>>,
+        goodfetch_engine::transport::ConnectionWriter,
+    ),
+    CallError,
+> {
+    let conn = connect(owner, (member, RPC_PORT))
+        .await
+        .map_err(|e| internal_err(format!("rpc connect `{member}`: {e}")))?;
+    let (read, mut write) = conn.split();
+    let mut lines = BufReader::new(read).lines();
+    send_json_line(
+        &mut write,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "hello",
+            "params": {
+                "protocol_version": "0.1",
+                "surface": "rust",
+                "needs": "foxhound",
+                "product_version": "0.1.0",
+                "token": TOKEN,
+            }
+        }),
+    )
+    .await?;
+    let hello = lines
+        .next_line()
+        .await
+        .map_err(|e| internal_err(format!("hello read `{member}`: {e}")))?
+        .ok_or_else(|| internal_err(format!("`{member}` closed during hello")))?;
+    let hello_val: Value = serde_json::from_str(&hello)
+        .map_err(|e| internal_err(format!("hello decode `{member}`: {e}")))?;
+    if hello_val.get("error").is_some() {
+        return Err(internal_err(format!(
+            "hello failed on `{member}`: {hello_val}"
+        )));
+    }
+    Ok((lines, write))
+}
+
+/// Sends a unary JSON-RPC call to `member` over `transport` (`turmoil`).
+pub(super) async fn unary_member_rpc(
+    owner: &TaskOwner,
+    member: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, CallError> {
+    let fut = async {
+        let (mut lines, mut write) = open_rpc_connection(owner, member).await?;
+        send_json_line(
+            &mut write,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": method,
+                "params": params,
+            }),
+        )
+        .await?;
+        loop {
+            let Some(raw) = lines
+                .next_line()
+                .await
+                .map_err(|e| internal_err(format!("rpc read `{method}` on `{member}`: {e}")))?
+            else {
+                return Err(internal_err(format!(
+                    "`{member}` closed before answering `{method}`"
+                )));
+            };
+            let msg: Value = serde_json::from_str(&raw)
+                .map_err(|e| internal_err(format!("rpc decode `{method}`: {e}")))?;
+            if msg.get("id") == Some(&json!(2)) {
+                if let Some(error) = msg.get("error") {
+                    return Err(internal_err(format!(
+                        "`{method}` on `{member}` error: {error}"
+                    )));
+                }
+                return Ok(msg["result"].clone());
+            }
+        }
+    };
+    tokio::time::timeout(UNARY_RPC_TIMEOUT, fut)
+        .await
+        .map_err(|_| internal_err(format!("rpc `{method}` on `{member}` timed out")))?
+}
+
+/// Calls `crawl.start` on `member` over `transport` and keeps the Connection
+/// alive in a background task on `owner` to serve every `crawl_request.handle`
+/// callback through the real `goodfetch-crawl` delivery loop.
+async fn start_member_crawl_rpc(
+    owner: &TaskOwner,
+    member: &str,
+    params: Value,
+    cluster: SimCluster,
+) -> Result<Value, CallError> {
+    let (mut lines, mut write) = open_rpc_connection(owner, member).await?;
+    send_json_line(
+        &mut write,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "crawl.start",
+            "params": params,
+        }),
+    )
+    .await?;
+    let started_result = loop {
+        let Some(raw) = lines
+            .next_line()
+            .await
+            .map_err(|e| internal_err(format!("crawl.start read on `{member}`: {e}")))?
+        else {
+            return Err(internal_err(format!(
+                "`{member}` closed before answering `crawl.start`"
+            )));
+        };
+        let msg: Value = serde_json::from_str(&raw)
+            .map_err(|e| internal_err(format!("crawl.start decode: {e}")))?;
+        if msg.get("id") == Some(&json!(2)) {
+            if let Some(error) = msg.get("error") {
+                return Err(internal_err(format!(
+                    "`crawl.start` on `{member}` error: {error}"
+                )));
+            }
+            break msg["result"].clone();
+        }
+    };
+
+    let member_owned = member.to_owned();
+    let handler = cluster.handler();
+    let (on_start, on_end) = cluster.observers();
+    owner.spawn(async move {
+        let mut next_call_id = 10_u64;
+        let mut pending_handles: std::collections::VecDeque<Value> =
+            std::collections::VecDeque::new();
+        loop {
+            let msg = if let Some(queued) = pending_handles.pop_front() {
+                queued
+            } else {
+                let Ok(Some(raw)) = lines.next_line().await else {
+                    break;
+                };
+                let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+                    continue;
+                };
+                parsed
+            };
+            if msg.get("method").and_then(Value::as_str) != Some("crawl_request.handle") {
+                continue;
+            }
+            let req_id = msg["id"].clone();
+            let req_params = msg["params"].clone();
+            let url = req_params["crawl_request"]["url"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let host = goodfetch_frontier::host_of(&url).to_owned();
+            let run_id = req_params["run_id"].as_str().unwrap_or_default().to_owned();
+            let crawl_request_id = req_params["crawl_request"]["id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let lease_epoch = req_params["lease_epoch"].as_u64().unwrap_or(1);
+            if let Some(ref cb) = on_start {
+                cb(&member_owned, &host, &url);
+            }
+            let plan = handler(&member_owned, &req_params);
+            if !plan.delay.is_zero() {
+                tokio::time::sleep(plan.delay).await;
+            }
+            for (enq_url, enq_label) in plan.enqueue {
+                let cid = next_call_id;
+                next_call_id += 1;
+                let _ = send_json_line(
+                    &mut write,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": cid,
+                        "method": "crawl_request.enqueue",
+                        "params": {
+                            "run_id": run_id,
+                            "crawl_request_id": crawl_request_id,
+                            "lease_epoch": lease_epoch,
+                            "url": enq_url,
+                            "label": enq_label,
+                        }
+                    }),
+                )
+                .await;
+                // Drain until the enqueue reply arrives, preserving any
+                // interleaved `crawl_request.handle` requests so none are lost.
+                while let Ok(Some(reply_raw)) = lines.next_line().await {
+                    let Ok(reply_val) = serde_json::from_str::<Value>(&reply_raw) else {
+                        continue;
+                    };
+                    if reply_val.get("id") == Some(&json!(cid)) {
+                        break;
+                    }
+                    if reply_val.get("method").and_then(Value::as_str)
+                        == Some("crawl_request.handle")
+                    {
+                        pending_handles.push_back(reply_val);
+                    }
+                }
+            }
+            if let Some(ref cb) = on_end {
+                cb(&member_owned, &host, &url);
+            }
+            let _ = send_json_line(
+                &mut write,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "records": [{
+                            "dataset": "pages",
+                            "data": plan.record,
+                        }]
+                    }
+                }),
+            )
+            .await;
+        }
+    });
+
+    Ok(started_result)
+}
+
+struct AlwaysPick;
+
+impl Succession for AlwaysPick {
+    fn is_pick(&self) -> bool {
+        true
+    }
+
+    fn begin_handover(&self) -> Box<dyn Send> {
+        Box::new(())
+    }
+}
+
+fn sim_page(_url: &goodfetch_memory_site::Url) -> Page {
+    Page::html(
+        "<!doctype html><html><head><title>Sim</title></head><body><h1>Sim</h1></body></html>",
+    )
+}
+
+/// Handles exported from a running simulated Foxhound member Daemon host.
+pub(super) struct RunningMember {
+    pub(super) peer: Arc<SimGroupPeer>,
+    pub(super) hooks: Arc<[Arc<dyn GroupMembershipHook>]>,
+    pub(super) adopt_hooks: Arc<[Arc<dyn RunAdoptHook>]>,
+    pub(super) home: Home,
+    pub(super) run_index: RunIndex,
+    pub(super) product_version: ProductVersion,
+}
+
+impl RunningMember {
+    pub(super) fn membership_context(&self, host: &Host) -> GroupMembershipContext {
+        GroupMembershipContext {
+            peer: Arc::clone(&self.peer) as Arc<dyn GroupPeer>,
+            home: self.home.clone(),
+            product_version: self.product_version.clone(),
+            clock: *host.clock(),
+            run_index: self.run_index.clone(),
+            task_starter: goodfetch_engine::tasks::TaskStarter::clone(host.owner()),
+        }
+    }
+}
+
+/// Boots a real Foxhound `Engine::run_daemon` + `goodfetch-crawl` +
+/// `goodfetch-partitioned-crawl` + `transport` peer-extension listener on a
+/// `turmoil` host.
+pub(super) async fn start_member_host(
+    member: &str,
+    seed: u64,
+    home_dir: PathBuf,
+    host: &Host,
+    cluster: SimCluster,
+) -> Result<RunningMember, Box<dyn std::error::Error>> {
+    let product_version = ProductVersion::parse("0.1.0")?;
+    let home = Home::new(home_dir);
+    let per_major = home.per_major(&product_version);
+    std::fs::create_dir_all(&per_major)?;
+
+    let peer = Arc::new(SimGroupPeer::new(
+        member,
+        host.owner().child(),
+        cluster.clone(),
+    ));
+    let (local_tx, mut local_rx) = tokio::sync::mpsc::unbounded_channel::<(
+        Value,
+        tokio::sync::oneshot::Sender<Result<Value, CallError>>,
+    )>();
+    cluster.register_local_starter(member, local_tx);
+    let local_member = member.to_owned();
+    let local_owner = Arc::new(host.owner().child());
+    let local_cluster = cluster;
+    host.owner().spawn(async move {
+        while let Some((params, reply_tx)) = local_rx.recv().await {
+            let res =
+                start_member_crawl_rpc(&local_owner, &local_member, params, local_cluster.clone())
+                    .await;
+            let _ = reply_tx.send(res);
+        }
+    });
+    let runtime = CrawlRuntime::new(MemorySite::new(sim_page).tiers(), Sinks::new());
+    let composition = Composition::default()
+        .with(goodfetch_engine::contribution())
+        .with(goodfetch_frontier::contribution())
+        .with(goodfetch_session_pool::contribution())
+        .with(goodfetch_dataset::contribution(goodfetch_crawl::url_of))
+        .with(goodfetch_crawl::contribution_with(&runtime))
+        .with(goodfetch_partitioned_crawl::contribution(runtime));
+
+    let extensions = Arc::new(composition.peer_extensions());
+    let hooks = composition.group_membership_hooks();
+    let adopt_hooks = composition.run_adopt_hooks();
+    peer.set_extensions(Arc::clone(&extensions));
+
+    // Peer-extension listener carried over `transport` (`goodfetch_simulation::listen`).
+    let peer_net = listen(host.owner(), PEER_PORT).await?;
+    let (mut peer_listener, _) = peer_net
+        .listen_at(SocketAddr::from((Ipv4Addr::UNSPECIFIED, PEER_PORT)))
+        .await?;
+    let peer_for_server = Arc::clone(&peer);
+    let peer_tasks = host.owner().child();
+    host.owner().spawn(async move {
+        while let Ok(conn) = peer_listener.accept().await {
+            let p = Arc::clone(&peer_for_server);
+            peer_tasks.spawn(async move {
+                let (read, mut write) = conn.split();
+                let mut lines = BufReader::new(read).lines();
+                let Ok(Some(line)) = lines.next_line().await else {
+                    return;
+                };
+                let Ok(frame) = serde_json::from_str::<PeerFrame>(&line) else {
+                    return;
+                };
+                let reply = match p
+                    .dispatch_local_extension(frame.sender, &frame.method, frame.payload)
+                    .await
+                {
+                    Ok(value) => PeerReply::Ok { value },
+                    Err(error) => PeerReply::Err {
+                        message: error.to_string(),
+                    },
+                };
+                if let Ok(mut out) = serde_json::to_vec(&reply) {
+                    out.push(b'\n');
+                    let _ = write.write_all(&out).await;
+                    let _ = write.flush().await;
+                }
+            });
+        }
+    });
+
+    // Real Foxhound `Engine::run_daemon` listening on `transport` (`RPC_PORT`).
+    let rpc_net = listen(host.owner(), RPC_PORT).await?;
+    let (rpc_listener, _) = rpc_net
+        .listen_at(SocketAddr::from((Ipv4Addr::UNSPECIFIED, RPC_PORT)))
+        .await?;
+
+    let identity = Identity {
+        product: Product::Foxhound,
+        product_version: product_version.clone(),
+        channel: Channel::CratesIo,
+    };
+    let engine = Engine::new(identity, &composition)?
+        .with_group_peer(Arc::clone(&peer) as Arc<dyn GroupPeer>);
+
+    let dependencies = Dependencies {
+        home: home.clone(),
+        clock: *host.clock(),
+        entropy: Entropy::seeded(seed),
+        blocking: BlockingPolicy::Inline,
+        run_state_location: RunStateLocation::PerMajor,
+        run_state: RunStateOptions::default(),
+        politeness: PolitenessOptions::default(),
+        environment: BTreeMap::new(),
+        keychain: Keychain::absent(),
+    };
+    let options = DaemonOptions {
+        token: TOKEN.to_owned(),
+        endpoint: DaemonEndpoint::Unix(format!("{member}.sock").into()),
+        pid: 4242,
+        idle_timeout: Duration::from_secs(60),
+        keep_alive: true,
+        holds: Holds::new(),
+        succession: Arc::new(AlwaysPick),
+        drain: Drain {
+            asked: None,
+            grace: Duration::from_secs(5),
+        },
+        install: None,
+        ops: Ops::default(),
+        websocket: None,
+        accounts: None,
+        live_view: None,
+        http_listener: None,
+    };
+
+    host.owner().spawn(async move {
+        let _ended = engine.run_daemon(rpc_listener, dependencies, options).await;
+    });
+
+    let run_index = RunIndex::of(
+        per_major.join("run-index.sqlite"),
+        &product_version,
+        None,
+        Arc::new(host.owner().child()),
+    );
+
+    Ok(RunningMember {
+        peer,
+        hooks,
+        adopt_hooks,
+        home,
+        run_index,
+        product_version,
+    })
+}
+
+fn internal_err(message: String) -> CallError {
+    CallError::protocol(ProtocolFailure::InternalError, message)
+}

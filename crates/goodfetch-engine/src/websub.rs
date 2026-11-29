@@ -103,7 +103,9 @@ impl SubscriptionGuard {
 
 impl Drop for SubscriptionGuard {
     fn drop(&mut self) {
-        self.registry.unregister(&self.id);
+        if let Some(mut entries) = self.registry.entries.lock_on_drop() {
+            entries.remove(&self.id);
+        }
     }
 }
 
@@ -135,10 +137,7 @@ impl WebSubRegistry {
             events,
             verified_once: Some(tx),
         };
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id.clone(), entry);
+        self.entries.lock().insert(id.clone(), entry);
         (
             SubscriptionGuard {
                 registry: Arc::clone(self),
@@ -150,20 +149,13 @@ impl WebSubRegistry {
 
     /// Removes the subscription `id` from the registry.
     pub fn unregister(&self, id: &str) {
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(id);
+        self.entries.lock().remove(id);
     }
 
     /// Whether subscription `id` has completed hub verification.
     #[must_use]
     pub fn is_verified(&self, id: &str) -> bool {
-        self.entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(id)
-            .is_some_and(|e| e.verified)
+        self.entries.lock().get(id).is_some_and(|e| e.verified)
     }
 
     /// Handles an incoming HTTP request to `/v1/websub/<id>`.
@@ -219,10 +211,7 @@ impl WebSubRegistry {
             .get("hub.lease_seconds")
             .and_then(|v| v.parse::<u64>().ok());
 
-        let mut entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut entries = self.entries.lock();
         let Some(entry) = entries.get_mut(id) else {
             return WebSubHttpResponse {
                 status: StatusCode::NOT_FOUND,
@@ -265,10 +254,7 @@ impl WebSubRegistry {
             };
         };
 
-        let entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entries = self.entries.lock();
         let Some(entry) = entries.get(id) else {
             return WebSubHttpResponse {
                 status: StatusCode::NOT_FOUND,

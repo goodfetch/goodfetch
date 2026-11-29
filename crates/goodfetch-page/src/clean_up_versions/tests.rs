@@ -2,6 +2,10 @@
     clippy::disallowed_methods,
     reason = "the tests read and write a temporary folder outside any engine, on the test Clock (ADR 0059)"
 )]
+#![expect(
+    clippy::disallowed_types,
+    reason = "the unit tests bind a loopback TcpListener and count loads with an atomic"
+)]
 
 use std::collections::BTreeMap;
 use std::net::TcpListener;

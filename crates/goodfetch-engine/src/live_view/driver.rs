@@ -4,14 +4,11 @@
 //! before, so a slow viewer holds up neither the capture nor another
 //! viewer, and no frame waits behind another.
 
-#![expect(
-    clippy::disallowed_types,
-    reason = "which Sessions are watched is read or changed in one step, never across an `.await`, and whoever offers Sessions never calls back in, so there is no lock order to test under loom (ADR 0060)"
-)]
-
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_protocol::live_view::{
     LiveViewEnd, LiveViewEngineMessage, LiveViewScreen, LiveViewTab, LiveViewTier,
@@ -148,12 +145,26 @@ impl LiveView {
         owner: &TaskOwner,
         clock: Clock,
     ) -> Self {
+        let live_owner = owner.child_for(OwnerKind::LiveView);
+        let watches = Mutex::owned(Watches::default(), live_owner.state_owner());
         Self(Arc::new(Inner {
             sessions,
-            owner: owner.child_for(OwnerKind::LiveView),
+            owner: live_owner,
             clock,
-            watches: Mutex::new(Watches::default()),
+            watches,
         }))
+    }
+
+    /// Whether this Live view currently knows an open Session with ID `session`
+    /// (already watched or offered by a [`WatchedSessions`] provider).
+    pub(crate) fn has_session(&self, session: &SessionId) -> bool {
+        if self.0.watches().open.contains_key(session) {
+            return true;
+        }
+        self.0
+            .sessions
+            .iter()
+            .any(|sessions| sessions.watch(session).is_some())
     }
 
     /// Admits a viewer of `session` on `screen`, the first one starting its
@@ -243,7 +254,7 @@ impl LiveView {
 
 impl Inner {
     fn watches(&self) -> MutexGuard<'_, Watches> {
-        self.watches.lock().unwrap_or_else(PoisonError::into_inner)
+        self.watches.lock()
     }
 }
 
@@ -273,7 +284,9 @@ impl Kept {
 
 impl Drop for Kept {
     fn drop(&mut self) {
-        let mut watches = self.inner.watches();
+        let Some(mut watches) = self.inner.watches.lock_on_drop() else {
+            return;
+        };
         if watches
             .open
             .get(&self.session)

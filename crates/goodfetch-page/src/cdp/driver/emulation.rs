@@ -10,13 +10,10 @@
 //! `force_all = true` (after a Lent page's attach ends), every emulation
 //! command is emitted explicitly to restore the Session's settings over
 //! anything the attached library mutated.
-#![expect(
-    clippy::disallowed_types,
-    reason = "per-context emulation is written once when a context opens and read when a popup opens, each lock held for one map operation and never across `.await` (ADR 0060)"
-)]
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_cdp::generated::{browser, emulation, network};
 use goodfetch_protocol::page::emulation::BrowserPermission;
@@ -31,7 +28,7 @@ pub(super) struct ContextEmulations {
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+    mutex.lock()
 }
 
 impl ContextEmulations {

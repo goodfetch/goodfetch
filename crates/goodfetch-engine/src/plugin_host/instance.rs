@@ -101,6 +101,7 @@ use crate::framing::{self, Frame, Framer, Incoming, MAX_MESSAGE_BYTES, decode};
 use crate::governor::{GovernedPlugin, Governor};
 use crate::lease::LeaseCheck;
 use crate::plugin_gate::{CALL_BACKS, OpenStreams, PluginFetch, admit_call_back};
+use crate::sync::{Mutex, StateOwner};
 use crate::tasks::{TaskOwner, TaskStarter};
 use crate::transition::Refusal;
 use crate::wire::{self, Received};
@@ -478,11 +479,12 @@ pub struct PluginInstance {
     calls: mpsc::Sender<Call>,
     cancels: mpsc::Sender<Cancel>,
     owner: TaskStarter,
+    state_owner: StateOwner,
     next: Arc<AtomicI64>,
     clock: Clock,
     spend: Option<DeclaredSpend>,
     stopping: CancellationToken,
-    stop_reason: Arc<std::sync::Mutex<Option<CallError>>>,
+    stop_reason: Arc<Mutex<Option<CallError>>>,
     ended: watch::Receiver<Option<CallError>>,
 }
 
@@ -497,7 +499,7 @@ struct Call {
     page_callback: Option<Arc<dyn PageCallBack>>,
     fetch_target: Option<url::Origin>,
     sent: Arc<AtomicBool>,
-    reported: Arc<std::sync::Mutex<ReportedSpend>>,
+    reported: Arc<Mutex<ReportedSpend>>,
     answer: oneshot::Sender<Result<Received, CallFailure>>,
 }
 
@@ -540,7 +542,7 @@ impl Drop for CancelGuard {
 struct SpendDropGuard {
     spend: Option<CallSpend>,
     sent: Arc<AtomicBool>,
-    reported: Arc<std::sync::Mutex<ReportedSpend>>,
+    reported: Arc<Mutex<ReportedSpend>>,
     owner: TaskStarter,
 }
 
@@ -556,7 +558,7 @@ impl Drop for SpendDropGuard {
             let was_sent = self.sent.load(Ordering::Acquire);
             let reported = self
                 .reported
-                .lock()
+                .lock_on_drop()
                 .map(|slot| slot.clone())
                 .unwrap_or_default();
             self.owner.spawn(async move {
@@ -692,7 +694,8 @@ impl PluginInstance {
             .min(4096);
         let (cancels, cancelled_calls) = mpsc::channel(cancel_capacity);
         let (ending, ended) = watch::channel(None);
-        let stop_reason = Arc::new(std::sync::Mutex::new(None));
+        let state_owner = owner.state_owner();
+        let stop_reason = Arc::new(Mutex::owned(None, state_owner.clone()));
         let declared_spend =
             DeclaredSpend::new(config.manifest.name.clone(), &config.manifest.spend, spend);
         let own = owner.child();
@@ -738,6 +741,7 @@ impl PluginInstance {
             calls,
             cancels,
             owner: TaskStarter::clone(owner),
+            state_owner,
             next: Arc::new(AtomicI64::new(HELLO_ID + 1)),
             clock,
             spend: declared_spend,
@@ -813,7 +817,10 @@ impl PluginInstance {
         };
         let sent = Arc::new(AtomicBool::new(false));
         let enqueued = Arc::new(AtomicBool::new(false));
-        let reported = Arc::new(std::sync::Mutex::new(ReportedSpend::default()));
+        let reported = Arc::new(Mutex::owned(
+            ReportedSpend::default(),
+            self.state_owner.clone(),
+        ));
         let mut spend_guard = SpendDropGuard {
             spend: call_spend,
             sent: Arc::clone(&sent),
@@ -861,19 +868,7 @@ impl PluginInstance {
             Ok(result) => result,
             Err(deadline_error) => {
                 if enqueued.load(Ordering::Acquire) {
-                    let (ack_tx, ack_rx) = oneshot::channel();
-                    if self
-                        .cancels
-                        .send(Cancel {
-                            id,
-                            deadline: true,
-                            ack: Some(ack_tx),
-                        })
-                        .await
-                        .is_ok()
-                    {
-                        let _ = ack_rx.await;
-                    }
+                    self.cancel_at_deadline(id).await;
                 }
                 Err(CallFailure::DeadlineExceeded(deadline_error))
             }
@@ -884,7 +879,7 @@ impl PluginInstance {
                 outcome,
                 Ok(_) | Err(CallFailure::Answered(_) | CallFailure::Malformed(_))
             );
-            let reported = reported.lock().map(|slot| slot.clone()).unwrap_or_default();
+            let reported = reported.lock().clone();
             let settled = spend.finish(was_sent, answered, reported).await;
             if outcome.is_ok()
                 && let Err(refusal) = settled
@@ -949,10 +944,11 @@ impl PluginInstance {
     ///
     /// Dropping the future still stops the instance with `reason`.
     pub async fn stop_with(&self, reason: CallError) {
-        if let Ok(mut slot) = self.stop_reason.lock()
-            && slot.is_none()
         {
-            *slot = Some(reason);
+            let mut slot = self.stop_reason.lock();
+            if slot.is_none() {
+                *slot = Some(reason);
+            }
         }
         self.stop().await;
     }
@@ -966,6 +962,22 @@ impl PluginInstance {
     /// The failure of a call the instance can no longer carry out.
     fn end(&self) -> CallFailure {
         CallFailure::Unavailable(self.ended().unwrap_or_else(cancelled))
+    }
+
+    async fn cancel_at_deadline(&self, id: RequestId) {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        if self
+            .cancels
+            .send(Cancel {
+                id,
+                deadline: true,
+                ack: Some(ack_tx),
+            })
+            .await
+            .is_ok()
+        {
+            let _ = ack_rx.await;
+        }
     }
 }
 
@@ -1062,7 +1074,7 @@ struct Running {
     /// called.
     stopping: CancellationToken,
     /// Explicit refusal reason set by [`PluginInstance::stop_with`], if any.
-    stop_reason: Arc<std::sync::Mutex<Option<CallError>>>,
+    stop_reason: Arc<Mutex<Option<CallError>>>,
     config: Config,
     scope: Scope,
     clock: Clock,
@@ -1274,11 +1286,7 @@ impl Running {
     }
 
     fn take_stop_reason(&self) -> CallError {
-        self.stop_reason
-            .lock()
-            .ok()
-            .and_then(|mut slot| slot.take())
-            .unwrap_or_else(cancelled)
+        self.stop_reason.lock().take().unwrap_or_else(cancelled)
     }
 
     fn exit_from_ended(
@@ -2438,9 +2446,7 @@ impl Running {
                 ),
             ));
         }
-        if let Ok(mut reported) = active.reported.lock() {
-            reported.add(params.unit, params.quantity);
-        }
+        active.reported.lock().add(params.unit, params.quantity);
         Ok(())
     }
 

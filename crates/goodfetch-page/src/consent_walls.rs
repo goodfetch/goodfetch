@@ -6,13 +6,11 @@
 //! 0146), so they sit apart from the runner, which acts on the page through
 //! the guard and its owner. A domain's approval and the waits are tested
 //! without a browser.
-#![expect(
-    clippy::disallowed_types,
-    reason = "a page's walls' one lock guards one read or write, never held across another lock or an `.await`, so there is no lock order to test under loom (ADR 0060)"
-)]
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
+
+use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::needs_you::consent::ConsentDomains;
@@ -146,8 +144,8 @@ impl Walls {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Page> {
-        self.0.page.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, Page> {
+        self.0.page.lock()
     }
 }
 

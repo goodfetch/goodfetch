@@ -447,7 +447,12 @@ pub(crate) fn as_sent(method: &str, mut params: Value) -> Value {
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|seed| seed["url"].as_str().or_else(|| seed["sitemap"].as_str()))
+            .filter_map(|seed| {
+                seed["url"]
+                    .as_str()
+                    .or_else(|| seed["sitemap"].as_str())
+                    .or_else(|| seed["syndication"].as_str())
+            })
             .filter_map(|url| url.split("://").nth(1)?.split(['/', ':', '?', '#']).next())
             .map(str::to_owned)
             .collect();

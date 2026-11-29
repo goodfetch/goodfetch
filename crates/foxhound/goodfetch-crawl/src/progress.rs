@@ -332,7 +332,7 @@ pub(crate) struct InFlight {
 
 /// The crawl's requests in flight, shared by its delivery and its
 /// attempts; an async lock, never held across another await.
-pub(crate) type SharedInFlight = Arc<tokio::sync::Mutex<InFlight>>;
+pub(crate) type SharedInFlight = Arc<crate::sync::AsyncMutex<InFlight>>;
 
 impl InFlight {
     /// `request` began.

@@ -3,7 +3,7 @@
 //! and `backfill`) against past Runs and Sinks configured later.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
@@ -49,7 +49,7 @@ pub(super) fn deliver_pass(
     sink_name: &str,
     run_file: &Connection,
 ) -> rusqlite::Result<PassOutput> {
-    let mut guard = driver.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut guard = driver.lock();
     let status = guard.deliver(run_file)?;
     let side_effects = guard.drain_side_effects();
     let rejected = side_effects.dead_letters;
@@ -166,12 +166,7 @@ async fn deliver_backlog(
         if finished && matches!(status, Status::Complete | Status::CompleteWithRejections) {
             let driver_for_finish = Arc::clone(&driver);
             let finish_status = engine_owner
-                .blocking(move || {
-                    driver_for_finish
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .finish()
-                })
+                .blocking(move || driver_for_finish.lock().finish())
                 .await;
             if let Some(updated) = apply_finish_status(&sink.name, finish_status, &mut state_row) {
                 status = updated;
@@ -399,12 +394,7 @@ pub(super) async fn deliver_op(
         let finish_status = context
             .engine()
             .owner()
-            .blocking(move || {
-                driver_for_finish
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .finish()
-            })
+            .blocking(move || driver_for_finish.lock().finish())
             .await;
         let _ = apply_finish_status(&sink_name, finish_status, &mut output.state_row);
     }
@@ -477,7 +467,7 @@ fn run_action(
     driver: &Mutex<Driver<BuiltInSink>>,
     action: SinkDeliverAction,
 ) -> rusqlite::Result<ActionOutput> {
-    let mut guard = driver.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut guard = driver.lock();
     let (delivered, removed_dead_letters, mut recorded_dead_letters, status) = match action {
         SinkDeliverAction::Redeliver { delivery_id } => {
             let outcome = guard.redeliver(run_file, &delivery_id)?;

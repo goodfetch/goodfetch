@@ -1,0 +1,7 @@
+# A committed Fault plan for the engine Simulation scenario (ADR 0060):
+# daemon is partitioned from client and healed, then crashes and restarts,
+# verifying durable run-state recovery and single-writer fencing.
+generator = "proptest-state-machine, scenario engine"
+version = 1
+seed = 1
+command = "just simulate engine --plan crates/goodfetch-engine/tests/it/simulation/fixtures/fault_plans/engine/crash_and_lost_connection.json"

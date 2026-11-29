@@ -744,14 +744,24 @@ pub struct Metric {
     pub arrived_in: ProtocolVersion,
 }
 
+/// Where a [`MetricLabel`]'s bounded set of values comes from.
+#[derive(Clone, Copy)]
+pub enum LabelValues {
+    /// A fixed list derived from a wire enum or constant list.
+    Static(fn() -> Vec<&'static str>),
+    /// Every [`SharedTypeValue`] registered across all Products for this
+    /// [`SharedType`].
+    SharedType(SharedType),
+}
+
 /// A label of a metric and every value it takes: a bounded set, never a
 /// URL, a domain or a Run ID (ADR 0050).
 pub struct MetricLabel {
     /// Its `snake_case` name, the key a recorded value is put under.
     pub name: &'static str,
-    /// Every value it takes, derived from the wire enum it labels where
-    /// there is one, so a value the engine records is always declared.
-    pub values: fn() -> Vec<&'static str>,
+    /// Every value it takes, derived from the wire enum or [`SharedType`]
+    /// it labels, so a value the engine records is always declared.
+    pub values: LabelValues,
 }
 
 /// A Setting (ADR 0028), named by its key, which ADR 0087 refuses on a
@@ -860,6 +870,9 @@ pub enum SharedType {
     /// `mcp.profile`; a Collie profile offers the same tools in both
     /// Products' servers (ADR 0095).
     McpProfile,
+    /// What a folder the Resource governor samples holds, the `holds` label of
+    /// the storage metrics (ADR 0122).
+    SampledFolder,
 }
 
 impl SharedType {
@@ -875,6 +888,7 @@ impl SharedType {
             Self::CompletenessReasonCode => "completeness_reason_code",
             Self::NeedsYouKind => "needs_you_kind",
             Self::McpProfile => "mcp_profile",
+            Self::SampledFolder => "sampled_folder",
         }
     }
 }

@@ -63,6 +63,7 @@ class AsyncConnection(ABC):
         plan: str | None = None,
         recording: Recording | None = None,
         accept_plugin_change: Iterable[str] | None = None,
+        group_member: str | None = None,
     ) -> AsyncRun:
         """Leaving the scope or `close()` stops the Run with a Checkpoint.
 
@@ -106,6 +107,7 @@ class AsyncConnection(ABC):
         recording: Recording | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
+        group_member: str | None = None,
     ) -> AsyncRun:
         """Starts a Recipe's run and returns once it is started (ADR 0102).
 
@@ -134,6 +136,7 @@ class AsyncConnection(ABC):
         recording: Recording | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
+        group_member: str | None = None,
     ) -> AsyncRun:
         """Starts a code-free catalog run and returns once it is started (ADR 0036).
 
@@ -256,6 +259,7 @@ class Connection(ABC):
         plan: str | None = None,
         recording: Recording | None = None,
         accept_plugin_change: Iterable[str] | None = None,
+        group_member: str | None = None,
     ) -> Run:
         """Leaving the scope or `close()` stops the Run with a Checkpoint.
 
@@ -299,6 +303,7 @@ class Connection(ABC):
         recording: Recording | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
+        group_member: str | None = None,
     ) -> Run:
         """Starts a Recipe's run, as `AsyncConnection.start_recipe` says.
 
@@ -322,6 +327,7 @@ class Connection(ABC):
         recording: Recording | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
+        group_member: str | None = None,
     ) -> Run:
         """Starts a code-free catalog run, as `AsyncConnection.start_catalog_run` says.
 

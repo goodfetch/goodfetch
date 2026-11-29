@@ -256,6 +256,7 @@ class AsyncFoxhound(AsyncConnection):
         plan: str | None = None,
         recording: Recording | None = None,
         accept_plugin_change: Iterable[str] | None = None,
+        group_member: str | None = None,
     ) -> AsyncRun:
         """Leaving the scope or `close()` stops the Run with a Checkpoint.
 
@@ -293,6 +294,7 @@ class AsyncFoxhound(AsyncConnection):
             plan=plan,
             recording=recording,
             accept_plugin_change=accept_plugin_change,
+            group_member=group_member,
         )
 
     async def start_recipe(
@@ -306,6 +308,7 @@ class AsyncFoxhound(AsyncConnection):
         recording: Recording | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
+        group_member: str | None = None,
     ) -> AsyncRun:
         """Starts a Recipe's run, as `AsyncCollie.start_recipe`.
 
@@ -327,6 +330,7 @@ class AsyncFoxhound(AsyncConnection):
             recording=recording,
             timeout=timeout,
             detached=detached,
+            group_member=group_member,
         )
 
     async def start_catalog_run(
@@ -340,6 +344,7 @@ class AsyncFoxhound(AsyncConnection):
         recording: Recording | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
+        group_member: str | None = None,
     ) -> AsyncRun:
         """Starts a code-free catalog run, as `AsyncCollie.start_catalog_run`.
 
@@ -364,6 +369,7 @@ class AsyncFoxhound(AsyncConnection):
             recording=recording,
             timeout=timeout,
             detached=detached,
+            group_member=group_member,
         )
 
     @overload
@@ -681,6 +687,7 @@ class Foxhound(Connection):
         plan: str | None = None,
         recording: Recording | None = None,
         accept_plugin_change: Iterable[str] | None = None,
+        group_member: str | None = None,
     ) -> Run:
         """Leaving the scope or `close()` stops the Run with a Checkpoint.
 
@@ -721,6 +728,7 @@ class Foxhound(Connection):
             accept_plugin_change=(
                 None if accept_plugin_change is None else list(accept_plugin_change)
             ),
+            group_member=group_member,
         )
         try:
             run = self._loop.call(starting)
@@ -739,6 +747,7 @@ class Foxhound(Connection):
         recording: Recording | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
+        group_member: str | None = None,
     ) -> Run:
         """Starts a Recipe's run, as `Collie.start_recipe`.
 
@@ -761,6 +770,7 @@ class Foxhound(Connection):
             recording=recording,
             timeout=timeout,
             detached=detached,
+            group_member=group_member,
         )
         try:
             run = self._loop.call(starting)
@@ -779,6 +789,7 @@ class Foxhound(Connection):
         recording: Recording | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
+        group_member: str | None = None,
     ) -> Run:
         """Starts a code-free catalog run, as `Collie.start_catalog_run`.
 
@@ -804,6 +815,7 @@ class Foxhound(Connection):
             recording=recording,
             timeout=timeout,
             detached=detached,
+            group_member=group_member,
         )
         try:
             run = self._loop.call(starting)

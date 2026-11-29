@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 
 use super::{
     Deprecation, Entries, ErrorCodeDefinition, ErrorGroup, Event, HandlerRequest, HookStage,
-    KindPart, Metric, Operation, PROTOCOL_VERSION, PluginKind, Product, SchemaOf, Setting,
-    SettingScope, SharedTypeValue,
+    KindPart, LabelValues, Metric, Operation, PROTOCOL_VERSION, PluginKind, Product, SchemaOf,
+    Setting, SettingScope, SharedTypeValue,
 };
 
 /// The scopes whose own `settings` a program's code sets a Setting at
@@ -30,7 +30,7 @@ pub struct Sections {
     handler_requests: Vec<Value>,
     error_codes: Vec<Value>,
     plugin_kinds: Vec<Value>,
-    metrics: Vec<Value>,
+    metrics: Vec<(Product, &'static Metric)>,
     settings: Vec<Value>,
     hook_stages: Vec<Value>,
     shared_type_values: Vec<Value>,
@@ -99,12 +99,8 @@ impl Sections {
                 .iter()
                 .map(|kind| plugin_kind_entry(product, kind, generator)),
         );
-        self.metrics.extend(
-            entries
-                .metrics
-                .iter()
-                .map(|metric| metric_entry(product, metric)),
-        );
+        self.metrics
+            .extend(entries.metrics.iter().map(|metric| (product, metric)));
         self.settings.extend(
             entries
                 .settings
@@ -143,6 +139,11 @@ impl Sections {
     /// rows and the `protocol_failures` rows of the failures of the
     /// protocol itself (ADR 0079).
     pub fn into_catalog(self, exit_codes: &[Value], protocol_failures: &[Value]) -> Value {
+        let metrics = self
+            .metrics
+            .into_iter()
+            .map(|(product, metric)| metric_entry(product, metric, &self.shared_type_values))
+            .collect();
         json!({
             "protocol_version": PROTOCOL_VERSION.to_string(),
             "operations": sorted(self.operations),
@@ -153,7 +154,7 @@ impl Sections {
             "protocol_failures": sorted(protocol_failures.to_vec()),
             "exit_codes": exit_codes,
             "plugin_kinds": sorted(self.plugin_kinds),
-            "metrics": sorted(self.metrics),
+            "metrics": sorted(metrics),
             "settings": sorted(self.settings),
             "hook_stages": sorted(self.hook_stages),
             "shared_type_values": sorted(self.shared_type_values),
@@ -284,7 +285,7 @@ fn plugin_kind_entry(
     })
 }
 
-fn metric_entry(product: Product, metric: &Metric) -> Value {
+fn metric_entry(product: Product, metric: &Metric, shared_type_values: &[Value]) -> Value {
     json!({
         "name": metric.name,
         "product": product.as_str(),
@@ -294,7 +295,17 @@ fn metric_entry(product: Product, metric: &Metric) -> Value {
         "labels": metric
             .labels
             .iter()
-            .map(|label| json!({ "name": label.name, "values": (label.values)() }))
+            .map(|label| {
+                let values: Vec<&str> = match label.values {
+                    LabelValues::Static(values) => values(),
+                    LabelValues::SharedType(shared_type) => shared_type_values
+                        .iter()
+                        .filter(|value| value["type"].as_str() == Some(shared_type.as_str()))
+                        .filter_map(|value| value["name"].as_str())
+                        .collect(),
+                };
+                json!({ "name": label.name, "values": values })
+            })
             .collect::<Vec<_>>(),
         "stability": metric.stability.as_str(),
         "arrived_in": metric.arrived_in.to_string(),

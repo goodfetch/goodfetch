@@ -120,7 +120,7 @@ pub use self::plugin_spend::{
 pub use self::progress::{PartValue, PauseHeld, Progress, ProgressPart, TypedPart, TypedParts};
 pub use self::reader::{CheckpointRead, RunFileOpener, RunReader};
 pub use self::reindex::{Reindexed, reindex};
-pub use self::report::{ReportPart, ReportWarnings};
+pub use self::report::{ExplainPart, ReportPart, ReportWarnings};
 pub(crate) use self::send_window::SendWindow;
 pub use self::send_window::{ActiveEffects, RunSendWindow};
 pub use self::writer::{Writer, test_writer};
@@ -293,6 +293,8 @@ pub(crate) struct RunsSetup {
     pub(crate) governor: Governor,
     /// What the composition's areas add to each Run's report (ADR 0102).
     pub(crate) report_parts: Vec<Arc<dyn ReportPart>>,
+    /// What the composition's areas add to `config.explain` for a live Run (ADR 0103).
+    pub(crate) explain_parts: Vec<Arc<dyn ExplainPart>>,
     /// What the composition's areas add to each Run's progress from its
     /// committed state (ADR 0102).
     pub(crate) progress_parts: Vec<Arc<dyn ProgressPart>>,
@@ -1561,6 +1563,8 @@ pub struct Runs {
     controls: Arc<Controls>,
     /// The runtime's metrics.
     metrics: Metrics,
+    /// What the composition's areas add to `config.explain` for a live Run.
+    explain_parts: Arc<[Arc<dyn ExplainPart>]>,
     /// The gates the composition passes in, if any.
     gates: Option<Arc<dyn Gates>>,
     /// The owner of the registry's own task, whose panic stops the engine
@@ -1859,6 +1863,7 @@ impl Runs {
             clean_up: CleanUpRules::of(&setup),
             controls: Arc::new(setup.controls.clone()),
             metrics: setup.metrics.clone(),
+            explain_parts: Arc::from(setup.explain_parts.clone()),
             gates: setup.gates.clone(),
             registry: Arc::new(owner.part("Run registry")),
             live,
@@ -1913,6 +1918,37 @@ impl Runs {
     /// records in (ADR 0050).
     pub fn metrics(&self) -> &Metrics {
         &self.metrics
+    }
+
+    /// Lets each area that registered an [`ExplainPart`] annotate a live Run's
+    /// `config.explain` result from its run state.
+    pub(crate) async fn fill_explanation(
+        &self,
+        state: &RunState,
+        mut explanation: goodfetch_protocol::settings::SettingsExplanation,
+    ) -> goodfetch_protocol::settings::SettingsExplanation {
+        if self.explain_parts.is_empty() {
+            return explanation;
+        }
+        let parts = Arc::clone(&self.explain_parts);
+        let fallback = explanation.clone();
+        match state
+            .read(move |connection| {
+                for part in parts.iter() {
+                    if let Err(error) = part.fill(connection, &mut explanation) {
+                        tracing::warn!(%error, "an area's settings explanation part failed");
+                    }
+                }
+                Ok(explanation)
+            })
+            .await
+        {
+            Ok(updated) => updated,
+            Err(error) => {
+                tracing::warn!(%error, "reading live Run state for settings explanation failed");
+                fallback
+            }
+        }
     }
 
     /// The Secret-provider driver, and what a call outside any Run resolves
@@ -5183,6 +5219,7 @@ impl Registry {
             clean_up: CleanUpRules::of(&self.setup),
             controls: Arc::new(self.setup.controls.clone()),
             metrics: self.setup.metrics.clone(),
+            explain_parts: Arc::from(self.setup.explain_parts.clone()),
             gates: self.setup.gates.clone(),
             registry: Arc::clone(&self.itself),
             live: self.live_count.subscribe(),

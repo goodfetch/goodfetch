@@ -5117,3 +5117,11 @@ DEPRECATED_SETTINGS: Final[Mapping[str, str]] = {
     "sample.echo_repeats": "Since 0.1, removed no earlier than 1.0: A sample setting, which the real catalog replaces.",
 }
 """Each deprecated setting, by its dotted wire key, with its deprecation's one text."""
+
+
+SinkSettings = SinksEntry
+"""One Sink's entry in `sinks.<name>.*` (ADRs 0026 and 0103)."""
+
+
+DatasetSettings = DatasetsEntry
+"""One Dataset's entry in `datasets.<name>.*` (ADR 0016)."""

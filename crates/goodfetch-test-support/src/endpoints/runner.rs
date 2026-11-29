@@ -108,6 +108,18 @@ pub enum Endpoint {
         /// The `Goodfetch-Product` header value (`"collie"` or `"foxhound"`).
         product: String,
     },
+    /// A `GET` route on the Daemon's HTTP listener (such as
+    /// `GET /v1/runs/<run>/datasets/<dataset>/records?from=1&to=10`, ADR 0027).
+    HttpGet {
+        /// Where it listens.
+        address: SocketAddr,
+        /// The target path and query string.
+        path: String,
+        /// The `Goodfetch-Protocol` header value (such as `"0.1"`).
+        protocol: String,
+        /// The `Goodfetch-Product` header value (`"collie"` or `"foxhound"`).
+        product: String,
+    },
     /// A WebSocket listener on loopback TCP, whose valid handshake names
     /// `address` as its `Host` and `http://<address>` as its `Origin`, or
     /// over TLS its server name and port and `https://` with them, and
@@ -440,6 +452,20 @@ impl<A: AuditVerifier> EndpointRunner<A> {
                 protocol,
                 product,
             },
+            (
+                Endpoint::HttpGet {
+                    address,
+                    path,
+                    protocol,
+                    product,
+                },
+                Transport::HttpRpc { .. },
+            ) => Reach::HttpGet {
+                address: *address,
+                path,
+                protocol,
+                product,
+            },
             (Endpoint::WebSocket { address, hello }, Transport::WebSocket) => Reach::WebSocket {
                 address: *address,
                 hello,
@@ -606,6 +632,12 @@ enum Reach<'a> {
         protocol: &'a str,
         product: &'a str,
     },
+    HttpGet {
+        address: SocketAddr,
+        path: &'a str,
+        protocol: &'a str,
+        product: &'a str,
+    },
     WebSocket {
         address: SocketAddr,
         hello: &'a Hello,
@@ -705,6 +737,24 @@ impl Reach<'_> {
                 token,
                 attempt,
             ),
+            Self::HttpGet {
+                address,
+                path,
+                protocol,
+                product,
+            } => http_attempt(
+                (*address, tls),
+                "GET",
+                path,
+                &[
+                    ("Goodfetch-Protocol", protocol),
+                    ("Goodfetch-Product", product),
+                    ("Goodfetch-Form", "catalog"),
+                ],
+                None,
+                token,
+                attempt,
+            ),
             Self::McpHttp { address, path } => http_attempt(
                 (*address, tls),
                 "POST",
@@ -750,7 +800,15 @@ fn http_attempt(
         Attempt::Token(token) => request.bearer = token,
         Attempt::Given(token) => request.bearer = Some(token),
         Attempt::TokenInQuery => {
-            request.target = format!("{protected_path}?access_token={}", percent_encoded(token));
+            let sep = if protected_path.contains('?') {
+                '&'
+            } else {
+                '?'
+            };
+            request.target = format!(
+                "{protected_path}{sep}access_token={}",
+                percent_encoded(token)
+            );
             request.bearer = None;
         }
         Attempt::ForeignHost => request.host = FOREIGN_HOST,

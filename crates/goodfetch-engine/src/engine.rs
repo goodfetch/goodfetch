@@ -58,8 +58,8 @@ use crate::rpc::{self, Access, Dispatch};
 use crate::run_state::install::InstallDatabase;
 use crate::run_state::{RunStateOptions, RunStateTables};
 use crate::runs::{
-    CleanUpVersions, Driving, PanicStop, ProgressPart, ReportPart, RunEndObserver, Runs, RunsSetup,
-    SendWindow,
+    CleanUpVersions, Driving, ExplainPart, PanicStop, ProgressPart, ReportPart, RunEndObserver,
+    Runs, RunsSetup, SendWindow,
 };
 use crate::sandbox_probe::{self, SandboxProbe};
 use crate::secrets::{self, Carried, DriverSlot, Keychain, ProviderFactory, Secrets};
@@ -85,6 +85,7 @@ pub struct Engine {
     driving: BTreeMap<RunKind, Driving>,
     politeness_tables: Vec<PolitenessTables>,
     report_parts: Vec<Arc<dyn ReportPart>>,
+    explain_parts: Vec<Arc<dyn ExplainPart>>,
     progress_parts: Vec<Arc<dyn ProgressPart>>,
     clean_up: Option<Arc<dyn CleanUpVersions>>,
     send_window: Option<Arc<dyn SendWindow>>,
@@ -148,11 +149,13 @@ impl Engine {
                 runs_of_calls: composition.runs_of_calls(),
                 watched_sessions: composition.watched_sessions(),
                 attempt_stagings: composition.attempt_stagings(),
+                http_records_operation: composition.http_records_operation(),
             }),
             tables: composition.run_state_tables(),
             driving: composition.driving(),
             politeness_tables: composition.politeness_tables(),
             report_parts: composition.report_parts(),
+            explain_parts: composition.explain_parts(),
             progress_parts: composition.progress_parts(),
             clean_up: composition.clean_up_versions()?,
             send_window: composition.send_window(),
@@ -520,6 +523,7 @@ impl Engine {
                 tables: self.run_tables(),
                 driving: self.driving.clone(),
                 report_parts,
+                explain_parts: self.explain_parts.clone(),
                 progress_parts: self.progress_parts.clone(),
                 clean_up: self.clean_up.clone(),
                 send_window: self.send_window.clone(),

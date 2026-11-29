@@ -2623,6 +2623,15 @@ product = "foxhound"
 status = "active"
 
 [[story]]
+id = 1068
+title = "As a developer, I want `openCrawlRun(runId)` to give a read-only `CrawlRunView` with `records`, `rejectedRecords`, `export`, `outcomes` and `failedRequests`, typed by the Dataset handles my module declares and ending after the last committed Record when no writer is live (Rust views with the `_after` forms too), so that a reporting program reads a Run it did not start (ADRs 0102, 0103)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
 id = 1069
 title = "As a developer, I want to start a crawl declared as data, a `CrawlDeclaration` whose Labels follow links and extract fields into the Datasets it declares, from the SDKs, the CLI or MCP with no handler, so that a crawl someone reviewed runs as written (ADRs 0099, 0103; G8)."
 milestone = "M2 Client surfaces"
@@ -2749,6 +2758,15 @@ product = "foxhound"
 status = "active"
 
 [[story]]
+id = 1109
+title = "As a Rust developer, I want `records_after`, `rejected_records_after`, `export` and `failed_requests` on a `CrawlRun` and its view in the same form, so that a Rust reader follows a Run as the other SDKs do (ADRs 0102, 0103)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
 id = 1130
 title = "As a developer, I want `goodfetch-foxhound` to carry every command of Collie's unchanged, with the same flags, `--json` output and exit codes, and to add Foxhound's generated commands (a code-free crawl started with `catalog-run start` of kind `crawl`, outcomes and failed requests as `--follow` NDJSON, Records, rejected Records, Exports), so that a script moves between Products by changing the executable (ADRs 0095, 0099; SDK-05)."
 milestone = "M1 Core"
@@ -2771,10 +2789,71 @@ journey = true
 status = "active"
 
 [[story]]
+id = 1065
+title = "As a developer, I want Sinks as `sinks.<name>.*` settings on a connection or a crawl's Run, `SinkSettings` typed (`type`, `datasets`, `mode`, `key`, destination as a Secret reference), a Label refusing them with `setting_not_applicable` and a Sink naming an undeclared Dataset failing the start with `setting_invalid` naming the closest, so that delivery is configured, not coded (ADRs 0026, 0103; CO-29)."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1066
+title = "As a developer, I want a keyed-mode Sink with no key where a received Dataset has none to fail the start with `setting_invalid` naming `sinks.<name>.key`, and an inherited Sink naming an undeclared Dataset to show inactive in `explainSettings()` and the report, so that a delivery mistake is caught before the first Record (ADR 0103; G3)."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1142
+title = "As an operator, I want Notification events `records_changed`, `sink_behind`, `sink_failed`, `sink_paused`, `sink_recovered`, `dataset_schema_changed` and `sink_auth_expired` among those a channel's `.events` can pick, so that a Sink that falls behind reaches a person without a custom check **(shape)** (ADRs 0027, 0095, 0129)."
+milestone = "M4 Everything else"
+journey = true
+product = "foxhound"
+status = "active"
+
+[[story]]
 id = 1143
 title = "As a developer whose program is written for Collie and meets a Foxhound engine, I want Foxhound's Notification events, Usage kinds and Limit scopes kept as unknown strings and a Foxhound error code arriving as its group's class, so that a program written for Collie keeps working when the engine is Foxhound (ADRs 0079, 0095; G3)."
 milestone = "M2 Client surfaces"
 journey = false
 not_journey = "reach"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1139
+title = "As a workflow-tool user, I want Foxhound's Integrations (n8n `@goodfetch/n8n-nodes-foxhound`; Zapier, Make and Power Automate apps \"Goodfetch Foxhound\"; Pipedream components and Activepieces pieces `goodfetch-foxhound`) to add start a crawl Recipe, get Records (a range) and export a Dataset to Collie's actions, so that a crawl runs inside the tool I already use **(shape)** (ADRs 0027, 0095)."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1145
+title = "As a workflow-tool user, I want each Integration to announce the Product it is built for in `hello`, so that a Foxhound Integration on a Collie engine is refused with `not_in_product` (ADRs 0087, 0095)."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1140
+title = "As a workflow-tool user, I want a trigger for new Records, a record-range thin webhook that carries the range and not the Records and whose fetch URL is `GET /v1/runs/<run>/datasets/<dataset>/records?from=<n>&to=<m>` on the HTTP listener, so that a flow starts when a crawl commits and fetches only what it needs **(shape)** (ADRs 0027, 0095)."
+milestone = "M4 Everything else"
+journey = true
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1144
+title = "As a developer, I want the HTTP listener's Foxhound route and Collie's `POST /v1/rpc` and `GET /v1/events` to share one token and one set of refusals, configured only by `http_listener.*`, so that a crawl's Records are fetched over HTTP by anything that holds the token **(shape)** (ADRs 0027, 0049)."
+milestone = "M4 Everything else"
+journey = false
+not_journey = "part"
 product = "foxhound"
 status = "active"

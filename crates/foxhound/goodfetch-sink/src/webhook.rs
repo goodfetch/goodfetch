@@ -37,9 +37,9 @@ use crate::throughput::{DEFAULT_WRITE_TIMEOUT, write_bounded};
 /// ADR 0026).
 pub const DEFAULT_MAX_BATCH_BYTES: usize = 256 * 1024;
 
-/// Default base URL prefix for `thin` payload fetch URLs when no external
-/// fetch base URL is configured.
-const DEFAULT_FETCH_BASE: &str = "goodfetch://runs";
+/// Default base URL prefix for `thin` payload fetch URLs when no HTTP listener
+/// origin is known (produces `/v1/runs/<run>/datasets/<dataset>/records?...`).
+const DEFAULT_FETCH_BASE: &str = "";
 
 /// Maximum bytes of an HTTP error response body retained in failure text.
 const PARTY_TEXT_LIMIT: usize = 1024;
@@ -121,11 +121,12 @@ struct BatchPayload<'a> {
 
 #[derive(Serialize)]
 struct ThinPayload<'a> {
-    shape: &'static str,
+    #[serde(rename = "type")]
+    kind: &'static str,
     run_id: &'a str,
     dataset: &'a str,
     from: u64,
-    through: u64,
+    to: u64,
     count: usize,
     fetch_url: String,
 }
@@ -247,17 +248,18 @@ impl WebhookSink {
             }
             WebhookPayload::Thin => {
                 let base = self.config.fetch_base_url.trim_end_matches('/');
-                let after = from.saturating_sub(1);
+                let base = base.strip_suffix("/v1/runs").unwrap_or(base);
+                let run_seg = percent_encode_segment(&run.run_id);
+                let dataset_seg = percent_encode_segment(dataset);
                 let fetch_url = format!(
-                    "{base}/{}/datasets/{dataset}/records?after={after}&through={through}",
-                    run.run_id
+                    "{base}/v1/runs/{run_seg}/datasets/{dataset_seg}/records?from={from}&to={through}"
                 );
                 let payload = ThinPayload {
-                    shape: "thin",
+                    kind: "records.available",
                     run_id: &run.run_id,
                     dataset,
                     from,
-                    through,
+                    to: through,
                     count: records.len(),
                     fetch_url,
                 };
@@ -430,6 +432,19 @@ impl Primitives for WebhookSink {
             }
         }
     }
+}
+
+fn percent_encode_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
 }
 
 fn sanitize_webhook_id(raw: &str) -> String {

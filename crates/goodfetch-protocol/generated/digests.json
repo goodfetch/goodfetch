@@ -5,8 +5,8 @@
     "tools": {}
   },
   "sdks/python/collie-client/src/goodfetch_collie_client/generated/models.py": {
-    "input": "66adedef83fab9487402ca1925d00bddf89674c5665bdd777ed35b3c7a0a8949",
-    "output": "5f824492c996cd292816c882347d180a62cb9b73050cb58e532394b7096a3f5a",
+    "input": "4681686226a31485aeead27b63cb36b11da4ebb6b95c5066760ff6eb4e8ac2d7",
+    "output": "9a0ff77f990fd0f07fbd6e5c4346b1685c9ac57c0da080342e4f1f25133c8777",
     "tools": {
       "datamodel-code-generator": "0.86.0",
       "ruff": "0.17.1"
@@ -21,8 +21,8 @@
     }
   },
   "sdks/typescript/collie-client/src/generated/types.ts": {
-    "input": "5dc77d3f2eb6d72def2542808c91f34294ae12a5aab1914a11e02801c670946f",
-    "output": "586afd6fe17e04356296bda30b0fb283d5d8b120e569485630f2f6504f1302fc",
+    "input": "1f52a19be9310a42d955f105fed0cc424beabb9f60618ce1383358f336876dbf",
+    "output": "343bea8ae873181e2bc0ecb9d3f0113dc19c82e0037d8bd895cc2f02d831f0b4",
     "tools": {
       "json-schema-to-typescript": "16.0.0"
     }

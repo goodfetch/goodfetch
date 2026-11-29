@@ -18,11 +18,9 @@ use std::process::ExitCode;
 
 use clap::Subcommand;
 use goodfetch_engine::{Dependencies, Engine};
-use goodfetch_protocol::catalog::Operation;
-use goodfetch_protocol::needs_you::{NEEDS_YOU_LIST, NeedsYouItem};
-use serde_json::Value;
+use goodfetch_protocol::needs_you::NEEDS_YOU_LIST;
 
-use super::catalog_commands::{Joined, Joining};
+use super::catalog_commands::{Confirmation, ItemAnswer, ItemPrompt, Joined, Joining};
 use super::daemon::Machine;
 use super::engine_choice::{self, EngineChoice, EngineFlags, Link};
 use super::operation::failed;
@@ -34,47 +32,6 @@ use session::Session;
 mod kinds;
 mod list;
 mod session;
-
-/// The prompt of one kind of "Needs you" item: the answers a person gives
-/// there, and what they do elsewhere.
-pub struct ItemPrompt {
-    /// The kind, as its source names it.
-    pub kind: &'static str,
-    /// The answers, each offered when the item's `actions` hold its
-    /// operation.
-    pub answers: &'static [ItemAnswer],
-    /// What a person does about an item outside the engine, as a phrase
-    /// such as "free space on /data"; none where its answers are all there
-    /// is.
-    pub outside: fn(&NeedsYouItem) -> Option<String>,
-}
-
-/// One answer to an item: a person-only operation, asked once.
-pub struct ItemAnswer {
-    /// The answer as the person chooses it, such as "Raise the Limit".
-    pub label: &'static str,
-    /// The operation a yes calls.
-    pub operation: &'static Operation,
-    /// The question whose typed answer the confirmation takes, such as a
-    /// Limit's new amount; none for an answer that takes none to an item.
-    pub input: fn(&NeedsYouItem) -> Option<String>,
-    /// The confirmation asked for an item and what the person typed, empty
-    /// for an answer that takes nothing, or why it cannot be asked.
-    pub confirmation: fn(&NeedsYouItem, &str) -> Result<Confirmation, String>,
-}
-
-/// What a person confirms before an answer is given.
-pub struct Confirmation {
-    /// The yes or no question.
-    pub question: String,
-    /// What to warn of first, for an answer that widens what the person
-    /// takes on (ADR 0052).
-    pub warning: Option<String>,
-    /// The params the answer's operation is called with.
-    pub params: Value,
-    /// What the person may do once it is given, if anything.
-    pub then: Option<String>,
-}
 
 // The `needs-you` group's commands: the catalog's `needs_you` commands,
 // listed first, then its own. No doc comment: clap would make it the

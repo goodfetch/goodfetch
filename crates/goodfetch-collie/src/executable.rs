@@ -59,7 +59,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use catalog_commands::{Call, Generated, Joined, Joining};
-pub use catalog_commands::{OwnCall, OwnCommand, OwnCommands};
+pub use catalog_commands::{
+    Confirmation, ItemAnswer, ItemPrompt, OwnCall, OwnCommand, OwnCommands,
+};
 use clap::{CommandFactory as _, FromArgMatches as _, Parser, Subcommand};
 pub use daemon::Machine;
 use daemon_command::{DaemonCommand, daemon_command};
@@ -93,7 +95,6 @@ pub use crate::deploy_templates::{DeployFile, DeployTemplateError, DeployTemplat
 pub use crate::plugin_suites::{EmbeddedPluginSuite, PluginSuiteLoadError, PluginSuites};
 pub use command_line::printed_command_line;
 pub use init::{StarterFile, Starters};
-pub use needs_you::{Confirmation, ItemAnswer, ItemPrompt};
 pub use skills::{SkillFile, Skills};
 
 use crate::linked::home;
@@ -116,6 +117,7 @@ pub mod exit_codes;
 mod identity;
 mod init;
 mod limit_flags;
+mod link;
 mod log_file;
 mod logs;
 mod mcp;

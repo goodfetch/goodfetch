@@ -14,8 +14,9 @@
 //! that alone may name it (ADR 0146's boundary): any other module's file, or
 //! the crate's root, that names it fails. Source is parsed with `syn`, so
 //! nothing is built; a module's file is found as `rustc` finds it, through its
-//! `#[path]` when it has one, `#[cfg(test)]` code and generated code are not
-//! checked, and the crate root only for its re-exports and the crates it names.
+//! `#[path]` when it has one, `#[cfg(test)]` code is not checked, generated
+//! code is checked for imports (not for the 1,000-line size alarm), and the
+//! crate root only for its re-exports and the crates it names.
 #![expect(
     clippy::disallowed_methods,
     reason = "xtask is synchronous; the blocking-fs ban targets async crates (STYLE.md)"
@@ -562,13 +563,6 @@ fn module_files(
         return Ok(Vec::new());
     }
     let found = rust_source::module_file(module, &declaring.path, &declaring.folders)?;
-    if found
-        .path
-        .components()
-        .any(|component| component.as_os_str() == "generated")
-    {
-        return Ok(Vec::new());
-    }
     let source = Source {
         syntax: rust_source::parse(&found.path)?,
         path: found.path,
@@ -711,7 +705,15 @@ fn record_targets(tokens: &[TokenTree], index: usize, imported: &mut BTreeSet<St
 }
 
 /// ADR 0126's size alarm: the file's lines, less its `#[cfg(test)]` items'.
+/// Generated files are exempt from the hand-written `Size:` line requirement.
 fn oversized(root: &Path, source: &Source, findings: &mut Vec<Finding>) {
+    if source
+        .path
+        .components()
+        .any(|component| component.as_os_str() == "generated")
+    {
+        return;
+    }
     let Ok(text) = std::fs::read_to_string(&source.path) else {
         return;
     };

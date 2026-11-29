@@ -28,7 +28,7 @@ pub use run_copies::{Checkpoint, RunTrace};
 pub use run_view::RunView;
 pub use schedules::{CreatedSchedule, Schedules};
 pub use start::{HandlerlessStart, Start};
-pub use twins::{Locator, Page, Run, Schedule, Session, WebSocket};
+pub use twins::{Locator, Page, Run, Schedule, Session, WebSocket, events};
 
 mod key_value_store;
 mod run_copies;

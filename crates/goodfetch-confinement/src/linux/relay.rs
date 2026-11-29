@@ -50,8 +50,8 @@ pub(crate) fn bring_up_loopback() -> io::Result<()> {
 
     // SAFETY: zero-initializing `libc::ifreq` is valid for all its C fields.
     let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
-    ifr.ifr_name[0] = b'l'.cast_signed();
-    ifr.ifr_name[1] = b'o'.cast_signed();
+    ifr.ifr_name[0] = libc::c_char::try_from(b'l').expect("invariant: ASCII 'l' fits c_char");
+    ifr.ifr_name[1] = libc::c_char::try_from(b'o').expect("invariant: ASCII 'o' fits c_char");
     ifr.ifr_ifru.ifru_flags = i16::try_from(libc::IFF_UP | libc::IFF_LOOPBACK | libc::IFF_RUNNING)
         .expect("invariant: IFF_UP|IFF_LOOPBACK|IFF_RUNNING fits i16");
 

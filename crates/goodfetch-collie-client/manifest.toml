@@ -1588,6 +1588,15 @@ form = "read"
 
 [[member]]
 crate = "goodfetch-collie-client"
+receiver = "Start"
+member = "group_member"
+entry = "none"
+reason = "Pins the Run to the named Group member in a Daemon group (ADR 0055)."
+words = ["group", "member"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
 receiver = "(crate)"
 member = "HandlerlessStart"
 entry = "none"
@@ -1666,6 +1675,15 @@ member = "detached"
 entry = "none"
 reason = "Lets the Run outlive the program that started it (ADR 0102): closing its value, or the Connection, then sends no `run.abort` and frees only the value, `run.finish` waits for its end and `run.stop` stops it."
 words = ["detached"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "HandlerlessStart"
+member = "group_member"
+entry = "none"
+reason = "Pins the Run to the named Group member in a Daemon group (ADR 0055)."
+words = ["group", "member"]
 form = "read"
 
 [[member]]
@@ -2642,6 +2660,15 @@ form = "read"
 [[member]]
 crate = "goodfetch-collie-client"
 receiver = "blocking::Start"
+member = "group_member"
+entry = "none"
+reason = "Pins the Run to the named Group member in a Daemon group, as `crate::Start::group_member` does."
+words = ["group", "member"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Start"
 member = "send"
 entry = "none"
 reason = "Starts the Run and blocks the calling thread until it is started."
@@ -2727,6 +2754,15 @@ member = "detached"
 entry = "none"
 reason = "Lets the Run outlive the program that started it, as `crate::HandlerlessStart::detached` does."
 words = ["detached"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::HandlerlessStart"
+member = "group_member"
+entry = "none"
+reason = "Pins the Run to the named Group member in a Daemon group, as `crate::HandlerlessStart::group_member` does."
+words = ["group", "member"]
 form = "read"
 
 [[member]]

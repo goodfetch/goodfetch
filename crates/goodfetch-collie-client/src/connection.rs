@@ -342,6 +342,9 @@ impl ClientConnection {
                 if let Some(cap) = said.max_calls_in_flight {
                     sender.cap_calls_in_flight(cap);
                 }
+                // Follow `run_moved` redirects to a Group member's
+                // `advertise_url` once (ADR 0055).
+                connection.attach_redirector(&endpoint, hello.clone(), bounds);
                 // A remote Daemon is reached again once its link drops
                 // (spec 606).
                 if matches!(endpoint, Endpoint::Exposed(_)) {
@@ -370,6 +373,27 @@ impl ClientConnection {
                 })
             }
         }
+    }
+
+    /// Attaches the `run_moved` redirect follower to this Connection's sender.
+    fn attach_redirector(&self, endpoint: &Endpoint, hello: HelloParams, bounds: CallBounds) {
+        let ca_file = match endpoint {
+            Endpoint::Exposed(exposed) => exposed.ca_file.clone(),
+            _ => None,
+        };
+        let log_level = Arc::clone(&self.0.0.log_level);
+        self.0
+            .0
+            .sender
+            .set_redirector(Arc::new(rpc::Redirector::new(
+                hello,
+                Arc::new(move || *log_level.lock()),
+                self.0.0.streams.clone(),
+                bounds,
+                ca_file,
+                self.0.0.handle.clone(),
+                self.0.0.tasks.clone(),
+            )));
     }
 
     /// The call of `method` with `params`, whose reply reads as `T`.

@@ -5556,6 +5556,18 @@
             "null"
           ]
         },
+        "warning": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunWarning"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Current non-fatal warning on the Run, such as `lead_unreachable` when a\nDaemon group's Lead Daemon cannot be reached (ADR 0055)."
+        },
         "writer": {
           "$ref": "#/$defs/RunWriter",
           "arrived_in": "0.1",
@@ -28731,6 +28743,18 @@
           ],
           "arrived_in": "0.1",
           "description": "The worst storage level among the filesystems the Run writes to,\nonce one is above `normal` (ADR 0122)."
+        },
+        "warning": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunWarning"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Current non-fatal warning on the Run, such as `lead_unreachable` when a\nDaemon group's Lead Daemon cannot be reached (ADR 0055)."
         },
         "writer": {
           "$ref": "#/$defs/RunWriter",

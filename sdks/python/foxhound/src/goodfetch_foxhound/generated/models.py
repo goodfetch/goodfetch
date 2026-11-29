@@ -3277,6 +3277,11 @@ class CrawlRunProgress(RunProgress):
     """
     waiting: list[WaitGroup] | None = None
     """Why its due requests wait, one group per reason."""
+    warning: RunWarning | None = None
+    """
+    Current non-fatal warning on the Run, such as `lead_unreachable` when a
+    Daemon group's Lead Daemon cannot be reached (ADR 0055).
+    """
     writer: RunWriter
     """Whether an engine works it."""
 

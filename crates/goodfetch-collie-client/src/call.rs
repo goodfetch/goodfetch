@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::entries;
+use goodfetch_protocol::error_code::ErrorCode;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -375,6 +376,8 @@ impl<P: Serialize> Request<P> {
         let mut params = serde_json::to_value(params).map_err(Error::shape)?;
         edit(&mut params);
         trace_context::carry(&mut params, trace_context);
+        let redirect_method = self.sender.redirector().map(|_| self.method.clone());
+        let redirect_params = self.sender.redirector().map(|_| params.clone());
         let (reply, replied) = oneshot::channel();
         let call = Outgoing {
             method: self.method,
@@ -387,12 +390,26 @@ impl<P: Serialize> Request<P> {
         let engine_cancels = cancellable(&call.method);
         let mut waiting = Waiting {
             call: self.sender.call_noted(call, engine_cancels),
-            sender: self.sender,
+            sender: self.sender.clone(),
             replied: false,
         };
         let replied = replied.await;
         waiting.replied = true;
-        let result = replied.map_err(|_| Error::closed())??;
+        let result = match replied.map_err(|_| Error::closed())? {
+            Ok(value) => value,
+            Err(error)
+                if error.code() == ErrorCode::RUN_MOVED
+                    && let Some(advertise_url) =
+                        error.detail_text("advertise_url").map(str::to_owned)
+                    && let Some(redirector) = self.sender.redirector()
+                    && let (Some(method), Some(params)) = (redirect_method, redirect_params) =>
+            {
+                redirector
+                    .follow_once(&advertise_url, method, params, timeout, error)
+                    .await?
+            }
+            Err(error) => return Err(error),
+        };
         if let Some(note) = self.note {
             note(&result);
         }

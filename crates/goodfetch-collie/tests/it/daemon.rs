@@ -600,3 +600,95 @@ fn the_protocols_client_transcript_replays_against_the_daemon() {
     let recorded = without_engine_instances(&mut expected);
     assert_eq!((received, named), (expected, recorded));
 }
+
+/// The CLI's `--group-member` flag pins a Run start to the named Group member
+/// on the wire (ADR 0055, issue 1358).
+///
+/// Covers: story:11-133
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test writes its temporary script file before spawning the CLI"
+)]
+fn cli_group_member_flag_pins_run_start_on_the_wire() {
+    let env = TestEnv::new();
+    let script_path = env.folder().join("cli-group-member.json");
+    let script = json!({
+        "description": "CLI --group-member pins run.start on the wire.",
+        "steps": [
+            {
+                "expect": {
+                    "method": "hello",
+                    "params": {
+                        "protocol_version": goodfetch_protocol::catalog::PROTOCOL_VERSION.to_string(),
+                        "surface": "cli",
+                        "token": "scripted-daemon-token",
+                        "needs": "collie",
+                        "product_version": env!("CARGO_PKG_VERSION")
+                    }
+                }
+            },
+            {
+                "reply": {
+                    "result": {
+                        "protocol_version": goodfetch_protocol::catalog::PROTOCOL_VERSION.to_string(),
+                        "product": "collie",
+                        "product_version": env!("CARGO_PKG_VERSION"),
+                        "engine_instance": "member-a"
+                    }
+                }
+            },
+            {
+                "expect": {
+                    "method": "run.start",
+                    "params": { "group_member": "member-a" }
+                }
+            },
+            {
+                "reply": {
+                    "result": {
+                        "run_id": "01ke6p4ym0j8x3v5wq2rtbn7hc",
+                        "started_as": "new",
+                        "lifecycle": "running",
+                        "needs": "collie"
+                    }
+                }
+            }
+        ]
+    });
+    std::fs::write(&script_path, serde_json::to_vec(&script).unwrap()).unwrap();
+    let scripted_bin = tools()
+        .unwrap()
+        .path(goodfetch_test_support::Tool::ScriptedEngine)
+        .unwrap()
+        .to_owned();
+    let mut command = env.process_command(scripted_bin);
+    command
+        .arg("--script")
+        .arg(&script_path)
+        .args(["--mode", "socket"])
+        .stderr(Stdio::null());
+    let daemon = env.spawn(&mut command).unwrap();
+    reported_address(&mut daemon.child()).unwrap();
+
+    let output = cli(&env, COLLIE)
+        .args([
+            "run",
+            "start",
+            "--group-member",
+            "member-a",
+            "--daemon",
+            "--json",
+        ])
+        .run()
+        .unwrap();
+    let status = daemon.child().wait().unwrap();
+
+    assert_eq!(output.exit, Some(0), "stderr: {}", output.stderr);
+    assert!(
+        status.success(),
+        "scripted daemon did not match group_member"
+    );
+    let parsed: Value = serde_json::from_str(&output.stdout).unwrap();
+    assert_eq!(parsed["run_id"], json!("01ke6p4ym0j8x3v5wq2rtbn7hc"));
+}

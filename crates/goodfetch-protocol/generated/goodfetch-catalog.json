@@ -4765,6 +4765,18 @@
             "null"
           ]
         },
+        "warning": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunWarning"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Current non-fatal warning on the Run, such as `lead_unreachable` when a\nDaemon group's Lead Daemon cannot be reached (ADR 0055)."
+        },
         "writer": {
           "$ref": "#/$defs/RunWriter",
           "arrived_in": "0.1",
@@ -23228,6 +23240,18 @@
           ],
           "arrived_in": "0.1",
           "description": "The worst storage level among the filesystems the Run writes to,\nonce one is above `normal` (ADR 0122)."
+        },
+        "warning": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunWarning"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Current non-fatal warning on the Run, such as `lead_unreachable` when a\nDaemon group's Lead Daemon cannot be reached (ADR 0055)."
         },
         "writer": {
           "$ref": "#/$defs/RunWriter",
@@ -52490,6 +52514,13 @@
         "description": "A sitemap file of at least 10 entries carried the same `<lastmod>` on at least 90 % of its entries, so its dates were ignored as generated at build time.",
         "name": "lastmod_generated",
         "product": "foxhound",
+        "type": "run_warning_code"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "The Daemon group's Lead Daemon cannot be reached; live Runs keep spending held Slices until they need a new one (ADR 0055).",
+        "name": "lead_unreachable",
+        "product": "collie",
         "type": "run_warning_code"
       },
       {

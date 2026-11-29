@@ -177,6 +177,78 @@ pub struct ExposedDaemon {
     pub ca_file: Option<PathBuf>,
 }
 
+impl ExposedDaemon {
+    /// Parses a Group member's `advertise_url` into an [`ExposedDaemon`]
+    /// address, accepting `wss://` / `https://` on any host and `ws://` /
+    /// `http://` on loopback with an explicit port (ADRs 0049 and 0055).
+    #[must_use]
+    pub(crate) fn parse_advertise_url(url: &str, ca_file: Option<PathBuf>) -> Option<Self> {
+        let (scheme, rest) = url.split_once("://")?;
+        let authority = rest.strip_suffix('/').unwrap_or(rest);
+        if authority.is_empty() || authority.contains(['@', '?', '#', '/']) {
+            return None;
+        }
+        if scheme.eq_ignore_ascii_case("wss") || scheme.eq_ignore_ascii_case("https") {
+            let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+                let (ipv6, tail) = after_open.split_once(']')?;
+                if ipv6.is_empty() {
+                    return None;
+                }
+                let port = match tail {
+                    "" => 443,
+                    _ => tail.strip_prefix(':')?.parse::<u16>().ok()?,
+                };
+                (ipv6, port)
+            } else if let Some((h, p)) = authority.rsplit_once(':') {
+                if h.is_empty() || h.contains(':') {
+                    return None;
+                }
+                (h, p.parse::<u16>().ok()?)
+            } else {
+                (authority, 443)
+            };
+            let lower = host.to_ascii_lowercase();
+            let bracketed = if lower.contains(':') {
+                format!("[{lower}]")
+            } else {
+                lower.clone()
+            };
+            let normalized = if port == 443 {
+                bracketed
+            } else {
+                format!("{bracketed}:{port}")
+            };
+            return Some(Self {
+                host: lower,
+                port,
+                authority: normalized,
+                tls: true,
+                ca_file,
+            });
+        }
+        if !scheme.eq_ignore_ascii_case("ws") && !scheme.eq_ignore_ascii_case("http") {
+            return None;
+        }
+        let (host_str, port_str) = authority.rsplit_once(':')?;
+        let port = port_str.parse::<u16>().ok()?;
+        let addr: std::net::SocketAddr = if host_str.eq_ignore_ascii_case("localhost") {
+            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port)
+        } else {
+            authority.parse().ok()?
+        };
+        if !addr.ip().is_loopback() {
+            return None;
+        }
+        Some(Self {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            authority: authority.to_ascii_lowercase(),
+            tls: false,
+            ca_file: None,
+        })
+    }
+}
+
 /// A Product's executable, started as an Attached engine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttachedEngine {

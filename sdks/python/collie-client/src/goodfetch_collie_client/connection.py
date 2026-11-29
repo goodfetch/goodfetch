@@ -12,6 +12,7 @@ TypeScript's `client-connection.ts` is its twin.
 from __future__ import annotations
 
 import base64
+import contextlib
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -284,6 +285,8 @@ class ClientConnection:
         )
         self._opener = OpeningProcess()
         self._opening_loop = OpeningLoop(needs)
+        self._error_classes = error_classes
+        self._bounds = bounds
         self._channel = Channel(transport, self, error_classes, bounds)
         self._operations = AsyncCollieOperations(self)
         self._runs: dict[AsyncRun, None] = {}
@@ -496,7 +499,7 @@ class ClientConnection:
         deadline = (
             None if timeout_setting is None else _deadline_of(timeout_setting, wire)
         )
-        return await self._channel.call(operation, wire, deadline=deadline)
+        return await self._call_with_redirect(operation, wire, deadline=deadline)
 
     async def raw(self, operation: str, params: Mapping[str, object]) -> JsonValue:
         """Sends the raw call `operation` (ADR 0099), unless the Connection is closed.
@@ -506,7 +509,7 @@ class ClientConnection:
         """
         self._ensure_owner(operation)
         self.ensure_open(operation)
-        result = await self._channel.call(
+        result = await self._call_with_redirect(
             operation,
             carry(params, current()),
             deadline=_deadline_of("timeout", params),
@@ -514,6 +517,53 @@ class ClientConnection:
         # Engine answers are not validated beyond `hello`'s protocol version
         # (STYLE.md): a result is the JSON the channel decoded.
         return cast("JsonValue", result)
+
+    async def _call_with_redirect(
+        self,
+        operation: str,
+        wire: Mapping[str, object],
+        *,
+        deadline: CallDeadline | None = None,
+    ) -> object:
+        """Sends `operation` and follows a `run_moved` redirect once (ADR 0055)."""
+        try:
+            return await self._channel.call(operation, wire, deadline=deadline)
+        except GoodfetchError as error:
+            advertise_url = _run_moved_advertise_url(error)
+            if advertise_url is None or self._hello_params is None:
+                raise
+            return await self._follow_run_moved(
+                advertise_url, operation, wire, deadline=deadline, original=error
+            )
+
+    async def _follow_run_moved(
+        self,
+        advertise_url: str,
+        operation: str,
+        wire: Mapping[str, object],
+        *,
+        deadline: CallDeadline | None,
+        original: GoodfetchError,
+    ) -> object:
+        """Follows a `run_moved` redirect to `advertise_url` once (ADR 0055)."""
+        ws_url = _normalize_redirect_url(advertise_url)
+        if ws_url is None or self._hello_params is None:
+            raise original
+        from goodfetch_collie_client.engine_choice import open_remote_transport
+
+        stream = await open_remote_transport(ws_url)
+        channel = Channel(
+            stream, _RedirectChannelOwner(self), self._error_classes, self._bounds
+        )
+        hello = self._hello_params.model_copy(update={"log_level": self._log_level})
+        try:
+            await channel.call("hello", _wire(hello))
+            return await channel.call(operation, wire, deadline=deadline)
+        finally:
+            with anyio.CancelScope(shield=True):
+                with contextlib.suppress(OSError):
+                    await stream.send_eof()
+                await stream.aclose()
 
     async def stream(
         self,
@@ -561,6 +611,7 @@ class ClientConnection:
         plan: str | None = None,
         recording: Recording | None = None,
         accept_plugin_change: Iterable[str] | None = None,
+        group_member: str | None = None,
     ) -> AsyncRun:
         """Leaving the scope or `close()` stops the Run with a Checkpoint.
 
@@ -616,6 +667,7 @@ class ClientConnection:
             timeout,
             self._project,
             recording_bytes=recording_bytes,
+            group_member=group_member,
         )
         if plan is not None:
             fields["plan"] = plan
@@ -646,6 +698,7 @@ class ClientConnection:
         recording: Recording | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
+        group_member: str | None = None,
     ) -> AsyncRun:
         """Starts a Recipe's run and returns once it is started (ADR 0102).
 
@@ -681,6 +734,7 @@ class ClientConnection:
             timeout,
             detached,
             recording_bytes=recording_bytes,
+            group_member=group_member,
         )
         await self._follow_log_level()
         self.ensure_open("recipe.start")
@@ -706,6 +760,7 @@ class ClientConnection:
         recording: Recording | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
+        group_member: str | None = None,
     ) -> AsyncRun:
         """Starts a code-free catalog run and returns once it is started (ADR 0036).
 
@@ -737,6 +792,7 @@ class ClientConnection:
             timeout,
             detached,
             recording_bytes=recording_bytes,
+            group_member=group_member,
         )
         await self._follow_log_level()
         self.ensure_open("catalog_run.start")
@@ -765,6 +821,7 @@ class ClientConnection:
         detached: bool,
         *,
         recording_bytes: str | None = None,
+        group_member: str | None = None,
     ) -> dict[str, object]:
         """The fields a handler-less start sends besides its target, once open.
 
@@ -784,6 +841,7 @@ class ClientConnection:
             timeout,
             self._project,
             recording_bytes=recording_bytes,
+            group_member=group_member,
         )
         if detached:
             fields["detached"] = True
@@ -1301,6 +1359,7 @@ def _start_fields(
     project: ProjectSettings | None,
     *,
     recording_bytes: str | None = None,
+    group_member: str | None = None,
 ) -> dict[str, object]:
     """The fields every start takes, each one given, and the project file read.
 
@@ -1326,7 +1385,54 @@ def _start_fields(
         fields["timeout"] = timeout_of(timeout, "timeout.run")
     if project is not None:
         fields["project"] = project
+    if group_member is not None:
+        fields["group_member"] = group_member
     return fields
+
+
+class _RedirectChannelOwner:
+    """Channel owner for a one-shot `run_moved` redirected call (ADR 0055)."""
+
+    def __init__(self, parent: ClientConnection) -> None:
+        self._parent = parent
+
+    async def ended(self, end: TransportEnd) -> GoodfetchError:
+        _ = end
+        return ClosedError(
+            runtime_message(
+                "the redirected Group member closed the connection",
+                fix=_CONNECT_AGAIN,
+            ),
+            fix=_CONNECT_AGAIN,
+        )
+
+    def notified(self, method: str, params: object) -> None:
+        self._parent.notified(method, params)
+
+    def serves(self, request: ServedRequest) -> bool:
+        return self._parent.serves(request)
+
+
+def _run_moved_advertise_url(error: GoodfetchError) -> str | None:
+    """Extracts `advertise_url` from a `run_moved` error's details, when present."""
+    if error.code != "run_moved":
+        return None
+    details = error.details
+    if not isinstance(details, dict):
+        return None
+    url = details.get("advertise_url")
+    return url if isinstance(url, str) and url else None
+
+
+def _normalize_redirect_url(url: str) -> str | None:
+    """Normalizes `http://`/`https://` to `ws://`/`wss://` for redirect."""
+    if url.startswith(("ws://", "wss://")):
+        return url
+    if url.startswith("http://"):
+        return "ws://" + url.removeprefix("http://")
+    if url.startswith("https://"):
+        return "wss://" + url.removeprefix("https://")
+    return None
 
 
 def _wire(params: BaseModel) -> dict[str, object]:

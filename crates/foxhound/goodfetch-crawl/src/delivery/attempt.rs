@@ -816,6 +816,7 @@ struct HttpRun {
     encoding: Option<String>,
     url: Option<String>,
     removed_fields: RemovedFields,
+    lesson: Option<goodfetch_frontier::Lesson>,
 }
 
 /// What a run on the `browser` tier gave: the handler's answer, the
@@ -1195,7 +1196,10 @@ impl On<'_> {
                 drop(self.lease.restage());
                 self.escalate(tiering, choice, BLOCKED).await
             }
-            _ => run.answer,
+            _ => {
+                self.lessons.note_if(!run.answer.unanswered(), run.lesson);
+                run.answer
+            }
         }
     }
 
@@ -1878,7 +1882,7 @@ impl On<'_> {
             return ended;
         }
         tiers.commit_cached(&page_id).await;
-        self.learn(tiers, &page_id, how).await;
+        let lesson = self.read_lesson(tiers, &page_id, how).await;
         self.in_flight
             .lock()
             .await
@@ -1906,20 +1910,29 @@ impl On<'_> {
             encoding: encoding.map(|encoding| encoding.encoding),
             url,
             removed_fields,
+            lesson,
         })
     }
 
-    /// Notes what the run `how` names, its page `page_id` served and past
-    /// its Page check, teaches the Frontier ([`Lessons::learn`]). Only a
-    /// run that may commit teaches: a sample's runs on a cheaper tier are
-    /// discarded for the browser's, whatever they find, so they teach
-    /// nothing (ADR 0020's #768 note).
-    async fn learn(&self, tiers: &FetchTiers, page_id: &PageId, how: Chosen) {
-        if !matches!(how, Chosen::Sample(_)) {
-            self.lessons
-                .learn(tiers, page_id, &self.leased.crawl_request)
-                .await;
+    /// Reads what the run `how` names, its page `page_id` served and past
+    /// its Page check, teaches the Frontier ([`Lessons::read`]). Only a
+    /// run that may commit reads a lesson: a sample's runs on a cheaper
+    /// tier are discarded for the browser's, whatever they find, so they
+    /// teach nothing (ADR 0020's #768 note). The caller notes it with
+    /// [`Lessons::note_if`] only when the run is not escalated or moved to
+    /// the browser (issue 1775).
+    async fn read_lesson(
+        &self,
+        tiers: &FetchTiers,
+        page_id: &PageId,
+        how: Chosen,
+    ) -> Option<goodfetch_frontier::Lesson> {
+        if matches!(how, Chosen::Sample(_)) {
+            return None;
         }
+        self.lessons
+            .read(tiers, page_id, &self.leased.crawl_request)
+            .await
     }
 
     /// How the run `how` names on `choice` ends before its handler runs,
@@ -2636,6 +2649,7 @@ fn escalated_unhandled(code: &str, message: &str, call: &'static str) -> HttpRun
         encoding: None,
         url: None,
         removed_fields: RemovedFields::EMPTY,
+        lesson: None,
     }
 }
 

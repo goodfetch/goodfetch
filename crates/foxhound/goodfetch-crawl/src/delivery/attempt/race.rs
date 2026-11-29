@@ -196,8 +196,9 @@ impl On<'_> {
                 ) {
                     let _ = run.charging.reclassify_request_as_cache_hit().await;
                 }
-                self.lessons
-                    .learn(tiers, page_id, &leased.crawl_request)
+                let lesson = self
+                    .lessons
+                    .read(tiers, page_id, &leased.crawl_request)
                     .await;
                 record_tier(
                     &run.trace,
@@ -241,7 +242,10 @@ impl On<'_> {
                             .await;
                         (answer, false)
                     }
-                    _ => (answer, true),
+                    _ => {
+                        self.lessons.note_if(!answer.unanswered(), lesson);
+                        (answer, true)
+                    }
                 };
                 (answer, by_first)
             }

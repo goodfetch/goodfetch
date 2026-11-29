@@ -31,17 +31,20 @@ impl Lessons {
         Self(learns(run).then_some(invariants))
     }
 
-    /// Notes what the page `page_id` the tiers fetched for `request`
+    /// Reads what the page `page_id` the tiers fetched for `request`
     /// teaches: each redirect hop its chain followed, its page signature
-    /// and its `rel=canonical`. A Run that does not learn reads no
-    /// signature and notes nothing.
-    pub(super) async fn learn(&self, tiers: &FetchTiers, page_id: &PageId, request: &CrawlRequest) {
-        let Some(invariants) = &self.0 else {
-            return;
-        };
-        let Some(lesson) = tiers.lesson(page_id).await else {
-            return;
-        };
+    /// and its `rel=canonical`. Returns `None` when the Run does not learn
+    /// (reading no signature) or when the tier has no lesson for the page.
+    /// The caller notes the lesson with [`Self::note_if`] only once its run
+    /// commits rather than escalating or moving to the browser (issue 1775).
+    pub(super) async fn read(
+        &self,
+        tiers: &FetchTiers,
+        page_id: &PageId,
+        request: &CrawlRequest,
+    ) -> Option<goodfetch_frontier::Lesson> {
+        self.0.as_ref()?;
+        let lesson = tiers.lesson(page_id).await?;
         let mut noted = lesson_of(&lesson.redirects);
         if let Some(signed) = lesson.signed
             && let Ok(url) = Url::parse(&signed.url)
@@ -55,7 +58,16 @@ impl Lessons {
                 canonical: signed.canonical.as_ref(),
             });
         }
-        invariants.note(noted);
+        Some(noted)
+    }
+
+    /// Notes `lesson`, read by [`Self::read`], with the Frontier when
+    /// `commits` holds. Nothing when the Run does not learn or `lesson` is
+    /// absent.
+    pub(super) fn note_if(&self, commits: bool, lesson: Option<goodfetch_frontier::Lesson>) {
+        if commits && let (Some(invariants), Some(lesson)) = (&self.0, lesson) {
+            invariants.note(lesson);
+        }
     }
 
     /// Notes what the redirect hops `redirects` a chain followed before a

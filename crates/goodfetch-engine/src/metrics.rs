@@ -71,9 +71,19 @@ struct Instruments {
 pub struct StorageHolds(&'static str);
 
 impl StorageHolds {
-    /// Wraps a protocol-declared `holds` label value.
-    pub const fn new(value: &'static str) -> Self {
-        Self(value)
+    /// Wraps a protocol-declared [`SharedType::SampledFolder`](goodfetch_protocol::catalog::SharedType::SampledFolder)
+    /// `holds` label value.
+    pub const fn from_shared_type(
+        value: &'static goodfetch_protocol::catalog::SharedTypeValue,
+    ) -> Self {
+        assert!(
+            matches!(
+                value.shared_type,
+                goodfetch_protocol::catalog::SharedType::SampledFolder
+            ),
+            "StorageHolds requires a SharedType::SampledFolder value"
+        );
+        Self(value.name)
     }
 
     /// Its wire value for the `holds` metric label.

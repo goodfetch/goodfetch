@@ -16,24 +16,29 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io::{Read as _, Write as _};
+#[cfg(target_os = "linux")]
+use std::net::SocketAddr;
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use goodfetch_engine::warc::{self, RecordType};
+#[cfg(target_os = "linux")]
 use goodfetch_protocol::catalog::Product;
+#[cfg(target_os = "linux")]
 use goodfetch_protocol::home::DaemonFile;
-use goodfetch_test_client::{Attached, DaemonClient, Hello, HomeLayout};
+use goodfetch_test_client::Attached;
+#[cfg(target_os = "linux")]
+use goodfetch_test_client::{DaemonClient, Hello, HomeLayout};
+use goodfetch_test_support::{Canaries, Output, SecretKind, TestEnv};
+#[cfg(target_os = "linux")]
 use goodfetch_test_support::{
-    Canaries, MESSAGE_DEADLINE, Output, SecretKind, TestEnv, browser_cache, fill_filesystem,
-    free_filesystem, inside_mount, tmpfs_mounted, tmpfs_mounted_home,
+    Foreground, MESSAGE_DEADLINE, StorageMetrics, browser_cache, fill_filesystem, free_filesystem,
+    inside_mount, ops_get, tmpfs_mounted, tmpfs_mounted_home, wait_storage_metrics_at,
 };
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -773,6 +778,7 @@ fn failed_warc_write_stops_run_resumably_and_resume_continues_same_files() {
     assert_warc_has_responses(&warc_path, &["/p1", "/p2"]);
 }
 
+#[cfg(target_os = "linux")]
 fn drive_until_critical_stop(
     engine: &mut Attached,
     env: &TestEnv,
@@ -837,6 +843,7 @@ fn drive_until_critical_stop(
 /// the exact same WARC file and finishes with valid records from both halves.
 ///
 /// Covers: story:6-303, setting:warc.enabled, setting:storage.critical_free
+#[cfg(target_os = "linux")]
 #[test]
 fn warc_filesystem_at_critical_stops_run_resumably_and_resume_continues() {
     const MIB: u64 = 1 << 20;
@@ -1088,164 +1095,16 @@ fn secret_canaries_are_absent_from_warc_files() {
     assert_secret_warc_masked_and_clean(&files[0], &canaries);
 }
 
-/// Sends a minimal HTTP/1.1 GET request to the ops listener and returns
-/// `(status_code, body)`.
-fn ops_get(address: SocketAddr, path: &str, token: Option<&str>) -> (u16, String) {
-    let mut stream = TcpStream::connect(address).expect("connect to ops listener");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .expect("set read timeout");
-    let mut req = format!("GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n");
-    if let Some(token) = token {
-        let _ = write!(req, "Authorization: Bearer {token}\r\n");
-    }
-    req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).expect("write request");
-    let mut raw = String::new();
-    stream.read_to_string(&mut raw).expect("read response");
-    let (head, body) = raw.split_once("\r\n\r\n").expect("HTTP header separator");
-    let status = head
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse::<u16>().ok())
-        .expect("HTTP status code");
-    (status, body.to_owned())
-}
-
-/// Parses Prometheus text exposition lines for `goodfetch_storage_*` metrics
-/// into `(metric_name, holds_label) -> value`.
-fn scrape_storage_metrics(address: SocketAddr, token: &str) -> BTreeMap<(String, String), String> {
-    let (status, body) = ops_get(address, "/metrics", Some(token));
-    assert_eq!(status, 200, "GET /metrics failed: {body}");
-    let mut out = BTreeMap::new();
-    for line in body.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let Some((metric_and_labels, value)) = trimmed.rsplit_once(' ') else {
-            continue;
-        };
-        let Some((name, rest)) = metric_and_labels.split_once('{') else {
-            continue;
-        };
-        if !name.starts_with("goodfetch_storage_") {
-            continue;
-        }
-        let Some(labels) = rest.strip_suffix('}') else {
-            continue;
-        };
-        for pair in labels.split(',') {
-            if let Some(quoted) = pair.trim().strip_prefix("holds=") {
-                let holds = quoted.trim_matches('"').to_owned();
-                out.insert((name.to_owned(), holds), value.to_owned());
-            }
-        }
-    }
-    out
-}
-
-/// Polls `/metrics` until `goodfetch_storage_level{holds="warc"}` equals
-/// `expected_level`.
-fn wait_warc_storage_level(
-    address: SocketAddr,
-    token: &str,
-    expected_level: &str,
-) -> BTreeMap<(String, String), String> {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let metrics = scrape_storage_metrics(address, token);
-        if metrics
-            .get(&("goodfetch_storage_level".to_owned(), "warc".to_owned()))
-            .map(String::as_str)
-            == Some(expected_level)
-        {
-            return metrics;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "goodfetch_storage_level{{holds=\"warc\"}} never reached {expected_level}: {metrics:#?}"
-        );
-        thread::sleep(Duration::from_millis(50));
-    }
-}
-
-/// A foreground Foxhound Daemon with its stdout JSON log lines read on a
-/// background thread, terminated cleanly on drop.
-struct OpsDaemon {
-    process: goodfetch_test_support::Process,
-    lines: mpsc::Receiver<String>,
-    logged: Vec<Value>,
-}
-
-impl OpsDaemon {
-    fn spawn(env: &TestEnv, mut command: std::process::Command) -> Self {
-        command.env("GOODFETCH_BROWSERS_PATH", browser_cache(env).unwrap());
-        let process = env.spawn(command.stderr(Stdio::null())).unwrap();
-        let stdout = process.child().stdout.take().unwrap();
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { return };
-                if tx.send(line).is_err() {
-                    return;
-                }
-            }
-        });
-        Self {
-            process,
-            lines: rx,
-            logged: Vec::new(),
-        }
-    }
-
-    fn wait_record(&mut self, message: &str) -> Value {
-        if let Some(found) = self
-            .logged
-            .iter()
-            .find(|fields| fields["message"].as_str() == Some(message))
-        {
-            return found.clone();
-        }
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let line = self.lines.recv_timeout(remaining).unwrap_or_else(|_| {
-                panic!("daemon never logged `{message}`; saw: {:#?}", self.logged)
-            });
-            if let Ok(record) = serde_json::from_str::<Value>(&line) {
-                let fields = record["fields"].clone();
-                let matched = fields["message"].as_str() == Some(message);
-                self.logged.push(fields.clone());
-                if matched {
-                    return fields;
-                }
-            }
-        }
-    }
-
-    fn pid(&mut self) -> u32 {
-        self.process.child().id()
-    }
-}
-
-impl Drop for OpsDaemon {
-    fn drop(&mut self) {
-        let _ = self.process.child().kill();
-        let _ = self.process.child().wait();
-    }
-}
-
 /// Starts a Foxhound foreground Daemon with an ops listener and `warc.folder`
 /// mounted on its own tmpfs of `size` bytes while home/run state stays on the
 /// normal disk.
+#[cfg(target_os = "linux")]
 fn start_ops_daemon_with_warc_mount(
     env: &TestEnv,
     warc_dir: &Path,
     size: u64,
 ) -> (
-    OpsDaemon,
+    Foreground,
     SocketAddr,
     String,
     goodfetch_test_support::DaemonEndpoint,
@@ -1263,13 +1122,14 @@ fn start_ops_daemon_with_warc_mount(
     ));
     let mut command = tmpfs_mounted(env, warc_dir, size, FOXHOUND);
     command.args(["daemon", "run"]);
-    let mut daemon = OpsDaemon::spawn(env, command);
-    let ops_addr: SocketAddr = daemon.wait_record("the ops listener serves")["address"]
+    command.env("GOODFETCH_BROWSERS_PATH", browser_cache(env).unwrap());
+    let mut daemon = Foreground::spawned(env, &mut command);
+    let ops_addr: SocketAddr = daemon.logged_record("the ops listener serves")["address"]
         .as_str()
         .unwrap()
         .parse()
         .unwrap();
-    let daemon_addr: SocketAddr = daemon.wait_record("the foreground Daemon serves")["endpoint"]
+    let daemon_addr: SocketAddr = daemon.logged_record("the foreground Daemon serves")["endpoint"]
         .as_str()
         .unwrap()
         .parse()
@@ -1283,7 +1143,8 @@ fn start_ops_daemon_with_warc_mount(
     (daemon, ops_addr, ops_token, endpoint, daemon_token)
 }
 
-fn assert_storage_level(metrics: &BTreeMap<(String, String), String>, holds: &str, expected: &str) {
+#[cfg(target_os = "linux")]
+fn assert_storage_level(metrics: &StorageMetrics, holds: &str, expected: &str) {
     assert_eq!(
         metrics
             .get(&("goodfetch_storage_level".to_owned(), holds.to_owned()))
@@ -1302,6 +1163,7 @@ fn assert_storage_level(metrics: &BTreeMap<(String, String), String>, holds: &st
 /// crawl with valid WARC output.
 ///
 /// Covers: story:13-214, setting:warc.folder, setting:warc.enabled, setting:storage.critical_free, setting:ops.address
+#[cfg(target_os = "linux")]
 #[test]
 fn warc_only_storage_critical_reports_holds_warc_while_readyz_follows_run_state() {
     const MIB: u64 = 1 << 20;
@@ -1312,7 +1174,7 @@ fn warc_only_storage_critical_reports_holds_warc_while_readyz_follows_run_state(
     let warc_dir = env.folder().join("warc-mount");
     let (mut daemon, ops_addr, ops_token, endpoint, daemon_token) =
         start_ops_daemon_with_warc_mount(&env, &warc_dir, SIZE);
-    let pid = daemon.pid();
+    let pid = daemon.process.child().id();
 
     let site = LocalHttpSite::start(BTreeMap::from([
         (
@@ -1325,16 +1187,12 @@ fn warc_only_storage_critical_reports_holds_warc_while_readyz_follows_run_state(
         ),
     ]));
 
-    let normal = wait_warc_storage_level(ops_addr, &ops_token, "0");
+    let normal = wait_storage_metrics_at(ops_addr, &ops_token, pid, &warc_dir, "warc", "0");
     assert_storage_level(&normal, "run_state", "0");
-    assert!(normal.contains_key(&(
-        "goodfetch_storage_available_bytes".to_owned(),
-        "warc".to_owned()
-    )));
     assert_eq!(ops_get(ops_addr, "/readyz", None).0, 200);
 
     let filler = fill_filesystem(pid, &warc_dir, CRITICAL_ROOM);
-    let critical = wait_warc_storage_level(ops_addr, &ops_token, "2");
+    let critical = wait_storage_metrics_at(ops_addr, &ops_token, pid, &warc_dir, "warc", "2");
     assert_storage_level(&critical, "run_state", "0");
     assert_eq!(ops_get(ops_addr, "/readyz", None).0, 200);
 
@@ -1377,7 +1235,7 @@ fn warc_only_storage_critical_reports_holds_warc_while_readyz_follows_run_state(
     );
 
     free_filesystem(&filler);
-    wait_warc_storage_level(ops_addr, &ops_token, "0");
+    wait_storage_metrics_at(ops_addr, &ops_token, pid, &warc_dir, "warc", "0");
 
     let resumed = client.call_handling("start-2", "crawl.start", &start_params, &mut handle);
     assert_eq!(resumed["result"]["started_as"], "resumed", "{resumed}");
@@ -1398,4 +1256,7 @@ fn warc_only_storage_critical_reports_holds_warc_while_readyz_follows_run_state(
             .iter()
             .any(|r| r.record_type() == RecordType::Response)
     );
+
+    drop(client);
+    assert!(daemon.terminate());
 }

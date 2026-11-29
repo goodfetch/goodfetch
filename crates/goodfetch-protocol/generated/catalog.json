@@ -3882,7 +3882,8 @@
             "run_state",
             "home",
             "trace",
-            "temp"
+            "temp",
+            "warc"
           ]
         }
       ],
@@ -3902,7 +3903,8 @@
             "run_state",
             "home",
             "trace",
-            "temp"
+            "temp",
+            "warc"
           ]
         }
       ],
@@ -3922,7 +3924,8 @@
             "run_state",
             "home",
             "trace",
-            "temp"
+            "temp",
+            "warc"
           ]
         }
       ],

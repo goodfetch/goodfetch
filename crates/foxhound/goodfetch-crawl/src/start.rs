@@ -634,8 +634,8 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
         .with_run_of_call(Arc::new(tiers.clone()))
         .with_attempt_staging(Arc::new(staging))
         .with_sampled_folder(
-            goodfetch_engine::StorageHolds::new(
-                goodfetch_protocol::foxhound::warc::SAMPLED_FOLDER_WARC,
+            goodfetch_engine::StorageHolds::from_shared_type(
+                &goodfetch_protocol::foxhound::warc::WARC_SAMPLED_FOLDER,
             ),
             Arc::new(|settings| {
                 settings

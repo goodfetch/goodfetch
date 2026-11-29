@@ -111,8 +111,8 @@ impl CrawlRun {
                     .watch_essential_folder(
                         run.identity.id().clone(),
                         folder.clone(),
-                        goodfetch_engine::StorageHolds::new(
-                            goodfetch_protocol::foxhound::warc::SAMPLED_FOLDER_WARC,
+                        goodfetch_engine::StorageHolds::from_shared_type(
+                            &goodfetch_protocol::foxhound::warc::WARC_SAMPLED_FOLDER,
                         ),
                     )
                     .await;

@@ -9,8 +9,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{
-    Authority, Entries, Instrument, Metric, MetricLabel, ProtocolVersion, Setting, SharedType,
-    SharedTypeValue, Stability, ValueKind,
+    Authority, Entries, Instrument, LabelValues, Metric, MetricLabel, ProtocolVersion, Setting,
+    SharedType, SharedTypeValue, Stability, ValueKind,
 };
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
@@ -108,10 +108,11 @@ pub const SAMPLED_FOLDER_VALUES: [SharedTypeValue; 4] = [
     },
 ];
 
-/// The `holds` label of the storage metrics: every [`SampledFolder`].
+/// The `holds` label of the storage metrics: every [`SampledFolder`]
+/// (including Product-contributed values of [`SharedType::SampledFolder`]).
 pub const HOLDS_LABEL: MetricLabel = MetricLabel {
     name: "holds",
-    values: || crate::wire_name::all(&SampledFolder::ALL),
+    values: LabelValues::SharedType(SharedType::SampledFolder),
 };
 
 /// `goodfetch.storage.available` (ADR 0122): the space left on each

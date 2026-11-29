@@ -138,9 +138,6 @@ field-leak goodfetch_engine::runs::progress::Progressing::storage
 field-leak goodfetch_engine::runs::progress::Progressing::typed_parts
 field-leak goodfetch_engine::runs::progress::Progressing::writer
 field-leak goodfetch_engine::tasks::state_actor::StateActor::owner
-field-leak goodfetch_fetch_tier::tiers::Decoding::not_document
-field-leak goodfetch_fetch_tier::tiers::SessionTransports::config
-field-leak goodfetch_fetch_tier::transports::Resolver::egress
 field-leak goodfetch_foxhound::crawl::context::Attempt::connection
 field-leak goodfetch_foxhound::crawl::context::Attempt::declared
 field-leak goodfetch_foxhound::crawl::context::Attempt::page
@@ -256,7 +253,6 @@ module-cycle goodfetch_collie_client::generated::events,goodfetch_collie_client:
 module-cycle goodfetch_conformance::protocol::cases::blocking_off,goodfetch_conformance::protocol::cases::clean_up
 module-cycle goodfetch_conformance::protocol::cases::formats::content_modes,goodfetch_conformance::protocol::cases::formats::extractor
 module-cycle goodfetch_conformance::protocol::connection,goodfetch_conformance::protocol::gateway,goodfetch_conformance::protocol::plugin,goodfetch_conformance::protocol::target
-module-cycle goodfetch_fetch_tier::xpath::syntax,goodfetch_fetch_tier::xpath::tokens
 module-cycle goodfetch_page::cdp::children,goodfetch_page::cdp::driver,goodfetch_page::cdp::masking,goodfetch_page::cdp::paused
 module-cycle goodfetch_page::cdp::driver::carry,goodfetch_page::cdp::driver::page_reader,goodfetch_page::cdp::driver::popups
 module-cycle goodfetch_protocol::foxhound::crawl,goodfetch_protocol::foxhound::declaration,goodfetch_protocol::foxhound::frontier,goodfetch_protocol::foxhound::hook,goodfetch_protocol::foxhound::outcomes,goodfetch_protocol::foxhound::report
@@ -276,7 +272,6 @@ shallow-module goodfetch_engine::tasks
 shallow-module goodfetch_engine::tls
 shallow-module goodfetch_engine::trace
 shallow-module goodfetch_engine::transport
-shallow-module goodfetch_fetch_tier::driver
 shallow-module goodfetch_foxhound::crawl::context
 shallow-module goodfetch_protocol::catalog
 tangle goodfetch_collie::executable::daemon::Machine,goodfetch_collie::executable::daemon::foreground::configured,goodfetch_collie::executable::daemon::foreground::reach
@@ -284,7 +279,6 @@ tangle goodfetch_collie::linked::Opening,goodfetch_collie::linked::ProductConnec
 tangle goodfetch_engine::composition::params::Content,goodfetch_engine::composition::params::Items,goodfetch_engine::composition::params::Members,goodfetch_engine::composition::params::Object,goodfetch_engine::composition::params::Outer,goodfetch_engine::composition::params::Seed,goodfetch_engine::composition::params::Strict,goodfetch_engine::composition::params::Variant,goodfetch_engine::composition::params::Wrap,goodfetch_engine::composition::params::preamble::Noted
 tangle goodfetch_engine::politeness::Erased,goodfetch_engine::politeness::SharedRule,goodfetch_engine::politeness::Take,goodfetch_engine::politeness::memory::Store
 tangle goodfetch_engine::runs::CleanUpRules,goodfetch_engine::runs::Closing,goodfetch_engine::runs::Command,goodfetch_engine::runs::Live,goodfetch_engine::runs::LiveRun,goodfetch_engine::runs::Recording,goodfetch_engine::runs::Registry,goodfetch_engine::runs::Resumed,goodfetch_engine::runs::RunParts,goodfetch_engine::runs::Runs,goodfetch_engine::runs::RunsSetup,goodfetch_engine::runs::Shared,goodfetch_engine::runs::Started,goodfetch_engine::runs::clean_up::CleanUpVersions,goodfetch_engine::runs::end::RunEnd,goodfetch_engine::runs::exceptions_used,goodfetch_engine::runs::kept_settings,goodfetch_engine::runs::opening::Decisions,goodfetch_engine::runs::opening::Opening,goodfetch_engine::runs::parts,goodfetch_engine::runs::periodic_checkpoints,goodfetch_engine::runs::report_storage_failed,goodfetch_engine::runs::stop_at_safe_point,goodfetch_engine::runs::trace_changes,goodfetch_engine::runs::warn_over_charged,goodfetch_engine::runs::watch_safe_points
-tangle goodfetch_fetch_tier::tiers::FetchTiers,goodfetch_fetch_tier::tiers::calls::answer,goodfetch_fetch_tier::tiers::calls::answered,goodfetch_fetch_tier::tiers::calls::body,goodfetch_fetch_tier::tiers::calls::navigated,goodfetch_fetch_tier::tiers::calls::navigation::navigate,goodfetch_fetch_tier::tiers::calls::on_browser,goodfetch_fetch_tier::tiers::calls::replayed::arm,goodfetch_fetch_tier::tiers::calls::replayed::armed,goodfetch_fetch_tier::tiers::calls::replayed::replay,goodfetch_fetch_tier::tiers::calls::replayed::tell,goodfetch_fetch_tier::tiers::calls::request,goodfetch_fetch_tier::tiers::calls::url_waited,goodfetch_fetch_tier::tiers::calls::waited
 tangle goodfetch_page::cdp::driver::Browser,goodfetch_page::cdp::driver::BrowserState,goodfetch_page::cdp::driver::PageDriver,goodfetch_page::cdp::driver::popups::OnPopup,goodfetch_page::cdp::driver::popups::PopupHandler,goodfetch_page::cdp::driver::popups::Popups,goodfetch_page::cdp::driver::prepare,goodfetch_page::cdp::driver::service_workers::OnWorker,goodfetch_page::cdp::driver::service_workers::ServiceWorkerChoices,goodfetch_page::cdp::driver::service_workers::ServiceWorkers
 tangle goodfetch_page::interception::PageState,goodfetch_page::interception::navigations::Pending
 tangle goodfetch_page::pool::Browsers,goodfetch_page::pool::Hold,goodfetch_page::pool::InBrowser,goodfetch_page::pool::Opening,goodfetch_page::pool::PlaceCommand,goodfetch_page::pool::Pool,goodfetch_page::pool::Pooled,goodfetch_page::pool::Seat,goodfetch_page::pool::SeatShared,goodfetch_page::pool::Shared,goodfetch_page::pool::keep_place,goodfetch_page::pool::lock

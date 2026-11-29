@@ -86,7 +86,7 @@ use serde::Serialize;
 use serde_json::value::RawValue;
 use url::Url;
 
-use super::{FetchTiers, ServedPage, lock};
+use super::{Served as ServedState, ServedPage};
 use crate::driver::{FetchFailure, Fetched, Hop, fetch};
 use crate::gate::{self, Gate, HandOver};
 use crate::redirects;
@@ -103,7 +103,7 @@ mod replayed;
 /// answers from the document, or params that do not read, which the call's
 /// handler refuses.
 pub(super) fn answer(
-    tiers: &FetchTiers,
+    tiers: &Arc<ServedState>,
     page_id: &PageId,
     operation: &'static str,
     params: ReadParams<'_>,
@@ -183,7 +183,7 @@ pub(super) fn answer(
         }
         name if name == PAGE_REQUEST.name => {
             let params: PageRequestParams = read::<PageRequestParams>(params)?.clone();
-            let tiers = tiers.clone();
+            let tiers = Arc::clone(tiers);
             let page_id = page_id.clone();
             Some(Box::pin(async move {
                 let response = request(&tiers, &page_id, page, params).await?;
@@ -215,7 +215,7 @@ pub(super) fn answer(
 /// `page`: reached when its URL already matches, else a call its tier
 /// cannot serve, a static document never navigating by itself.
 fn url_waited(
-    tiers: &FetchTiers,
+    tiers: &ServedState,
     page_id: &PageId,
     page: &ServedPage,
     operation: &'static str,
@@ -235,7 +235,7 @@ fn url_waited(
 /// The navigation `operation`, with `params`, of the served page
 /// `page_id`, `page`: `None` for params that do not read.
 fn navigated(
-    tiers: &FetchTiers,
+    tiers: &Arc<ServedState>,
     page_id: &PageId,
     page: Arc<ServedPage>,
     operation: &'static str,
@@ -247,7 +247,7 @@ fn navigated(
         name if name == PAGE_GO_BACK.name => Step::Back,
         _ => Step::Forward,
     };
-    let tiers = tiers.clone();
+    let tiers = Arc::clone(tiers);
     let page_id = page_id.clone();
     Some(Box::pin(async move {
         let navigated = navigate(&tiers, &page_id, page, step, operation).await?;
@@ -268,7 +268,7 @@ fn navigated(
 /// `page_id`, `page`: a `page.request`'s or a navigation's body, kept, or
 /// its crawl request's own document's, stored once asked for.
 fn body(
-    tiers: &FetchTiers,
+    tiers: &Arc<ServedState>,
     page_id: &PageId,
     page: Arc<ServedPage>,
     operation: &'static str,
@@ -292,7 +292,7 @@ fn body(
     let Some((run, url, request_id, body)) = own else {
         return ready(Err(tiers.unserved(page_id, operation, false)));
     };
-    let tiers = tiers.clone();
+    let tiers = Arc::clone(tiers);
     let page_id = page_id.clone();
     Box::pin(async move {
         let stored = run
@@ -312,15 +312,12 @@ fn body(
 /// `response.body` of its response reads the bytes kept; `None` for any
 /// other call or page, which the page crate answers.
 pub(super) fn on_browser(
-    tiers: &FetchTiers,
+    tiers: &ServedState,
     page_id: &PageId,
     operation: &'static str,
     params: ReadParams<'_>,
 ) -> Option<Served> {
-    let held = lock(&tiers.served.pages)
-        .browser
-        .get(page_id)
-        .and_then(|read| read.not_document.clone())?;
+    let held = tiers.browser_not_document(page_id)?;
     if Row::of(operation).is_some_and(Row::reads_document) {
         return Some(ready(Err(not_document(&held.content_type, operation))));
     }
@@ -434,14 +431,14 @@ enum Wait {
 /// document already meets it; any other, which a static document never
 /// meets later, is a call its tier cannot serve.
 fn waited(
-    tiers: &FetchTiers,
+    tiers: &Arc<ServedState>,
     page_id: &PageId,
     page: Arc<ServedPage>,
     operation: &'static str,
     selector: String,
     wait: Wait,
 ) -> Served {
-    let tiers = tiers.clone();
+    let tiers = Arc::clone(tiers);
     let page_id = page_id.clone();
     Box::pin(async move {
         let document = Arc::clone(&page.document);
@@ -521,7 +518,7 @@ pub(crate) fn matches(
 /// through the gate and checking that attempt's lease first; its
 /// response's body is kept for `response.body`.
 async fn request(
-    tiers: &FetchTiers,
+    tiers: &ServedState,
     page_id: &PageId,
     page: Arc<ServedPage>,
     params: PageRequestParams,
@@ -743,7 +740,7 @@ fn location(fetched: &Fetched) -> Option<Url> {
 /// got, as the call answers it, its body kept in `files`, its Run's, for
 /// `response.body`.
 async fn answered(
-    tiers: &FetchTiers,
+    tiers: &ServedState,
     page_id: &PageId,
     files: &RunFiles,
     fetched: Fetched,

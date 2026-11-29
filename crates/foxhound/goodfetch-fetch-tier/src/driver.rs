@@ -28,7 +28,6 @@
 //! fetch's, never sent again.
 
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -37,7 +36,7 @@ use encoding_rs::Encoding;
 use goodfetch_engine::CallError;
 use goodfetch_engine::clock::Clock;
 use goodfetch_engine::deadline::Deadline;
-use goodfetch_engine::egress::{Gate, Policy, Refused, RequestKind};
+use goodfetch_engine::egress::Refused;
 use goodfetch_engine::happy_eyeballs::FamilyUnavailable;
 use goodfetch_engine::response_limits::{BodyFailure, Decoding, Limits};
 use goodfetch_engine::settings::Resolved;
@@ -51,7 +50,7 @@ use goodfetch_protocol::page::{
 };
 use goodfetch_protocol::settings::{TIMEOUT_FIRST_BYTE, TIMEOUT_NAVIGATION};
 use goodfetch_protocol::tls::CertificateFailure;
-use url::{Host, Url};
+use url::Url;
 
 use crate::charset::Streamed;
 use crate::content_types::{Accepts, declared, typed};
@@ -552,7 +551,7 @@ pub struct Fetched {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OwnDocument<'a> {
     /// Its Label's `crawl.content_types` (ADR 0119): a response it does
-    /// not take answers as [`fetch_accepting`] says.
+    /// not take answers as [`fetch_with`] says.
     pub(crate) accepts: &'a Accepts,
     /// `fetch.encoding`, which its text is read under.
     pub(crate) encoding: Option<&'static Encoding>,
@@ -615,9 +614,36 @@ pub async fn fetch(
     fetch_on(transport, hop, Reuse::Allowed, bounds, clock, None, None).await
 }
 
-/// [`fetch`] keeping only the first `keep` bytes of the decoded body, the
-/// read stopped there: a robots.txt's or a signal file's first 500 KiB,
-/// which is all RFC 9309 has a crawler parse.
+/// How a crate-internal fetch differs from [`fetch`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FetchOptions<'a> {
+    /// Whether the first send may reuse an idle connection.
+    pub(crate) reuse: Reuse,
+    /// A crawl request's own document: judged by its Label's
+    /// `crawl.content_types` (ADR 0119), with a refused response's body
+    /// dropped and its type in [`Fetched::unaccepted`]; a document its head
+    /// types as HTML or XHTML has its text read as its bytes arrive, in
+    /// [`Fetched::text`].
+    pub(crate) own: Option<OwnDocument<'a>>,
+    /// The most decoded bytes kept, the read stopped there: a robots.txt's
+    /// or a signal file's first 500 KiB, which is all RFC 9309 has a
+    /// crawler parse.
+    pub(crate) keep: Option<usize>,
+}
+
+impl Default for FetchOptions<'_> {
+    fn default() -> Self {
+        Self {
+            reuse: Reuse::Allowed,
+            own: None,
+            keep: None,
+        }
+    }
+}
+
+/// [`fetch`] with crate-internal [`FetchOptions`]: connection reuse (a
+/// hedge's [`Reuse::Never`], ADR 0040), a crawl request's own-document
+/// handling (ADR 0119), or a decoded-byte cap.
 ///
 /// # Errors
 ///
@@ -626,67 +652,23 @@ pub async fn fetch(
 /// # Cancel safety
 ///
 /// As [`fetch`]'s.
-pub(crate) async fn fetch_start(
+pub(crate) async fn fetch_with(
     transport: &dyn Transport,
     hop: &Hop,
     bounds: &FetchBounds,
     clock: &Clock,
-    keep: usize,
+    options: FetchOptions<'_>,
 ) -> Result<Fetched, FetchFailure> {
     fetch_on(
         transport,
         hop,
-        Reuse::Allowed,
+        options.reuse,
         bounds,
         clock,
-        None,
-        Some(keep),
+        options.own,
+        options.keep,
     )
     .await
-}
-
-/// [`fetch`] of a crawl request's hop for its `own` document: judged by
-/// its Label's `crawl.content_types` (ADR 0119), a response that would
-/// reach the handler with a type it does not take answers with its body
-/// dropped and its type in [`Fetched::unaccepted`], unread once its head
-/// named the type; a document its head types as HTML or XHTML has its
-/// text read as its bytes arrive, in [`Fetched::text`].
-///
-/// # Errors
-///
-/// As [`fetch`]'s.
-///
-/// # Cancel safety
-///
-/// As [`fetch`]'s.
-pub(crate) async fn fetch_accepting(
-    transport: &dyn Transport,
-    hop: &Hop,
-    bounds: &FetchBounds,
-    clock: &Clock,
-    own: Option<OwnDocument<'_>>,
-) -> Result<Fetched, FetchFailure> {
-    fetch_on(transport, hop, Reuse::Allowed, bounds, clock, own, None).await
-}
-
-/// [`fetch`] on a new connection, never one an earlier hop left: a
-/// hedge's (ADR 0040).
-///
-/// # Errors
-///
-/// As [`fetch`]'s.
-///
-/// # Cancel safety
-///
-/// As [`fetch`]'s.
-pub(crate) async fn fetch_anew(
-    transport: &dyn Transport,
-    hop: &Hop,
-    bounds: &FetchBounds,
-    clock: &Clock,
-    own: Option<OwnDocument<'_>>,
-) -> Result<Fetched, FetchFailure> {
-    fetch_on(transport, hop, Reuse::Never, bounds, clock, own, None).await
 }
 
 /// `hop` as it leaves on `transport`: the headers the transport's Session
@@ -752,8 +734,7 @@ fn unaccepted_fetched(url: Url, sent: Sent, refused: String) -> Fetched {
 }
 
 /// [`fetch`] whose first send goes on a connection `reuse` allows, of an
-/// `own` document as [`fetch_accepting`] says, keeping what `keep` says
-/// as [`fetch_start`] does.
+/// `own` document and `keep` cap as [`fetch_with`] says.
 async fn fetch_on(
     transport: &dyn Transport,
     hop: &Hop,
@@ -867,7 +848,7 @@ struct Reading<'a> {
     sniffed: Option<&'a Accepts>,
     /// `network.max_body_size`, which the bytes received never pass either.
     limits: &'a Limits,
-    /// The most decoded bytes kept ([`fetch_start`]).
+    /// The most decoded bytes kept ([`FetchOptions::keep`]).
     keep: Option<usize>,
 }
 
@@ -971,29 +952,4 @@ fn truncated(url: &str, received: usize, expected: Option<u64>) -> CallError {
             expected,
         },
     )
-}
-
-/// Judges a hop to `url` under the Session's egress policy `egress` before
-/// anything is sent (ADR 0017): its URL, and the address the URL names in
-/// place of a host, which no resolver answers: a transport connects to it
-/// without a lookup, and a proxy, which would connect to it, is never sent
-/// it.
-///
-/// # Errors
-///
-/// [`Refused`] by the domain policy, or by the address check for an address
-/// a page may not reach.
-pub(crate) fn judged(url: &Url, egress: &Policy) -> Result<(), Refused> {
-    let judged = Gate::Session {
-        policy: egress,
-        kind: RequestKind::Fetch,
-    }
-    .judge(url.as_str())?;
-    let address = match url.host() {
-        Some(Host::Ipv4(address)) => IpAddr::V4(address),
-        Some(Host::Ipv6(address)) => IpAddr::V6(address),
-        _ => return Ok(()),
-    };
-    let port = url.port_or_known_default().unwrap_or_default();
-    judged.addresses(&[SocketAddr::new(address, port)])
 }

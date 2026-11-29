@@ -32,7 +32,7 @@ use goodfetch_protocol::settings::TIMEOUT_WAIT;
 use tokio::sync::oneshot;
 use url::Url;
 
-use super::super::{FetchTiers, Replayed, ServedPage, Waiter, lock};
+use super::super::{Replayed, Served, ServedPage, Waiter};
 use super::{answered, encoded, ready, sent};
 
 /// Arms `page.wait_for_response` or `page.wait_for_request_finished`,
@@ -43,7 +43,7 @@ use super::{answered, encoded, ready, sent};
     reason = "the param's three states as the protocol carries them (ADR 0080): absent, `null` or a duration"
 )]
 pub(super) fn arm(
-    tiers: &FetchTiers,
+    tiers: &Arc<Served>,
     page_id: &PageId,
     page: &ServedPage,
     operation: &'static str,
@@ -59,16 +59,8 @@ pub(super) fn arm(
         Err(unsupported) => return ready(Err(unsupported.into())),
     };
     let (answer, answered) = oneshot::channel();
-    {
-        let mut pages = lock(&tiers.served.pages);
-        let Some(replaying) = pages.replays.get_mut(page_id) else {
-            drop(pages);
-            return ready(Err(tiers.unserved(page_id, operation, true)));
-        };
-        replaying
-            .waiters
-            .retain(|waiter| !waiter.answer.is_closed());
-        replaying.waiters.push(Waiter { pattern, answer });
+    if !tiers.arm_waiter(page_id, Waiter { pattern, answer }) {
+        return ready(Err(tiers.unserved(page_id, operation, true)));
     }
     let deadline = match timeout {
         Some(timeout) => timeout.map(Duration::from_millis),
@@ -80,7 +72,7 @@ pub(super) fn arm(
             .map(|settings| settings.resolved().get::<Duration>(&TIMEOUT_WAIT)),
     };
     let clock = page.document.run.identity.clock();
-    let tiers = tiers.clone();
+    let tiers = Arc::clone(tiers);
     let page_id = page_id.clone();
     Box::pin(async move {
         let waited = async {
@@ -105,18 +97,8 @@ pub(super) fn arm(
 /// Replays the calls of the plan of the served page `page_id` for the
 /// document it reached at `document`, while a wait is armed; the waits none
 /// answers are told so, and escalate.
-pub(super) async fn replay(tiers: &FetchTiers, page_id: &PageId, document: &Url) {
-    let Some(mut replay) = lock(&tiers.served.pages)
-        .replays
-        .get(page_id)
-        .filter(|replaying| {
-            replaying
-                .waiters
-                .iter()
-                .any(|waiter| !waiter.answer.is_closed())
-        })
-        .map(|replaying| replaying.plan.replay(document))
-    else {
+pub(super) async fn replay(tiers: &Served, page_id: &PageId, document: &Url) {
+    let Some(mut replay) = tiers.start_replay(page_id, document) else {
         return;
     };
     let Some(run) = tiers
@@ -212,34 +194,12 @@ pub(super) async fn replay(tiers: &FetchTiers, page_id: &PageId, document: &Url)
 }
 
 /// Whether a wait is armed on the served page `page_id`.
-fn armed(tiers: &FetchTiers, page_id: &PageId) -> bool {
-    lock(&tiers.served.pages)
-        .replays
-        .get(page_id)
-        .is_some_and(|replaying| {
-            replaying
-                .waiters
-                .iter()
-                .any(|waiter| !waiter.answer.is_closed())
-        })
+fn armed(tiers: &Served, page_id: &PageId) -> bool {
+    tiers.has_armed_waiters(page_id)
 }
 
 /// Tells every wait armed on the served page `page_id` matching `url` (or all
 /// armed waits when `url` is `None`) what came of the replay.
-fn tell(tiers: &FetchTiers, page_id: &PageId, url: Option<&str>, replayed: &Replayed) {
-    let mut pages = lock(&tiers.served.pages);
-    let Some(replaying) = pages.replays.get_mut(page_id) else {
-        return;
-    };
-    let (matched, waiting): (Vec<Waiter>, Vec<Waiter>) = match url {
-        Some(url) => replaying
-            .waiters
-            .drain(..)
-            .partition(|waiter| waiter.pattern.matches(url)),
-        None => (std::mem::take(&mut replaying.waiters), Vec::new()),
-    };
-    replaying.waiters = waiting;
-    for waiter in matched {
-        let _ = waiter.answer.send(replayed.clone());
-    }
+fn tell(tiers: &Served, page_id: &PageId, url: Option<&str>, replayed: &Replayed) {
+    tiers.tell_waiters(page_id, url, replayed);
 }

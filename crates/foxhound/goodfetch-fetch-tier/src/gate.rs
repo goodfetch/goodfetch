@@ -115,11 +115,12 @@ use url::Url;
 use crate::chain::{Gating, HopGate, Skip, Stop};
 use crate::content_types::ContentTypes;
 use crate::discovered_api::Capture;
-use crate::driver::{Hop, judged};
+use crate::driver::Hop;
 use crate::site_preferences::{
     self, AfterRobotsTxt, Reading, RefusedBy, Request, RobotsTxtCopies, SitePreferences,
 };
 use crate::transports::AddressCheck;
+use crate::transports::judged;
 use crate::use_signals::UseSignals;
 
 /// Fetches a site file at a location for a Run, a robots.txt or an AI-use

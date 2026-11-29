@@ -41,6 +41,19 @@ pub use write::{
     TRUNCATED_DISCONNECT, WRITER_VERSION, WarcInfo, Writer, sha256_digest, warc_date,
 };
 
+/// Strips a trailing `.warc.gz` or `.warc` suffix (ASCII case-insensitive),
+/// returning the stem before the extension.
+pub(crate) fn strip_warc_extension(name: &str) -> Option<&str> {
+    let bytes = name.as_bytes();
+    if bytes.len() >= 8 && bytes[bytes.len() - 8..].eq_ignore_ascii_case(b".warc.gz") {
+        return Some(&name[..name.len() - 8]);
+    }
+    if bytes.len() >= 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".warc") {
+        return Some(&name[..name.len() - 5]);
+    }
+    None
+}
+
 /// The two bytes a gzip member starts with (RFC 1952).
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 

@@ -259,6 +259,7 @@ mod unbuilt_settings;
 mod url_fragments;
 mod use_signals;
 mod waiting;
+mod warc;
 mod workers;
 mod writer_lock;
 

@@ -334,6 +334,9 @@ pub(super) struct Tiering {
     permit: Option<Permitting>,
     /// Continuous crawl revisit plan for this attempt (ADR 0139).
     revisit: RevisitPlan,
+    /// Per-attempt WARC capture tap when `warc.enabled` is true (ADRs 0105
+    /// and 0122).
+    warc: Option<goodfetch_fetch_tier::WarcCapture>,
 }
 
 /// What an attempt whose Session sends from its own transport asks the
@@ -381,7 +384,23 @@ impl Tiering {
             escalating: None,
             permit: None,
             revisit: RevisitPlan::default(),
+            warc: None,
         }
+    }
+
+    /// Attaches a per-attempt WARC capture tap to this tiering's HTTP
+    /// transports (ADRs 0105 and 0122).
+    pub(super) fn with_warc(mut self, capture: goodfetch_fetch_tier::WarcCapture) -> Self {
+        if let Some(http) = &self.http {
+            self.http = Some(http.with_warc_capture(capture.clone()));
+        }
+        if let Some(transport) = &mut self.transport
+            && let Some(http) = &transport.http
+        {
+            transport.http = Some(http.with_warc_capture(capture.clone()));
+        }
+        self.warc = Some(capture);
+        self
     }
 
     /// Attaches the Continuous crawl [`RevisitPlan`] to this attempt.
@@ -632,6 +651,9 @@ pub(super) struct Attempt {
     /// The race it was, with its first request's latency, once its
     /// document arrived.
     pub(super) raced: Option<(Raced, Duration)>,
+    /// Sanitized HTTP exchanges captured for WARC output during this attempt
+    /// (ADRs 0105 and 0122); empty when `warc.enabled` is false.
+    pub(super) warc_exchanges: Vec<goodfetch_engine::response_recording::SanitizedExchange>,
     /// The site's answer to its request's own document, when the engine
     /// fetched it, on any tier: its domain's Politeness reads it whatever
     /// the handler made of the page (the `backoff_classes` rule).
@@ -790,6 +812,15 @@ pub(super) async fn attempt(
         answer,
         sampled,
         raced,
+        warc_exchanges: if ran {
+            tiering
+                .warc
+                .as_ref()
+                .map(goodfetch_fetch_tier::WarcCapture::take)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        },
     }
 }
 

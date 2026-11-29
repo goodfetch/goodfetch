@@ -6,7 +6,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 use goodfetch_test_support::{
-    CRASH_DUMP_VARIABLE, CrashDumps, ProcessesAlive, TOOLS_VARIABLE, TestEnv,
+    CRASH_DUMP_VARIABLE, CrashDumps, DROP_KEPT_FOLDER_VARIABLE, ProcessesAlive, TOOLS_VARIABLE,
+    TestEnv,
 };
 
 use crate::{TEST_ENV, manifest, probe, shell};
@@ -27,6 +28,32 @@ fn a_kept_folder_is_listed_on_failure() {
     assert!(!output.status.success());
     assert!(Path::new(kept).is_dir(), "{kept}");
     assert!(Path::new(kept).starts_with(env.folder()), "{kept}");
+}
+
+#[test]
+fn a_kept_folder_is_removed_on_failure_when_drop_kept_folder_is_set() {
+    let env = TestEnv::new();
+    let before: Vec<_> = std::fs::read_dir(env.folder())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+
+    let output = probe(&env, "probe::fails_with_a_test_env")
+        .env(DROP_KEPT_FOLDER_VARIABLE, "1")
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let after: Vec<_> = std::fs::read_dir(env.folder())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(!output.status.success());
+    assert!(
+        !stderr.contains("goodfetch-test-folder-kept="),
+        "unexpected kept folder line: {stderr}"
+    );
+    assert_eq!(after, before);
 }
 
 /// A failed in-memory test's folder is kept in the temporary folder on

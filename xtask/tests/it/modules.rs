@@ -751,3 +751,37 @@ fn nested_submodule_table_for_no_module_fails(#[case] key: &str) {
     );
     assert_eq!(outcome.code, 1);
 }
+
+#[test]
+fn forbidden_import_in_generated_module_fails() {
+    let workspace = Workspace::from_fixture("modules");
+    workspace.write(
+        ROOT,
+        b"mod clock;\nmod dispatch;\nmod generated;\nmod retry;\n",
+    );
+    workspace.write(
+        MODULES_FILE,
+        b"[modules]\nclock = []\ngenerated = [\"clock\"]\nretry = [\"clock\"]\ndispatch = [\"retry\"]\n\n[submodules.retry]\nbackoff = [\"policy\"]\npolicy = []\n",
+    );
+    workspace.write(
+        "crates/goodfetch-engine/src/generated.rs",
+        b"pub mod handles;\n",
+    );
+    let mut handles = module_of(1005, "//! Generated.");
+    handles.push_str("pub fn bad() { crate::dispatch::send(); }\n");
+    workspace.write(
+        "crates/goodfetch-engine/src/generated/handles.rs",
+        handles.as_bytes(),
+    );
+
+    let outcome = workspace.xtask(&["modules"]);
+
+    assert_eq!(
+        outcome.findings(),
+        vec![finding(
+            "forbidden-import",
+            "goodfetch-engine/generated->dispatch"
+        )]
+    );
+    assert_eq!(outcome.code, 1);
+}

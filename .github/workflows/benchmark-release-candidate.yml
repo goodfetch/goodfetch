@@ -1,0 +1,106 @@
+# Release-candidate benchmark job and nightly Performance series (spec #130,
+# issue 147; ADRs 0025, 0064, 0071, 0076, 0094 and 0108).
+#
+# Stays disabled in the repository's Actions settings on merge until enabled.
+# Triggers only on release-candidate tags, nightly schedule on main's head, and
+# manual dispatch — never on pull_request or pull_request_target. Runs on a
+# standard hosted runner per ADR 0108's amendment of 2026-11-22, and labels
+# runs outside a rented reference host as `local-controlled` (ADR 0076).
+name: benchmark-release-candidate
+
+on:
+  push:
+    tags:
+      - "v*-rc.*"
+  schedule:
+    - cron: "37 2 * * *"
+  workflow_dispatch:
+    inputs:
+      candidate_version:
+        description: "Release-candidate tag or version label (defaults to ref name)"
+        required: false
+        default: ""
+        type: string
+      mode:
+        description: "Release-gate mode (release or patch-correctness-only)"
+        required: false
+        default: "release"
+        type: choice
+        options:
+          - release
+          - patch-correctness-only
+      gate_input_path:
+        description: "Path to ReleaseGateInput JSON produced by a benchmark campaign (defaults to bench/results/<version>/gate-input.json if present)"
+        required: false
+        default: ""
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: benchmark-release-candidate-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    name: benchmark
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Check out commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the toolchains, tools and runtimes
+        uses: ./.github/actions/host-tools # zizmor: ignore[self-repository] actionlint lacks the $/ form
+        with:
+          target: x86_64-unknown-linux-gnu
+      - name: Deny outbound traffic (local benchmark families only)
+        run: ci/egress/egress.sh deny
+      - name: Refuse the Egress canary
+        run: ci/egress/egress.sh canary
+      - name: "Live check: release-candidate benchmark gate"
+        env:
+          CANDIDATE_VERSION: ${{ inputs.candidate_version || github.ref_name }}
+          BENCH_MODE: ${{ inputs.mode || 'release' }}
+          BENCH_GATE_INPUT: ${{ inputs.gate_input_path }}
+          HOST_CLASS: local-controlled
+          RESULTS_ROOT: bench/results
+        run: >-
+          ci/egress/under-deny.sh cargo run --quiet --locked --bin xtask --
+          results live-run --job benchmark-release-candidate.yml#benchmark
+          --junit target/junit/live.xml
+      - name: Check that the deny refused nothing else
+        if: always()
+        run: ci/egress/egress.sh check
+      - name: Record the job's context beside its JUnit files
+        if: always()
+        run: ci/junit-context.sh
+      - name: Sanitize benchmark artifact suffix
+        id: artifact-name
+        if: always()
+        env:
+          RAW_VERSION: ${{ inputs.candidate_version || github.ref_name }}
+        run: |
+          safe=$(printf '%s' "$RAW_VERSION" | tr '/' '-' | tr -cd 'A-Za-z0-9._-')
+          echo "suffix=${safe:-local}" >>"$GITHUB_OUTPUT"
+      - name: Scan outputs for secrets before upload
+        id: leaks
+        if: always()
+        run: ci/leaks.sh target/junit bench/results
+      - name: Upload Live check JUnit files
+        if: always() && steps.leaks.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: junit-benchmark-live-linux-x64-1
+          path: target/junit/
+          if-no-files-found: ignore
+      - name: Upload benchmark summary and raw-data digest manifest
+        if: always() && steps.leaks.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: benchmark-results-${{ steps.artifact-name.outputs.suffix }}
+          path: bench/results/
+          if-no-files-found: ignore

@@ -129,6 +129,7 @@ mod release_assets;
 mod release_build;
 mod release_ceilings;
 mod release_clean_up_pin;
+mod release_cloud_run;
 mod release_deploy_smoke;
 mod release_digests;
 #[cfg(unix)]

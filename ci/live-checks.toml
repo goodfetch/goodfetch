@@ -94,3 +94,12 @@ run = "node ci/live/n8n-scanner.ts"
 [[live-check]]
 id = "release-gate"
 area = 2
+
+# Release-candidate Google Cloud Run gen2 deploy and smoke run (ADRs 0043, 0049,
+# 0064 and 0076; issue 209). Exit 75 marks inconclusive while the GCP project
+# prerequisite is declined under ADR 0076.
+[[live-check]]
+id = "cloud-run-deploy"
+area = 1
+job = "cloud-run-deploy.yml#deploy"
+run = "ci/release/cloud-run-deploy.sh"

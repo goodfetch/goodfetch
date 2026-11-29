@@ -27,7 +27,17 @@ name: results ingest
 on: # zizmor: ignore[dangerous-triggers]
   workflow_run:
     workflows:
-      [test health, diagnostic, release suite, coverage, docs, nightly, live, clean-up-rules-daily]
+      [
+        test health,
+        diagnostic,
+        release suite,
+        coverage,
+        docs,
+        nightly,
+        live,
+        clean-up-rules-daily,
+        cloud-run-deploy,
+      ]
     types: [completed]
   schedule:
     - cron: "53 4 * * *"

@@ -538,3 +538,18 @@ reason = "It pushes passing Clean-up rules OCI artifacts to GHCR and signs them 
 [[outside]]
 job = "clean-up-rules-daily.yml#open-failure-issue"
 reason = "It opens a maintainer issue through GitHub's API when the daily gate fails without running the product."
+
+# Release-candidate Google Cloud Run deploy (issue 209; ADRs 0043, 0049, 0064 and 0076).
+[[named]]
+job = "cloud-run-deploy.yml#deploy"
+exception = "cloud-run-deploy"
+endpoints = [
+  "sts.googleapis.com:443",
+  "iamcredentials.googleapis.com:443",
+  "run.googleapis.com:443",
+  "artifactregistry.googleapis.com:443",
+  "oauth2.googleapis.com:443",
+  "ghcr.io:443",
+  "pkg-containers.githubusercontent.com:443",
+  "a.run.app:443",
+]

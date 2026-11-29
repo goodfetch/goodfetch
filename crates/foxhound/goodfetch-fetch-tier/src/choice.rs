@@ -819,24 +819,14 @@ fn secret_placeholders_of(name: &str, value: &Value) -> Result<Value, CallError>
 
 /// The Page check `value` the Label `name` sets, `None` for `null`.
 fn page_check_of(name: &str, value: &Value) -> Result<Option<PageCheck>, CallError> {
-    serde_json::from_value::<Option<PageCheck>>(value.clone()).map_err(|error| {
-        CallError::new(
-            &SETTING_INVALID,
-            format!(
-                "The Label `{name}` sets `{}` to {value}, which is no Page check: {error}.",
-                SESSION_PAGE_CHECK.name
-            ),
-            &SettingInvalidDetails {
-                key: SESSION_PAGE_CHECK.name.to_owned(),
-                layer: Some(SettingsLayer::Run),
-                reason: format!(
-                    "expected a Page check, `login_page` and `expected_page` each a page match of one `kind`: {error}"
-                ),
-                limit: None,
-                fix: None,
-            },
-        )
-    })
+    if value.is_null() {
+        return Ok(None);
+    }
+    (goodfetch_protocol::settings::page_check::PAGE_CHECK_SHAPE.check)(value)
+        .map_err(|reason| invalid(name, SESSION_PAGE_CHECK.name, value, &reason))?;
+    serde_json::from_value::<PageCheck>(value.clone())
+        .map(Some)
+        .map_err(|error| invalid(name, SESSION_PAGE_CHECK.name, value, &error.to_string()))
 }
 
 /// The tier a crawl request takes, and who forced it, if anyone did.

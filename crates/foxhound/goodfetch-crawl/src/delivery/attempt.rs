@@ -2062,10 +2062,6 @@ impl On<'_> {
     /// One run of the attempt on a live Lightpanda CDP page (`lightpanda
     /// serve`, one process per Session), driven through `goodfetch-cdp` and
     /// `goodfetch-page`'s driver and interception (issue 1653).
-    #[expect(
-        clippy::too_many_lines,
-        reason = "mirrors browser_run's single linear sequence of hooks, open, provenance, handler, and close"
-    )]
     async fn on_light(
         &self,
         tiering: &Tiering,
@@ -3129,8 +3125,8 @@ fn escalated_unhandled(code: &str, message: &str, call: &'static str) -> HttpRun
 async fn judged(run: &RunIdentity, tiering: &Tiering, page_id: &PageId) -> Option<Judged> {
     let check = tiering.page_check.clone().or_else(|| run_page_check(run));
     match &check {
-        Some(check) => tiering.tiers.judge(page_id, check).await,
-        None => Some(Judged::Passed),
+        Some(check) if !check.off => tiering.tiers.judge(page_id, check).await,
+        _ => Some(Judged::Passed),
     }
 }
 

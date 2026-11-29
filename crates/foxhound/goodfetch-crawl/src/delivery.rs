@@ -1844,7 +1844,8 @@ impl Untouched {
                     let check = checks
                         .get(label)
                         .map(|&check| check.clone())
-                        .or_else(|| run_check.clone());
+                        .or_else(|| run_check.clone())
+                        .filter(|check| !check.off);
                     let own = demands.labels.get(label).unwrap_or(&demands.run);
                     let label_change_check = labels
                         .settings
@@ -1855,7 +1856,7 @@ impl Untouched {
                 .collect(),
             run: readers(
                 &demands.run,
-                run_check,
+                run_check.filter(|check| !check.off),
                 learns || (continuous && run_change_check.uses_signature()),
             ),
         }

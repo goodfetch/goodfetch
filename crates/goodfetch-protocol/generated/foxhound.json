@@ -48493,7 +48493,7 @@
       "clearable": true,
       "default": null,
       "deprecated": null,
-      "description": "The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`.",
+      "description": "The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text; or `{ off: true }` to switch the Page check off, built-in detector included. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. With `{ off: true }`, no Page check runs, pages are delivered unchecked, `session.page_check` is listed in `weakened`, and a crawl's Verdict is `needs_review` with a reason naming this key. Set at a Run, a connection or a Session's own `settings`.",
       "fixed_for_run": false,
       "name": "session.page_check",
       "product": "collie",
@@ -48509,7 +48509,7 @@
       ],
       "value": {
         "additionalProperties": false,
-        "description": "What `session.page_check` holds (ADR 0092): the Session's login page\nand its expected page, each optional. Without a login page no page is\njudged a login page; without an expected page every other page passes.",
+        "description": "What `session.page_check` holds (ADR 0092; ADR 0023): the Session's login\npage and its expected page, each optional, or `off: true` to switch the\nPage check off (built-in detector included). Without a login page no page\nis judged a login page; without an expected page every other page passes.",
         "properties": {
           "expected_page": {
             "anyOf": [
@@ -48738,12 +48738,17 @@
             ],
             "arrived_in": "0.1",
             "description": "The page a site shows instead of the expected page once the\nSession's login is lost."
+          },
+          "off": {
+            "arrived_in": "0.1",
+            "description": "Switches the Page check off, built-in detector included (ADR 0023;\nissue 3107). Cannot be combined with `login_page` or `expected_page`.",
+            "type": "boolean"
           }
         },
         "type": "object"
       },
       "weakening": null,
-      "weakens": false
+      "weakens": true
     },
     {
       "arrived_in": "0.1",

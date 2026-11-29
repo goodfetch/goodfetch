@@ -226,6 +226,15 @@ struct Read {
 /// Dropping the future may lose a Provenance entry.
 pub(crate) async fn judge(judging: &Judging<'_>, response: &PageResponse) -> Result<(), CallError> {
     let verdict = match &judging.checking.declared {
+        Some(declared) if declared.check.off => {
+            if wall_detection_active(judging.run) {
+                let read = read(judging, &[]).await?;
+                if let Some(wall) = read.wall.as_ref() {
+                    observe_detected_wall(judging, response, wall).await;
+                }
+            }
+            Ok(())
+        }
         Some(declared) => by_page_check(judging, declared, response).await,
         None => by_built_in(judging, response).await,
     };
@@ -242,6 +251,7 @@ async fn by_page_check(
     let PageCheck {
         login_page,
         expected_page,
+        ..
     } = &declared.check;
     let in_document: Vec<&PageMatch> = [login_page.as_ref(), expected_page.as_ref()]
         .into_iter()

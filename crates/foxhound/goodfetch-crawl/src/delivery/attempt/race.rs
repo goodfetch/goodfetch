@@ -181,76 +181,8 @@ impl On<'_> {
                 )
             }
             Won::First(served, facts) => {
-                // `served` is held until its handler answered, as
-                // `On::on_http` holds its own: an attempt abandoned while
-                // its handler runs, as an abort abandons it, closes its
-                // page as it drops, so the page never holds the Run's
-                // handles past the Run.
-                let page_id = served.page_id();
-                tiers.commit_cached(page_id).await;
-                if matches!(
-                    facts.origin,
-                    Some(
-                        goodfetch_protocol::foxhound::provenance::ResponseOrigin::ResponseCache { .. }
-                    )
-                ) {
-                    let _ = run.charging.reclassify_request_as_cache_hit().await;
-                }
-                let lesson = if leased.is_revisit {
-                    None
-                } else {
-                    self.lessons
-                        .read(tiers, page_id, &leased.crawl_request)
-                        .await
-                };
-                record_tier(
-                    &run.trace,
-                    leased,
-                    self.lease,
-                    (
-                        tier_provenance(
-                            &TierChoice {
-                                tier: sent_on,
-                                forced: None,
-                            },
-                            Chosen::Raced,
-                        ),
-                        false,
-                    ),
-                    facts.encoding,
-                    facts.certificate_exception,
-                    facts.origin,
-                )
-                .await;
-                let answer = first.handle(page_id, FetchTier::Http, facts.response).await;
-                let escalated = self.escalated(served.close());
-                // An escalation runs again in the browser, in the attempt's
-                // Session, whatever sent the first request.
-                let (answer, by_first) = match escalated {
-                    Some(call) if !answer.unanswered() => {
-                        // The browser's run takes a whole lease of its own, and
-                        // stages anew: what the first run staged goes with it.
-                        self.lease.renew(self.lease.length());
-                        self.lease.restage();
-                        let answer = self
-                            .browser(tiers, &BROWSER, Chosen::Escalated(call), blocking_off)
-                            .await;
-                        (answer, false)
-                    }
-                    None if self.moves(&answer, &FETCHED, Chosen::Raced) => {
-                        self.lease.renew(self.lease.length());
-                        self.lease.restage();
-                        let answer = self
-                            .browser(tiers, &BROWSER, Chosen::Escalated(BLOCKED), blocking_off)
-                            .await;
-                        (answer, false)
-                    }
-                    _ => {
-                        self.lessons.note_if(!answer.unanswered(), lesson);
-                        (answer, true)
-                    }
-                };
-                (answer, by_first)
+                self.after_race_first(first, (tiers, sent_on, blocking_off), served, facts)
+                    .await
             }
             Won::Navigation(page_id, response) => {
                 if let Some(refused) = refused_type(tiers, &page_id, &run.identity, leased).await {
@@ -274,6 +206,85 @@ impl On<'_> {
                 let answer = self.handle(&page_id, FetchTier::Browser, response).await;
                 tiers.close_browser(&page_id).await;
                 (answer, false)
+            }
+        }
+    }
+
+    /// Handles the `Won::First` outcome of [`Self::after_race`], committing
+    /// cache/lesson state and escalating to the browser if the handler or
+    /// Block classification moved the attempt.
+    async fn after_race_first(
+        &self,
+        first: &On<'_>,
+        (tiers, sent_on, blocking_off): (&FetchTiers, FetchTier, bool),
+        served: Served<'_>,
+        facts: Box<PageFacts>,
+    ) -> (Answer, bool) {
+        let (run, leased) = (self.run, self.leased);
+        // `served` is held until its handler answered, as `On::on_http` holds
+        // its own: an attempt abandoned while its handler runs, as an abort
+        // abandons it, closes its page as it drops, so the page never holds
+        // the Run's handles past the Run.
+        let page_id = served.page_id();
+        tiers.commit_cached(page_id).await;
+        if matches!(
+            facts.origin,
+            Some(goodfetch_protocol::foxhound::provenance::ResponseOrigin::ResponseCache { .. })
+        ) {
+            let _ = run.charging.reclassify_request_as_cache_hit().await;
+        }
+        let lesson = if leased.is_revisit {
+            None
+        } else {
+            self.lessons
+                .read(tiers, page_id, &leased.crawl_request)
+                .await
+        };
+        record_tier(
+            &run.trace,
+            leased,
+            self.lease,
+            (
+                tier_provenance(
+                    &TierChoice {
+                        tier: sent_on,
+                        forced: None,
+                    },
+                    Chosen::Raced,
+                ),
+                false,
+            ),
+            facts.encoding,
+            facts.certificate_exception,
+            facts.origin,
+        )
+        .await;
+        let answer = first.handle(page_id, FetchTier::Http, facts.response).await;
+        let escalated = self.escalated(served.close());
+        // An escalation runs again in the browser, in the attempt's Session,
+        // whatever sent the first request.
+        match escalated {
+            Some(call) if !answer.unanswered() => {
+                // The browser's run takes a whole lease of its own, and
+                // stages anew: what the first run staged goes with it.
+                self.lease.renew(self.lease.length());
+                self.lease.restage();
+                let answer = self
+                    .browser(tiers, &BROWSER, Chosen::Escalated(call), blocking_off)
+                    .await;
+                (answer, false)
+            }
+            None if self.moves(&answer, &FETCHED, Chosen::Raced) => {
+                self.lease.renew(self.lease.length());
+                self.lease.restage();
+                let answer = self
+                    .browser(tiers, &BROWSER, Chosen::Escalated(BLOCKED), blocking_off)
+                    .await;
+                (answer, false)
+            }
+            _ => {
+                self.lessons.note_if(!answer.unanswered(), lesson);
+                (answer, true)
             }
         }
     }

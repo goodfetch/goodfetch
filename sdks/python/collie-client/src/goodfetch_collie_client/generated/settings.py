@@ -1269,9 +1269,10 @@ class SessionPageCheckText(TypedDict):
 
 
 class SessionPageCheck(TypedDict):
-    """What `session.page_check` holds (ADR 0092): the Session's login page
-    and its expected page, each optional. Without a login page no page is
-    judged a login page; without an expected page every other page passes.
+    """What `session.page_check` holds (ADR 0092; ADR 0023): the Session's login
+    page and its expected page, each optional, or `off: true` to switch the
+    Page check off (built-in detector included). Without a login page no page
+    is judged a login page; without an expected page every other page passes.
     """
 
     expected_page: NotRequired[SessionPageCheckGlob | SessionPageCheckRegex | SessionPageCheckCSS | SessionPageCheckXpath | SessionPageCheckText | None]
@@ -1280,6 +1281,11 @@ class SessionPageCheck(TypedDict):
     login_page: NotRequired[SessionPageCheckGlob | SessionPageCheckRegex | SessionPageCheckCSS | SessionPageCheckXpath | SessionPageCheckText | None]
     """The page a site shows instead of the expected page once the
     Session's login is lost.
+    """
+
+    off: NotRequired[bool]
+    """Switches the Page check off, built-in detector included (ADR 0023;
+    issue 3107). Cannot be combined with `login_page` or `expected_page`.
     """
 
 
@@ -1446,7 +1452,7 @@ class ConnectionSessionSettings(TypedDict):
     """
 
     page_check: NotRequired[SessionPageCheck | None]
-    """The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`.
+    """The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text; or `{ off: true }` to switch the Page check off, built-in detector included. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. With `{ off: true }`, no Page check runs, pages are delivered unchecked, `session.page_check` is listed in `weakened`, and a crawl's Verdict is `needs_review` with a reason naming this key. Set at a Run, a connection or a Session's own `settings`.
 
     `session.page_check`.
     """
@@ -2650,7 +2656,7 @@ class RunSessionSettings(TypedDict):
     """
 
     page_check: NotRequired[SessionPageCheck | None]
-    """The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`.
+    """The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text; or `{ off: true }` to switch the Page check off, built-in detector included. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. With `{ off: true }`, no Page check runs, pages are delivered unchecked, `session.page_check` is listed in `weakened`, and a crawl's Verdict is `needs_review` with a reason naming this key. Set at a Run, a connection or a Session's own `settings`.
 
     `session.page_check`.
     """
@@ -3232,7 +3238,7 @@ class SessionSessionSettings(TypedDict):
     """
 
     page_check: NotRequired[SessionPageCheck | None]
-    """The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. Set at a Run, a connection or a Session's own `settings`.
+    """The Page check every page of a Session is judged against once its navigation reached its document: `login_page` and `expected_page`, each optional and each a page match, a URL glob or regular expression, a CSS or XPath selector, or a text; or `{ off: true }` to switch the Page check off, built-in detector included. A page matching its login page raises `logged_out` from the call that waited for its navigation; one matching neither, when an expected page is given, raises `page_check_failed`. None by default: the built-in detector then judges a page a login page when the navigation was redirected to a login path, or when the page shows one password field outside a login path, and Provenance marks each page it judged as weakly checked. With `{ off: true }`, no Page check runs, pages are delivered unchecked, `session.page_check` is listed in `weakened`, and a crawl's Verdict is `needs_review` with a reason naming this key. Set at a Run, a connection or a Session's own `settings`.
 
     `session.page_check`.
     """

@@ -63,6 +63,7 @@ fn demand() -> UntouchedDemand {
             expected_page: Some(PageMatch::Css {
                 selector: "p.sku".to_owned(),
             }),
+            off: false,
         }),
         signs: true,
         keeps: false,
@@ -254,6 +255,7 @@ fn streaming_demand() -> UntouchedDemand {
             expected_page: Some(PageMatch::Css {
                 selector: "h1, p.sku".to_owned(),
             }),
+            off: false,
         }),
         signs: false,
         keeps: false,

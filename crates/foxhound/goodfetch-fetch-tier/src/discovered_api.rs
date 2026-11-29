@@ -30,13 +30,10 @@
 //! Each series is replayed to its end before the next starts; the tier
 //! asks for a next call only while a wait remains unanswered.
 
-#![expect(
-    clippy::disallowed_types,
-    reason = "a capture's calls are pushed and read in one step each, never under another lock, so there is no lock order to test under loom (ADR 0060)"
-)]
-
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+
+use crate::sync::Mutex;
 
 use goodfetch_engine::response_limits::{Limits, parse_json};
 use goodfetch_page::page_value::{Kept, ObservedResponse, ResponseObserver};
@@ -75,10 +72,7 @@ impl Capture {
 
     /// The calls captured so far.
     pub fn calls(&self) -> Vec<Call> {
-        self.calls
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.calls.lock().clone()
     }
 }
 
@@ -111,10 +105,7 @@ impl ResponseObserver for Capture {
             }
             Some(_) | None => Value::Null,
         };
-        self.calls
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(Call { url, json });
+        self.calls.lock().push(Call { url, json });
     }
 }
 

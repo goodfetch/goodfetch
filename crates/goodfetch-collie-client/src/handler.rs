@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::pin::Pin;
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use goodfetch_protocol::catalog::ErrorCodeDefinition;
@@ -402,9 +402,9 @@ impl Streams {
         drop(pending);
     }
 
-    /// The streams state, which a panic elsewhere leaves as it was.
+    /// The streams state, panicking if an earlier panic interrupted it (ADR 0148).
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock()
     }
 }
 
@@ -492,7 +492,7 @@ impl futures_core::Stream for NamedHandlerStream {
     type Item = Result<HandlerCall, Error>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let mut rx = self.rx.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut rx = self.rx.lock();
         rx.poll_recv(cx).map(|item| item.map(Ok))
     }
 }

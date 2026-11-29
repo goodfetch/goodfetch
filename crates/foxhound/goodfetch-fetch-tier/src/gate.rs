@@ -320,11 +320,7 @@ pub struct RunHandOver {
 #[derive(Clone, Debug, Default)]
 pub struct FetchAdmission(Arc<AdmissionCell>);
 
-#[expect(
-    clippy::disallowed_types,
-    reason = "the admission is taken out in one step, never across an `.await` or under another lock, so there is no lock order to test under loom (ADR 0060)"
-)]
-type AdmissionCell = std::sync::Mutex<Option<HttpAdmission>>;
+type AdmissionCell = crate::sync::Mutex<Option<HttpAdmission>>;
 
 impl FetchAdmission {
     /// One holding `admission` until it is given back.
@@ -334,11 +330,7 @@ impl FetchAdmission {
 
     /// Gives the admission back, if no clone did yet.
     pub fn give_back(&self) {
-        let admission = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+        let admission = self.0.lock().take();
         drop(admission);
     }
 }

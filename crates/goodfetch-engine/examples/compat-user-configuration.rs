@@ -25,20 +25,39 @@ fn any_key(_: &Setting) -> bool {
     true
 }
 
+fn group_member_key(setting: &Setting) -> bool {
+    goodfetch_protocol::setting_scopes::group_member_sets(setting.name)
+}
+
 fn main() {
     let output = PathBuf::from(
         std::env::args_os()
             .nth(1)
             .expect("invariant: xtask compat passes the output folder"),
     );
-    let text = settings_corpus::every_key(&[("settings", any_key)]);
+    let text = settings_corpus::add_keys(
+        settings_corpus::every_key(&[("settings", any_key)]),
+        "group_member",
+        Some("member-a"),
+        group_member_key,
+    );
     let version = ProductVersion::parse(env!("CARGO_PKG_VERSION"))
         .expect("invariant: the crate's version is a Product version");
-    let files = std::iter::once((USER_CONFIGURATION_FILE.to_owned(), text)).chain(
-        settings_corpus::shaped_examples("settings", any_key)
+    let files = std::iter::once((USER_CONFIGURATION_FILE.to_owned(), text))
+        .chain(
+            settings_corpus::shaped_examples("settings", any_key)
+                .into_iter()
+                .map(|(name, text)| (format!("{name}.toml"), text)),
+        )
+        .chain(
+            settings_corpus::shaped_examples_under(
+                "group_member",
+                Some("member-a"),
+                group_member_key,
+            )
             .into_iter()
             .map(|(name, text)| (format!("{name}.toml"), text)),
-    );
+        );
     for (name, text) in files {
         for product in [Product::Collie, Product::Foxhound] {
             user_configuration(SettingsLayer::UserConfiguration, &text, product, &version)

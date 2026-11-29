@@ -6,20 +6,21 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
 
 use super::{read_certificates, read_private_key};
-use crate::sync::{Mutex, MutexGuard};
+use crate::sync::{Mutex, MutexGuard, OwnerSlot};
 use crate::tasks::TaskOwner;
 
 /// The certificate and key files a listener serves TLS with, and what it
 /// read in them last.
 pub struct ServingCertificate {
     files: Arc<ServingFiles>,
+    owner: OwnerSlot,
     current: Arc<Mutex<Current>>,
 }
 
@@ -27,6 +28,7 @@ impl Clone for ServingCertificate {
     fn clone(&self) -> Self {
         Self {
             files: Arc::clone(&self.files),
+            owner: self.owner.clone(),
             current: Arc::clone(&self.current),
         }
     }
@@ -117,9 +119,11 @@ impl ServingCertificate {
     pub fn open(certificate: PathBuf, key: PathBuf) -> Result<Self, ServingCertificateError> {
         let files = Arc::new(ServingFiles { certificate, key });
         let current = files.read()?;
+        let owner = OwnerSlot::new();
         Ok(Self {
             files,
-            current: Arc::new(Mutex::new(current)),
+            current: Arc::new(Mutex::owned(current, owner.state_owner())),
+            owner,
         })
     }
 
@@ -127,6 +131,7 @@ impl ServingCertificate {
     /// read again on `owner`'s blocking policy when either changed since
     /// the last read, or the last good one when they hold nothing usable.
     pub async fn acceptor(&self, owner: &TaskOwner) -> TlsAcceptor {
+        self.owner.bind(owner.state_owner());
         let files = Arc::clone(&self.files);
         let stamp = match owner.blocking(move || files.stamp()).await {
             Ok(stamp) => stamp,
@@ -165,7 +170,7 @@ impl ServingCertificate {
     /// What it serves with now; it is read or replaced in one step, never
     /// held across an `.await`.
     fn lock(&self) -> MutexGuard<'_, Current> {
-        self.current.lock().unwrap_or_else(PoisonError::into_inner)
+        self.current.lock()
     }
 }
 

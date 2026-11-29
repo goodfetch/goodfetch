@@ -17,8 +17,10 @@ use std::io::{self, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+
+use crate::sync::Mutex;
 
 /// Maximum concurrent connections bridged by the Linux `proxy_tcp` relay child.
 const MAX_RELAY_CONNECTIONS: usize = 128;
@@ -256,7 +258,7 @@ fn run_relay_child(control_fd: RawFd, listener: &TcpListener) -> ! {
         let _ = std::thread::Builder::new().spawn(move || {
             let _guard = guard;
             let upstream = {
-                let Ok(mut control_guard) = control.lock() else {
+                let Some(mut control_guard) = control.lock_if_live() else {
                     return;
                 };
                 if control_guard.write_all(&[CONNECT_REQUEST]).is_err() {

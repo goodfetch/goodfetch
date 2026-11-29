@@ -371,22 +371,6 @@ impl Events {
         }
     }
 
-    /// Opens a subscription that resumes after `after`, or starts with the
-    /// next event, taking `engine.system_info` too when `system_info`;
-    /// `None` once the stream has stopped.
-    ///
-    /// # Cancel safety
-    ///
-    /// Dropping the future after it was sent opens a subscription the
-    /// stream ends at its next event.
-    pub(crate) async fn subscribe(
-        &self,
-        after: Option<LastRead>,
-        system_info: bool,
-    ) -> Option<Subscription> {
-        self.subscribe_for_run(after, None, system_info).await
-    }
-
     /// Opens a subscription filtered to `run` (or all events when `None`),
     /// resuming after `after` (or starting with the next event when `None`);
     /// `None` once the stream has stopped.

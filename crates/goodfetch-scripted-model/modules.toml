@@ -2,4 +2,5 @@
 # (ADR 0126).
 [modules]
 reply = []
-scripted = ["reply"]
+scripted = ["reply", "sync"]
+sync = []

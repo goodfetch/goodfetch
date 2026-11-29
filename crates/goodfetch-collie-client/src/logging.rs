@@ -21,7 +21,7 @@
 //! does before its layers.
 
 use std::collections::BTreeMap;
-use std::sync::{OnceLock, PoisonError};
+use std::sync::OnceLock;
 
 use goodfetch_protocol::log::{LogEvent, LogLevel};
 use serde_json::Value;
@@ -231,7 +231,7 @@ fn is_identifier(segment: &str) -> bool {
 fn relayed(target: &str, level: Level) -> &'static Relayed {
     static KEPT: StaticMutex<BTreeMap<String, Vec<(Level, &'static Relayed)>>> =
         StaticMutex::new(BTreeMap::new());
-    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut kept = KEPT.lock();
     let key = if kept.len() < TARGETS_KEPT || kept.contains_key(target) {
         target
     } else {

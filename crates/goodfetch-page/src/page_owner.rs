@@ -135,13 +135,15 @@ impl RequestPart {
 /// 0146), written when a Page is kept and when it ends, which a call that
 /// acts as it arrives, before anything is awaited, reads. Clones share it.
 #[derive(Clone, Default)]
-pub(crate) struct PageOwners(
-    #[expect(
-        clippy::disallowed_types,
-        reason = "one map read and changed for one operation, never across another lock or an `.await`; the Sessions table's lock may be held around it, and is never taken under it, so there is no lock order to test under loom (ADR 0060)"
-    )]
-    Arc<std::sync::Mutex<BTreeMap<PageId, PageOwner>>>,
-);
+pub(crate) struct PageOwners(Arc<crate::sync::Mutex<BTreeMap<PageId, PageOwner>>>);
+
+impl PageOwners {
+    /// An empty table of open Pages' owners whose lock notifies `owner` on
+    /// panic (ADR 0148).
+    pub(crate) fn owned(owner: goodfetch_engine::sync::StateOwner) -> Self {
+        Self(Arc::new(crate::sync::Mutex::owned(BTreeMap::new(), owner)))
+    }
+}
 
 /// One thing asked of a Page's owner, with where its answer goes.
 enum Ask {
@@ -365,11 +367,9 @@ impl PageOwner {
 }
 
 impl PageOwners {
-    /// Locks the index, whose holders never panic while they hold it.
-    fn held(&self) -> std::sync::MutexGuard<'_, BTreeMap<PageId, PageOwner>> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// Locks the index; never reads past an interrupted lock (ADR 0148).
+    fn held(&self) -> crate::sync::MutexGuard<'_, BTreeMap<PageId, PageOwner>> {
+        self.0.lock()
     }
 
     /// Lists `owner`, the owner of the Page `page_id`, kept now.

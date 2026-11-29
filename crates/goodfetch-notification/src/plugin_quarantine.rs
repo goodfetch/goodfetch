@@ -119,11 +119,11 @@ mod tests {
 
     use goodfetch_engine::clock::Clock;
     use goodfetch_engine::run_state::{RunState, RunStateOptions};
+    use goodfetch_engine::sync::AsyncMutex as Mutex;
     use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
     use goodfetch_protocol::catalog::Product;
     use goodfetch_protocol::run::RunId;
     use goodfetch_test_support::TestEnv;
-    use tokio::sync::Mutex;
 
     use super::*;
     use crate::failure::Failure;

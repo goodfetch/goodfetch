@@ -12,14 +12,12 @@
 //! cookie for every site of `.com`; and it is bounded as a browser's is
 //! (STYLE.md, bounded memory), a `Set-Cookie` past [`MAX_SIZE`] bytes or
 //! past [`MAX_COOKIES`] kept being dropped.
-#![expect(
-    clippy::disallowed_types,
-    reason = "a jar and the table of jars are each read or written in one step, never across an `.await` or under another lock, so there is no lock order to test under loom (ADR 0060)"
-)]
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+
+use crate::sync::Mutex;
 
 use cookie_store::{Cookie, CookieStore, RawCookie};
 use goodfetch_protocol::foxhound::fetch::FetchTier;
@@ -43,12 +41,7 @@ pub(crate) struct Jar(Mutex<CookieStore>);
 impl fmt::Debug for Jar {
     /// How many cookies it holds, never one of them (STYLE.md, secrets).
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let held = self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter_any()
-            .count();
+        let held = self.0.lock().iter_any().count();
         formatter
             .debug_struct("Jar")
             .field("cookies", &held)
@@ -61,7 +54,7 @@ impl Jar {
     /// that match it, those of the longest path first, then by name; none
     /// when none matches.
     pub(crate) fn cookie(&self, url: &Url) -> Option<String> {
-        let jar = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let jar = self.0.lock();
         let mut matching: Vec<(usize, &str, &str)> = jar
             .matches(url)
             .into_iter()
@@ -90,7 +83,7 @@ impl Jar {
             .iter()
             .filter(|(name, _)| name == "set-cookie")
             .map(|(_, value)| value);
-        let mut jar = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut jar = self.0.lock();
         for value in set {
             if value.len() > MAX_SIZE {
                 continue;
@@ -162,21 +155,12 @@ pub(crate) struct Jars(Mutex<BTreeMap<SessionId, Arc<Jar>>>);
 impl Jars {
     /// The jar of `session`, empty at its first use.
     pub(crate) fn of(&self, session: &SessionId) -> Arc<Jar> {
-        Arc::clone(
-            self.0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .entry(session.clone())
-                .or_default(),
-        )
+        Arc::clone(self.0.lock().entry(session.clone()).or_default())
     }
 
     /// Drops the jar of `session`, retired: its cookies end with it.
     pub(crate) fn forget(&self, session: &SessionId) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(session);
+        self.0.lock().remove(session);
     }
 }
 

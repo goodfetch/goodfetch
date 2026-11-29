@@ -72,14 +72,12 @@
 //!
 //! Size: one page's event reader and the state its calls read, kept whole
 //! so each event changes that state in one place, under one lock.
-#![expect(
-    clippy::disallowed_types,
-    reason = "listeners and waiters are armed as their call arrives, before any `.await`: each lock guards one page's state or its refusals for one step, never across an `.await` or another of them (a request's refusal and its relay's error are taken before `state`), and the Tokio `watch` values updated under `state` never take one, so there is no lock order to test under loom (ADR 0060)"
-)]
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+
+use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_engine::clock::Clock;
@@ -200,11 +198,10 @@ impl Refusals {
     }
 }
 
-/// Locks `mutex`, whose holders never panic while they hold it.
+/// Locks `mutex`, panicking and ending its owner if an earlier panic
+/// interrupted its state (ADR 0148).
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex.lock()
 }
 
 /// What a page's events use of a live Run (ADR 0145): its identity, whose
@@ -428,7 +425,9 @@ pub(crate) struct Listening {
 
 impl Drop for Listening {
     fn drop(&mut self) {
-        let mut state = lock(&self.shared.state);
+        let Some(mut state) = self.shared.state.lock_on_drop() else {
+            return;
+        };
         if let Some(listeners) = state.listeners.get_mut(&self.event) {
             listeners.retain(|listener| listener.id != self.id);
             if listeners.is_empty() {
@@ -551,6 +550,7 @@ impl PageEvents {
     ) -> Self {
         let cdp = CdpPage::of(&driver);
         let followed = cdp.followed_events();
+        let state_owner = run.identity.owner().state_owner();
         let shared = Arc::new(Shared {
             page_id,
             cdp,
@@ -560,11 +560,14 @@ impl PageEvents {
             wait,
             clock: run.identity.clock(),
             log: Arc::new(RequestLog::new(&run.trace)),
-            state: Mutex::new(State {
-                url: "about:blank".to_owned(),
-                work: run.identity.metrics().counted_work().clone(),
-                ..State::default()
-            }),
+            state: Mutex::owned(
+                State {
+                    url: "about:blank".to_owned(),
+                    work: run.identity.metrics().counted_work().clone(),
+                    ..State::default()
+                },
+                state_owner,
+            ),
             changed: Notify::new(),
             gone: watch::Sender::new(false),
             closed: watch::Sender::new(false),

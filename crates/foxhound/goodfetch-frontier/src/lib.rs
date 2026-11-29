@@ -39,6 +39,7 @@ mod scope;
 pub mod seeds;
 pub mod sitemap;
 mod staged;
+mod sync;
 pub mod syndication;
 pub mod trap_links;
 mod unwritten;
@@ -59,8 +60,9 @@ pub use bounds::{Bounds, TABLES as BOUNDS_TABLES, completeness_reasons};
 pub use domain_key::{DomainKeys, host_of};
 pub use identity::{
     Declared, Hop, PendingVisit, Reached, TABLES as VISITED_TABLES, admit_hop, admit_reached,
-    ensure_forget_indexes, forget_stale, fuzz_url_key, hold_reached, read_lookup, redirect_hop,
-    redirect_reached, rewrite, stamp_unseen_visited, touch_visited, url_key, visit_pending,
+    canonical_identity, declared_key_of, ensure_forget_indexes, forget_stale, fuzz_url_key,
+    hold_reached, read_lookup, redirect_hop, redirect_reached, rewrite, stamp_unseen_visited,
+    touch_visited, url_key, visit_pending,
 };
 pub use invariants::Invariants;
 pub use learn::{

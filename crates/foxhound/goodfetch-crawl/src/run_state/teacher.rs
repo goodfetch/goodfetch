@@ -9,14 +9,11 @@
 //! and fills those queues again. The loop may hear of them before their
 //! batch commits: a read that starts once it has sees them.
 
-#![expect(
-    clippy::disallowed_types,
-    reason = "what a batch's end moved, guarded for one merge or one take, never held with another lock, across an await or while the run file is read, so there is no lock order to test under loom"
-)]
-
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::SystemTime;
+
+use crate::sync::Mutex;
 
 use goodfetch_counted_work::CountedWork;
 use goodfetch_engine::clock::Clock;
@@ -61,7 +58,7 @@ impl Taught {
             return;
         }
         {
-            let mut held = self.moved.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut held = self.moved.lock();
             held.0.extend(ids);
             held.1.and(changed);
         }
@@ -77,8 +74,7 @@ impl Taught {
     /// next take.
     pub(crate) async fn taken(&self) -> Moved {
         loop {
-            let moved =
-                std::mem::take(&mut *self.moved.lock().unwrap_or_else(PoisonError::into_inner));
+            let moved = std::mem::take(&mut *self.moved.lock());
             if !moved.0.is_empty() || !moved.1.is_empty() {
                 return moved;
             }

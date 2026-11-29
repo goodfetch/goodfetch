@@ -77,7 +77,7 @@ mod plugin_setup;
 mod plugin_shim;
 mod plugin_traffic;
 mod plugin_update;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod politeness_store;
 mod resolver_cache;
 // The Simulation's scenarios (ADR 0060), built only under `--cfg

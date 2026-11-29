@@ -1,7 +1,7 @@
 # Which of goodfetch-dataset's top-level modules may import which (ADR 0126).
 [modules]
 declaration = ["records", "rejections", "run_tables"]
-encoding = []
+encoding = ["sync"]
 erase = ["open"]
 export = ["declaration", "encoding", "open", "pipeline", "records"]
 open = ["declaration"]
@@ -14,3 +14,4 @@ rejections = []
 resume = ["declaration"]
 retention = []
 run_tables = []
+sync = []

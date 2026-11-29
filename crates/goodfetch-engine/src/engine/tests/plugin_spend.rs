@@ -96,7 +96,7 @@ fn spawn_scripted_peer(
             };
             let req: Value = serde_json::from_str(&line).unwrap();
             let call_id = req["id"].clone();
-            *calls_received.lock().unwrap() += 1;
+            *calls_received.lock() += 1;
             for (unit, quantity) in step.reports {
                 report_id += 1;
                 send_json(
@@ -329,7 +329,7 @@ fn run_plugin_spend_with_overrides(
             }
         })
         .collect();
-    let received = *calls_received.lock().unwrap();
+    let received = *calls_received.lock();
     (outcomes, report, received)
 }
 

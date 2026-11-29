@@ -4,13 +4,10 @@
 //! left unanswered, so a Session's close closes its own first. Each page
 //! leaves the list as it closes. The list is the browser owner's own
 //! (ADR 0146).
-#![expect(
-    clippy::disallowed_types,
-    reason = "each lock is held for one map operation, never across another lock or an `.await`, so there is no lock order to test under loom (ADR 0060)"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use crate::sync::{Mutex, MutexGuard};
 
 use goodfetch_cdp::generated::{browser, target};
 
@@ -24,7 +21,7 @@ pub(super) struct HiddenPages(Mutex<ByContext>);
 impl HiddenPages {
     /// Locks the list, which no panic leaves half-written.
     fn lock(&self) -> MutexGuard<'_, ByContext> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.lock()
     }
 
     /// The page `page` opened hidden in the context `context`.

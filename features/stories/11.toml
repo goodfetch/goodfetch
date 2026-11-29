@@ -2899,3 +2899,11 @@ milestone = "M2 Client surfaces"
 journey = true
 product = "foxhound"
 status = "active"
+
+[[story]]
+id = 1088
+title = "As a developer resuming a stopped crawl, I want a resume with a Label no longer declared refused with `label_unknown` before any work, a changed Plan file or seeds refused as `run_conflict`, and `crawl.keep_url_fragment` and the scope fixed for a Run's life, so that a resume continues the same crawl or says it cannot (ADRs 0093, 0102, 0120)."
+milestone = "M2 Client surfaces"
+journey = true
+product = "foxhound"
+status = "active"

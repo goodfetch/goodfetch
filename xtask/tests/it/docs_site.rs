@@ -211,6 +211,54 @@ fn render_propagates_names_part_product_onto_fenced_blocks() {
     );
 }
 
+#[test]
+fn render_expands_product_and_product_full_markers() {
+    let workspace = Workspace::from_fixture("docs-site");
+    workspace.append(
+        "docs/runs.md",
+        "\nWelcome to {{product_full}} ({{product}}).\n",
+    );
+
+    let outcome = workspace.xtask(&["docs-site", "render"]);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert!(
+        rendered(&workspace, "docs/collie/runs.md")
+            .contains("Welcome to Goodfetch Collie (Collie)."),
+        "Collie rendering should expand {{{{product_full}}}} and {{{{product}}}}"
+    );
+    assert!(
+        rendered(&workspace, "docs/foxhound/runs.md")
+            .contains("Welcome to Goodfetch Foxhound (Foxhound)."),
+        "Foxhound rendering should expand {{{{product_full}}}} and {{{{product}}}}"
+    );
+}
+
+#[test]
+fn render_copies_sibling_migration_before_files_to_matching_product_only() {
+    let workspace = Workspace::from_fixture("docs-site");
+    workspace.write(
+        "docs/migrate/from-playwright.mdx",
+        b"---\nproducts: [collie]\n---\n\nimport beforeCode from \"!!raw-loader!./before.ts\";\n\n# Migrate\n",
+    );
+    workspace.write("docs/migrate/before.ts", b"export const before = true;\n");
+
+    let outcome = workspace.xtask(&["docs-site", "render"]);
+
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    assert_eq!(
+        rendered(&workspace, "docs/collie/migrate/before.ts"),
+        "export const before = true;\n"
+    );
+    assert!(
+        !workspace
+            .path()
+            .join(format!("{SOURCE}/docs/foxhound/migrate/before.ts"))
+            .exists(),
+        "Collie-only migration guide sibling file must not be copied into Foxhound's section"
+    );
+}
+
 /// Every file under `folder`, relative to it, with `/` between its parts.
 fn walk(folder: &std::path::Path) -> Vec<String> {
     let mut files = Vec::new();

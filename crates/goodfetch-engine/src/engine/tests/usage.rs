@@ -30,7 +30,7 @@ use tokio::io::AsyncBufReadExt as _;
 use tokio::io::BufReader;
 
 use super::run::call;
-use super::{Client, attached_on, dependencies, engine_with, hello};
+use super::{Client, RecordingNotifier, attached_on, dependencies, engine_with, hello};
 use crate::call_error::CallError;
 use crate::composition::{CallContext, Contribution, Handler};
 use crate::engine::Dependencies;
@@ -1238,32 +1238,7 @@ fn a_run_reads_its_limits_again_at_the_interval_its_user_configuration_sets(
     );
 }
 
-/// Recording Notification dispatcher used by engine tests to prove that
-/// crossings, dead-engine reclaims and concurrent multi-engine races each
-/// deliver the expected `limit_threshold` Notifications once.
-#[derive(Clone, Default)]
-struct RecordingNotifier {
-    sent: std::sync::Arc<crate::sync::Mutex<Vec<crate::notification::EngineNotification>>>,
-}
-
-impl RecordingNotifier {
-    fn sent(&self) -> Vec<crate::notification::EngineNotification> {
-        self.sent.lock().clone()
-    }
-}
-
-impl crate::notification::NotificationDispatcher for RecordingNotifier {
-    fn dispatch(
-        &self,
-        _context: crate::EngineContext,
-        notification: crate::notification::EngineNotification,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
-        self.sent.lock().push(notification);
-        Box::pin(async { true })
-    }
-}
-
-fn engine_with_notifier(notifier: RecordingNotifier) -> crate::Engine {
+fn engine_with_notifier(notifier: super::RecordingNotifier) -> crate::Engine {
     engine_with(
         Product::Collie,
         Some(charging().with_notification_dispatcher(std::sync::Arc::new(notifier))),
@@ -1348,7 +1323,7 @@ fn reclaiming_a_dead_engines_slices_sends_unsent_threshold_notifications_once() 
 /// `100 %`) across all three engines, and "Needs you" lists one `limit_reached`
 /// item from the Usage ledger (ADR 0041).
 ///
-/// Covers: story:3-73, setting:usage.thresholds
+/// Covers: story:3-73, story:11-273, setting:usage.thresholds
 #[test]
 fn three_engines_crossing_one_limit_together_send_each_threshold_notification_once() {
     let env = TestEnv::new();
@@ -1449,4 +1424,97 @@ fn three_engines_crossing_one_limit_together_send_each_threshold_notification_on
     assert_eq!(items.len(), 1, "{listed}");
     assert_eq!(items[0]["kind"], json!("limit_reached"));
     assert_eq!(items[0]["details"]["amount"], json!(15));
+}
+
+/// Custom `usage.thresholds` set in user configuration (`configuration.toml`)
+/// override the default 50 % / 80 % / 100 % Notification percentages at the
+/// engine seam while 100 % still adds the ledger-kept "Needs you" item
+/// (ADR 0041).
+///
+/// Covers: story:11-273, setting:usage.thresholds
+#[test]
+fn custom_usage_thresholds_in_user_configuration_control_limit_threshold_notifications() {
+    let env = TestEnv::new();
+    let folder = env.home().join("1");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("configuration.toml"),
+        "version = \"0.1\"\n\n[settings]\nusage.thresholds = [25, 75]\n",
+    )
+    .unwrap();
+    let ledger = Ledger::at(env.home().join("usage-ledger.sqlite"), None);
+    let at: jiff::Timestamp = "2026-01-05T09:00:00Z".parse().unwrap();
+    ledger
+        .add_limit(
+            &goodfetch_protocol::usage::Limit {
+                scope: goodfetch_protocol::run::LimitScope {
+                    kind: "install".to_owned(),
+                    id: String::new(),
+                },
+                usage_kind: "requests".to_owned(),
+                currency: None,
+                period: None,
+                amount: 8,
+                must_understand: true,
+                set_by: goodfetch_protocol::run::LimitSetter::Person,
+            },
+            at,
+        )
+        .unwrap();
+
+    let notifier = RecordingNotifier::default();
+    let engine = engine_with_notifier(notifier.clone());
+    attached_on(&engine, &env, |mut client| async move {
+        client.send(&[hello("collie", "0.1")]).await;
+        let _ = client.next().await;
+        let _ = call(
+            &mut client,
+            1,
+            "run.start",
+            json!({ "run_id": "custom-thresholds" }),
+        )
+        .await;
+        let _ = call(
+            &mut client,
+            2,
+            "test.charge_live",
+            json!({ "run_id": "custom-thresholds", "amount": 8 }),
+        )
+        .await;
+        let _ = call(
+            &mut client,
+            3,
+            "run.finish",
+            json!({ "run_id": "custom-thresholds" }),
+        )
+        .await;
+    });
+
+    let sent = notifier.sent();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(
+        sent.iter()
+            .all(|n| n.event
+                == goodfetch_protocol::notifications::NotificationEvent::LIMIT_THRESHOLD),
+        "{sent:?}"
+    );
+    assert!(sent[0].title.contains("25 %"), "{sent:?}");
+    assert!(sent[1].title.contains("75 %"), "{sent:?}");
+
+    let reader = engine_with_notifier(RecordingNotifier::default());
+    let listed = attached_on(&reader, &env, |mut client| async move {
+        client.send(&[hello("collie", "0.1")]).await;
+        let _ = client.next().await;
+        call(
+            &mut client,
+            1,
+            "needs_you.list",
+            json!({ "kinds": ["limit_reached"] }),
+        )
+        .await
+    });
+    let items = listed["result"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{listed}");
+    assert_eq!(items[0]["kind"], json!("limit_reached"));
+    assert_eq!(items[0]["details"]["amount"], json!(8));
 }

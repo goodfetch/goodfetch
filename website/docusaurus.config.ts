@@ -29,6 +29,7 @@ const repoRoot = realpathSync(fileURLToPath(new URL("..", import.meta.url)));
 const docsDir = `${source}/docs`;
 const languageCheck = createLanguageCheck({
   docsDir,
+  repoRoot,
   outputPath: fileURLToPath(new URL("../target/docs-site/language-check.json", import.meta.url)),
 });
 const twoslashCheck = createTwoslashCheck({ docsDir, repoRoot });

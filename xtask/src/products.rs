@@ -119,6 +119,10 @@ impl Product {
 /// One Product's names (ADR 0090), which the docs write through markers
 /// and no code of the other Product's docs may carry (ADR 0097).
 pub(crate) struct Names {
+    /// Its bare Product name ("Collie" / "Foxhound"), matching embedded MCP docs.
+    pub(crate) product: &'static str,
+    /// Its first-mention brand name ("Goodfetch Collie" / "Goodfetch Foxhound").
+    pub(crate) product_full: &'static str,
     /// The executable's, and the PyPI, crates.io, Homebrew, skill and MCP
     /// server name.
     pub(crate) executable: &'static str,
@@ -138,8 +142,10 @@ pub(crate) struct Names {
 
 impl Names {
     /// Each name with the marker the docs write it through, `{{<marker>}}`.
-    pub(crate) fn by_marker(&self) -> [(&'static str, &'static str); 7] {
+    pub(crate) fn by_marker(&self) -> [(&'static str, &'static str); 9] {
         [
+            ("product", self.product),
+            ("product_full", self.product_full),
             ("executable", self.executable),
             ("npm", self.npm),
             ("import", self.import),
@@ -152,6 +158,8 @@ impl Names {
 }
 
 const COLLIE_NAMES: Names = Names {
+    product: "Collie",
+    product_full: "Goodfetch Collie",
     executable: COLLIE.package,
     npm: "@goodfetch/collie",
     import: "goodfetch_collie",
@@ -162,6 +170,8 @@ const COLLIE_NAMES: Names = Names {
 };
 
 const FOXHOUND_NAMES: Names = Names {
+    product: "Foxhound",
+    product_full: "Goodfetch Foxhound",
     executable: FOXHOUND.package,
     npm: "@goodfetch/foxhound",
     import: "goodfetch_foxhound",

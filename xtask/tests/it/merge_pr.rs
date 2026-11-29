@@ -41,6 +41,10 @@ pub(crate) const NO_PROCESS: &str = "2147483646";
 /// The one folder the `cargo` stand-in's `xtask codegen --folders` names.
 const GENERATED: &str = "crates/protocol/generated";
 
+/// A codegen input path the `cargo` stand-in's `xtask codegen --matching-inputs`
+/// recognizes (under `crates/protocol/src/`).
+const CODEGEN_INPUT: &str = "crates/protocol/src/types.rs";
+
 /// The file in [`GENERATED`] the `just` stand-in's `just codegen` writes,
 /// with `written again`, when the stand-in folder holds `codegen-writes`.
 const WRITTEN: &str = "output.json";
@@ -117,6 +121,10 @@ fn stand_ins(workspace: &Workspace, head: &str) -> PathBuf {
                 "#!/bin/sh\necho \"cargo $* in $PWD\" >>\"{calls}\"\n\
                  case \" $* \" in\n\
                    *\" codegen --folders \"*) echo {GENERATED} ;;\n\
+                   *\" codegen --matching-inputs \"*)\n\
+                     if [ -f \"{matching_inputs_fails}\" ]; then exit 1; fi\n\
+                     grep -E '^crates/protocol/src/' || true\n\
+                     ;;\n\
                    *\" affected \"*) if [ -f \"{selection}\" ]; then cat \"{selection}\"; elif [ -f \"{gate}\" ]; then echo gate=$(cat \"{gate}\"); else echo gate=quick; fi ;;\n\
                    *\" sweep-target \"*)\n\
                      : >\"{sweeping}\"\n\
@@ -130,6 +138,7 @@ fn stand_ins(workspace: &Workspace, head: &str) -> PathBuf {
                      ;;\n\
                  esac\n",
                 calls = calls.display(),
+                matching_inputs_fails = folder.join("matching-inputs-fails").display(),
                 listing_fails = folder.join("listing-fails").display(),
                 selection = folder.join("selection").display(),
                 gate = folder.join("gate").display(),
@@ -1711,21 +1720,42 @@ fn a_gate_waits_for_no_run_that_died(#[case] held: HeldBy) {
     assert!(!said.contains("Stopped"), "{said}");
 }
 
+/// [`pull_request_behind_main`] where the pull request branch also adds a
+/// commit writing `"on pr\n"` to `pr_file` before `main` advances with
+/// `main_file`.
+fn pull_request_behind_main_with_files(
+    pr_file: Option<&str>,
+    main_file: &str,
+    main_content: &[u8],
+) -> (Workspace, String, String) {
+    let (workspace, mut head) = pull_request();
+    workspace.git(&["config", "user.name", "Gate host"]);
+    workspace.git(&["config", "user.email", "gate@example.invalid"]);
+    if let Some(file) = pr_file {
+        workspace.git(&["switch", "--quiet", "change"]);
+        workspace.write(file, b"on pr\n");
+        commit_all(&workspace, "PR change");
+        workspace
+            .git(&["rev-parse", "HEAD"])
+            .trim()
+            .clone_into(&mut head);
+        workspace.git(&["update-ref", &format!("refs/pull/{NUMBER}/head"), &head]);
+    }
+    workspace.git(&["switch", "--quiet", "main"]);
+    workspace.write(main_file, main_content);
+    commit_all(&workspace, "Another change");
+    let tip = workspace.git(&["rev-parse", "main"]).trim().to_owned();
+    workspace.git(&["switch", "--quiet", "--detach"]);
+    (workspace, head, tip)
+}
+
 /// [`pull_request`] whose `main` then took a commit that writes `content` to
 /// `file`, so the head no longer holds the base's tip; the checkout is left
 /// on no branch, as the gate host's never has the pull request's branch out,
 /// and with an identity of its own, as the gate host's has. Returns the
 /// repository, the head and `main`'s tip.
 fn pull_request_behind_main(file: &str, content: &[u8]) -> (Workspace, String, String) {
-    let (workspace, head) = pull_request();
-    workspace.git(&["config", "user.name", "Gate host"]);
-    workspace.git(&["config", "user.email", "gate@example.invalid"]);
-    workspace.git(&["switch", "--quiet", "main"]);
-    workspace.write(file, content);
-    commit_all(&workspace, "Another change");
-    let tip = workspace.git(&["rev-parse", "main"]).trim().to_owned();
-    workspace.git(&["switch", "--quiet", "--detach"]);
-    (workspace, head, tip)
+    pull_request_behind_main_with_files(None, file, content)
 }
 
 /// A pull request whose head lacks its base's tip is gated on, and merged
@@ -1762,12 +1792,45 @@ fn a_head_without_its_bases_tip_is_gated_and_merged_with_it() {
     );
 }
 
-/// The gate writes again, with `just codegen`, what `xtask codegen` writes
-/// on the merge it makes, and the merge it pushes and gates holds what that
-/// wrote (ADR 0135's note of 2026-11-26).
+/// On a clean merge with the base's tip where neither side touched an input of
+/// `xtask codegen`, the gate skips `just codegen` and logs why, noting that
+/// `xtask codegen --check` in `gate lint` still enforces the invariant
+/// (ADR 0135's note of 2026-11-29).
 #[test]
-fn a_merge_with_the_bases_tip_holds_what_codegen_writes_on_it() {
+fn a_clean_merge_without_codegen_inputs_skips_codegen() {
     let (workspace, head, tip) = pull_request_behind_main("main.txt", b"on main\n");
+    let stand_in = stand_ins(&workspace, &head);
+    std::fs::write(stand_in.join("codegen-writes"), "").unwrap();
+
+    let run = merge(
+        &workspace,
+        &stand_in,
+        &[("GOODFETCH_GATE_MIN_FREE_GB", "0")],
+    );
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    let merged = workspace
+        .git(&["rev-parse", "refs/heads/change"])
+        .trim()
+        .to_owned();
+    let parents = workspace.git(&["rev-list", "--parents", "-n", "1", &merged]);
+    assert_eq!(parents.trim(), format!("{merged} {head} {tip}"));
+    assert!(
+        !run.calls.iter().any(|entry| entry == "just codegen"),
+        "{:?}",
+        run.calls
+    );
+    assert!(
+        run.stdout
+            .contains("Neither side of the merge touched an input of `xtask codegen`: skipped `just codegen` (`xtask codegen --check` in `gate lint` still enforces the invariant)"),
+        "{}",
+        run.stdout
+    );
+}
+
+fn assert_merge_with_bases_tip_runs_codegen(pr_file: Option<&str>, main_file: &str) {
+    let (workspace, head, tip) =
+        pull_request_behind_main_with_files(pr_file, main_file, b"on main\n");
     let stand_in = stand_ins(&workspace, &head);
     std::fs::write(stand_in.join("codegen-writes"), "").unwrap();
 
@@ -1789,6 +1852,49 @@ fn a_merge_with_the_bases_tip_holds_what_codegen_writes_on_it() {
         "written again\n"
     );
     assert!(call(&run, "just codegen") < call(&run, "just pre-merge"));
+}
+
+/// When the pull request side of a clean merge with the base's tip touched an
+/// input of `xtask codegen`, the gate runs `just codegen` on the merge before
+/// pushing and gating it (ADR 0135's notes of 2026-11-26 and 2026-11-29).
+#[test]
+fn a_merge_with_the_bases_tip_holds_what_codegen_writes_on_it() {
+    assert_merge_with_bases_tip_runs_codegen(Some(CODEGEN_INPUT), "main.txt");
+}
+
+/// When `main`'s side of a clean merge with the base's tip touched an input of
+/// `xtask codegen`, the gate runs `just codegen` on the merge before pushing
+/// and gating it (ADR 0135's notes of 2026-11-26 and 2026-11-29).
+#[test]
+fn a_merge_where_main_touches_a_codegen_input_holds_what_codegen_writes_on_it() {
+    assert_merge_with_bases_tip_runs_codegen(None, CODEGEN_INPUT);
+}
+
+/// If `xtask codegen --matching-inputs` fails on a clean merge, the gate errs
+/// on the side of running `just codegen` rather than skipping it, and logs the
+/// fail-open fallback.
+#[test]
+fn a_clean_merge_runs_codegen_when_input_detection_fails() {
+    let (workspace, head, _) = pull_request_behind_main("main.txt", b"on main\n");
+    let stand_in = stand_ins(&workspace, &head);
+    std::fs::write(stand_in.join("matching-inputs-fails"), "").unwrap();
+    std::fs::write(stand_in.join("codegen-writes"), "").unwrap();
+
+    let run = merge(
+        &workspace,
+        &stand_in,
+        &[("GOODFETCH_GATE_MIN_FREE_GB", "0")],
+    );
+
+    assert_eq!(run.code, Some(0), "{}{}", run.stdout, run.stderr);
+    assert!(call(&run, "just codegen") < call(&run, "just pre-merge"));
+    assert!(
+        run.stdout.contains(
+            "Could not determine whether the merge touched an input of `xtask codegen`: running `just codegen` to be safe"
+        ),
+        "{}",
+        run.stdout
+    );
 }
 
 /// [`pull_request_behind_main`] where the head wrote its own contents to
@@ -1872,6 +1978,7 @@ fn a_conflict_only_in_what_codegen_writes_is_settled_and_written_again() {
     );
     let files = workspace.git(&["ls-tree", "-r", "--name-only", &merged]);
     assert!(!files.lines().any(|file| file == gone), "{files}");
+    assert!(call(&run, "just codegen") < call(&run, "just pre-merge"));
     let gh_merge = &run.calls[call(&run, "gh pr merge ")];
     assert!(
         gh_merge.contains(&format!("--match-head-commit {merged}")),
@@ -1888,7 +1995,7 @@ fn a_merge_on_which_codegen_fails_or_rewrites_the_lock_is_refused_before_any_ste
     #[case] marker: &str,
     #[case] what: &str,
 ) {
-    let (workspace, head, _) = pull_request_behind_main("main.txt", b"on main\n");
+    let (workspace, head, _) = pull_request_behind_main(CODEGEN_INPUT, b"on main\n");
     let stand_in = stand_ins(&workspace, &head);
     std::fs::write(stand_in.join(marker), "").unwrap();
 

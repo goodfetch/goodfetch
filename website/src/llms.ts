@@ -87,9 +87,43 @@ function retarget(text: string, source: string, twins: ReadonlyMap<string, strin
     .join("\n");
 }
 
-/** A page's twin: its text without front matter, under its title when it has no heading. */
+const mdxImport = /^\s*import\s+[\s\S]*?\s+from\s+["'][^"']+["'];?\s*$/;
+const tabsTag = /^\s*<\/?Tabs(?:\s[^>]*)?>\s*$/;
+const tabItemClose = /^\s*<\/TabItem>\s*$/;
+const tabItemOpen = /^\s*<TabItem\b[^>]*\blabel="([^"]+)"[^>]*>\s*$/;
+
+/** Strips MDX import lines and `<Tabs>`/`<TabItem>` JSX outside fenced blocks. */
+function stripMdx(text: string): string {
+  let open: string | undefined;
+  const out: string[] = [];
+  for (const line of text.split("\n")) {
+    const marker = fence.exec(line)?.[1];
+    if (marker !== undefined && (open === undefined || marker.startsWith(open))) {
+      open = open === undefined ? marker : undefined;
+      out.push(line);
+      continue;
+    }
+    if (open !== undefined) {
+      out.push(line);
+      continue;
+    }
+    if (mdxImport.test(line) || tabsTag.test(line) || tabItemClose.test(line)) {
+      continue;
+    }
+    const tabMatch = tabItemOpen.exec(line);
+    if (tabMatch !== null) {
+      out.push(`### ${tabMatch[1]}`);
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join("\n").replace(/\n{3,}/g, "\n\n");
+}
+
+/** A page's twin: its text without front matter or MDX tab JSX, under its title when it has no heading. */
 function twinText(page: Page, twins: ReadonlyMap<string, string>): string {
-  const body = page.text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "").replace(/^\s+/, "");
+  const withoutFrontMatter = page.text.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, "");
+  const body = stripMdx(withoutFrontMatter).replace(/^\s+/, "");
   const titled = body.startsWith("# ") ? body : `# ${page.title}\n\n${body}`;
   return retarget(titled, page.source, twins);
 }

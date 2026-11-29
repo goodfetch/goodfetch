@@ -391,6 +391,22 @@ class SinkGuaranteeUnmetError(RefusedError):
         self.typed_details = details_of(SinkGuaranteeUnmetDetails, self.details)
 
 
+class SinkHandlerFailedError(ProgramError):
+    """The Sink Plugin or registered SDK Sink handler named by `sinks.<name>` raised an exception or answered a `sink.*` call with what the engine cannot take. For a process Plugin, its text is logged, never returned. Retried on ADR 0008's delivery schedule with the same delivery ID."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="sink_handler_failed", group="program", retryable=True, **fields)
+
+
+class SinkUnavailableError(UnavailableError):
+    """No one answers for the Sink named by `sinks.<name>`: no installed `sink` Plugin has its name, its process or Bridge Sink container cannot start or exited, or its registered SDK handler dropped the delivery. Retried on ADR 0008's delivery schedule with the same delivery ID."""
+
+    def __init__(self, message: str, **fields: Unpack[ErrorFields]) -> None:
+        """Takes the message the engine rendered, and what it carries."""
+        super().__init__(message, code="sink_unavailable", group="unavailable", retryable=True, **fields)
+
+
 class StagingFullError(ProgramError):
     """The call would stage one more admission (an enqueue, an `enqueueLinks` call or a seed added through `ctx.run`) with an attempt that already staged `crawl.max_staged_enqueues` of them, which the attempt holds in the engine's memory until it commits. Nothing was staged. Enqueue many links with one `enqueueLinks` call, or raise the setting, which `limit` names."""
 
@@ -447,6 +463,8 @@ ERROR_CLASSES: Final[Mapping[str, ErrorClass]] = {
     "sample_crawl_refused": SampleCrawlRefusedError,
     "sheet_capacity_exceeded": SheetCapacityExceededError,
     "sink_guarantee_unmet": SinkGuaranteeUnmetError,
+    "sink_handler_failed": SinkHandlerFailedError,
+    "sink_unavailable": SinkUnavailableError,
     "staging_full": StagingFullError,
     "websub_listener_required": WebsubListenerRequiredError,
 }

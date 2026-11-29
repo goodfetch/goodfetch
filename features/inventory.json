@@ -2060,6 +2060,26 @@
       ]
     },
     {
+      "id": "error:fetch_backend_unavailable",
+      "kind": "error",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:fetch_handler_failed",
+      "kind": "error",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:file_write_failed",
       "kind": "error",
       "area": 3,
@@ -6445,6 +6465,16 @@
       "status": "active",
       "products": [
         "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "plugin-kind:fetch",
+      "kind": "plugin-kind",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
         "foxhound"
       ]
     },
@@ -11780,6 +11810,16 @@
       "status": "active",
       "products": [
         "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:fetch.backend",
+      "kind": "setting",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
         "foxhound"
       ]
     },

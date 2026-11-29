@@ -17,9 +17,9 @@ use goodfetch_protocol::plugin::extractor::{
 use goodfetch_protocol::run::PluginConfinement;
 use url::Url;
 
-use super::{Accounts, Failure, PluginCall, Primitive};
+use super::{Accounts, Failure, PluginCall, Primitive, call_sdk_handler};
 use crate::call_error::{CallError, named};
-use crate::client::{Client, ClientRawError};
+use crate::client::Client;
 use crate::clock::Clock;
 use crate::deadline::Deadline;
 use crate::plugin_host::instance::{CallFailure, CallOptions, PluginInstance};
@@ -141,49 +141,23 @@ impl SdkExtractor {
             html: params.html.clone(),
             handler: Some(self.name.clone()),
         };
-        let mut sent = self
-            .client
-            .send_raw(EXTRACT_CONTENT, &wire_params)
-            .await
-            .map_err(|_| CallFailure::Unavailable(unavailable(&self.name)))?;
-        let outcome = if let Some(deadline) = deadline {
-            match deadline
-                .within(&self.clock, WaitedFor::PLUGIN_ANSWER, sent.answer())
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(exceeded) => {
-                    sent.cancel().await;
-                    return Err(CallFailure::DeadlineExceeded(exceeded));
-                }
-            }
-        } else {
-            sent.answer().await
-        };
-        match outcome {
-            Ok(received) => Ok(received),
-            Err(ClientRawError::Gone) => Err(CallFailure::Unavailable(unavailable(&self.name))),
-            Err(ClientRawError::Answered(mut error)) => {
-                if error.data.code == EXTRACT_HANDLER_FAILED.name {
-                    error
-                        .data
-                        .details
-                        .entry("extractor".to_owned())
-                        .or_insert_with(|| serde_json::Value::String(self.name.clone()));
-                    error
-                        .data
-                        .details
-                        .entry("handler".to_owned())
-                        .or_insert_with(|| serde_json::Value::String(self.name.clone()));
-                    error
-                        .data
-                        .details
-                        .entry("url".to_owned())
-                        .or_insert_with(|| serde_json::Value::String(params.url.clone()));
-                }
-                Err(CallFailure::Answered(error))
-            }
-        }
+        call_sdk_handler(
+            &self.client,
+            &self.clock,
+            EXTRACT_CONTENT,
+            &wire_params,
+            (deadline.map(|d| (d, WaitedFor::PLUGIN_ANSWER)), None),
+            || unavailable(&self.name),
+            (
+                EXTRACT_HANDLER_FAILED.name,
+                &[
+                    ("extractor", &self.name),
+                    ("handler", &self.name),
+                    ("url", &params.url),
+                ],
+            ),
+        )
+        .await
     }
 }
 

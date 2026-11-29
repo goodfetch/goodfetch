@@ -603,8 +603,15 @@ async fn sent(page: &ServedPage, params: &PageRequestParams) -> Result<Fetched, 
         run.send_window
             .sending(Some(hand_over.lease.as_ref()), PAGE_REQUEST.name)
             .await?;
+        // An Effect a handler sends through `page.request` inside a
+        // declaration never goes through a Fetch backend (ADR 0106).
+        let transport = if run.send_window.in_effect() {
+            page.http.engine_transport()
+        } else {
+            Arc::clone(&page.http.transport)
+        };
         let fetched = fetch(
-            page.http.transport.as_ref(),
+            transport.as_ref(),
             &hop,
             &page.http.bounds,
             &run.identity.clock(),

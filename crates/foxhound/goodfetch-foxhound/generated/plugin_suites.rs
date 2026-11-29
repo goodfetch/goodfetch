@@ -7,6 +7,11 @@ PluginSuites::new(&[
         zstd_cases: include_bytes!("plugin-suites/extract.toml.zst"),
     },
     EmbeddedPluginSuite {
+        kind: "fetch",
+        product: Product::Foxhound,
+        zstd_cases: include_bytes!("plugin-suites/fetch-backend.toml.zst"),
+    },
+    EmbeddedPluginSuite {
         kind: "notification",
         product: Product::Collie,
         zstd_cases: include_bytes!("plugin-suites/notification.toml.zst"),

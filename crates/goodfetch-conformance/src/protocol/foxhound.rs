@@ -6,7 +6,7 @@
 //! here, rather than a case sending an unknown method and blaming the
 //! engine.
 
-use goodfetch_protocol::foxhound_names::{HANDLER_REQUESTS, OPERATIONS, SETTINGS};
+use goodfetch_protocol::foxhound_names::{HANDLER_REQUESTS, OPERATIONS, PLUGIN_KINDS, SETTINGS};
 
 /// `crawl.start`.
 pub(crate) const CRAWL_START: &str = listed("crawl.start", OPERATIONS);
@@ -40,6 +40,9 @@ pub(crate) const CRAWL_REQUEST_HANDLE: &str = listed("crawl_request.handle", HAN
 
 /// `crawl.max_requests`, a setting only Foxhound carries.
 pub(crate) const CRAWL_MAX_REQUESTS: &str = listed("crawl.max_requests", SETTINGS);
+
+/// `fetch`, Foxhound's Fetch backend Plugin kind.
+pub(crate) const FETCH_KIND: &str = listed("fetch", PLUGIN_KINDS);
 
 /// `$/record`, the notification that carries one Record `run.records`
 /// reads. `foxhound_names` lists no notifications yet, so this one is

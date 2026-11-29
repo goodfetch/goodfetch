@@ -11,9 +11,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::catalog::{
-    Authority, Entries, ErrorCodeDefinition, ErrorGroup, ProtocolVersion, Setting, ValueKind,
-    ValueShape, Yielding,
+    Authority, Entries, ErrorCodeDefinition, ErrorGroup, PluginKind, PluginMethod, ProtocolVersion,
+    Setting, Stability, ValueKind, ValueShape, Yielding, schema_of,
 };
+use crate::plugin::PluginKindName;
+use crate::plugin::net::{NetFetchBody, NetFetchHeader};
 use crate::settings::SESSION_SOURCE;
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
@@ -490,20 +492,195 @@ pub const FETCH_SAMPLE_REFRESH_AFTER: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// The Fetch backend Plugin kind's wire name (ADR 0104).
+pub const FETCH_KIND: PluginKindName = PluginKindName::from_static("fetch");
+
+/// The Fetch backend's method, its wire name with its kind's (ADRs 0033 and 0104).
+pub const FETCH_REQUEST: &str = "fetch.request";
+
+/// `fetch.backend` (ADRs 0033, 0088 and 0104; spec #597).
+pub const FETCH_BACKEND: Setting = Setting {
+    name: "fetch.backend",
+    description: "The Fetch backend Plugin or registered SDK handler that carries the HTTP fetch tiers' requests of a crawl; unset (`null`) by default, which keeps the engine's own HTTP client (`reqwest` or `wreq`). Every target and every redirect target is checked under the page class and the Run's domain policy before the backend receives it, and a forced tier that does not use the HTTP client (`browser`, `light_browser`, `browser_fetch`) never calls it.",
+    kind: ValueKind::Text,
+    default: null,
+    clearable: true,
+    authority: Authority::Every,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// What `fetch.request` hands a Fetch backend Plugin or SDK handler: one HTTP
+/// hop to send after the engine's page-class and domain-policy checks (ADRs
+/// 0033, 0104 and 0129). Fields a newer engine adds are ignored by the
+/// receiver (ADRs 0077 and 0082).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FetchRequestParams {
+    /// The absolute target URL, `http` or `https`, already checked under the
+    /// page class and the Run's domain policy.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub url: String,
+    /// The HTTP method, such as `GET` or `POST`.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub method: String,
+    /// The request's headers, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub headers: Vec<NetFetchHeader>,
+    /// The request's body, in Base64 (RFC 4648, with padding), when it has
+    /// one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub body: Option<NetFetchBody>,
+    /// The Session's proxy server URL with no credentials (such as
+    /// `http://proxy.test:8080`), when the Session leaves through a proxy
+    /// without a password.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub proxy: Option<String>,
+    /// The registered SDK handler's name when the engine routes
+    /// `fetch.request` to a Client's SDK handler; absent for a process Plugin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub handler: Option<String>,
+}
+
+/// What a Fetch backend Plugin or SDK handler answers to `fetch.request`: one
+/// HTTP response, a 3xx returned as an answer so the engine checks and asks
+/// for its redirect target as a new request (ADRs 0033 and 0129). Any unknown
+/// field is refused and becomes `fetch_handler_failed`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FetchRequestResult {
+    /// The HTTP status code, 100 to 599.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub status: u16,
+    /// The response's headers, in order.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub headers: Vec<NetFetchHeader>,
+    /// The response's body, in Base64 (RFC 4648, with padding).
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub body: NetFetchBody,
+}
+
+/// What `fetch_handler_failed` details (ADRs 0104 and 0127).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FetchHandlerFailedDetails {
+    /// The Fetch backend, as `fetch.backend` names it.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub backend: String,
+    /// The URL of the request it was fetching.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub url: String,
+    /// The SDK handler's name when an SDK handler failed; absent for a process
+    /// Plugin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub handler: Option<String>,
+    /// The exception's type name when an SDK handler raised; `BoxError` or
+    /// `panic` from Rust (ADR 0109).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub exception_type: Option<String>,
+    /// The exception's message when an SDK handler raised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub exception_message: Option<String>,
+    /// The frames of the program's code when an SDK handler raised; empty from
+    /// Rust.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub exception_stack: Option<String>,
+}
+
+/// What `fetch_backend_unavailable` details (ADR 0104; spec #597).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FetchBackendUnavailableDetails {
+    /// The Fetch backend, as `fetch.backend` names it.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub backend: String,
+}
+
+/// A Fetch backend whose answer the engine cannot take or whose SDK handler
+/// raised (ADRs 0104 and 0127).
+pub const FETCH_HANDLER_FAILED: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "fetch_handler_failed",
+    description: "The Fetch backend `fetch.backend` names raised an exception or answered `fetch.request` with what the engine cannot take: an answer it cannot read, a result whose shape is not `{ status, headers, body }`, an invalid status or header, or an Error code the catalog does not know. For a process Plugin, its text is logged, never returned. Retried only when `crawl.retry.handler_failed` is on for the request's Label. Fix the Fetch backend, or unset `fetch.backend` to use the engine's own client.",
+    group: ErrorGroup::Program,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// A Fetch backend that no one answers for (ADR 0104; spec #597).
+pub const FETCH_BACKEND_UNAVAILABLE: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "fetch_backend_unavailable",
+    description: "No one answers for the Fetch backend `fetch.backend` names: no installed Plugin of the `fetch` kind has its name, its Plugin cannot start, or it is a handler the program registered that left its call unanswered. The details name the backend. Install the Plugin or unset `fetch.backend`, or retry once the program reads its Fetch backend's calls again.",
+    group: ErrorGroup::Unavailable,
+    retryable: true,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// The Fetch backend Plugin kind (ADRs 0033, 0104 and 0129).
+pub const FETCH_BACKEND_KIND: PluginKind = PluginKind {
+    name: "fetch",
+    description: "Carries the HTTP tiers' requests of a crawl, each hop checked under the page class and the Run's domain policy before the backend receives it.",
+    methods: &[PluginMethod {
+        name: "request",
+        description: "Sends one HTTP hop and answers its status, headers and body, returning 3xx responses unfollowed.",
+        params: schema_of::<FetchRequestParams>,
+        result: schema_of::<FetchRequestResult>,
+    }],
+    chosen_by: Some(&FETCH_BACKEND),
+    stability: Stability::Experimental,
+    arrived_in: ARRIVED_IN,
+};
+
+/// Reads each line of `data` as a JSON-RPC message and exercises the
+/// `fetch.request` params and result decoders (ADR 0067; spec #597).
+pub fn fuzz_fetch_request_messages(data: &[u8]) {
+    use crate::jsonrpc::{Message, Request, Response};
+
+    for line in data.split(|byte| *byte == b'\n') {
+        let Ok(message) = serde_json::from_slice::<Message>(line) else {
+            continue;
+        };
+        match message {
+            Message::Request(Request { method, params, .. }) if method == FETCH_REQUEST => {
+                let _ = FetchRequestParams::deserialize(params.unwrap_or_default());
+            }
+            Message::Response(Response { result, .. }) => {
+                let _ = FetchRequestResult::deserialize(&result);
+            }
+            Message::Request(_) | Message::Notification(_) | Message::Error(_) => {}
+        }
+    }
+}
+
 /// Every entry this module defines.
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
     operations: &[],
     events: &[],
     handler_requests: &[],
-    error_codes: &[BROWSER_REQUIRED, RESPONSE_NOT_DOCUMENT],
-    plugin_kinds: &[],
+    error_codes: &[
+        BROWSER_REQUIRED,
+        RESPONSE_NOT_DOCUMENT,
+        FETCH_HANDLER_FAILED,
+        FETCH_BACKEND_UNAVAILABLE,
+    ],
+    plugin_kinds: &[FETCH_BACKEND_KIND],
     metrics: &[],
     settings: &[
         FETCH_TIER,
         FETCH_TIER_RACE,
         FETCH_LIGHT_BROWSER,
         FETCH_HTTP_FROM,
+        FETCH_BACKEND,
         FETCH_SAMPLE_COUNT,
         FETCH_SAMPLE_REFRESH_AFTER,
         FETCH_ENCODING,
@@ -517,3 +694,62 @@ pub const ENTRIES: Entries = Entries {
     hook_stages: &[],
     shared_type_values: &[],
 };
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{FetchRequestParams, FetchRequestResult};
+    use crate::plugin::net::{NetFetchBody, NetFetchHeader};
+
+    #[test]
+    fn fetch_request_params_ignore_fields_from_a_newer_engine() {
+        let params: FetchRequestParams = serde_json::from_value(json!({
+            "url": "https://shop.test/kettle",
+            "method": "GET",
+            "headers": [{ "name": "accept", "value": "text/html" }],
+            "proxy": "http://proxy.test:8080",
+            "added_in_a_minor": true
+        }))
+        .unwrap();
+        assert_eq!(params.url, "https://shop.test/kettle");
+        assert_eq!(params.method, "GET");
+        assert_eq!(
+            params.headers,
+            vec![NetFetchHeader {
+                name: "accept".to_owned(),
+                value: "text/html".to_owned(),
+            }]
+        );
+        assert_eq!(params.proxy.as_deref(), Some("http://proxy.test:8080"));
+        assert!(params.body.is_none());
+        assert!(params.handler.is_none());
+    }
+
+    #[test]
+    fn fetch_request_result_refuses_unknown_fields_and_round_trips() {
+        let result = FetchRequestResult {
+            status: 200,
+            headers: vec![NetFetchHeader {
+                name: "content-type".to_owned(),
+                value: "text/html".to_owned(),
+            }],
+            body: NetFetchBody::new(b"<h1>Kettle</h1>".to_vec()),
+        };
+        let wire = serde_json::to_value(&result).unwrap();
+        assert_eq!(
+            serde_json::from_value::<FetchRequestResult>(wire.clone()).unwrap(),
+            result
+        );
+        let mut extra = wire;
+        extra["unexpected"] = json!(1);
+        assert!(serde_json::from_value::<FetchRequestResult>(extra).is_err());
+    }
+
+    mod fetch_messages_fuzz {
+        goodfetch_test_support::fuzz_replay!(
+            super::super::fuzz_fetch_request_messages,
+            "fuzz/plugin_messages"
+        );
+    }
+}

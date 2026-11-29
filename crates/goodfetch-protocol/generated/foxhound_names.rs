@@ -5,7 +5,7 @@
 pub const COMMANDS: &[&str] = &["crawl.start", "dataset.erase", "dataset.list", "dataset.page", "dataset.query", "dataset.search", "record.search", "run.add-seed", "run.add-seeds", "run.erase", "run.export", "run.failed-requests", "run.outcomes", "run.records", "run.rejected-records", "run.report-so-far", "run.retry-failed", "run.seeds", "sample.crawl", "sink.deliver", "sink.list", "sink.probe"];
 
 /// The error codes only Foxhound carries.
-pub const ERROR_CODES: &[&str] = &["attempt_ended", "browser_required", "client_gone", "crawl_not_importable", "dataset_duplicate", "dataset_key_invalid", "dataset_unknown", "effect_staging_refused", "fetch_backend_unavailable", "fetch_handler_failed", "handler_failed", "handler_lost", "hook_ineffective", "hook_undeclared", "hook_unknown", "label_duplicate", "label_unhandled", "label_unknown", "lease_lost", "partitions_exceed_group_members", "partitions_need_group", "payload_invalid", "payload_schema_changed", "query_failed", "query_invalid", "query_memory_exceeded", "record_invalid", "response_not_document", "response_not_ok", "response_unavailable", "retry_requested", "run_not_continuous", "sample_crawl_refused", "sheet_capacity_exceeded", "sink_guarantee_unmet", "staging_full", "websub_listener_required"];
+pub const ERROR_CODES: &[&str] = &["attempt_ended", "browser_required", "client_gone", "crawl_not_importable", "dataset_duplicate", "dataset_key_invalid", "dataset_unknown", "effect_staging_refused", "fetch_backend_unavailable", "fetch_handler_failed", "handler_failed", "handler_lost", "hook_ineffective", "hook_undeclared", "hook_unknown", "label_duplicate", "label_unhandled", "label_unknown", "lease_lost", "partitions_exceed_group_members", "partitions_need_group", "payload_invalid", "payload_schema_changed", "query_failed", "query_invalid", "query_memory_exceeded", "record_invalid", "response_not_document", "response_not_ok", "response_unavailable", "retry_requested", "run_not_continuous", "sample_crawl_refused", "sheet_capacity_exceeded", "sink_guarantee_unmet", "sink_handler_failed", "sink_unavailable", "staging_full", "websub_listener_required"];
 
 /// The error groups only Foxhound carries.
 pub const ERROR_GROUPS: &[&str] = &[];
@@ -32,7 +32,7 @@ pub const METRICS: &[&str] = &["goodfetch.sample.crawled_pages", "goodfetch.work
 pub const OPERATIONS: &[&str] = &["crawl.serve", "crawl.start", "crawl_request.enqueue", "crawl_request.enqueue_links", "crawl_request.enqueue_links_by_clicking_elements", "crawl_request.links", "crawl_request.push", "dataset.erase", "dataset.list", "dataset.page", "dataset.query", "dataset.search", "export.save_as", "export.stream", "record.search", "run.add_seed", "run.add_seeds", "run.erase", "run.export", "run.failed_requests", "run.outcomes", "run.records", "run.rejected_records", "run.report_so_far", "run.retry_failed", "run.seeds", "sample.crawl", "sink.deliver", "sink.list", "sink.probe"];
 
 /// The plugin kinds only Foxhound carries.
-pub const PLUGIN_KINDS: &[&str] = &["fetch", "sample_page_filter"];
+pub const PLUGIN_KINDS: &[&str] = &["fetch", "sample_page_filter", "sink"];
 
 /// The protocol failures only Foxhound carries.
 pub const PROTOCOL_FAILURES: &[&str] = &[];

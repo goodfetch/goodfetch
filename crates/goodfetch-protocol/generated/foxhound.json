@@ -25398,6 +25398,316 @@
       },
       "type": "object"
     },
+    "SinkPluginDeliverParams": {
+      "description": "What `sink.deliver` hands a Sink Plugin or SDK handler: one commit-ordered\nbatch of Records from one Dataset, carrying ADR 0008's delivery ID and run\nepoch (ADRs 0008, 0026, 0033 and 0104). Fields a newer engine adds are\nignored by the receiver (ADRs 0077 and 0082).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "dataset": {
+          "arrived_in": "0.1",
+          "description": "The Dataset these Records belong to.",
+          "type": "string"
+        },
+        "declared_schema": {
+          "arrived_in": "0.1",
+          "description": "The Dataset's declared JSON Schema, when declared."
+        },
+        "delivery_id": {
+          "arrived_in": "0.1",
+          "description": "The batch's deterministic delivery ID (matching the leading Record's\ndelivery ID, identical on every retry of this batch).",
+          "type": "string"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name when routed to a Client's SDK handler;\nabsent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "arrived_in": "0.1",
+          "description": "The Sink's key field names under a keyed write mode, when configured.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "records": {
+          "arrived_in": "0.1",
+          "description": "The Records to deliver, in commit order with no gap.",
+          "items": {
+            "$ref": "#/$defs/SinkPluginRecord"
+          },
+          "type": "array"
+        },
+        "run_epoch": {
+          "arrived_in": "0.1",
+          "description": "The run epoch of this copy of the Run (ADR 0003).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "arrived_in": "0.1",
+          "description": "The Run's ID.",
+          "type": "string"
+        },
+        "write_mode": {
+          "$ref": "#/$defs/WriteMode",
+          "arrived_in": "0.1",
+          "description": "The Sink's write mode (`append`, `upsert`, `insert_only`, `replace` or\n`history`)."
+        }
+      },
+      "required": [
+        "delivery_id",
+        "run_id",
+        "run_epoch",
+        "dataset",
+        "records",
+        "write_mode"
+      ],
+      "type": "object"
+    },
+    "SinkPluginDeliverResult": {
+      "additionalProperties": false,
+      "description": "What a Sink Plugin or SDK handler answers to `sink.deliver` (ADRs 0026, 0033\nand 0104). Unknown fields are refused and become `sink_handler_failed`.",
+      "properties": {
+        "delivered": {
+          "arrived_in": "0.1",
+          "description": "Whether the batch landed at the destination.",
+          "type": "boolean"
+        },
+        "rejected": {
+          "arrived_in": "0.1",
+          "description": "Records the destination rejected into dead letters (ADR 0026).",
+          "items": {
+            "$ref": "#/$defs/SinkPluginRejectedRecord"
+          },
+          "type": "array"
+        },
+        "superseded_run_epoch": {
+          "arrived_in": "0.1",
+          "description": "Set when the destination holds a higher run epoch and refused this copy\nas a zombie (ADR 0003).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "delivered"
+      ],
+      "type": "object"
+    },
+    "SinkPluginFinishParams": {
+      "description": "What `sink.finish` hands a Sink Plugin or SDK handler at the end of a Run\n(ADRs 0026 and 0033).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name when routed to a Client's SDK handler;\nabsent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "run_epoch": {
+          "arrived_in": "0.1",
+          "description": "The run epoch of this copy of the Run.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "arrived_in": "0.1",
+          "description": "The Run's ID.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "run_id",
+        "run_epoch"
+      ],
+      "type": "object"
+    },
+    "SinkPluginFinishResult": {
+      "additionalProperties": false,
+      "description": "What a Sink Plugin or SDK handler answers to `sink.finish` (ADR 0026).",
+      "properties": {
+        "delivered": {
+          "arrived_in": "0.1",
+          "description": "Whether finalisation succeeded.",
+          "type": "boolean"
+        },
+        "superseded_run_epoch": {
+          "arrived_in": "0.1",
+          "description": "Set when the destination holds a higher run epoch and refused this copy.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "delivered"
+      ],
+      "type": "object"
+    },
+    "SinkPluginProbeParams": {
+      "description": "What `sink.probe` hands a Sink Plugin or SDK handler (ADRs 0026 and 0033).\nFields a newer engine adds are ignored by the receiver (ADRs 0077 and 0082).",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "handler": {
+          "arrived_in": "0.1",
+          "description": "The registered SDK handler's name when routed to a Client's SDK handler;\nabsent for a process Plugin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "arrived_in": "0.1",
+          "description": "The Sink's key field names under a keyed write mode, when configured.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "run_epoch": {
+          "arrived_in": "0.1",
+          "description": "The run epoch of this copy of the Run (ADR 0003).",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run_id": {
+          "arrived_in": "0.1",
+          "description": "The Run's ID.",
+          "type": "string"
+        },
+        "write_mode": {
+          "$ref": "#/$defs/WriteMode",
+          "arrived_in": "0.1",
+          "description": "The Sink's write mode (`append`, `upsert`, `insert_only`, `replace` or\n`history`)."
+        }
+      },
+      "required": [
+        "run_id",
+        "run_epoch",
+        "write_mode"
+      ],
+      "type": "object"
+    },
+    "SinkPluginProbeResult": {
+      "additionalProperties": false,
+      "description": "What a Sink Plugin or SDK handler answers to `sink.probe` (ADR 0026).",
+      "properties": {
+        "delivered": {
+          "additionalProperties": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "arrived_in": "0.1",
+          "description": "For each Dataset, the last Record number already held from this Run\ncopy.",
+          "type": "object"
+        },
+        "guarantee_class": {
+          "$ref": "#/$defs/GuaranteeClass",
+          "arrived_in": "0.1",
+          "description": "The Guarantee class the destination holds."
+        }
+      },
+      "required": [
+        "guarantee_class"
+      ],
+      "type": "object"
+    },
+    "SinkPluginRecord": {
+      "description": "One committed Record handed to a Sink Plugin or SDK handler inside\n[`SinkPluginDeliverParams`] (ADRs 0008, 0026 and 0104).",
+      "properties": {
+        "committed_at": {
+          "arrived_in": "0.1",
+          "description": "When it was committed, RFC 3339 in UTC.",
+          "type": "string"
+        },
+        "delivery_id": {
+          "arrived_in": "0.1",
+          "description": "Its deterministic delivery ID (`<run_id>/<sink>/<dataset>/<number>`),\nidentical across retries and Run copies (ADR 0008).",
+          "type": "string"
+        },
+        "key": {
+          "arrived_in": "0.1",
+          "description": "Under a keyed write mode, the values of its key fields in order; absent\nunder `append`."
+        },
+        "number": {
+          "arrived_in": "0.1",
+          "description": "Its 1-based commit number in its Dataset.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "value": {
+          "arrived_in": "0.1",
+          "description": "The committed Record value."
+        }
+      },
+      "required": [
+        "delivery_id",
+        "number",
+        "committed_at",
+        "value"
+      ],
+      "type": "object"
+    },
+    "SinkPluginRejectedRecord": {
+      "additionalProperties": false,
+      "description": "One Record the destination rejected inside a `sink.deliver` answer.",
+      "properties": {
+        "delivery_id": {
+          "arrived_in": "0.1",
+          "description": "The rejected Record's delivery ID.",
+          "type": "string"
+        },
+        "number": {
+          "arrived_in": "0.1",
+          "description": "The rejected Record's number in its Dataset.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reason": {
+          "arrived_in": "0.1",
+          "description": "Why the destination rejected it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "delivery_id",
+        "number",
+        "reason"
+      ],
+      "type": "object"
+    },
     "SinkProbe": {
       "description": "What `sink.probe` answers.",
       "properties": {
@@ -28529,6 +28839,36 @@
         }
       ]
     },
+    "WriteMode": {
+      "description": "How a Sink writes the Records it receives (ADR 0026), keyed on its own\n`key` or else each Dataset's (ADR 0103).",
+      "oneOf": [
+        {
+          "const": "append",
+          "description": "Each Record is added.",
+          "type": "string"
+        },
+        {
+          "const": "upsert",
+          "description": "A Record replaces the one of its key, or is added.",
+          "type": "string"
+        },
+        {
+          "const": "insert_only",
+          "description": "A Record is added unless one of its key is there.",
+          "type": "string"
+        },
+        {
+          "const": "replace",
+          "description": "The Records are written apart, then swapped in at once.",
+          "type": "string"
+        },
+        {
+          "const": "history",
+          "description": "Each Record of a key is kept as a version, valid from and to.",
+          "type": "string"
+        }
+      ]
+    },
     "WriteSide": {
       "description": "Whose storage a write failed on (ADR 0116).",
       "oneOf": [
@@ -30960,6 +31300,26 @@
       "name": "sink_guarantee_unmet",
       "product": "foxhound",
       "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Sink Plugin or registered SDK Sink handler named by `sinks.<name>` raised an exception or answered a `sink.*` call with what the engine cannot take. For a process Plugin, its text is logged, never returned. Retried on ADR 0008's delivery schedule with the same delivery ID.",
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "sink_handler_failed",
+      "product": "foxhound",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "No one answers for the Sink named by `sinks.<name>`: no installed `sink` Plugin has its name, its process or Bridge Sink container cannot start or exited, or its registered SDK handler dropped the delivery. Retried on ADR 0008's delivery schedule with the same delivery ID.",
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "sink_unavailable",
+      "product": "foxhound",
+      "retryable": true
     },
     {
       "arrived_in": "0.1",
@@ -35453,6 +35813,45 @@
       ],
       "name": "secret",
       "product": "collie",
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Delivers a crawl's committed Records to an outside destination with ADR 0008's delivery ID and run epoch and ADR 0026's Guarantee-class probe.",
+      "methods": [
+        {
+          "description": "Probes the destination and reports its Guarantee class and per-Dataset watermarks for the Run copy.",
+          "name": "probe",
+          "params": {
+            "$ref": "#/$defs/SinkPluginProbeParams"
+          },
+          "result": {
+            "$ref": "#/$defs/SinkPluginProbeResult"
+          }
+        },
+        {
+          "description": "Delivers one commit-ordered Record batch carrying its delivery ID, run epoch, write mode and key.",
+          "name": "deliver",
+          "params": {
+            "$ref": "#/$defs/SinkPluginDeliverParams"
+          },
+          "result": {
+            "$ref": "#/$defs/SinkPluginDeliverResult"
+          }
+        },
+        {
+          "description": "Finalises delivery at the end of a finished Run (such as swapping a `replace` staging target).",
+          "name": "finish",
+          "params": {
+            "$ref": "#/$defs/SinkPluginFinishParams"
+          },
+          "result": {
+            "$ref": "#/$defs/SinkPluginFinishResult"
+          }
+        }
+      ],
+      "name": "sink",
+      "product": "foxhound",
       "stability": "experimental"
     }
   ],

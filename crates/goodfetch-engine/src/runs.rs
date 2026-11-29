@@ -2034,6 +2034,31 @@ impl Runs {
         (&self.secrets, run_secrets(&self.secrets, None))
     }
 
+    /// A scoped [`RunPlugins`] for an on-demand operation outside a live Run
+    /// (such as `sink.probe` or `sink.deliver` against a past Run), using
+    /// `owner` so stopping `owner` stops any Plugin process it started.
+    #[must_use]
+    pub fn outside_a_run_plugins(
+        &self,
+        owner: &Arc<TaskOwner>,
+        run_id: RunId,
+        sdk_handlers: Option<SdkHandlers>,
+    ) -> Arc<RunPlugins> {
+        Arc::new(
+            RunPlugins::new(
+                self.engine.home(),
+                self.engine.places().cloned(),
+                self.limits.product,
+                run_id,
+                (Arc::clone(owner), self.engine.clock()),
+            )
+            .with_audit(self.engine.audit().clone())
+            .with_shim(self.engine.plugin_shim().clone())
+            .with_sdk_handlers(sdk_handlers)
+            .with_sandbox_probe(self.engine.sandbox_probe().clone()),
+        )
+    }
+
     /// How the gate in admission of a Run with the settings `settings`
     /// keys a request's URL, before the Run exists: a start keys the work
     /// items it adds as its gate will. `None` when the composition passes

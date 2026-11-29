@@ -2417,6 +2417,26 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The Sink Plugin or registered SDK Sink handler named by `sinks.<name>` raised an exception or answered a `sink.*` call with what the engine cannot take. For a process Plugin, its text is logged, never returned. Retried on ADR 0008's delivery schedule with the same delivery ID.",
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "sink_handler_failed",
+      "product": "foxhound",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "No one answers for the Sink named by `sinks.<name>`: no installed `sink` Plugin has its name, its process or Bridge Sink container cannot start or exited, or its registered SDK handler dropped the delivery. Retried on ADR 0008's delivery schedule with the same delivery ID.",
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "sink_unavailable",
+      "product": "foxhound",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The site's preferences refused the navigation or the request before it left, or refused the document once its response arrived, leaving the page on a blank document: its robots.txt disallows the URL (`robots_txt`), its `Crawl-delay` asks for more than the crawl allows (`crawl_delay`), or a use signal it sends refuses the crawl's Purpose (`use_signals`). Only a crawl handler's page asks a site's preferences; a page a program opens never raises it. The details name the URL and the reason.",
       "details": {
         "$ref": "#/$defs/SitePreferencesRefusedDetails"
@@ -6907,6 +6927,45 @@
       ],
       "name": "secret",
       "product": "collie",
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Delivers a crawl's committed Records to an outside destination with ADR 0008's delivery ID and run epoch and ADR 0026's Guarantee-class probe.",
+      "methods": [
+        {
+          "description": "Probes the destination and reports its Guarantee class and per-Dataset watermarks for the Run copy.",
+          "name": "probe",
+          "params": {
+            "$ref": "#/$defs/SinkPluginProbeParams"
+          },
+          "result": {
+            "$ref": "#/$defs/SinkPluginProbeResult"
+          }
+        },
+        {
+          "description": "Delivers one commit-ordered Record batch carrying its delivery ID, run epoch, write mode and key.",
+          "name": "deliver",
+          "params": {
+            "$ref": "#/$defs/SinkPluginDeliverParams"
+          },
+          "result": {
+            "$ref": "#/$defs/SinkPluginDeliverResult"
+          }
+        },
+        {
+          "description": "Finalises delivery at the end of a finished Run (such as swapping a `replace` staging target).",
+          "name": "finish",
+          "params": {
+            "$ref": "#/$defs/SinkPluginFinishParams"
+          },
+          "result": {
+            "$ref": "#/$defs/SinkPluginFinishResult"
+          }
+        }
+      ],
+      "name": "sink",
+      "product": "foxhound",
       "stability": "experimental"
     }
   ],

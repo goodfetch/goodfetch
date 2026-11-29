@@ -2,8 +2,10 @@
 //! 0026 and 0099) and shared settings-opening helpers used by `run/deliver.rs`.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use goodfetch_engine::notification_endpoint::NotificationEndpoint;
+use goodfetch_engine::plugin_kinds::SdkHandlers;
 use goodfetch_engine::run::{run_error, run_layer, settings_error};
 use goodfetch_engine::runs::{RunError, Runs};
 use goodfetch_engine::settings::{Opening, Resolved};
@@ -13,14 +15,14 @@ use goodfetch_protocol::foxhound::sink::{
     SINKS, SinkList, SinkListEntry, SinkListParams, SinkProbe, SinkProbeOutcome, SinkProbeParams,
     SinkSettings,
 };
-use goodfetch_protocol::run::{Presence, RunKind, RunListParams};
+use goodfetch_protocol::run::{Presence, RunId, RunKind, RunListParams};
 use goodfetch_protocol::settings::{ProjectSettings, RunOrigin, SettingsLayer};
 
 use crate::contract::RunCopy;
 use crate::report;
 use crate::throughput::DEFAULT_WRITE_TIMEOUT;
 
-use super::{Destination, deliverable, entries, layer, probe_failed};
+use super::{Destination, OpenError, deliverable, entries, layer, probe_failed};
 
 /// Resolves `settings` and `project` over the connection's settings as a
 /// Foxhound crawl Run would.
@@ -47,6 +49,26 @@ pub(super) async fn open_settings(
     Ok(opened.resolved().clone())
 }
 
+/// Builds a scoped [`RunPlugins`] for an on-demand Sink operation outside a
+/// live Run, together with its child [`TaskOwner`] so the caller stops any
+/// spawned Sink Plugin process when done.
+pub(super) fn scoped_plugins(
+    context: &CallContext,
+    run_id: RunId,
+) -> (
+    Arc<goodfetch_engine::tasks::TaskOwner>,
+    Arc<goodfetch_engine::plugin_kinds::run_plugins::RunPlugins>,
+) {
+    let scope_owner = Arc::new(context.engine().owner().child());
+    let handlers = context.sdk_handlers();
+    let sdk_handlers = (!handlers.is_empty())
+        .then(|| SdkHandlers::new(context.client().clone(), handlers.clone()));
+    let plugins = context
+        .runs()
+        .outside_a_run_plugins(&scope_owner, run_id, sdk_handlers);
+    (scope_owner, plugins)
+}
+
 /// Probes one configured Sink outside any Run.
 async fn probe_configured(
     sink: &str,
@@ -54,11 +76,15 @@ async fn probe_configured(
     layer: SettingsLayer,
     resolved: &Resolved,
     context: &CallContext,
-) -> SinkProbeOutcome {
+) -> Result<SinkProbeOutcome, CallError> {
     let (_, secrets) = context.runs().outside_a_run();
     let owner = context.engine().owner();
     let clock = context.engine().clock();
     let endpoint = NotificationEndpoint::of(resolved, clock, owner.blocking_threads());
+    let (scope_owner, plugins) = scoped_plugins(
+        context,
+        RunId::parse("sink-probe").expect("invariant: literal is a valid Run ID"),
+    );
     let destination = Destination {
         name: sink,
         settings: entry,
@@ -68,20 +94,26 @@ async fn probe_configured(
         endpoint: &endpoint,
         http_listener_origin: context.engine().http_listener_origin(),
         files_rotation: None,
+        plugins: &plugins,
+        resolved_settings: resolved,
+        accounts: None,
     };
     let run = RunCopy {
         run_id: String::new(),
         run_epoch: 0,
     };
-    match destination.open(&secrets, owner, clock, run).await {
+    let outcome = match destination.open(&secrets, owner, clock, run).await {
         Ok(mut driver) => match owner.blocking(move || driver.probe()).await {
-            Ok(class) => SinkProbeOutcome::Proved { class },
-            Err(failure) => SinkProbeOutcome::Failed {
+            Ok(class) => Ok(SinkProbeOutcome::Proved { class }),
+            Err(failure) => Ok(SinkProbeOutcome::Failed {
                 cause: probe_failed(&failure),
-            },
+            }),
         },
-        Err(cause) => SinkProbeOutcome::Failed { cause },
-    }
+        Err(OpenError::Refused(error)) => Err(error),
+        Err(OpenError::Failed(cause)) => Ok(SinkProbeOutcome::Failed { cause }),
+    };
+    scope_owner.stop().await;
+    outcome
 }
 
 /// `sink.probe`: probes the Sink the params name, among the `sinks` their
@@ -111,7 +143,7 @@ pub(super) async fn probe(
         });
     };
     deliverable(&sink, &entry, layer)?;
-    let outcome = probe_configured(&sink, &entry, layer, &settings, &context).await;
+    let outcome = probe_configured(&sink, &entry, layer, &settings, &context).await?;
     Ok(SinkProbe { sink, outcome })
 }
 
@@ -147,8 +179,9 @@ pub(super) async fn list(
         let (dead_letters, outside_dedup_window) = totals.get(&name).copied().unwrap_or((0, 0));
         let (guarantee_class, probe_cause) = match deliverable(&name, &entry, layer) {
             Ok(()) => match probe_configured(&name, &entry, layer, &settings, &context).await {
-                SinkProbeOutcome::Proved { class } => (Some(class), None),
-                SinkProbeOutcome::Failed { cause } => (None, Some(cause)),
+                Ok(SinkProbeOutcome::Proved { class }) => (Some(class), None),
+                Ok(SinkProbeOutcome::Failed { cause }) => (None, Some(cause)),
+                Err(error) => (None, Some(error.to_string())),
             },
             Err(error) => (None, Some(error.to_string())),
         };

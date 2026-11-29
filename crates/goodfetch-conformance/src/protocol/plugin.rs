@@ -45,6 +45,7 @@ mod extract;
 mod fetch;
 mod notification;
 mod secret;
+mod sink;
 
 /// The `sample_store` kind's suite, embedded so it runs wherever the harness
 /// does.
@@ -55,6 +56,9 @@ const EXTRACT_CASES: &str = include_str!("../../../../conformance/extract/cases.
 
 /// The Fetch backend's suite, embedded the same way.
 const FETCH_BACKEND_CASES: &str = include_str!("../../../../conformance/fetch-backend/cases.toml");
+
+/// The Sink kind's suite, embedded the same way.
+const SINK_CASES: &str = include_str!("../../../../conformance/sink/cases.toml");
 
 /// The Secret provider's suite, embedded the same way.
 const SECRET_CASES: &str = include_str!("../../../../conformance/secret/cases.toml");
@@ -126,6 +130,11 @@ impl PluginSuite {
     /// `conformance/fetch-backend/cases.toml`: the Fetch backend's.
     pub fn fetch_backend() -> Self {
         Self::read(FETCH_BACKEND_CASES).expect("invariant: the embedded case list is valid")
+    }
+
+    /// `conformance/sink/cases.toml`: the Sink kind's.
+    pub fn sink() -> Self {
+        Self::read(SINK_CASES).expect("invariant: the embedded case list is valid")
     }
 
     /// Reads a Plugin kind's case list.
@@ -526,6 +535,14 @@ enum Case {
     FetchProxies,
     /// `fetch.request` presents a browser TLS ClientHello fingerprint.
     FetchTlsImpersonation,
+    /// `sink.probe` reports a valid Guarantee class and watermarks.
+    SinkProbe,
+    /// `sink.deliver` accepts commit-ordered Records idempotently on retry,
+    /// followed by `sink.finish`.
+    SinkDeliver,
+    /// `sink.deliver` with a field a newer engine adds is answered as without
+    /// it.
+    SinkNewerField,
 }
 
 /// The ID of each kind's case of params from a newer engine.
@@ -567,6 +584,15 @@ impl Case {
             (kind, "a-tls-request-presents-a-browser-tls-fingerprint") if kind == fetch::KIND => {
                 Some(Self::FetchTlsImpersonation)
             }
+            (kind, "a-probe-reports-a-guarantee-class-and-watermarks") if kind == sink::KIND => {
+                Some(Self::SinkProbe)
+            }
+            (kind, "a-delivery-lands-records-in-commit-order-and-is-idempotent-on-retry")
+                if kind == sink::KIND =>
+            {
+                Some(Self::SinkDeliver)
+            }
+            (kind, NEWER_PARAMS) if kind == sink::KIND => Some(Self::SinkNewerField),
             _ => None,
         }
     }
@@ -648,6 +674,22 @@ impl Case {
                     &fetch::tls_impersonation_params(proving_ground),
                 )?;
                 checks.extend(fetch::tls_impersonation_checks(&answer, proving_ground));
+            }
+            Self::SinkProbe => {
+                let answer = calls.call(sink::PROBE, &sink::probe_params())?;
+                checks.extend(sink::probe_checks(&answer));
+            }
+            Self::SinkDeliver => {
+                let first = calls.call(sink::DELIVER, &sink::deliver_params(false))?;
+                checks.extend(sink::deliver_checks("first delivery", &first));
+                let retry = calls.call(sink::DELIVER, &sink::deliver_params(false))?;
+                checks.extend(sink::deliver_checks("retried delivery", &retry));
+                let finished = calls.call(sink::FINISH, &sink::finish_params())?;
+                checks.extend(sink::finish_checks(&finished));
+            }
+            Self::SinkNewerField => {
+                let answer = calls.call(sink::DELIVER, &sink::deliver_params(true))?;
+                checks.extend(sink::deliver_checks("newer-engine params", &answer));
             }
         }
         Ok(())

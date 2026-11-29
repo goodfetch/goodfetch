@@ -280,8 +280,9 @@ async fn open_deliver_driver(
     (
         Arc<Mutex<Driver<BuiltInSink>>>,
         goodfetch_engine::mask::Masks,
+        Arc<goodfetch_engine::tasks::TaskOwner>,
     ),
-    String,
+    super::OpenError,
 > {
     let (_, secrets) = context.runs().outside_a_run();
     let masks = secrets.mask().masks().clone();
@@ -290,6 +291,7 @@ async fn open_deliver_driver(
         context.engine().clock(),
         context.engine().owner().blocking_threads(),
     );
+    let (scope_owner, plugins) = super::ops::scoped_plugins(context, run_id.clone());
     let destination = Destination {
         name: sink_name,
         settings: entry,
@@ -299,12 +301,15 @@ async fn open_deliver_driver(
         endpoint: &endpoint,
         http_listener_origin: context.engine().http_listener_origin(),
         files_rotation: None,
+        plugins: &plugins,
+        resolved_settings: resolved,
+        accounts: None,
     };
     let run_copy = RunCopy {
         run_id: run_id.as_str().to_owned(),
         run_epoch,
     };
-    let driver = destination
+    let driver = match destination
         .open_with_epoch(
             &secrets,
             context.engine().owner(),
@@ -312,8 +317,15 @@ async fn open_deliver_driver(
             run_copy,
             true,
         )
-        .await?;
-    Ok((Arc::new(Mutex::new(driver)), masks))
+        .await
+    {
+        Ok(driver) => driver,
+        Err(error) => {
+            scope_owner.stop().await;
+            return Err(error);
+        }
+    };
+    Ok((Arc::new(Mutex::new(driver)), masks, scope_owner))
 }
 
 /// `sink.deliver`: redelivers one delivery, recovers failed deliveries since a
@@ -346,7 +358,7 @@ pub(super) async fn deliver_op(
         .await
         .map_err(failed)?;
 
-    let (driver, masks) = match open_deliver_driver(
+    let (driver, masks, scope_owner) = match open_deliver_driver(
         &sink_name,
         &entry,
         layer,
@@ -358,7 +370,8 @@ pub(super) async fn deliver_op(
     .await
     {
         Ok(opened) => opened,
-        Err(cause) => {
+        Err(super::OpenError::Refused(error)) => return Err(error),
+        Err(super::OpenError::Failed(cause)) => {
             tracing::warn!(sink = %sink_name, run_id = %params.run_id, %cause, "`sink.deliver` could not open destination");
             return Ok(SinkDeliver {
                 run_id: params.run_id,
@@ -377,10 +390,16 @@ pub(super) async fn deliver_op(
     let action = params.action;
     let driver_for_read = Arc::clone(&driver);
     let sink_for_read = sink_name.clone();
-    let output = reader
+    let output = match reader
         .read(move |run_file| run_action(run_file, &sink_for_read, &driver_for_read, action))
         .await
-        .map_err(failed)?;
+    {
+        Ok(output) => output,
+        Err(error) => {
+            scope_owner.stop().await;
+            return Err(failed(error));
+        }
+    };
     drop(reader);
 
     let mut output = output;
@@ -398,6 +417,7 @@ pub(super) async fn deliver_op(
             .await;
         let _ = apply_finish_status(&sink_name, finish_status, &mut output.state_row);
     }
+    scope_owner.stop().await;
 
     let delivered = output.delivered;
     let (remaining_dead_letters, final_status) =

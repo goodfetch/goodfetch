@@ -1993,15 +1993,9 @@ fn fetch_backend_suite_proves_http2_proxies_and_tls_impersonation_one_at_a_time(
     );
 }
 
-/// The `fetch-backend` suite data is embedded only in Foxhound's executable
-/// (never Collie's), and a crawl Run requiring a capability via
-/// `fetch.backend_capabilities` starts only when that capability is `proved`
-/// for the chosen Fetch backend, failing to start with `capability_unavailable`
-/// when it is `unproved`, `failed`, or untested (ADR 0033; spec #597, issue 1124).
-///
-/// Covers: story:7-211, setting:fetch.backend_capabilities, error:capability_unavailable
-#[test]
-fn crawl_start_requires_proved_fetch_backend_capabilities_and_collie_does_not_embed_suite() {
+/// Verifies that only Foxhound embeds the `fetch-backend` conformance suite and
+/// that it declares all four Fetch backend capabilities.
+fn assert_embedded_fetch_suite() {
     assert!(
         goodfetch_collie::executable::PluginSuites::COLLIE
             .load("fetch")
@@ -2023,6 +2017,18 @@ fn crawl_start_requires_proved_fetch_backend_capabilities_and_collie_does_not_em
         cap_names,
         vec!["transport", "http2", "proxies", "tls_impersonation"]
     );
+}
+
+/// The `fetch-backend` suite data is embedded only in Foxhound's executable
+/// (never Collie's), and a crawl Run requiring a capability via
+/// `fetch.backend_capabilities` starts only when that capability is `proved`
+/// for the chosen Fetch backend, failing to start with `capability_unavailable`
+/// when it is `unproved`, `failed`, or untested (ADR 0033; spec #597, issue 1124).
+///
+/// Covers: story:7-211, setting:fetch.backend_capabilities, error:capability_unavailable
+#[test]
+fn crawl_start_requires_proved_fetch_backend_capabilities_and_collie_does_not_embed_suite() {
+    assert_embedded_fetch_suite();
 
     let env = TestEnv::new();
     let proving_ground = ProvingGround::start(&env, SEED).unwrap();

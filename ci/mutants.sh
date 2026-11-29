@@ -78,15 +78,7 @@ case "$mode" in
     # TMPDIR so anything a killed test leaves is removed however the run ends.
     mutants_tmp=$(mktemp -d "${TMPDIR:-/tmp}/goodfetch-mutants.XXXXXX")
     mutants_child=""
-    # shellcheck disable=SC2329
-    cleanup_mutants() {
-      if [[ -n $mutants_child ]]; then
-        kill -TERM "$mutants_child" 2>/dev/null || true
-        wait "$mutants_child" 2>/dev/null || true
-      fi
-      rm -rf "$mutants_tmp"
-    }
-    trap cleanup_mutants EXIT
+    trap '[[ -z $mutants_child ]] || { kill -TERM "$mutants_child" 2>/dev/null || true; wait "$mutants_child" 2>/dev/null || true; }; rm -rf "$mutants_tmp"' EXIT
     trap 'exit 143' TERM
     trap 'exit 130' INT
     trap 'exit 129' HUP

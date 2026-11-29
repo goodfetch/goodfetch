@@ -584,6 +584,13 @@ max_rows = 4
 [settings.dataset.search]
 index = true
 
+[settings.warc]
+enabled = true
+content = "all"
+max_file_size = 4
+compression = "gzip"
+folder = "example"
+
 [group_member.member-a.daemon]
 advertise_url = "example"
 

@@ -17,7 +17,7 @@ use crate::{
 };
 
 /// Every module that defines entries.
-pub const MODULES: [&Entries; 87] = [
+pub const MODULES: [&Entries; 88] = [
     &connection::ENTRIES,
     &log::ENTRIES,
     &mcp::ENTRIES,
@@ -105,6 +105,7 @@ pub const MODULES: [&Entries; 87] = [
     &foxhound::block::ENTRIES,
     &foxhound::usage::ENTRIES,
     &foxhound::notifications::ENTRIES,
+    &foxhound::warc::ENTRIES,
 ];
 
 /// Every part a kind of Run adds to an entry's value (ADR 0102), which the

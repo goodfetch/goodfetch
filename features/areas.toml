@@ -2135,6 +2135,12 @@ number = 6
 kind = "setting"
 prefix = "export."
 
+# The `warc.*` settings that configure a crawl's WARC 1.1 archive output (#1031, ADRs 0105 and 0122).
+[[area]]
+number = 6
+kind = "setting"
+prefix = "warc."
+
 # The refusal of an XLSX Export past what a sheet holds (#1678).
 [[area]]
 number = 6

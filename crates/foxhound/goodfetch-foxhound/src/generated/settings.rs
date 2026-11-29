@@ -1927,3 +1927,87 @@ pub mod timeout {
             ],
         );
 }
+
+/// The `warc.*` settings.
+pub mod warc {
+
+    /// Whether each record of a crawl's WARC files is compressed as its own gzip member (`gzip`, the default, `.warc.gz`) or written uncompressed (`none`, `.warc`). Set for the connection or the Run.
+    ///
+    /// `warc.compression`.
+    pub const COMPRESSION: crate::settings::Setting<Compression> = crate::settings::Setting::new(
+        "warc.compression",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+        ],
+    );
+
+    /// Which responses a crawl writes to its WARC files when `warc.enabled` is true: `all`, the default, or `documents` (only each crawl request's document and its redirect hops). Set for the connection or the Run.
+    ///
+    /// `warc.content`.
+    pub const CONTENT: crate::settings::Setting<Content> = crate::settings::Setting::new(
+        "warc.content",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+        ],
+    );
+
+    /// Whether a crawl writes WARC 1.1 files holding its committed responses so a Response recording can replay them: `false` by default. Set for the connection or the Run.
+    ///
+    /// `warc.enabled`.
+    pub const ENABLED: crate::settings::Setting<bool> = crate::settings::Setting::new(
+        "warc.enabled",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+        ],
+    );
+
+    /// The size in bytes at which a crawl's WARC output rolls over to the next file in its replayable sequence: 1 GiB (1,073,741,824 bytes) by default. Set for the connection or the Run.
+    ///
+    /// `warc.max_file_size`.
+    pub const MAX_FILE_SIZE: crate::settings::Setting<u64> = crate::settings::Setting::new(
+        "warc.max_file_size",
+        &[
+            ::goodfetch_protocol::catalog::SettingScope::Connection,
+            ::goodfetch_protocol::catalog::SettingScope::Run,
+        ],
+    );
+
+    /// A word a setting of this module takes, as the catalog spells it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum Compression {
+        /// `gzip`.
+        Gzip,
+        /// `none`.
+        None,
+    }
+
+    impl ::goodfetch_protocol::catalog::SettingWord for Compression {
+        fn word(&self) -> &'static str {
+            match self {
+                Self::Gzip => "gzip",
+                Self::None => "none",
+            }
+        }
+    }
+
+    /// A word a setting of this module takes, as the catalog spells it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum Content {
+        /// `all`.
+        All,
+        /// `documents`.
+        Documents,
+    }
+
+    impl ::goodfetch_protocol::catalog::SettingWord for Content {
+        fn word(&self) -> &'static str {
+            match self {
+                Self::All => "all",
+                Self::Documents => "documents",
+            }
+        }
+    }
+}

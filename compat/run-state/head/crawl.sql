@@ -770,6 +770,7 @@ INSERT INTO "visited" VALUES('GET https://shop.test/','1',1767603600000);
 INSERT INTO "visited" VALUES('GET https://shop.test/broken','2',1767603600000);
 INSERT INTO "visited" VALUES('GET https://shop.test/pages/1','14',1767603600000);
 INSERT INTO "visited" VALUES('key:search-1','3',1767603600000);
+CREATE TABLE warc_files ( sequence INTEGER NOT NULL PRIMARY KEY, filename TEXT NOT NULL, committed_length INTEGER NOT NULL ) STRICT;
 CREATE TABLE warnings (
         position INTEGER NOT NULL PRIMARY KEY,
         code TEXT NOT NULL,

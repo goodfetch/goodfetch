@@ -65,6 +65,12 @@ pub(crate) struct CrawlRun {
     /// Its deliveries to the Sinks its settings name, which its end
     /// finishes first.
     sinks: Delivery,
+    /// Its WARC 1.1 archive configuration when `warc.enabled` is true
+    /// (ADRs 0105 and 0122).
+    warc: Option<crate::warc::WarcSettings>,
+    /// Handle to the engine's Runs registry for watching the WARC folder and
+    /// triggering a resumable stop on WARC write failure (ADR 0122).
+    runs: goodfetch_engine::runs::Runs,
 }
 
 impl CrawlRun {
@@ -98,6 +104,25 @@ impl CrawlRun {
             own_sinks,
         );
         let Err(error) = run.sinks.start().await else {
+            if let Some(warc) = &run.warc {
+                let folder = warc.folder().to_owned();
+                run.runs
+                    .watch_essential_folder(run.identity.id().clone(), folder.clone());
+                let committed = match run.state.read(crate::warc::read_committed).await {
+                    Ok(rows) => rows,
+                    Err(error) => {
+                        tracing::warn!(%error, run_id = %run.identity.id(), "could not read committed WARC state");
+                        Vec::new()
+                    }
+                };
+                let now = run.identity.clock().wall();
+                let id_seed = run.entropy.fork().await.next_u64();
+                let config = warc.output_config(run.identity.id().clone(), now, id_seed, committed);
+                if let Err(error) = run.trace.warc_configure(config).await {
+                    tracing::warn!(%error, run_id = %run.identity.id(), folder = %folder.display(), "WARC output initialization failed; stopping Run resumably");
+                    run.storage_failed(folder);
+                }
+            }
             goodfetch_dataset::start_retention_pruning(settings, run.state.clone(), &run.identity);
             return Ok(run);
         };
@@ -150,7 +175,56 @@ impl CrawlRun {
             gates: context.runs().admission_gates().cloned(),
             browser: BrowserRun::of(parts, context.engine()),
             clean_up_refresher: context.runs().clean_up_refresher(parts, RunKind::Crawl),
+            warc: crate::warc::WarcSettings::from_resolved(settings, parts.identity.folder()),
+            runs: context.runs().clone(),
         })
+    }
+
+    /// Creates a per-attempt WARC capture tap when `warc.enabled` is true
+    /// (ADRs 0105 and 0122).
+    pub(crate) fn warc_capture(&self) -> Option<goodfetch_fetch_tier::WarcCapture> {
+        let warc = self.warc.as_ref()?;
+        Some(goodfetch_fetch_tier::WarcCapture::new(
+            warc.content(),
+            self.keys.secrets().mask().clone(),
+            self.identity.clock(),
+        ))
+    }
+
+    /// Appends captured `exchanges` to the Run's WARC files via `RunTrace`;
+    /// on any I/O failure stops the Run resumably and returns `Err(())` so
+    /// the caller releases the attempt without committing (ADR 0122).
+    pub(crate) async fn warc_append(
+        &self,
+        exchanges: Vec<goodfetch_engine::response_recording::SanitizedExchange>,
+    ) -> Result<Vec<goodfetch_engine::run_trace::CommittedWarcFile>, ()> {
+        let Some(warc) = &self.warc else {
+            return Ok(Vec::new());
+        };
+        if exchanges.is_empty() {
+            return Ok(Vec::new());
+        }
+        match self.trace.warc_append(exchanges).await {
+            Ok(touched) => Ok(touched),
+            Err(error) => {
+                let folder = warc.folder().to_owned();
+                tracing::warn!(
+                    %error,
+                    run_id = %self.identity.id(),
+                    folder = %folder.display(),
+                    "WARC output write failed; stopping Run resumably"
+                );
+                self.storage_failed(folder);
+                Err(())
+            }
+        }
+    }
+
+    /// Stops this Run resumably at its next safe point after an essential
+    /// write in `folder` (such as WARC output) failed (ADR 0122).
+    fn storage_failed(&self, folder: std::path::PathBuf) {
+        self.runs
+            .run_storage_failed(self.identity.id().clone(), folder);
     }
 
     /// Checks for and adopts a newly published Clean-up rules version at a

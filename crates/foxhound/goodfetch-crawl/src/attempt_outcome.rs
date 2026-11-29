@@ -168,6 +168,9 @@ pub(crate) struct Outcome {
     pub(crate) claim_judgement: Option<ClaimJudgement>,
     /// RSS/Atom feeds discovered on a committed page (`crawl.syndication.discover`).
     pub(crate) discovered_feeds: Option<DiscoveredFeeds>,
+    /// Updated WARC file committed lengths written in the same transaction as
+    /// this attempt's outcome (ADR 0122).
+    pub(crate) warc_files: Vec<goodfetch_engine::run_trace::CommittedWarcFile>,
     pub(crate) ending: Ending,
 }
 
@@ -227,6 +230,7 @@ impl Outcome {
             touch_visited,
             claim_judgement,
             discovered_feeds,
+            warc_files,
             ending,
         } = self;
         if !scored.is_empty() {
@@ -314,11 +318,28 @@ impl Outcome {
                 (&keys, &work, &mut changed),
             )?,
         };
+        record_warc_if_committed(connection, &ended, &warc_files)?;
         Ok(Written {
             ended,
             changed: changed.with_sitemaps(connection)?,
         })
     }
+}
+
+fn record_warc_if_committed(
+    connection: &Connection,
+    ended: &Ended,
+    warc_files: &[goodfetch_engine::run_trace::CommittedWarcFile],
+) -> rusqlite::Result<()> {
+    if matches!(
+        ended,
+        Ended::Committed(_)
+            | Ended::Unsuccessful { ended: true, .. }
+            | Ended::SitemapRead { added: Some(_), .. }
+    ) {
+        crate::warc::record_committed(connection, warc_files)?;
+    }
+    Ok(())
 }
 
 /// Upserts `row`, prunes older outcomes for the URL, stamps `visited.last_seen_at`,

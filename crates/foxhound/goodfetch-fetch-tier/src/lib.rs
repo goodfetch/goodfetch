@@ -52,6 +52,7 @@ mod tiers;
 mod transports;
 mod untouched;
 mod use_signals;
+mod warc;
 mod xpath;
 
 pub use cached::over as cached_transport;
@@ -101,4 +102,5 @@ pub use transports::{
 };
 pub use untouched::{UntouchedDemand, UntouchedReaders};
 pub use use_signals::UseSignals;
+pub use warc::WarcCapture;
 pub use xpath::XpathInvalid;

@@ -415,6 +415,11 @@ async fn effects(params: Value, context: CallContext) -> Result<Value, CallError
                 [],
             )?;
             connection.execute(
+                "INSERT OR REPLACE INTO warc_files (sequence, filename, committed_length) \
+                 VALUES (1, 'compat-run-00001.warc.gz', 1024)",
+                [],
+            )?;
+            connection.execute(
                 "INSERT OR REPLACE INTO plugin_change_acceptances \
                  (run_epoch, plugin, previous_digest, new_digest, accepted_at) \
                  VALUES (2, 'pager', \

@@ -1995,6 +1995,21 @@ async fn record_in_flight_start(
 /// Leases ready work items to every handler server with room, up to
 /// `handler_concurrency`, and starts each attempt on `pages`.
 /// (#2178).
+/// Attaches a per-attempt WARC capture tap to `tiering` and `reader` when
+/// `warc.enabled` is true for `run` (ADRs 0105 and 0122).
+fn attach_warc(
+    run: &CrawlRun,
+    tiering: Tiering,
+    reader: Option<HttpTier>,
+) -> (Tiering, Option<HttpTier>) {
+    let Some(capture) = run.warc_capture() else {
+        return (tiering, reader);
+    };
+    let tiering = tiering.with_warc(capture.clone());
+    let reader = reader.map(|r| r.with_warc_capture(capture));
+    (tiering, reader)
+}
+
 async fn lease_to_servers(
     run: &std::sync::Arc<CrawlRun>,
     run_leases: &Leases,
@@ -2060,6 +2075,7 @@ async fn lease_to_servers(
                 (transport, site_files),
                 (&copies, pooled.settings, admission.permits_after_hooks()),
             );
+            let (tiering, reader) = attach_warc(run, tiering, reader);
             let (tiering, conditional_revisit) =
                 plan_revisit_for_lease(run, fetching, pooled.state, &leased, tiering).await;
             let permit = permits
@@ -3770,6 +3786,7 @@ async fn queue_outcome(
         answer,
         refused: transport_refused,
         discovered_feeds,
+        warc_exchanges,
         ..
     } = attempt;
     let (work_item, lease_epoch) = (leased.crawl_request.id.clone(), leased.lease_epoch);
@@ -3780,6 +3797,35 @@ async fn queue_outcome(
         retried_or_failed(policy, tries, failure, why, retryable)
     };
     let mut commits = false;
+    let should_write_warc = matches!(answer, Answer::Handled(_) | Answer::SourceRead(_));
+    let warc_files = if should_write_warc {
+        let Ok(touched) = run.warc_append(warc_exchanges).await else {
+            let ending = attempt_outcome::Ending::End {
+                work_item,
+                lease_epoch,
+                unsuccessful: Unsuccessful::Released,
+                ended_at: run.identity.point_in_time(),
+            };
+            return queued(
+                on,
+                (leased, lease),
+                QueuedParts {
+                    scored,
+                    revisit: None,
+                    touch_visited: false,
+                    claim_judgement: None,
+                    discovered_feeds: None,
+                    warc_files: Vec::new(),
+                    ending,
+                },
+                false,
+            )
+            .await;
+        };
+        touched
+    } else {
+        Vec::new()
+    };
     let unsuccessful = match answer {
         Answer::Handled(CrawlRequestHandled {
             skipped: Some(skip),
@@ -3812,6 +3858,7 @@ async fn queue_outcome(
                     touch_visited: false,
                     claim_judgement: None,
                     discovered_feeds: None,
+                    warc_files,
                     ending,
                 },
                 false,
@@ -3847,6 +3894,7 @@ async fn queue_outcome(
                             touch_visited,
                             claim_judgement,
                             discovered_feeds,
+                            warc_files,
                             ending,
                         },
                         commits,
@@ -3897,6 +3945,7 @@ async fn queue_outcome(
             touch_visited,
             claim_judgement,
             discovered_feeds: None,
+            warc_files,
             ending,
         },
         commits,
@@ -3957,6 +4006,7 @@ struct QueuedParts {
     touch_visited: bool,
     claim_judgement: Option<attempt_outcome::ClaimJudgement>,
     discovered_feeds: Option<attempt_outcome::DiscoveredFeeds>,
+    warc_files: Vec<goodfetch_engine::run_trace::CommittedWarcFile>,
     ending: attempt_outcome::Ending,
 }
 
@@ -3974,6 +4024,7 @@ async fn queued(
         touch_visited,
         claim_judgement,
         discovered_feeds,
+        warc_files,
         ending,
     } = parts;
     let outcome = Outcome {
@@ -3983,6 +4034,7 @@ async fn queued(
         touch_visited,
         claim_judgement,
         discovered_feeds,
+        warc_files,
         ending,
     };
     let written = file.end(outcome).await;

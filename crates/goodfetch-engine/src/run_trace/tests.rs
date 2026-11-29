@@ -313,3 +313,130 @@ fn a_file_that_failed_a_write_is_opened_again_by_the_next_entry() {
         (true, "{\"action\":\"step\",\"step\":2}\n".to_owned(), 2, 1)
     );
 }
+
+fn test_warc_exchange(path: &str) -> crate::response_recording::SanitizedExchange {
+    crate::response_recording::SanitizedExchange {
+        recorded_at: jiff::Timestamp::UNIX_EPOCH,
+        method: "GET".to_owned(),
+        url: format!("https://example.test{path}"),
+        request_headers: vec![("accept".to_owned(), "text/html".to_owned())],
+        request_body: Vec::new(),
+        status: 200,
+        response_headers: vec![("content-type".to_owned(), "text/html".to_owned())],
+        response_body: format!("<h1>{path}</h1>").into_bytes(),
+        truncated: false,
+    }
+}
+
+fn test_warc_config(
+    folder: &std::path::Path,
+    run_id: &goodfetch_protocol::run::RunId,
+    committed: Vec<crate::run_trace::CommittedWarcFile>,
+) -> crate::run_trace::WarcOutputConfig {
+    crate::run_trace::WarcOutputConfig {
+        folder: folder.to_owned(),
+        run_id: run_id.clone(),
+        software: "Foxhound test".to_owned(),
+        gzip: true,
+        max_file_size: 1 << 20,
+        now: std::time::SystemTime::UNIX_EPOCH,
+        id_seed: 42,
+        committed,
+    }
+}
+
+/// WARC records written through `RunTrace` share the Run's one actor and open
+/// WARC handle (0 `E5.file_opens` and 0 `E5.spawns` per record; ADR 0140 D9),
+/// and a resume cuts any torn tail past `committed_length` before continuing
+/// the same file (ADR 0122).
+#[test]
+fn warc_records_on_run_trace_cost_zero_per_record_opens_and_spawns_and_cut_back_on_resume() {
+    use std::io::Write as _;
+
+    use bytes::Bytes;
+    use goodfetch_protocol::run::RunId;
+
+    use crate::warc::{self, RecordType};
+
+    let env = TestEnv::new();
+    let warc_folder = env.folder().join("warc");
+    let run_id = RunId::parse("warc-trace-unit").unwrap();
+
+    let work = CountedWork::default();
+    let owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+    let rt = goodfetch_test_support::runtime();
+    let committed = rt.block_on(async {
+        let trace = trace(&owner, &env, Redaction::On, &work);
+        trace
+            .warc_configure(test_warc_config(&warc_folder, &run_id, Vec::new()))
+            .await
+            .unwrap();
+        let c1 = trace
+            .warc_append(vec![test_warc_exchange("/one")])
+            .await
+            .unwrap();
+        let c2 = trace
+            .warc_append(vec![
+                test_warc_exchange("/two"),
+                test_warc_exchange("/three"),
+            ])
+            .await
+            .unwrap();
+        owner.stop().await;
+        assert_eq!(c1.len(), 1);
+        assert_eq!(c2.len(), 1);
+        assert_eq!(c1[0].filename, c2[0].filename);
+        assert!(c2[0].committed_length > c1[0].committed_length);
+        c2
+    });
+
+    // Zero per-record file opens and zero per-record spawns (ADR 0140 D9).
+    assert_eq!(work.read(Row::RunTraceFileOpens), 0);
+    assert_eq!(work.read(Row::RunTraceSpawns), 0);
+    assert_eq!(work.read(Row::RunTraceRunSpawns), 1);
+
+    // Simulate a torn write past `committed_length` before resume.
+    let warc_path = warc_folder.join(&committed[0].filename);
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&warc_path)
+            .unwrap();
+        f.write_all(b"TORN_UNCOMMITTED_TAIL").unwrap();
+    }
+
+    // Resume cuts back the torn tail and continues appending to the same file.
+    let owner2 = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+    let work2 = CountedWork::default();
+    let resumed = rt.block_on(async {
+        let trace2 = trace(&owner2, &env, Redaction::On, &work2);
+        trace2
+            .warc_configure(test_warc_config(&warc_folder, &run_id, committed.clone()))
+            .await
+            .unwrap();
+        let c3 = trace2
+            .warc_append(vec![test_warc_exchange("/four")])
+            .await
+            .unwrap();
+        owner2.stop().await;
+        c3
+    });
+
+    assert_eq!(resumed[0].filename, committed[0].filename);
+    let parsed = warc::read(&Bytes::from(std::fs::read(&warc_path).unwrap()), 100)
+        .expect("resumed WARC file must parse cleanly with no torn tail");
+    let uris: Vec<&str> = parsed
+        .iter()
+        .filter(|r| r.record_type() == RecordType::Response)
+        .filter_map(warc::Record::target_uri)
+        .collect();
+    assert_eq!(
+        uris,
+        vec![
+            "https://example.test/one",
+            "https://example.test/two",
+            "https://example.test/three",
+            "https://example.test/four",
+        ]
+    );
+}

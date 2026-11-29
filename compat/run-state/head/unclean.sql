@@ -526,6 +526,7 @@ CREATE TABLE visited (
             crawl_request TEXT NOT NULL,
             last_seen_at INTEGER
         ) STRICT, WITHOUT ROWID;
+CREATE TABLE warc_files ( sequence INTEGER NOT NULL PRIMARY KEY, filename TEXT NOT NULL, committed_length INTEGER NOT NULL ) STRICT;
 CREATE TABLE warnings (
         position INTEGER NOT NULL PRIMARY KEY,
         code TEXT NOT NULL,

@@ -828,6 +828,12 @@ class PluginsEntryApproved(TypedDict):
     session_credentials: NotRequired[list[str]]
     """The domains whose logged-in Session's credentials it may use."""
 
+    target_connections: NotRequired[bool]
+    """Whether a third-party Fetch backend may connect to its call's target itself."""
+
+    unblocker: NotRequired[bool]
+    """Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor."""
+
 
 class PluginsEntrySpendEntry(TypedDict):
     """A value of `PluginsEntrySpendEntry`."""

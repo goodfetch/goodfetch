@@ -715,6 +715,32 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "No one answers for the Fetch backend `fetch.backend` names: no installed Plugin of the `fetch` kind has its name, its Plugin cannot start, or it is a handler the program registered that left its call unanswered. The details name the backend. Install the Plugin or unset `fetch.backend`, or retry once the program reads its Fetch backend's calls again.",
+      "details": {
+        "$ref": "#/$defs/FetchBackendUnavailableDetails"
+      },
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "fetch_backend_unavailable",
+      "product": "foxhound",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Fetch backend `fetch.backend` names raised an exception or answered `fetch.request` with what the engine cannot take: an answer it cannot read, a result whose shape is not `{ status, headers, body }`, an invalid status or header, or an Error code the catalog does not know. For a process Plugin, its text is logged, never returned. Retried only when `crawl.retry.handler_failed` is on for the request's Label. Fix the Fetch backend, or unset `fetch.backend` to use the engine's own client.",
+      "details": {
+        "$ref": "#/$defs/FetchHandlerFailedDetails"
+      },
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "fetch_handler_failed",
+      "product": "foxhound",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "The bytes of a file could not be written: no space or quota left, or an I/O error, or any failure where the engine keeps its files. No partial file is left. Free space where the files go, or ask the Daemon's operator, then make the same call again.",
       "details": {
         "$ref": "#/$defs/FileWriteFailedDetails"
@@ -7598,6 +7624,25 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "Carries the HTTP tiers' requests of a crawl, each hop checked under the page class and the Run's domain policy before the backend receives it.",
+      "methods": [
+        {
+          "description": "Sends one HTTP hop and answers its status, headers and body, returning 3xx responses unfollowed.",
+          "name": "request",
+          "params": {
+            "$ref": "#/$defs/FetchRequestParams"
+          },
+          "result": {
+            "$ref": "#/$defs/FetchRequestResult"
+          }
+        }
+      ],
+      "name": "fetch",
+      "product": "foxhound",
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "Delivers a Notification to a channel Goodfetch does not ship, through ADR 0027's delivery ledger.",
       "methods": [
         {
@@ -12193,6 +12238,29 @@
     {
       "arrived_in": "0.1",
       "authority": "every",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "The Fetch backend Plugin or registered SDK handler that carries the HTTP fetch tiers' requests of a crawl; unset (`null`) by default, which keeps the engine's own HTTP client (`reqwest` or `wreq`). Every target and every redirect target is checked under the page class and the Run's domain policy before the backend receives it, and a forced tier that does not use the HTTP client (`browser`, `light_browser`, `browser_fetch`) never calls it.",
+      "fixed_for_run": false,
+      "name": "fetch.backend",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
       "clearable": false,
       "default": true,
       "deprecated": null,
@@ -14696,6 +14764,14 @@
                     "type": "string"
                   },
                   "type": "array"
+                },
+                "target_connections": {
+                  "description": "Whether a third-party Fetch backend may connect to its call's target itself.",
+                  "type": "boolean"
+                },
+                "unblocker": {
+                  "description": "Whether a Fetch backend may delegate fetch calls to a remote unblocker vendor.",
+                  "type": "boolean"
                 }
               },
               "type": "object"

@@ -149,7 +149,98 @@ fn any_permission() -> impl Strategy<Value = Permission> {
             digest
         }),
         Just(Permission::Direct),
+        Just(Permission::TargetConnections),
+        Just(Permission::Unblocker),
     ]
+}
+
+/// Covers: story:7-204
+#[test]
+fn target_connections_approval_states_outside_effects_check() {
+    let fetch_manifest = PluginManifest::read(
+        json!({
+            "manifest_version": "0.1",
+            "name": "tls-fetch",
+            "version": "1.0.0",
+            "kinds": ["fetch"],
+            "protocol": { "min": "0.1", "max": "0.1" },
+            "entrypoint": "tls-fetch",
+            "network_level": "none",
+            "permissions": {
+                "grants": ["target_connections"],
+            },
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .expect("the Fetch backend manifest reads");
+
+    assert_eq!(
+        Permission::needed_by(&fetch_manifest),
+        vec![Permission::TargetConnections]
+    );
+    let statement = stated(Permission::TargetConnections);
+    assert!(
+        statement
+            .cannot_check
+            .contains("send any request to its targets outside the `effects` check"),
+        "{}",
+        statement.cannot_check
+    );
+
+    let mut approved = Approvals::default();
+    assert!(!approved.covers(&Permission::TargetConnections));
+    approved.approve(&Permission::TargetConnections);
+    assert!(approved.covers(&Permission::TargetConnections));
+    assert!(!approved.covers(&Permission::Direct));
+    assert!(!approved.covers(&Permission::Unblocker));
+}
+
+/// Covers: story:7-234
+#[test]
+fn unblocker_fetch_backend_approval_states_vendor_limit() {
+    let unblocker_manifest = PluginManifest::read(
+        json!({
+            "manifest_version": "0.1",
+            "name": "vendor-unblocker",
+            "version": "1.0.0",
+            "kinds": ["fetch"],
+            "protocol": { "min": "0.1", "max": "0.1" },
+            "entrypoint": "vendor-unblocker",
+            "network_level": "none",
+            "spend": {
+                "pages": { "max_per_call": 1, "price": "0.002 USD" },
+            },
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .expect("the unblocker Fetch backend manifest reads");
+
+    assert_eq!(
+        Permission::needed_by(&unblocker_manifest),
+        vec![Permission::Unblocker]
+    );
+    let statement = stated(Permission::Unblocker);
+    assert!(
+        statement
+            .cannot_check
+            .contains("vendor can send any request to any public address"),
+        "{}",
+        statement.cannot_check
+    );
+    assert!(
+        statement.cannot_check.contains("vendor account and key"),
+        "{}",
+        statement.cannot_check
+    );
+
+    let mut approved = Approvals::default();
+    assert!(!approved.covers(&Permission::Unblocker));
+    approved.approve(&Permission::Unblocker);
+    assert!(approved.covers(&Permission::Unblocker));
+    assert!(!approved.covers(&Permission::TargetConnections));
+    assert!(!approved.covers(&Permission::Direct));
 }
 
 proptest! {

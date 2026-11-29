@@ -611,6 +611,13 @@ export type ExportFormat =
   | "rss"
   | "atom";
 /**
+ * The bytes of a `net.fetch` body, in Base64 (RFC 4648, with padding).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "NetFetchBody".
+ */
+export type NetFetchBody = string;
+/**
  * The word `now`: from the next commit on.
  *
  * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
@@ -3524,6 +3531,129 @@ export interface FailedRequests {
    * The latest outcome of each such request, in commit order.
    */
   requests: CrawlRequestOutcome[];
+}
+/**
+ * What `fetch_backend_unavailable` details (ADR 0104; spec #597).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "FetchBackendUnavailableDetails".
+ */
+export interface FetchBackendUnavailableDetails {
+  /**
+   * The Fetch backend, as `fetch.backend` names it.
+   */
+  backend: string;
+}
+/**
+ * What `fetch_handler_failed` details (ADRs 0104 and 0127).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "FetchHandlerFailedDetails".
+ */
+export interface FetchHandlerFailedDetails {
+  /**
+   * The Fetch backend, as `fetch.backend` names it.
+   */
+  backend: string;
+  /**
+   * The exception's message when an SDK handler raised.
+   */
+  exceptionMessage?: string | null;
+  /**
+   * The frames of the program's code when an SDK handler raised; empty from
+   * Rust.
+   */
+  exceptionStack?: string | null;
+  /**
+   * The exception's type name when an SDK handler raised; `BoxError` or
+   * `panic` from Rust (ADR 0109).
+   */
+  exceptionType?: string | null;
+  /**
+   * The SDK handler's name when an SDK handler failed; absent for a process
+   * Plugin.
+   */
+  handler?: string | null;
+}
+/**
+ * What `fetch.request` hands a Fetch backend Plugin or SDK handler: one HTTP
+ * hop to send after the engine's page-class and domain-policy checks (ADRs
+ * 0033, 0104 and 0129). Fields a newer engine adds are ignored by the
+ * receiver (ADRs 0077 and 0082).
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "FetchRequestParams".
+ */
+export interface FetchRequestParams {
+  /**
+   * The request's body, in Base64 (RFC 4648, with padding), when it has
+   * one.
+   */
+  body?: NetFetchBody | null;
+  /**
+   * The registered SDK handler's name when the engine routes
+   * `fetch.request` to a Client's SDK handler; absent for a process Plugin.
+   */
+  handler?: string | null;
+  /**
+   * The request's headers, in order.
+   */
+  headers?: NetFetchHeader[];
+  /**
+   * The HTTP method, such as `GET` or `POST`.
+   */
+  method: string;
+  /**
+   * The Session's proxy server URL with no credentials (such as
+   * `http://proxy.test:8080`), when the Session leaves through a proxy
+   * without a password.
+   */
+  proxy?: string | null;
+  /**
+   * The absolute target URL, `http` or `https`, already checked under the
+   * page class and the Run's domain policy.
+   */
+  url: string;
+}
+/**
+ * One header of a `net.fetch` request or response.
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "NetFetchHeader".
+ */
+export interface NetFetchHeader {
+  /**
+   * Its name.
+   */
+  name: string;
+  /**
+   * Its value; in a response, a value that is no UTF-8 is read with each
+   * invalid sequence replaced.
+   */
+  value: string;
+}
+/**
+ * What a Fetch backend Plugin or SDK handler answers to `fetch.request`: one
+ * HTTP response, a 3xx returned as an answer so the engine checks and asks
+ * for its redirect target as a new request (ADRs 0033 and 0129). Any unknown
+ * field is refused and becomes `fetch_handler_failed`.
+ *
+ * This interface was referenced by `FoxhoundTypes`'s JSON-Schema
+ * via the `definition` "FetchRequestResult".
+ */
+export interface FetchRequestResult {
+  /**
+   * The response's body, in Base64 (RFC 4648, with padding).
+   */
+  body: NetFetchBody;
+  /**
+   * The response's headers, in order.
+   */
+  headers: NetFetchHeader[];
+  /**
+   * The HTTP status code, 100 to 599.
+   */
+  status: number;
 }
 /**
  * One Record `record.search` found.

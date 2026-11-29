@@ -9,8 +9,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{
-    Authority, Entries, Instrument, Metric, MetricLabel, ProtocolVersion, Setting, Stability,
-    ValueKind,
+    Authority, Entries, Instrument, LabelValues, Metric, MetricLabel, ProtocolVersion, Setting,
+    SharedType, SharedTypeValue, Stability, ValueKind,
 };
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
@@ -52,7 +52,8 @@ impl StorageLevel {
 }
 
 /// What a folder the Resource governor samples holds, the `holds` label of
-/// the storage metrics (ADR 0122). Foxhound adds `warc` later.
+/// the storage metrics (ADR 0122). Foxhound adds `warc` in `foxhound::warc`
+/// (ADR 0095).
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
 )]
@@ -78,10 +79,40 @@ impl SampledFolder {
     }
 }
 
-/// The `holds` label of the storage metrics: every [`SampledFolder`].
+/// The shared type values of [`SharedType::SampledFolder`] for Collie's four
+/// sampled folders (ADRs 0095 and 0122).
+pub const SAMPLED_FOLDER_VALUES: [SharedTypeValue; 4] = [
+    SharedTypeValue {
+        shared_type: SharedType::SampledFolder,
+        name: "run_state",
+        description: "The run folders: the run files and their Checkpoints.",
+        arrived_in: ARRIVED_IN,
+    },
+    SharedTypeValue {
+        shared_type: SharedType::SampledFolder,
+        name: "home",
+        description: "The Goodfetch home: the Usage ledger and the Politeness file.",
+        arrived_in: ARRIVED_IN,
+    },
+    SharedTypeValue {
+        shared_type: SharedType::SampledFolder,
+        name: "trace",
+        description: "A Run trace's folder.",
+        arrived_in: ARRIVED_IN,
+    },
+    SharedTypeValue {
+        shared_type: SharedType::SampledFolder,
+        name: "temp",
+        description: "The engine's temporary folder.",
+        arrived_in: ARRIVED_IN,
+    },
+];
+
+/// The `holds` label of the storage metrics: every [`SampledFolder`]
+/// (including Product-contributed values of [`SharedType::SampledFolder`]).
 pub const HOLDS_LABEL: MetricLabel = MetricLabel {
     name: "holds",
-    values: || crate::wire_name::all(&SampledFolder::ALL),
+    values: LabelValues::SharedType(SharedType::SampledFolder),
 };
 
 /// `goodfetch.storage.available` (ADR 0122): the space left on each
@@ -172,5 +203,5 @@ pub const ENTRIES: Entries = Entries {
     metrics: &[AVAILABLE, INODES_AVAILABLE, LEVEL],
     settings: &SETTINGS,
     hook_stages: &[],
-    shared_type_values: &[],
+    shared_type_values: &SAMPLED_FOLDER_VALUES,
 };

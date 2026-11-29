@@ -6,8 +6,8 @@
 //! everything here is Collie's.
 
 use crate::catalog::{
-    Authority, Entries, Instrument, Metric, MetricLabel, ProtocolVersion, Setting, Stability,
-    ValueKind,
+    Authority, Entries, Instrument, LabelValues, Metric, MetricLabel, ProtocolVersion, Setting,
+    Stability, ValueKind,
 };
 use crate::connection::{PanicEnded, Surface};
 use crate::run::{Completeness, Lifecycle, RunKind, Verdict};
@@ -70,59 +70,59 @@ pub const OTLP_METRICS_ENDPOINT: Setting = Setting {
 /// The `run_kind` label: every [`RunKind`].
 pub const RUN_KIND_LABEL: MetricLabel = MetricLabel {
     name: "run_kind",
-    values: || wire_name::all(&RunKind::ALL),
+    values: LabelValues::Static(|| wire_name::all(&RunKind::ALL)),
 };
 
 /// The `lifecycle` label of `goodfetch.run.ended`: every [`Lifecycle`] a
 /// Run ends in, all but `running`.
 pub const LIFECYCLE_LABEL: MetricLabel = MetricLabel {
     name: "lifecycle",
-    values: || {
+    values: LabelValues::Static(|| {
         Lifecycle::ALL
             .into_iter()
             .filter(|lifecycle| *lifecycle != Lifecycle::Running)
             .map(Lifecycle::as_str)
             .collect()
-    },
+    }),
 };
 
 /// The `verdict` label of `goodfetch.run.ended`: every [`Verdict`].
 pub const VERDICT_LABEL: MetricLabel = MetricLabel {
     name: "verdict",
-    values: || wire_name::all(&Verdict::ALL),
+    values: LabelValues::Static(|| wire_name::all(&Verdict::ALL)),
 };
 
 /// The `completeness` label of `goodfetch.run.ended`: every
 /// [`Completeness`].
 pub const COMPLETENESS_LABEL: MetricLabel = MetricLabel {
     name: "completeness",
-    values: || wire_name::all(&Completeness::ALL),
+    values: LabelValues::Static(|| wire_name::all(&Completeness::ALL)),
 };
 
 /// The `browser` label of `goodfetch.browser.running`: the pinned Chrome for
 /// Testing, its headless shell (#3224), or the distribution's Chromium.
 pub const BROWSER_LABEL: MetricLabel = MetricLabel {
     name: "browser",
-    values: || vec!["chrome_for_testing", "chrome_headless_shell", "chromium"],
+    values: LabelValues::Static(|| vec!["chrome_for_testing", "chrome_headless_shell", "chromium"]),
 };
 
 /// The `reason` label of `goodfetch.browser.recycled`: why a pool recycled
 /// a browser.
 pub const RECYCLE_REASON_LABEL: MetricLabel = MetricLabel {
     name: "reason",
-    values: || vec!["pages", "memory", "idle", "shed"],
+    values: LabelValues::Static(|| vec!["pages", "memory", "idle", "shed"]),
 };
 
 /// The `surface` label of `goodfetch.client.connected`: every [`Surface`].
 pub const SURFACE_LABEL: MetricLabel = MetricLabel {
     name: "surface",
-    values: || wire_name::all(&Surface::ALL),
+    values: LabelValues::Static(|| wire_name::all(&Surface::ALL)),
 };
 
 /// The `ended` label of `goodfetch.engine.panics`: every [`PanicEnded`].
 pub const PANIC_ENDED_LABEL: MetricLabel = MetricLabel {
     name: "ended",
-    values: || wire_name::all(&PanicEnded::ALL),
+    values: LabelValues::Static(|| wire_name::all(&PanicEnded::ALL)),
 };
 
 /// `goodfetch.engine.panics`: the panics the engine survived or stopped
@@ -247,14 +247,14 @@ pub const DAEMON_HEAP: Metric = Metric {
 /// writes from `goodfetch-counted-work`'s rows.
 pub const COUNTED_WORK_PATH_LABEL: MetricLabel = MetricLabel {
     name: "shared_path",
-    values: || SHARED_PATHS.to_vec(),
+    values: LabelValues::Static(|| SHARED_PATHS.to_vec()),
 };
 
 /// `goodfetch.counted_work`'s `work` label: what those rows count, which
 /// `xtask codegen` writes from the same rows.
 pub const COUNTED_WORK_WORK_LABEL: MetricLabel = MetricLabel {
     name: "work",
-    values: || WORKS.to_vec(),
+    values: LabelValues::Static(|| WORKS.to_vec()),
 };
 
 include!("../generated/counted_work.rs");

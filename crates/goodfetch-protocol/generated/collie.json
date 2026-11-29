@@ -26353,7 +26353,8 @@
             "run_state",
             "home",
             "trace",
-            "temp"
+            "temp",
+            "warc"
           ]
         }
       ],
@@ -26373,7 +26374,8 @@
             "run_state",
             "home",
             "trace",
-            "temp"
+            "temp",
+            "warc"
           ]
         }
       ],
@@ -26393,7 +26395,8 @@
             "run_state",
             "home",
             "trace",
-            "temp"
+            "temp",
+            "warc"
           ]
         }
       ],
@@ -38304,6 +38307,13 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The Goodfetch home: the Usage ledger and the Politeness file.",
+      "name": "home",
+      "product": "collie",
+      "type": "sampled_folder"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A Session's human input fell back to plain input.",
       "name": "human_input_fallback",
       "product": "collie",
@@ -38724,6 +38734,13 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The run folders: the run files and their Checkpoints.",
+      "name": "run_state",
+      "product": "collie",
+      "type": "sampled_folder"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A Run was stopped, by a Limit, a person or a program.",
       "name": "run_stopped",
       "product": "collie",
@@ -38857,6 +38874,13 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The engine's temporary folder.",
+      "name": "temp",
+      "product": "collie",
+      "type": "sampled_folder"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "An Exposed Daemon started with `daemon.tls.upstream`, TLS terminated in front of it (ADR 0049).",
       "name": "tls_terminated_upstream",
       "product": "collie",
@@ -38868,6 +38892,13 @@
       "name": "token",
       "product": "collie",
       "type": "limit_scope"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A Run trace's folder.",
+      "name": "trace",
+      "product": "collie",
+      "type": "sampled_folder"
     },
     {
       "arrived_in": "0.1",

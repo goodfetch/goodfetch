@@ -634,6 +634,17 @@ pub fn contribution_with(runtime: &CrawlRuntime) -> Contribution {
         .with_progress_part(Arc::new(crate::progress::CrawlProgress))
         .with_run_of_call(Arc::new(tiers.clone()))
         .with_attempt_staging(Arc::new(staging))
+        .with_sampled_folder(
+            goodfetch_engine::StorageHolds::from_shared_type(
+                &goodfetch_protocol::foxhound::warc::WARC_SAMPLED_FOLDER,
+            ),
+            Arc::new(|settings| {
+                settings
+                    .get::<Option<&str>>(&goodfetch_protocol::foxhound::warc::WARC_FOLDER)
+                    .filter(|path| !path.is_empty())
+                    .map(std::path::PathBuf::from)
+            }),
+        )
         .with_driver(
             RunKind::Crawl,
             Arc::new(move |run, context, settings| {

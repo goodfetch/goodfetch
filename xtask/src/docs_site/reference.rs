@@ -651,7 +651,7 @@ fn render_metric(owner: ProtocolProduct, metric: &Metric) -> String {
     if !metric.labels.is_empty() {
         let _ = writeln!(out, "## Labels\n");
         for label in metric.labels {
-            let values = (label.values)().join("`, `");
+            let values = goodfetch_protocol::entries::metric_label_values(label).join("`, `");
             let _ = writeln!(out, "- `{}`: `{values}`", label.name);
         }
     }

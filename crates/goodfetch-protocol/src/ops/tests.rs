@@ -1,12 +1,12 @@
 use rstest::rstest;
 
 use super::{CLIENT_CONNECTED, RUN_ACTIVE, RUN_ENDED};
-use crate::catalog::Metric;
+use crate::catalog::{Metric, SharedType};
 use crate::connection::Surface;
-use crate::entries::MODULES;
+use crate::entries::{MODULES, metric_label_values};
 use crate::governor::{PRESSURE_SOURCE, PressureSource, TARGET, WorkKind};
 use crate::run::{Completeness, Lifecycle, RunKind, Verdict};
-use crate::storage::{AVAILABLE, INODES_AVAILABLE, LEVEL, SampledFolder};
+use crate::storage::{AVAILABLE, INODES_AVAILABLE, LEVEL};
 use crate::wire_name::tests::{every_value_of, sorted};
 
 /// What a label must never name: a value from an unbounded set, which
@@ -43,10 +43,11 @@ fn every_metric_is_named_under_goodfetch_and_its_labels_take_bounded_values() {
             let name = (!metric.name.starts_with("goodfetch."))
                 .then(|| format!("{} is not under goodfetch.", metric.name));
             let labels = metric.labels.iter().filter_map(move |label| {
+                let values = metric_label_values(label);
                 let bounded = is_word(label.name)
                     && !UNBOUNDED.contains(&label.name)
-                    && !(label.values)().is_empty()
-                    && (label.values)().iter().all(|value| is_word(value));
+                    && !values.is_empty()
+                    && values.iter().all(|value| is_word(value));
                 (!bounded).then(|| format!("{}'s label {}", metric.name, label.name))
             });
             name.into_iter().chain(labels)
@@ -56,12 +57,23 @@ fn every_metric_is_named_under_goodfetch_and_its_labels_take_bounded_values() {
 }
 
 fn values_of(metric: &Metric, label: &str) -> Vec<&'static str> {
-    (metric
-        .labels
-        .iter()
-        .find(|declared| declared.name == label)
-        .unwrap()
-        .values)()
+    metric_label_values(
+        metric
+            .labels
+            .iter()
+            .find(|declared| declared.name == label)
+            .unwrap(),
+    )
+}
+
+fn every_shared_type_value(shared_type: SharedType) -> Vec<String> {
+    let values: Vec<&'static str> = MODULES
+        .into_iter()
+        .flat_map(|entries| entries.shared_type_values)
+        .filter(|value| value.shared_type == shared_type)
+        .map(|value| value.name)
+        .collect();
+    sorted(&values)
 }
 
 /// A runtime metric's label that labels a protocol enum takes every value
@@ -74,9 +86,12 @@ fn values_of(metric: &Metric, label: &str) -> Vec<&'static str> {
 )]
 #[case::storage_inodes_holds(
     sorted(&values_of(&INODES_AVAILABLE, "holds")),
-    every_value_of::<SampledFolder>()
+    every_shared_type_value(SharedType::SampledFolder)
 )]
-#[case::storage_level_holds(sorted(&values_of(&LEVEL, "holds")), every_value_of::<SampledFolder>())]
+#[case::storage_level_holds(
+    sorted(&values_of(&LEVEL, "holds")),
+    every_shared_type_value(SharedType::SampledFolder)
+)]
 #[case::surface(sorted(&values_of(&CLIENT_CONNECTED, "surface")), every_value_of::<Surface>())]
 #[case::active_run_kind(sorted(&values_of(&RUN_ACTIVE, "run_kind")), every_value_of::<RunKind>())]
 #[case::ended_run_kind(sorted(&values_of(&RUN_ENDED, "run_kind")), every_value_of::<RunKind>())]
@@ -85,7 +100,10 @@ fn values_of(metric: &Metric, label: &str) -> Vec<&'static str> {
     sorted(&values_of(&RUN_ENDED, "completeness")),
     every_value_of::<Completeness>()
 )]
-#[case::storage_holds(sorted(&values_of(&AVAILABLE, "holds")), every_value_of::<SampledFolder>())]
+#[case::storage_holds(
+    sorted(&values_of(&AVAILABLE, "holds")),
+    every_shared_type_value(SharedType::SampledFolder)
+)]
 #[case::governor_kind(sorted(&values_of(&TARGET, "kind")), every_value_of::<WorkKind>())]
 #[case::governor_source(
     sorted(&values_of(&PRESSURE_SOURCE, "source")),

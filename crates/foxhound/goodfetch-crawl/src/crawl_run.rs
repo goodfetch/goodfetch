@@ -108,7 +108,13 @@ impl CrawlRun {
                 let folder = warc.folder().to_owned();
                 let critical = run
                     .runs
-                    .watch_essential_folder(run.identity.id().clone(), folder.clone())
+                    .watch_essential_folder(
+                        run.identity.id().clone(),
+                        folder.clone(),
+                        goodfetch_engine::StorageHolds::from_shared_type(
+                            &goodfetch_protocol::foxhound::warc::WARC_SAMPLED_FOLDER,
+                        ),
+                    )
                     .await;
                 if critical {
                     tracing::warn!(

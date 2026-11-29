@@ -21,6 +21,8 @@ _NEXT_HREF_RE = re.compile(r'<a rel="next" href="([^"]+)">')
 _PRODUCT_ID_RE = re.compile(r'<article class="product" data-id="([^"]+)"')
 _PRODUCT_NAME_RE = re.compile(r'<h1 class="name">([^<]+)</h1>')
 _PRODUCT_PRICE_RE = re.compile(r'data-price="([^"]+)"')
+_NOTICE_REV_RE = re.compile(r'<article class="notice" data-revision="([^"]+)"')
+_NOTICE_HEADLINE_RE = re.compile(r'<h1 class="headline">([^<]+)</h1>')
 
 
 @dataclass(frozen=True)
@@ -121,6 +123,79 @@ def extract_catalog_product_http(
     """Extracts a single Proving ground catalog product page over HTTP."""
     _, html = fetch_proving_ground_page(start_url, proving_ground_address)
     return [parse_catalog_product_html(html)]
+
+
+def call_fake_model_extract(
+    task: AdapterTask, proving_ground_address: str
+) -> list[dict[str, Any]]:
+    """Calls the Proving ground's Fake model `/v1/chat/completions` for `task`."""
+    _, port = split_address(proving_ground_address)
+    _, html = fetch_proving_ground_page(task.start_url, proving_ground_address)
+    body = json.dumps(
+        {
+            "model": "fake-model",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": f"Extract records for {task.start_url}\n{html[:512]}",
+                }
+            ],
+        }
+    ).encode("utf-8")
+    status, text = fetch_proving_ground_page(
+        f"http://model.test:{port}/v1/chat/completions",
+        proving_ground_address,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Content-Length": str(len(body)),
+        },
+        body=body,
+    )
+    if status != 200:
+        raise RuntimeError(f"fake model returned status {status}: {text[:200]}")
+    payload: dict[str, Any] = json.loads(text)
+    content = str(payload["choices"][0]["message"]["content"])
+    parsed: dict[str, Any] = json.loads(content)
+    records: list[dict[str, Any]] = parsed.get("records", [])
+    return records
+
+
+def watch_schedule_http(
+    start_url: str, proving_ground_address: str, *, steps: int = 6
+) -> list[dict[str, str]]:
+    """Watches the Proving ground's `schedule/1` board across `steps` time steps."""
+    seen_revisions: set[str] = set()
+    records: list[dict[str, str]] = []
+    for step in range(steps):
+        step_body = json.dumps({"step": step}).encode("utf-8")
+        status, _ = fetch_proving_ground_page(
+            f"http://{proving_ground_address}/time-step",
+            proving_ground_address,
+            method="PUT",
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": str(len(step_body)),
+            },
+            body=step_body,
+        )
+        if status not in (200, 204):
+            raise RuntimeError(f"PUT /time-step {step} failed with status {status}")
+        _, html = fetch_proving_ground_page(start_url, proving_ground_address)
+        rev_m = _NOTICE_REV_RE.search(html)
+        head_m = _NOTICE_HEADLINE_RE.search(html)
+        price_m = _PRODUCT_PRICE_RE.search(html)
+        rev = rev_m.group(1) if rev_m else ""
+        if rev and rev not in seen_revisions:
+            seen_revisions.add(rev)
+            records.append(
+                {
+                    "id": rev,
+                    "headline": head_m.group(1) if head_m else "",
+                    "price": price_m.group(1) if price_m else "",
+                }
+            )
+    return records
 
 
 def _write_json_line(payload: dict[str, Any]) -> None:

@@ -1,0 +1,85 @@
+{
+  "id": "competitors-ai-watch-smoke",
+  "host_class": { "requested": "local-dev", "allow_downgrade": false },
+  "order_seed": 183,
+  "blocks": 1,
+  "warmup": 0,
+  "iterations": 1,
+  "concurrency": 1,
+  "timeout_ms": 60000,
+  "max_duration_ms": 300000,
+  "max_restarts": 0,
+  "adapters": [
+    {
+      "id": "crawl4ai",
+      "tasks": ["catalog/2"],
+      "command": [
+        "uv",
+        "run",
+        "--no-sync",
+        "python",
+        "-B",
+        "-m",
+        "goodfetch_bench_crawl4ai.adapter"
+      ],
+      "configuration": "../../adapters/crawl4ai/configuration.json"
+    },
+    {
+      "id": "browser-use",
+      "tasks": ["catalog/2"],
+      "command": [
+        "uv",
+        "run",
+        "--no-sync",
+        "python",
+        "-B",
+        "-m",
+        "goodfetch_bench_browser_use.adapter"
+      ],
+      "configuration": "../../adapters/browser-use/configuration.json"
+    },
+    {
+      "id": "scrapegraphai",
+      "tasks": ["catalog/2"],
+      "command": [
+        "uv",
+        "run",
+        "--no-sync",
+        "python",
+        "-B",
+        "-m",
+        "goodfetch_bench_scrapegraphai.adapter"
+      ],
+      "configuration": "../../adapters/scrapegraphai/configuration.json"
+    },
+    {
+      "id": "skyvern",
+      "tasks": ["catalog/2"],
+      "command": [
+        "uv",
+        "run",
+        "--no-sync",
+        "python",
+        "-B",
+        "-m",
+        "goodfetch_bench_skyvern.adapter"
+      ],
+      "configuration": "../../adapters/skyvern/configuration.json"
+    },
+    {
+      "id": "changedetection",
+      "tasks": ["schedule/1"],
+      "command": [
+        "uv",
+        "run",
+        "--no-sync",
+        "python",
+        "-B",
+        "-m",
+        "goodfetch_bench_changedetection.adapter"
+      ],
+      "configuration": "../../adapters/changedetection/configuration.json"
+    }
+  ],
+  "tasks": ["catalog/2", "schedule/1"]
+}

@@ -1,0 +1,17 @@
+{
+  "tool": "ScrapeGraphAI",
+  "version": "1.48.0",
+  "language": "python",
+  "packages": {
+    "scrapegraphai": "1.48.0"
+  },
+  "configuration": {
+    "mode": "SmartScraperGraph with OpenAI-compatible base_url routed to Proving ground Fake model in CI",
+    "families": ["extraction"]
+  },
+  "defaults": {
+    "filter_list_blocking": false,
+    "consent_prompt_handling": false
+  },
+  "notes": "Uses the Proving ground Fake model (/v1/chat/completions on model.test) in CI."
+}

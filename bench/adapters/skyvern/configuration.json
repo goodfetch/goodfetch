@@ -1,0 +1,17 @@
+{
+  "tool": "Skyvern",
+  "version": "0.1.94",
+  "language": "python",
+  "packages": {
+    "skyvern": "0.1.94"
+  },
+  "configuration": {
+    "mode": "Skyvern self-hosted task runner routed to Proving ground Fake model in CI",
+    "families": ["extraction", "agent"]
+  },
+  "defaults": {
+    "filter_list_blocking": false,
+    "consent_prompt_handling": false
+  },
+  "notes": "Uses the Proving ground Fake model (/v1/chat/completions on model.test) in CI."
+}

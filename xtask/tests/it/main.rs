@@ -76,6 +76,7 @@ mod head_order;
 mod ignored_sources;
 mod image_pins;
 mod ingest;
+mod integration_docs;
 mod interrupted_locks;
 mod journey_selection;
 mod journey_variants;

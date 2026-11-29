@@ -19,11 +19,15 @@ Goodfetch Foxhound crawls sites politely by default, resumes from Checkpoints, a
 - [Runs](runs.md)
 - [Operations](operations.md)
 - [Testing](testing.md)
+- [n8n](integrations/n8n.md)
+- [Activepieces](integrations/activepieces.md)
 {/* end products */}
 {/* products: foxhound */}
 - [Runs](runs.md)
 - [Throughput](throughput.md)
 - [Operations](operations.md), Goodfetch Collie's page
+- [n8n](integrations/n8n.md)
+- [Activepieces](integrations/activepieces.md)
 {/* end products */}
 
 ## The other Product

@@ -117,12 +117,11 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
             std::fs::read_to_string(root.join(&file)).with_context(|| format!("reading {file}"))?;
         match kind {
             Kind::Markdown => {
-                scan(
-                    &terms,
-                    &markdown_prose(&text),
-                    &Place::Lines(&file),
-                    &mut findings,
-                );
+                let prose = markdown_prose(&text);
+                scan(&terms, &prose, &Place::Lines(&file), &mut findings);
+                if is_docs_page(&file) {
+                    scan_goodfetch_cloud(&prose, &file, &mut findings);
+                }
             }
             Kind::Contract => {
                 let value: Value =
@@ -308,6 +307,27 @@ fn scan(terms: &[Term], text: &str, place: &Place<'_>, findings: &mut Vec<Findin
                     "\"{}\" is on the wording list ({LIST}, ADRs 0035 and 0097); rewrite the sentence",
                     term.text
                 ),
+            ));
+        }
+    }
+}
+
+/// Whether `file` is a published docs page (`docs/` or `website/`), where
+/// Goodfetch Cloud must stay absent until it exists (ADR 0097).
+fn is_docs_page(file: &str) -> bool {
+    file.starts_with("docs/") || file.starts_with("website/")
+}
+
+/// Fails when published docs prose names Goodfetch Cloud before it exists
+/// (ADRs 0027 and 0097).
+fn scan_goodfetch_cloud(prose: &str, file: &str, findings: &mut Vec<Finding>) {
+    let tokens = tokens(prose);
+    for window in tokens.windows(2) {
+        if window[0].word == "goodfetch" && window[1].word == "cloud" {
+            findings.push(Finding::new(
+                "wording",
+                format!("{file}:{}", window[0].line),
+                "\"Goodfetch Cloud\" must stay absent from docs until it exists (ADRs 0027 and 0097)",
             ));
         }
     }

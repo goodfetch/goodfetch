@@ -2649,7 +2649,7 @@ bench-build-spider:
 
 # Builds the pinned Colly (Go, async mode) competitor adapter (issue 181).
 bench-build-colly:
-    cd bench/adapters/colly && go build -o ../../target/bench-colly .
+    cd bench/adapters/colly && go build -o ../../../target/bench-colly .
 
 _skips-report:
     #!/usr/bin/env bash

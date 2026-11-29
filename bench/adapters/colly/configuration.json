@@ -11,5 +11,5 @@
     "filter_list_blocking": false,
     "consent_prompt_handling": false
   },
-  "notes": "Go source lives in bench/adapters/colly/main.go (built by `just bench-build-colly`); CI launcher delegates to target/bench-colly when built and runs HTTP crawl on hosts without a Go toolchain."
+  "notes": "Go source lives in bench/adapters/colly/main.go (built by `just bench-build-colly` into target/bench-colly). Fails explicitly if the Go binary has not been built."
 }

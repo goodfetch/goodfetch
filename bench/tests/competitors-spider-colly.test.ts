@@ -78,6 +78,9 @@ describe(
       expect(existsSync(fileURLToPath(new URL("../adapters/colly/go.mod", import.meta.url)))).toBe(
         true,
       );
+      expect(existsSync(fileURLToPath(new URL("../adapters/colly/go.sum", import.meta.url)))).toBe(
+        true,
+      );
 
       const loaded = await loadCampaign(
         fileURLToPath(new URL("campaigns/competitors-spider-colly.json", import.meta.url)),
@@ -97,6 +100,48 @@ describe(
           .filter((attempt) => attempt.cell_id === cellId)
           .map((attempt) => attempt.status);
         expect(statuses, `cell ${cellId} statuses`).toEqual(["verified", "verified"]);
+      }
+    });
+
+    test("refuses explicitly when Spider or Colly binary is missing (no silent HTTP fallback)", async ({
+      provingGround,
+    }) => {
+      const { AdapterClient } = await import("../src/adapter.ts");
+      const nonexistent = "/nonexistent/goodfetch-bench-missing-binary";
+      const adapters = [
+        {
+          script: fileURLToPath(new URL("../adapters/spider/src/adapter.ts", import.meta.url)),
+          envVar: "GOODFETCH_BENCH_SPIDER_BIN",
+        },
+        {
+          script: fileURLToPath(new URL("../adapters/colly/src/adapter.ts", import.meta.url)),
+          envVar: "GOODFETCH_BENCH_COLLY_BIN",
+        },
+      ] as const;
+      for (const { script, envVar } of adapters) {
+        const previous = process.env[envVar];
+        process.env[envVar] = nonexistent;
+        const client = new AdapterClient({
+          command: [process.execPath, script],
+          cwd: process.cwd(),
+          timeoutMs: 10_000,
+        });
+        try {
+          await client.call("hello", {});
+          await expect(
+            client.call("prepare", {
+              proving_ground: { address: provingGround.address },
+              concurrency: 1,
+            }),
+          ).rejects.toThrow(/not found/);
+        } finally {
+          await client.close();
+          if (previous === undefined) {
+            delete process.env[envVar];
+          } else {
+            process.env[envVar] = previous;
+          }
+        }
       }
     });
   },

@@ -5,14 +5,28 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"regexp"
+	"strings"
 	"sync"
 
 	"github.com/gocolly/colly/v2"
 )
+
+type hostHeaderTransport struct {
+	host string
+	base http.RoundTripper
+}
+
+func (t *hostHeaderTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	cloned := req.Clone(req.Context())
+	cloned.Host = t.host
+	return t.base.RoundTrip(cloned)
+}
 
 type request struct {
 	Version int             `json:"version"`
@@ -44,9 +58,17 @@ type productRecord struct {
 
 var priceRe = regexp.MustCompile(`([0-9]+\.[0-9]{2})`)
 
-func writeJSON(v any) {
-	b, _ := json.Marshal(v)
-	fmt.Fprintln(os.Stdout, string(b))
+func writeJSON(v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "colly adapter: marshal response: %v\n", err)
+		return err
+	}
+	if _, err := fmt.Fprintln(os.Stdout, string(b)); err != nil {
+		fmt.Fprintf(os.Stderr, "colly adapter: write response: %v\n", err)
+		return err
+	}
+	return nil
 }
 
 func crawlCatalog(startURL string, pgAddr string, concurrency int) ([]productRecord, error) {
@@ -60,16 +82,34 @@ func crawlCatalog(startURL string, pgAddr string, concurrency int) ([]productRec
 	}
 
 	c := colly.NewCollector(colly.Async(true))
+	c.WithTransport(&hostHeaderTransport{host: hostHeader, base: http.DefaultTransport})
 	if err := c.Limit(&colly.LimitRule{DomainGlob: "*", Parallelism: concurrency}); err != nil {
 		return nil, err
 	}
 
 	var mu sync.Mutex
 	var records []productRecord
+	var firstErr error
 	seen := map[string]bool{}
+
+	recordErr := func(err error) {
+		var alreadyVisited *colly.AlreadyVisitedError
+		if err == nil || errors.As(err, &alreadyVisited) {
+			return
+		}
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		mu.Unlock()
+	}
 
 	c.OnRequest(func(r *colly.Request) {
 		r.Headers.Set("Host", hostHeader)
+	})
+
+	c.OnError(func(_ *colly.Response, err error) {
+		recordErr(err)
 	})
 
 	c.OnHTML("li.product", func(e *colly.HTMLElement) {
@@ -91,16 +131,17 @@ func crawlCatalog(startURL string, pgAddr string, concurrency int) ([]productRec
 		href := e.Attr("href")
 		nextRef, err := url.Parse(href)
 		if err != nil {
+			recordErr(err)
 			return
 		}
-		resolved := parsed.ResolveReference(nextRef)
+		resolved := e.Request.URL.ResolveReference(nextRef)
 		loopback := fmt.Sprintf("http://%s%s", pgAddr, resolved.RequestURI())
 		mu.Lock()
 		already := seen[loopback]
 		seen[loopback] = true
 		mu.Unlock()
 		if !already {
-			_ = c.Visit(loopback)
+			recordErr(c.Visit(loopback))
 		}
 	})
 
@@ -110,6 +151,9 @@ func crawlCatalog(startURL string, pgAddr string, concurrency int) ([]productRec
 		return nil, err
 	}
 	c.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
 	return records, nil
 }
 
@@ -120,13 +164,19 @@ func main() {
 	concurrency := 1
 
 	for scanner.Scan() {
-		var req request
-		if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
 			continue
 		}
+		var req request
+		if err := json.Unmarshal([]byte(line), &req); err != nil {
+			_ = writeJSON(map[string]any{"version": 1, "id": 0, "error": fmt.Sprintf("invalid request JSON: %v", err)})
+			continue
+		}
+		var writeErr error
 		switch req.Method {
 		case "hello":
-			writeJSON(map[string]any{
+			writeErr = writeJSON(map[string]any{
 				"version": 1,
 				"id":      req.ID,
 				"result":  map[string]any{"capabilities": []string{"crawl"}, "max_concurrency": 8},
@@ -134,22 +184,20 @@ func main() {
 		case "prepare":
 			var p prepareParams
 			if err := json.Unmarshal(req.Params, &p); err != nil {
-				writeJSON(map[string]any{"version": 1, "id": req.ID, "error": err.Error()})
-				continue
+				writeErr = writeJSON(map[string]any{"version": 1, "id": req.ID, "error": err.Error()})
+			} else {
+				pgAddr = p.ProvingGround.Address
+				if p.Concurrency > 0 {
+					concurrency = p.Concurrency
+				}
+				writeErr = writeJSON(map[string]any{"version": 1, "id": req.ID, "result": map[string]any{}})
 			}
-			pgAddr = p.ProvingGround.Address
-			if p.Concurrency > 0 {
-				concurrency = p.Concurrency
-			}
-			writeJSON(map[string]any{"version": 1, "id": req.ID, "result": map[string]any{}})
 		case "run":
 			var p runParams
 			if err := json.Unmarshal(req.Params, &p); err != nil {
-				writeJSON(map[string]any{"version": 1, "id": req.ID, "error": err.Error()})
-				continue
-			}
-			if p.Task.Kind != "crawl" {
-				writeJSON(map[string]any{
+				writeErr = writeJSON(map[string]any{"version": 1, "id": req.ID, "error": err.Error()})
+			} else if p.Task.Kind != "crawl" {
+				writeErr = writeJSON(map[string]any{
 					"version": 1,
 					"id":      req.ID,
 					"result": map[string]any{
@@ -157,27 +205,30 @@ func main() {
 						"reason": fmt.Sprintf("colly does not handle task kind %s", p.Task.Kind),
 					},
 				})
-				continue
+			} else {
+				records, err := crawlCatalog(p.Task.StartURL, pgAddr, concurrency)
+				if err != nil {
+					writeErr = writeJSON(map[string]any{"version": 1, "id": req.ID, "error": err.Error()})
+				} else {
+					writeErr = writeJSON(map[string]any{
+						"version": 1,
+						"id":      req.ID,
+						"result":  map[string]any{"status": "success", "records": records},
+					})
+				}
 			}
-			records, err := crawlCatalog(p.Task.StartURL, pgAddr, concurrency)
-			if err != nil {
-				writeJSON(map[string]any{"version": 1, "id": req.ID, "error": err.Error()})
-				continue
-			}
-			writeJSON(map[string]any{
-				"version": 1,
-				"id":      req.ID,
-				"result":  map[string]any{"status": "success", "records": records},
-			})
 		case "close":
-			writeJSON(map[string]any{"version": 1, "id": req.ID, "result": map[string]any{}})
+			_ = writeJSON(map[string]any{"version": 1, "id": req.ID, "result": map[string]any{}})
 			return
 		default:
-			writeJSON(map[string]any{
+			writeErr = writeJSON(map[string]any{
 				"version": 1,
 				"id":      req.ID,
 				"error":   fmt.Sprintf("unknown method %s", req.Method),
 			})
+		}
+		if writeErr != nil {
+			os.Exit(1)
 		}
 	}
 }

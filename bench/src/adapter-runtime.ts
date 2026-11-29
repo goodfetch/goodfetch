@@ -116,7 +116,16 @@ export function serveCompetitorAdapter(spec: CompetitorAdapterSpec): void {
   let ctx: PreparedContext | undefined;
 
   createInterface({ input: process.stdin }).on("line", (line) => {
-    const message = incomingRequest.parse(JSON.parse(line), "adapter request");
+    if (line.trim() === "") {
+      return;
+    }
+    let message: IncomingRequest;
+    try {
+      message = incomingRequest.parse(JSON.parse(line), "adapter request");
+    } catch (error) {
+      writeRefuse(0, error);
+      return;
+    }
     switch (message.method) {
       case "hello":
         writeReply(message.id, {
@@ -125,35 +134,45 @@ export function serveCompetitorAdapter(spec: CompetitorAdapterSpec): void {
         });
         return;
       case "prepare": {
-        const parsed = prepareParams.parse(message.params, "prepare params");
-        ctx = {
-          provingGroundAddress: parsed.proving_ground.address,
-          concurrency: parsed.concurrency ?? 1,
-        };
         void answerRequest(
           message.id,
-          Promise.resolve(spec.prepare?.(ctx)).then(() => ({})),
+          Promise.resolve().then(async () => {
+            const parsed = prepareParams.parse(message.params, "prepare params");
+            ctx = {
+              provingGroundAddress: parsed.proving_ground.address,
+              concurrency: parsed.concurrency ?? 1,
+            };
+            await spec.prepare?.(ctx);
+            return {};
+          }),
         );
         return;
       }
       case "run": {
-        const parsed = runParams.parse(message.params, "run params");
-        if (ctx === undefined) {
-          writeRefuse(message.id, "run before prepare");
-          return;
-        }
-        void answerRequest(message.id, spec.run(parsed.task, ctx));
+        void answerRequest(
+          message.id,
+          Promise.resolve().then(async () => {
+            const parsed = runParams.parse(message.params, "run params");
+            if (ctx === undefined) {
+              throw new Error("run before prepare");
+            }
+            return await spec.run(parsed.task, ctx);
+          }),
+        );
         return;
       }
       case "close":
-        void Promise.resolve(spec.close?.()).finally(() => {
-          process.stdout.write(
-            `${JSON.stringify({ version: 1, id: message.id, result: {} })}\n`,
-            () => {
-              process.exit(0);
-            },
-          );
-        });
+        void Promise.resolve()
+          .then(() => spec.close?.())
+          .catch(() => undefined)
+          .finally(() => {
+            process.stdout.write(
+              `${JSON.stringify({ version: 1, id: message.id, result: {} })}\n`,
+              () => {
+                process.exit(0);
+              },
+            );
+          });
         return;
       default:
         writeRefuse(message.id, `unknown method ${message.method}`);
@@ -167,7 +186,15 @@ export function splitAddress(address: string): { readonly host: string; readonly
   if (sep <= 0) {
     throw new Error(`invalid proving_ground address: ${address}`);
   }
-  return { host: address.slice(0, sep), port: Number(address.slice(sep + 1)) };
+  const rawPort = address.slice(sep + 1);
+  if (!/^\d+$/.test(rawPort)) {
+    throw new Error(`invalid proving_ground port: ${address}`);
+  }
+  const port = Number(rawPort);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`invalid proving_ground port: ${address}`);
+  }
+  return { host: address.slice(0, sep), port };
 }
 
 /** Fetches `url` through the Proving ground's loopback address with its original `Host` header. */
@@ -175,9 +202,9 @@ export function fetchProvingGroundPage(
   url: URL,
   provingGroundAddress: string,
   options?: {
-    readonly method?: string;
-    readonly headers?: Readonly<Record<string, string>>;
-    readonly body?: string;
+    readonly method?: string | undefined;
+    readonly headers?: Readonly<Record<string, string>> | undefined;
+    readonly body?: string | undefined;
   },
 ): Promise<{
   readonly status: number;

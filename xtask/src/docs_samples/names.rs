@@ -21,13 +21,12 @@ pub(super) fn check(page: &str, rendering: Product, blocks: &[Block]) -> Vec<Fin
         .filter(|block| block.names != Some(other))
         .flat_map(|block| &block.body)
         .filter_map(|line| {
-            let carried: Vec<&str> = other
-                .names()
-                .by_marker()
-                .into_iter()
-                .map(|(_, name)| name)
-                .filter(|name| carries(&line.text, name))
-                .collect();
+            let mut carried: Vec<&str> = Vec::new();
+            for (_, name) in other.names().by_marker() {
+                if carries(&line.text, name) && !carried.contains(&name) {
+                    carried.push(name);
+                }
+            }
             (!carried.is_empty()).then(|| {
                 Finding::new(
                     KIND,

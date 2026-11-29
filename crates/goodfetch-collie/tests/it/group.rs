@@ -14,6 +14,7 @@
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -26,8 +27,8 @@ use goodfetch_protocol::home::GROUP_STORE;
 use goodfetch_protocol::refusals::{RefusalCase, Reply};
 use goodfetch_test_client::{DaemonClient, Hello, HomeLayout};
 use goodfetch_test_support::{
-    Endpoint, EndpointRunner, Listener, ListenerKind, ListenerTls, RuntimeFile, TestEnv, Toxiproxy,
-    cli,
+    BROWSERS_PATH_VARIABLE, Endpoint, EndpointRunner, Listener, ListenerKind, ListenerTls, Process,
+    RuntimeFile, TestEnv, Toxiproxy, cli,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -65,9 +66,45 @@ fn refused(env: &TestEnv, arguments: &[&str]) -> Value {
     checked.documents[0]["error"]["code"].clone()
 }
 
+/// The one document `arguments` prints under `--json`, of `definition`, with
+/// `BROWSERS_PATH_VARIABLE` pointed at `browsers`.
+pub(crate) fn answered_with_browsers(
+    env: &TestEnv,
+    browsers: &str,
+    arguments: &[&str],
+    definition: &str,
+) -> Value {
+    let checked = cli(env, COLLIE)
+        .env(BROWSERS_PATH_VARIABLE, browsers)
+        .args(arguments)
+        .arg("--json")
+        .json(definition)
+        .unwrap();
+    assert_eq!(checked.output.exit, Some(0), "{}", checked.output);
+    checked.documents[0].clone()
+}
+
+/// Starts a tracked Collie Daemon via `daemon launched` with
+/// `BROWSERS_PATH_VARIABLE` set to `browsers`, waiting for its ready line.
+pub(crate) fn spawn_launched_daemon(env: &TestEnv, browsers: &str) -> Process {
+    let mut command = env.process_command(COLLIE);
+    command
+        .env(BROWSERS_PATH_VARIABLE, browsers)
+        .args(["daemon", "launched"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let proc = env.spawn(&mut command).unwrap();
+    let mut ready_line = String::new();
+    BufReader::new(proc.child().stdout.take().unwrap())
+        .read_line(&mut ready_line)
+        .unwrap();
+    let _runtime: RuntimeFile = serde_json::from_str(&ready_line).unwrap();
+    proc
+}
+
 /// Writes an Operator policy setting `politeness.sharing = "per_daemon"` so
 /// a multi-member group test without a Valkey Politeness store is admitted.
-fn allow_per_daemon_politeness(env: &TestEnv) {
+pub(crate) fn allow_per_daemon_politeness(env: &TestEnv) {
     let layout = HomeLayout::of(env.home());
     std::fs::create_dir_all(layout.per_major()).unwrap();
     std::fs::write(

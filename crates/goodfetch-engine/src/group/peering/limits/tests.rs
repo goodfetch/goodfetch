@@ -19,9 +19,11 @@ use goodfetch_counted_work::{CountedWork, Row};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::connection::EngineInstance;
 use goodfetch_protocol::group::{
-    ErasureTarget, GROUP_LEAD_REACHABILITY_CHANGED, GroupLeadReachabilityChanged, LEAD_UNREACHABLE,
+    ErasureTarget, GROUP_LEAD_REACHABILITY_CHANGED, GroupLeadReachabilityChanged, LEAD_EPOCH_STALE,
+    LEAD_UNREACHABLE, LeadEpoch, PEER_PROTOCOL_VERSION, PeerErasureSyncResult,
 };
 use goodfetch_protocol::home::ACCOUNTS_STORE;
+use goodfetch_protocol::jsonrpc::RequestId;
 use goodfetch_protocol::run::{LimitScope, LimitSetter, Period, PeriodLength, RunId};
 use goodfetch_protocol::settings::TIMEOUT_NAVIGATION;
 use goodfetch_protocol::usage::{CONNECTION, DAEMON, INSTALL, Limit, PERSON, REQUESTS, TOKEN};
@@ -32,7 +34,7 @@ use secrecy::{ExposeSecret as _, SecretString};
 use sha2::{Digest as _, Sha256};
 
 use super::super::control_state::{replicate_control_state, sync_control_state};
-use super::super::erasure::retry_pending_erasures;
+use super::super::erasure::{retry_pending_erasures, sync_pending_erasures};
 use super::super::loopback::{clock_at, identity, name, now};
 use super::super::{PeerServices, Peering};
 use super::{
@@ -44,7 +46,9 @@ use crate::clock::Clock;
 use crate::events::{Events, EventsOptions};
 use crate::group::identity::KeptIdentity;
 use crate::group::store::{self, Certified, Joining, STORE};
-use crate::group::{CERTIFICATE_LIFETIME, GroupAuthority, GroupMemberKey, JoinToken};
+use crate::group::{
+    CERTIFICATE_LIFETIME, GroupAuthority, GroupMemberKey, JoinToken, accepting, result_line,
+};
 use crate::home::Home;
 use crate::ledger::{Charging, Holder, Ledger, Placement, RedirectClient, Refusal, SliceSizing};
 use crate::metrics::Metrics;
@@ -906,6 +910,466 @@ fn erasure_broadcast_clears_caches_across_group_and_tracks_offline_members() {
         }
 
         worker_a.owner.stop().await;
+        lead.owner.stop().await;
+    });
+}
+
+/// A Group member that was unreachable during an erasure broadcast pulls,
+/// applies, and acknowledges every pending erasure on rejoin before serving
+/// cached entries (ADRs 0046 and 0055, issue 821).
+///
+/// Covers: story:6-45
+#[test]
+fn rejoining_group_member_syncs_pending_erasures_before_serving() {
+    let runtime = real_time_runtime();
+    runtime.block_on(async {
+        let clock = clock_at(now());
+        let mut lead = start_lead_node(clock).await;
+        let group_member_a = start_worker_node(&mut lead, "group-member-a", clock).await;
+        let group_member_b = start_worker_node(&mut lead, "group-member-b", clock).await;
+
+        let run_id = RunId::parse("run-erased-rejoin-821").unwrap();
+        let req_run = cache_request("/products/rejoin-erased");
+        let alice = Partition {
+            person: "alice".to_owned(),
+            ..Partition::default()
+        };
+
+        for group_member in [&lead, &group_member_a, &group_member_b] {
+            assert!(
+                group_member
+                    .response_cache
+                    .store(
+                        &alice,
+                        &req_run,
+                        &fresh_head(),
+                        Bytes::from_static(b"rejoin-secret-body"),
+                        Some(&run_id),
+                        now(),
+                    )
+                    .await
+            );
+        }
+
+        // Take group-member-b offline before the erasure broadcast.
+        group_member_b.owner.stop().await;
+        let result = lead
+            .peering
+            .broadcast_erasure(ErasureTarget::Run {
+                run_id: run_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.pending, vec!["group-member-b".to_owned()]);
+        assert!(matches!(
+            group_member_b
+                .response_cache
+                .lookup(&alice, &req_run, now())
+                .await,
+            Lookup::Fresh(_)
+        ));
+
+        // Simulate group-member-b rejoining: sync pending erasures synchronously before
+        // serving any entry, without waiting for Lead's retry timer.
+        let rejoined_owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+        let rejoined_cache = ResponseCache::of(
+            group_member_b
+                .home
+                .per_major(&identity().product_version)
+                .join("response-cache"),
+            None,
+            Arc::clone(&rejoined_owner),
+            group_member_b.work.clone(),
+        );
+        let rejoined_store = UserStore::open(
+            group_member_b
+                .home
+                .per_major(&identity().product_version)
+                .join(STORE.file()),
+            &STORE,
+            None,
+            Arc::clone(&rejoined_owner),
+        );
+        let rejoined_peering = Arc::new(
+            Peering::new(
+                identity(),
+                rejoined_store,
+                &group_member_b.kept,
+                lead.peering.highest_epoch().await,
+                Vec::new(),
+                clock,
+                PeerServices {
+                    response_cache: Some(rejoined_cache.clone()),
+                    ..PeerServices::default()
+                },
+            )
+            .unwrap(),
+        );
+        rejoined_peering.sync_pending_erasures_once().await.unwrap();
+
+        assert!(matches!(
+            rejoined_cache.lookup(&alice, &req_run, now()).await,
+            Lookup::Miss
+        ));
+        assert_eq!(rejoined_cache.stats("alice").await.unwrap().entries, 0);
+        let remaining = store::load_pending_erasures(&lead.store).await.unwrap();
+        assert!(
+            remaining.is_empty(),
+            "Lead must clear acknowledged pending erasures after rejoin sync: {remaining:?}"
+        );
+
+        rejoined_owner.stop().await;
+        group_member_a.owner.stop().await;
+        lead.owner.stop().await;
+    });
+}
+
+/// If reading `pending_erasures` from the Lead Daemon's Group store fails,
+/// `group.erasure.sync` propagates the error instead of falsely answering
+/// `pending: []` to a rejoining Group member (ADR 0055, issue 821).
+///
+/// Covers: story:6-45
+#[test]
+fn erasure_sync_propagates_pending_erasures_store_read_error() {
+    let runtime = real_time_runtime();
+    runtime.block_on(async {
+        let clock = clock_at(now());
+        let mut lead = start_lead_node(clock).await;
+        let group_member_b = start_worker_node(&mut lead, "group-member-b", clock).await;
+
+        // Corrupt a row in Lead's `pending_erasures` table and restart Lead's
+        // Peering so its in-memory PendingErasures cache is unloaded.
+        let group_store_path = lead
+            .home
+            .per_major(&identity().product_version)
+            .join(STORE.file());
+        {
+            let conn = Connection::open(&group_store_path).unwrap();
+            conn.prepare_cached("INSERT INTO pending_erasures (member, target) VALUES (?1, ?2)")
+                .unwrap()
+                .execute(["group-member-b", "{not-valid-json"])
+                .unwrap();
+        }
+
+        let restarted_lead_owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+        let restarted_lead_listener = listen_peer("127.0.0.1:0").await.unwrap();
+        let restarted_lead_addr = restarted_lead_listener.local_address().unwrap().to_string();
+        let restarted_lead_store = UserStore::open(
+            group_store_path,
+            &STORE,
+            None,
+            Arc::clone(&restarted_lead_owner),
+        );
+        let restarted_lead_peering = Arc::new(
+            Peering::new(
+                identity(),
+                restarted_lead_store,
+                &lead.kept,
+                lead.peering.highest_epoch().await,
+                vec!["lead".to_owned()],
+                clock,
+                PeerServices::default(),
+            )
+            .unwrap(),
+        );
+        restarted_lead_owner.spawn(Arc::clone(&restarted_lead_peering).serve(
+            restarted_lead_listener,
+            restarted_lead_owner.part("peer link"),
+        ));
+
+        let mut member_kept = group_member_b.kept.clone();
+        member_kept.lead_address = restarted_lead_addr;
+        let member_env = TestEnv::new();
+        let member_home = Home::new(member_env.home().to_path_buf());
+        let member_owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+        let member_store = UserStore::open(
+            member_home
+                .per_major(&identity().product_version)
+                .join(STORE.file()),
+            &STORE,
+            None,
+            Arc::clone(&member_owner),
+        );
+        assert!(
+            store::joined(
+                &member_store,
+                member_kept.clone(),
+                lead.peering.highest_epoch().await,
+            )
+            .await
+            .unwrap()
+        );
+        let rejoined_peering = Arc::new(
+            Peering::new(
+                identity(),
+                member_store,
+                &member_kept,
+                lead.peering.highest_epoch().await,
+                Vec::new(),
+                clock,
+                PeerServices::default(),
+            )
+            .unwrap(),
+        );
+
+        let err = rejoined_peering
+            .sync_pending_erasures_once()
+            .await
+            .expect_err("corrupted pending_erasures store read must fail erasure sync");
+        assert_eq!(err.code(), "internal_error", "{err}");
+
+        member_owner.stop().await;
+        restarted_lead_owner.stop().await;
+        group_member_b.owner.stop().await;
+        lead.owner.stop().await;
+    });
+}
+
+/// `sync_pending_erasures_once` refuses an answer carrying a lower Lead epoch
+/// than the Group member has durably recorded with `lead_epoch_stale`
+/// (ADR 0055, issue 821).
+///
+/// Covers: story:6-45
+#[test]
+fn erasure_sync_rejects_stale_lead_epoch_from_peer() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio_rustls::TlsAcceptor;
+
+    let runtime = real_time_runtime();
+    runtime.block_on(async {
+        let clock = clock_at(now());
+        let mut lead = start_lead_node(clock).await;
+        let group_member_b = start_worker_node(&mut lead, "group-member-b", clock).await;
+
+        // Start a loopback mTLS peer presenting Lead's certificate that answers
+        // `group.erasure.sync` with a stale Lead epoch (1) and `pending: []`.
+        let stale_listener = listen_peer("127.0.0.1:0").await.unwrap();
+        let stale_addr = stale_listener.local_address().unwrap().to_string();
+        let acceptor = TlsAcceptor::from(Arc::new(
+            accepting(lead.kept.presented(), &lead.kept.trust(), clock).unwrap(),
+        ));
+        let responder_owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+        let responder_token = responder_owner.token().clone();
+        responder_owner.spawn(async move {
+            let accepted = tokio::select! {
+                () = responder_token.cancelled() => return,
+                accepted = stale_listener.accept() => accepted,
+            };
+            if let Ok(stream) = accepted
+                && let Ok(mut tls) = acceptor.accept(stream).await
+            {
+                let mut reader = BufReader::new(&mut tls);
+                let mut line = String::new();
+                let _ = reader.read_line(&mut line).await;
+                let reply = result_line(
+                    &RequestId::Number(1),
+                    &PeerErasureSyncResult {
+                        protocol_version: PEER_PROTOCOL_VERSION,
+                        lead_epoch: LeadEpoch::new(1),
+                        pending: Vec::new(),
+                    },
+                );
+                let _ = tls.write_all(&reply).await;
+                let _ = tls.shutdown().await;
+            }
+        });
+
+        let raised_epoch = LeadEpoch::new(2);
+        let mut member_kept = group_member_b.kept.clone();
+        member_kept.lead_address = stale_addr;
+        let member_env = TestEnv::new();
+        let member_home = Home::new(member_env.home().to_path_buf());
+        let member_owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+        let member_store = UserStore::open(
+            member_home
+                .per_major(&identity().product_version)
+                .join(STORE.file()),
+            &STORE,
+            None,
+            Arc::clone(&member_owner),
+        );
+        assert!(
+            store::joined(&member_store, member_kept.clone(), raised_epoch)
+                .await
+                .unwrap()
+        );
+        let rejoined_peering = Arc::new(
+            Peering::new(
+                identity(),
+                member_store,
+                &member_kept,
+                raised_epoch,
+                Vec::new(),
+                clock,
+                PeerServices::default(),
+            )
+            .unwrap(),
+        );
+
+        let err = rejoined_peering
+            .sync_pending_erasures_once()
+            .await
+            .expect_err("stale Lead epoch answer must be rejected");
+        assert_eq!(err.code(), LEAD_EPOCH_STALE.name, "{err}");
+
+        member_owner.stop().await;
+        responder_owner.stop().await;
+        group_member_b.owner.stop().await;
+        lead.owner.stop().await;
+    });
+}
+
+/// While a rejoining Group member's startup erasure sync is deferred and
+/// retrying, `ResponseCache` reads fail closed with misses; once erasure sync
+/// finishes, non-erased entries are served again while erased entries stay
+/// gone (ADRs 0046 and 0055, issue 821).
+///
+/// Covers: story:6-45
+#[test]
+fn deferred_erasure_sync_pauses_cache_reads_until_sync_completes() {
+    let runtime = real_time_runtime();
+    runtime.block_on(async {
+        let clock = clock_at(now());
+        let mut lead = start_lead_node(clock).await;
+        let group_member_b = start_worker_node(&mut lead, "group-member-b", clock).await;
+
+        let erased_run = RunId::parse("run-erased-deferred-821").unwrap();
+        let kept_run = RunId::parse("run-kept-deferred-821").unwrap();
+        let req_erased = cache_request("/products/deferred-erased");
+        let req_kept = cache_request("/products/deferred-kept");
+        let alice = Partition {
+            person: "alice".to_owned(),
+            ..Partition::default()
+        };
+
+        assert!(
+            group_member_b
+                .response_cache
+                .store(
+                    &alice,
+                    &req_erased,
+                    &fresh_head(),
+                    Bytes::from_static(b"erased-body"),
+                    Some(&erased_run),
+                    now(),
+                )
+                .await
+        );
+        assert!(
+            group_member_b
+                .response_cache
+                .store(
+                    &alice,
+                    &req_kept,
+                    &fresh_head(),
+                    Bytes::from_static(b"kept-body"),
+                    Some(&kept_run),
+                    now(),
+                )
+                .await
+        );
+        assert!(
+            group_member_b
+                .response_cache
+                .store_replayed(
+                    &alice,
+                    &req_kept,
+                    &fresh_head(),
+                    Bytes::from_static(b"kept-replay-body"),
+                    Some(&kept_run),
+                    now(),
+                )
+                .await
+        );
+
+        // Take group-member-b offline and broadcast erasure for erased_run.
+        group_member_b.owner.stop().await;
+        let result = lead
+            .peering
+            .broadcast_erasure(ErasureTarget::Run {
+                run_id: erased_run.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.pending, vec!["group-member-b".to_owned()]);
+
+        // Reopen group-member-b's cache with deferred erasure sync pending:
+        // every lookup and replay read must fail closed with Miss / None.
+        let rejoined_owner = Arc::new(TaskOwner::root(BlockingPolicy::Threads));
+        let rejoined_cache = ResponseCache::of(
+            group_member_b
+                .home
+                .per_major(&identity().product_version)
+                .join("response-cache"),
+            None,
+            Arc::clone(&rejoined_owner),
+            group_member_b.work.clone(),
+        );
+        let hold = rejoined_cache.hold_reads_until_erasure_sync();
+        assert!(matches!(
+            rejoined_cache.lookup(&alice, &req_erased, now()).await,
+            Lookup::Miss
+        ));
+        assert!(matches!(
+            rejoined_cache.lookup(&alice, &req_kept, now()).await,
+            Lookup::Miss
+        ));
+        assert!(
+            rejoined_cache
+                .replayed(&alice, &req_kept, now())
+                .await
+                .is_none()
+        );
+
+        // Once deferred erasure sync finishes and releases its hold, cache
+        // reads resume for non-erased entries while the erased entry stays gone.
+        let rejoined_store = UserStore::open(
+            group_member_b
+                .home
+                .per_major(&identity().product_version)
+                .join(STORE.file()),
+            &STORE,
+            None,
+            Arc::clone(&rejoined_owner),
+        );
+        let rejoined_peering = Arc::new(
+            Peering::new(
+                identity(),
+                rejoined_store,
+                &group_member_b.kept,
+                lead.peering.highest_epoch().await,
+                Vec::new(),
+                clock,
+                PeerServices {
+                    response_cache: Some(rejoined_cache.clone()),
+                    ..PeerServices::default()
+                },
+            )
+            .unwrap(),
+        );
+        sync_pending_erasures(
+            Arc::clone(&rejoined_peering),
+            hold,
+            rejoined_owner.part("group erasure sync"),
+        )
+        .await;
+
+        assert!(matches!(
+            rejoined_cache.lookup(&alice, &req_erased, now()).await,
+            Lookup::Miss
+        ));
+        assert!(matches!(
+            rejoined_cache.lookup(&alice, &req_kept, now()).await,
+            Lookup::Fresh(_)
+        ));
+        assert!(
+            rejoined_cache
+                .replayed(&alice, &req_kept, now())
+                .await
+                .is_some()
+        );
+
+        rejoined_owner.stop().await;
         lead.owner.stop().await;
     });
 }

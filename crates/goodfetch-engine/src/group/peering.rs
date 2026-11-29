@@ -26,18 +26,18 @@ use data_encoding::BASE64;
 use goodfetch_protocol::audit::{Listener, RefusalReason};
 use goodfetch_protocol::catalog::{Product, ProtocolVersion};
 use goodfetch_protocol::group::{
-    CONTROL_STATE_PUSH, CONTROL_STATE_SYNC, GROUP_AUDIT_APPEND, GROUP_ERASURE,
+    CONTROL_STATE_PUSH, CONTROL_STATE_SYNC, GROUP_AUDIT_APPEND, GROUP_ERASURE, GROUP_ERASURE_SYNC,
     GROUP_EVENTS_SUBSCRIBE, GROUP_HEADROOM_REPORT, GROUP_LEDGER, GROUP_LIVE_VIEW_MINT,
     GROUP_LIVE_VIEW_RELAY, GROUP_MEMBER_EXISTS, GROUP_MEMBERS_ELIGIBLE, GROUP_PEER_EXTENSION,
     GROUP_RPC_FORWARD, GROUP_RUN_HANDOFF, GROUP_RUN_INDEX_LIST_ASSIGNED, GROUP_RUN_INDEX_LOOKUP,
     GROUP_RUN_PLACE, GROUP_TOKEN_CHECK, HELLO, JOIN, JOIN_TOKEN_REFUSED, LEAVE, LeadEpoch,
     PEER_PROTOCOL_VERSION, PeerAuditAppendParams, PeerControlStatePushParams,
-    PeerControlStateSyncParams, PeerErasureParams, PeerEventsSubscribeParams, PeerExtensionParams,
-    PeerHeadroomReportParams, PeerJoinParams, PeerJoinResult, PeerLeaveParams, PeerLedgerParams,
-    PeerLiveViewMintParams, PeerLiveViewRelayParams, PeerMembersEligibleParams, PeerRenewParams,
-    PeerRpcForwardParams, PeerRunHandoffParams, PeerRunIndexListAssignedParams,
-    PeerRunIndexLookupParams, PeerRunIndexReportParams, PeerRunPlaceParams, PeerTokenCheckParams,
-    RENEW, RUN_INDEX_REPORT,
+    PeerControlStateSyncParams, PeerErasureParams, PeerErasureSyncParams,
+    PeerEventsSubscribeParams, PeerExtensionParams, PeerHeadroomReportParams, PeerJoinParams,
+    PeerJoinResult, PeerLeaveParams, PeerLedgerParams, PeerLiveViewMintParams,
+    PeerLiveViewRelayParams, PeerMembersEligibleParams, PeerRenewParams, PeerRpcForwardParams,
+    PeerRunHandoffParams, PeerRunIndexListAssignedParams, PeerRunIndexLookupParams,
+    PeerRunIndexReportParams, PeerRunPlaceParams, PeerTokenCheckParams, RENEW, RUN_INDEX_REPORT,
 };
 use goodfetch_protocol::jsonrpc::{ProtocolFailure, RequestId};
 use goodfetch_protocol::tls::{CertificateFailure, KnownCertificateFailure};
@@ -377,6 +377,22 @@ pub(super) async fn start(
     ))));
     engine.set_group_router(Some(Arc::new(GroupRouterImpl::new(Arc::clone(&peering)))));
     engine.set_group_peer(Some(Arc::new(GroupPeerImpl::new(Arc::clone(&peering)))));
+    let erasure_sync_hold = if kept.is_lead() {
+        None
+    } else {
+        // Pull and apply any erasures queued while this Group member was
+        // unreachable before accepting peer calls, pushing headroom, or
+        // serving cached entries (ADRs 0046 and 0055).
+        if let Err(error) = peering.sync_pending_erasures_once().await {
+            tracing::warn!(
+                %error,
+                "initial group erasure sync deferred; pausing Response cache reads while retrying in background"
+            );
+            Some(engine.response_cache().hold_reads_until_erasure_sync())
+        } else {
+            None
+        }
+    };
     let local_redirect = limits::start_local_redirect(&peering).await;
     let group = engine.owner().part("daemon group");
     group.spawn(Arc::clone(&peering).serve(listener, group.part("peer link")));
@@ -423,6 +439,13 @@ pub(super) async fn start(
             Arc::clone(&peering),
             group.part("control state sync"),
         ));
+        if let Some(hold) = erasure_sync_hold {
+            group.spawn(erasure::sync_pending_erasures(
+                Arc::clone(&peering),
+                hold,
+                group.part("group erasure sync"),
+            ));
+        }
     }
     engine.hold_peer_link(group, peering);
     Ok(())
@@ -1291,6 +1314,9 @@ impl Peering {
             }
             Opening::Ledger(request) => Some(self.ledger_request(presented, *request).await),
             Opening::Erasure(request) => Some(self.erasure_request(presented, request).await),
+            Opening::ErasureSync(request) => {
+                Some(self.erasure_sync_request(presented, request).await)
+            }
             Opening::TokenCheck(request) => {
                 Some(self.token_check_request(presented, request).await)
             }
@@ -1565,6 +1591,8 @@ enum Opening {
     Ledger(Box<Asked<PeerLedgerParams>>),
     /// A `group.erasure` broadcast or apply, likewise.
     Erasure(Asked<PeerErasureParams>),
+    /// A `group.erasure.sync` pull/ack from a rejoining Group member, likewise.
+    ErasureSync(Asked<PeerErasureSyncParams>),
     /// A `group.token.check`, likewise.
     TokenCheck(Asked<PeerTokenCheckParams>),
     /// A `group.headroom.report`, likewise.
@@ -1637,6 +1665,10 @@ fn opening(identity: &Identity, first: Frame) -> Opening {
             (params.product, params.protocol_version)
         })
         .map(Opening::Erasure),
+        GROUP_ERASURE_SYNC => asked(identity, id, call, |params: &PeerErasureSyncParams| {
+            (params.product, params.protocol_version)
+        })
+        .map(Opening::ErasureSync),
         GROUP_TOKEN_CHECK => asked(identity, id, call, |params: &PeerTokenCheckParams| {
             (params.product, params.protocol_version)
         })
@@ -1645,6 +1677,15 @@ fn opening(identity: &Identity, first: Frame) -> Opening {
             (params.product, params.protocol_version)
         })
         .map(Opening::HeadroomReport),
+        _ => return opening_routing(identity, id, call, line),
+    };
+    read.unwrap_or_else(Opening::Refused)
+}
+
+/// Parses the run-routing, streaming, and extension peer opening messages
+/// delegated from [`opening`].
+fn opening_routing(identity: &Identity, id: RequestId, call: Call, line: Vec<u8>) -> Opening {
+    let read = match call.method() {
         GROUP_RUN_INDEX_LOOKUP => asked(identity, id, call, |params: &PeerRunIndexLookupParams| {
             (params.product, params.protocol_version)
         })

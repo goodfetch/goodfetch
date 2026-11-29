@@ -3,7 +3,7 @@
 //! The events a program reads by meaning (ADR 0081): a marker type for each, which a handle's `events` takes, and a trait for each handle's that names what each carries.
 #![expect(
     private_interfaces,
-    reason = "sealed listener traits live in a pub(crate) module; Host and BlockingRuntime stay crate-internal"
+    reason = "sealed listener traits live in a pub(crate) module; Host stays crate-internal"
 )]
 
 /// What the markers' traits build on, which only the crate implements:

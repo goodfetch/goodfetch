@@ -423,7 +423,7 @@ pub(super) fn module(header: &str, listeners: &[ListenerModel]) -> String {
         return text;
     }
     text.push_str(
-        "#![expect(\n    private_interfaces,\n    reason = \"sealed listener traits live in a pub(crate) module; Host and BlockingRuntime stay crate-internal\"\n)]\n",
+        "#![expect(\n    private_interfaces,\n    reason = \"sealed listener traits live in a pub(crate) module; Host stays crate-internal\"\n)]\n",
     );
     text.push_str(
         "\n/// What the markers' traits build on, which only the crate implements:\n/// the value that names each event to the engine, its name in the\n/// engine's batches, and what a stream builds of an event the engine\n/// publishes.\npub(crate) mod sealed {\n",

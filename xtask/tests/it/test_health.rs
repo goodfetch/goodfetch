@@ -631,7 +631,10 @@ fn a_run_reads_the_free_space_where_its_build_goes() {
 fn a_mutants_run_stops_itself_when_free_disk_drops_below_the_gate_floor() {
     let workspace = origin_repository();
     let stand_in = stand_in_just(&workspace);
+    let tmpdir = workspace.path().join("mutants-tmpdir");
+    std::fs::create_dir_all(&tmpdir).unwrap();
     let started = stand_in.join("mutants-started");
+    let polled = stand_in.join("df-polled");
     write_executable(
         &stand_in.join("just"),
         &format!(
@@ -645,22 +648,26 @@ fn a_mutants_run_stops_itself_when_free_disk_drops_below_the_gate_floor() {
         ),
     );
     // Before `just mutants` starts, report 500 GB free; once it has started,
-    // report 12 GB free (below the 30 GB gate floor).
+    // record the polled path and report 12 GB free (below the 30 GB gate floor).
     write_executable(
         &stand_in.join("df"),
         &format!(
             "#!/bin/sh\n\
+             for folder; do :; done\n\
              echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'\n\
              if [ -f \"{started}\" ]; then\n\
+               echo \"$folder\" >>\"{polled}\"\n\
                echo '/dev/stand-in 104857600 92274688 12582912 88% /stand-in'\n\
              else\n\
                echo '/dev/stand-in 2147483648 1073741824 524288000 50% /stand-in'\n\
              fi\n",
             started = started.display(),
+            polled = polled.display(),
         ),
     );
 
     let output = scheduled_command(&workspace, &stand_in, "mutants")
+        .env("TMPDIR", &tmpdir)
         .env("GOODFETCH_GATE_MIN_FREE_GB", "30")
         .env("GOODFETCH_TEST_HEALTH_DISK_POLL_SECONDS", "0.1")
         .output()
@@ -668,6 +675,18 @@ fn a_mutants_run_stops_itself_when_free_disk_drops_below_the_gate_floor() {
     let run = ended(&workspace, &stand_in, output.status.code());
 
     assert_ne!(run.code, Some(0), "{}", run.log);
+    let polled_paths: Vec<String> = std::fs::read_to_string(&polled)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(!polled_paths.is_empty(), "watcher never polled df");
+    assert!(
+        polled_paths
+            .iter()
+            .all(|path| path == &format!("{}/", tmpdir.display())),
+        "watcher polled unexpected path(s): {polled_paths:?}"
+    );
     assert!(
         run.log.contains("12 GB") && run.log.contains("30 GB"),
         "log missing free space or floor: {}",
@@ -676,6 +695,78 @@ fn a_mutants_run_stops_itself_when_free_disk_drops_below_the_gate_floor() {
     assert!(
         run.results
             .contains("mutants=stopped (free disk 12 GB < 30 GB)"),
+        "unexpected results line: {}",
+        run.results
+    );
+}
+
+/// While `just mutants` runs, when the disk watcher polls `TMPDIR` and sees
+/// free space at or above `GOODFETCH_GATE_MIN_FREE_GB`, the run completes
+/// normally and records `mutants=pass` (#2251).
+#[test]
+fn a_mutants_run_completes_when_polled_free_disk_stays_above_the_gate_floor() {
+    let workspace = origin_repository();
+    let stand_in = stand_in_just(&workspace);
+    let tmpdir = workspace.path().join("mutants-tmpdir");
+    std::fs::create_dir_all(&tmpdir).unwrap();
+    let started = stand_in.join("mutants-started");
+    let polled = stand_in.join("df-polled");
+    write_executable(
+        &stand_in.join("just"),
+        &format!(
+            "#!/bin/sh\necho \"$*\" >>\"{calls}\"\n\
+             if [ \"$1\" = \"mutants\" ]; then\n\
+               : >\"{started}\"\n\
+               i=0\n\
+               while [ ! -s \"{polled}\" ] && [ \"$i\" -lt 100 ]; do\n\
+                 sleep 0.05\n\
+                 i=$((i + 1))\n\
+               done\n\
+               exit 0\n\
+             fi\n",
+            calls = stand_in.join("calls").display(),
+            started = started.display(),
+            polled = polled.display(),
+        ),
+    );
+    write_executable(
+        &stand_in.join("df"),
+        &format!(
+            "#!/bin/sh\n\
+             for folder; do :; done\n\
+             if [ -f \"{started}\" ]; then\n\
+               echo \"$folder\" >>\"{polled}\"\n\
+             fi\n\
+             echo 'Filesystem 1024-blocks Used Available Capacity Mounted on'\n\
+             echo '/dev/stand-in 2147483648 1073741824 524288000 50% /stand-in'\n",
+            started = started.display(),
+            polled = polled.display(),
+        ),
+    );
+
+    let output = scheduled_command(&workspace, &stand_in, "mutants")
+        .env("TMPDIR", &tmpdir)
+        .env("GOODFETCH_GATE_MIN_FREE_GB", "30")
+        .env("GOODFETCH_TEST_HEALTH_DISK_POLL_SECONDS", "0.1")
+        .output()
+        .unwrap();
+    let run = ended(&workspace, &stand_in, output.status.code());
+
+    assert_eq!(run.code, Some(0), "{}", run.log);
+    let polled_paths: Vec<String> = std::fs::read_to_string(&polled)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(!polled_paths.is_empty(), "watcher never polled df");
+    assert!(
+        polled_paths
+            .iter()
+            .all(|path| path == &format!("{}/", tmpdir.display())),
+        "watcher polled unexpected path(s): {polled_paths:?}"
+    );
+    assert!(
+        run.results.contains("mutants=pass"),
         "unexpected results line: {}",
         run.results
     );

@@ -47,6 +47,9 @@ echo "== $(date -u +%FT%TZ) the $run test-health run on $ref"
 commit=unknown
 said=""
 locked=""
+mutants_pid=""
+watcher_pid=""
+stopped_file=""
 scripts=${GOODFETCH_GATE_SCRIPTS:-}
 result() {
   echo "$day $commit $run=$1" >>"$logs/results.txt"
@@ -60,7 +63,10 @@ skip() {
   exit 1
 }
 # `set -e` ends the run on a setup that fails: its line still says so.
-trap '[[ -n $said ]] || result fail; [[ -z $locked ]] || gate_worktree_unlock; rm -rf "$scripts"' EXIT
+trap '[[ -z $watcher_pid ]] || { kill "$watcher_pid" 2>/dev/null || true; wait "$watcher_pid" 2>/dev/null || true; }; [[ -z $mutants_pid ]] || { kill -TERM "$mutants_pid" 2>/dev/null || true; wait "$mutants_pid" 2>/dev/null || true; }; [[ -z $stopped_file ]] || rm -f "$stopped_file"; [[ -n $said ]] || result fail; [[ -z $locked ]] || gate_worktree_unlock; rm -rf "$scripts"' EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap 'exit 129' HUP
 
 git fetch --quiet origin
 commit=$(git rev-parse --verify "$ref^{commit}")
@@ -182,15 +188,20 @@ case $run in
     ) &
     watcher_pid=$!
     wait "$mutants_pid" || status=$?
+    mutants_pid=""
     kill "$watcher_pid" 2>/dev/null || true
     wait "$watcher_pid" 2>/dev/null || true
+    watcher_pid=""
     if [[ -f $stopped_file ]]; then
       free_gb=$(cat "$stopped_file")
       rm -f "$stopped_file"
+      stopped_file=""
       echo "== stopped: $free_gb GB free on ${TMPDIR:-/tmp}, below the $floor GB floor"
       result "stopped (free disk $free_gb GB < $floor GB)"
       exit 1
     fi
+    rm -f "$stopped_file"
+    stopped_file=""
     if [[ -d target/mutants ]]; then
       rm -rf "$logs/$day-mutants"
       cp -R target/mutants "$logs/$day-mutants"

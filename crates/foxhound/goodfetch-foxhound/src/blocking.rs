@@ -23,7 +23,7 @@ pub use export::{Export, ExportDataset};
 pub use goodfetch_collie_client::blocking::{
     Call, Checkpoint, Connection, CreatedSchedule, EventIter, Exchange, HandlerlessStart,
     KeyValueStore, KeyValueStoreView, Locator, Page, Query, RawCall, Response, Run, RunTrace,
-    RunView, SaveFile, Schedule, Schedules, Session, Start,
+    RunView, SaveFile, Schedule, Schedules, Session, Start, events,
 };
 pub use outcomes::{ReadFailedRequests, ReadOutcomes, RetryFailed};
 pub use seeds::{AddSeed, AddSeeds};

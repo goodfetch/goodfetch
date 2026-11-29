@@ -8,8 +8,10 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use rstest::rstest;
+
 use crate::affected::repository;
-use crate::workspace::{Workspace, write_executable};
+use crate::workspace::{Started, Workspace, write_executable};
 
 fn mutants_workspace() -> (Workspace, PathBuf, PathBuf) {
     let workspace = repository();
@@ -77,62 +79,64 @@ fn caller_tmp_entries(caller_tmp: &Path) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn mutants_run_sets_env_keeps_args_and_cleans_tmpdir_on_pass_and_fail() {
-    for (mode, expect_success) in [("pass", true), ("fail", false)] {
-        let (workspace, stand_in, caller_tmp) = mutants_workspace();
-        let output = workspace
-            .command(workspace.path().join("ci/mutants.sh"))
-            .args(["run", "main"])
-            .env("PATH", format!("{}:/usr/bin:/bin", stand_in.display()))
-            .env("JUST", stand_in.join("just"))
-            .env("TMPDIR", &caller_tmp)
-            .env("CARGO_MUTANTS_MODE", mode)
-            .output()
-            .unwrap();
-
-        assert_eq!(
-            output.status.success(),
-            expect_success,
-            "mode={mode} stderr={}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let args = std::fs::read_to_string(stand_in.join("mutants-args")).unwrap();
-        assert!(
-            args.starts_with(
-                "mutants --in-diff target/mutants/change.diff --test-tool nextest --shard 0/1 --no-shuffle --in-place --output target/mutants --"
-            ),
-            "unexpected args: {args}"
-        );
-        assert_eq!(
-            std::fs::read_to_string(stand_in.join("drop-kept")).unwrap(),
-            "1"
-        );
-        let mutants_tmp =
-            PathBuf::from(std::fs::read_to_string(stand_in.join("mutants-tmpdir")).unwrap());
-        assert_ne!(mutants_tmp, caller_tmp);
-        assert!(mutants_tmp.starts_with(&caller_tmp));
-        assert!(
-            !mutants_tmp.exists(),
-            "mutants TMPDIR still exists after {mode}: {}",
-            mutants_tmp.display()
-        );
-        assert_eq!(caller_tmp_entries(&caller_tmp), Vec::<String>::new());
-    }
-}
-
-#[test]
-fn mutants_run_cleans_tmpdir_when_stopped_by_sigterm() {
+#[rstest]
+#[case::pass("pass", true)]
+#[case::fail("fail", false)]
+fn mutants_run_sets_env_keeps_args_and_cleans_tmpdir(
+    #[case] mode: &str,
+    #[case] expect_success: bool,
+) {
     let (workspace, stand_in, caller_tmp) = mutants_workspace();
-    let mut child = workspace
+    let output = workspace
         .command(workspace.path().join("ci/mutants.sh"))
         .args(["run", "main"])
         .env("PATH", format!("{}:/usr/bin:/bin", stand_in.display()))
         .env("JUST", stand_in.join("just"))
         .env("TMPDIR", &caller_tmp)
-        .env("CARGO_MUTANTS_MODE", "wait")
-        .spawn()
+        .env("CARGO_MUTANTS_MODE", mode)
+        .output()
         .unwrap();
+
+    assert_eq!(
+        output.status.success(),
+        expect_success,
+        "mode={mode} stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let args = std::fs::read_to_string(stand_in.join("mutants-args")).unwrap();
+    assert!(
+        args.starts_with(
+            "mutants --in-diff target/mutants/change.diff --test-tool nextest --shard 0/1 --no-shuffle --in-place --output target/mutants --"
+        ),
+        "unexpected args: {args}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(stand_in.join("drop-kept")).unwrap(),
+        "1"
+    );
+    let mutants_tmp =
+        PathBuf::from(std::fs::read_to_string(stand_in.join("mutants-tmpdir")).unwrap());
+    assert_ne!(mutants_tmp, caller_tmp);
+    assert!(mutants_tmp.starts_with(&caller_tmp));
+    assert!(
+        !mutants_tmp.exists(),
+        "mutants TMPDIR still exists after {mode}: {}",
+        mutants_tmp.display()
+    );
+    assert_eq!(caller_tmp_entries(&caller_tmp), Vec::<String>::new());
+}
+
+#[test]
+fn mutants_run_cleans_tmpdir_when_stopped_by_sigterm() {
+    let (workspace, stand_in, caller_tmp) = mutants_workspace();
+    let mut command = workspace.command(workspace.path().join("ci/mutants.sh"));
+    command
+        .args(["run", "main"])
+        .env("PATH", format!("{}:/usr/bin:/bin", stand_in.display()))
+        .env("JUST", stand_in.join("just"))
+        .env("TMPDIR", &caller_tmp)
+        .env("CARGO_MUTANTS_MODE", "wait");
+    let mut child = Started::spawn(&mut command);
 
     let ready = stand_in.join("ready");
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -150,7 +154,7 @@ fn mutants_run_cleans_tmpdir_when_stopped_by_sigterm() {
         .status()
         .unwrap();
     assert!(killed.success());
-    let status = child.wait().unwrap();
+    let status = child.wait();
     assert!(!status.success());
 
     let mutants_tmp =

@@ -40,11 +40,6 @@
 //! Daemon client, [`Machine`]'s, which the `daemon` commands open their
 //! Connections through too, listening for no interrupt, so `SIGINT` keeps
 //! its default.
-//!
-//! Size: one concern, a command's Link to its engine: the choice of
-//! engine, `hello`, and the one call loop that interleaves the call's
-//! answers, its credits, the stream it sends and the interrupts, kept
-//! whole so a change to one of them is checked against the others.
 use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
 use goodfetch_engine::transport::{self, Connection, Network};
 use goodfetch_engine::{Dependencies, Engine};

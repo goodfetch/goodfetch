@@ -7,6 +7,7 @@
 
 use std::future::Future as _;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use serde::Serialize;
@@ -15,7 +16,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::Error;
-use crate::rpc::{CallId, Heard, Outgoing, Sender};
+use crate::rpc::{CallId, Heard, Outgoing, OutgoingParams, Sender};
 
 /// How many unread notifications a [`Feed`] holds before backpressure applies:
 /// enough for a full credit window of `$/credit` + `$/enqueued` notifications.
@@ -60,8 +61,8 @@ impl Feed {
             Ok(params) => {
                 let call_id = sender.call_noted(
                     Outgoing {
-                        method: method.to_owned(),
-                        params,
+                        method: Arc::from(method),
+                        params: OutgoingParams::Owned(params),
                         timeout: None,
                         reply,
                         notified: Some(notified),

@@ -9,7 +9,7 @@ import { readFile } from "node:fs/promises";
 import { AttachedEngine, type EngineExit } from "./attached-engine.ts";
 import type { CallOptions, Caller, OperationTypes } from "./caller.ts";
 import { errorOfReply, type ErrorClasses } from "./errors.ts";
-import type { MessageId } from "./framing.ts";
+import { isRecord, type MessageId } from "./framing.ts";
 import {
   runtimeMessage,
   spelledOperation,
@@ -21,8 +21,10 @@ import {
   ClosedError,
   CollieOperations,
   collieOperations,
+  DaemonUnreachableError,
   EngineExitedError,
   EngineOutputInvalidError,
+  GoodfetchError,
   PRODUCT_VERSION,
   PROTOCOL_VERSION,
   ProtocolVersionUnsupportedError,
@@ -30,7 +32,6 @@ import {
   type CollieOperationTypes,
   type DaemonEndpoint,
   type ExtractHandler,
-  type GoodfetchError,
   type HelloParams,
   type HelloResult,
   type LogLevel,
@@ -77,12 +78,16 @@ import { resumable } from "./resumed-stream.ts";
 import { declaredHandlers, serveExtractors } from "./sdk-handlers.ts";
 import {
   carry,
+  extractTraceContext,
   traceContextHooks,
   type TraceContext,
   type TraceContextRunner,
   type TraceContextSource,
 } from "./trace-context.ts";
 import { batchOf, type LastRead } from "./stream.ts";
+import { normalizeRedirectUrl } from "./remote-address.ts";
+import { openWebSocket } from "./websocket-transport.ts";
+import { WEBSOCKET_SUBPROTOCOL } from "./generated/connection.ts";
 import { fromWire, toWire, type Wire } from "./wire.ts";
 
 /** How long opening waits for `hello`'s answer when `connect()`'s `timeout` is left out: `timeout.connect`'s default (ADR 0083). */
@@ -206,6 +211,11 @@ export interface StartOptions {
    */
   readonly acceptPluginChange?: readonly string[] | undefined;
   /**
+   * Optional Group member pin in a Daemon group (ADR 0055): the Lead Daemon
+   * places the Run on this named Group member when eligible.
+   */
+  readonly groupMember?: string | undefined;
+  /**
    * Gives the start up when it aborts: a start not yet sent is never sent,
    * and one in flight is cancelled with `$/cancel`. The start fails with the
    * signal's reason.
@@ -294,6 +304,10 @@ export interface ClientConnectionOptions {
   readonly logger?: Logger | undefined;
   /** The program's Extractor SDK handlers, keyed by name (ADR 0104). */
   readonly extractors?: Readonly<Record<string, ExtractHandler>> | undefined;
+  /** Additional Plugin-kind SDK handler names declared in `hello.handlers` (e.g. Foxhound's `fetch` and `sink`). */
+  readonly extraHandlers?: Readonly<Record<string, readonly string[]>> | undefined;
+  /** Additional incoming method servers registered before `hello` (e.g. Foxhound's `fetch.request` and `sink.*`). */
+  readonly extraServed?: Readonly<Record<string, Served>> | undefined;
   /** Answers `caller:<name>` Secret references at the moment of use (ADR 0092). */
   readonly resolveSecret?: SecretResolver | undefined;
 }
@@ -325,6 +339,7 @@ export class ClientConnection implements AsyncDisposable {
   /** The level of the engine's logs the engine was last told, by `hello` or `connection.set_log_level`. */
   #logLevel: LogLevel;
   readonly #reached: Reached;
+  readonly #options: ClientConnectionOptions;
   readonly #project: ProjectFile | undefined;
   readonly #operationNames: OperationNames;
   #info: EngineInfo | undefined;
@@ -349,6 +364,7 @@ export class ClientConnection implements AsyncDisposable {
 
   private constructor(options: ClientConnectionOptions) {
     this.#engine = options.engine;
+    this.#options = options;
     this.#reached = options.reached ?? { kind: "attached", home: null, url: null };
     this.#workerTarget = options.workerTarget;
     this.#project = options.project;
@@ -406,6 +422,13 @@ export class ClientConnection implements AsyncDisposable {
         "extract.content",
         serveExtractors(options.extractors, () => this.#traceRunner),
       );
+    }
+    if (options.extraServed !== undefined) {
+      for (const [method, handler] of Object.entries(options.extraServed)) {
+        this.serve(method, (rawParams, signal) =>
+          this.#traceRunner(extractTraceContext(rawParams), () => handler(rawParams, signal)),
+        );
+      }
     }
     if (options.resolveSecret !== undefined) {
       this.#served.set(SECRETS_RESOLVE, serveSecretResolver(options.resolveSecret));
@@ -753,7 +776,11 @@ export class ClientConnection implements AsyncDisposable {
   caller<Types extends Record<keyof Types, OperationTypes>>(
     wire: Wire<keyof Types & string>,
   ): Caller<Types> {
-    const channel = this.#channel;
+    const callWithRedirect = (
+      operation: string,
+      params: unknown,
+      options: CallOptions,
+    ): Promise<unknown> => this.#callWithRedirect(operation, params, options);
     const traceContext = (): TraceContext | undefined => this.#traceContext();
     return {
       async call<Name extends keyof Types & string>(
@@ -762,7 +789,7 @@ export class ClientConnection implements AsyncDisposable {
         options: CallOptions,
       ): Promise<Types[Name]["result"]> {
         const sent = carry(toWire(params, wire.params[operation], wire.types), traceContext());
-        const result = await channel.call(operation, sent, options);
+        const result = await callWithRedirect(operation, sent, options);
         // Engine answers are not validated beyond `hello`'s protocol version (STYLE.md): the result is the operation's as the catalog types it.
         return fromWire(result, wire.results[operation], wire.types);
       },
@@ -819,16 +846,98 @@ export class ClientConnection implements AsyncDisposable {
     return this.#open(method, carry(params, this.#traceContext()), options);
   }
 
-  /** Sends the streamed call `method` with `params` as they are. */
+  /** Sends the streamed call `method` with `params` as they are, following `run_moved` once before any item arrives (ADR 0055). */
   #open(method: string, params: unknown, options: ChannelOpenOptions): Stream {
     this.#openOrThrow(method);
-    const channel = this.#channel;
-    const { id, result } = channel.open(method, params, options);
+    let receivedAny = false;
+    const wrappedNotified =
+      options.notified === undefined
+        ? undefined
+        : (noteMethod: string, noteParams: unknown): void => {
+            receivedAny = true;
+            options.notified?.(noteMethod, noteParams);
+          };
+    const initial = this.#channel.open(method, params, {
+      ...options,
+      notified: wrappedNotified,
+    });
+    let activeChannel: Channel = this.#channel;
+    let activeId: MessageId = initial.id;
+    let redirecting = false;
+    let grantedBeforeRedirect = 0;
+    let pendingGrants = 0;
+    const pendingNotes: Array<{ readonly method: string; readonly params: unknown }> = [];
+
+    const remapParams = (noteParams: unknown): unknown => {
+      if (
+        activeChannel !== this.#channel &&
+        isRecord(noteParams) &&
+        noteParams["id"] === initial.id
+      ) {
+        return { ...noteParams, id: activeId };
+      }
+      return noteParams;
+    };
+
+    const result = initial.result.catch(async (error: unknown) => {
+      if (receivedAny) {
+        throw error;
+      }
+      const advertiseUrl = runMovedAdvertiseUrl(error);
+      if (advertiseUrl === undefined) {
+        throw error;
+      }
+      redirecting = true;
+      let redirected: Channel;
+      try {
+        redirected = await this.#openRedirectChannel(
+          advertiseUrl,
+          { signal: options.signal },
+          error,
+        );
+      } catch (redirectError) {
+        redirecting = false;
+        throw redirectError;
+      }
+      try {
+        const next = redirected.open(method, params, options);
+        activeChannel = redirected;
+        activeId = next.id;
+        redirecting = false;
+        const totalCredits = grantedBeforeRedirect + pendingGrants;
+        pendingGrants = 0;
+        if (totalCredits > 0) {
+          redirected.notify("$/credit", { id: next.id, credits: totalCredits });
+        }
+        for (const note of pendingNotes.splice(0)) {
+          redirected.notify(note.method, remapParams(note.params));
+        }
+        return await next.result;
+      } finally {
+        await redirected.close();
+      }
+    });
+
     return {
-      id,
+      id: initial.id,
       result,
-      grant: (credits) => channel.notify("$/credit", { id, credits }),
-      notify: (noteMethod, noteParams) => channel.notify(noteMethod, noteParams),
+      grant: (credits) => {
+        if (redirecting) {
+          pendingGrants += credits;
+          return;
+        }
+        if (!receivedAny && activeChannel === this.#channel) {
+          grantedBeforeRedirect += credits;
+        }
+        activeChannel.notify("$/credit", { id: activeId, credits });
+      },
+      notify: (noteMethod, noteParams) => {
+        if (redirecting) {
+          pendingNotes.push({ method: noteMethod, params: noteParams });
+          return;
+        }
+        activeChannel.notify(noteMethod, remapParams(noteParams));
+      },
     };
   }
 
@@ -854,7 +963,160 @@ export class ClientConnection implements AsyncDisposable {
   /** Sends `operation` as the main path does, its params and result unconverted. */
   #raw(operation: string, params: unknown, options: CallOptions): Promise<unknown> {
     this.#openOrThrow(operation);
-    return this.#channel.call(operation, carry(params, this.#traceContext()), options);
+    return this.#callWithRedirect(operation, carry(params, this.#traceContext()), options);
+  }
+
+  /** Sends `operation` and follows a `run_moved` redirect once (ADR 0055). */
+  async #callWithRedirect(
+    operation: string,
+    carried: unknown,
+    options: CallOptions,
+  ): Promise<unknown> {
+    try {
+      return await this.#channel.call(operation, carried, options);
+    } catch (error) {
+      const advertiseUrl = runMovedAdvertiseUrl(error);
+      if (advertiseUrl === undefined) {
+        throw error;
+      }
+      return await this.#followRunMoved(advertiseUrl, operation, carried, options, error);
+    }
+  }
+
+  /**
+   * Opens a temporary WebSocket channel to `advertiseUrl`, completes `hello`
+   * bounded by the tighter of `timeout.connect` and the call deadline, and
+   * checks `speaks()` on the redirected `hello` reply (ADR 0055).
+   */
+  async #openRedirectChannel(
+    advertiseUrl: string,
+    options: CallOptions,
+    originalError: unknown,
+  ): Promise<Channel> {
+    const target = normalizeRedirectUrl(advertiseUrl);
+    if (target === undefined) {
+      throw originalError;
+    }
+    const connect = connectLimit(this.#options.timeout, this.#options.project);
+    const callMs = typeof options.deadline?.value === "number" ? options.deadline.value : undefined;
+    let boundMs: number | undefined = connect?.value;
+    if (callMs !== undefined && (boundMs === undefined || callMs < boundMs)) {
+      boundMs = callMs;
+    }
+    const startedAt = Date.now();
+    const timeoutController = boundMs === undefined ? undefined : new AbortController();
+    let timedOut = false;
+    const timer =
+      boundMs === undefined || timeoutController === undefined
+        ? undefined
+        : setTimeout(() => {
+            timedOut = true;
+            timeoutController.abort();
+          }, boundMs);
+    const handshakeSignal =
+      options.signal !== undefined && timeoutController !== undefined
+        ? AbortSignal.any([options.signal, timeoutController.signal])
+        : (options.signal ?? timeoutController?.signal);
+
+    const exceeded = (): Error => {
+      const limit: ErrorLimit =
+        connect !== null && boundMs === connect.value
+          ? connect.limit
+          : {
+              key: options.deadline?.key ?? TIMEOUT_CONNECT,
+              value: boundMs ?? 0,
+              layer: "run",
+              origin: "argument",
+            };
+      return phaseExceeded(
+        `${limit.key} (${boundMs ?? 0} ms) passed before the Group member at ${advertiseUrl} completed the redirected handshake`,
+        `Raise connect()'s timeout, or check why the target Group member at ${advertiseUrl} did not answer.`,
+        limit,
+        startedAt,
+        "hello",
+      );
+    };
+
+    try {
+      const transport = await openWebSocket(target.wsUrl, {
+        origin: target.origin,
+        signal: handshakeSignal,
+      });
+      if (timedOut) {
+        throw exceeded();
+      }
+      if (transport === undefined) {
+        throw new DaemonUnreachableError(
+          `No Group member at ${advertiseUrl} opened a WebSocket of subprotocol ${WEBSOCKET_SUBPROTOCOL}`,
+          {
+            fix: "Check that the target Group member is running and reachable at its advertise_url.",
+          },
+        );
+      }
+      const { errorClasses, operationNames, bounds } = this.#options;
+      const channel = new Channel(
+        transport,
+        {
+          ended: async () =>
+            new ClosedError(
+              runtimeMessage("the redirected Group member closed the connection", {
+                fix: CONNECT_AGAIN,
+              }),
+              { fix: CONNECT_AGAIN },
+            ),
+          failure: (error) => errorOfReply(error, errorClasses),
+          operationNames,
+          serve: (method, reqParams, signal) => this.#served.get(method)?.(reqParams, signal),
+          notified: (method, reqParams) => {
+            if (method === LOG) {
+              logEngineEvent(this.#logger, reqParams);
+            }
+          },
+        },
+        bounds,
+      );
+      try {
+        const answer = await channel.call("hello", this.#helloParams(this.#options), {
+          signal: handshakeSignal,
+        });
+        this.#assertProtocolVersion(answer);
+      } catch (error) {
+        await channel.close();
+        if (timedOut) {
+          throw exceeded();
+        }
+        throw error;
+      }
+      return channel;
+    } catch (error) {
+      if (timedOut) {
+        throw exceeded();
+      }
+      throw error;
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  /**
+   * Follows a `run_moved` redirect to the named Group member's `advertise_url`
+   * once (ADR 0055). A second redirect or any failure on the target raises.
+   */
+  async #followRunMoved(
+    advertiseUrl: string,
+    operation: string,
+    params: unknown,
+    options: CallOptions,
+    originalError: unknown,
+  ): Promise<unknown> {
+    const channel = await this.#openRedirectChannel(advertiseUrl, options, originalError);
+    try {
+      return await channel.call(operation, params, options);
+    } finally {
+      await channel.close();
+    }
   }
 
   #openOrThrow(operation: string): void {
@@ -898,8 +1160,14 @@ export class ClientConnection implements AsyncDisposable {
   }
 
   /** `hello`'s params in the wire's form, naming the log level the engine was last told. */
-  #helloParams({ needs, daemon, settings, extractors }: ClientConnectionOptions): unknown {
-    const handlers = declaredHandlers(extractors);
+  #helloParams({
+    needs,
+    daemon,
+    settings,
+    extractors,
+    extraHandlers,
+  }: ClientConnectionOptions): unknown {
+    const handlers = declaredHandlers(extractors, extraHandlers);
     const params: HelloParams = {
       protocolVersion: PROTOCOL_VERSION,
       surface: "sdk_typescript",
@@ -915,12 +1183,13 @@ export class ClientConnection implements AsyncDisposable {
   }
 
   /**
-   * Takes `hello`'s answer: the engine it reached, and its cap of calls.
+   * Checks that `answer` names a protocol version this Client speaks, without
+   * mutating Connection state.
    *
    * @throws {ProtocolVersionUnsupportedError} when the engine speaks no
    * protocol version this Client takes.
    */
-  #greeted(answer: unknown): void {
+  #assertProtocolVersion(answer: unknown): void {
     const spoken = protocolVersionOf(answer);
     if (spoken === undefined || !speaks(spoken)) {
       throw new ProtocolVersionUnsupportedError(
@@ -939,6 +1208,16 @@ export class ClientConnection implements AsyncDisposable {
         },
       );
     }
+  }
+
+  /**
+   * Takes `hello`'s answer: the engine it reached, and its cap of calls.
+   *
+   * @throws {ProtocolVersionUnsupportedError} when the engine speaks no
+   * protocol version this Client takes.
+   */
+  #greeted(answer: unknown): void {
+    this.#assertProtocolVersion(answer);
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- the one answer checked is the protocol version it speaks, above (STYLE.md).
     const result = fromWire(
       answer,
@@ -1227,6 +1506,7 @@ function commonParams(
     ...(prepared.recording === undefined ? {} : { recording: prepared.recording }),
     ...(prepared.recordingBytes === undefined ? {} : { recordingBytes: prepared.recordingBytes }),
     ...(timeout === undefined ? {} : { timeout }),
+    ...(options.groupMember === undefined ? {} : { groupMember: options.groupMember }),
   };
 }
 
@@ -1296,4 +1576,25 @@ function speaks(version: string): boolean {
     return ownMajor === 0 && minor === ownMinor;
   }
   return major === ownMajor && minor >= ownMinor;
+}
+
+/**
+ * Extracts `advertise_url` from a `run_moved` error's details, when present
+ * and non-empty (ADR 0055).
+ */
+function runMovedAdvertiseUrl(error: unknown): string | undefined {
+  if (!(error instanceof GoodfetchError) || error.code !== "run_moved") {
+    return undefined;
+  }
+  const details = error.details;
+  if (typeof details !== "object" || details === null) {
+    return undefined;
+  }
+  const url =
+    "advertise_url" in details
+      ? details.advertise_url
+      : "advertiseUrl" in details
+        ? details.advertiseUrl
+        : undefined;
+  return typeof url === "string" && url.length > 0 ? url : undefined;
 }

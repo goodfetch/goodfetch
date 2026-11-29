@@ -236,6 +236,7 @@ class AsyncCollie(AsyncConnection):
         plan: str | None = None,
         recording: Recording | None = None,
         accept_plugin_change: Iterable[str] | None = None,
+        group_member: str | None = None,
     ) -> AsyncRun:
         """Leaving the scope or `close()` stops the Run with a Checkpoint.
 
@@ -291,6 +292,8 @@ class AsyncCollie(AsyncConnection):
                 (ADR 0105), an input of the Run, never a setting.
             accept_plugin_change: Each Plugin whose change since the Run
                 last ran a resume accepts (ADR 0033).
+            group_member: Optional Group member pin in a Daemon group
+                (ADR 0055).
 
         A start whose task is cancelled once it is sent sends `$/cancel`
         naming it, and the cancellation propagates.
@@ -306,6 +309,7 @@ class AsyncCollie(AsyncConnection):
             plan=plan,
             recording=recording,
             accept_plugin_change=accept_plugin_change,
+            group_member=group_member,
         )
 
     async def start_recipe(
@@ -319,6 +323,7 @@ class AsyncCollie(AsyncConnection):
         recording: Recording | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
+        group_member: str | None = None,
     ) -> AsyncRun:
         """Starts a Recipe's run and returns once it is started (ADR 0102).
 
@@ -343,6 +348,8 @@ class AsyncCollie(AsyncConnection):
                 before anything is sent.
             detached: Whether the Run outlives the program: closing its
                 value, or the Connection, then sends no `run.abort`.
+            group_member: Optional Group member pin in a Daemon group
+                (ADR 0055).
         """
         warn_entry("recipe.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
@@ -355,6 +362,7 @@ class AsyncCollie(AsyncConnection):
             recording=recording,
             timeout=timeout,
             detached=detached,
+            group_member=group_member,
         )
 
     async def start_catalog_run(
@@ -368,6 +376,7 @@ class AsyncCollie(AsyncConnection):
         recording: Recording | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
+        group_member: str | None = None,
     ) -> AsyncRun:
         """Starts a code-free catalog run and returns once it is started (ADR 0036).
 
@@ -392,6 +401,8 @@ class AsyncCollie(AsyncConnection):
             timeout: How long the Run may last, as `start_recipe`'s.
             detached: Whether the Run outlives the program, as
                 `start_recipe`'s.
+            group_member: Optional Group member pin in a Daemon group,
+                as `start_recipe`'s.
         """
         warn_entry("catalog_run.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
@@ -404,6 +415,7 @@ class AsyncCollie(AsyncConnection):
             recording=recording,
             timeout=timeout,
             detached=detached,
+            group_member=group_member,
         )
 
     async def open_run(self, run_id: str) -> AsyncRunView:
@@ -638,6 +650,7 @@ class Collie(Connection):
         plan: str | None = None,
         recording: Recording | None = None,
         accept_plugin_change: Iterable[str] | None = None,
+        group_member: str | None = None,
     ) -> Run:
         """Leaving the scope or `close()` stops the Run with a Checkpoint.
 
@@ -688,6 +701,8 @@ class Collie(Connection):
                 as `AsyncCollie.start`'s.
             accept_plugin_change: Each Plugin whose change a resume
                 accepts, as `AsyncCollie.start`'s.
+            group_member: Optional Group member pin in a Daemon group,
+                as `AsyncCollie.start`'s.
         """
         warn_entry("run.start", EXPERIMENTAL_OPERATIONS, DEPRECATED_OPERATIONS)
         warn_deprecated_settings(settings, DEPRECATED_SETTINGS)
@@ -703,6 +718,7 @@ class Collie(Connection):
             accept_plugin_change=(
                 None if accept_plugin_change is None else list(accept_plugin_change)
             ),
+            group_member=group_member,
         )
         try:
             run = self._loop.call(starting)
@@ -721,6 +737,7 @@ class Collie(Connection):
         recording: Recording | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
+        group_member: str | None = None,
     ) -> Run:
         """Starts a Recipe's run, as `AsyncCollie.start_recipe` says.
 
@@ -743,6 +760,7 @@ class Collie(Connection):
             recording=recording,
             timeout=timeout,
             detached=detached,
+            group_member=group_member,
         )
         try:
             run = self._loop.call(starting)
@@ -761,6 +779,7 @@ class Collie(Connection):
         recording: Recording | None = None,
         timeout: timedelta | NotGiven | None = not_given,
         detached: bool = False,
+        group_member: str | None = None,
     ) -> Run:
         """Starts a code-free catalog run, as `AsyncCollie.start_catalog_run` says.
 
@@ -786,6 +805,7 @@ class Collie(Connection):
             recording=recording,
             timeout=timeout,
             detached=detached,
+            group_member=group_member,
         )
         try:
             run = self._loop.call(starting)

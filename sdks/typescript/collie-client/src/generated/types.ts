@@ -1968,6 +1968,13 @@ export type Permission =
     }
   | {
       permission: "unblocker";
+    }
+  | {
+      /**
+       * The digest-pinned image reference (`<image>@sha256:<hex>`).
+       */
+      image: string;
+      permission: "bridge_sink";
     };
 /**
  * What became of a Run's new Plan versions (ADR 0091).
@@ -2027,14 +2034,14 @@ export type PluginApprovalsRemoval =
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginConfinement".
  */
-export type PluginConfinement = "full" | "reduced" | "unconfined" | "script_sandbox";
+export type PluginConfinement = "full" | "reduced" | "unconfined" | "script_sandbox" | "container";
 /**
  * The form an implementation of a Plugin kind ran in (ADRs 0033 and 0104).
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginForm".
  */
-export type PluginForm = "process" | "sdk_handler" | "rust_trait" | "script_hook";
+export type PluginForm = "process" | "sdk_handler" | "rust_trait" | "script_hook" | "bridge_sink";
 /**
  * Which resource limit a process Plugin exceeded (ADR 0033).
  *
@@ -2719,6 +2726,10 @@ export interface ApprovalAnswered {
  * via the `definition` "Approvals".
  */
 export interface Approvals {
+  /**
+   * The digest-pinned Bridge Sink container images it may run.
+   */
+  bridgeSinks?: string[];
   /**
    * The digests of the browser downloads it may add.
    */
@@ -12537,6 +12548,11 @@ export interface RunProgress {
    */
   storage?: RunStorage | null;
   /**
+   * Current non-fatal warning on the Run, such as `lead_unreachable` when a
+   * Daemon group's Lead Daemon cannot be reached (ADR 0055).
+   */
+  warning?: RunWarning | null;
+  /**
    * Whether an engine works it.
    */
   writer: RunWriter;
@@ -12562,6 +12578,31 @@ export interface RunStorage {
    * The level.
    */
   level: StorageLevel;
+}
+/**
+ * What a Run warns of (ADR 0102): a code of the warning table, or of a
+ * newer engine's, kept as it is, with its message and what it concerns.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RunWarning".
+ */
+export interface RunWarning {
+  /**
+   * Its code.
+   */
+  code: string;
+  /**
+   * The folder it concerns.
+   */
+  folder?: string | null;
+  /**
+   * What it says, for people.
+   */
+  message: string;
+  /**
+   * The Sessions it concerns.
+   */
+  sessions?: string[];
 }
 /**
  * What `run.progress` takes.
@@ -12780,31 +12821,6 @@ export interface RunUsage {
    * it caps (ADR 0041): *uncapped*.
    */
   uncapped?: boolean;
-}
-/**
- * What a Run warns of (ADR 0102): a code of the warning table, or of a
- * newer engine's, kept as it is, with its message and what it concerns.
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "RunWarning".
- */
-export interface RunWarning {
-  /**
-   * Its code.
-   */
-  code: string;
-  /**
-   * The folder it concerns.
-   */
-  folder?: string | null;
-  /**
-   * What it says, for people.
-   */
-  message: string;
-  /**
-   * The Sessions it concerns.
-   */
-  sessions?: string[];
 }
 /**
  * A setting that weakened a safeguard for a Run (ADR 0028): its key, its

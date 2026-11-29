@@ -161,6 +161,7 @@ export type NotificationEvent = "approval_requested" | "effect_reconciled" | "ef
  * - `gpc_forced`: A Session's `consent.gpc: on` forces Global Privacy Control on a browser identity that does not send it by default, or on a Borrowed browser where only the `Sec-GPC` header is sent without `navigator.globalPrivacyControl`.
  * - `human_input_fallback`: A Session's human input fell back to plain input.
  * - `imported_identity_family_differs`: The running browser is not of the family that minted the imported cookies, so the Session presents a different browser identity (ADR 0056).
+ * - `lead_unreachable`: The Daemon group's Lead Daemon cannot be reached; live Runs keep spending held Slices until they need a new one (ADR 0055).
  * - `no_trace`: The Run trace stopped at the `critical` storage level or on a failed write ("no trace" mark).
  * - `path_not_writable`: A file the Run writes at its end could not be written at its path.
  * - `personal_data_notice`: A schema of the Run marked one or more fields as personal (`"x-goodfetch-personal": true`): the advisory personal-data notice was shown once, naming the fields, without blocking the Run (ADR 0016).
@@ -171,7 +172,17 @@ export type NotificationEvent = "approval_requested" | "effect_reconciled" | "ef
  * - `stealth_runtime_allowed`: A stealth Session's pages could turn on the Runtime domain, which a site can detect.
  * - `storage_low`: The Run met the `low` storage level: the folder, its free space and what was shed.
  */
-export type RunWarningCode = "baseline_unavailable" | "block_resources_visible" | "browser_build_firefox" | "browser_build_outdated" | "browser_build_plugin" | "browser_build_third_party" | "clean_up_rules_fallback" | "clean_up_rules_stale" | "cpu_throttled" | "device_bound_session_excluded" | "device_bound_session_probe_unavailable" | "engine_panicked" | "file_write_failed" | "filter_vendor_flagged" | "fingerprint_basic" | "fingerprint_basic_fallback" | "fingerprint_js_injection" | "fingerprint_none" | "gpc_forced" | "human_input_fallback" | "imported_identity_family_differs" | "no_trace" | "path_not_writable" | "personal_data_notice" | "plugin_figures" | "plugin_quantity_above_maximum" | "politeness_store_degraded" | "proxy_exit_may_change" | "stealth_runtime_allowed" | "storage_low" | (string & {});
+export type RunWarningCode = "baseline_unavailable" | "block_resources_visible" | "browser_build_firefox" | "browser_build_outdated" | "browser_build_plugin" | "browser_build_third_party" | "clean_up_rules_fallback" | "clean_up_rules_stale" | "cpu_throttled" | "device_bound_session_excluded" | "device_bound_session_probe_unavailable" | "engine_panicked" | "file_write_failed" | "filter_vendor_flagged" | "fingerprint_basic" | "fingerprint_basic_fallback" | "fingerprint_js_injection" | "fingerprint_none" | "gpc_forced" | "human_input_fallback" | "imported_identity_family_differs" | "lead_unreachable" | "no_trace" | "path_not_writable" | "personal_data_notice" | "plugin_figures" | "plugin_quantity_above_maximum" | "politeness_store_degraded" | "proxy_exit_may_change" | "stealth_runtime_allowed" | "storage_low" | (string & {});
+
+/**
+ * A `sampled_folder`, a type both Products share (ADR 0095): Collie's values below; a value this package does not know is kept as received (ADR 0079).
+ *
+ * - `home`: The Goodfetch home: the Usage ledger and the Politeness file.
+ * - `run_state`: The run folders: the run files and their Checkpoints.
+ * - `temp`: The engine's temporary folder.
+ * - `trace`: A Run trace's folder.
+ */
+export type SampledFolder = "home" | "run_state" | "temp" | "trace" | (string & {});
 
 /**
  * A `usage_kind`, a type both Products share (ADR 0095): Collie's values below; a value this package does not know is kept as received (ADR 0079).

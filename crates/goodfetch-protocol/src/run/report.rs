@@ -608,6 +608,9 @@ pub enum PluginForm {
     RustTrait,
     /// A Script Hook running in the engine's Script sandbox.
     ScriptHook,
+    /// A Bridge Sink running an Airbyte destination or Singer target image in
+    /// a rootless container (ADRs 0026 and 0033).
+    BridgeSink,
 }
 
 impl PluginForm {
@@ -619,6 +622,7 @@ impl PluginForm {
             Self::SdkHandler => "sdk_handler",
             Self::RustTrait => "rust_trait",
             Self::ScriptHook => "script_hook",
+            Self::BridgeSink => "bridge_sink",
         }
     }
 
@@ -630,6 +634,7 @@ impl PluginForm {
             "sdk_handler" => Self::SdkHandler,
             "rust_trait" => Self::RustTrait,
             "script_hook" => Self::ScriptHook,
+            "bridge_sink" => Self::BridgeSink,
             _ => Self::Process,
         }
     }
@@ -651,6 +656,8 @@ pub enum PluginConfinement {
     Unconfined,
     /// Confined by the engine's Script sandbox (a Script Hook).
     ScriptSandbox,
+    /// Confined by a rootless container runtime (a Bridge Sink).
+    Container,
 }
 
 impl PluginConfinement {
@@ -662,6 +669,7 @@ impl PluginConfinement {
             Self::Reduced => "reduced",
             Self::Unconfined => "unconfined",
             Self::ScriptSandbox => "script_sandbox",
+            Self::Container => "container",
         }
     }
 
@@ -673,6 +681,7 @@ impl PluginConfinement {
             "reduced" => Self::Reduced,
             "unconfined" => Self::Unconfined,
             "script_sandbox" => Self::ScriptSandbox,
+            "container" => Self::Container,
             _ => Self::Full,
         }
     }

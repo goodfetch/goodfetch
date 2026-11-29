@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Literal, TypeAlias
 
-from goodfetch_collie_client.generated.shared_types import AuditKind as CollieAuditKind, BlockCause as CollieBlockCause, CompletenessReasonCode as CollieCompletenessReasonCode, LimitScope as CollieLimitScope, MCPProfile as CollieMCPProfile, NotificationEvent as CollieNotificationEvent, RunWarningCode as CollieRunWarningCode, UsageKind as CollieUsageKind
+from goodfetch_collie_client.generated.shared_types import AuditKind as CollieAuditKind, BlockCause as CollieBlockCause, CompletenessReasonCode as CollieCompletenessReasonCode, LimitScope as CollieLimitScope, MCPProfile as CollieMCPProfile, NotificationEvent as CollieNotificationEvent, RunWarningCode as CollieRunWarningCode, SampledFolder as CollieSampledFolder, UsageKind as CollieUsageKind
 
 AuditKind: TypeAlias = CollieAuditKind | Literal["feature_switched_off", "learning_switched_off", "run_data_erased"]
 """A `audit_kind`, a type both Products share (ADR 0095).
@@ -108,6 +108,15 @@ kept as received (ADR 0079).
 - `websub_lease_lapsed`: A verified WebSub lease expired before renewal was verified, restoring normal syndication polling.
 - `websub_listener_unavailable`: `crawl.syndication.websub.mode: auto` started without `http_listener.public_url`, so WebSub subscriptions are disabled and syndication feeds poll normally.
 - `websub_private_hub`: A syndication feed advertised a WebSub hub on a private address, which was refused.
+"""
+
+SampledFolder: TypeAlias = CollieSampledFolder | Literal["warc"]
+"""A `sampled_folder`, a type both Products share (ADR 0095).
+
+Collie's values and Foxhound's own below; a value this package does not know is
+kept as received (ADR 0079).
+
+- `warc`: A crawl's WARC output folder; only Foxhound's engine reports it (ADR 0122).
 """
 
 UsageKind: TypeAlias = CollieUsageKind | Literal["paid_fetch", "sample_crawled_pages"]

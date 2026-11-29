@@ -1,6 +1,21 @@
 # `goodfetch-collie` (Activepieces Piece)
 
-Activepieces piece for Goodfetch Collie (ADRs 0027, 0070, 0090, 0095).
+Goodfetch Collie is the Product that drives one browser page at a time: the CDP driver and its guard, the page API, AI actions, and Extraction from the page it is on. This package is the Activepieces piece for Goodfetch Collie (ADRs 0027, 0070, 0090, 0095).
+
+```sh
+npm install goodfetch-collie
+```
+
+```ts
+import { Collie } from "@goodfetch/collie";
+
+const collie = await Collie.connect();
+const run = await collie.start();
+await run.finish();
+await collie.close();
+```
+
+Read [Goodfetch Collie's docs](https://goodfetch.dev/docs/collie/), or [choose between Goodfetch Collie and Goodfetch Foxhound](https://goodfetch.dev/docs/).
 
 ## Reachability
 

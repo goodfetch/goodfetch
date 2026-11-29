@@ -1,6 +1,20 @@
 # `@goodfetch/collie-ai-sdk`
 
-Collie's Framework adapter for the [Vercel AI SDK](https://ai-sdk.dev/) (ADRs 0011, 0070, 0095 and 0099).
+Goodfetch Collie is the Product that drives one browser page at a time: the CDP driver and its guard, the page API, AI actions, and Extraction from the page it is on. This package is Collie's Framework adapter for the [Vercel AI SDK](https://ai-sdk.dev/) (ADRs 0011, 0070, 0095 and 0099).
+
+```sh
+npm install @goodfetch/collie @goodfetch/collie-ai-sdk
+```
+
+```ts
+import { Collie } from "@goodfetch/collie";
+import { collieTools } from "@goodfetch/collie-ai-sdk";
+
+await using collie = await Collie.connect();
+const tools = collieTools(collie, { profile: "browser" });
+```
+
+Read [Goodfetch Collie's docs](https://goodfetch.dev/docs/collie/), or [choose between Goodfetch Collie and Goodfetch Foxhound](https://goodfetch.dev/docs/).
 
 ## Peer range
 

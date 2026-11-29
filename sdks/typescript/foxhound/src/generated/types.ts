@@ -1563,7 +1563,7 @@ export interface CrawlRequestHandleParams {
    * The page served from the fetched document, which the handler reads
    * as any page; every request names one.
    */
-  pageId?: PageId | null;
+  pageId: PageId;
   /**
    * The response of the request's own document, when the engine
    * fetched it: its final URL, status and headers as the site sent
@@ -1584,7 +1584,7 @@ export interface CrawlRequestHandleParams {
    * The tier that serves the request's page (`fetch.tier`): the engine
    * fetches every request's document, so every request names one.
    */
-  tier?: FetchTier | null;
+  tier: FetchTier;
 }
 /**
  * The Session of the crawl's Session pool that serves one attempt.

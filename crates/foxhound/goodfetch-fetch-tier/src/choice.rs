@@ -144,14 +144,24 @@ impl HttpFrom {
     }
 }
 
-/// The Run's `fetch.tier`, or a declared Label's own.
+/// The Run's own `fetch.tier`: automatic (whether set or by built-in default)
+/// or forced to one tier (issue 2511).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunTier {
+    /// `auto`: set, or the built-in default.
+    Auto,
+    /// A tier the Run forces.
+    Forced(FetchTier),
+}
+
+/// A declared Label's own `fetch.tier`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SetTier {
     /// None is set, for a Label: the Run's applies.
     Unset,
-    /// `auto`: set, or for the Run the built-in default.
+    /// `auto`: set for this Label.
     Auto,
-    /// A tier it forces.
+    /// A tier this Label forces.
     Forced(FetchTier),
 }
 
@@ -583,7 +593,7 @@ impl LabelSettings {
 
     /// How the tier of a request of `label` is chosen, the Run's own
     /// `fetch.tier` being `run`.
-    pub fn choose(&self, label: &str, run: SetTier) -> Choosing {
+    pub fn choose(&self, label: &str, run: RunTier) -> Choosing {
         match (
             self.tiers.get(label).cloned().unwrap_or(SetTier::Unset),
             run,
@@ -594,10 +604,8 @@ impl LabelSettings {
                     label: Some(label.to_owned()),
                 }),
             }),
-            (SetTier::Auto, _) | (SetTier::Unset, SetTier::Auto | SetTier::Unset) => {
-                Choosing::Engine
-            }
-            (SetTier::Unset, SetTier::Forced(tier)) => Choosing::Forced(TierChoice {
+            (SetTier::Auto, _) | (SetTier::Unset, RunTier::Auto) => Choosing::Engine,
+            (SetTier::Unset, RunTier::Forced(tier)) => Choosing::Forced(TierChoice {
                 tier,
                 forced: Some(Forced { label: None }),
             }),

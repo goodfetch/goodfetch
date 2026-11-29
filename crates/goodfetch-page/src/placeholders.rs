@@ -806,13 +806,13 @@ pub(crate) fn host_of(url: &str) -> String {
 /// Rejects any header named in both `plain_headers` and `secret_headers`
 /// (case-insensitively).
 fn check_plain_header_overlap<'a>(
-    plain_headers: impl IntoIterator<Item = &'a str> + Clone,
+    plain_headers: impl IntoIterator<Item = &'a str>,
     secret_headers: &BTreeMap<String, SecretHeader>,
 ) -> Result<(), CallError> {
+    let plain_names: Vec<&str> = plain_headers.into_iter().collect();
     for name in secret_headers.keys() {
-        let also_plain = plain_headers
-            .clone()
-            .into_iter()
+        let also_plain = plain_names
+            .iter()
             .any(|other| other.eq_ignore_ascii_case(name));
         if also_plain {
             return Err(invalid(format!(

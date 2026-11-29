@@ -601,14 +601,12 @@ pub struct CrawlRequestHandleParams {
     pub session: ServingSession,
     /// The tier that serves the request's page (`fetch.tier`): the engine
     /// fetches every request's document, so every request names one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
-    pub tier: Option<FetchTier>,
+    pub tier: FetchTier,
     /// The page served from the fetched document, which the handler reads
     /// as any page; every request names one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
-    pub page_id: Option<PageId>,
+    pub page_id: PageId,
     /// The response of the request's own document, when the engine
     /// fetched it: its final URL, status and headers as the site sent
     /// them, the encoding its document was decoded with, and the

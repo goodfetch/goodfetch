@@ -4155,14 +4155,7 @@
           "type": "integer"
         },
         "page_id": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/PageId"
-            },
-            {
-              "type": "null"
-            }
-          ],
+          "$ref": "#/$defs/PageId",
           "arrived_in": "0.1",
           "description": "The page served from the fetched document, which the handler reads\nas any page; every request names one."
         },
@@ -4189,14 +4182,7 @@
           "description": "The Session of the crawl's Session pool that serves the attempt."
         },
         "tier": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/FetchTier"
-            },
-            {
-              "type": "null"
-            }
-          ],
+          "$ref": "#/$defs/FetchTier",
           "arrived_in": "0.1",
           "description": "The tier that serves the request's page (`fetch.tier`): the engine\nfetches every request's document, so every request names one."
         }
@@ -4206,7 +4192,9 @@
         "crawl_request",
         "attempt",
         "lease_epoch",
-        "session"
+        "session",
+        "tier",
+        "page_id"
       ],
       "type": "object"
     },

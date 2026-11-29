@@ -66,7 +66,7 @@ pub use cached::over as cached_transport;
 pub use chain::{Following, Gating, HopGate, Redirected, Skip, Stop, Unfollowed, follow};
 #[doc(hidden)]
 pub use charset::fuzz_prescan;
-pub use choice::{Choosing, Forced, HttpFrom, LabelSettings, SetTier, TierChoice};
+pub use choice::{Choosing, Forced, HttpFrom, LabelSettings, RunTier, SetTier, TierChoice};
 pub use content_types::ContentTypes;
 pub use discovered_api::{Call as CapturedCall, Capture, Plan as ReplayPlan, infer as infer_plan};
 pub use document::{

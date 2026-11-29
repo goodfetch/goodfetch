@@ -114,7 +114,7 @@ use crate::chain::{
 };
 use crate::charset::{Read, Text};
 use crate::choice::{
-    ENCODING_CALL, LabelSettings, SetTier, TierChoice, Unserved, undeclared, unsendable, unserved,
+    ENCODING_CALL, LabelSettings, RunTier, TierChoice, Unserved, undeclared, unsendable, unserved,
 };
 use crate::content_types::{Accepts, ContentTypes, is_document, typed};
 use crate::cookies::{Jars, WithJar};
@@ -1142,8 +1142,8 @@ impl FetchTiers {
     /// The Run's own `fetch.tier`: the tier it forces, else `auto`, set or
     /// the built-in default, under which the engine chooses each request's
     /// tier.
-    pub fn run_tier(settings: &Resolved) -> SetTier {
-        forced(settings).map_or(SetTier::Auto, |(tier, _)| SetTier::Forced(tier))
+    pub fn run_tier(settings: &Resolved) -> RunTier {
+        forced(settings).map_or(RunTier::Auto, |(tier, _)| RunTier::Forced(tier))
     }
 
     /// An HTTP tier for `run` under its settings, one per Run so its hops

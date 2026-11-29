@@ -1181,8 +1181,8 @@ impl On<'_> {
     /// its request's own document answered `response`.
     fn params(
         &self,
-        tier: Option<FetchTier>,
-        page_id: Option<PageId>,
+        tier: FetchTier,
+        page_id: PageId,
         response: Option<PageResponse>,
     ) -> CrawlRequestHandleParams {
         CrawlRequestHandleParams {
@@ -2039,7 +2039,7 @@ impl On<'_> {
             ..
         } = facts;
         let url = response.as_ref().map(|response| response.url.clone());
-        let params = self.params(Some(choice.tier.clone()), Some(page_id.clone()), response);
+        let params = self.params(choice.tier.clone(), page_id.clone(), response);
         let handed_over = tiers.hand_over(Arc::clone(hand_over));
         let answer = self.page_ready(&params).await;
         drop(handed_over);
@@ -2154,11 +2154,7 @@ impl On<'_> {
             .response
             .as_ref()
             .map(|response| response.url.clone());
-        let params = self.params(
-            Some(FetchTier::LightBrowser),
-            Some(page_id.clone()),
-            navigated.response,
-        );
+        let params = self.params(FetchTier::LightBrowser, page_id.clone(), navigated.response);
         let answer = self.page_ready(&params).await;
         drop(handed_over);
         let escalated = tiers.light_escalated(&page_id);
@@ -2483,7 +2479,7 @@ impl On<'_> {
             &self.leased.crawl_request.id,
             InFlightPhase::Handling,
         );
-        let params = self.params(Some(tier), Some(page_id.clone()), response);
+        let params = self.params(tier, page_id.clone(), response);
         self.page_ready(&params).await
     }
 
@@ -2776,7 +2772,7 @@ impl On<'_> {
             &self.leased.crawl_request.id,
             InFlightPhase::Handling,
         );
-        let params = self.params(Some(FetchTier::Browser), Some(page_id.clone()), response);
+        let params = self.params(FetchTier::Browser, page_id.clone(), response);
         self.page_ready(&params).await
     }
 

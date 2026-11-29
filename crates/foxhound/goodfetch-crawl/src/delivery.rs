@@ -92,7 +92,7 @@ use goodfetch_engine::runs::outcome::record_outcome;
 use goodfetch_engine::settings::{Resolved, RunSettings};
 use goodfetch_fetch_tier::{
     ConditionalRevisit, ContentTypes, FetchAdmission, FetchTiers, HandOver, HopChecks, HttpFrom,
-    HttpTier, LocalSource, ReservedSend, RunHandOver, SetTier, TierChoice, UntouchedDemand,
+    HttpTier, LocalSource, ReservedSend, RunHandOver, RunTier, TierChoice, UntouchedDemand,
     UntouchedReaders,
 };
 use goodfetch_frontier::Bounds;
@@ -1728,7 +1728,7 @@ struct Fetching<'a> {
     /// The Labels the crawl declares: their settings and their pools.
     labels: std::sync::Arc<labels::Declared>,
     /// The tier the Run's own `fetch.tier` forces.
-    run_tier: SetTier,
+    run_tier: RunTier,
     /// The Run's own `fetch.http_from`.
     http_from: HttpFrom,
     /// How forced non-browser tiers run their one-shot consent wall probe

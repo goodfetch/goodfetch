@@ -651,16 +651,7 @@ impl CodeFree {
         params: &CrawlRequestHandleParams,
         fetched_at: SystemTime,
     ) -> Result<(CrawlRequestHandled, FieldsRead), CallError> {
-        let Some(page_id) = &params.page_id else {
-            return Err(CallError::new(
-                &CLOSED,
-                format!(
-                    "Crawl request `{}` was given no page, so a code-free crawl has nothing to read.",
-                    params.crawl_request.id
-                ),
-                &(),
-            ));
-        };
+        let page_id = &params.page_id;
         match &self.handles {
             Handles::Extraction(handling) => {
                 self.extracted(handling, params, page_id, fetched_at).await

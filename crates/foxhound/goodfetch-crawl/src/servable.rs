@@ -12,7 +12,7 @@
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::settings::Resolved;
-use goodfetch_fetch_tier::{FetchTiers, LabelSettings, SetTier};
+use goodfetch_fetch_tier::{FetchTiers, LabelSettings, RunTier, SetTier};
 use goodfetch_protocol::catalog::Setting;
 use goodfetch_protocol::foxhound::fetch::{FETCH_KEPT_RESPONSES_URLS, FETCH_TIER, FetchTier};
 use goodfetch_protocol::foxhound::frontier::CRAWL_KEEP_URL_FRAGMENT;
@@ -29,7 +29,7 @@ struct Served<'a> {
     label: Option<&'a str>,
     /// The layer that set what is refused.
     layer: SettingsLayer,
-    tier: SetTier,
+    tier: RunTier,
     keeps_fragment: bool,
     keeps_responses: bool,
 }
@@ -71,14 +71,15 @@ pub(crate) fn check(settings: &Resolved, labels: &LabelSettings) -> Result<(), C
         layer: SettingsLayer::Run,
         tier: match tier {
             SetTier::Unset => run_tier.clone(),
-            own => own,
+            SetTier::Auto => RunTier::Auto,
+            SetTier::Forced(tier) => RunTier::Forced(tier),
         },
         keeps_fragment: labels.keeps_fragment(label).unwrap_or(run_keeps_fragment),
         keeps_responses: labels.keeps_responses(label).unwrap_or(run_keeps_responses),
     });
     let scopes: Vec<Served<'_>> = std::iter::once(run).chain(by_label).collect();
     for scope in &scopes {
-        let SetTier::Forced(tier) = &scope.tier else {
+        let RunTier::Forced(tier) = &scope.tier else {
             continue;
         };
         if scope.keeps_responses && matches!(tier, FetchTier::Http | FetchTier::BrowserFetch) {

@@ -813,13 +813,11 @@ mod tests {
             "attempt": 1,
             "lease_epoch": 1,
             "session": { "id": "sess-1", "proxy_tier": "none", "revalidate": false },
-            "tier": "future_tier"
+            "tier": "future_tier",
+            "page_id": "page-1"
         }))
         .expect("unknown reported tier deserializes");
-        assert_eq!(
-            handle.tier.as_ref().map(FetchTier::as_str),
-            Some("future_tier")
-        );
+        assert_eq!(handle.tier.as_str(), "future_tier");
 
         let provenance: TierProvenance = serde_json::from_value(json!({
             "tier": "future_tier",
@@ -898,6 +896,39 @@ mod tests {
         let mut extra = wire;
         extra["unexpected"] = json!(1);
         assert!(serde_json::from_value::<FetchRequestResult>(extra).is_err());
+    }
+
+    /// `CrawlRequestHandleParams` requires both `tier` and `page_id` since
+    /// every crawl request is served on a tier with a page (issue 2511).
+    #[test]
+    fn crawl_request_handle_params_requires_tier_and_page_id() {
+        let base = || {
+            json!({
+                "run_id": "r-1",
+                "crawl_request": {
+                    "id": "req-1",
+                    "url": "https://example.test/",
+                    "label": "page",
+                    "depth": 0,
+                    "method": "GET",
+                    "headers": {}
+                },
+                "attempt": 1,
+                "lease_epoch": 1,
+                "session": { "id": "sess-1", "proxy_tier": "none", "revalidate": false },
+                "tier": "http",
+                "page_id": "page-1"
+            })
+        };
+        assert!(serde_json::from_value::<CrawlRequestHandleParams>(base()).is_ok());
+
+        let mut no_tier = base();
+        no_tier.as_object_mut().unwrap().remove("tier");
+        assert!(serde_json::from_value::<CrawlRequestHandleParams>(no_tier).is_err());
+
+        let mut no_page = base();
+        no_page.as_object_mut().unwrap().remove("page_id");
+        assert!(serde_json::from_value::<CrawlRequestHandleParams>(no_page).is_err());
     }
 
     mod fetch_messages_fuzz {

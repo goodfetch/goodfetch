@@ -2927,7 +2927,7 @@ class CrawlRequestHandleParams(BaseModel):
     """The work item."""
     lease_epoch: Annotated[int, Field(ge=0)]
     """The lease's epoch, which only goes up (ADR 0003)."""
-    page_id: PageId | None = None
+    page_id: PageId
     """
     The page served from the fetched document, which the handler reads
     as any page; every request names one.
@@ -2944,7 +2944,7 @@ class CrawlRequestHandleParams(BaseModel):
     """The crawl's Run."""
     session: ServingSession
     """The Session of the crawl's Session pool that serves the attempt."""
-    tier: FetchTier | None = None
+    tier: FetchTier
     """
     The tier that serves the request's page (`fetch.tier`): the engine
     fetches every request's document, so every request names one.

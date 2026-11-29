@@ -60,7 +60,7 @@ use goodfetch_engine::governor::RunShare;
 use goodfetch_engine::ledger::{ChargeError, RunCharging, UnjournaledCharges};
 use goodfetch_engine::local_addresses::{SessionAddresses, Unavailable};
 use goodfetch_engine::run_state::{BatchRows, BatchWriter, RunStateError};
-use goodfetch_fetch_tier::{Choosing, HeldPlace, HttpFrom, PooledSession, SetTier, TierChoice};
+use goodfetch_fetch_tier::{Choosing, HeldPlace, HttpFrom, PooledSession, RunTier, TierChoice};
 use goodfetch_protocol::foxhound::fetch::FetchTier;
 use goodfetch_protocol::foxhound::session_pool::ServingSession;
 use goodfetch_protocol::governor::WorkKind;
@@ -166,7 +166,7 @@ pub(crate) struct Drawn {
 pub(crate) struct Drawing<'a> {
     pub(crate) labels: &'a labels::Declared,
     pub(crate) settings: PoolSettings,
-    pub(crate) run_tier: SetTier,
+    pub(crate) run_tier: RunTier,
     /// The Run's `fetch.http_from`, which a Label's own setting overrides.
     pub(crate) http_from: HttpFrom,
     /// How forced non-browser tiers run their one-shot consent wall probe

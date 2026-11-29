@@ -112,7 +112,7 @@ impl Enqueue {
                 headers: std::collections::BTreeMap::new(),
                 body: None,
                 key: None,
-                page_id: attempt.params.page_id.clone(),
+                page_id: Some(attempt.params.page_id.clone()),
             })
         });
         Self {

@@ -2939,6 +2939,7 @@ dependencies = [
  "loom",
  "proptest",
  "rstest",
+ "rustls",
  "schemars",
  "secrecy",
  "serde",
@@ -2947,6 +2948,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
  "tracing",
@@ -2954,6 +2956,7 @@ dependencies = [
  "tracing-log",
  "tracing-subscriber",
  "trybuild",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -4159,6 +4162,7 @@ dependencies = [
  "proptest-state-machine",
  "rcgen",
  "regex",
+ "rmcp",
  "rstest",
  "rusqlite",
  "rustls",
@@ -4173,6 +4177,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "toml 1.1.8+spec-1.1.0",
  "tracing",
  "tracing-subscriber",

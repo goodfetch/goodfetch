@@ -28,6 +28,7 @@ use url::{Origin, Url};
 
 use crate::call_error::CallError;
 use crate::plugin_gate::PluginFetch;
+use crate::sync::StateOwner;
 use crate::tasks::{TaskOwner, TaskStarter};
 
 /// Maximum bytes read for an HTTP proxy request header block.
@@ -145,8 +146,64 @@ struct Shared {
     accountant: Option<Arc<dyn StreamAccountant>>,
     observer: Option<Arc<dyn RefusalObserver>>,
     open_streams: Arc<AtomicUsize>,
+    open_targets: OpenTargets,
     connections: Arc<Semaphore>,
     stopping: CancellationToken,
+}
+
+/// Shared set of `fetch_target` origins belonging to open calls on a
+/// `proxy_tcp` Plugin instance (ADR 0033).
+///
+/// At `proxy_tcp`, the engine cannot tell which open call a proxied stream
+/// belongs to, so the proxy authorizes a destination when it matches any
+/// currently open call's `fetch_target` origin (and restarts the instance if a
+/// call is abandoned while a proxied stream is open).
+#[derive(Clone, Debug)]
+pub struct OpenTargets(Arc<crate::sync::Mutex<Vec<(Origin, usize)>>>);
+
+impl OpenTargets {
+    /// Creates an empty open-targets tracker owned by `state_owner`.
+    #[must_use]
+    pub fn new(state_owner: StateOwner) -> Self {
+        Self(Arc::new(crate::sync::Mutex::owned(Vec::new(), state_owner)))
+    }
+
+    /// Records an open call targeting `origin`.
+    pub fn enter(&self, origin: Origin) {
+        let mut targets = self.0.lock();
+        if let Some((_, count)) = targets.iter_mut().find(|(existing, _)| *existing == origin) {
+            *count += 1;
+        } else {
+            targets.push((origin, 1));
+        }
+    }
+
+    /// Removes one open call targeting `origin`.
+    pub fn leave(&self, origin: &Origin) {
+        let mut targets = self.0.lock();
+        if let Some(pos) = targets.iter().position(|(existing, _)| existing == origin) {
+            if targets[pos].1 > 1 {
+                targets[pos].1 -= 1;
+            } else {
+                targets.swap_remove(pos);
+            }
+        }
+    }
+
+    /// Clears all open call targets (on generation crash or instance end).
+    pub fn clear(&self) {
+        self.0.lock().clear();
+    }
+
+    /// Returns an open call's `fetch_target` origin matching `(host, port)`,
+    /// if any.
+    pub(crate) fn matching(&self, host: &str, port: u16) -> Option<Origin> {
+        self.0
+            .lock()
+            .iter()
+            .find(|(origin, _)| crate::plugin_gate::origin_matches(origin, host, port))
+            .map(|(origin, _)| origin.clone())
+    }
 }
 
 /// Shared handle to a [`PluginProxy`]'s active open proxied stream count,
@@ -195,11 +252,13 @@ impl PluginProxy {
         fetch: Arc<PluginFetch>,
         accountant: Option<Arc<dyn StreamAccountant>>,
         observer: Option<Arc<dyn RefusalObserver>>,
+        open_targets: Option<OpenTargets>,
     ) -> io::Result<Self> {
         let credentials = ProxyCredentials::generate().map_err(io::Error::other)?;
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let local_addr = listener.local_addr()?;
         let stopping = owner.token().child_token();
+        let open_targets = open_targets.unwrap_or_else(|| OpenTargets::new(owner.state_owner()));
         let shared = Arc::new(Shared {
             plugin: plugin.into(),
             fetch,
@@ -207,6 +266,7 @@ impl PluginProxy {
             accountant,
             observer,
             open_streams: Arc::new(AtomicUsize::new(0)),
+            open_targets,
             connections: Arc::new(Semaphore::new(MAX_PROXY_CONNECTIONS)),
             stopping: stopping.clone(),
         });
@@ -227,7 +287,7 @@ impl PluginProxy {
                 };
                 let conn_shared = Arc::clone(&task_shared);
                 task_owner.spawn(async move {
-                    serve_stream(conn_shared, stream, None, permit).await;
+                    serve_stream(conn_shared, stream, permit).await;
                 });
             }
         });
@@ -251,6 +311,7 @@ impl PluginProxy {
         plugin: impl Into<String>,
         fetch: Arc<PluginFetch>,
         accountant: Option<Arc<dyn StreamAccountant>>,
+        open_targets: Option<OpenTargets>,
     ) -> io::Result<(Self, std::os::unix::io::OwnedFd)> {
         use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd};
         use std::os::unix::net::UnixStream as StdUnixStream;
@@ -260,6 +321,7 @@ impl PluginProxy {
         engine_ctrl.set_nonblocking(true)?;
         let engine_ctrl = tokio::net::UnixStream::from_std(engine_ctrl)?;
         let stopping = owner.token().child_token();
+        let open_targets = open_targets.unwrap_or_else(|| OpenTargets::new(owner.state_owner()));
         let shared = Arc::new(Shared {
             plugin: plugin.into(),
             fetch,
@@ -267,6 +329,7 @@ impl PluginProxy {
             accountant,
             observer: None,
             open_streams: Arc::new(AtomicUsize::new(0)),
+            open_targets,
             connections: Arc::new(Semaphore::new(MAX_PROXY_CONNECTIONS)),
             stopping: stopping.clone(),
         });
@@ -325,7 +388,7 @@ impl PluginProxy {
                 };
                 let conn_shared = Arc::clone(&task_shared);
                 task_owner.spawn(async move {
-                    serve_stream(conn_shared, stream, None, permit).await;
+                    serve_stream(conn_shared, stream, permit).await;
                 });
             }
         });
@@ -366,6 +429,12 @@ impl PluginProxy {
     #[must_use]
     pub fn open_streams_counter(&self) -> OpenStreams {
         OpenStreams(Arc::clone(&self.shared.open_streams))
+    }
+
+    /// Cloneable handle to this proxy's open fetch-call targets.
+    #[must_use]
+    pub fn open_targets(&self) -> OpenTargets {
+        self.shared.open_targets.clone()
     }
 
     /// Stops accepting new connections and closes active proxied streams.
@@ -411,12 +480,8 @@ async fn with_handshake_timeout<T>(
 
 /// Auto-detects SOCKS5 (`0x05`) vs HTTP proxy protocol on the first byte and
 /// serves one client stream.
-async fn serve_stream<S>(
-    shared: Arc<Shared>,
-    mut stream: S,
-    fetch_target: Option<Origin>,
-    _permit: OwnedSemaphorePermit,
-) where
+async fn serve_stream<S>(shared: Arc<Shared>, mut stream: S, _permit: OwnedSemaphorePermit)
+where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
     let mut first = [0_u8; 1];
@@ -424,9 +489,9 @@ async fn serve_stream<S>(
         return;
     };
     if first[0] == 0x05 {
-        serve_socks5(&shared, stream, fetch_target.as_ref()).await;
+        serve_socks5(&shared, stream).await;
     } else {
-        serve_http(&shared, first[0], stream, fetch_target.as_ref()).await;
+        serve_http(&shared, first[0], stream).await;
     }
 }
 
@@ -529,7 +594,7 @@ async fn read_socks5_target<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 /// Serves one SOCKS5 connection (RFC 1928 + RFC 1929 username/password auth).
-async fn serve_socks5<S>(shared: &Shared, mut stream: S, fetch_target: Option<&Origin>)
+async fn serve_socks5<S>(shared: &Shared, mut stream: S)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
@@ -543,7 +608,12 @@ where
     .flatten() else {
         return;
     };
-    let upstream = match shared.fetch.connect(&host, port, fetch_target).await {
+    let fetch_target = shared.open_targets.matching(&host, port);
+    let upstream = match shared
+        .fetch
+        .connect(&host, port, fetch_target.as_ref())
+        .await
+    {
         Ok(upstream) => upstream,
         Err(error) => {
             if let Some(observer) = &shared.observer {
@@ -599,12 +669,8 @@ async fn read_http_head<S: AsyncRead + AsyncWrite + Unpin>(
 
 /// Serves one HTTP proxy connection (`CONNECT host:port` or plain absolute-URL
 /// HTTP request) requiring `Proxy-Authorization: Basic`.
-async fn serve_http<S>(
-    shared: &Shared,
-    first_byte: u8,
-    mut stream: S,
-    fetch_target: Option<&Origin>,
-) where
+async fn serve_http<S>(shared: &Shared, first_byte: u8, mut stream: S)
+where
     S: AsyncRead + AsyncWrite + Unpin + Send,
 {
     let Some((buf, head_end)) =
@@ -662,8 +728,7 @@ async fn serve_http<S>(
             let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
             return;
         };
-        let Some(upstream) = connect_http(shared, &mut stream, &host, port, fetch_target).await
-        else {
+        let Some(upstream) = connect_http(shared, &mut stream, &host, port).await else {
             return;
         };
         if stream
@@ -680,7 +745,6 @@ async fn serve_http<S>(
     serve_plain_http(
         shared,
         stream,
-        fetch_target,
         (method, target, version),
         &forwarded_headers,
         leftover,
@@ -692,7 +756,6 @@ async fn serve_http<S>(
 async fn serve_plain_http<S>(
     shared: &Shared,
     mut stream: S,
-    fetch_target: Option<&Origin>,
     (method, target, version): (&str, &str, &str),
     forwarded_headers: &[&str],
     leftover: &[u8],
@@ -715,7 +778,7 @@ async fn serve_plain_http<S>(
         let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
         return;
     };
-    let Some(upstream) = connect_http(shared, &mut stream, &host, port, fetch_target).await else {
+    let Some(upstream) = connect_http(shared, &mut stream, &host, port).await else {
         return;
     };
     let mut origin_form = url.path().to_owned();
@@ -740,9 +803,13 @@ async fn connect_http<S: AsyncWrite + Unpin>(
     stream: &mut S,
     host: &str,
     port: u16,
-    fetch_target: Option<&Origin>,
 ) -> Option<TcpStream> {
-    match shared.fetch.connect(host, port, fetch_target).await {
+    let fetch_target = shared.open_targets.matching(host, port);
+    match shared
+        .fetch
+        .connect(host, port, fetch_target.as_ref())
+        .await
+    {
         Ok(upstream) => Some(upstream),
         Err(error) => {
             if let Some(observer) = &shared.observer {

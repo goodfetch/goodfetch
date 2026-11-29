@@ -256,7 +256,19 @@ fn rendered(
     for line in &rendering.lines {
         let text = &line.text;
         if text.trim_start().starts_with("```") {
+            let opening = !fenced;
             fenced = !fenced;
+            if opening
+                && let Some(named) = line.names
+                && !text.trim_start().trim_start_matches('`').trim().is_empty()
+            {
+                lines.push(format!(
+                    "{} goodfetch-names={}",
+                    text.trim_end(),
+                    named.key()
+                ));
+                continue;
+            }
         }
         if fenced {
             lines.push(text.clone());

@@ -448,6 +448,7 @@ fn every_plugin_traffic_case_of_the_ssrf_table_is_refused_by_proxy_tcp_before_it
                 Arc::new(plugin_fetch(&settings)),
                 None,
                 Some(Arc::clone(&observed) as Arc<dyn RefusalObserver>),
+                None,
             )
             .await
             .unwrap();
@@ -655,6 +656,7 @@ fn proxy_tcp_allows_configured_endpoint_over_http_and_socks5_refuses_others_and_
             Arc::new(plugin_fetch(&settings)),
             Some(Arc::new(CaptureStreams(Arc::clone(&recorded)))),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -662,6 +664,7 @@ fn proxy_tcp_allows_configured_endpoint_over_http_and_socks5_refuses_others_and_
             &owner,
             PLUGIN,
             Arc::new(plugin_fetch(&settings)),
+            None,
             None,
             None,
         )
@@ -1191,4 +1194,99 @@ fn hook_and_extractor_plugins_are_refused_net_connect() {
             owner.stop().await;
         });
     }
+}
+
+/// A `proxy_tcp` proxy for a Fetch backend with `target_connections` allowed
+/// authorizes destinations matching an open fetch call's `fetch_target` origin
+/// (over both HTTP CONNECT and SOCKS5), refuses unrelated destinations, and
+/// refuses the target again once the call ends (ADR 0033, issue 1108).
+#[test]
+fn proxy_tcp_authorizes_open_fetch_target_and_refuses_other_destinations_or_closed_calls() {
+    goodfetch_test_support::runtime().block_on(async {
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let other_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other_addr = other_listener.local_addr().unwrap();
+
+        owner.spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut sock, _)) = target_listener.accept().await {
+                    let mut buf = [0_u8; 64];
+                    if let Ok(n) = sock.read(&mut buf).await {
+                        let _ = sock.write_all(&buf[..n]).await;
+                    }
+                }
+            }
+        });
+
+        let settings = run_settings(json!({}));
+        let fetch = plugin_fetch(&settings).with_target_connections(true);
+        let proxy = PluginProxy::start_loopback(&owner, PLUGIN, Arc::new(fetch), None, None, None)
+            .await
+            .unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+        let auth = data_encoding::BASE64.encode(
+            format!(
+                "{}:{}",
+                proxy.credentials().username,
+                proxy.credentials().password
+            )
+            .as_bytes(),
+        );
+        let targets = proxy.open_targets();
+        let target_origin = url::Url::parse(&format!("http://{target_addr}/"))
+            .unwrap()
+            .origin();
+
+        // Before any call enters, the target is refused (no open call target).
+        {
+            let mut client = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+            let req = format!(
+                "CONNECT {target_addr} HTTP/1.1\r\nHost: {target_addr}\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+            );
+            client.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = [0_u8; 256];
+            let n = client.read(&mut buf).await.unwrap();
+            assert!(
+                String::from_utf8_lossy(&buf[..n]).contains("403"),
+                "expected 403 before call opens: {}",
+                String::from_utf8_lossy(&buf[..n])
+            );
+        }
+
+        // While a call targeting `target_origin` is open, HTTP CONNECT and
+        // SOCKS5 reach `target_addr`, while `other_addr` is still refused.
+        targets.enter(target_origin.clone());
+        assert_http_proxy_flows(proxy_addr, target_addr, other_addr, &auth).await;
+        assert_socks5_proxy_flows(
+            proxy_addr,
+            target_addr,
+            &proxy.credentials().username,
+            &proxy.credentials().password,
+        )
+        .await;
+
+        // Once the call leaves, `target_addr` is refused again.
+        targets.leave(&target_origin);
+        {
+            let mut client = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+            let req = format!(
+                "CONNECT {target_addr} HTTP/1.1\r\nHost: {target_addr}\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+            );
+            client.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = [0_u8; 256];
+            let n = client.read(&mut buf).await.unwrap();
+            assert!(
+                String::from_utf8_lossy(&buf[..n]).contains("403"),
+                "expected 403 after call ends: {}",
+                String::from_utf8_lossy(&buf[..n])
+            );
+        }
+
+        drop(other_listener);
+        proxy.stop();
+        owner.stop().await;
+    });
 }

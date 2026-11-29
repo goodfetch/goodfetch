@@ -34,11 +34,56 @@ fn a_loopback_ws_url_with_a_port_names_its_address(
     let Ok(Reach::Daemon(daemon)) = chosen else {
         panic!("{url} reaches no Daemon");
     };
+    let parsed: SocketAddr = address.parse().unwrap();
     assert_eq!(
         daemon.endpoint(),
         Endpoint::Exposed(ExposedDaemon {
-            address: address.parse::<SocketAddr>().unwrap(),
+            host: parsed.ip().to_string(),
+            port: parsed.port(),
             authority: authority.to_owned(),
+            tls: false,
+            ca_file: None,
+        })
+    );
+}
+
+#[rstest]
+#[case::bare_host("wss://Daemon.Example", "daemon.example", 443, "daemon.example")]
+#[case::explicit_443("wss://daemon.example:443/", "daemon.example", 443, "daemon.example")]
+#[case::custom_port(
+    "wss://daemon.example:8443",
+    "daemon.example",
+    8443,
+    "daemon.example:8443"
+)]
+#[case::ipv4("wss://127.0.0.1:8443", "127.0.0.1", 8443, "127.0.0.1:8443")]
+#[case::ipv6_default("wss://[::1]", "::1", 443, "[::1]")]
+#[case::ipv6_port("wss://[::1]:8443", "::1", 8443, "[::1]:8443")]
+fn a_wss_url_defaults_port_443_and_sets_tls(
+    #[case] url: &str,
+    #[case] host: &str,
+    #[case] port: u16,
+    #[case] authority: &str,
+) {
+    let chosen = reach(
+        EngineChoice::Remote(RemoteDaemon::new(url, "token")),
+        &BTreeMap::new(),
+        None,
+        Product::Collie,
+        &ProductVersion::parse("1.0.0").unwrap(),
+    );
+
+    let Ok(Reach::Daemon(daemon)) = chosen else {
+        panic!("{url} reaches no Daemon");
+    };
+    assert_eq!(
+        daemon.endpoint(),
+        Endpoint::Exposed(ExposedDaemon {
+            host: host.to_owned(),
+            port,
+            authority: authority.to_owned(),
+            tls: true,
+            ca_file: None,
         })
     );
 }

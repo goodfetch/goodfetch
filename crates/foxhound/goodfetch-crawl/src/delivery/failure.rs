@@ -17,6 +17,7 @@ use goodfetch_frontier::backoff_classes::{Class, Met, class};
 use goodfetch_protocol::connection::{DEADLINE_EXCEEDED, ENGINE_PANICKED};
 use goodfetch_protocol::foxhound::block::BlockCause;
 use goodfetch_protocol::foxhound::crawl::{HANDLER_FAILED, RESPONSE_UNAVAILABLE};
+use goodfetch_protocol::foxhound::fetch::FETCH_HANDLER_FAILED;
 use goodfetch_protocol::hook::HOOK_FAILED;
 use goodfetch_protocol::page::proxy::{PROXY_AUTH_FAILED, PROXY_UNAVAILABLE};
 use goodfetch_protocol::page::{BLOCKED, NAVIGATION_FAILED, PAGE_CHECK_FAILED};
@@ -166,10 +167,12 @@ impl AttemptFailure {
             error.details().cloned().unwrap_or_default(),
         );
         let transport = match failure.transport() {
-            // The browser's own error is an error object entering the
-            // crawl, classed as one: its transport's failure names no
-            // network error of its own.
-            None | Some(TransportFailure::Browser(_)) => return entered,
+            // The browser's and Fetch backend's own errors are error objects
+            // entering the crawl, classed as one: their transport failure names
+            // no network error of its own.
+            None | Some(TransportFailure::Browser(_) | TransportFailure::Backend(_)) => {
+                return entered;
+            }
             Some(transport) => transport,
         };
         let why = match class(transport.met()) {
@@ -257,7 +260,7 @@ fn read(code: &str, details: &Map<String, Value>) -> Why {
     if code == PROXY_AUTH_FAILED.name || code == PROXY_UNAVAILABLE.name {
         return Why::Proxy;
     }
-    if code == HANDLER_FAILED.name {
+    if code == HANDLER_FAILED.name || code == FETCH_HANDLER_FAILED.name {
         return Why::Handler;
     }
     // A call on a Page a panic of its owner's tasks closed (ADR 0148): the

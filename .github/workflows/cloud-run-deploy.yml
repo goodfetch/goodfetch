@@ -1,0 +1,87 @@
+# Release-candidate Google Cloud Run deploy and smoke run (spec #130, issue 209;
+# ADRs 0043, 0049, 0064, 0076 and 0094).
+#
+# Stays disabled in the repository's Actions settings on merge until a free
+# design or revenue funds the GCP project (ADR 0076).
+#
+# Authentication uses Workload Identity Federation with no stored key. The GCP
+# Workload Identity Pool provider attribute condition must admit only this
+# workflow:
+#   assertion.job_workflow_ref.startsWith(
+#     'goodfetch/goodfetch/.github/workflows/cloud-run-deploy.yml@'
+#   )
+name: cloud-run-deploy
+
+on:
+  push:
+    tags:
+      - "v*-rc.*"
+  workflow_dispatch:
+    inputs:
+      candidate_tag:
+        description: "Release-candidate tag to deploy (e.g. v0.1.0-rc.1)"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: cloud-run-deploy-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: deploy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out candidate commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build xtask
+        uses: ./.github/actions/xtask # zizmor: ignore[self-repository] actionlint lacks the $/ form
+      - name: Deny outbound traffic except named Cloud Run endpoints
+        run: ci/egress/egress.sh deny
+      - name: Refuse the Egress canary
+        run: ci/egress/egress.sh canary
+      - name: "Live check: deploy Collie, Foxhound and Proving ground to Cloud Run gen2"
+        env:
+          CANDIDATE_TAG: ${{ inputs.candidate_tag || github.ref_name }}
+          GCP_PROJECT_ID: ${{ vars.GCP_CLOUD_RUN_PROJECT_ID }}
+          GCP_REGION: ${{ vars.GCP_CLOUD_RUN_REGION }}
+          GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          GCP_SERVICE_ACCOUNT: ${{ vars.GCP_CLOUD_RUN_SERVICE_ACCOUNT }}
+          PROVING_GROUND_SEED: "1"
+          NOTES_OUT: target/cloud-run/candidate-notes.md
+        run: >-
+          ci/egress/under-deny.sh cargo run --quiet --locked --bin xtask --
+          results live-run --job cloud-run-deploy.yml#deploy
+          --junit target/junit/live.xml
+      - name: Check that the deny refused nothing else
+        if: always()
+        run: ci/egress/egress.sh check
+      - name: Record the job's context beside its JUnit files
+        if: always()
+        run: ci/junit-context.sh
+      - name: Scan outputs for secrets before upload
+        id: leaks
+        if: always()
+        run: ci/leaks.sh target/junit target/cloud-run
+      - name: Upload Live check JUnit files
+        if: always() && steps.leaks.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: junit-cloudrun-live-linux-x64-1
+          path: target/junit/
+          if-no-files-found: ignore
+      - name: Upload Cloud Run candidate notes (user-namespace check)
+        if: always() && steps.leaks.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: cloud-run-candidate-notes
+          path: target/cloud-run/candidate-notes.md
+          if-no-files-found: ignore

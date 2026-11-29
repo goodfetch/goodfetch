@@ -1015,6 +1015,43 @@ class ExtractionFollow(StrEnum):
     """The seeds alone."""
 
 
+class FetchBackendUnavailableDetails(BaseModel):
+    """What `fetch_backend_unavailable` details (ADR 0104; spec #597)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    backend: str
+    """The Fetch backend, as `fetch.backend` names it."""
+
+
+class FetchHandlerFailedDetails(BaseModel):
+    """What `fetch_handler_failed` details (ADRs 0104 and 0127)."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    backend: str
+    """The Fetch backend, as `fetch.backend` names it."""
+    exception_message: str | None = None
+    """The exception's message when an SDK handler raised."""
+    exception_stack: str | None = None
+    """
+    The frames of the program's code when an SDK handler raised; empty from
+    Rust.
+    """
+    exception_type: str | None = None
+    """
+    The exception's type name when an SDK handler raised; `BoxError` or
+    `panic` from Rust (ADR 0109).
+    """
+    handler: str | None = None
+    """
+    The SDK handler's name when an SDK handler failed; absent for a process
+    Plugin.
+    """
+
+
 class FieldFilter1(BaseModel):
     """The field equals this JSON value."""
 
@@ -1366,6 +1403,26 @@ class MatchedLink(BaseModel):
     Its `href` resolved against the document's base URL, its query
     percent-encoded in the document's encoding: the URL it is fetched
     at; none when it has no `href` or the `href` does not parse.
+    """
+
+
+class NetFetchBody(RootModel[str]):
+    root: Annotated[str, Field(json_schema_extra={"contentEncoding": "base64"})]
+    """The bytes of a `net.fetch` body, in Base64 (RFC 4648, with padding)."""
+
+
+class NetFetchHeader(BaseModel):
+    """One header of a `net.fetch` request or response."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    name: str
+    """Its name."""
+    value: str
+    """
+    Its value; in a response, a value that is no UTF-8 is read with each
+    invalid sequence replaced.
     """
 
 
@@ -3375,6 +3432,63 @@ class FailedRequests(BaseModel):
     )
     requests: list[CrawlRequestOutcome]
     """The latest outcome of each such request, in commit order."""
+
+
+class FetchRequestParams(BaseModel):
+    """
+    What `fetch.request` hands a Fetch backend Plugin or SDK handler: one HTTP
+    hop to send after the engine's page-class and domain-policy checks (ADRs
+    0033, 0104 and 0129). Fields a newer engine adds are ignored by the
+    receiver (ADRs 0077 and 0082).
+    """
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    body: NetFetchBody | None = None
+    """
+    The request's body, in Base64 (RFC 4648, with padding), when it has
+    one.
+    """
+    handler: str | None = None
+    """
+    The registered SDK handler's name when the engine routes
+    `fetch.request` to a Client's SDK handler; absent for a process Plugin.
+    """
+    headers: list[NetFetchHeader] | None = None
+    """The request's headers, in order."""
+    method: str
+    """The HTTP method, such as `GET` or `POST`."""
+    proxy: str | None = None
+    """
+    The Session's proxy server URL with no credentials (such as
+    `http://proxy.test:8080`), when the Session leaves through a proxy
+    without a password.
+    """
+    url: str
+    """
+    The absolute target URL, `http` or `https`, already checked under the
+    page class and the Run's domain policy.
+    """
+
+
+class FetchRequestResult(BaseModel):
+    """
+    What a Fetch backend Plugin or SDK handler answers to `fetch.request`: one
+    HTTP response, a 3xx returned as an answer so the engine checks and asks
+    for its redirect target as a new request (ADRs 0033 and 0129). Any unknown
+    field is refused and becomes `fetch_handler_failed`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    body: NetFetchBody
+    """The response's body, in Base64 (RFC 4648, with padding)."""
+    headers: list[NetFetchHeader]
+    """The response's headers, in order."""
+    status: Annotated[int, Field(ge=0, le=65535)]
+    """The HTTP status code, 100 to 599."""
 
 
 class FreshnessReport(BaseModel):

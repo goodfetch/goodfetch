@@ -59,3 +59,41 @@
   color: var(--ifm-navbar-link-hover-color);
   font-weight: var(--ifm-font-weight-semibold);
 }
+
+/* Rendered Twoslash hover details below type-checked TS/TSX code blocks (ADR 0068). */
+.twoslash-code-block {
+  margin-bottom: var(--ifm-spacing-vertical);
+}
+
+.twoslash-hovers {
+  margin-top: -0.75rem;
+  border: 1px solid var(--ifm-color-emphasis-300);
+  border-radius: var(--ifm-code-border-radius);
+  padding: 0.35rem 0.75rem;
+  font-size: 0.875rem;
+}
+
+.twoslash-hovers__summary {
+  cursor: pointer;
+  font-weight: var(--ifm-font-weight-semibold);
+}
+
+.twoslash-hovers__list {
+  margin: 0.5rem 0 0;
+}
+
+.twoslash-hovers__item {
+  margin-bottom: 0.35rem;
+}
+
+.twoslash-hovers__target {
+  font-weight: var(--ifm-font-weight-semibold);
+}
+
+.twoslash-hovers__type {
+  margin-left: 0.75rem;
+}
+
+.twoslash-hovers__docs {
+  margin: 0.15rem 0 0;
+}

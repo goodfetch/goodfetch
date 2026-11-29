@@ -125,9 +125,9 @@ function mapDocPath(
     return undefined;
   }
   const pageRel = rel.slice(slash + 1);
-  // Generated reference pages live under `<product>/reference/` and are not
-  // source pages in `docs/`.
-  if (pageRel.startsWith("reference/")) {
+  // Generated reference and API pages live under `<product>/reference/` and
+  // `<product>/api/` and are not source pages in `docs/`.
+  if (pageRel.startsWith("reference/") || pageRel.startsWith("api/")) {
     return undefined;
   }
   return {
@@ -154,7 +154,7 @@ const SKIP_DIRS = new Set([
   ".venv",
   "__pycache__",
   "dist",
-  "build",
+  "fixtures",
 ]);
 
 function packageProduct(pkgDir: string): "collie" | "foxhound" | undefined {
@@ -187,7 +187,7 @@ function walkPackageReadmes(
     }
   }
   for (const entry of entries) {
-    if (entry.isDirectory() && !SKIP_DIRS.has(entry.name)) {
+    if (entry.isDirectory() && !entry.name.startsWith(".") && !SKIP_DIRS.has(entry.name)) {
       walkPackageReadmes(repoRoot, join(dir, entry.name), found);
     }
   }
@@ -203,7 +203,7 @@ function scanFencedBlocks(
   const lines = text.split(/\r?\n/);
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index] ?? "";
-    const trimmed = line.replace(/^ {0,3}/, "");
+    const trimmed = line.trimStart();
     if (open !== undefined) {
       let count = 0;
       while (count < trimmed.length && trimmed[count] === open.char) {
@@ -267,6 +267,54 @@ function scanPackageReadmes(repoRoot: string): LanguageCheckEntry[] {
   return entries;
 }
 
+function walkDocsSection(
+  docsDir: string,
+  dir: string,
+  rendering: "collie" | "foxhound",
+  seen: ReadonlySet<string>,
+  found: LanguageCheckEntry[],
+): void {
+  const entries = readdirSync(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.name.startsWith(".")) {
+      continue;
+    }
+    const absPath = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const rel = relative(docsDir, absPath).split(sep).join("/");
+      const pageRel = rel.slice(rendering.length + 1);
+      if (pageRel === "reference" || pageRel === "api") {
+        continue;
+      }
+      walkDocsSection(docsDir, absPath, rendering, seen, found);
+      continue;
+    }
+    if (!entry.name.endsWith(".md") && !entry.name.endsWith(".mdx")) {
+      continue;
+    }
+    if (seen.has(absPath)) {
+      continue;
+    }
+    const mapped = mapDocPath(docsDir, absPath);
+    if (mapped === undefined) {
+      continue;
+    }
+    const text = readFileSync(absPath, "utf8");
+    found.push(...scanFencedBlocks(mapped.page, mapped.rendering, text));
+  }
+}
+
+function scanCachedDocs(docsDir: string, seen: ReadonlySet<string>): LanguageCheckEntry[] {
+  const found: LanguageCheckEntry[] = [];
+  for (const rendering of ["collie", "foxhound"] as const) {
+    const sectionDir = join(docsDir, rendering);
+    if (existsSync(sectionDir)) {
+      walkDocsSection(docsDir, sectionDir, rendering, seen, found);
+    }
+  }
+  return found;
+}
+
 /**
  * Creates a `language-check` remark plugin and collector. Each file's fenced
  * blocks are validated for a non-empty language; sample blocks are recorded and
@@ -277,9 +325,13 @@ export function createLanguageCheck(options: LanguageCheckOptions = {}): Languag
   const byFile = new Map<string, LanguageCheckEntry[]>();
 
   const entries = (): LanguageCheckEntry[] => {
+    const cachedDocsEntries =
+      options.docsDir !== undefined && existsSync(options.docsDir)
+        ? scanCachedDocs(options.docsDir, new Set(byFile.keys()))
+        : [];
     const readmeEntries =
       options.repoRoot === undefined ? [] : scanPackageReadmes(options.repoRoot);
-    return [...byFile.values(), readmeEntries].flat().toSorted(compareEntries);
+    return [...byFile.values(), cachedDocsEntries, readmeEntries].flat().toSorted(compareEntries);
   };
 
   const write = (): void => {

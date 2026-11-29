@@ -158,7 +158,7 @@ test.describe("a code block's copy button", () => {
 
 test(
   "language tabs on generated reference pages switch surfaces",
-  { annotation: { type: "covers", description: "story:1-41" } },
+  { annotation: { type: "covers", description: "story:1-42" } },
   async ({ page }) => {
     await open(page, "collie/reference/operations/run-start");
 
@@ -184,10 +184,29 @@ test(
     await expect(page.getByRole("tabpanel")).toContainText("pub fn ");
 
     await tablist.getByRole("tab", { name: "CLI" }).click();
+    await expect(tablist.getByRole("tab", { name: "CLI" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
     await expect(page.getByRole("tabpanel")).toContainText("goodfetch-collie run start");
 
     await tablist.getByRole("tab", { name: "MCP" }).click();
+    await expect(tablist.getByRole("tab", { name: "MCP" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
     await expect(page.getByRole("tabpanel")).toContainText("tool: run_start");
+  },
+);
+
+test(
+  "generated reference pages show Added in and Deprecated in badges",
+  { annotation: { type: "covers", description: "story:1-41" } },
+  async ({ page }) => {
+    await open(page, "collie/reference/operations/sample-echo");
+
+    await expect(page.locator("article")).toContainText("Added in:");
+    await expect(page.locator("article")).toContainText("Deprecated in 0.1");
   },
 );
 
@@ -202,8 +221,9 @@ async function search(page: Page, path: string, query: string): Promise<Locator>
 
 test.describe("search", { annotation: { type: "covers", description: "story:1-119" } }, () => {
   test("from a section finds its pages, not the other section's", async ({ page }) => {
-    // Both sections mention "Checkpoint": results from Collie's section stay in Collie's section.
-    const box = await search(page, "collie/runs", "Checkpoint");
+    // Both sections mention "Checkpoint": starting from `collie/install`,
+    // pressing Enter must navigate away from `collie/install` to another Collie page.
+    const box = await search(page, "collie/install", "Checkpoint");
     await expect(page.getByRole("option").first()).toBeVisible();
     await expect(page.getByRole("link", { name: /^See all results within/ })).toHaveAttribute(
       "href",
@@ -212,6 +232,7 @@ test.describe("search", { annotation: { type: "covers", description: "story:1-11
 
     await box.press("Enter");
 
+    await expect(page).not.toHaveURL(/\/docs\/collie\/install(\?|#|$)/);
     await expect(page).toHaveURL(/\/docs\/collie\//);
   });
 

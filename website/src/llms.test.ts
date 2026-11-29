@@ -191,4 +191,54 @@ describe("checkOutput", { tags: ["story:1-44"] }, () => {
       "/docs/next/llms.txt does not list /docs/next/foxhound/llms-full.txt",
     ]);
   });
+
+  test("strips MDX imports and Tabs JSX without duplicating the H1 heading", () => {
+    const mdxFiles = markdownFiles(
+      [
+        {
+          path: "/docs",
+          pages: [
+            {
+              permalink: "/docs/collie/reference/operations/run-start",
+              source: "@site/docs/collie/reference/operations/run-start.mdx",
+              title: "run.start",
+              description: "Starts a Run.",
+              text: [
+                "---",
+                'title: "run.start"',
+                "---",
+                "",
+                'import Tabs from "@theme/Tabs";',
+                'import TabItem from "@theme/TabItem";',
+                "",
+                "# `run.start`",
+                "",
+                "## Surfaces",
+                "",
+                '<Tabs groupId="surface">',
+                '<TabItem value="typescript" label="TypeScript">',
+                "",
+                "```text",
+                "async start(): Promise<RunStarted>",
+                "```",
+                "",
+                "</TabItem>",
+                "</Tabs>",
+                "",
+              ].join("\n"),
+            },
+          ],
+        },
+      ],
+      site,
+    );
+    const twin = mdxFiles.get("/docs/collie/reference/operations/run-start.md") ?? "";
+    expect(twin).not.toContain("import Tabs");
+    expect(twin).not.toContain("<Tabs");
+    expect(twin).not.toContain("<TabItem");
+    expect(twin).not.toContain("</TabItem>");
+    expect(twin).not.toContain("# run.start\n");
+    expect(twin.startsWith("# `run.start`\n")).toBe(true);
+    expect(twin).toContain("### TypeScript");
+  });
 });

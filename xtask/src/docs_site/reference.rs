@@ -1,33 +1,45 @@
-//! Generated per-Product reference pages (ADRs 0050, 0095 and 0097; issue 150).
+//! Generated per-Product reference and native API pages (ADRs 0050, 0095 and
+//! 0097; issue 150).
 //!
 //! Reads the authoritative `goodfetch_protocol::entries::MODULES` catalog and
 //! emits, for each Product (`collie` and `foxhound`):
-//! - `<product>/reference/index.md`: overview linking `TypeDoc`, Griffe, docs.rs,
-//!   and `clap-markdown` API references;
+//! - `<product>/reference/index.md`: overview linking the TypeScript, Python,
+//!   Rust (docs.rs), and CLI API references;
+//! - `<product>/api/{typescript,python,cli}/index.md`: generated native API
+//!   reference pages for TypeScript (`TypeDoc`), Python (Griffe), and CLI
+//!   (`clap-markdown`);
 //! - `<product>/reference/operations/<slug>.mdx`: one page per Operation carried
-//!   by that Product, with `<Tabs>` / `<TabItem>` for TypeScript, Python, Rust,
-//!   CLI, and MCP where `Reach` applies, real schema-derived signatures,
-//!   parameter tables, and "Added in" / "Deprecated in" badges;
+//!   by that Product, with `<Tabs>` / `<TabItem>` for eligible surfaces only,
+//!   real schema-derived signatures, parameter tables, and "Added in" /
+//!   "Deprecated in" badges;
 //! - `<product>/reference/settings/<slug>.md`: one page per Setting honoured by
 //!   that Product (Foxhound-only settings appear only in Foxhound's section),
-//!   with its type, authority, and default value;
+//!   with its type, authority, per-language spellings, and default value;
 //! - `<product>/reference/metrics/<slug>.md`: one page per Metric (ADR 0050)
-//!   with instrument, UCUM unit, and bounded labels.
+//!   with OpenTelemetry and Prometheus names, instrument, UCUM unit, and labels.
 
-use std::collections::{BTreeMap, BTreeSet};
+mod signatures;
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use goodfetch_protocol::catalog::{
-    Authority, Metric, Operation, OperationKind, Product as ProtocolProduct, Reach, SchemaOf,
-    Setting, Stability, ValueKind,
+    Authority, Instrument, Metric, Operation, Product as ProtocolProduct, Setting, Stability,
+    ValueKind,
 };
 use goodfetch_protocol::connection::Form;
 use goodfetch_protocol::entries::MODULES;
 use goodfetch_protocol::naming;
-use schemars::generate::SchemaSettings;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use crate::products::Product;
+
+use self::signatures::{
+    SchemaSummary, format_cli_signature, format_mcp_signature, format_py_signature,
+    format_rust_signature, format_ts_signature, inspect_schema, is_cli_eligible,
+    is_mcp_surface_eligible, is_sdk_eligible, slug_of,
+};
 
 /// Generated reference files and sidebar entries for one Product.
 pub(crate) struct ProductReference {
@@ -37,7 +49,8 @@ pub(crate) struct ProductReference {
     pub(crate) sidebar: Value,
 }
 
-/// Generates all reference pages and sidebar entries for `product`.
+/// Generates all reference pages, native API reference pages, and sidebar
+/// entries for `product`.
 pub(crate) fn generate(product: Product) -> ProductReference {
     let key = product.key();
     let mut operations: BTreeMap<String, (ProtocolProduct, &'static Operation)> = BTreeMap::new();
@@ -60,10 +73,22 @@ pub(crate) fn generate(product: Product) -> ProductReference {
         }
     }
 
-    let mut files = Vec::with_capacity(1 + operations.len() + settings.len() + metrics.len());
+    let mut files = Vec::with_capacity(4 + operations.len() + settings.len() + metrics.len());
     files.push((
         format!("{key}/reference/index.md"),
         render_index(product, operations.len(), settings.len(), metrics.len()),
+    ));
+    files.push((
+        format!("{key}/api/typescript/index.md"),
+        render_ts_api(product, &operations),
+    ));
+    files.push((
+        format!("{key}/api/python/index.md"),
+        render_py_api(product, &operations),
+    ));
+    files.push((
+        format!("{key}/api/cli/index.md"),
+        render_cli_api(product, &operations),
     ));
 
     let mut op_ids = Vec::with_capacity(operations.len());
@@ -97,6 +122,15 @@ pub(crate) fn generate(product: Product) -> ProductReference {
         "items": [
             {
                 "type": "category",
+                "label": "API References",
+                "items": [
+                    format!("{key}/api/typescript/index"),
+                    format!("{key}/api/python/index"),
+                    format!("{key}/api/cli/index"),
+                ],
+            },
+            {
+                "type": "category",
                 "label": "Operations",
                 "items": op_ids,
             },
@@ -123,29 +157,10 @@ fn carried_by(entry_product: ProtocolProduct, section_product: Product) -> bool 
     }
 }
 
-fn slug_of(name: &str) -> String {
-    name.chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() {
-                ch.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect()
-}
-
-fn product_title(product: Product) -> &'static str {
-    match product {
-        Product::Collie => "Goodfetch Collie",
-        Product::Foxhound => "Goodfetch Foxhound",
-    }
-}
-
 fn owner_title(owner: ProtocolProduct) -> &'static str {
     match owner {
-        ProtocolProduct::Collie => "Goodfetch Collie",
-        ProtocolProduct::Foxhound => "Goodfetch Foxhound",
+        ProtocolProduct::Collie => Product::Collie.names().product_full,
+        ProtocolProduct::Foxhound => Product::Foxhound.names().product_full,
     }
 }
 
@@ -157,17 +172,11 @@ fn stability_label(stability: Stability) -> &'static str {
 }
 
 fn render_index(product: Product, ops: usize, settings: usize, metrics: usize) -> String {
-    let title = product_title(product);
-    let key = product.key();
-    let crate_name = match product {
-        Product::Collie => "goodfetch-collie",
-        Product::Foxhound => "goodfetch-foxhound",
-    };
-    let npm_pkg = match product {
-        Product::Collie => "@goodfetch/collie",
-        Product::Foxhound => "@goodfetch/foxhound",
-    };
-    let py_pkg = crate_name;
+    let names = product.names();
+    let title = names.product_full;
+    let crate_name = names.executable;
+    let npm_pkg = names.npm;
+    let py_pkg = names.executable;
     format!(
         "---\ntitle: \"{title} Reference\"\n---\n\n\
          # {title} Reference\n\n\
@@ -176,303 +185,121 @@ fn render_index(product: Product, ops: usize, settings: usize, metrics: usize) -
          - **Settings:** {settings}\n\
          - **Metrics:** {metrics}\n\n\
          ## Language and CLI API References\n\n\
-         - **TypeScript (TypeDoc):** [`{npm_pkg}`](https://goodfetch.dev/docs/{key}/api/typescript/)\n\
-         - **Python (Griffe):** [`{py_pkg}`](https://goodfetch.dev/docs/{key}/api/python/)\n\
+         - **TypeScript (TypeDoc):** [`{npm_pkg}`](../api/typescript/index.md)\n\
+         - **Python (Griffe):** [`{py_pkg}`](../api/python/index.md)\n\
          - **Rust (docs.rs):** [`{crate_name}`](https://docs.rs/{crate_name})\n\
-         - **CLI (`clap-markdown`):** [`{crate_name}`](https://goodfetch.dev/docs/{key}/api/cli/)\n"
+         - **CLI (`clap-markdown`):** [`{crate_name}`](../api/cli/index.md)\n"
     )
 }
 
-/// Summary of an operation's parameter or result JSON Schema.
-struct SchemaSummary {
-    type_name: String,
-    is_empty: bool,
-    fields: Vec<SchemaField>,
-}
-
-struct SchemaField {
-    name: String,
-    required: bool,
-    ts_type: String,
-    py_type: String,
-    rust_type: String,
-    cli_hint: String,
-    description: String,
-}
-
-fn inspect_schema(schema_fn: SchemaOf, fallback_name: &str) -> SchemaSummary {
-    let mut generator = SchemaSettings::draft2020_12().into_generator();
-    let schema = schema_fn(&mut generator);
-    let root = serde_json::to_value(schema).unwrap_or_default();
-    let defs = generator.definitions();
-
-    let (resolved, type_name) = resolve_root(&root, defs, fallback_name);
-    let Some(obj) = resolved.as_object() else {
-        return SchemaSummary {
-            type_name,
-            is_empty: resolved.is_null() || *resolved == Value::Bool(true),
-            fields: Vec::new(),
-        };
-    };
-
-    let required_set: BTreeSet<&str> = obj
-        .get("required")
-        .and_then(Value::as_array)
-        .map(|items| items.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-
-    let mut fields = Vec::new();
-    if let Some(props) = obj.get("properties").and_then(Value::as_object) {
-        let sorted: BTreeMap<&String, &Value> = props.iter().collect();
-        for (name, prop) in sorted {
-            let required = required_set.contains(name.as_str());
-            let description = prop
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .lines()
-                .map(str::trim)
-                .collect::<Vec<_>>()
-                .join(" ");
-            fields.push(SchemaField {
-                name: name.clone(),
-                required,
-                ts_type: schema_type(prop, defs, TypeLang::TypeScript),
-                py_type: schema_type(prop, defs, TypeLang::Python),
-                rust_type: schema_type(prop, defs, TypeLang::Rust),
-                cli_hint: schema_type(prop, defs, TypeLang::Cli),
-                description,
-            });
-        }
-    }
-
-    let is_null_type = obj.get("type").and_then(Value::as_str) == Some("null");
-    let is_empty = is_null_type
-        || (fields.is_empty()
-            && obj.get("oneOf").is_none()
-            && obj.get("anyOf").is_none()
-            && obj.get("allOf").is_none()
-            && obj.get("type").and_then(Value::as_str) == Some("object"));
-
-    SchemaSummary {
-        type_name,
-        is_empty,
-        fields,
-    }
-}
-
-fn resolve_root<'a>(
-    root: &'a Value,
-    defs: &'a Map<String, Value>,
-    fallback_name: &str,
-) -> (&'a Value, String) {
-    if let Some(reference) = root.get("$ref").and_then(Value::as_str)
-        && let Some(def_name) = reference.strip_prefix("#/$defs/")
-        && let Some(target) = defs.get(def_name)
-    {
-        return (target, def_name.to_owned());
-    }
-    let name = root
-        .get("title")
-        .and_then(Value::as_str)
-        .map_or_else(|| fallback_name.to_owned(), str::to_owned);
-    (root, name)
-}
-
-#[derive(Clone, Copy)]
-enum TypeLang {
-    TypeScript,
-    Python,
-    Rust,
-    Cli,
-}
-
-fn schema_type(schema: &Value, defs: &Map<String, Value>, lang: TypeLang) -> String {
-    let Some(obj) = schema.as_object() else {
-        return any_type(lang).to_owned();
-    };
-    if let Some(reference) = obj.get("$ref").and_then(Value::as_str)
-        && let Some(def_name) = reference.strip_prefix("#/$defs/")
-    {
-        return match lang {
-            TypeLang::Cli => format!("<{}>", slug_of(def_name)),
-            TypeLang::TypeScript | TypeLang::Python | TypeLang::Rust => def_name.to_owned(),
-        };
-    }
-    if let Some(enum_vals) = obj.get("enum").and_then(Value::as_array) {
-        let strings: Vec<&str> = enum_vals.iter().filter_map(Value::as_str).collect();
-        if !strings.is_empty() && strings.len() == enum_vals.len() {
-            return match lang {
-                TypeLang::TypeScript => strings
-                    .iter()
-                    .map(|val| format!("\"{val}\""))
-                    .collect::<Vec<_>>()
-                    .join(" | "),
-                TypeLang::Python => format!(
-                    "Literal[{}]",
-                    strings
-                        .iter()
-                        .map(|val| format!("\"{val}\""))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                TypeLang::Rust => "String".to_owned(),
-                TypeLang::Cli => format!("<{}>", strings.join("|")),
-            };
-        }
-    }
-    for combiner in ["anyOf", "oneOf"] {
-        if let Some(variants) = obj.get(combiner).and_then(Value::as_array)
-            && let Some(resolved) = combiner_type(variants, defs, lang)
-        {
-            return resolved;
-        }
-    }
-    if let Some(ty) = obj.get("type") {
-        if let Some(ty_str) = ty.as_str() {
-            return primitive_type(ty_str, obj, defs, lang);
-        }
-        if let Some(ty_arr) = ty.as_array() {
-            let mut non_null = Vec::new();
-            let mut nullable = false;
-            for item in ty_arr {
-                match item.as_str() {
-                    Some("null") => nullable = true,
-                    Some(other) => non_null.push(primitive_type(other, obj, defs, lang)),
-                    None => {}
-                }
-            }
-            if non_null.len() == 1 {
-                let inner = non_null.remove(0);
-                return if nullable {
-                    nullable_type(&inner, lang)
-                } else {
-                    inner
-                };
-            }
-        }
-    }
-    any_type(lang).to_owned()
-}
-
-fn combiner_type(variants: &[Value], defs: &Map<String, Value>, lang: TypeLang) -> Option<String> {
-    let mut non_null = Vec::new();
-    let mut nullable = false;
-    for variant in variants {
-        if variant.get("type").and_then(Value::as_str) == Some("null") {
-            nullable = true;
-        } else {
-            non_null.push(schema_type(variant, defs, lang));
-        }
-    }
-    if non_null.len() == 1 {
-        let inner = non_null.remove(0);
-        return Some(if nullable {
-            nullable_type(&inner, lang)
-        } else {
-            inner
-        });
-    }
-    if non_null.is_empty() {
-        return None;
-    }
-    Some(match lang {
-        TypeLang::TypeScript => {
-            if nullable {
-                non_null.push("null".to_owned());
-            }
-            non_null.join(" | ")
-        }
-        TypeLang::Python => {
-            if nullable {
-                non_null.push("None".to_owned());
-            }
-            non_null.join(" | ")
-        }
-        TypeLang::Rust => {
-            if nullable {
-                "Option<Value>".to_owned()
-            } else {
-                "Value".to_owned()
-            }
-        }
-        TypeLang::Cli => "<json>".to_owned(),
-    })
-}
-
-fn primitive_type(
-    ty: &str,
-    obj: &Map<String, Value>,
-    defs: &Map<String, Value>,
-    lang: TypeLang,
+fn render_ts_api(
+    product: Product,
+    operations: &BTreeMap<String, (ProtocolProduct, &'static Operation)>,
 ) -> String {
-    match ty {
-        "string" => match lang {
-            TypeLang::TypeScript => "string".to_owned(),
-            TypeLang::Python => "str".to_owned(),
-            TypeLang::Rust => "String".to_owned(),
-            TypeLang::Cli => "<string>".to_owned(),
-        },
-        "boolean" => match lang {
-            TypeLang::TypeScript => "boolean".to_owned(),
-            TypeLang::Python | TypeLang::Rust => "bool".to_owned(),
-            TypeLang::Cli => "<bool>".to_owned(),
-        },
-        "integer" => match lang {
-            TypeLang::TypeScript => "number".to_owned(),
-            TypeLang::Python => "int".to_owned(),
-            TypeLang::Rust => "u64".to_owned(),
-            TypeLang::Cli => "<int>".to_owned(),
-        },
-        "number" => match lang {
-            TypeLang::TypeScript => "number".to_owned(),
-            TypeLang::Python => "float".to_owned(),
-            TypeLang::Rust => "f64".to_owned(),
-            TypeLang::Cli => "<number>".to_owned(),
-        },
-        "array" => {
-            let item = obj
-                .get("items")
-                .map_or_else(|| any_type(lang).to_owned(), |i| schema_type(i, defs, lang));
-            match lang {
-                TypeLang::TypeScript => format!("Array<{item}>"),
-                TypeLang::Python => format!("list[{item}]"),
-                TypeLang::Rust => format!("Vec<{item}>"),
-                TypeLang::Cli => format!("<{}>", item.trim_matches(['<', '>'])),
-            }
+    let names = product.names();
+    let mut out = String::new();
+    let _ = writeln!(out, "---");
+    let _ = writeln!(out, "title: \"{} TypeScript API\"", names.product_full);
+    let _ = writeln!(out, "---\n");
+    let _ = writeln!(out, "# `{}` TypeScript API Reference\n", names.npm);
+    let _ = writeln!(
+        out,
+        "TypeDoc-aligned API reference for **`{}`** (`{}`).\n",
+        names.npm, names.product_full
+    );
+    for (_, op) in operations.values() {
+        if !is_sdk_eligible(op) {
+            continue;
         }
-        "object" => match lang {
-            TypeLang::TypeScript => "Record<string, unknown>".to_owned(),
-            TypeLang::Python => "dict[str, Any]".to_owned(),
-            TypeLang::Rust => "Map<String, Value>".to_owned(),
-            TypeLang::Cli => "<json>".to_owned(),
-        },
-        "null" => match lang {
-            TypeLang::TypeScript => "null".to_owned(),
-            TypeLang::Python => "None".to_owned(),
-            TypeLang::Rust => "()".to_owned(),
-            TypeLang::Cli => "<null>".to_owned(),
-        },
-        _ => any_type(lang).to_owned(),
+        let base_pascal = naming::pascal(&op.name.replace('.', "_"));
+        let params = inspect_schema(op.params, &format!("{base_pascal}Params"));
+        let result = inspect_schema(op.result, &format!("{base_pascal}Result"));
+        let slug = slug_of(op.name);
+        let _ = writeln!(
+            out,
+            "## [`{}`](../../reference/operations/{slug}.mdx)\n",
+            op.name
+        );
+        let _ = writeln!(
+            out,
+            "```text\n{}\n```\n",
+            format_ts_signature(op, &params, &result)
+        );
     }
+    out
 }
 
-fn nullable_type(inner: &str, lang: TypeLang) -> String {
-    match lang {
-        TypeLang::TypeScript => format!("{inner} | null"),
-        TypeLang::Python => format!("{inner} | None"),
-        TypeLang::Rust => format!("Option<{inner}>"),
-        TypeLang::Cli => inner.to_owned(),
+fn render_py_api(
+    product: Product,
+    operations: &BTreeMap<String, (ProtocolProduct, &'static Operation)>,
+) -> String {
+    let names = product.names();
+    let mut out = String::new();
+    let _ = writeln!(out, "---");
+    let _ = writeln!(out, "title: \"{} Python API\"", names.product_full);
+    let _ = writeln!(out, "---\n");
+    let _ = writeln!(out, "# `{}` Python API Reference\n", names.import);
+    let _ = writeln!(
+        out,
+        "Griffe-aligned API reference for **`{}`** (package `{}`).\n",
+        names.import, names.executable
+    );
+    for (_, op) in operations.values() {
+        if !is_sdk_eligible(op) {
+            continue;
+        }
+        let base_pascal = naming::pascal(&op.name.replace('.', "_"));
+        let params = inspect_schema(op.params, &format!("{base_pascal}Params"));
+        let result = inspect_schema(op.result, &format!("{base_pascal}Result"));
+        let slug = slug_of(op.name);
+        let _ = writeln!(
+            out,
+            "## [`{}`](../../reference/operations/{slug}.mdx)\n",
+            op.name
+        );
+        let _ = writeln!(
+            out,
+            "```text\n{}\n```\n",
+            format_py_signature(op, &params, &result)
+        );
     }
+    out
 }
 
-fn any_type(lang: TypeLang) -> &'static str {
-    match lang {
-        TypeLang::TypeScript => "unknown",
-        TypeLang::Python => "Any",
-        TypeLang::Rust => "Value",
-        TypeLang::Cli => "<value>",
+fn render_cli_api(
+    product: Product,
+    operations: &BTreeMap<String, (ProtocolProduct, &'static Operation)>,
+) -> String {
+    let names = product.names();
+    let mut out = String::new();
+    let _ = writeln!(out, "---");
+    let _ = writeln!(out, "title: \"{} CLI Reference\"", names.product_full);
+    let _ = writeln!(out, "---\n");
+    let _ = writeln!(out, "# `{}` CLI Reference\n", names.executable);
+    let _ = writeln!(
+        out,
+        "`clap-markdown` command reference for **`{}`** ({}).\n",
+        names.executable, names.product_full
+    );
+    for (_, op) in operations.values() {
+        if !is_cli_eligible(op) {
+            continue;
+        }
+        let base_pascal = naming::pascal(&op.name.replace('.', "_"));
+        let params = inspect_schema(op.params, &format!("{base_pascal}Params"));
+        let slug = slug_of(op.name);
+        let _ = writeln!(
+            out,
+            "## [`{}`](../../reference/operations/{slug}.mdx)\n",
+            op.name
+        );
+        let _ = writeln!(
+            out,
+            "```text\n{}\n```\n",
+            format_cli_signature(product, op, &params)
+        );
     }
+    out
 }
 
 /// Escapes MDX-significant delimiters outside inline code spans so catalog
@@ -505,180 +332,15 @@ fn table_cell(text: &str) -> String {
     mdx_escape(text).replace('|', "\\|")
 }
 
-fn format_ts_signature(op: &Operation, params: &SchemaSummary, result: &SchemaSummary) -> String {
-    let method = naming::operation(Form::Typescript, op.name);
-    let ret = if result.is_empty {
-        "void".to_owned()
+/// Formats an inline-code Markdown table cell without HTML entity escaping,
+/// escaping only table pipes (`|`).
+fn code_table_cell(text: &str) -> String {
+    let escaped = text.replace('|', "\\|");
+    if escaped.contains('`') {
+        format!("`` {escaped} ``")
     } else {
-        result.type_name.clone()
-    };
-    let ret_type = match op.kind {
-        OperationKind::Read => ret,
-        OperationKind::Sequence | OperationKind::Followed => format!("AsyncIterable<{ret}>"),
-        OperationKind::RoundTrip
-        | OperationKind::Query
-        | OperationKind::Opener
-        | OperationKind::Waiter
-        | OperationKind::Event => format!("Promise<{ret}>"),
-    };
-    let async_kw = if matches!(op.kind, OperationKind::Read) {
-        ""
-    } else {
-        "async "
-    };
-    if params.is_empty {
-        return format!("{async_kw}{method}(): {ret_type}");
+        format!("`{escaped}`")
     }
-    if params.fields.is_empty() {
-        return format!(
-            "{async_kw}{method}(params: {}): {ret_type}",
-            params.type_name
-        );
-    }
-    let all_optional = params.fields.iter().all(|field| !field.required);
-    let opt = if all_optional { "?" } else { "" };
-    let mut out = format!("{async_kw}{method}(params{opt}: {{\n");
-    for field in &params.fields {
-        let name = naming::parameter(Form::Typescript, &field.name);
-        let q = if field.required { "" } else { "?" };
-        let _ = writeln!(out, "  {name}{q}: {};", field.ts_type);
-    }
-    let _ = write!(out, "}}): {ret_type}");
-    out
-}
-
-fn format_py_signature(op: &Operation, params: &SchemaSummary, result: &SchemaSummary) -> String {
-    let method = naming::operation(Form::Python, op.name);
-    let ret = if result.is_empty {
-        "None".to_owned()
-    } else {
-        result.type_name.clone()
-    };
-    let ret_type = match op.kind {
-        OperationKind::Sequence | OperationKind::Followed => format!("AsyncIterator[{ret}]"),
-        OperationKind::Read
-        | OperationKind::RoundTrip
-        | OperationKind::Query
-        | OperationKind::Opener
-        | OperationKind::Waiter
-        | OperationKind::Event => ret,
-    };
-    let def_kw = if matches!(op.kind, OperationKind::Read) {
-        "def"
-    } else {
-        "async def"
-    };
-    if params.is_empty {
-        return format!("{def_kw} {method}(self) -> {ret_type}");
-    }
-    if params.fields.is_empty() {
-        return format!(
-            "{def_kw} {method}(self, params: {}) -> {ret_type}",
-            params.type_name
-        );
-    }
-    let mut out = format!("{def_kw} {method}(\n    self,\n    *,\n");
-    for field in &params.fields {
-        let name = naming::parameter(Form::Python, &field.name);
-        if field.required {
-            let _ = writeln!(out, "    {name}: {},", field.py_type);
-        } else {
-            let _ = writeln!(out, "    {name}: {} | None = None,", field.py_type);
-        }
-    }
-    let _ = write!(out, ") -> {ret_type}");
-    out
-}
-
-fn format_rust_signature(op: &Operation, params: &SchemaSummary, result: &SchemaSummary) -> String {
-    let method = naming::operation(Form::Rust, op.name);
-    let res_ty = if result.is_empty {
-        "()".to_owned()
-    } else {
-        result.type_name.clone()
-    };
-    let builder_ty = match op.kind {
-        OperationKind::Query => format!("Query<{res_ty}, {}>", params.type_name),
-        OperationKind::Read => res_ty,
-        OperationKind::RoundTrip
-        | OperationKind::Opener
-        | OperationKind::Sequence
-        | OperationKind::Followed
-        | OperationKind::Waiter
-        | OperationKind::Event => format!("Call<{res_ty}, {}>", params.type_name),
-    };
-    let positional: Vec<String> = params
-        .fields
-        .iter()
-        .filter(|field| field.required && field.rust_type != "bool")
-        .map(|field| {
-            let name = naming::parameter(Form::Rust, &field.name);
-            format!("{name}: {}", field.rust_type)
-        })
-        .collect();
-    let optional: Vec<String> = params
-        .fields
-        .iter()
-        .filter(|field| !field.required || field.rust_type == "bool")
-        .map(|field| {
-            let name = naming::parameter(Form::Rust, &field.name);
-            format!(".{name}({})", field.rust_type)
-        })
-        .collect();
-    let mut sig = if positional.is_empty() {
-        format!("pub fn {method}(&self) -> {builder_ty}")
-    } else {
-        format!(
-            "pub fn {method}(&self, {}) -> {builder_ty}",
-            positional.join(", ")
-        )
-    };
-    if !optional.is_empty() {
-        let _ = write!(sig, "\n// builder options: {}", optional.join(" "));
-    }
-    sig
-}
-
-fn format_cli_signature(section: Product, op: &Operation, params: &SchemaSummary) -> String {
-    let cli_bin = match section {
-        Product::Collie => "goodfetch-collie",
-        Product::Foxhound => "goodfetch-foxhound",
-    };
-    let cli_cmd: Vec<String> = op
-        .name
-        .split('.')
-        .map(|part| part.replace('_', "-"))
-        .collect();
-    let mut parts = vec![cli_bin.to_owned(), cli_cmd.join(" ")];
-    for field in &params.fields {
-        let flag = format!("--{}", field.name.replace('_', "-"));
-        let token = if field.required {
-            format!("{flag} {}", field.cli_hint)
-        } else {
-            format!("[{flag} {}]", field.cli_hint)
-        };
-        parts.push(token);
-    }
-    parts.join(" ")
-}
-
-fn format_mcp_signature(op: &Operation, params: &SchemaSummary, result: &SchemaSummary) -> String {
-    let mcp_tool = op.name.replace('.', "_");
-    let ret = if result.is_empty {
-        "null".to_owned()
-    } else {
-        result.type_name.clone()
-    };
-    if params.fields.is_empty() {
-        return format!("tool: {mcp_tool}\narguments: {{}}\nresult: {ret}");
-    }
-    let mut out = format!("tool: {mcp_tool}\narguments: {{\n");
-    for field in &params.fields {
-        let q = if field.required { "" } else { "?" };
-        let _ = writeln!(out, "  {}{q}: {};", field.name, field.ts_type);
-    }
-    let _ = write!(out, "}}\nresult: {ret}");
-    out
 }
 
 fn render_operation(section: Product, owner: ProtocolProduct, op: &Operation) -> String {
@@ -686,13 +348,16 @@ fn render_operation(section: Product, owner: ProtocolProduct, op: &Operation) ->
     let params = inspect_schema(op.params, &format!("{base_pascal}Params"));
     let result = inspect_schema(op.result, &format!("{base_pascal}Result"));
     let field_minors = op.param_field_minors();
+    let has_tabs = is_sdk_eligible(op) || is_cli_eligible(op) || is_mcp_surface_eligible(op);
 
     let mut out = String::new();
     let _ = writeln!(out, "---");
     let _ = writeln!(out, "title: \"{}\"", op.name);
     let _ = writeln!(out, "---\n");
-    let _ = writeln!(out, "import Tabs from \"@theme/Tabs\";");
-    let _ = writeln!(out, "import TabItem from \"@theme/TabItem\";\n");
+    if has_tabs {
+        let _ = writeln!(out, "import Tabs from \"@theme/Tabs\";");
+        let _ = writeln!(out, "import TabItem from \"@theme/TabItem\";\n");
+    }
     let _ = writeln!(out, "# `{}`\n", op.name);
     let _ = writeln!(
         out,
@@ -702,14 +367,16 @@ fn render_operation(section: Product, owner: ProtocolProduct, op: &Operation) ->
         op.arrived_in,
     );
     if let Some(dep) = op.deprecated {
-        let note = dep
-            .replacement
-            .map_or_else(String::new, |rep| format!("Replacement: `{rep}`.\n"));
-        let _ = writeln!(out, "\n:::warning[Deprecated in {}]\n{note}:::", dep.since);
+        let _ = writeln!(
+            out,
+            "\n:::warning[Deprecated in {}]\n{}\n:::",
+            dep.since,
+            mdx_escape(&dep.message()),
+        );
     }
     let _ = writeln!(out, "\n{}\n", mdx_escape(op.description));
 
-    write_surface_tabs(&mut out, section, op, &params, &result);
+    write_surface_tabs(&mut out, section, op, &params, &result, has_tabs);
     write_operation_tables(&mut out, op, &params, &result, &field_minors);
 
     out
@@ -721,10 +388,19 @@ fn write_surface_tabs(
     op: &Operation,
     params: &SchemaSummary,
     result: &SchemaSummary,
+    has_tabs: bool,
 ) {
     let _ = writeln!(out, "## Surfaces\n");
+    if !has_tabs {
+        let _ = writeln!(
+            out,
+            "Offered only in the Kennel and the interactive CLI prompt; no generated SDK method, CLI command, or MCP tool.\n"
+        );
+        return;
+    }
+
     let _ = writeln!(out, "<Tabs groupId=\"surface\">");
-    if op.reach != Reach::PersonOnly {
+    if is_sdk_eligible(op) {
         let _ = writeln!(out, "<TabItem value=\"typescript\" label=\"TypeScript\">\n");
         let _ = writeln!(
             out,
@@ -750,7 +426,7 @@ fn write_surface_tabs(
         let _ = writeln!(out, "</TabItem>");
     }
 
-    if op.reach == Reach::AllSurfaces || op.reach == Reach::PersonOnly {
+    if is_cli_eligible(op) {
         let _ = writeln!(out, "<TabItem value=\"cli\" label=\"CLI\">\n");
         let _ = writeln!(
             out,
@@ -760,7 +436,7 @@ fn write_surface_tabs(
         let _ = writeln!(out, "</TabItem>");
     }
 
-    if op.reach == Reach::AllSurfaces {
+    if is_mcp_surface_eligible(op) {
         let _ = writeln!(out, "<TabItem value=\"mcp\" label=\"MCP\">\n");
         let _ = writeln!(
             out,
@@ -790,9 +466,9 @@ fn write_operation_tables(
             let req = if field.required { "Yes" } else { "No" };
             let _ = writeln!(
                 out,
-                "| `{}` | `{}` | {} | `{}` | {} |",
+                "| `{}` | {} | {} | `{}` | {} |",
                 field.name,
-                table_cell(&field.ts_type),
+                code_table_cell(&field.ts_type),
                 req,
                 added,
                 table_cell(&field.description),
@@ -811,9 +487,9 @@ fn write_operation_tables(
                 let req = if field.required { "Yes" } else { "No" };
                 let _ = writeln!(
                     out,
-                    "| `{}` | `{}` | {} | {} |",
+                    "| `{}` | {} | {} | {} |",
                     field.name,
-                    table_cell(&field.ts_type),
+                    code_table_cell(&field.ts_type),
                     req,
                     table_cell(&field.description),
                 );
@@ -846,36 +522,46 @@ fn value_kind_label(kind: &ValueKind) -> String {
     }
 }
 
-fn authority_label(authority: &Authority) -> &'static str {
+fn authority_label(authority: &Authority) -> Cow<'static, str> {
     match authority {
-        Authority::Every => "Every layer",
-        Authority::Narrowed => "Every layer (Recipe and run may only narrow)",
-        Authority::Configuration => "Configuration layers (Operator policy, user, project)",
+        Authority::Every => Cow::Borrowed("Every layer"),
+        Authority::Narrowed => Cow::Borrowed("Every layer (Recipe and run may only narrow)"),
+        Authority::Configuration => {
+            Cow::Borrowed("Configuration layers (Operator policy, user, project)")
+        }
         Authority::ConfigurationExcept(_) => {
-            "Configuration layers (Recipe and run allowed for permitted values)"
+            Cow::Borrowed("Configuration layers (Recipe and run allowed for permitted values)")
         }
         Authority::ConfigurationProjectLimited(_) => {
-            "Configuration layers (project limited to permitted values)"
+            Cow::Borrowed("Configuration layers (project limited to permitted values)")
         }
-        Authority::OperatorPolicy => "Operator policy only",
-        Authority::OperatorPolicyAlone => "Operator policy only (not applicable elsewhere)",
-        Authority::Machine => "Machine layers only (Operator policy and user configuration)",
-        Authority::ProjectFileAlone => "Project configuration file only",
-        Authority::ConnectionAlone => "Connection `settings` only",
-        Authority::NotByRecipe => "Every layer except Recipes",
-        Authority::NotByRecipeOrModel => "Every layer except Recipes and model-acting Clients",
-        Authority::NotByModel => "Every layer except model-acting Clients",
-        Authority::NotByModelRecipeAllowedBy(_) => {
-            "Every layer except model-acting Clients (Recipes require Operator policy)"
+        Authority::OperatorPolicy => Cow::Borrowed("Operator policy only"),
+        Authority::OperatorPolicyAlone => {
+            Cow::Borrowed("Operator policy only (not applicable elsewhere)")
         }
+        Authority::Machine => {
+            Cow::Borrowed("Machine layers only (Operator policy and user configuration)")
+        }
+        Authority::ProjectFileAlone => Cow::Borrowed("Project configuration file only"),
+        Authority::ConnectionAlone => Cow::Borrowed("Connection `settings` only"),
+        Authority::NotByRecipe => Cow::Borrowed("Every layer except Recipes"),
+        Authority::NotByRecipeOrModel => {
+            Cow::Borrowed("Every layer except Recipes and model-acting Clients")
+        }
+        Authority::NotByModel => Cow::Borrowed("Every layer except model-acting Clients"),
+        Authority::NotByModelRecipeAllowedBy(key) => Cow::Owned(format!(
+            "Every layer except model-acting Clients (Recipes require Operator policy `{key}` = `true`)"
+        )),
         Authority::HostsNarrowedByRecipeOrModel(_) => {
-            "Every layer (Recipes and model-acting Clients may only narrow hosts)"
+            Cow::Borrowed("Every layer (Recipes and model-acting Clients may only narrow hosts)")
         }
         Authority::NotWeakenedByRecipeOrModel => {
-            "Every layer (Recipes and model-acting Clients may not weaken)"
+            Cow::Borrowed("Every layer (Recipes and model-acting Clients may not weaken)")
         }
-        Authority::NotWeakenedByModel(_) => "Every layer (model-acting Clients may not weaken)",
-        Authority::Fixed => "Fixed (built-in guarantee; no layer may change it)",
+        Authority::NotWeakenedByModel(_) => {
+            Cow::Borrowed("Every layer (model-acting Clients may not weaken)")
+        }
+        Authority::Fixed => Cow::Borrowed("Fixed (built-in guarantee; no layer may change it)"),
     }
 }
 
@@ -896,27 +582,65 @@ fn render_setting(owner: ProtocolProduct, setting: &Setting) -> String {
         setting.fixed_for_run,
     );
     if let Some(dep) = setting.deprecated {
-        let note = dep
-            .replacement
-            .map_or_else(String::new, |rep| format!("Replacement: `{rep}`.\n"));
-        let _ = writeln!(out, "\n:::warning[Deprecated in {}]\n{note}:::", dep.since);
+        let _ = writeln!(
+            out,
+            "\n:::warning[Deprecated in {}]\n{}\n:::",
+            dep.since,
+            dep.message(),
+        );
     }
     let _ = writeln!(out, "\n{}\n", setting.description);
-    let default_json = serde_json::to_string(&(setting.default)()).unwrap_or_default();
+    let _ = writeln!(out, "## Spellings\n");
+    let _ = writeln!(out, "| Surface | Key |");
+    let _ = writeln!(out, "| --- | --- |");
+    let _ = writeln!(out, "| Canonical / CLI / MCP | `{}` |", setting.name);
+    let _ = writeln!(
+        out,
+        "| TypeScript | `{}` |",
+        naming::setting(Form::Typescript, setting.name)
+    );
+    let _ = writeln!(
+        out,
+        "| Python | `{}` |",
+        naming::setting(Form::Python, setting.name)
+    );
+    let _ = writeln!(
+        out,
+        "| Rust | `{}` |\n",
+        naming::setting(Form::Rust, setting.name)
+    );
+    let default_json = serde_json::to_string(&(setting.default)())
+        .expect("invariant: catalog default serializes to JSON");
     let _ = writeln!(out, "## Default\n");
     let _ = writeln!(out, "```json\n{default_json}\n```\n");
     out
 }
 
+/// Prometheus metric name derived from an OpenTelemetry `Metric`, mirroring
+/// `opentelemetry-prometheus` (ADR 0050).
+fn prometheus_name(metric: &Metric) -> String {
+    let mut name = metric.name.replace('.', "_");
+    match metric.unit {
+        "By" if !name.ends_with("_bytes") => name.push_str("_bytes"),
+        "s" if !name.ends_with("_seconds") => name.push_str("_seconds"),
+        _ => {}
+    }
+    if matches!(metric.instrument, Instrument::Counter) && !name.ends_with("_total") {
+        name.push_str("_total");
+    }
+    name
+}
+
 fn render_metric(owner: ProtocolProduct, metric: &Metric) -> String {
+    let prom_name = prometheus_name(metric);
     let mut out = String::new();
     let _ = writeln!(out, "---");
-    let _ = writeln!(out, "title: \"goodfetch.{}\"", metric.name);
+    let _ = writeln!(out, "title: \"{}\"", metric.name);
     let _ = writeln!(out, "---\n");
-    let _ = writeln!(out, "# `goodfetch.{}`\n", metric.name);
+    let _ = writeln!(out, "# `{}`\n", metric.name);
     let _ = writeln!(
         out,
-        "**Product:** {} · **Stability:** {} · **Added in:** `{}` · **Instrument:** `{:?}` · **Unit:** `{}`",
+        "**Product:** {} · **Stability:** {} · **Added in:** `{}` · **Prometheus:** `{prom_name}` · **Instrument:** `{:?}` · **Unit:** `{}`",
         owner_title(owner),
         stability_label(metric.stability),
         metric.arrived_in,

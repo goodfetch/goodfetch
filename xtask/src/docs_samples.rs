@@ -80,9 +80,10 @@ pub(crate) enum Command {
 /// Where the samples are written, from the workspace's folder.
 const OUTPUT: &str = "target/docs-samples";
 
-/// Folders of `docs/` that publish nothing: the decisions and the agents'
-/// configuration.
-const UNPUBLISHED: [&str; 2] = ["docs/adr/", "docs/agents/"];
+/// Folders of `docs/` that publish no Product-section pages: the decisions,
+/// the agents' configuration, `TESTING.md`'s sections, and root pages (which
+/// are not rendered into Product sections and ignored by `language-check`).
+const UNPUBLISHED: [&str; 4] = ["docs/adr/", "docs/agents/", "docs/testing/", "docs/root/"];
 
 /// The folders that hold packages, whose READMEs are published with them.
 const PACKAGE_FOLDERS: [&str; 4] = ["sdks", "adapters", "integrations", "crates"];

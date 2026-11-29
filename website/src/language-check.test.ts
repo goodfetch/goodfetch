@@ -180,4 +180,35 @@ describe("languageCheck", () => {
       "sdks/python/collie/README.md:3: a fenced block names no language; use `text` for output and prose",
     );
   });
+
+  test("skips fixtures and hidden directories and counts 4-space indented README fences", () => {
+    const repoRoot = makeTempDir();
+    const fixturePkg = join(repoRoot, "crates/fixtures/goodfetch-collie");
+    mkdirSync(fixturePkg, { recursive: true });
+    writeFileSync(join(fixturePkg, "Cargo.toml"), '[package]\nname = "goodfetch-collie"\n');
+    writeFileSync(join(fixturePkg, "README.md"), "# Ignored\n\n```rust\nfn x() {}\n```\n");
+
+    const hiddenPkg = join(repoRoot, "sdks/python/.hidden/collie");
+    mkdirSync(hiddenPkg, { recursive: true });
+    writeFileSync(join(hiddenPkg, "pyproject.toml"), '[project]\nname = "goodfetch-collie"\n');
+    writeFileSync(join(hiddenPkg, "README.md"), "# Hidden\n\n```python\npass\n```\n");
+
+    const realPkg = join(repoRoot, "sdks/typescript/collie");
+    mkdirSync(realPkg, { recursive: true });
+    writeFileSync(join(realPkg, "package.json"), '{"name":"@goodfetch/collie"}');
+    writeFileSync(
+      join(realPkg, "README.md"),
+      "# Collie\n\n1. Install:\n\n    ```ts\n    export const x = 1;\n    ```\n",
+    );
+
+    const check = createLanguageCheck({ docsDir: "/site/docs", repoRoot });
+    expect(check.entries()).toEqual([
+      {
+        page: "sdks/typescript/collie/README.md",
+        rendering: "collie",
+        line: 5,
+        language: "ts",
+      },
+    ]);
+  });
 });

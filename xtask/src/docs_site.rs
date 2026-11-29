@@ -145,11 +145,14 @@ fn is_page(path: &str) -> bool {
 fn render(environment: &Environment) -> Result<ExitCode> {
     let root = &environment.root;
     let mut pages = Vec::new();
+    let mut assets: Vec<String> = Vec::new();
     let mut findings: Vec<Finding> = Vec::new();
     for source in tree::files(root, "docs")? {
-        let published =
-            is_page(&source) && !UNPUBLISHED.iter().any(|folder| source.starts_with(folder));
-        if !published {
+        if UNPUBLISHED.iter().any(|folder| source.starts_with(folder)) {
+            continue;
+        }
+        if !is_page(&source) {
+            assets.push(source);
             continue;
         }
         let text = std::fs::read_to_string(root.join(&source))
@@ -218,12 +221,69 @@ fn render(environment: &Environment) -> Result<ExitCode> {
     for (path, text) in &files {
         write(&target.join("docs").join(path), text)?;
     }
+    copy_sibling_assets(root, &target.join("docs"), &pages, &assets)?;
     let sidebars =
         serde_json::to_string_pretty(&sidebars(&pages, collie_ref.sidebar, foxhound_ref.sidebar))
             .context("writing the sidebars")?;
     write(&target.join("sidebars.json"), &format!("{sidebars}\n"))?;
     output::line(&format!("{} pages written to {OUTPUT}", files.len()));
     Ok(ExitCode::SUCCESS)
+}
+
+/// Copies non-page sibling files (such as migration guides' included "before"
+/// programs, ADR 0097) beside the rendered pages in each Product section that
+/// carries a page in that folder.
+fn copy_sibling_assets(
+    root: &Path,
+    docs_target: &Path,
+    pages: &[Page],
+    assets: &[String],
+) -> Result<()> {
+    for source in assets {
+        let bytes =
+            std::fs::read(root.join(source)).with_context(|| format!("reading {source}"))?;
+        if let Some(relative) = source.strip_prefix(ROOT_PAGES) {
+            write_bytes(&docs_target.join(relative), &bytes)?;
+            continue;
+        }
+        let relative = source.trim_start_matches("docs/");
+        let folder = Path::new(relative)
+            .parent()
+            .and_then(Path::to_str)
+            .unwrap_or("");
+        let mut products: Vec<Product> = Vec::new();
+        for page in pages {
+            let Content::Rendered(renderings) = &page.content else {
+                continue;
+            };
+            let page_folder = Path::new(&page.relative)
+                .parent()
+                .and_then(Path::to_str)
+                .unwrap_or("");
+            let in_folder = if folder.is_empty() {
+                page_folder.is_empty()
+            } else {
+                page_folder == folder || page_folder.starts_with(&format!("{folder}/"))
+            };
+            if in_folder {
+                for rendering in renderings {
+                    if !products.contains(&rendering.product) {
+                        products.push(rendering.product);
+                    }
+                }
+            }
+        }
+        if products.is_empty() {
+            products.extend(Product::ALL);
+        }
+        for product in products {
+            write_bytes(
+                &docs_target.join(format!("{}/{relative}", product.key())),
+                &bytes,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Parses a standalone deployment-template directive line `{/* deploy: <target> */}`.
@@ -595,6 +655,10 @@ fn sidebars(pages: &[Page], collie_ref: Value, foxhound_ref: Value) -> Value {
 }
 
 fn write(path: &Path, contents: &str) -> Result<()> {
+    write_bytes(path, contents.as_bytes())
+}
+
+fn write_bytes(path: &Path, contents: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;

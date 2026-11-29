@@ -851,8 +851,9 @@ fn a_push_of_another_tree_runs_quick_against_the_commit_the_remote_ref_holds() {
 /// A run's ticket ends with no `just quick` of its own (Checks by role, the
 /// owner's decision of 2026-11-23): its push to `spec/<n>` judges the pushed
 /// commits' sign-offs and subjects and runs the seconds-long static steps a
-/// batch's `just batch-check` would otherwise fail on, the floor guard and
-/// the module check, and the batch runs `just quick` once on the combined
+/// batch's `just batch-check` would otherwise fail on — the floor guard, the
+/// commit-leaks scan, the module check, `received-requests`, and
+/// `mask-writers` — and the batch runs `just quick` once on the combined
 /// tree that merges.
 #[test]
 fn a_push_to_a_spec_branch_checks_its_commits_and_static_steps_and_runs_no_quick() {

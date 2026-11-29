@@ -1420,7 +1420,7 @@ impl Peering {
             },
         );
         let Some(mut subscription) = events
-            .subscribe_for_run(after, params.run_id.clone(), params.system_info)
+            .subscribe_for_run(after, params.run_id.clone(), params.system_info, false)
             .await
         else {
             let _ = write(

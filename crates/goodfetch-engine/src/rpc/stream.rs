@@ -102,7 +102,12 @@ async fn subscribe(
     }
     let Some(mut subscription) = context
         .events()
-        .subscribe_for_run(params.after, params.run_id, params.system_info)
+        .subscribe_for_run(
+            params.after,
+            params.run_id,
+            params.system_info,
+            context.surface().acts_for_model(),
+        )
         .await
     else {
         return Ok(SubscriptionEnded::default());
@@ -194,7 +199,7 @@ pub(crate) async fn open_sse_stream(
     masks: Masks,
     owner: &TaskOwner,
 ) -> Option<SseStream> {
-    let mut subscription = events.subscribe_for_run(after, run, false).await?;
+    let mut subscription = events.subscribe_for_run(after, run, false, false).await?;
     let credits = Credits::new();
     credits.grant(SSE_CREDITS);
     let (sender, frames) = mpsc::channel(SSE_CREDITS as usize);

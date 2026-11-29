@@ -159,13 +159,13 @@ fn a_replaced_request_asks_for_runtime_again_and_its_events_name_its_page_id() {
         let cell = watch::Sender::new(first.clone());
         let events = started(cell.subscribe(), &driver, &live);
         let replaced = async {
-            let mut earlier = events.listen(PageEventName::Console);
+            let mut earlier = events.listen(PageEventName::Console, false);
             let enable = played.command().await;
             assert_eq!(enable["method"], "Runtime.enable", "{enable}");
             assert!(played.send(&[answer(&enable, json!({}))]).await);
             events.replace_request(&cell, next.clone());
             let (_, earlier_ended) = earlier.taken();
-            let mut listening = events.listen(PageEventName::Console);
+            let mut listening = events.listen(PageEventName::Console, false);
             let again = played.command().await;
             assert!(played.send(&[answer(&again, json!({}))]).await);
             let called = event(
@@ -224,7 +224,7 @@ fn a_page_that_refuses_runtime_refuses_what_needs_it(
         let cell = watch::Sender::new(PageId("page-1".to_owned()));
         let events = started(cell.subscribe(), &driver, &live);
         events.refuse_runtime(runtime_under_stealth(SettingsLayer::Run));
-        let mut listening = events.listen(event);
+        let mut listening = events.listen(event, false);
         let refused = match listening.armed.take() {
             Some(armed) => armed
                 .await
@@ -287,13 +287,13 @@ fn a_replaced_request_asks_for_runtime_again_on_the_frames_it_followed() {
                 [(json!(IFRAME), json!("Network.enable"))],
                 "the frame's network is read"
             );
-            let _earlier = events.listen(PageEventName::Console);
+            let _earlier = events.listen(PageEventName::Console, false);
             asked(2).await;
             if let Some(arming) = events.arming() {
                 arming.await;
             }
             events.replace_request(&cell, next.clone());
-            let _listening = events.listen(PageEventName::Console);
+            let _listening = events.listen(PageEventName::Console, false);
             asked(2).await
         };
         let ran = tokio::select! {
@@ -347,10 +347,10 @@ fn a_replaced_request_answers_its_waits_closed_and_keeps_none_of_its_bodies() {
             },
         );
         let pattern = || UrlPattern::glob("https://next.test/**").expect("invariant: a valid glob");
-        let request = events.wait_for_request(Some(pattern()), deadline());
-        let response = events.wait_for_response(Some(pattern()), deadline());
+        let request = events.wait_for_request(Some(pattern()), deadline(), false);
+        let response = events.wait_for_response(Some(pattern()), deadline(), false);
         let finished =
-            events.wait_for_request_finished(Some(pattern()), Form::Typescript, deadline());
+            events.wait_for_request_finished(Some(pattern()), Form::Typescript, deadline(), false);
         let url = events.wait_for_url(pattern(), LoadState::Load, deadline());
         events.replace_request(&cell, PageId("page-2".to_owned()));
         let replaced = async {
@@ -384,4 +384,90 @@ fn a_replaced_request_answers_its_waits_closed_and_keeps_none_of_its_bodies() {
         [closed.clone(), closed.clone(), closed.clone(), closed]
     );
     assert!(!kept, "the earlier request's body is still kept");
+}
+
+/// While a Human pause holds a page, `emit` withholds events from `for_model`
+/// listeners without encoding when no program listener is armed (`E1.encodes`),
+/// delivers them to program listeners, counts withheld events, and resumes
+/// delivery to model listeners once the pause ends (ADR 0092).
+#[test]
+fn human_pause_withholds_page_events_from_model_listeners_without_encoding() {
+    use goodfetch_counted_work::Row;
+    use goodfetch_protocol::page::events::{PAGE_REQUEST, PageRequest};
+
+    let sample_request = |url: &str| PageRequest {
+        page_id: PageId("page-1".to_owned()),
+        request_id: "req-1".to_owned(),
+        url: url.to_owned(),
+        method: "POST".to_owned(),
+        headers: std::collections::BTreeMap::new(),
+        post_data: Some("typed=secret".to_owned()),
+        resource_type: "xhr".to_owned(),
+        is_navigation_request: false,
+        redirect_chain: Vec::new(),
+        redirected_from: None,
+        failure: None,
+    };
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, engine) = LiveRun::start(&env).await;
+        let (driver, played, connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+        let work = live.run.identity.metrics().counted_work().clone();
+
+        // 1. Only a model listener armed during a Human pause: withheld with
+        // ZERO `Row::MessageEncodes` (ADR 0140's E1).
+        let mut model = events.listen(PageEventName::Request, true);
+        let encodes_before = work.read(Row::MessageEncodes);
+        let hold = events.hold_for_human_pause();
+        events.publish(
+            PageEventName::Request,
+            &PAGE_REQUEST,
+            &sample_request("https://login.test/during-model-only"),
+        );
+        assert_eq!(
+            work.read(Row::MessageEncodes),
+            encodes_before,
+            "withheld event with only model listeners must never be encoded"
+        );
+        let (seen, ended) = model.taken();
+        assert!(seen.is_empty() && !ended);
+        assert_eq!(hold.finish(), 1);
+
+        // 2. Both a program listener and a model listener armed during a Human
+        // pause: program receives it (1 encode), model receives nothing.
+        let mut program = events.listen(PageEventName::Request, false);
+        let encodes_before = work.read(Row::MessageEncodes);
+        let hold = events.hold_for_human_pause();
+        events.publish(
+            PageEventName::Request,
+            &PAGE_REQUEST,
+            &sample_request("https://login.test/during-both"),
+        );
+        assert_eq!(work.read(Row::MessageEncodes), encodes_before + 1);
+        let (prog_seen, _) = program.taken();
+        let (model_seen, _) = model.taken();
+        assert_eq!(prog_seen.len(), 1);
+        assert_eq!(model_seen, Vec::<Value>::new());
+        assert_eq!(hold.finish(), 1);
+
+        // 3. After pause ends, model listener receives subsequent events.
+        events.publish(
+            PageEventName::Request,
+            &PAGE_REQUEST,
+            &sample_request("https://login.test/after-pause"),
+        );
+        let (model_after, _) = model.taken();
+        assert_eq!(model_after.len(), 1);
+        assert_eq!(
+            model_after[0]["url"],
+            json!("https://login.test/after-pause")
+        );
+
+        drop((model, program, events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
 }

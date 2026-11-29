@@ -594,11 +594,12 @@ impl crate::engine_context::GroupRouter for GroupRouterImpl {
         owner: String,
         peer_address: String,
         params: goodfetch_protocol::events::EventsSubscribeParams,
+        for_model: bool,
     ) -> crate::engine_context::ForwardedEventsFuture {
         let peering = Arc::clone(&self.peering);
         Box::pin(async move {
             peering
-                .forward_events_stream(owner, peer_address, params)
+                .forward_events_stream(owner, peer_address, params, for_model)
                 .await
         })
     }

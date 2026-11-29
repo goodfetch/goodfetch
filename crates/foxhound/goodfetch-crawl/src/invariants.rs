@@ -182,8 +182,7 @@ impl Invariants {
     ///
     /// When the run file cannot be written.
     pub(crate) fn record(&self, connection: &Connection) -> rusqlite::Result<()> {
-        self.frontier.scope().record(connection)?;
-        self.frontier.bounds().record(connection)?;
+        self.frontier.record(connection)?;
         self.payloads.record(connection)?;
         self.fragments.record(connection)
     }

@@ -338,6 +338,73 @@ pub const TRUSTED_PROXIES: Setting = Setting {
     arrived_in: ARRIVED_IN,
 };
 
+/// `daemon.setup_token` (ADR 0049; ticket #668): Secret reference of the
+/// one-time setup code a fresh Exposed Daemon accepts to complete setup.
+pub const SETUP_TOKEN: Setting = Setting {
+    name: "daemon.setup_token",
+    description: "The Secret reference of the one-time setup code a fresh Exposed Daemon accepts through `daemon.setup` before taking any other request (ADR 0049). When unset, a fresh Exposed Daemon generates a 256-bit code and prints it once to its log. The code expires 24 hours after the Daemon starts. Set in user configuration or an Operator policy only.",
+    kind: ValueKind::SecretReference,
+    default: unset,
+    clearable: true,
+    authority: Authority::Machine,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// `daemon.program_tokens` (ADR 0049; ticket #669): program tokens declared in
+/// configuration as Secret references.
+pub const PROGRAM_TOKENS: Setting = Setting {
+    name: "daemon.program_tokens",
+    description: "Program tokens declared in configuration for an Exposed Daemon, each entry a Secret reference such as `env:GOODFETCH_PROGRAM_TOKEN` (ADR 0049). Raw token values are refused with `setting_invalid`. Each resolved token authenticates a program on the Exposed Daemon's protocol listeners once setup completes, never in a query string and never on other listeners; removing an entry revokes the token at the next configuration reload. Empty by default. Set in user configuration or an Operator policy only.",
+    kind: ValueKind::List(&ValueKind::SecretReference),
+    default: none_listed,
+    clearable: false,
+    authority: Authority::Machine,
+    weakens: None,
+    fixed_for_run: false,
+    unbuilt: None,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// An Exposed Daemon has not completed setup yet, or refused a setup code
+/// (ADR 0049; ticket #668).
+pub const SETUP_REQUIRED: ErrorCodeDefinition = ErrorCodeDefinition {
+    name: "setup_required",
+    description: "This Exposed Daemon requires its one-time setup code before taking any other request, or refused the setup code submitted to `daemon.setup` (wrong, expired after 24 hours, or already completed) (ADR 0049).",
+    group: ErrorGroup::Refused,
+    retryable: false,
+    exit_code: None,
+    arrived_in: ARRIVED_IN,
+};
+
+/// Why a call failed with `setup_required`.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum SetupRefusal {
+    /// Setup has not completed yet; only `daemon.setup` is accepted.
+    Pending,
+    /// The setup code sent to `daemon.setup` does not match.
+    CodeWrong,
+    /// The setup code expired after 24 hours.
+    CodeExpired,
+    /// Setup was already completed; a setup code is one-time only.
+    AlreadyCompleted,
+}
+
+/// What `setup_required` details.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SetupRequiredDetails {
+    /// Why the request was refused.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub reason: SetupRefusal,
+}
+
 /// A run started or resumed on a draining foreground Daemon.
 pub const DAEMON_DRAINING: ErrorCodeDefinition = ErrorCodeDefinition {
     name: "daemon_draining",
@@ -681,13 +748,55 @@ pub struct HttpListenerToken {
     pub token: DaemonToken,
 }
 
+/// What `daemon.setup` takes: the Exposed Daemon's one-time setup code.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DaemonSetupParams {
+    /// The one-time setup code from `daemon.setup_token` or the Daemon's
+    /// startup log.
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub code: DaemonToken,
+}
+
+/// What `daemon.setup` answers once one-time setup completes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DaemonSetupResult {
+    /// When setup completed, in RFC 3339, UTC.
+    #[serde(with = "crate::point_in_time")]
+    #[schemars(with = "String", extend("format" = "date-time", "arrived_in" = "0.1"))]
+    pub completed_at: SystemTime,
+}
+
+/// `daemon.setup` (ADR 0049; ticket #668).
+pub const SETUP: Operation = Operation {
+    name: "daemon.setup",
+    description: "Completes a fresh Exposed Daemon's one-time setup with its setup code (from `daemon.setup_token` or printed once at startup), lifting `setup_required` and recording `exposed_daemon_set_up` in the Audit log (ADR 0049).",
+    class: OperationClass::Effect,
+    kind: OperationKind::RoundTrip,
+    reach: Reach::AllSurfaces,
+    params: schema_of::<DaemonSetupParams>,
+    result: schema_of::<DaemonSetupResult>,
+    events: &[],
+    cancellable: false,
+    input: None,
+    bound: None,
+    stability: Stability::Stable,
+    deprecated: None,
+    arrived_in: ARRIVED_IN,
+};
+
 /// Every entry this module defines.
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
-    operations: &[STATUS, STOP, HEALTH],
+    operations: &[STATUS, STOP, HEALTH, SETUP],
     events: &[],
     handler_requests: &[],
-    error_codes: &[NOT_A_DAEMON, DAEMON_DRAINING, DAEMON_UNREACHABLE],
+    error_codes: &[
+        NOT_A_DAEMON,
+        DAEMON_DRAINING,
+        DAEMON_UNREACHABLE,
+        SETUP_REQUIRED,
+    ],
     plugin_kinds: &[],
     metrics: &[],
     settings: &[
@@ -699,6 +808,8 @@ pub const ENTRIES: Entries = Entries {
         TLS_UPSTREAM,
         TRUSTED_PROXIES,
         ADVERTISE_URL,
+        SETUP_TOKEN,
+        PROGRAM_TOKENS,
     ],
     hook_stages: &[],
     shared_type_values: &[],

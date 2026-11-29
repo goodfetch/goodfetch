@@ -277,7 +277,7 @@ where
         let events = crate::page_events::tests::started(cell.subscribe(), &driver, &live);
         let context = page_context(&live, &driver, &events, cell.subscribe(), caching);
         let cdp = CdpPage::of(&driver);
-        let loaded = events.listen(PageEventName::Load);
+        let loaded = events.listen(PageEventName::Load, false);
         let harness = Harness {
             live,
             events,

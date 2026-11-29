@@ -1053,6 +1053,149 @@ fn a_local_address_is_refused_on_a_borrowed_and_a_third_party_cdp_browser() {
     );
 }
 
+/// A certificate exception (`tls.accept_invalid_certs` or `tls.trusted_cas`)
+/// is never silently ignored (ADRs 0042 and 0056): a Session on a Borrowed
+/// browser (`cdp_url`, `running_browser`, `client_browser`) or a third-party
+/// CDP browser fails with `certificate_exception_unsupported`, naming the
+/// setting; without an exception the Borrowed browser opens and loads pages
+/// normally.
+///
+/// Covers: story:4-42, error:certificate_exception_unsupported, setting:tls.accept_invalid_certs, setting:tls.trusted_cas, operation:run.new_session, operation:run.borrow
+#[test]
+fn a_certificate_exception_is_refused_on_a_borrowed_and_a_third_party_cdp_browser() {
+    let env = TestEnv::new();
+    let cache = browser_cache(&env).unwrap();
+    let lent = Lent::start(&env, &cache);
+    let site = Site::start();
+    let third_party = "ws://cloud-browser.test:9222/devtools/browser/third-party";
+    let mut program = Program::start(&env, &cache, Surface::SdkPython);
+
+    // 1. With tls.accept_invalid_certs: cdp_url (lent & third-party),
+    //    running_browser and run.borrow (client_browser) are all refused.
+    let started = program.call(
+        "run.start",
+        &json!({
+            "run_id": "cert-exc",
+            "settings": {
+                "network": { "resolve": {
+                    SITE: [PUBLIC],
+                    "cloud-browser.test": [PUBLIC],
+                } },
+                "tls": {
+                    "accept_invalid_certs": { "expired.certificates.test": null },
+                },
+            },
+        }),
+    );
+    assert!(started.get("result").is_some(), "{started}");
+
+    let borrowed = program.borrow("cert-exc", &lent.cdp_url);
+    let cloud = program.borrow("cert-exc", third_party);
+    let running = program.call(
+        "run.new_session",
+        &json!({
+            "run_id": "cert-exc",
+            "source": {
+                "kind": "running_browser",
+                "browser": "chrome",
+                "domains": ["certificates.test"],
+            },
+        }),
+    );
+    let client_browser = program.call("run.borrow", &json!({ "run_id": "cert-exc" }));
+    let _ = program.call("run.finish", &json!({ "run_id": "cert-exc" }));
+
+    // 2. Without any exception, the lent Borrowed browser works normally.
+    program.run("cert-none", &[(SITE, &[PUBLIC])]);
+    let session = program.borrow("cert-none", &lent.cdp_url);
+    let sid = session["result"]["session_id"].clone();
+    assert!(
+        sid.is_string(),
+        "expected borrowed session without exception: {session}"
+    );
+    let page = program.new_page(&sid);
+    let reached = program.goto(&page, &site.url(SITE, "/"));
+    program.finish("cert-none");
+
+    // 3. With tls.trusted_cas in user configuration, cdp_url is also refused
+    //    naming `tls.trusted_cas`.
+    let ca_env = TestEnv::new();
+    ca_env.user_configuration("tls.trusted_cas = { \"certificates.test\" = [\"ca.pem\"] }\n");
+    let mut ca_program = Program::start(&ca_env, &cache, Surface::SdkPython);
+    ca_program.run("cert-ca", &[("cloud-browser.test", &[PUBLIC])]);
+    let ca_refused = ca_program.borrow("cert-ca", third_party);
+    ca_program.finish("cert-ca");
+    lent.stop();
+
+    for (label, answer, setting, source) in [
+        (
+            "lent cdp_url",
+            &borrowed,
+            "tls.accept_invalid_certs",
+            "cdp_url",
+        ),
+        (
+            "third-party cdp_url",
+            &cloud,
+            "tls.accept_invalid_certs",
+            "cdp_url",
+        ),
+        (
+            "running_browser",
+            &running,
+            "tls.accept_invalid_certs",
+            "running_browser",
+        ),
+        (
+            "client_browser",
+            &client_browser,
+            "tls.accept_invalid_certs",
+            "client_browser",
+        ),
+        (
+            "trusted_cas cdp_url",
+            &ca_refused,
+            "tls.trusted_cas",
+            "cdp_url",
+        ),
+    ] {
+        assert_certificate_exception_refused(label, answer, setting, source);
+    }
+    assert_eq!(
+        reached["result"]["response"]["status"],
+        json!(200),
+        "{reached}"
+    );
+}
+
+fn assert_certificate_exception_refused(
+    label: &str,
+    answer: &Value,
+    expected_setting: &str,
+    expected_source: &str,
+) {
+    let (code, details) = error(answer);
+    assert_eq!(
+        code,
+        json!("certificate_exception_unsupported"),
+        "{label}: {answer}"
+    );
+    assert_eq!(
+        details["setting"],
+        json!(expected_setting),
+        "{label}: {answer}"
+    );
+    assert_eq!(
+        details["source"],
+        json!(expected_source),
+        "{label}: {answer}"
+    );
+    assert!(
+        details["fix"].as_str().is_some_and(|f| !f.is_empty()),
+        "{label}: {answer}"
+    );
+}
+
 /// The names a Run maps and their answers.
 type Mapping = Vec<(String, Vec<String>)>;
 

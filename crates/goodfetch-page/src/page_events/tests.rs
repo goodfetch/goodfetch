@@ -162,13 +162,13 @@ fn a_replaced_request_asks_for_runtime_again_and_its_events_name_its_page_id() {
         let cell = watch::Sender::new(first.clone());
         let events = started(cell.subscribe(), &driver, &live);
         let replaced = async {
-            let mut earlier = events.listen(PageEventName::Console);
+            let mut earlier = events.listen(PageEventName::Console, false);
             let enable = played.command().await;
             assert_eq!(enable["method"], "Runtime.enable", "{enable}");
             assert!(played.send(&[answer(&enable, json!({}))]).await);
             events.replace_request(&cell, next.clone());
             let (_, earlier_ended) = earlier.taken();
-            let mut listening = events.listen(PageEventName::Console);
+            let mut listening = events.listen(PageEventName::Console, false);
             let again = played.command().await;
             assert!(played.send(&[answer(&again, json!({}))]).await);
             let called = event(
@@ -227,7 +227,7 @@ fn a_page_that_refuses_runtime_refuses_what_needs_it(
         let cell = watch::Sender::new(PageId("page-1".to_owned()));
         let events = started(cell.subscribe(), &driver, &live);
         events.refuse_runtime(runtime_under_stealth(SettingsLayer::Run));
-        let mut listening = events.listen(event);
+        let mut listening = events.listen(event, false);
         let refused = match listening.armed.take() {
             Some(armed) => armed
                 .await
@@ -290,13 +290,13 @@ fn a_replaced_request_asks_for_runtime_again_on_the_frames_it_followed() {
                 [(json!(IFRAME), json!("Network.enable"))],
                 "the frame's network is read"
             );
-            let _earlier = events.listen(PageEventName::Console);
+            let _earlier = events.listen(PageEventName::Console, false);
             asked(2).await;
             if let Some(arming) = events.arming() {
                 arming.await;
             }
             events.replace_request(&cell, next.clone());
-            let _listening = events.listen(PageEventName::Console);
+            let _listening = events.listen(PageEventName::Console, false);
             asked(2).await
         };
         let ran = tokio::select! {
@@ -350,10 +350,10 @@ fn a_replaced_request_answers_its_waits_closed_and_keeps_none_of_its_bodies() {
             },
         );
         let pattern = || UrlPattern::glob("https://next.test/**").expect("invariant: a valid glob");
-        let request = events.wait_for_request(Some(pattern()), deadline());
-        let response = events.wait_for_response(Some(pattern()), deadline());
+        let request = events.wait_for_request(Some(pattern()), deadline(), false);
+        let response = events.wait_for_response(Some(pattern()), deadline(), false);
         let finished =
-            events.wait_for_request_finished(Some(pattern()), Form::Typescript, deadline());
+            events.wait_for_request_finished(Some(pattern()), Form::Typescript, deadline(), false);
         let url = events.wait_for_url(pattern(), LoadState::Load, deadline());
         events.replace_request(&cell, PageId("page-2".to_owned()));
         let replaced = async {
@@ -485,23 +485,7 @@ fn network_events(request_id: &str, url: &str, headers: &Value, encoded_length: 
 }
 
 fn main_frame_navigated(loader_id: &str, url: &str) -> Value {
-    event(
-        "Page.frameNavigated",
-        json!({
-            "frame": {
-                "id": replay::FRAME,
-                "loaderId": loader_id,
-                "url": url,
-                "domainAndRegistry": "site.test",
-                "securityOrigin": "https://site.test",
-                "mimeType": "text/html",
-                "secureContextType": "Secure",
-                "crossOriginIsolatedContextType": "NotIsolated",
-                "gatedAPIFeatures": [],
-            },
-            "type": "Navigation",
-        }),
-    )
+    frame_navigated_event(replay::FRAME, loader_id, url)
 }
 
 /// Replacing the page's request clears staged response-stage wire bodies so
@@ -560,7 +544,7 @@ fn loading_finished_marks_cut_on_zero_encoded_or_cut_or_short_staged_body() {
         );
 
         let check = async {
-            let mut loaded = events.listen(PageEventName::Load);
+            let mut loaded = events.listen(PageEventName::Load, false);
             let mut batch = Vec::new();
             batch.extend(network_events(
                 "req-1",
@@ -637,7 +621,7 @@ fn staged_past_limit_raises_response_limit_exceeded_without_cdp_read() {
         );
 
         let check = async {
-            let mut loaded = events.listen(PageEventName::Load);
+            let mut loaded = events.listen(PageEventName::Load, false);
             let mut batch = Vec::from(network_events("req-huge", url, &json!({}), 120.0));
             batch.push(event("Page.loadEventFired", json!({ "timestamp": 2.0 })));
             assert!(played.send(&batch).await);
@@ -701,6 +685,7 @@ fn frame_navigated_does_not_race_waiter_or_observer_and_waiter_evicts_staged() {
                     Some(UrlPattern::glob("**/shift-jis").expect("valid glob")),
                     Form::Catalog,
                     deadline(),
+                    false,
                 );
                 bodies.stage(
                     "req-1".to_owned(),
@@ -733,6 +718,7 @@ fn frame_navigated_does_not_race_waiter_or_observer_and_waiter_evicts_staged() {
                     Some(UrlPattern::glob("**/second").expect("valid glob")),
                     Form::Catalog,
                     deadline(),
+                    false,
                 );
                 bodies.stage(
                     "req-2".to_owned(),
@@ -802,12 +788,12 @@ fn wants_response_body_tracks_observers_listeners_and_open_waiters() {
         assert!(bodies.wants_response_body("https://site.test/observed/a"));
         assert!(!bodies.wants_response_body("https://site.test/plain"));
 
-        let response_listener = events.listen(PageEventName::Response);
+        let response_listener = events.listen(PageEventName::Response, false);
         assert!(bodies.wants_response_body("https://site.test/plain"));
         drop(response_listener);
         assert!(!bodies.wants_response_body("https://site.test/plain"));
 
-        let finished_listener = events.listen(PageEventName::RequestFinished);
+        let finished_listener = events.listen(PageEventName::RequestFinished, false);
         assert!(bodies.wants_response_body("https://site.test/plain"));
         drop(finished_listener);
         assert!(!bodies.wants_response_body("https://site.test/plain"));
@@ -816,6 +802,7 @@ fn wants_response_body_tracks_observers_listeners_and_open_waiters() {
             Some(UrlPattern::glob("**/api/*").expect("valid glob")),
             Form::Catalog,
             deadline(),
+            false,
         );
         assert!(bodies.wants_response_body("https://site.test/api/x"));
         assert!(!bodies.wants_response_body("https://site.test/plain"));
@@ -825,11 +812,272 @@ fn wants_response_body_tracks_observers_listeners_and_open_waiters() {
         let response_waiter = events.wait_for_response(
             Some(UrlPattern::glob("**/resp/*").expect("valid glob")),
             deadline(),
+            false,
         );
         assert!(bodies.wants_response_body("https://site.test/resp/x"));
         drop(response_waiter);
         assert!(!bodies.wants_response_body("https://site.test/resp/x"));
 
+        drop((events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+/// While a Human pause holds a page, `emit` withholds events from `for_model`
+/// listeners without encoding when no program listener is armed (`E1.encodes`),
+/// delivers them to program listeners, counts withheld events, and resumes
+/// delivery to model listeners once the pause ends (ADR 0092).
+#[test]
+fn human_pause_withholds_page_events_from_model_listeners_without_encoding() {
+    use goodfetch_counted_work::Row;
+    use goodfetch_protocol::page::events::{PAGE_REQUEST, PageRequest};
+
+    let sample_request = |url: &str| PageRequest {
+        page_id: PageId("page-1".to_owned()),
+        request_id: "req-1".to_owned(),
+        url: url.to_owned(),
+        method: "POST".to_owned(),
+        headers: std::collections::BTreeMap::new(),
+        post_data: Some("typed=secret".to_owned()),
+        resource_type: "xhr".to_owned(),
+        is_navigation_request: false,
+        redirect_chain: Vec::new(),
+        redirected_from: None,
+        failure: None,
+    };
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, engine) = LiveRun::start(&env).await;
+        let (driver, played, connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+        let work = live.run.identity.metrics().counted_work().clone();
+
+        // 1. Only a model listener armed during a Human pause: withheld with
+        // ZERO `Row::MessageEncodes` (ADR 0140's E1).
+        let mut model = events.listen(PageEventName::Request, true);
+        let encodes_before = work.read(Row::MessageEncodes);
+        let hold = events.hold_for_human_pause();
+        events.publish(
+            PageEventName::Request,
+            &PAGE_REQUEST,
+            &sample_request("https://login.test/during-model-only"),
+        );
+        assert_eq!(
+            work.read(Row::MessageEncodes),
+            encodes_before,
+            "withheld event with only model listeners must never be encoded"
+        );
+        let (seen, ended) = model.taken();
+        assert!(seen.is_empty() && !ended);
+        assert_eq!(hold.finish(), 1);
+
+        // 2. Both a program listener and a model listener armed during a Human
+        // pause: program receives it (1 encode), model receives nothing.
+        let mut program = events.listen(PageEventName::Request, false);
+        let encodes_before = work.read(Row::MessageEncodes);
+        let hold = events.hold_for_human_pause();
+        events.publish(
+            PageEventName::Request,
+            &PAGE_REQUEST,
+            &sample_request("https://login.test/during-both"),
+        );
+        assert_eq!(work.read(Row::MessageEncodes), encodes_before + 1);
+        let (prog_seen, _) = program.taken();
+        let (model_seen, _) = model.taken();
+        assert_eq!(prog_seen.len(), 1);
+        assert_eq!(model_seen, Vec::<Value>::new());
+        assert_eq!(hold.finish(), 1);
+
+        // 3. After pause ends, model listener receives subsequent events.
+        events.publish(
+            PageEventName::Request,
+            &PAGE_REQUEST,
+            &sample_request("https://login.test/after-pause"),
+        );
+        let (model_after, _) = model.taken();
+        assert_eq!(model_after.len(), 1);
+        assert_eq!(
+            model_after[0]["url"],
+            json!("https://login.test/after-pause")
+        );
+
+        drop((model, program, events, live));
+        drop((driver, played));
+        tokio::join!(engine, connection);
+    });
+}
+
+fn frame_navigated_event(frame_id: &str, loader_id: &str, url: &str) -> Value {
+    event(
+        "Page.frameNavigated",
+        json!({
+            "frame": {
+                "id": frame_id,
+                "loaderId": loader_id,
+                "url": url,
+                "domainAndRegistry": "login.test",
+                "securityOrigin": "https://login.test",
+                "mimeType": "text/html",
+                "secureContextType": "Secure",
+                "crossOriginIsolatedContextType": "NotIsolated",
+                "gatedAPIFeatures": [],
+            },
+            "type": "Navigation",
+        }),
+    )
+}
+
+fn lifecycle_event(frame_id: &str, loader_id: &str, name: &str, timestamp: f64) -> Value {
+    event(
+        "Page.lifecycleEvent",
+        json!({
+            "frameId": frame_id,
+            "loaderId": loader_id,
+            "name": name,
+            "timestamp": timestamp,
+        }),
+    )
+}
+
+async fn commit_in_progress_navigation(
+    played: &mut replay::Played,
+    events: &PageEvents,
+    frame_id: &str,
+) {
+    assert!(
+        played
+            .send(&[
+                frame_navigated_event(frame_id, "loader-before-pause", "https://login.test/start"),
+                lifecycle_event(frame_id, "loader-before-pause", "DOMContentLoaded", 0.5),
+            ])
+            .await
+    );
+    let start_pattern =
+        UrlPattern::glob("https://login.test/start").expect("invariant: a valid glob");
+    let deadline = events
+        .wait_deadline(Some(Some(30_000)))
+        .expect("invariant: thirty seconds is a valid wait");
+    events
+        .wait_for_url_for(start_pattern, LoadState::DomContentLoaded, deadline, false)
+        .await
+        .expect("initial in-progress navigation commits before pause");
+}
+
+/// While a Human pause holds a page, `wait_for_load_state_for` (whether armed
+/// before or during the pause) and `wait_for_url_for` stay withheld from model
+/// callers (`for_model = true`), resolve normally for program callers
+/// (`for_model = false`), and resolve for model callers as soon as the pause
+/// ends without needing another navigation or lifecycle event (ADR 0092).
+#[test]
+fn human_pause_withholds_model_load_state_and_url_waits_until_release() {
+    use std::future::Future as _;
+    use std::task::{Context, Waker};
+
+    runtime().block_on(async {
+        let env = TestEnv::new();
+        let (live, mut engine) = LiveRun::start(&env).await;
+        let (driver, mut played, mut connection) = played_page();
+        let cell = watch::Sender::new(PageId("page-1".to_owned()));
+        let events = started(cell.subscribe(), &driver, &live);
+        let deadline = || {
+            events
+                .wait_deadline(Some(Some(30_000)))
+                .expect("invariant: thirty seconds is a valid wait")
+        };
+        let pattern =
+            || UrlPattern::glob("https://login.test/done*").expect("invariant: a valid glob");
+
+        let ran = async {
+            let frame_id = driver.main_frame().as_str().to_owned();
+            // Commit an in-progress non-blank navigation first (without `load`)
+            // so `Document::blank()`'s initial `load = true` is cleared before
+            // arming `model_load_before`.
+            commit_in_progress_navigation(&mut played, &events, &frame_id).await;
+
+            // Arm model waits BEFORE the Human pause starts (S2 & S3).
+            let model_load_before =
+                events.wait_for_load_state_for(LoadState::Load, deadline(), true);
+            let model_url =
+                events.wait_for_url_for(pattern(), LoadState::DomContentLoaded, deadline(), true);
+            let program_load = events.wait_for_load_state_for(LoadState::Load, deadline(), false);
+            let program_url =
+                events.wait_for_url_for(pattern(), LoadState::DomContentLoaded, deadline(), false);
+            tokio::pin!(model_load_before, model_url);
+
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(
+                model_load_before.as_mut().poll(&mut cx).is_pending(),
+                "model wait_for_load_state must be pending before the pause begins"
+            );
+
+            let hold = events.hold_for_human_pause();
+            assert!(
+                played
+                    .send(&[
+                        frame_navigated_event(
+                            &frame_id,
+                            "loader-pause-1",
+                            "https://login.test/done"
+                        ),
+                        lifecycle_event(&frame_id, "loader-pause-1", "DOMContentLoaded", 1.0),
+                        lifecycle_event(&frame_id, "loader-pause-1", "load", 2.0),
+                    ])
+                    .await
+            );
+
+            // Program waits resolve during the pause once the events arrive.
+            program_url
+                .await
+                .expect("program URL wait resolves during pause");
+            program_load
+                .await
+                .expect("program load-state wait resolves during pause");
+
+            // A model load-state wait armed DURING the pause (when `load` is
+            // already reached) must also stay pending until release.
+            let model_load_during =
+                events.wait_for_load_state_for(LoadState::Load, deadline(), true);
+            tokio::pin!(model_load_during);
+
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                model_load_before.as_mut().poll(&mut cx).is_pending(),
+                "model wait_for_load_state armed before pause must stay pending while paused"
+            );
+            assert!(
+                model_load_during.as_mut().poll(&mut cx).is_pending(),
+                "model wait_for_load_state armed during pause must stay pending while paused"
+            );
+            assert!(
+                model_url.as_mut().poll(&mut cx).is_pending(),
+                "model wait_for_url must stay pending while paused"
+            );
+
+            // Ending the pause releases all withheld model waits with no
+            // further navigation or lifecycle event.
+            let _ = hold.finish();
+            model_load_before
+                .await
+                .expect("model wait_for_load_state armed before pause resolves on release");
+            model_load_during
+                .await
+                .expect("model wait_for_load_state armed during pause resolves on release");
+            model_url
+                .await
+                .expect("model wait_for_url resolves on pause release");
+        };
+
+        tokio::select! {
+            biased;
+            () = ran => {}
+            () = &mut engine => panic!("the engine ended before the test"),
+            () = &mut connection => panic!("the page's connection ended before the test"),
+        }
         drop((events, live));
         drop((driver, played));
         tokio::join!(engine, connection);

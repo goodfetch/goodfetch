@@ -138,28 +138,32 @@ impl Holding<'_> {
         rules: &'static str,
         read: impl FnOnce(i64) -> rusqlite::Result<Vec<(String, HeldRule)>>,
     ) -> rusqlite::Result<Vec<(Box<str>, HeldRule)>> {
-        let held = &mut *self.held;
-        if held.budget.bytes() == 0 {
-            return Ok(Vec::new());
-        }
-        let changed = &held.rules_changed;
-        let from = if held.rules.is_none() {
-            let watched = Arc::clone(changed);
-            connection.update_hook(Some(move |_: Action, _: &str, table: &str, id: i64| {
-                if table == rules {
-                    watched.fetch_min(id, Ordering::SeqCst);
-                }
-            }))?;
-            changed.store(i64::MAX, Ordering::SeqCst);
-            i64::MIN
-        } else {
-            let from = changed.swap(i64::MAX, Ordering::SeqCst);
-            if from == i64::MAX {
+        let from = {
+            let held = &mut *self.held;
+            if held.budget.bytes() == 0 {
                 return Ok(Vec::new());
             }
-            from
+            let changed = &held.rules_changed;
+            if held.rules.is_none() {
+                let watched = Arc::clone(changed);
+                connection.update_hook(Some(move |_: Action, _: &str, table: &str, id: i64| {
+                    if table == rules {
+                        watched.fetch_min(id, Ordering::SeqCst);
+                    }
+                }))?;
+                changed.store(i64::MAX, Ordering::SeqCst);
+                i64::MIN
+            } else {
+                let from = changed.swap(i64::MAX, Ordering::SeqCst);
+                if from == i64::MAX {
+                    return Ok(Vec::new());
+                }
+                from
+            }
         };
-        self.visits.reads_state(self.admitting);
+        self.reads_state();
+        let held = &mut *self.held;
+        let changed = &held.rules_changed;
         let rows = read(from).inspect_err(|_| {
             changed.fetch_min(from, Ordering::SeqCst);
         })?;
@@ -169,8 +173,7 @@ impl Holding<'_> {
             learned.add(&host, rule.clone());
             changed.push((host.into(), rule));
         }
-        let journal = held.journal.under(self.committed);
-        journal.rules_from = Some(journal.rules_from.map_or(from, |earlier| earlier.min(from)));
+        held.journal.record_rules_from(self.committed, from);
         held.fit();
         Ok(changed)
     }

@@ -66,6 +66,20 @@ enum BrowserAction {
     /// Emit `Page.navigatedWithinDocument` to `url` on the main frame
     /// (simulates a person navigating / completing login in the headful window).
     NavigateTo(String),
+    /// Update the scripted page's current HTML and text returned by reads,
+    /// snapshots (`page.formats`), and `page.evaluate`.
+    SetContent {
+        html: String,
+        text: String,
+        ack: tokio::sync::oneshot::Sender<()>,
+    },
+    /// Emit `Network.requestWillBeSent` on the active page session (simulates
+    /// network traffic generated while the person interacts with the page).
+    EmitRequest {
+        request_id: String,
+        url: String,
+        post_data: Option<String>,
+    },
 }
 
 /// Scripted browser that answers CDP commands and reacts to injected
@@ -80,6 +94,8 @@ async fn scripted_browser(
     let mut wire = Wire::pipe(pipe);
     let mut page = Page::blank();
     let mut current_url = "https://example.test/login".to_owned();
+    let mut current_html: Option<String> = None;
+    let mut current_text: Option<String> = None;
     let mut target_id = String::new();
     let mut session_id = String::new();
     let mut frame_id = String::new();
@@ -97,18 +113,55 @@ async fn scripted_browser(
                 }
                 let expr = command["params"]["expression"].as_str().unwrap_or("");
                 let mut answer = if method == "Runtime.evaluate"
-                    && (expr.contains("window.location.href") || expr.contains("() => 1"))
+                    && (expr.contains("window.location.href")
+                        || expr.contains("() => 1")
+                        || expr.contains("document.body.innerText"))
                 {
-                    let value = if expr.contains("window.location.href") {
-                        json!(current_url)
+                    if expr.contains("document.body.innerText") {
+                        json!({
+                            "result": {
+                                "result": {
+                                    "type": "object",
+                                    "value": { "value": current_text.as_deref().unwrap_or("") },
+                                }
+                            }
+                        })
                     } else {
-                        json!(1)
-                    };
+                        let value = if expr.contains("window.location.href") {
+                            json!(current_url)
+                        } else {
+                            json!(1)
+                        };
+                        json!({
+                            "result": {
+                                "result": {
+                                    "type": "object",
+                                    "value": { "ok": value },
+                                }
+                            }
+                        })
+                    }
+                } else if method == "DOM.getOuterHTML"
+                    && let Some(html) = &current_html
+                {
+                    json!({ "result": { "outerHTML": html } })
+                } else if method == "Runtime.callFunctionOn"
+                    && let Some(text) = &current_text
+                    && command["params"]["arguments"][0]["value"]
+                        .get("fields")
+                        .is_some()
+                {
+                    let element = json!({ "tag": "p", "text": text, "attributes": [] });
+                    let fields = command["params"]["arguments"][0]["value"]["fields"]
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or_default();
+                    let found: Vec<Value> = fields.iter().map(|_| element.clone()).collect();
                     json!({
                         "result": {
                             "result": {
                                 "type": "object",
-                                "value": { "ok": value },
+                                "value": { "baseUrl": current_url, "found": found },
                             }
                         }
                     })
@@ -192,6 +245,50 @@ async fn scripted_browser(
                         });
                         let _ = wire.send(nav.to_string()).await;
                     }
+                    BrowserAction::SetContent { html, text, ack } => {
+                        current_html = Some(html);
+                        current_text = Some(text);
+                        let _ = ack.send(());
+                    }
+                    BrowserAction::EmitRequest {
+                        request_id,
+                        url,
+                        post_data,
+                    } => {
+                        let fid = if frame_id.is_empty() {
+                            target_id.clone()
+                        } else {
+                            frame_id.clone()
+                        };
+                        let mut request = json!({
+                            "url": url,
+                            "method": if post_data.is_some() { "POST" } else { "GET" },
+                            "headers": {},
+                            "initialPriority": "VeryHigh",
+                            "referrerPolicy": "strict-origin-when-cross-origin",
+                        });
+                        if let Some(post_data) = post_data {
+                            request["postData"] = json!(post_data);
+                            request["hasPostData"] = json!(true);
+                        }
+                        let event = json!({
+                            "method": "Network.requestWillBeSent",
+                            "sessionId": session_id,
+                            "params": {
+                                "requestId": request_id,
+                                "loaderId": "loader",
+                                "documentURL": current_url,
+                                "request": request,
+                                "timestamp": 1.0,
+                                "wallTime": 1.0,
+                                "initiator": { "type": "other" },
+                                "redirectHasExtraInfo": false,
+                                "frameId": fid,
+                                "type": "XHR",
+                            }
+                        });
+                        let _ = wire.send(event.to_string()).await;
+                    }
                 }
             }
         }
@@ -205,6 +302,8 @@ struct RpcClient {
     writer: ConnectionWriter,
     next_id: u64,
     ahead: BTreeMap<u64, Value>,
+    notifications: Vec<Value>,
+    received_raw: Vec<String>,
 }
 
 impl RpcClient {
@@ -223,6 +322,8 @@ impl RpcClient {
             writer,
             next_id: 0,
             ahead: BTreeMap::new(),
+            notifications: Vec::new(),
+            received_raw: Vec::new(),
         };
         let mut hello = json!({
             "protocol_version": "0.1",
@@ -236,6 +337,68 @@ impl RpcClient {
         }
         client.call("hello", &hello).await;
         client
+    }
+
+    async fn grant_credits(&mut self, id: u64, credits: u32) {
+        let line = json!({
+            "jsonrpc": "2.0",
+            "method": "$/credit",
+            "params": { "id": id, "credits": credits },
+        });
+        self.writer
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
+    async fn read_next_line(&mut self) -> Value {
+        let line = self.lines.next_line().await.unwrap().unwrap();
+        self.received_raw.push(line.clone());
+        serde_json::from_str(&line).unwrap()
+    }
+
+    async fn next_events_for(&mut self, stream_id: u64) -> Vec<Value> {
+        if let Some(pos) = self.notifications.iter().position(|msg| {
+            msg["method"] == "$/events" && msg["params"]["id"].as_u64() == Some(stream_id)
+        }) {
+            let msg = self.notifications.remove(pos);
+            return msg["params"]["events"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+        }
+        loop {
+            let msg = self.read_next_line().await;
+            if msg.get("method").is_some() {
+                if msg["method"] == "$/events" && msg["params"]["id"].as_u64() == Some(stream_id) {
+                    return msg["params"]["events"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                }
+                self.notifications.push(msg);
+                continue;
+            }
+            if let Some(got) = msg["id"].as_u64() {
+                self.ahead.insert(got, msg);
+            }
+        }
+    }
+
+    fn drain_events_for(&mut self, stream_id: u64) -> Vec<Value> {
+        let mut matched = Vec::new();
+        let mut kept = Vec::new();
+        for msg in self.notifications.drain(..) {
+            if msg["method"] == "$/events" && msg["params"]["id"].as_u64() == Some(stream_id) {
+                if let Some(events) = msg["params"]["events"].as_array() {
+                    matched.extend(events.iter().cloned());
+                }
+            } else {
+                kept.push(msg);
+            }
+        }
+        self.notifications = kept;
+        matched
     }
 
     async fn start(&mut self, method: &str, params: &Value) -> u64 {
@@ -271,9 +434,9 @@ impl RpcClient {
             return msg;
         }
         loop {
-            let line = self.lines.next_line().await.unwrap().unwrap();
-            let msg: Value = serde_json::from_str(&line).unwrap();
+            let msg = self.read_next_line().await;
             if msg.get("method").is_some() {
+                self.notifications.push(msg);
                 continue;
             }
             match msg["id"].as_u64() {
@@ -1309,4 +1472,363 @@ fn human_pause_suspends_wait_enforces_action_respects_schedule_cap_and_handles_b
         assert_eq!(audit[0]["details"]["by"], json!("browser"));
         assert_eq!(audit[0]["details"]["closed"], json!("browser"));
     }
+}
+
+/// While a Human pause holds a page, a Client acting for a model (`mcp`)
+/// observes nothing of it: its reads (`page.read`), DOM snapshots
+/// (`page.formats`), and evaluations (`page.evaluate`) wait and complete only
+/// after the pause ends; the page's events during the pause (`page.on`) are
+/// withheld from it while the Run trace (`trace/pauses.jsonl`) marks the gap;
+/// the program's own code (`rust`) reads the page and receives its events
+/// during the pause (positive control); and a value typed by the person during
+/// the pause is absent from everything the model client received (Secret
+/// canary).
+///
+/// Covers: story:4-61, operation:page.pause, operation:page.read, operation:page.formats, operation:page.evaluate, operation:page.on
+#[test]
+fn model_client_observes_nothing_during_human_pause_while_program_reads_normally() {
+    use goodfetch_engine::daemon::{DaemonEnd, DaemonOptions, Drain, Holds, Succession};
+    use goodfetch_engine::ops::Ops;
+    use goodfetch_protocol::daemon::DaemonEndpoint;
+    use goodfetch_test_support::{Canaries, Output, SecretKind};
+    use std::sync::Arc;
+    use tokio_util::sync::CancellationToken;
+
+    struct Pick;
+    impl Succession for Pick {
+        fn is_pick(&self) -> bool {
+            true
+        }
+        fn begin_handover(&self) -> Box<dyn Send> {
+            Box::new(())
+        }
+    }
+
+    let home = tempfile::tempdir().unwrap();
+    let (launcher, browsers) = Launcher::scripted(None);
+    let engine = engine(Metrics::none(), launcher);
+    let (action_tx, action_rx) = mpsc::channel(16);
+
+    let mut canaries = Canaries::new(0x0659);
+    let typed_secret = canaries.plant(SecretKind::TypedPassword).value().to_owned();
+    let secret_for_driver = typed_secret.clone();
+
+    let model_received = runtime().block_on(async {
+        let (network, dialer) = transport::in_memory();
+        let socket = home.path().join("daemon.sock");
+        let (listener, _) = Network::InMemory(network)
+            .listen(&socket)
+            .expect("invariant: an in-memory listener");
+        let shutdown = CancellationToken::new();
+        let shutdown_driver = shutdown.clone();
+        let driver = async {
+            let mut program = RpcClient::connect(&dialer, "rust", Value::Null).await;
+            let mut model = RpcClient::connect(&dialer, "mcp", Value::Null).await;
+            let mut person = RpcClient::connect(&dialer, "cli", Value::Null).await;
+
+            program
+                .call("run.start", &json!({ "run_id": RUN, "settings": {} }))
+                .await;
+            let session = program
+                .call("run.new_session", &json!({ "run_id": RUN }))
+                .await;
+            let opened = program
+                .call(
+                    "session.new_page",
+                    &json!({ "session_id": session["session_id"] }),
+                )
+                .await;
+            let page_id = opened["page_id"].clone();
+
+            // Arm `page.on("request")` on both the program and the model client.
+            let prog_on = program
+                .start(
+                    "page.on",
+                    &json!({ "page_id": page_id, "event": "request" }),
+                )
+                .await;
+            program.grant_credits(prog_on, 32).await;
+            let model_on = model
+                .start(
+                    "page.on",
+                    &json!({ "page_id": page_id, "event": "request" }),
+                )
+                .await;
+            model.grant_credits(model_on, 32).await;
+            // Let both `page.on` listeners arm on the page before pausing.
+            program
+                .call(
+                    "page.evaluate",
+                    &json!({ "page_id": page_id, "function": "() => 1" }),
+                )
+                .await;
+            model
+                .call(
+                    "page.evaluate",
+                    &json!({ "page_id": page_id, "function": "() => 1" }),
+                )
+                .await;
+
+            // Start the Human pause and wait until `run.progress` reports it.
+            let before = program
+                .call("run.progress", &json!({ "run_id": RUN }))
+                .await;
+            let pause_id = program
+                .start(
+                    "page.pause",
+                    &json!({
+                        "page_id": page_id,
+                        "reason": "Sign in manually",
+                        "timeout": null
+                    }),
+                )
+                .await;
+            let paused_progress = program
+                .call(
+                    "run.progress",
+                    &json!({ "run_id": RUN, "after": before["position"] }),
+                )
+                .await;
+            assert_eq!(paused_progress["pauses"].as_array().unwrap().len(), 1);
+
+            // Person types their secret on the login page during the pause.
+            let secret_html = format!("<html><body><p>{secret_for_driver}</p></body></html>");
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            action_tx
+                .send(BrowserAction::SetContent {
+                    html: secret_html,
+                    text: secret_for_driver.clone(),
+                    ack: ack_tx,
+                })
+                .await
+                .unwrap();
+            ack_rx.await.unwrap();
+
+            // Positive control: the program's own code reads the page during the pause.
+            let prog_eval = program
+                .call(
+                    "page.evaluate",
+                    &json!({
+                        "page_id": page_id,
+                        "function": "() => document.body.innerText"
+                    }),
+                )
+                .await;
+            assert_eq!(prog_eval["value"], json!(secret_for_driver));
+            let prog_read = program
+                .call(
+                    "page.read",
+                    &json!({
+                        "page_id": page_id,
+                        "fields": { "body": { "locator": { "kind": "css", "selector": "p" } } }
+                    }),
+                )
+                .await;
+            assert_eq!(prog_read["values"]["body"], json!(secret_for_driver));
+
+            // Queue model client's read, DOM snapshot (`page.formats`), and evaluation
+            // while the pause holds the page: all three must wait.
+            let model_read_id = model
+                .start(
+                    "page.read",
+                    &json!({
+                        "page_id": page_id,
+                        "fields": { "body": { "locator": { "kind": "css", "selector": "p" } } }
+                    }),
+                )
+                .await;
+            let model_snapshot_id = model
+                .start(
+                    "page.formats",
+                    &json!({
+                        "page_id": page_id,
+                        "formats": { "text": true }
+                    }),
+                )
+                .await;
+            let model_eval_id = model
+                .start(
+                    "page.evaluate",
+                    &json!({
+                        "page_id": page_id,
+                        "function": "() => document.body.innerText"
+                    }),
+                )
+                .await;
+
+            // Emit a network request carrying the person's typed secret during the pause.
+            action_tx
+                .send(BrowserAction::EmitRequest {
+                    request_id: "login-submit".to_owned(),
+                    url: "https://example.test/login/submit".to_owned(),
+                    post_data: Some(format!("password={secret_for_driver}")),
+                })
+                .await
+                .unwrap();
+
+            // Positive control: the program's `page.on("request")` receives it during the pause.
+            let prog_events = program.next_events_for(prog_on).await;
+            assert!(
+                prog_events
+                    .iter()
+                    .any(|e| e["data"]["url"] == json!("https://example.test/login/submit")),
+                "program listener must receive in-pause event: {prog_events:?}"
+            );
+
+            // Confirm the model client received NO response or event while paused
+            // (a fresh control call on `run.progress` answers on the same connection
+            // ahead of every held page call).
+            let during_progress = model.call("run.progress", &json!({ "run_id": RUN })).await;
+            assert_eq!(during_progress["pauses"].as_array().unwrap().len(), 1);
+            assert!(
+                !model.ahead.contains_key(&model_read_id)
+                    && !model.ahead.contains_key(&model_snapshot_id)
+                    && !model.ahead.contains_key(&model_eval_id),
+                "model reads/snapshots must still be waiting during Human pause: {:?}",
+                model.ahead
+            );
+            assert!(
+                model.drain_events_for(model_on).is_empty(),
+                "model listener must receive no events during Human pause"
+            );
+
+            // Person finishes login: page moves to the post-login dashboard (no secret).
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            action_tx
+                .send(BrowserAction::SetContent {
+                    html: "<html><body><p>Dashboard ready</p></body></html>".to_owned(),
+                    text: "Dashboard ready".to_owned(),
+                    ack: ack_tx,
+                })
+                .await
+                .unwrap();
+            ack_rx.await.unwrap();
+            let answered = person
+                .call(
+                    "page.pause_answer",
+                    &json!({ "page_id": page_id, "answer": "done" }),
+                )
+                .await;
+            assert_eq!(answered["accepted"], json!(true));
+            let pause_result = program.answer(pause_id).await;
+            assert_eq!(pause_result["result"]["resolved_by"], json!("person"));
+
+            // Now the model client's held read, snapshot, and evaluate complete with
+            // ONLY post-pause content.
+            let model_read = model.answer(model_read_id).await;
+            assert_eq!(
+                model_read["result"]["values"]["body"],
+                json!("Dashboard ready"),
+                "model page.read after pause: {model_read}"
+            );
+            let model_snapshot = model.answer(model_snapshot_id).await;
+            assert!(
+                model_snapshot["result"]["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Dashboard ready"),
+                "model page.formats snapshot after pause: {model_snapshot}"
+            );
+            let model_eval = model.answer(model_eval_id).await;
+            assert_eq!(
+                model_eval["result"]["value"],
+                json!("Dashboard ready"),
+                "model page.evaluate after pause: {model_eval}"
+            );
+
+            // Post-pause event IS delivered to the model client's `page.on` listener
+            // (and never the withheld login-submit request).
+            action_tx
+                .send(BrowserAction::EmitRequest {
+                    request_id: "after-login".to_owned(),
+                    url: "https://example.test/api/dashboard".to_owned(),
+                    post_data: None,
+                })
+                .await
+                .unwrap();
+            let model_events = model.next_events_for(model_on).await;
+            assert_eq!(model_events.len(), 1);
+            assert_eq!(
+                model_events[0]["data"]["url"],
+                json!("https://example.test/api/dashboard")
+            );
+
+            program.cancel(prog_on).await;
+            model.cancel(model_on).await;
+            program.call("run.finish", &json!({ "run_id": RUN })).await;
+            let raw = model.received_raw.join("\n");
+            person.close().await;
+            model.close().await;
+            program.close().await;
+            shutdown_driver.cancel();
+            raw
+        };
+
+        let dependencies = Dependencies {
+            clock: Clock::paused(SystemTime::UNIX_EPOCH),
+            ..dependencies(home.path())
+        };
+        let options = DaemonOptions {
+            token: TOKEN.to_owned(),
+            endpoint: DaemonEndpoint::Unix(socket),
+            pid: 1,
+            idle_timeout: Duration::from_secs(60),
+            keep_alive: false,
+            holds: Holds::new(),
+            succession: Arc::new(Pick),
+            drain: Drain {
+                asked: Some(shutdown),
+                grace: Duration::from_secs(5),
+            },
+            install: None,
+            ops: Ops::default(),
+            websocket: None,
+            accounts: None,
+            live_view: None,
+            http_listener: None,
+        };
+        let (ended, raw, ()) = tokio::join!(
+            engine.run_daemon(listener, dependencies, options),
+            driver,
+            scripted_browser(browsers, action_rx),
+        );
+        assert!(
+            matches!(ended, DaemonEnd::Drained | DaemonEnd::Idle),
+            "daemon ended unexpectedly: {ended:?}"
+        );
+        raw
+    });
+
+    // Secret canary check: the person's typed value is absent from everything
+    // the model client received.
+    let leaks = canaries
+        .leaks(&[Output::Read {
+            name: "model-client-wire",
+            bytes: model_received.as_bytes(),
+        }])
+        .unwrap();
+    assert!(
+        leaks.is_empty(),
+        "person's typed secret leaked to model client: {leaks:?}"
+    );
+    assert!(
+        !model_received.contains(&typed_secret),
+        "raw typed secret appeared on model client wire"
+    );
+
+    // Run trace marks the gap in `trace/pauses.jsonl`.
+    let trace = pause_trace_lines(home.path());
+    assert_eq!(trace.len(), 1);
+    assert_eq!(trace[0]["ended"], json!("done"));
+    assert_eq!(trace[0]["model_observation_gap"], json!(true));
+    assert!(trace[0]["since"].as_str().is_some());
+    assert!(trace[0]["ended_at"].as_str().is_some());
+    assert!(
+        trace[0]["events_withheld_from_models"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "Run trace must record withheld events during the Human pause gap: {}",
+        trace[0]
+    );
 }

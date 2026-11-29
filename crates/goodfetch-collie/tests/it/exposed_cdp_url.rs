@@ -79,7 +79,12 @@ fn on_an_exposed_daemon_a_loopback_cdp_url_is_refused() {
     ));
     let mut daemon = Foreground::start(&env, COLLIE, &[]);
     let endpoint = daemon.serving();
+    let setup_code = daemon
+        .setup_code()
+        .expect("fresh Exposed Daemon logs setup code");
     let mut client = opened(&env, &endpoint);
+    let setup = client.call(0, "daemon.setup", &json!({ "code": setup_code }));
+    assert!(setup.get("result").is_some(), "{setup}");
     let source = json!({ "kind": "cdp_url", "url": url });
     let project = json!({
         "path": "goodfetch.toml",

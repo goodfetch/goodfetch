@@ -61,7 +61,7 @@ impl Holding<'_> {
         if held.every_learned.holds() {
             return Ok(None);
         }
-        self.visits.spilled_lookups.add(1);
+        self.spilled_lookup();
         self.reads_state();
         read()
     }
@@ -100,10 +100,11 @@ impl Holding<'_> {
         within: Option<&[(String, String)]>,
     ) -> rusqlite::Result<()> {
         let tag = self.committed;
-        let held = &mut *self.held;
-        if held.budget.bytes() == 0 {
+        if self.held.budget.bytes() == 0 {
             return Ok(());
         }
+        self.reads_state();
+        let held = &mut *self.held;
         let inside = |identity: &str| {
             within.is_none_or(|ranges| {
                 ranges
@@ -120,7 +121,6 @@ impl Holding<'_> {
         for id in dropped {
             held.entries.remove(id);
         }
-        self.visits.reads_state(self.admitting);
         let whole = match within {
             None => held.hold_learned(
                 &mut connection.prepare_cached(EVERY_LEARNED)?.query([])?,
@@ -145,7 +145,7 @@ impl Holding<'_> {
                     read: whole,
                     spilled: false,
                 };
-                held.journal.under(tag).learned_read = true;
+                held.journal.record_learned_read(tag);
             }
             Some(_) => held.every_learned.spilled |= !whole,
         }
@@ -181,7 +181,7 @@ impl Held {
                 self.entries.remove(id);
                 return Ok(false);
             }
-            self.journal.under(tag).changes.push((id, Before::Absent));
+            self.journal.record_change(tag, id, Before::Absent);
         }
         Ok(true)
     }

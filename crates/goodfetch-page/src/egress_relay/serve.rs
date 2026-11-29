@@ -156,7 +156,7 @@ pub(crate) trait Observe: Sync {
     /// A connection for `authority` met the upstream proxy as `met`.
     fn upstream(&self, authority: &str, met: Met);
     /// A client gave no credentials, or wrong ones when `given`.
-    fn unauthenticated(&self, given: bool);
+    fn unauthenticated(&self, given: bool) -> impl Future<Output = ()> + Send;
     /// The relay terminated a connection to `host` and relayed it, through
     /// `used` when an exception let it pass (ADR 0042).
     fn terminated(&self, host: &str, used: Option<&ExceptionUsed>);
@@ -251,7 +251,7 @@ where
     };
     let given = head.authorization.as_deref().unwrap_or_default();
     if !same_token(given, &relaying.authorization) {
-        observe.unauthenticated(head.authorization.is_some());
+        observe.unauthenticated(head.authorization.is_some()).await;
         let _ = browser.write_all(AUTHENTICATE).await;
         return Served::Unauthenticated;
     }
@@ -914,7 +914,7 @@ where
             .as_deref()
             .is_some_and(|given| !same_token(given, &relaying.authorization));
         if other {
-            observe.unauthenticated(true);
+            observe.unauthenticated(true).await;
             let _ = to_browser.write_all(AUTHENTICATE).await;
             return Served::Unauthenticated;
         }

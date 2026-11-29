@@ -452,7 +452,7 @@ impl serve::Observe for Unobserved {
     fn reached(&self, _: &str) {}
     fn refused(&self, _: &goodfetch_engine::egress::Refused, _: &str) {}
     fn upstream(&self, _: &str, _: serve::Met) {}
-    fn unauthenticated(&self, _: bool) {}
+    async fn unauthenticated(&self, _: bool) {}
     fn terminated(&self, _: &str, _: Option<&goodfetch_engine::tls::ExceptionUsed>) {}
     fn stopped(&self, _: &str, _: &str, _: &terminate::Stop) {}
     fn client_hello(&self, _: &str, _: client_hello::ClientHello) {}
@@ -627,11 +627,14 @@ pub(crate) fn terminated() -> Terminated {
             goodfetch_engine::secrets::ExceptionHosts::default(),
         )
         .expect("invariant: the domain is a domain"),
-        examiner: goodfetch_engine::tls::Trust::default_roots()
-            .with_trusted_cas("example.test", vec![authority_der.into()])
-            .expect("invariant: the domain is a domain")
-            .examiner(goodfetch_engine::clock::Clock::system()),
+        examiner: Arc::new(
+            goodfetch_engine::tls::Trust::default_roots()
+                .with_trusted_cas("example.test", vec![authority_der.into()])
+                .expect("invariant: the domain is a domain")
+                .examiner(goodfetch_engine::clock::Clock::system()),
+        ),
         trust: goodfetch_engine::tls::Trust::default_roots(),
+        client_certificates: goodfetch_engine::tls::ClientCertificates::default(),
         application_settings: Arc::default(),
         sessions: Arc::default(),
     };

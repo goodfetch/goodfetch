@@ -531,12 +531,8 @@ impl Stored {
         asks: HopAsk,
     ) -> rusqlite::Result<goodfetch_frontier::Hop> {
         match asks {
-            HopAsk::Check => goodfetch_frontier::admit_hop(
+            HopAsk::Check => self.invariants.frontier().admit_hop(
                 connection,
-                (
-                    self.invariants.frontier().scope(),
-                    self.invariants.frontier().unwritten(),
-                ),
                 &self.egress,
                 &hop.crawl_request,
                 (&hop.url, &hop.method, hop.body.as_deref()),

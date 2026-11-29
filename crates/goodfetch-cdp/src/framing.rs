@@ -123,6 +123,12 @@ impl Framer {
             self.buffer = BytesMut::from(&self.buffer[..]);
         }
     }
+
+    /// Whether the buffer holds no more room than it keeps once what it holds
+    /// fits that room.
+    fn room_bounded(&self) -> bool {
+        self.buffer.len() > self.kept || self.buffer.capacity() <= self.kept
+    }
 }
 
 /// The ID of the command the message opening with `bytes` answers, when it
@@ -216,9 +222,7 @@ pub(crate) fn fuzz_frames(stream: &[u8], cuts: &[u8], limit: usize) -> Vec<Bytes
             came_out = true;
         }
         assert!(
-            !came_out
-                || framer.buffer.len() > framer.kept
-                || framer.buffer.capacity() <= framer.kept,
+            !came_out || framer.room_bounded(),
             "the buffer lets go of a large message's room once it was read"
         );
     }

@@ -1189,21 +1189,7 @@ struct NotRunYet {
     capped: bool,
 }
 
-const fn working_copy_row(name: &'static str, builder: &'static str) -> NotRunYet {
-    NotRunYet {
-        name,
-        family: "B3",
-        builder,
-        capped: true,
-    }
-}
-
-/// The ticket that builds the Working-copy update (E7) and the one that moves
-/// its merge into the Merge host.
-const WORKING_COPY: &str = "#1689";
-const MERGE_HOST: &str = "#1998";
-
-const NOT_RUN_YET: [NotRunYet; 25] = [
+const NOT_RUN_YET: [NotRunYet; 17] = [
     NotRunYet {
         name: "F5.messages_no_hook",
         family: "B1",
@@ -1260,14 +1246,6 @@ const NOT_RUN_YET: [NotRunYet; 25] = [
         builder: "#807",
         capped: false,
     },
-    working_copy_row("E7.merge_round_trips", MERGE_HOST),
-    working_copy_row("E7.document_loads", WORKING_COPY),
-    working_copy_row("E7.document_encodes", WORKING_COPY),
-    working_copy_row("E7.opens", WORKING_COPY),
-    working_copy_row("E7.prepares", WORKING_COPY),
-    working_copy_row("E7.transactions", WORKING_COPY),
-    working_copy_row("E7.syncs", WORKING_COPY),
-    working_copy_row("E7.encodes", WORKING_COPY),
     // A relayed viewer's frame is sealed per fragment once the relay
     // carries the Live view channel.
     NotRunYet {
@@ -1407,7 +1385,7 @@ pub(crate) struct Arguments {
     /// Only this family's rows (B1, B2, B3, B4).
     #[arg(long)]
     family: Option<String>,
-    /// Only this path's rows (F1 to F4, C1 to C6, E1 to E7).
+    /// Only this path's rows (F1 to F6, C1 to C7, E1 to E6).
     #[arg(long)]
     path: Option<String>,
     /// Only this row, by its name in the register (F1.parses), each of its

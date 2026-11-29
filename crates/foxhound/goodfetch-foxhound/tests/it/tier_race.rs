@@ -512,6 +512,10 @@ fn race_escalating(
 
 /// The data of each Record of the dataset `pages` the run file of `run_id`
 /// holds, in order.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+)]
 fn pages(env: &TestEnv, run_id: &str) -> Vec<Value> {
     run_file(env, run_id)
         .prepare("SELECT data FROM records WHERE dataset = 'pages' ORDER BY rowid")

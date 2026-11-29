@@ -2874,3 +2874,12 @@ milestone = "M4 Everything else"
 journey = true
 product = "foxhound"
 status = "active"
+
+[[story]]
+id = 1137
+title = "As an agent builder, I want Foxhound's Framework adapters (`@goodfetch/foxhound-ai-sdk`, `@goodfetch/foxhound-langchain`, `@goodfetch/foxhound-mastra`, `goodfetch-foxhound-langchain`) generated from Foxhound's catalog by profile (default `crawl`) with Collie's tools included, MCP projection parity, tool-error formatting, and no kept-off operations, so that an agent built with my framework can start a crawl and read its Records **(shape)** (ADRs 0011, 0070, 0095; AI-06)."
+milestone = "M2 Client surfaces"
+journey = false
+not_journey = "reach"
+product = "foxhound"
+status = "active"

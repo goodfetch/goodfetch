@@ -79,6 +79,7 @@ if TYPE_CHECKING:
     from goodfetch_collie_client.connection import EngineInfo
     from goodfetch_collie_client.engine_choice import EngineChoice
     from goodfetch_collie_client.generated.models import (
+        Form,
         Recording,
         SettingsExplanation,
     )
@@ -483,13 +484,16 @@ class AsyncFoxhound(AsyncConnection):
         params: Mapping[str, JsonValue] | None = None,
         *,
         timeout: timedelta | NotGiven | None = not_given,
+        form: Form | str | None = None,
     ) -> JsonValue:
         """Sends `operation`, one acting on no value, as the wire's JSON (ADR 0099).
 
         As `AsyncCollie.call`: the way down to an operation the SDK does
-        not generate, such as `run.list`.
+        not generate, such as `run.list`. `form` optionally overrides the
+        naming form the engine renders error messages and `fix` hints in
+        (e.g. `"tool"` for Framework adapters).
         """
-        sent = raw_params(operation, params, timeout)
+        sent = raw_params(operation, params, timeout, form=form)
         return await self._connection.raw(operation, sent)
 
     async def explain_settings(
@@ -916,9 +920,10 @@ class Foxhound(Connection):
         params: Mapping[str, JsonValue] | None = None,
         *,
         timeout: timedelta | NotGiven | None = not_given,
+        form: Form | str | None = None,
     ) -> JsonValue:
         """Sends `operation`, as `AsyncFoxhound.call` does, and waits for its result."""
-        sent = raw_params(operation, params, timeout)
+        sent = raw_params(operation, params, timeout, form=form)
         try:
             return self._loop.call(
                 functools.partial(self._connection.raw, operation, sent)

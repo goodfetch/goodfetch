@@ -1,0 +1,5015 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`@goodfetch/foxhound-langchain MCP projection parity > exposes the crawl profile matching the MCP projection with no kept-off operations > foxhound-langchain-crawl-tools 1`] = `
+[
+  {
+    "description": "Starts a crawl from its seeds, and answers once its Run is started. The engine then leases each work item to the program's handler as a \`crawl_request.handle\` request, and the crawl's Run finishes once every work item is done, or, with \`crawl.keep_alive\`, once \`run.finish\` lets it and every work item is done. A Run ID works as \`run.start\`'s.",
+    "inputSchema": {
+      "$defs": {
+        "Asked": {
+          "const": true,
+          "description": "The format, with its default options.",
+        },
+        "CrawlDeclaration": {
+          "additionalProperties": false,
+          "description": "A crawl declared as data: the engine handles each of its requests
+itself, by the request's Label's \`follow\` and \`extract\`. A start naming
+it declares no Label and no Dataset of its own, else it fails with
+\`invalid_params\`, and never with \`extraction\` too, else it fails with
+\`setting_invalid\`; \`extraction\` is its one-Label shorthand.",
+          "properties": {
+            "datasets": {
+              "arrived_in": "0.1",
+              "description": "Its Datasets, as \`crawl.start\`'s \`datasets\`, which its Labels'
+\`extract\` fills.",
+              "items": {
+                "$ref": "#/$defs/DatasetDeclaration",
+              },
+              "type": "array",
+            },
+            "labels": {
+              "arrived_in": "0.1",
+              "description": "Its Labels, in order, each with what its pages follow and extract.",
+              "items": {
+                "$ref": "#/$defs/DeclaredLabel",
+              },
+              "type": "array",
+            },
+            "seeds": {
+              "arrived_in": "0.1",
+              "description": "The requests the crawl starts from, after the start's own \`seeds\`,
+of which the start still names at least one, each request seed
+naming a Label it declares; none by default.",
+              "items": {
+                "$ref": "#/$defs/Seed",
+              },
+              "type": "array",
+            },
+            "settings": {
+              "additionalProperties": true,
+              "arrived_in": "0.1",
+              "description": "Its Run's settings, nested by key, only those a Recipe may set,
+beneath the start's own \`settings\`, which win key by key, each
+key's value whole.",
+              "type": "object",
+            },
+          },
+          "required": [
+            "labels",
+          ],
+          "type": "object",
+        },
+        "CrawlExtraction": {
+          "additionalProperties": false,
+          "description": "What a crawl with no handler reads from each page it fetches (spec
+#582's code-free crawls; ADR 0103): the engine declares the Label
+[\`CODE_FREE_LABEL\`] and the Dataset [\`CODE_FREE_DATASET\`], keyed by
+\`url\`, whose JSON Schema is generated from \`formats\`, and commits one
+Record per page fetched: the page's formats, as \`page.formats\` answers
+them (its \`url\` the document's, after redirects), its response's
+\`status\` and \`fetched_at\`, when the engine read it, and its named
+\`fields\`, each read by a locator and given by a Value transform (ADR
+0123).",
+          "properties": {
+            "fields": {
+              "additionalProperties": {
+                "$ref": "#/$defs/PageField",
+              },
+              "arrived_in": "0.1",
+              "description": "The named fields each page's Record holds beside its formats, by
+name, which no format's property and neither \`status\` nor
+\`fetched_at\` may take, each a value field, a list or rows read as
+\`page.read\` reads them (ADR 0147); a field the page does not give
+is null, and the Record's Provenance names why (\`unread_fields\`);
+none by default.",
+              "type": "object",
+            },
+            "follow": {
+              "$ref": "#/$defs/ExtractionFollow",
+              "arrived_in": "0.1",
+              "default": "scope",
+              "description": "Which pages the crawl fetches beyond its seeds: \`scope\` by default.",
+            },
+            "formats": {
+              "$ref": "#/$defs/FormatsRequest",
+              "arrived_in": "0.1",
+              "description": "The formats each page's Record holds, as \`page.formats\` takes them.",
+            },
+          },
+          "required": [
+            "formats",
+          ],
+          "type": "object",
+        },
+        "CrawlHookDeclaration": {
+          "additionalProperties": false,
+          "description": "One Hook in code a crawl declares, in \`crawl.start\`'s \`hooks\`, which
+list them in the order declared: per stage, they run in that order,
+after the Hooks named in settings (ADR 0104).",
+          "properties": {
+            "datasets": {
+              "arrived_in": "0.1",
+              "description": "At \`before_record_commit\`, the Datasets whose Records it runs for;
+absent for every Dataset.",
+              "items": {
+                "type": "string",
+              },
+              "type": [
+                "array",
+                "null",
+              ],
+            },
+            "labels": {
+              "arrived_in": "0.1",
+              "description": "The Labels whose requests it runs for; absent for every Label.",
+              "items": {
+                "type": "string",
+              },
+              "type": [
+                "array",
+                "null",
+              ],
+            },
+            "name": {
+              "arrived_in": "0.1",
+              "description": "Its name, which \`crawl_hook.handle\` and \`hook_failed\` carry.",
+              "type": "string",
+            },
+            "stage": {
+              "$ref": "#/$defs/CrawlHookStage",
+              "arrived_in": "0.1",
+              "description": "The stage it runs at.",
+            },
+          },
+          "required": [
+            "name",
+            "stage",
+          ],
+          "type": "object",
+        },
+        "CrawlHookStage": {
+          "description": "A stage whose answer changes the work, where a crawl's Hooks in code
+run (ADR 0104), by the catalog's name. The observe-only stages reach
+Plugins and Script Hooks only.",
+          "oneOf": [
+            {
+              "const": "before_request",
+              "description": "Before each fetch of a request, its retries included.",
+              "type": "string",
+            },
+            {
+              "const": "after_response",
+              "description": "After the request's final response, redirects followed.",
+              "type": "string",
+            },
+            {
+              "const": "before_navigation",
+              "description": "Before a navigation to the request's URL, on the tiers that
+navigate.",
+              "type": "string",
+            },
+            {
+              "const": "after_navigation",
+              "description": "After that navigation.",
+              "type": "string",
+            },
+            {
+              "const": "page_ready",
+              "description": "Just before the handler, with its page, on every tier.",
+              "type": "string",
+            },
+            {
+              "const": "before_record_commit",
+              "description": "Before each Record the attempt staged commits.",
+              "type": "string",
+            },
+          ],
+          "open": true,
+        },
+        "CrawlStartParams": {
+          "additionalProperties": false,
+          "description": "What \`crawl.start\` takes.",
+          "properties": {
+            "checkpoint": {
+              "arrived_in": "0.1",
+              "description": "A Checkpoint to resume from, a path on the engine's machine, which
+becomes the Run's state in this engine's run folder (ADRs 0002 and
+0104): lets a program whose crawl declares Hooks in code resume the
+Run from a Checkpoint on another engine while declaring its Hooks
+again. Requires \`run_id\`.",
+              "type": [
+                "string",
+                "null",
+              ],
+            },
+            "datasets": {
+              "arrived_in": "0.1",
+              "description": "The crawl's Datasets, each with its JSON Schema and its key (ADR
+0103): a second of one name fails the start with
+\`dataset_duplicate\`, and a key on a field the schema does not
+require with \`dataset_key_invalid\`. Its handlers push Records only
+into these.",
+              "items": {
+                "$ref": "#/$defs/DatasetDeclaration",
+              },
+              "type": "array",
+            },
+            "declaration": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CrawlDeclaration",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The crawl as data (ADR 0103): its Labels, what each of their pages
+follows and extracts, its Datasets, settings and more seeds, which
+the engine handles itself as it does \`extraction\`, its one-Label
+shorthand. Such a start declares no Label and no Dataset of its own,
+else it fails with \`invalid_params\`, and names no \`extraction\`, else
+it fails with \`setting_invalid\`.",
+            },
+            "detached": {
+              "arrived_in": "0.1",
+              "description": "Whether the Run outlives the Connection that started it (ADR 0102),
+as a Recipe's run does: only a code-free crawl with no Hook, started
+on a Daemon, detaches, and any other such start fails with
+\`detach_unsupported\`.",
+              "type": "boolean",
+            },
+            "extraction": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CrawlExtraction",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "What a crawl with no handler reads from each page (a code-free
+crawl, ADR 0103): the engine handles each request itself and
+declares the Label and the Dataset it commits into, so such a start
+declares no Dataset of its own, else it fails with
+\`invalid_params\`. None for a crawl whose program handles its
+requests.",
+            },
+            "hooks": {
+              "arrived_in": "0.1",
+              "description": "The crawl's Hooks in code, in the order declared (ADR 0104). Never
+kept in the Run's state: a start that resumes the Run declares them
+again.",
+              "items": {
+                "$ref": "#/$defs/CrawlHookDeclaration",
+              },
+              "type": "array",
+            },
+            "labels": {
+              "additionalProperties": {
+                "$ref": "#/$defs/LabelDeclaration",
+              },
+              "arrived_in": "0.1",
+              "description": "The crawl's Labels, by name, each with its Payload's JSON Schema or
+none, and its own settings (ADRs 0082 and 0093): a scope between the
+Run and its requests. A Payload of a declared schema is checked
+against it at every enqueue. A seed, a sitemap rule or an enqueue
+naming a Label the crawl does not declare fails with
+\`label_unknown\`, and so does a start under the ID of a Run with
+pending requests of a Label no longer declared, before any work; a
+code-free crawl declares its own Label.",
+              "type": "object",
+            },
+            "limits": {
+              "arrived_in": "0.1",
+              "description": "The Run's own Limits, as \`run.start\` takes them (ADRs 0041 and
+0080): at most one per Usage kind and currency. A start that names
+the Run again lowers them and never raises them (ADR 0102).",
+              "items": {
+                "$ref": "#/$defs/RunLimit",
+              },
+              "type": "array",
+            },
+            "project": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectSettings",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The project configuration the Client found, layer 3 (ADR 0083).",
+            },
+            "recording": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Recording",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The Response recording the crawl replays or records (ADR 0105).",
+            },
+            "run_id": {
+              "arrived_in": "0.1",
+              "description": "The Run's ID, as \`run.start\` takes it.",
+              "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$",
+              "type": [
+                "string",
+                "null",
+              ],
+            },
+            "seeds": {
+              "$ref": "#/$defs/Seeds",
+              "arrived_in": "0.1",
+              "description": "The requests the crawl starts from.",
+            },
+            "settings": {
+              "additionalProperties": true,
+              "arrived_in": "0.1",
+              "description": "The Run's settings, nested by key: the run layer (ADR 0083).",
+              "type": "object",
+            },
+            "tags": {
+              "$ref": "#/$defs/Tags",
+              "arrived_in": "0.1",
+              "description": "The Run's opaque tags.",
+            },
+          },
+          "required": [
+            "seeds",
+          ],
+          "type": "object",
+        },
+        "DatasetDeclaration": {
+          "additionalProperties": false,
+          "description": "One Dataset a crawl declares (ADR 0103): its name, the JSON Schema its
+Records are checked against, and the top-level fields that identify one
+Record.",
+          "properties": {
+            "key": {
+              "arrived_in": "0.1",
+              "description": "The top-level fields that identify one Record, each one the schema
+requires; none when no field does.",
+              "items": {
+                "type": "string",
+              },
+              "type": "array",
+            },
+            "name": {
+              "arrived_in": "0.1",
+              "description": "Its name, unique in the crawl.",
+              "type": "string",
+            },
+            "schema": {
+              "arrived_in": "0.1",
+              "description": "The JSON Schema its Records are checked against, the side the
+program's schema parses from; none takes any JSON object (ADR 0082).",
+            },
+          },
+          "required": [
+            "name",
+          ],
+          "type": "object",
+        },
+        "DeclaredExtract": {
+          "additionalProperties": false,
+          "description": "One Record a page of a declared Label pushes into \`dataset\`: its named
+\`fields\`, read as \`extraction\`'s are and written in the order declared;
+a field name repeats across one Label's extracts only as one field,
+read once for them all.",
+          "properties": {
+            "dataset": {
+              "arrived_in": "0.1",
+              "description": "The Dataset it pushes into, one the declaration declares.",
+              "type": "string",
+            },
+            "fields": {
+              "additionalProperties": {
+                "$ref": "#/$defs/PageField",
+              },
+              "arrived_in": "0.1",
+              "description": "Its named fields, by name, each a value field, a list or rows.",
+              "type": "object",
+            },
+          },
+          "required": [
+            "dataset",
+            "fields",
+          ],
+          "type": "object",
+        },
+        "DeclaredLabel": {
+          "additionalProperties": false,
+          "description": "One Label of a [\`CrawlDeclaration\`]: as \`crawl.start\`'s \`labels\` declare
+one, with what each of its pages follows and extracts.",
+          "properties": {
+            "extract": {
+              "arrived_in": "0.1",
+              "description": "The Records each of its pages pushes, one per entry; none by
+default.",
+              "items": {
+                "$ref": "#/$defs/DeclaredExtract",
+              },
+              "type": "array",
+            },
+            "follow": {
+              "arrived_in": "0.1",
+              "description": "The links each of its pages enqueues, rule by rule, each as
+\`enqueueLinks\` admits them; none by default.",
+              "items": {
+                "$ref": "#/$defs/FollowRule",
+              },
+              "type": "array",
+            },
+            "name": {
+              "arrived_in": "0.1",
+              "description": "Its name, unique among the declaration's Labels.",
+              "type": "string",
+            },
+            "payload_schema": {
+              "arrived_in": "0.1",
+              "description": "The JSON Schema its requests' Payloads are checked against; none
+takes any Payload.",
+            },
+            "settings": {
+              "additionalProperties": true,
+              "arrived_in": "0.1",
+              "description": "Its settings, nested by key, as a Label declared at the start takes
+them.",
+              "type": "object",
+            },
+          },
+          "required": [
+            "name",
+          ],
+          "type": "object",
+        },
+        "ExtractionFollow": {
+          "description": "Which pages a code-free crawl fetches beyond its seeds.",
+          "oneOf": [
+            {
+              "const": "scope",
+              "description": "Every link of every page the crawl's scope admits: each \`a[href]\`
+of the page, admitted as \`enqueueLinks\` admits it.",
+              "type": "string",
+            },
+            {
+              "const": "sitemap",
+              "description": "The entries of the sitemaps each seed's site names in its
+robots.txt, read as a sitemap seed of that robots.txt reads them,
+and no page's links.",
+              "type": "string",
+            },
+            {
+              "const": "none",
+              "description": "The seeds alone.",
+              "type": "string",
+            },
+          ],
+        },
+        "FieldLocator": {
+          "description": "What finds a field's element, named by \`kind\`: a CSS selector or an
+\`XPath\` expression, each read alike on every tier, a page a fetch tier
+serves from its document reading it as a browser reads it.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "A CSS selector.",
+              "properties": {
+                "kind": {
+                  "const": "css",
+                  "type": "string",
+                },
+                "selector": {
+                  "arrived_in": "0.1",
+                  "description": "The selector.",
+                  "type": "string",
+                },
+              },
+              "required": [
+                "kind",
+                "selector",
+              ],
+              "type": "object",
+            },
+            {
+              "additionalProperties": false,
+              "description": "An \`XPath\` 1.0 expression that finds nodes, with no namespace
+prefix and no variable; a value field reads the first node it finds
+in document order, when that node is an element, and a list every
+element it finds. Under a row's element it is evaluated with that
+element as its context node.",
+              "properties": {
+                "kind": {
+                  "const": "xpath",
+                  "type": "string",
+                },
+                "selector": {
+                  "arrived_in": "0.1",
+                  "description": "The expression.",
+                  "type": "string",
+                },
+              },
+              "required": [
+                "kind",
+                "selector",
+              ],
+              "type": "object",
+            },
+          ],
+        },
+        "FieldMatch": {
+          "additionalProperties": false,
+          "description": "The \`match\` before a field's transform (ADR 0123): a capture group of a
+regular expression, in the \`regex\` crate's syntax (ADR 0081), over the
+text read; that group's text is what the transform reads.",
+          "properties": {
+            "group": {
+              "arrived_in": "0.1",
+              "default": 1,
+              "description": "The capture group, 1 by default; 0 is the whole match.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer",
+            },
+            "pattern": {
+              "arrived_in": "0.1",
+              "description": "The expression's source.",
+              "type": "string",
+            },
+          },
+          "required": [
+            "pattern",
+          ],
+          "type": "object",
+        },
+        "FieldTransform": {
+          "description": "A field's Value transform (ADR 0123), named by \`kind\`, each
+locale-dependent one stating its locale, a BCP 47 tag. A \`number\`,
+\`date\` or \`date_time\` reads the machine-readable value of a \`<time
+datetime>\`, a \`<data value>\` or an element's \`content\` attribute in its
+invariant form (ISO 8601, a plain decimal with a dot), whatever the
+locale; a text printed for people is read under its locale's CLDR
+forms: a number in its digits, separators and grouping, a date or a
+date and time in one of its short, medium or long forms with a
+four-digit year; any other text is not a value.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "The text read: a string.",
+              "properties": {
+                "kind": {
+                  "const": "text",
+                  "type": "string",
+                },
+              },
+              "required": [
+                "kind",
+              ],
+              "type": "object",
+            },
+            {
+              "additionalProperties": false,
+              "description": "An integer or decimal: a JSON number, never through a float, so a
+decimal a JSON number cannot hold exactly is not a value.",
+              "properties": {
+                "kind": {
+                  "const": "number",
+                  "type": "string",
+                },
+                "locale": {
+                  "arrived_in": "0.1",
+                  "description": "Its locale.",
+                  "type": "string",
+                },
+              },
+              "required": [
+                "kind",
+                "locale",
+              ],
+              "type": "object",
+            },
+            {
+              "additionalProperties": false,
+              "description": "A date: \`YYYY-MM-DD\`.",
+              "properties": {
+                "kind": {
+                  "const": "date",
+                  "type": "string",
+                },
+                "locale": {
+                  "arrived_in": "0.1",
+                  "description": "Its locale.",
+                  "type": "string",
+                },
+              },
+              "required": [
+                "kind",
+                "locale",
+              ],
+              "type": "object",
+            },
+            {
+              "additionalProperties": false,
+              "description": "A date and time: RFC 3339 with its offset, the one the text states,
+else \`time_zone\`'s at that time; one stating neither is not a value.",
+              "properties": {
+                "kind": {
+                  "const": "date_time",
+                  "type": "string",
+                },
+                "locale": {
+                  "arrived_in": "0.1",
+                  "description": "Its locale.",
+                  "type": "string",
+                },
+                "time_zone": {
+                  "arrived_in": "0.1",
+                  "description": "The time zone, an IANA name, of a text that states none.",
+                  "type": [
+                    "string",
+                    "null",
+                  ],
+                },
+              },
+              "required": [
+                "kind",
+                "locale",
+              ],
+              "type": "object",
+            },
+          ],
+        },
+        "FollowRule": {
+          "additionalProperties": false,
+          "description": "The links a page of a declared Label enqueues, as \`enqueueLinks\` takes
+them: each \`links\` matches, under \`label\`, narrowed by \`include\` and
+\`exclude\`, at most \`limit\` of them.",
+          "properties": {
+            "exclude": {
+              "arrived_in": "0.1",
+              "description": "URL patterns a link must match none of.",
+              "items": {
+                "type": "string",
+              },
+              "type": "array",
+            },
+            "include": {
+              "arrived_in": "0.1",
+              "description": "URL patterns of which a link must match one when there are any.",
+              "items": {
+                "type": "string",
+              },
+              "type": "array",
+            },
+            "label": {
+              "arrived_in": "0.1",
+              "description": "The Label of the requests it enqueues, one the declaration declares.",
+              "type": "string",
+            },
+            "limit": {
+              "arrived_in": "0.1",
+              "description": "At most this many links of a page are added; none for no limit.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null",
+              ],
+            },
+            "links": {
+              "arrived_in": "0.1",
+              "description": "The CSS selector of the elements whose \`href\` it follows.",
+              "type": "string",
+            },
+          },
+          "required": [
+            "links",
+            "label",
+          ],
+          "type": "object",
+        },
+        "FormatsRequest": {
+          "additionalProperties": false,
+          "description": "The formats a \`page.formats\` call asks for, each \`true\` or its options:
+one value, which a Record can carry and a Dataset's schema can be
+generated from (ADR 0103). A format left out is left out of the result.",
+          "properties": {
+            "contacts": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Asked",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The e-mail addresses, telephone numbers and social profiles the
+page shows.",
+            },
+            "html": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HtmlFormat",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The page's HTML: its main content by default.",
+            },
+            "images": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Asked",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The page's images, each with its URL resolved and its \`alt\`.",
+            },
+            "links": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Asked",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The page's links, each with its URL resolved.",
+            },
+            "markdown": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MarkdownFormat",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The page's content as Markdown, with GFM's tables.",
+            },
+            "media": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Asked",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The page's video and audio sources, each with its URL resolved.",
+            },
+            "metadata": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Asked",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The page's metadata: its title, description, canonical URL,
+language, Open Graph and Twitter tags, JSON-LD blocks and microdata
+items.",
+            },
+            "tables": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Asked",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The page's tables, as rows of cells.",
+            },
+            "text": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Asked",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The text of the page's main content, a paragraph per block.",
+            },
+          },
+          "type": "object",
+        },
+        "HtmlFormat": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Asked",
+              "description": "With its default options.",
+            },
+            {
+              "$ref": "#/$defs/HtmlOptions",
+              "description": "With these options.",
+            },
+          ],
+          "description": "The \`html\` format of a request: \`true\`, or its options.",
+        },
+        "HtmlKind": {
+          "description": "Which of the page's HTML an \`html\` format holds.",
+          "oneOf": [
+            {
+              "const": "raw",
+              "description": "The document as served, or as the DOM stands on a browser tier,
+before the Clean-up rules: what \`content()\` returns there.",
+              "type": "string",
+            },
+            {
+              "const": "cleaned",
+              "description": "The document after the Clean-up rules' cosmetic rules.",
+              "type": "string",
+            },
+            {
+              "const": "main",
+              "description": "The main content the extractor finds, the default.",
+              "type": "string",
+            },
+          ],
+        },
+        "HtmlOptions": {
+          "additionalProperties": false,
+          "description": "The options of the \`html\` format.",
+          "properties": {
+            "kind": {
+              "$ref": "#/$defs/HtmlKind",
+              "arrived_in": "0.1",
+              "description": "Which of the page's HTML it holds.",
+            },
+          },
+          "required": [
+            "kind",
+          ],
+          "type": "object",
+        },
+        "HttpBody": {
+          "contentEncoding": "base64",
+          "description": "The body a crawl request is sent with (ADR 0093): its bytes in Base64 (RFC 4648, with padding).",
+          "type": "string",
+        },
+        "HttpMethod": {
+          "description": "The method a crawl request is sent with (ADR 0093): an RFC 9110 token, \`GET\` by default; \`DELETE\`, \`GET\`, \`HEAD\`, \`OPTIONS\`, \`POST\` and \`PUT\` are uppercased as Fetch normalizes them, and \`CONNECT\`, \`TRACE\` and \`TRACK\` are refused.",
+          "pattern": "^[!#$%&'*+.^_\`|~0-9A-Za-z-]+$",
+          "type": "string",
+        },
+        "LabelDeclaration": {
+          "additionalProperties": false,
+          "description": "One Label a crawl declares (ADRs 0082 and 0093): its Payload's schema
+and the settings its requests take over the Run's.",
+          "properties": {
+            "payload": {
+              "arrived_in": "0.1",
+              "description": "The JSON Schema its requests' Payloads are checked against, the
+side the program's schema parses from; none takes any Payload.",
+            },
+            "settings": {
+              "additionalProperties": true,
+              "arrived_in": "0.1",
+              "description": "Its settings, nested by key: those whose scopes include \`label\`
+(ADR 0093), such as \`fetch.tier\`, \`session.page_check\`, which judges
+its pages in place of the Run's, and \`session.source\`, which gives
+the Label a Session pool of its own; any other key is refused with
+\`setting_not_applicable\`.",
+              "type": "object",
+            },
+          },
+          "type": "object",
+        },
+        "ListField": {
+          "additionalProperties": false,
+          "description": "A list: the value field read from every element its locator finds, in
+document order.",
+          "properties": {
+            "list": {
+              "$ref": "#/$defs/ValueField",
+              "arrived_in": "0.1",
+              "description": "The field read from each element.",
+            },
+          },
+          "required": [
+            "list",
+          ],
+          "type": "object",
+        },
+        "MarkdownContent": {
+          "description": "How much of the page a Markdown format holds.",
+          "oneOf": [
+            {
+              "const": "main",
+              "description": "The main content the extractor finds, the default.",
+              "type": "string",
+            },
+            {
+              "const": "full",
+              "description": "The whole body, after the Clean-up rules.",
+              "type": "string",
+            },
+            {
+              "const": "fit",
+              "description": "The main content without its link-dense blocks (more than half
+their text in links), its image-only blocks and the navigation
+lists the document repeats: the "fit" of \`Crawl4AI\`.",
+              "type": "string",
+            },
+          ],
+        },
+        "MarkdownFormat": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Asked",
+              "description": "With its default options.",
+            },
+            {
+              "$ref": "#/$defs/MarkdownOptions",
+              "description": "With these options.",
+            },
+          ],
+          "description": "The \`markdown\` format of a request: \`true\`, or its options.",
+        },
+        "MarkdownOptions": {
+          "additionalProperties": false,
+          "description": "The options of the \`markdown\` format.",
+          "properties": {
+            "content": {
+              "$ref": "#/$defs/MarkdownContent",
+              "arrived_in": "0.1",
+              "description": "How much of the page it holds.",
+            },
+          },
+          "required": [
+            "content",
+          ],
+          "type": "object",
+        },
+        "PageField": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ValueField",
+              "description": "The first element its locator finds.",
+            },
+            {
+              "$ref": "#/$defs/ListField",
+              "description": "Every element its locator finds.",
+            },
+            {
+              "$ref": "#/$defs/RowsField",
+              "description": "Fields read under each element a base locator finds.",
+            },
+          ],
+          "description": "One named field (ADR 0147): a value field, a list or rows.",
+        },
+        "ProjectSettings": {
+          "additionalProperties": false,
+          "description": "A project configuration's values, which a Client reads where it runs and
+sends with a scope it opens (ADR 0083).",
+          "properties": {
+            "path": {
+              "arrived_in": "0.1",
+              "description": "The file's path, as the Client found it.",
+              "type": "string",
+            },
+            "settings": {
+              "additionalProperties": true,
+              "arrived_in": "0.1",
+              "description": "Its settings, nested as the file nests them.",
+              "type": "object",
+            },
+          },
+          "required": [
+            "path",
+            "settings",
+          ],
+          "type": "object",
+        },
+        "Recording": {
+          "additionalProperties": false,
+          "description": "A Response recording a start names (ADR 0105): an input of the Run,
+never a setting.",
+          "properties": {
+            "mode": {
+              "$ref": "#/$defs/RecordingMode",
+              "arrived_in": "0.1",
+              "description": "Whether the Run replays the file or records it.",
+            },
+            "path": {
+              "arrived_in": "0.1",
+              "description": "The WARC 1.1 file, on the program's machine, relative to its working
+directory.",
+              "type": "string",
+            },
+          },
+          "required": [
+            "mode",
+            "path",
+          ],
+          "type": "object",
+        },
+        "RecordingMode": {
+          "description": "What a Run does with the Response recording its start names (ADR 0105).",
+          "oneOf": [
+            {
+              "const": "replay",
+              "description": "Every request the Run would send to a site is answered from the
+file, and one it lacks is refused, never sent.",
+              "type": "string",
+            },
+            {
+              "const": "record",
+              "description": "The Run fetches as usual and, when it ends, replaces the file with
+every response it received.",
+              "type": "string",
+            },
+          ],
+        },
+        "RequestSeed": {
+          "additionalProperties": false,
+          "description": "One request a crawl starts from (ADR 0093): a URL, the Label that picks
+its handler and its Payload, and how it is sent and identified.",
+          "properties": {
+            "body": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HttpBody",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The body it is sent with, if any.",
+            },
+            "forefront": {
+              "arrived_in": "0.1",
+              "description": "Whether it goes ahead of every request its domain holds pending,
+whatever their priority, as Crawlee's \`forefront\` (ADR 0005): of two
+such requests, the later goes first; \`false\` by default.",
+              "type": "boolean",
+            },
+            "headers": {
+              "additionalProperties": {
+                "type": "string",
+              },
+              "arrived_in": "0.1",
+              "description": "Extra request headers sent with the request (ADR 0093). Forbidden
+headers (\`Host\`, \`Cookie\`, \`Authorization\`, \`Proxy-*\`, method
+overrides; ADR 0033) are refused with \`header_forbidden\`.",
+              "type": "object",
+            },
+            "key": {
+              "arrived_in": "0.1",
+              "description": "Its identity in the Frontier, declared by the program in place of
+its method, its URL's key and its body's hash: a canonicalization
+of the program's own, which always wins (ADR 0005).",
+              "type": [
+                "string",
+                "null",
+              ],
+            },
+            "label": {
+              "arrived_in": "0.1",
+              "description": "Its Label.",
+              "type": "string",
+            },
+            "method": {
+              "$ref": "#/$defs/HttpMethod",
+              "arrived_in": "0.1",
+              "description": "The method it is sent with: \`GET\` by default.",
+            },
+            "payload": {
+              "arrived_in": "0.1",
+              "description": "The data the program attaches for its handler.",
+            },
+            "priority": {
+              "arrived_in": "0.1",
+              "description": "Its priority among the requests of its domain: higher goes first,
+and a priority never orders requests of different domains (ADR
+0004); 0 by default.",
+              "format": "int64",
+              "type": "integer",
+            },
+            "url": {
+              "arrived_in": "0.1",
+              "description": "Its URL.",
+              "type": "string",
+            },
+          },
+          "required": [
+            "url",
+            "label",
+          ],
+          "type": "object",
+        },
+        "RowsField": {
+          "additionalProperties": false,
+          "description": "Rows: for each element the base locator finds, in document order, one
+object of the named value fields, each read from the first element its
+locator finds under that element.",
+          "properties": {
+            "fields": {
+              "additionalProperties": {
+                "$ref": "#/$defs/ValueField",
+              },
+              "arrived_in": "0.1",
+              "description": "Each row's fields, by name.",
+              "type": "object",
+            },
+            "rows": {
+              "$ref": "#/$defs/FieldLocator",
+              "arrived_in": "0.1",
+              "description": "What finds each row's element.",
+            },
+          },
+          "required": [
+            "rows",
+            "fields",
+          ],
+          "type": "object",
+        },
+        "RunLimit": {
+          "additionalProperties": false,
+          "description": "A Limit a program gives a Run at its start (\`run.start\`'s \`limits\`):
+the Run's own, with no period, set by its Client. A start that names
+the Run again lowers it and never raises it (ADR 0102).",
+          "properties": {
+            "amount": {
+              "arrived_in": "0.1",
+              "description": "How much the Run may use: a count of the Usage kind, or millionths
+of the currency.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer",
+            },
+            "currency": {
+              "arrived_in": "0.1",
+              "description": "The currency it caps the price in, an ISO 4217 code; none for a
+count of the Usage kind.",
+              "type": [
+                "string",
+                "null",
+              ],
+            },
+            "usage_kind": {
+              "arrived_in": "0.1",
+              "description": "The Usage kind it caps.",
+              "type": "string",
+            },
+          },
+          "required": [
+            "usage_kind",
+            "amount",
+          ],
+          "type": "object",
+        },
+        "Seed": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RequestSeed",
+              "description": "One request.",
+            },
+            {
+              "$ref": "#/$defs/SitemapSeed",
+              "description": "The entries of a sitemap, or of the sitemaps a site's robots.txt
+names.",
+            },
+            {
+              "$ref": "#/$defs/SyndicationSeed",
+              "description": "The entries of an RSS 2.0, RSS 1.0 or Atom 1.0 syndication feed
+(ADR 0139).",
+            },
+          ],
+          "description": "What a crawl starts from (ADR 0093): a request, a sitemap seed, or a
+syndication seed, which seeds the entries of an RSS or Atom feed.",
+        },
+        "Seeds": {
+          "description": "A crawl's seeds, at least one.",
+          "items": {
+            "$ref": "#/$defs/Seed",
+          },
+          "minItems": 1,
+          "type": "array",
+        },
+        "SitemapRule": {
+          "additionalProperties": false,
+          "description": "One rule of a sitemap seed: a URL pattern, a glob as
+\`crawl.scope.include\` takes them, matched in the engine, and the Label
+it gives the entries it matches, which take no Payload.",
+          "properties": {
+            "label": {
+              "arrived_in": "0.1",
+              "description": "The Label of the entries it matches.",
+              "type": "string",
+            },
+            "pattern": {
+              "arrived_in": "0.1",
+              "description": "The URL pattern.",
+              "type": "string",
+            },
+          },
+          "required": [
+            "pattern",
+            "label",
+          ],
+          "type": "object",
+        },
+        "SitemapSeed": {
+          "additionalProperties": false,
+          "description": "A sitemap seed (ADRs 0093 and 0120; CO-10): \`sitemap\` names a sitemap,
+or a site's robots.txt (its path \`/robots.txt\`), whose \`Sitemap:\` lines
+are read. The engine reads it, and every sitemap index it nests, once
+the Run is running, through the domain policy, Politeness and robots.txt,
+running no handler; each entry is checked as an enqueue is, at depth 0,
+with the Label of the first rule whose pattern matches its URL and no
+Payload, and one no rule matches is not added, with \`no_rule\`. The seed
+widens the crawl's scope by the host of the URL it names, and an entry
+outside the scope is not added, with \`out_of_scope\`, so a robots.txt
+seed admits its own host's entries from a sitemap on another host it
+names, and no other host's.",
+          "properties": {
+            "rules": {
+              "arrived_in": "0.1",
+              "description": "The rules that give each entry its Label, in order: the first whose
+pattern matches the entry's URL wins.",
+              "items": {
+                "$ref": "#/$defs/SitemapRule",
+              },
+              "type": "array",
+            },
+            "sitemap": {
+              "arrived_in": "0.1",
+              "description": "The URL of the sitemap, or of the site's robots.txt.",
+              "type": "string",
+            },
+          },
+          "required": [
+            "sitemap",
+            "rules",
+          ],
+          "type": "object",
+        },
+        "SyndicationSeed": {
+          "additionalProperties": false,
+          "description": "A syndication feed seed (ADRs 0093, 0119 and 0139): \`syndication\` names an
+RSS 2.0, RSS 1.0 or Atom 1.0 feed. The engine reads it once the Run is
+running, through the domain policy, Politeness and robots.txt, running no
+handler; each entry's link is checked as an enqueue is, at depth 0, with
+the Label of the first rule whose pattern matches its URL and no Payload,
+and one no rule matches is not added, with \`no_rule\`, while one outside the
+scope is not added, with \`out_of_scope\`. The seed widens the crawl's scope
+by the host of the URL it names. In a batch crawl it is read once.",
+          "properties": {
+            "rules": {
+              "arrived_in": "0.1",
+              "description": "The rules that give each entry its Label, in order: the first whose
+pattern matches the entry's URL wins.",
+              "items": {
+                "$ref": "#/$defs/SitemapRule",
+              },
+              "type": "array",
+            },
+            "syndication": {
+              "arrived_in": "0.1",
+              "description": "The URL of the RSS 2.0, RSS 1.0 or Atom 1.0 feed.",
+              "type": "string",
+            },
+          },
+          "required": [
+            "syndication",
+            "rules",
+          ],
+          "type": "object",
+        },
+        "Tag": {
+          "description": "An opaque text a Run is tagged with (ADR 0036).",
+          "maxLength": 64,
+          "type": "string",
+        },
+        "Tags": {
+          "description": "A Run's tags, in the order given.",
+          "items": {
+            "$ref": "#/$defs/Tag",
+          },
+          "maxItems": 16,
+          "type": "array",
+        },
+        "ValueField": {
+          "additionalProperties": false,
+          "description": "A value field (ADRs 0123 and 0147): the first element its locator
+ladder finds in the page, its locator tried first, then each of its
+\`fallbacks\` in turn until one finds an element; its text, its runs of
+white space read as one space and trimmed, or one of its attributes, an
+\`href\` or \`src\` resolved against the document's base URL; optionally a
+capture group of a regular expression over that text; then its Value
+transform. A field the page does not give is null, with why.",
+          "properties": {
+            "attribute": {
+              "arrived_in": "0.1",
+              "description": "The attribute read in place of the element's text.",
+              "type": [
+                "string",
+                "null",
+              ],
+            },
+            "fallbacks": {
+              "arrived_in": "0.1",
+              "description": "Its locator ladder's further rungs: when \`locator\` finds no
+element, the first of these, in order, that finds one supplies it;
+in a list, the first that finds any; in rows, the first that finds
+one under the row's element. Each is checked as \`locator\` is when
+the call or crawl starts.",
+              "items": {
+                "$ref": "#/$defs/FieldLocator",
+              },
+              "type": "array",
+            },
+            "locator": {
+              "$ref": "#/$defs/FieldLocator",
+              "arrived_in": "0.1",
+              "description": "What finds its element.",
+            },
+            "match": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/FieldMatch",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The \`match\` that picks the text its transform reads.",
+            },
+            "transform": {
+              "$ref": "#/$defs/FieldTransform",
+              "arrived_in": "0.1",
+              "default": {
+                "kind": "text",
+              },
+              "description": "Its Value transform: \`text\` by default.",
+            },
+          },
+          "required": [
+            "locator",
+          ],
+          "type": "object",
+        },
+      },
+      "additionalProperties": false,
+      "description": "What \`crawl.start\` takes.",
+      "properties": {
+        "checkpoint": {
+          "arrived_in": "0.1",
+          "description": "A Checkpoint to resume from, a path on the engine's machine, which
+becomes the Run's state in this engine's run folder (ADRs 0002 and
+0104): lets a program whose crawl declares Hooks in code resume the
+Run from a Checkpoint on another engine while declaring its Hooks
+again. Requires \`run_id\`.",
+          "type": [
+            "string",
+            "null",
+          ],
+        },
+        "declaration": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CrawlDeclaration",
+            },
+            {
+              "type": "null",
+            },
+          ],
+          "arrived_in": "0.1",
+          "description": "The crawl as data (ADR 0103): its Labels, what each of their pages
+follows and extracts, its Datasets, settings and more seeds, which
+the engine handles itself as it does \`extraction\`, its one-Label
+shorthand. Such a start declares no Label and no Dataset of its own,
+else it fails with \`invalid_params\`, and names no \`extraction\`, else
+it fails with \`setting_invalid\`.",
+        },
+        "detached": {
+          "arrived_in": "0.1",
+          "description": "Whether the Run outlives the Connection that started it (ADR 0102),
+as a Recipe's run does: only a code-free crawl with no Hook, started
+on a Daemon, detaches, and any other such start fails with
+\`detach_unsupported\`.",
+          "type": "boolean",
+        },
+        "extraction": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CrawlExtraction",
+            },
+            {
+              "type": "null",
+            },
+          ],
+          "arrived_in": "0.1",
+          "description": "What a crawl with no handler reads from each page (a code-free
+crawl, ADR 0103): the engine handles each request itself and
+declares the Label and the Dataset it commits into, so such a start
+declares no Dataset of its own, else it fails with
+\`invalid_params\`. None for a crawl whose program handles its
+requests.",
+        },
+        "limits": {
+          "arrived_in": "0.1",
+          "description": "The Run's own Limits, as \`run.start\` takes them (ADRs 0041 and
+0080): at most one per Usage kind and currency. A start that names
+the Run again lowers them and never raises them (ADR 0102).",
+          "items": {
+            "$ref": "#/$defs/RunLimit",
+          },
+          "type": "array",
+        },
+        "project": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectSettings",
+            },
+            {
+              "type": "null",
+            },
+          ],
+          "arrived_in": "0.1",
+          "description": "The project configuration the Client found, layer 3 (ADR 0083).",
+        },
+        "recording": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Recording",
+            },
+            {
+              "type": "null",
+            },
+          ],
+          "arrived_in": "0.1",
+          "description": "The Response recording the crawl replays or records (ADR 0105).",
+        },
+        "run_id": {
+          "arrived_in": "0.1",
+          "description": "The Run's ID, as \`run.start\` takes it.",
+          "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$",
+          "type": [
+            "string",
+            "null",
+          ],
+        },
+        "seeds": {
+          "$ref": "#/$defs/Seeds",
+          "arrived_in": "0.1",
+          "description": "The requests the crawl starts from.",
+        },
+        "settings": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "The Run's settings, nested by key: the run layer (ADR 0083).",
+          "type": "object",
+        },
+        "tags": {
+          "$ref": "#/$defs/Tags",
+          "arrived_in": "0.1",
+          "description": "The Run's opaque tags.",
+        },
+      },
+      "required": [
+        "seeds",
+      ],
+      "type": "object",
+    },
+    "name": "crawl_start",
+    "operation": "crawl.start",
+  },
+  {
+    "description": "Clicks the element the locator matches once it is unique, visible, enabled, stable and receiving the click (the guard, ADR 0019); a click that lands on another element is cancelled and sent again, until \`timeout.action\` passes. A click that starts a navigation of the page answers once that navigation's document committed or it ended without one, within \`timeout.navigation\` (ADR 0085).",
+    "inputSchema": {
+      "$defs": {
+        "ClickParams": {
+          "additionalProperties": false,
+          "description": "What \`locator.click\` takes: the locator whose element it clicks.",
+          "properties": {
+            "locator": {
+              "$ref": "#/$defs/Locator",
+              "arrived_in": "0.1",
+              "description": "The locator.",
+            },
+          },
+          "required": [
+            "locator",
+          ],
+          "type": "object",
+        },
+        "Locator": {
+          "additionalProperties": false,
+          "description": "A locator (ADR 0085): what an action looks for on a page, resolved
+again at each use, never a handle on an element. This tracer's locators
+are CSS selectors. Whether it reaches inside a closed shadow root
+depends on the browser (ADR 0121): a CSS selector reaches open roots
+only today.",
+          "properties": {
+            "page_id": {
+              "$ref": "#/$defs/PageId",
+              "arrived_in": "0.1",
+              "description": "The page it looks on.",
+            },
+            "selector": {
+              "arrived_in": "0.1",
+              "description": "A CSS selector, which also matches inside open shadow roots.",
+              "type": "string",
+            },
+          },
+          "required": [
+            "page_id",
+            "selector",
+          ],
+          "type": "object",
+        },
+        "PageId": {
+          "description": "A page of a Run, named by the engine when it opens it.",
+          "type": "string",
+        },
+      },
+      "additionalProperties": false,
+      "description": "What \`locator.click\` takes: the locator whose element it clicks.",
+      "properties": {
+        "locator": {
+          "$ref": "#/$defs/Locator",
+          "arrived_in": "0.1",
+          "description": "The locator.",
+        },
+      },
+      "required": [
+        "locator",
+      ],
+      "type": "object",
+    },
+    "name": "locator_click",
+    "operation": "locator.click",
+  },
+  {
+    "description": "Replaces the text of the field the locator matches, once it is unique, visible, enabled and editable, with text the page receives as typed input, until \`timeout.action\` passes. An input whose value a person picks rather than types (a date, a time, a month, a week, a local date and time, a colour or a range) has its value set, firing \`input\` and \`change\`, and a value it does not take fails with \`invalid_params\`.",
+    "inputSchema": {
+      "$defs": {
+        "FillParams": {
+          "additionalProperties": false,
+          "description": "What \`locator.fill\` takes: the locator whose field it fills, and the
+text.",
+          "properties": {
+            "locator": {
+              "$ref": "#/$defs/Locator",
+              "arrived_in": "0.1",
+              "description": "The locator.",
+            },
+            "value": {
+              "arrived_in": "0.1",
+              "description": "The text the field holds afterwards; an empty text clears it.",
+              "type": "string",
+            },
+          },
+          "required": [
+            "locator",
+            "value",
+          ],
+          "type": "object",
+        },
+        "Locator": {
+          "additionalProperties": false,
+          "description": "A locator (ADR 0085): what an action looks for on a page, resolved
+again at each use, never a handle on an element. This tracer's locators
+are CSS selectors. Whether it reaches inside a closed shadow root
+depends on the browser (ADR 0121): a CSS selector reaches open roots
+only today.",
+          "properties": {
+            "page_id": {
+              "$ref": "#/$defs/PageId",
+              "arrived_in": "0.1",
+              "description": "The page it looks on.",
+            },
+            "selector": {
+              "arrived_in": "0.1",
+              "description": "A CSS selector, which also matches inside open shadow roots.",
+              "type": "string",
+            },
+          },
+          "required": [
+            "page_id",
+            "selector",
+          ],
+          "type": "object",
+        },
+        "PageId": {
+          "description": "A page of a Run, named by the engine when it opens it.",
+          "type": "string",
+        },
+      },
+      "additionalProperties": false,
+      "description": "What \`locator.fill\` takes: the locator whose field it fills, and the
+text.",
+      "properties": {
+        "locator": {
+          "$ref": "#/$defs/Locator",
+          "arrived_in": "0.1",
+          "description": "The locator.",
+        },
+        "value": {
+          "arrived_in": "0.1",
+          "description": "The text the field holds afterwards; an empty text clears it.",
+          "type": "string",
+        },
+      },
+      "required": [
+        "locator",
+        "value",
+      ],
+      "type": "object",
+    },
+    "name": "locator_fill",
+    "operation": "locator.fill",
+  },
+  {
+    "description": "Focuses the element the locator matches, once it is unique, visible and enabled, and presses a key or a combination on it as a keyboard does, until \`timeout.action\` passes. A press that starts a navigation of the page answers once that navigation's document committed or it ended without one, within \`timeout.navigation\` (ADR 0085).",
+    "inputSchema": {
+      "$defs": {
+        "Locator": {
+          "additionalProperties": false,
+          "description": "A locator (ADR 0085): what an action looks for on a page, resolved
+again at each use, never a handle on an element. This tracer's locators
+are CSS selectors. Whether it reaches inside a closed shadow root
+depends on the browser (ADR 0121): a CSS selector reaches open roots
+only today.",
+          "properties": {
+            "page_id": {
+              "$ref": "#/$defs/PageId",
+              "arrived_in": "0.1",
+              "description": "The page it looks on.",
+            },
+            "selector": {
+              "arrived_in": "0.1",
+              "description": "A CSS selector, which also matches inside open shadow roots.",
+              "type": "string",
+            },
+          },
+          "required": [
+            "page_id",
+            "selector",
+          ],
+          "type": "object",
+        },
+        "PageId": {
+          "description": "A page of a Run, named by the engine when it opens it.",
+          "type": "string",
+        },
+        "PressParams": {
+          "additionalProperties": false,
+          "description": "What \`locator.press\` takes: the locator whose element gets the key, and
+the key.",
+          "properties": {
+            "key": {
+              "arrived_in": "0.1",
+              "description": "A key or a combination, such as \`Enter\`, \`a\` or \`Shift+Tab\`, by
+Playwright's key names.",
+              "type": "string",
+            },
+            "locator": {
+              "$ref": "#/$defs/Locator",
+              "arrived_in": "0.1",
+              "description": "The locator.",
+            },
+          },
+          "required": [
+            "locator",
+            "key",
+          ],
+          "type": "object",
+        },
+      },
+      "additionalProperties": false,
+      "description": "What \`locator.press\` takes: the locator whose element gets the key, and
+the key.",
+      "properties": {
+        "key": {
+          "arrived_in": "0.1",
+          "description": "A key or a combination, such as \`Enter\`, \`a\` or \`Shift+Tab\`, by
+Playwright's key names.",
+          "type": "string",
+        },
+        "locator": {
+          "$ref": "#/$defs/Locator",
+          "arrived_in": "0.1",
+          "description": "The locator.",
+        },
+      },
+      "required": [
+        "locator",
+        "key",
+      ],
+      "type": "object",
+    },
+    "name": "locator_press",
+    "operation": "locator.press",
+  },
+  {
+    "description": "Closes the page, a popup as any other: its calls in flight raise \`call_cancelled\` naming the program, it emits \`close\`, and a later call on it raises \`closed\`, while closing it again changes nothing. Its \`beforeunload\` handlers do not run unless \`run_before_unload\` is set: the page then closes once they let it, a dialog they raise going to its dialog handlers, and the call answers without waiting for that.",
+    "inputSchema": {
+      "$defs": {
+        "PageCloseParams": {
+          "additionalProperties": false,
+          "description": "What \`page.close\` takes: the page, and whether its \`beforeunload\`
+handlers run.",
+          "properties": {
+            "page_id": {
+              "$ref": "#/$defs/PageId",
+              "arrived_in": "0.1",
+              "description": "The page.",
+            },
+            "run_before_unload": {
+              "arrived_in": "0.1",
+              "description": "Runs the page's \`beforeunload\` handlers first, whose dialog goes to
+the page's dialog handlers; false when absent.",
+              "type": [
+                "boolean",
+                "null",
+              ],
+            },
+          },
+          "required": [
+            "page_id",
+          ],
+          "type": "object",
+        },
+        "PageId": {
+          "description": "A page of a Run, named by the engine when it opens it.",
+          "type": "string",
+        },
+      },
+      "additionalProperties": false,
+      "description": "What \`page.close\` takes: the page, and whether its \`beforeunload\`
+handlers run.",
+      "properties": {
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page.",
+        },
+        "run_before_unload": {
+          "arrived_in": "0.1",
+          "description": "Runs the page's \`beforeunload\` handlers first, whose dialog goes to
+the page's dialog handlers; false when absent.",
+          "type": [
+            "boolean",
+            "null",
+          ],
+        },
+      },
+      "required": [
+        "page_id",
+      ],
+      "type": "object",
+    },
+    "name": "page_close",
+    "operation": "page.close",
+  },
+  {
+    "description": "Reads the formats a request names from the page's current document, each read from one serialization of it, and answers only those, with the document's URL, its base URL and, when a format it names is read from the main content (\`markdown\` of the main content or fit, \`html\` of the main content, \`text\`), whether the document has main content. A document with no main content answers those formats empty and \`main_content: "none"\`, a value. It needs neither layout nor pixels, so every tier serves it.",
+    "inputSchema": {
+      "$defs": {
+        "Asked": {
+          "const": true,
+          "description": "The format, with its default options.",
+        },
+        "FormatsParams": {
+          "additionalProperties": false,
+          "description": "What \`page.formats\` takes: the page, and the formats it asks for.",
+          "properties": {
+            "formats": {
+              "$ref": "#/$defs/FormatsRequest",
+              "arrived_in": "0.1",
+              "description": "The formats.",
+            },
+            "page_id": {
+              "$ref": "#/$defs/PageId",
+              "arrived_in": "0.1",
+              "description": "The page.",
+            },
+          },
+          "required": [
+            "page_id",
+            "formats",
+          ],
+          "type": "object",
+        },
+        "FormatsRequest": {
+          "additionalProperties": false,
+          "description": "The formats a \`page.formats\` call asks for, each \`true\` or its options:
+one value, which a Record can carry and a Dataset's schema can be
+generated from (ADR 0103). A format left out is left out of the result.",
+          "properties": {
+            "contacts": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Asked",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The e-mail addresses, telephone numbers and social profiles the
+page shows.",
+            },
+            "html": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HtmlFormat",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The page's HTML: its main content by default.",
+            },
+            "images": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Asked",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The page's images, each with its URL resolved and its \`alt\`.",
+            },
+            "links": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Asked",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The page's links, each with its URL resolved.",
+            },
+            "markdown": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MarkdownFormat",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The page's content as Markdown, with GFM's tables.",
+            },
+            "media": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Asked",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The page's video and audio sources, each with its URL resolved.",
+            },
+            "metadata": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Asked",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The page's metadata: its title, description, canonical URL,
+language, Open Graph and Twitter tags, JSON-LD blocks and microdata
+items.",
+            },
+            "tables": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Asked",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The page's tables, as rows of cells.",
+            },
+            "text": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Asked",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The text of the page's main content, a paragraph per block.",
+            },
+          },
+          "type": "object",
+        },
+        "HtmlFormat": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Asked",
+              "description": "With its default options.",
+            },
+            {
+              "$ref": "#/$defs/HtmlOptions",
+              "description": "With these options.",
+            },
+          ],
+          "description": "The \`html\` format of a request: \`true\`, or its options.",
+        },
+        "HtmlKind": {
+          "description": "Which of the page's HTML an \`html\` format holds.",
+          "oneOf": [
+            {
+              "const": "raw",
+              "description": "The document as served, or as the DOM stands on a browser tier,
+before the Clean-up rules: what \`content()\` returns there.",
+              "type": "string",
+            },
+            {
+              "const": "cleaned",
+              "description": "The document after the Clean-up rules' cosmetic rules.",
+              "type": "string",
+            },
+            {
+              "const": "main",
+              "description": "The main content the extractor finds, the default.",
+              "type": "string",
+            },
+          ],
+        },
+        "HtmlOptions": {
+          "additionalProperties": false,
+          "description": "The options of the \`html\` format.",
+          "properties": {
+            "kind": {
+              "$ref": "#/$defs/HtmlKind",
+              "arrived_in": "0.1",
+              "description": "Which of the page's HTML it holds.",
+            },
+          },
+          "required": [
+            "kind",
+          ],
+          "type": "object",
+        },
+        "MarkdownContent": {
+          "description": "How much of the page a Markdown format holds.",
+          "oneOf": [
+            {
+              "const": "main",
+              "description": "The main content the extractor finds, the default.",
+              "type": "string",
+            },
+            {
+              "const": "full",
+              "description": "The whole body, after the Clean-up rules.",
+              "type": "string",
+            },
+            {
+              "const": "fit",
+              "description": "The main content without its link-dense blocks (more than half
+their text in links), its image-only blocks and the navigation
+lists the document repeats: the "fit" of \`Crawl4AI\`.",
+              "type": "string",
+            },
+          ],
+        },
+        "MarkdownFormat": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Asked",
+              "description": "With its default options.",
+            },
+            {
+              "$ref": "#/$defs/MarkdownOptions",
+              "description": "With these options.",
+            },
+          ],
+          "description": "The \`markdown\` format of a request: \`true\`, or its options.",
+        },
+        "MarkdownOptions": {
+          "additionalProperties": false,
+          "description": "The options of the \`markdown\` format.",
+          "properties": {
+            "content": {
+              "$ref": "#/$defs/MarkdownContent",
+              "arrived_in": "0.1",
+              "description": "How much of the page it holds.",
+            },
+          },
+          "required": [
+            "content",
+          ],
+          "type": "object",
+        },
+        "PageId": {
+          "description": "A page of a Run, named by the engine when it opens it.",
+          "type": "string",
+        },
+      },
+      "additionalProperties": false,
+      "description": "What \`page.formats\` takes: the page, and the formats it asks for.",
+      "properties": {
+        "formats": {
+          "$ref": "#/$defs/FormatsRequest",
+          "arrived_in": "0.1",
+          "description": "The formats.",
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page.",
+        },
+      },
+      "required": [
+        "page_id",
+        "formats",
+      ],
+      "type": "object",
+    },
+    "name": "page_formats",
+    "operation": "page.formats",
+  },
+  {
+    "description": "Goes back one entry in the page's history and waits for its \`load\` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go back to. The back/forward cache is off, so a document always loads again (ADR 0121).",
+    "inputSchema": {
+      "$defs": {
+        "PageId": {
+          "description": "A page of a Run, named by the engine when it opens it.",
+          "type": "string",
+        },
+        "PageParams": {
+          "additionalProperties": false,
+          "description": "What \`page.reload\`, \`page.go_back\` and \`page.go_forward\` take: the page.",
+          "properties": {
+            "page_id": {
+              "$ref": "#/$defs/PageId",
+              "arrived_in": "0.1",
+              "description": "The page.",
+            },
+          },
+          "required": [
+            "page_id",
+          ],
+          "type": "object",
+        },
+      },
+      "additionalProperties": false,
+      "description": "What \`page.reload\`, \`page.go_back\` and \`page.go_forward\` take: the page.",
+      "properties": {
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page.",
+        },
+      },
+      "required": [
+        "page_id",
+      ],
+      "type": "object",
+    },
+    "name": "page_go_back",
+    "operation": "page.go_back",
+  },
+  {
+    "description": "Goes forward one entry in the page's history and waits for its \`load\` event, answering the document's response. It answers none only when no document loads: for a same-document entry, or when there is no entry to go forward to. The back/forward cache is off, so a document always loads again (ADR 0121).",
+    "inputSchema": {
+      "$defs": {
+        "PageId": {
+          "description": "A page of a Run, named by the engine when it opens it.",
+          "type": "string",
+        },
+        "PageParams": {
+          "additionalProperties": false,
+          "description": "What \`page.reload\`, \`page.go_back\` and \`page.go_forward\` take: the page.",
+          "properties": {
+            "page_id": {
+              "$ref": "#/$defs/PageId",
+              "arrived_in": "0.1",
+              "description": "The page.",
+            },
+          },
+          "required": [
+            "page_id",
+          ],
+          "type": "object",
+        },
+      },
+      "additionalProperties": false,
+      "description": "What \`page.reload\`, \`page.go_back\` and \`page.go_forward\` take: the page.",
+      "properties": {
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page.",
+        },
+      },
+      "required": [
+        "page_id",
+      ],
+      "type": "object",
+    },
+    "name": "page_go_forward",
+    "operation": "page.go_forward",
+  },
+  {
+    "description": "Navigates the page to a URL and waits for its document's \`load\` event, or the state \`wait_until\` names, answering the document's response: a 404 or a 500 is a response, a value. A file the browser downloads, such as a PDF, answers no response and emits \`page.download\`. A navigation that reaches no document raises \`navigation_failed\`, one another navigation supersedes before it committed \`navigation_interrupted\`, a redirect loop \`too_many_redirects\`, a document whose body broke off \`response_truncated\`, unless the navigation answered at \`commit\`, and one past its \`timeout\`, or \`timeout.navigation\` without one, \`deadline_exceeded\`.",
+    "inputSchema": {
+      "$defs": {
+        "GotoParams": {
+          "additionalProperties": false,
+          "description": "What \`page.goto\` takes: the page, the URL it goes to, and when it
+answers.",
+          "properties": {
+            "page_id": {
+              "$ref": "#/$defs/PageId",
+              "arrived_in": "0.1",
+              "description": "The page.",
+            },
+            "timeout": {
+              "arrived_in": "0.1",
+              "description": "How long the navigation may take, in milliseconds, at least 1:
+absent for \`timeout.navigation\`, \`null\` for none, though an
+enclosing timeout still applies (ADR 0080). Its waits for permits
+count against it no more than against the setting.",
+              "format": "uint64",
+              "minimum": 0,
+              "setting": "timeout.navigation",
+              "type": [
+                "integer",
+                "null",
+              ],
+            },
+            "url": {
+              "arrived_in": "0.1",
+              "description": "The URL.",
+              "type": "string",
+            },
+            "wait_until": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WaitUntil",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "When the navigation answers; \`load\` when absent.",
+            },
+          },
+          "required": [
+            "page_id",
+            "url",
+          ],
+          "type": "object",
+        },
+        "PageId": {
+          "description": "A page of a Run, named by the engine when it opens it.",
+          "type": "string",
+        },
+        "WaitUntil": {
+          "description": "When a navigation answers, by the state its document reached
+(Playwright's \`waitUntil\`).",
+          "oneOf": [
+            {
+              "const": "commit",
+              "description": "Once the browser committed the document, its response received: a
+body cut after that is left to the body's read.",
+              "type": "string",
+            },
+            {
+              "const": "domcontentloaded",
+              "description": "Once the document fired \`DOMContentLoaded\`.",
+              "type": "string",
+            },
+            {
+              "const": "load",
+              "description": "Once the document fired \`load\`.",
+              "type": "string",
+            },
+          ],
+        },
+      },
+      "additionalProperties": false,
+      "description": "What \`page.goto\` takes: the page, the URL it goes to, and when it
+answers.",
+      "properties": {
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page.",
+        },
+        "timeout": {
+          "arrived_in": "0.1",
+          "description": "How long the navigation may take, in milliseconds, at least 1:
+absent for \`timeout.navigation\`, \`null\` for none, though an
+enclosing timeout still applies (ADR 0080). Its waits for permits
+count against it no more than against the setting.",
+          "format": "uint64",
+          "minimum": 0,
+          "setting": "timeout.navigation",
+          "type": [
+            "integer",
+            "null",
+          ],
+        },
+        "url": {
+          "arrived_in": "0.1",
+          "description": "The URL.",
+          "type": "string",
+        },
+        "wait_until": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WaitUntil",
+            },
+            {
+              "type": "null",
+            },
+          ],
+          "arrived_in": "0.1",
+          "description": "When the navigation answers; \`load\` when absent.",
+        },
+      },
+      "required": [
+        "page_id",
+        "url",
+      ],
+      "type": "object",
+    },
+    "name": "page_goto",
+    "operation": "page.goto",
+  },
+  {
+    "description": "Reads the named fields from the page's current document in one call and answers each one's value: a value field's from the first element its CSS or XPath locator finds, its text or one attribute, optionally a \`match\` group, then its Value transform; a list's from every element its locator finds; rows' from each element a base locator finds, each row one object of its fields read under that element. A value the page does not give is null, and \`unread\` names it with why: a row lacking a field keeps its other fields. It never waits: an absent element is an answer. It needs neither layout nor pixels, so every tier serves it, and in the browser it is one read of the page whatever the number of fields.",
+    "inputSchema": {
+      "$defs": {
+        "FieldLocator": {
+          "description": "What finds a field's element, named by \`kind\`: a CSS selector or an
+\`XPath\` expression, each read alike on every tier, a page a fetch tier
+serves from its document reading it as a browser reads it.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "A CSS selector.",
+              "properties": {
+                "kind": {
+                  "const": "css",
+                  "type": "string",
+                },
+                "selector": {
+                  "arrived_in": "0.1",
+                  "description": "The selector.",
+                  "type": "string",
+                },
+              },
+              "required": [
+                "kind",
+                "selector",
+              ],
+              "type": "object",
+            },
+            {
+              "additionalProperties": false,
+              "description": "An \`XPath\` 1.0 expression that finds nodes, with no namespace
+prefix and no variable; a value field reads the first node it finds
+in document order, when that node is an element, and a list every
+element it finds. Under a row's element it is evaluated with that
+element as its context node.",
+              "properties": {
+                "kind": {
+                  "const": "xpath",
+                  "type": "string",
+                },
+                "selector": {
+                  "arrived_in": "0.1",
+                  "description": "The expression.",
+                  "type": "string",
+                },
+              },
+              "required": [
+                "kind",
+                "selector",
+              ],
+              "type": "object",
+            },
+          ],
+        },
+        "FieldMatch": {
+          "additionalProperties": false,
+          "description": "The \`match\` before a field's transform (ADR 0123): a capture group of a
+regular expression, in the \`regex\` crate's syntax (ADR 0081), over the
+text read; that group's text is what the transform reads.",
+          "properties": {
+            "group": {
+              "arrived_in": "0.1",
+              "default": 1,
+              "description": "The capture group, 1 by default; 0 is the whole match.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer",
+            },
+            "pattern": {
+              "arrived_in": "0.1",
+              "description": "The expression's source.",
+              "type": "string",
+            },
+          },
+          "required": [
+            "pattern",
+          ],
+          "type": "object",
+        },
+        "FieldTransform": {
+          "description": "A field's Value transform (ADR 0123), named by \`kind\`, each
+locale-dependent one stating its locale, a BCP 47 tag. A \`number\`,
+\`date\` or \`date_time\` reads the machine-readable value of a \`<time
+datetime>\`, a \`<data value>\` or an element's \`content\` attribute in its
+invariant form (ISO 8601, a plain decimal with a dot), whatever the
+locale; a text printed for people is read under its locale's CLDR
+forms: a number in its digits, separators and grouping, a date or a
+date and time in one of its short, medium or long forms with a
+four-digit year; any other text is not a value.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "The text read: a string.",
+              "properties": {
+                "kind": {
+                  "const": "text",
+                  "type": "string",
+                },
+              },
+              "required": [
+                "kind",
+              ],
+              "type": "object",
+            },
+            {
+              "additionalProperties": false,
+              "description": "An integer or decimal: a JSON number, never through a float, so a
+decimal a JSON number cannot hold exactly is not a value.",
+              "properties": {
+                "kind": {
+                  "const": "number",
+                  "type": "string",
+                },
+                "locale": {
+                  "arrived_in": "0.1",
+                  "description": "Its locale.",
+                  "type": "string",
+                },
+              },
+              "required": [
+                "kind",
+                "locale",
+              ],
+              "type": "object",
+            },
+            {
+              "additionalProperties": false,
+              "description": "A date: \`YYYY-MM-DD\`.",
+              "properties": {
+                "kind": {
+                  "const": "date",
+                  "type": "string",
+                },
+                "locale": {
+                  "arrived_in": "0.1",
+                  "description": "Its locale.",
+                  "type": "string",
+                },
+              },
+              "required": [
+                "kind",
+                "locale",
+              ],
+              "type": "object",
+            },
+            {
+              "additionalProperties": false,
+              "description": "A date and time: RFC 3339 with its offset, the one the text states,
+else \`time_zone\`'s at that time; one stating neither is not a value.",
+              "properties": {
+                "kind": {
+                  "const": "date_time",
+                  "type": "string",
+                },
+                "locale": {
+                  "arrived_in": "0.1",
+                  "description": "Its locale.",
+                  "type": "string",
+                },
+                "time_zone": {
+                  "arrived_in": "0.1",
+                  "description": "The time zone, an IANA name, of a text that states none.",
+                  "type": [
+                    "string",
+                    "null",
+                  ],
+                },
+              },
+              "required": [
+                "kind",
+                "locale",
+              ],
+              "type": "object",
+            },
+          ],
+        },
+        "ListField": {
+          "additionalProperties": false,
+          "description": "A list: the value field read from every element its locator finds, in
+document order.",
+          "properties": {
+            "list": {
+              "$ref": "#/$defs/ValueField",
+              "arrived_in": "0.1",
+              "description": "The field read from each element.",
+            },
+          },
+          "required": [
+            "list",
+          ],
+          "type": "object",
+        },
+        "PageField": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ValueField",
+              "description": "The first element its locator finds.",
+            },
+            {
+              "$ref": "#/$defs/ListField",
+              "description": "Every element its locator finds.",
+            },
+            {
+              "$ref": "#/$defs/RowsField",
+              "description": "Fields read under each element a base locator finds.",
+            },
+          ],
+          "description": "One named field (ADR 0147): a value field, a list or rows.",
+        },
+        "PageId": {
+          "description": "A page of a Run, named by the engine when it opens it.",
+          "type": "string",
+        },
+        "PageReadParams": {
+          "additionalProperties": false,
+          "description": "What \`page.read\` takes: the page and its named fields.",
+          "properties": {
+            "fields": {
+              "additionalProperties": {
+                "$ref": "#/$defs/PageField",
+              },
+              "arrived_in": "0.1",
+              "description": "The fields, by name.",
+              "type": "object",
+            },
+            "page_id": {
+              "$ref": "#/$defs/PageId",
+              "arrived_in": "0.1",
+              "description": "The page.",
+            },
+          },
+          "required": [
+            "page_id",
+            "fields",
+          ],
+          "type": "object",
+        },
+        "RowsField": {
+          "additionalProperties": false,
+          "description": "Rows: for each element the base locator finds, in document order, one
+object of the named value fields, each read from the first element its
+locator finds under that element.",
+          "properties": {
+            "fields": {
+              "additionalProperties": {
+                "$ref": "#/$defs/ValueField",
+              },
+              "arrived_in": "0.1",
+              "description": "Each row's fields, by name.",
+              "type": "object",
+            },
+            "rows": {
+              "$ref": "#/$defs/FieldLocator",
+              "arrived_in": "0.1",
+              "description": "What finds each row's element.",
+            },
+          },
+          "required": [
+            "rows",
+            "fields",
+          ],
+          "type": "object",
+        },
+        "ValueField": {
+          "additionalProperties": false,
+          "description": "A value field (ADRs 0123 and 0147): the first element its locator
+ladder finds in the page, its locator tried first, then each of its
+\`fallbacks\` in turn until one finds an element; its text, its runs of
+white space read as one space and trimmed, or one of its attributes, an
+\`href\` or \`src\` resolved against the document's base URL; optionally a
+capture group of a regular expression over that text; then its Value
+transform. A field the page does not give is null, with why.",
+          "properties": {
+            "attribute": {
+              "arrived_in": "0.1",
+              "description": "The attribute read in place of the element's text.",
+              "type": [
+                "string",
+                "null",
+              ],
+            },
+            "fallbacks": {
+              "arrived_in": "0.1",
+              "description": "Its locator ladder's further rungs: when \`locator\` finds no
+element, the first of these, in order, that finds one supplies it;
+in a list, the first that finds any; in rows, the first that finds
+one under the row's element. Each is checked as \`locator\` is when
+the call or crawl starts.",
+              "items": {
+                "$ref": "#/$defs/FieldLocator",
+              },
+              "type": "array",
+            },
+            "locator": {
+              "$ref": "#/$defs/FieldLocator",
+              "arrived_in": "0.1",
+              "description": "What finds its element.",
+            },
+            "match": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/FieldMatch",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The \`match\` that picks the text its transform reads.",
+            },
+            "transform": {
+              "$ref": "#/$defs/FieldTransform",
+              "arrived_in": "0.1",
+              "default": {
+                "kind": "text",
+              },
+              "description": "Its Value transform: \`text\` by default.",
+            },
+          },
+          "required": [
+            "locator",
+          ],
+          "type": "object",
+        },
+      },
+      "additionalProperties": false,
+      "description": "What \`page.read\` takes: the page and its named fields.",
+      "properties": {
+        "fields": {
+          "additionalProperties": {
+            "$ref": "#/$defs/PageField",
+          },
+          "arrived_in": "0.1",
+          "description": "The fields, by name.",
+          "type": "object",
+        },
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page.",
+        },
+      },
+      "required": [
+        "page_id",
+        "fields",
+      ],
+      "type": "object",
+    },
+    "name": "page_read",
+    "operation": "page.read",
+  },
+  {
+    "description": "Loads the page's document again and waits for its \`load\` event, answering the document's response: a 404 or a 500 is a response, a value. A navigation that reaches no document raises \`navigation_failed\`, and one another navigation supersedes before it committed \`navigation_interrupted\`.",
+    "inputSchema": {
+      "$defs": {
+        "PageId": {
+          "description": "A page of a Run, named by the engine when it opens it.",
+          "type": "string",
+        },
+        "PageParams": {
+          "additionalProperties": false,
+          "description": "What \`page.reload\`, \`page.go_back\` and \`page.go_forward\` take: the page.",
+          "properties": {
+            "page_id": {
+              "$ref": "#/$defs/PageId",
+              "arrived_in": "0.1",
+              "description": "The page.",
+            },
+          },
+          "required": [
+            "page_id",
+          ],
+          "type": "object",
+        },
+      },
+      "additionalProperties": false,
+      "description": "What \`page.reload\`, \`page.go_back\` and \`page.go_forward\` take: the page.",
+      "properties": {
+        "page_id": {
+          "$ref": "#/$defs/PageId",
+          "arrived_in": "0.1",
+          "description": "The page.",
+        },
+      },
+      "required": [
+        "page_id",
+      ],
+      "type": "object",
+    },
+    "name": "page_reload",
+    "operation": "page.reload",
+  },
+  {
+    "description": "Adds one seed to a running crawl, \`run.addSeed\`, admitted and answered as soon as the Run state accepts it (written with the next Run-state batch at the default durability, or committed before answering at \`full\`), and answers as an enqueue does: added, with its crawl request's ID and its URL as parsed, or not added, with its reason (\`duplicate\`, \`unsupported_scheme\`, \`invalid_url\` or a cap's name). A relative seed is \`invalid_url\`. An idle \`crawl.keep_alive\` crawl takes it and goes on. Through a handler's context, naming its \`attempt\`, it is staged with that attempt: once the attempt ended it fails with \`attempt_ended\`. A Run this engine does not run as a live crawl, or a crawl already ending its Run, fails with \`run_not_found\`.",
+    "inputSchema": {
+      "$defs": {
+        "HttpBody": {
+          "contentEncoding": "base64",
+          "description": "The body a crawl request is sent with (ADR 0093): its bytes in Base64 (RFC 4648, with padding).",
+          "type": "string",
+        },
+        "HttpMethod": {
+          "description": "The method a crawl request is sent with (ADR 0093): an RFC 9110 token, \`GET\` by default; \`DELETE\`, \`GET\`, \`HEAD\`, \`OPTIONS\`, \`POST\` and \`PUT\` are uppercased as Fetch normalizes them, and \`CONNECT\`, \`TRACE\` and \`TRACK\` are refused.",
+          "pattern": "^[!#$%&'*+.^_\`|~0-9A-Za-z-]+$",
+          "type": "string",
+        },
+        "RequestSeed": {
+          "additionalProperties": false,
+          "description": "One request a crawl starts from (ADR 0093): a URL, the Label that picks
+its handler and its Payload, and how it is sent and identified.",
+          "properties": {
+            "body": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HttpBody",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The body it is sent with, if any.",
+            },
+            "forefront": {
+              "arrived_in": "0.1",
+              "description": "Whether it goes ahead of every request its domain holds pending,
+whatever their priority, as Crawlee's \`forefront\` (ADR 0005): of two
+such requests, the later goes first; \`false\` by default.",
+              "type": "boolean",
+            },
+            "headers": {
+              "additionalProperties": {
+                "type": "string",
+              },
+              "arrived_in": "0.1",
+              "description": "Extra request headers sent with the request (ADR 0093). Forbidden
+headers (\`Host\`, \`Cookie\`, \`Authorization\`, \`Proxy-*\`, method
+overrides; ADR 0033) are refused with \`header_forbidden\`.",
+              "type": "object",
+            },
+            "key": {
+              "arrived_in": "0.1",
+              "description": "Its identity in the Frontier, declared by the program in place of
+its method, its URL's key and its body's hash: a canonicalization
+of the program's own, which always wins (ADR 0005).",
+              "type": [
+                "string",
+                "null",
+              ],
+            },
+            "label": {
+              "arrived_in": "0.1",
+              "description": "Its Label.",
+              "type": "string",
+            },
+            "method": {
+              "$ref": "#/$defs/HttpMethod",
+              "arrived_in": "0.1",
+              "description": "The method it is sent with: \`GET\` by default.",
+            },
+            "payload": {
+              "arrived_in": "0.1",
+              "description": "The data the program attaches for its handler.",
+            },
+            "priority": {
+              "arrived_in": "0.1",
+              "description": "Its priority among the requests of its domain: higher goes first,
+and a priority never orders requests of different domains (ADR
+0004); 0 by default.",
+              "format": "int64",
+              "type": "integer",
+            },
+            "url": {
+              "arrived_in": "0.1",
+              "description": "Its URL.",
+              "type": "string",
+            },
+          },
+          "required": [
+            "url",
+            "label",
+          ],
+          "type": "object",
+        },
+        "RunAddSeedParams": {
+          "additionalProperties": false,
+          "description": "What \`run.add_seed\` takes: one seed for a running crawl.",
+          "properties": {
+            "attempt": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SeedAttempt",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The attempt that adds it, when a handler adds it through its
+context's \`run\`; absent, the program adds it from outside any
+attempt.",
+            },
+            "run_id": {
+              "$ref": "#/$defs/RunId",
+              "arrived_in": "0.1",
+              "description": "The crawl's Run.",
+            },
+            "seed": {
+              "$ref": "#/$defs/Seed",
+              "arrived_in": "0.1",
+              "description": "The seed.",
+            },
+          },
+          "required": [
+            "run_id",
+            "seed",
+          ],
+          "type": "object",
+        },
+        "RunId": {
+          "description": "A Run ID (ADR 0036): lowercase letters, digits, \`.\`, \`_\` and \`-\`, starting and ending with a letter or a digit, never a name Windows reserves for a device.",
+          "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$",
+          "type": "string",
+        },
+        "Seed": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RequestSeed",
+              "description": "One request.",
+            },
+            {
+              "$ref": "#/$defs/SitemapSeed",
+              "description": "The entries of a sitemap, or of the sitemaps a site's robots.txt
+names.",
+            },
+            {
+              "$ref": "#/$defs/SyndicationSeed",
+              "description": "The entries of an RSS 2.0, RSS 1.0 or Atom 1.0 syndication feed
+(ADR 0139).",
+            },
+          ],
+          "description": "What a crawl starts from (ADR 0093): a request, a sitemap seed, or a
+syndication seed, which seeds the entries of an RSS or Atom feed.",
+        },
+        "SeedAttempt": {
+          "additionalProperties": false,
+          "description": "The attempt a seed is added from: a handler's \`ctx.run\`, which is bound
+to its attempt (ADR 0093).",
+          "properties": {
+            "crawl_request_id": {
+              "arrived_in": "0.1",
+              "description": "The ID of the crawl request whose attempt adds the seed.",
+              "type": "string",
+            },
+            "lease_epoch": {
+              "arrived_in": "0.1",
+              "description": "The attempt's lease epoch, as \`crawl_request.handle\` gave it.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer",
+            },
+          },
+          "required": [
+            "crawl_request_id",
+            "lease_epoch",
+          ],
+          "type": "object",
+        },
+        "SitemapRule": {
+          "additionalProperties": false,
+          "description": "One rule of a sitemap seed: a URL pattern, a glob as
+\`crawl.scope.include\` takes them, matched in the engine, and the Label
+it gives the entries it matches, which take no Payload.",
+          "properties": {
+            "label": {
+              "arrived_in": "0.1",
+              "description": "The Label of the entries it matches.",
+              "type": "string",
+            },
+            "pattern": {
+              "arrived_in": "0.1",
+              "description": "The URL pattern.",
+              "type": "string",
+            },
+          },
+          "required": [
+            "pattern",
+            "label",
+          ],
+          "type": "object",
+        },
+        "SitemapSeed": {
+          "additionalProperties": false,
+          "description": "A sitemap seed (ADRs 0093 and 0120; CO-10): \`sitemap\` names a sitemap,
+or a site's robots.txt (its path \`/robots.txt\`), whose \`Sitemap:\` lines
+are read. The engine reads it, and every sitemap index it nests, once
+the Run is running, through the domain policy, Politeness and robots.txt,
+running no handler; each entry is checked as an enqueue is, at depth 0,
+with the Label of the first rule whose pattern matches its URL and no
+Payload, and one no rule matches is not added, with \`no_rule\`. The seed
+widens the crawl's scope by the host of the URL it names, and an entry
+outside the scope is not added, with \`out_of_scope\`, so a robots.txt
+seed admits its own host's entries from a sitemap on another host it
+names, and no other host's.",
+          "properties": {
+            "rules": {
+              "arrived_in": "0.1",
+              "description": "The rules that give each entry its Label, in order: the first whose
+pattern matches the entry's URL wins.",
+              "items": {
+                "$ref": "#/$defs/SitemapRule",
+              },
+              "type": "array",
+            },
+            "sitemap": {
+              "arrived_in": "0.1",
+              "description": "The URL of the sitemap, or of the site's robots.txt.",
+              "type": "string",
+            },
+          },
+          "required": [
+            "sitemap",
+            "rules",
+          ],
+          "type": "object",
+        },
+        "SyndicationSeed": {
+          "additionalProperties": false,
+          "description": "A syndication feed seed (ADRs 0093, 0119 and 0139): \`syndication\` names an
+RSS 2.0, RSS 1.0 or Atom 1.0 feed. The engine reads it once the Run is
+running, through the domain policy, Politeness and robots.txt, running no
+handler; each entry's link is checked as an enqueue is, at depth 0, with
+the Label of the first rule whose pattern matches its URL and no Payload,
+and one no rule matches is not added, with \`no_rule\`, while one outside the
+scope is not added, with \`out_of_scope\`. The seed widens the crawl's scope
+by the host of the URL it names. In a batch crawl it is read once.",
+          "properties": {
+            "rules": {
+              "arrived_in": "0.1",
+              "description": "The rules that give each entry its Label, in order: the first whose
+pattern matches the entry's URL wins.",
+              "items": {
+                "$ref": "#/$defs/SitemapRule",
+              },
+              "type": "array",
+            },
+            "syndication": {
+              "arrived_in": "0.1",
+              "description": "The URL of the RSS 2.0, RSS 1.0 or Atom 1.0 feed.",
+              "type": "string",
+            },
+          },
+          "required": [
+            "syndication",
+            "rules",
+          ],
+          "type": "object",
+        },
+      },
+      "additionalProperties": false,
+      "description": "What \`run.add_seed\` takes: one seed for a running crawl.",
+      "properties": {
+        "attempt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SeedAttempt",
+            },
+            {
+              "type": "null",
+            },
+          ],
+          "arrived_in": "0.1",
+          "description": "The attempt that adds it, when a handler adds it through its
+context's \`run\`; absent, the program adds it from outside any
+attempt.",
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The crawl's Run.",
+        },
+        "seed": {
+          "$ref": "#/$defs/Seed",
+          "arrived_in": "0.1",
+          "description": "The seed.",
+        },
+      },
+      "required": [
+        "run_id",
+        "seed",
+      ],
+      "type": "object",
+    },
+    "name": "run_add_seed",
+    "operation": "run.add_seed",
+  },
+  {
+    "description": "Writes an Export of one Dataset of a crawl's Run: the Records it committed when the call is made, in number order, in the format named, as its \`format\` value says: a table (\`csv\`, \`xlsx\`, \`html_table\`, \`markdown\`, and typed, \`parquet\`, \`avro\` and \`arrow_ipc\`) has one column per field seen in any of its Records, in first-seen order, and one row per Record. Every text Export is UTF-8 with no BOM unless \`export.csv.bom\` puts one on CSV, characters written as themselves (a character XML 1.0 cannot hold as U+FFFD in XML and feeds) and each value as it was committed: a table cell holds a string as its text, a number, \`true\` or \`false\` as JSON writes it, nothing for \`null\` or a field its Record lacks, and an object or array as its JSON text, or, in CSV under \`export.csv.nested: flatten\`, an object's fields in dotted columns. A Record whose page was read past a Wall carries its Wall marker, \`{kind, vendor?}\` as its Provenance holds it, as a \`#wall\` field in every format but the feeds, where it is a category of the scheme \`urn:goodfetch:wall\` naming its kind; \`wall\` set to \`true\` writes only those Records, \`false\` only the others. \`compression\` \`gzip\` or \`zstd\` compresses the whole file. Its \`settings\` and \`project\` are the run layer and the project configuration its \`export.*\` settings resolve under; a value the format cannot take fails with \`setting_invalid\`. Answers the Export, with its Record count, its last Record's number, its size, its SHA-256 and the run epoch of the Run's state it was written from, only once its file is whole in the Run's folder, where \`export.save_as\` and \`export.stream\` read it. Records committed after the call starts are not in it. A write the engine's storage refuses fails with \`file_write_failed\`, side \`engine\`, leaving no unfinished file, as does a call while that storage is at the \`critical\` level, before any byte is written. A Dataset the crawl does not declare fails with \`dataset_unknown\`; an \`xlsx\` sheet past Excel's limits, with \`sheet_capacity_exceeded\`.",
+    "inputSchema": {
+      "$defs": {
+        "ExportCompression": {
+          "description": "How an Export's bytes are compressed: the whole file, once written in
+its format.",
+          "oneOf": [
+            {
+              "const": "none",
+              "description": "Not compressed.",
+              "type": "string",
+            },
+            {
+              "const": "gzip",
+              "description": "One gzip member (RFC 1952).",
+              "type": "string",
+            },
+            {
+              "const": "zstd",
+              "description": "One Zstandard frame (RFC 8878).",
+              "type": "string",
+            },
+          ],
+        },
+        "ExportFormat": {
+          "description": "An Export's format, named, never inferred from a file name (ADR 0103).",
+          "oneOf": [
+            {
+              "const": "json",
+              "description": "One JSON array of the Records' values, indented as
+\`export.json.indent\` says.",
+              "type": "string",
+            },
+            {
+              "const": "jsonl",
+              "description": "One Record's value per line, each line ended by a line feed.",
+              "type": "string",
+            },
+            {
+              "const": "csv",
+              "description": "RFC 4180 CSV: a header row of the fields seen, then one row per
+Record, each line ended by CR LF.",
+              "type": "string",
+            },
+            {
+              "const": "xlsx",
+              "description": "One XLSX workbook of one sheet: a header row of the fields seen,
+then one row per Record.",
+              "type": "string",
+            },
+            {
+              "const": "html_table",
+              "description": "One HTML document holding one table: a header row of the fields
+seen, then one row per Record.",
+              "type": "string",
+            },
+            {
+              "const": "markdown",
+              "description": "One GitHub Flavored Markdown table: a header row of the fields seen,
+then one row per Record.",
+              "type": "string",
+            },
+            {
+              "const": "xml",
+              "description": "One XML document: a root element named by \`export.xml.root\` holding
+one element per Record named by \`export.xml.record\`, each field an
+element of its name (\`field\` with a \`name\` attribute where its name
+is no XML name), an object's fields as elements, an array's values
+as \`item\` elements, and \`null\` an empty element with
+\`xsi:nil="true"\`.",
+              "type": "string",
+            },
+            {
+              "const": "parquet",
+              "description": "One Apache Parquet file of one column per field seen, typed: a
+column whose values are all \`true\` or \`false\` is boolean, all whole
+numbers a 64-bit integer, all numbers a 64-bit float, and any other
+a string holding each cell's text, every column nullable.",
+              "type": "string",
+            },
+            {
+              "const": "avro",
+              "description": "One Apache Avro object container file of one record per Record,
+with one field per field seen, typed as Parquet's columns are, each
+field's name made a valid Avro name with the field's own in its
+\`doc\`.",
+              "type": "string",
+            },
+            {
+              "const": "arrow_ipc",
+              "description": "One Apache Arrow IPC file of one column per field seen, typed as
+Parquet's columns are.",
+              "type": "string",
+            },
+            {
+              "const": "rss",
+              "description": "One RSS 2.0 feed named after the Dataset, of one item per Record,
+its title, link, date and summary taken from the fields the
+\`export.feed.*\` settings name.",
+              "type": "string",
+            },
+            {
+              "const": "atom",
+              "description": "One Atom feed named after the Dataset, of one entry per Record, its
+title, link, date and summary taken from the fields the
+\`export.feed.*\` settings name.",
+              "type": "string",
+            },
+          ],
+        },
+        "ProjectSettings": {
+          "additionalProperties": false,
+          "description": "A project configuration's values, which a Client reads where it runs and
+sends with a scope it opens (ADR 0083).",
+          "properties": {
+            "path": {
+              "arrived_in": "0.1",
+              "description": "The file's path, as the Client found it.",
+              "type": "string",
+            },
+            "settings": {
+              "additionalProperties": true,
+              "arrived_in": "0.1",
+              "description": "Its settings, nested as the file nests them.",
+              "type": "object",
+            },
+          },
+          "required": [
+            "path",
+            "settings",
+          ],
+          "type": "object",
+        },
+        "RunExportParams": {
+          "additionalProperties": false,
+          "description": "What \`run.export\` takes.",
+          "properties": {
+            "compression": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ExportCompression",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The compression; absent, \`none\`.",
+            },
+            "dataset": {
+              "arrived_in": "0.1",
+              "description": "The Dataset's name.",
+              "type": "string",
+            },
+            "format": {
+              "$ref": "#/$defs/ExportFormat",
+              "arrived_in": "0.1",
+              "description": "The format.",
+            },
+            "project": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectSettings",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The project configuration the Client found, layer 3 (ADR 0083).",
+            },
+            "run_id": {
+              "$ref": "#/$defs/RunId",
+              "arrived_in": "0.1",
+              "description": "The crawl's Run.",
+            },
+            "settings": {
+              "additionalProperties": true,
+              "arrived_in": "0.1",
+              "description": "The Export's settings, nested by key: the run layer (ADR 0083),
+whose \`export.*\` keys shape its format.",
+              "type": "object",
+            },
+            "wall": {
+              "arrived_in": "0.1",
+              "description": "\`true\` writes only the Records whose page was read past a Wall,
+\`false\` only the others; absent, every Record (ADR 0052).",
+              "type": [
+                "boolean",
+                "null",
+              ],
+            },
+          },
+          "required": [
+            "run_id",
+            "dataset",
+            "format",
+          ],
+          "type": "object",
+        },
+        "RunId": {
+          "description": "A Run ID (ADR 0036): lowercase letters, digits, \`.\`, \`_\` and \`-\`, starting and ending with a letter or a digit, never a name Windows reserves for a device.",
+          "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$",
+          "type": "string",
+        },
+      },
+      "additionalProperties": false,
+      "description": "What \`run.export\` takes.",
+      "properties": {
+        "compression": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExportCompression",
+            },
+            {
+              "type": "null",
+            },
+          ],
+          "arrived_in": "0.1",
+          "description": "The compression; absent, \`none\`.",
+        },
+        "dataset": {
+          "arrived_in": "0.1",
+          "description": "The Dataset's name.",
+          "type": "string",
+        },
+        "format": {
+          "$ref": "#/$defs/ExportFormat",
+          "arrived_in": "0.1",
+          "description": "The format.",
+        },
+        "project": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectSettings",
+            },
+            {
+              "type": "null",
+            },
+          ],
+          "arrived_in": "0.1",
+          "description": "The project configuration the Client found, layer 3 (ADR 0083).",
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The crawl's Run.",
+        },
+        "settings": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "The Export's settings, nested by key: the run layer (ADR 0083),
+whose \`export.*\` keys shape its format.",
+          "type": "object",
+        },
+        "wall": {
+          "arrived_in": "0.1",
+          "description": "\`true\` writes only the Records whose page was read past a Wall,
+\`false\` only the others; absent, every Record (ADR 0052).",
+          "type": [
+            "boolean",
+            "null",
+          ],
+        },
+      },
+      "required": [
+        "run_id",
+        "dataset",
+        "format",
+      ],
+      "type": "object",
+    },
+    "name": "run_export",
+    "operation": "run.export",
+  },
+  {
+    "description": "Reads from a crawl's committed state the requests whose latest outcome is \`failed\`, and with \`blocked\` also \`blocked\`, each with that outcome: exactly those \`run.retry_failed\` re-admits with the same option. A skip is a decision and is never listed.",
+    "inputSchema": {
+      "$defs": {
+        "RunFailedRequestsParams": {
+          "additionalProperties": false,
+          "description": "What \`run.failed_requests\` takes.",
+          "properties": {
+            "blocked": {
+              "arrived_in": "0.1",
+              "default": false,
+              "description": "Also the requests whose latest outcome is \`blocked\`.",
+              "type": "boolean",
+            },
+            "run_id": {
+              "$ref": "#/$defs/RunId",
+              "arrived_in": "0.1",
+              "description": "The crawl's Run.",
+            },
+          },
+          "required": [
+            "run_id",
+          ],
+          "type": "object",
+        },
+        "RunId": {
+          "description": "A Run ID (ADR 0036): lowercase letters, digits, \`.\`, \`_\` and \`-\`, starting and ending with a letter or a digit, never a name Windows reserves for a device.",
+          "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$",
+          "type": "string",
+        },
+      },
+      "additionalProperties": false,
+      "description": "What \`run.failed_requests\` takes.",
+      "properties": {
+        "blocked": {
+          "arrived_in": "0.1",
+          "default": false,
+          "description": "Also the requests whose latest outcome is \`blocked\`.",
+          "type": "boolean",
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The crawl's Run.",
+        },
+      },
+      "required": [
+        "run_id",
+      ],
+      "type": "object",
+    },
+    "name": "run_failed_requests",
+    "operation": "run.failed_requests",
+  },
+  {
+    "description": "Lets a Run finish and answers its Run report: a Run its program drives ends at once, \`finished\` and \`complete\`; a crawl ends once its work items are done, and a keep-alive crawl (\`crawl.keep_alive\`), which waits for new work while nothing is left, ends once this call lets it and its work items are done. A Run something stopped first answers its report saying \`stopped\`. A Run that ended \`failed\` fails the call with the error that failed it, and a write at its end that failed, such as its Plan file's, with that write's error. Cancelling the call, or its \`timeout\` passing, which fails it with \`deadline_exceeded\`, ends only the wait.",
+    "inputSchema": {
+      "$defs": {
+        "RunFinishParams": {
+          "additionalProperties": false,
+          "description": "What \`run.finish\` takes: the Run, and how long the call waits for its
+end.",
+          "properties": {
+            "run_id": {
+              "$ref": "#/$defs/RunId",
+              "arrived_in": "0.1",
+              "description": "The Run's ID.",
+            },
+            "timeout": {
+              "arrived_in": "0.1",
+              "description": "How long the call waits for the Run's end, in milliseconds, at least
+1, as \`timeout.run\` for this call alone: absent or \`null\` for none,
+since the Run's own \`timeout.run\` bounds it (ADR 0080). Past it, the
+call fails with \`deadline_exceeded\` and only the wait ends.",
+              "format": "uint64",
+              "minimum": 0,
+              "setting": "timeout.run",
+              "type": [
+                "integer",
+                "null",
+              ],
+            },
+          },
+          "required": [
+            "run_id",
+          ],
+          "type": "object",
+        },
+        "RunId": {
+          "description": "A Run ID (ADR 0036): lowercase letters, digits, \`.\`, \`_\` and \`-\`, starting and ending with a letter or a digit, never a name Windows reserves for a device.",
+          "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$",
+          "type": "string",
+        },
+      },
+      "additionalProperties": false,
+      "description": "What \`run.finish\` takes: the Run, and how long the call waits for its
+end.",
+      "properties": {
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run's ID.",
+        },
+        "timeout": {
+          "arrived_in": "0.1",
+          "description": "How long the call waits for the Run's end, in milliseconds, at least
+1, as \`timeout.run\` for this call alone: absent or \`null\` for none,
+since the Run's own \`timeout.run\` bounds it (ADR 0080). Past it, the
+call fails with \`deadline_exceeded\` and only the wait ends.",
+          "format": "uint64",
+          "minimum": 0,
+          "setting": "timeout.run",
+          "type": [
+            "integer",
+            "null",
+          ],
+        },
+      },
+      "required": [
+        "run_id",
+      ],
+      "type": "object",
+    },
+    "name": "run_finish",
+    "operation": "run.finish",
+  },
+  {
+    "description": "Opens a Session of the Run's own: its own browser context, with its own cookies, storage, identity and proxy, sharing the Run's browser process, so two Sessions of a Run never share a login. It opens from \`source\`, or else from the Run's \`session.source\`, or fresh; \`session.source\` in its own \`settings\` is refused with \`setting_not_applicable\`. The Run's first Session launches its browser, so a missing browser build raises its code from this call.",
+    "inputSchema": {
+      "$defs": {
+        "BrowserName": {
+          "description": "A browser family, as ADR 0056 names them.",
+          "oneOf": [
+            {
+              "const": "chrome",
+              "description": "Google Chrome.",
+              "type": "string",
+            },
+            {
+              "const": "edge",
+              "description": "Microsoft Edge.",
+              "type": "string",
+            },
+            {
+              "const": "brave",
+              "description": "Brave.",
+              "type": "string",
+            },
+            {
+              "const": "chromium",
+              "description": "Chromium.",
+              "type": "string",
+            },
+            {
+              "const": "firefox",
+              "description": "Firefox.",
+              "type": "string",
+            },
+            {
+              "const": "safari",
+              "description": "Safari.",
+              "type": "string",
+            },
+          ],
+        },
+        "NewSessionParams": {
+          "additionalProperties": false,
+          "description": "What \`run.new_session\` takes: the Run whose Session it opens, the
+Session's own source and its own settings.",
+          "properties": {
+            "run_id": {
+              "$ref": "#/$defs/RunId",
+              "arrived_in": "0.1",
+              "description": "The Run.",
+            },
+            "settings": {
+              "additionalProperties": true,
+              "arrived_in": "0.1",
+              "description": "The Session's own settings, nested by key: \`filter_lists.ads\`,
+\`.trackers\`, \`.annoyances\`, \`.first_party_scripts\`,
+\`browser.block_resources\` and \`live_view.hiding\` choose its pages'
+Clean-up rules over the Run's, and \`browser.service_workers\` whether
+a site's service workers run in them, and \`session.page_check\` the
+Page check its pages are judged against, and \`content.extractor\`
+the main-content step their formats read with; \`browser.access_mode\`
+and the \`stealth.*\` items its Access mode and Identity profile, and
+the \`proxy.*\` keys its proxy, which it keeps for its life.
+\`session.source\` is refused here with \`setting_not_applicable\`,
+as the call's own \`source\` sets it, and so is any other key, which
+only the Run sets.",
+              "type": "object",
+            },
+            "source": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SessionSource",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "\`session.source\` for this Session alone: left out, the Run's or the
+connection's applies; \`null\`, the Session opens fresh (ADRs 0083
+and 0092).",
+            },
+          },
+          "required": [
+            "run_id",
+          ],
+          "type": "object",
+        },
+        "RunId": {
+          "description": "A Run ID (ADR 0036): lowercase letters, digits, \`.\`, \`_\` and \`-\`, starting and ending with a letter or a digit, never a name Windows reserves for a device.",
+          "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$",
+          "type": "string",
+        },
+        "SessionSource": {
+          "description": "Where a Session's login comes from (ADR 0056): exactly one kind.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "description": "A Saved identity, by its name.",
+              "properties": {
+                "kind": {
+                  "const": "saved_identity",
+                  "type": "string",
+                },
+                "name": {
+                  "arrived_in": "0.1",
+                  "description": "Its name.",
+                  "type": "string",
+                },
+              },
+              "required": [
+                "kind",
+                "name",
+              ],
+              "type": "object",
+            },
+            {
+              "additionalProperties": false,
+              "description": "A file of cookies and storage, read on the program's machine and
+sent over the connection.",
+              "properties": {
+                "domains": {
+                  "arrived_in": "0.1",
+                  "description": "The registrable domains its navigation is bound to.",
+                  "items": {
+                    "type": "string",
+                  },
+                  "type": [
+                    "array",
+                    "null",
+                  ],
+                },
+                "format": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/StateFileFormat",
+                    },
+                    {
+                      "type": "null",
+                    },
+                  ],
+                  "arrived_in": "0.1",
+                  "description": "Its format, detected when left out.",
+                },
+                "key": {
+                  "arrived_in": "0.1",
+                  "description": "The Secret reference that opens a session export bundle: its
+age identity or its passphrase, never the value itself.",
+                  "type": [
+                    "string",
+                    "null",
+                  ],
+                },
+                "kind": {
+                  "const": "state_file",
+                  "type": "string",
+                },
+                "path": {
+                  "arrived_in": "0.1",
+                  "description": "The file.",
+                  "type": "string",
+                },
+              },
+              "required": [
+                "kind",
+                "path",
+              ],
+              "type": "object",
+            },
+            {
+              "additionalProperties": false,
+              "description": "A \`Cookie\` header's cookies, for one domain.",
+              "properties": {
+                "domain": {
+                  "arrived_in": "0.1",
+                  "description": "Its domain.",
+                  "type": "string",
+                },
+                "header": {
+                  "arrived_in": "0.1",
+                  "description": "The header's value.",
+                  "type": "string",
+                },
+                "kind": {
+                  "const": "cookie_header",
+                  "type": "string",
+                },
+              },
+              "required": [
+                "kind",
+                "header",
+                "domain",
+              ],
+              "type": "object",
+            },
+            {
+              "additionalProperties": false,
+              "description": "A Profile directory, used in place.",
+              "properties": {
+                "browser": {
+                  "$ref": "#/$defs/BrowserName",
+                  "arrived_in": "0.1",
+                  "description": "Its browser family.",
+                },
+                "chromium_profile": {
+                  "arrived_in": "0.1",
+                  "description": "A Chromium-family profile within it.",
+                  "type": [
+                    "string",
+                    "null",
+                  ],
+                },
+                "domains": {
+                  "arrived_in": "0.1",
+                  "description": "The registrable domains its navigation is bound to.",
+                  "items": {
+                    "type": "string",
+                  },
+                  "type": "array",
+                },
+                "kind": {
+                  "const": "profile_directory",
+                  "type": "string",
+                },
+                "path": {
+                  "arrived_in": "0.1",
+                  "description": "The directory.",
+                  "type": "string",
+                },
+              },
+              "required": [
+                "kind",
+                "path",
+                "browser",
+                "domains",
+              ],
+              "type": "object",
+            },
+            {
+              "additionalProperties": false,
+              "description": "The data of a browser the person installed, read once.",
+              "properties": {
+                "browser": {
+                  "$ref": "#/$defs/BrowserName",
+                  "arrived_in": "0.1",
+                  "description": "Its browser family.",
+                },
+                "chromium_profile": {
+                  "arrived_in": "0.1",
+                  "description": "A Chromium-family profile of it.",
+                  "type": [
+                    "string",
+                    "null",
+                  ],
+                },
+                "domains": {
+                  "arrived_in": "0.1",
+                  "description": "The registrable domains its data is read for.",
+                  "items": {
+                    "type": "string",
+                  },
+                  "type": "array",
+                },
+                "kind": {
+                  "const": "installed_browser",
+                  "type": "string",
+                },
+              },
+              "required": [
+                "kind",
+                "browser",
+                "domains",
+              ],
+              "type": "object",
+            },
+            {
+              "additionalProperties": false,
+              "description": "A browser the person runs, reached through its consented connection.",
+              "properties": {
+                "browser": {
+                  "$ref": "#/$defs/BrowserName",
+                  "arrived_in": "0.1",
+                  "description": "Its browser family.",
+                },
+                "domains": {
+                  "arrived_in": "0.1",
+                  "description": "The registrable domains its navigation is bound to.",
+                  "items": {
+                    "type": "string",
+                  },
+                  "type": "array",
+                },
+                "kind": {
+                  "const": "running_browser",
+                  "type": "string",
+                },
+              },
+              "required": [
+                "kind",
+                "browser",
+                "domains",
+              ],
+              "type": "object",
+            },
+            {
+              "additionalProperties": false,
+              "description": "A browser at a CDP address (ADR 0115).",
+              "properties": {
+                "domains": {
+                  "arrived_in": "0.1",
+                  "description": "The registrable domains its navigation is bound to.",
+                  "items": {
+                    "type": "string",
+                  },
+                  "type": [
+                    "array",
+                    "null",
+                  ],
+                },
+                "exclusive": {
+                  "arrived_in": "0.1",
+                  "description": "Whether nothing else drives the browser (ADR 0114).",
+                  "type": [
+                    "boolean",
+                    "null",
+                  ],
+                },
+                "headers": {
+                  "additionalProperties": {
+                    "type": "string",
+                  },
+                  "arrived_in": "0.1",
+                  "description": "Headers its connection sends, each value a Secret reference.",
+                  "type": [
+                    "object",
+                    "null",
+                  ],
+                },
+                "kind": {
+                  "const": "cdp_url",
+                  "type": "string",
+                },
+                "url": {
+                  "arrived_in": "0.1",
+                  "description": "The address.",
+                  "type": "string",
+                },
+              },
+              "required": [
+                "kind",
+                "url",
+              ],
+              "type": "object",
+            },
+          ],
+        },
+        "StateFileFormat": {
+          "description": "The format of a \`state_file\`, detected when left out.",
+          "oneOf": [
+            {
+              "const": "storage_state",
+              "description": "Playwright's \`storageState\`.",
+              "type": "string",
+            },
+            {
+              "const": "cookies_txt",
+              "description": "A Netscape \`cookies.txt\`.",
+              "type": "string",
+            },
+            {
+              "const": "cdp_cookies",
+              "description": "A CDP \`Network.Cookie\` array.",
+              "type": "string",
+            },
+            {
+              "const": "session_export",
+              "description": "A session export bundle, opened with \`key\` (ADR 0015).",
+              "type": "string",
+            },
+          ],
+        },
+      },
+      "additionalProperties": false,
+      "description": "What \`run.new_session\` takes: the Run whose Session it opens, the
+Session's own source and its own settings.",
+      "properties": {
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run.",
+        },
+        "settings": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "The Session's own settings, nested by key: \`filter_lists.ads\`,
+\`.trackers\`, \`.annoyances\`, \`.first_party_scripts\`,
+\`browser.block_resources\` and \`live_view.hiding\` choose its pages'
+Clean-up rules over the Run's, and \`browser.service_workers\` whether
+a site's service workers run in them, and \`session.page_check\` the
+Page check its pages are judged against, and \`content.extractor\`
+the main-content step their formats read with; \`browser.access_mode\`
+and the \`stealth.*\` items its Access mode and Identity profile, and
+the \`proxy.*\` keys its proxy, which it keeps for its life.
+\`session.source\` is refused here with \`setting_not_applicable\`,
+as the call's own \`source\` sets it, and so is any other key, which
+only the Run sets.",
+          "type": "object",
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SessionSource",
+            },
+            {
+              "type": "null",
+            },
+          ],
+          "arrived_in": "0.1",
+          "description": "\`session.source\` for this Session alone: left out, the Run's or the
+connection's applies; \`null\`, the Session opens fresh (ADRs 0083
+and 0092).",
+        },
+      },
+      "required": [
+        "run_id",
+      ],
+      "type": "object",
+    },
+    "name": "run_new_session",
+    "operation": "run.new_session",
+  },
+  {
+    "description": "Reads a crawl's outcomes from its committed state, in commit order: from the first, after a position, or with \`after: "now"\` from the next commit. Its filters, \`kinds\`, \`labels\` and \`codes\` (an Error code any of the request's failed attempts failed with), run in the engine. While the Run is live and nothing new matches, it waits for the next commit; a page says \`ended\` once the Run has ended, or has no live writer, and nothing more matches. A reader never slows the Run. A request \`run.retry_failed\` re-admits ends again, and its later outcome supersedes the earlier one by \`request.id\`.",
+    "inputSchema": {
+      "$defs": {
+        "Now": {
+          "description": "The word \`now\`: from the next commit on.",
+          "oneOf": [
+            {
+              "const": "now",
+              "description": "From the next commit on.",
+              "type": "string",
+            },
+          ],
+        },
+        "OutcomeKind": {
+          "description": "How a crawl request ended (ADR 0079).",
+          "oneOf": [
+            {
+              "const": "succeeded",
+              "description": "Its handler returned, and what it staged was committed.",
+              "type": "string",
+            },
+            {
+              "const": "failed",
+              "description": "Its last attempt failed, and no retry is left.",
+              "type": "string",
+            },
+            {
+              "const": "skipped",
+              "description": "A decision ended it: a skip is never retried.",
+              "type": "string",
+            },
+            {
+              "const": "blocked",
+              "description": "The site refused it, with a Block cause.",
+              "type": "string",
+            },
+            {
+              "const": "unchanged",
+              "description": "A Continuous crawl revisit found the page unchanged (304 or matching
+Page signature) and skipped its handler (ADR 0139).",
+              "type": "string",
+            },
+            {
+              "const": "gone",
+              "description": "A Continuous crawl URL answered 404 or 410 on \`revisit.gone_after\`
+revisits in a row and will not be revisited (ADR 0139).",
+              "type": "string",
+            },
+          ],
+          "open": true,
+        },
+        "OutcomesAfter": {
+          "anyOf": [
+            {
+              "description": "After the outcome at this position, which a reader last read.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer",
+            },
+            {
+              "$ref": "#/$defs/Now",
+              "description": "From the next commit on.",
+            },
+          ],
+          "description": "Where \`run.outcomes\` starts: after a position, or from the next commit.",
+        },
+        "RunId": {
+          "description": "A Run ID (ADR 0036): lowercase letters, digits, \`.\`, \`_\` and \`-\`, starting and ending with a letter or a digit, never a name Windows reserves for a device.",
+          "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$",
+          "type": "string",
+        },
+        "RunOutcomesParams": {
+          "additionalProperties": false,
+          "description": "What \`run.outcomes\` takes.",
+          "properties": {
+            "after": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/OutcomesAfter",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "Where to start: after this position, or \`now\` for the next commit
+on; absent, from the first outcome.",
+            },
+            "codes": {
+              "arrived_in": "0.1",
+              "description": "Only outcomes of requests one of whose failed attempts failed with
+one of these Error codes; absent, every outcome.",
+              "items": {
+                "type": "string",
+              },
+              "type": [
+                "array",
+                "null",
+              ],
+            },
+            "kinds": {
+              "arrived_in": "0.1",
+              "description": "Only outcomes of these kinds; absent, every kind.",
+              "items": {
+                "$ref": "#/$defs/OutcomeKind",
+              },
+              "type": [
+                "array",
+                "null",
+              ],
+            },
+            "labels": {
+              "arrived_in": "0.1",
+              "description": "Only outcomes of requests of these Labels; absent, every Label.",
+              "items": {
+                "type": "string",
+              },
+              "type": [
+                "array",
+                "null",
+              ],
+            },
+            "run_id": {
+              "$ref": "#/$defs/RunId",
+              "arrived_in": "0.1",
+              "description": "The crawl's Run.",
+            },
+          },
+          "required": [
+            "run_id",
+          ],
+          "type": "object",
+        },
+      },
+      "additionalProperties": false,
+      "description": "What \`run.outcomes\` takes.",
+      "properties": {
+        "after": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OutcomesAfter",
+            },
+            {
+              "type": "null",
+            },
+          ],
+          "arrived_in": "0.1",
+          "description": "Where to start: after this position, or \`now\` for the next commit
+on; absent, from the first outcome.",
+        },
+        "codes": {
+          "arrived_in": "0.1",
+          "description": "Only outcomes of requests one of whose failed attempts failed with
+one of these Error codes; absent, every outcome.",
+          "items": {
+            "type": "string",
+          },
+          "type": [
+            "array",
+            "null",
+          ],
+        },
+        "kinds": {
+          "arrived_in": "0.1",
+          "description": "Only outcomes of these kinds; absent, every kind.",
+          "items": {
+            "$ref": "#/$defs/OutcomeKind",
+          },
+          "type": [
+            "array",
+            "null",
+          ],
+        },
+        "labels": {
+          "arrived_in": "0.1",
+          "description": "Only outcomes of requests of these Labels; absent, every Label.",
+          "items": {
+            "type": "string",
+          },
+          "type": [
+            "array",
+            "null",
+          ],
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The crawl's Run.",
+        },
+      },
+      "required": [
+        "run_id",
+      ],
+      "type": "object",
+    },
+    "name": "run_outcomes",
+    "operation": "run.outcomes",
+  },
+  {
+    "description": "Reads a Run's progress: what it does and why it waits. Without \`after\`, it answers at once; given \`after\`, the position of the value the reader last read, it waits for a change and answers the latest value, so values in between are coalesced. The value whose \`last\` is true ends the sequence: the Run ended, and its \`lifecycle\` and \`stop_reason\` say how, or no engine works it (\`writer: none\`) until a start with its Run ID resumes it. A Run another engine works is read through that engine, the owner the Run index names, and one no engine works from its committed state; a read never takes the Run's writer lock. A Run ID the Run index does not list fails with \`run_not_found\`.",
+    "inputSchema": {
+      "$defs": {
+        "RunId": {
+          "description": "A Run ID (ADR 0036): lowercase letters, digits, \`.\`, \`_\` and \`-\`, starting and ending with a letter or a digit, never a name Windows reserves for a device.",
+          "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$",
+          "type": "string",
+        },
+        "RunProgressParams": {
+          "additionalProperties": false,
+          "description": "What \`run.progress\` takes.",
+          "properties": {
+            "after": {
+              "arrived_in": "0.1",
+              "description": "The position of the value the reader last read: the answer is the
+latest value after it, once one comes. Absent, the Run's progress
+at once.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null",
+              ],
+            },
+            "run_id": {
+              "$ref": "#/$defs/RunId",
+              "arrived_in": "0.1",
+              "description": "The Run's ID.",
+            },
+          },
+          "required": [
+            "run_id",
+          ],
+          "type": "object",
+        },
+      },
+      "additionalProperties": false,
+      "description": "What \`run.progress\` takes.",
+      "properties": {
+        "after": {
+          "arrived_in": "0.1",
+          "description": "The position of the value the reader last read: the answer is the
+latest value after it, once one comes. Absent, the Run's progress
+at once.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null",
+          ],
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run's ID.",
+        },
+      },
+      "required": [
+        "run_id",
+      ],
+      "type": "object",
+    },
+    "name": "run_progress",
+    "operation": "run.progress",
+  },
+  {
+    "description": "Reads the committed Records of one Dataset of a crawl's Run in number order, from the first, or after the number \`after\`, which resumes a reader from the last Record it handled. Each Record goes in a \`$/record\` notification with its number, its value, its request's ID and URL and when it was committed, one per credit granted with \`$/credit\`. While the Run is live it follows the Run, sending each Record once it commits; once the Run has ended, or has no live writer, and every Record is sent, it answers how many it sent and the last one's number. With \`through\`, such as the number \`dataset.page\` answers as the last committed, it reads no Record numbered past it and answers once it sent every Record through it, a live Run's included. Records are read from the Run's committed state on a connection of their own, so a reader that grants no credit never slows the crawl. With \`wall\` set to \`true\` it reads only the Records whose page was read past a Wall, which their Provenance marks, and with \`false\` only the others (ADR 0052). A Dataset the crawl does not declare fails with \`dataset_unknown\`.",
+    "inputSchema": {
+      "$defs": {
+        "RunId": {
+          "description": "A Run ID (ADR 0036): lowercase letters, digits, \`.\`, \`_\` and \`-\`, starting and ending with a letter or a digit, never a name Windows reserves for a device.",
+          "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$",
+          "type": "string",
+        },
+        "RunRecordsParams": {
+          "additionalProperties": false,
+          "description": "What \`run.records\` takes: a crawl's Run, one of its Datasets, and where
+to start.",
+          "properties": {
+            "after": {
+              "arrived_in": "0.1",
+              "description": "The number of the last Record the reader handled: the call starts
+after it. Absent, it starts at the Dataset's first Record.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null",
+              ],
+            },
+            "dataset": {
+              "arrived_in": "0.1",
+              "description": "The Dataset's name.",
+              "type": "string",
+            },
+            "run_id": {
+              "$ref": "#/$defs/RunId",
+              "arrived_in": "0.1",
+              "description": "The crawl's Run.",
+            },
+            "through": {
+              "arrived_in": "0.1",
+              "description": "The number of the last Record to read, such as the last one
+committed when the reader began (\`dataset.page\`'s \`through\`): the
+call answers once it sent every Record numbered through it, waiting
+on a live Run for those not committed yet. Absent, it follows a live
+Run until the Run ends.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null",
+              ],
+            },
+            "wall": {
+              "arrived_in": "0.1",
+              "description": "\`true\` reads only the Records whose page was read past a Wall,
+\`false\` only the others; absent, every Record (ADR 0052).",
+              "type": [
+                "boolean",
+                "null",
+              ],
+            },
+          },
+          "required": [
+            "run_id",
+            "dataset",
+          ],
+          "type": "object",
+        },
+      },
+      "additionalProperties": false,
+      "description": "What \`run.records\` takes: a crawl's Run, one of its Datasets, and where
+to start.",
+      "properties": {
+        "after": {
+          "arrived_in": "0.1",
+          "description": "The number of the last Record the reader handled: the call starts
+after it. Absent, it starts at the Dataset's first Record.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null",
+          ],
+        },
+        "dataset": {
+          "arrived_in": "0.1",
+          "description": "The Dataset's name.",
+          "type": "string",
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The crawl's Run.",
+        },
+        "through": {
+          "arrived_in": "0.1",
+          "description": "The number of the last Record to read, such as the last one
+committed when the reader began (\`dataset.page\`'s \`through\`): the
+call answers once it sent every Record numbered through it, waiting
+on a live Run for those not committed yet. Absent, it follows a live
+Run until the Run ends.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null",
+          ],
+        },
+        "wall": {
+          "arrived_in": "0.1",
+          "description": "\`true\` reads only the Records whose page was read past a Wall,
+\`false\` only the others; absent, every Record (ADR 0052).",
+          "type": [
+            "boolean",
+            "null",
+          ],
+        },
+      },
+      "required": [
+        "run_id",
+        "dataset",
+      ],
+      "type": "object",
+    },
+    "name": "run_records",
+    "operation": "run.records",
+  },
+  {
+    "description": "Reads one Dataset's rejection table from a crawl's committed state: each Record rejected rather than committed, numbered from 1 in commit order, with the Record as JSON, the reason, each issue's path, the Hook when one rejected it, and the request's ID and URL. It starts at the first entry, or after \`after\`, the number a reader last handled. While the Run is live and nothing follows, it waits for the next commit; a page says \`ended\` once the Run has ended, or has no live writer, and no entry follows. With \`through\`, such as the \`rejected\` count \`dataset.list\` answers, it reads no entry numbered past it and never waits, a live Run's included: a page says \`ended\` once it reaches that number or has read every committed entry. A reader never slows the Run. A Dataset the crawl does not declare fails with \`dataset_unknown\`.",
+    "inputSchema": {
+      "$defs": {
+        "RunId": {
+          "description": "A Run ID (ADR 0036): lowercase letters, digits, \`.\`, \`_\` and \`-\`, starting and ending with a letter or a digit, never a name Windows reserves for a device.",
+          "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$",
+          "type": "string",
+        },
+        "RunRejectedRecordsParams": {
+          "additionalProperties": false,
+          "description": "What \`run.rejected_records\` takes.",
+          "properties": {
+            "after": {
+              "arrived_in": "0.1",
+              "description": "The number of the last entry a reader handled; absent, from the
+first.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null",
+              ],
+            },
+            "dataset": {
+              "arrived_in": "0.1",
+              "description": "The Dataset whose rejection table to read.",
+              "type": "string",
+            },
+            "run_id": {
+              "$ref": "#/$defs/RunId",
+              "arrived_in": "0.1",
+              "description": "The crawl's Run.",
+            },
+            "through": {
+              "arrived_in": "0.1",
+              "description": "The number of the last entry to read, such as the \`rejected\` count
+\`dataset.list\` answers: no entry past it is read, and the read never
+waits, a live Run's included. A page says \`ended\` once it reaches
+that number or has read every committed entry, as when an erase left
+fewer entries than the count. Absent, it follows a live Run until
+the Run ends.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null",
+              ],
+            },
+          },
+          "required": [
+            "run_id",
+            "dataset",
+          ],
+          "type": "object",
+        },
+      },
+      "additionalProperties": false,
+      "description": "What \`run.rejected_records\` takes.",
+      "properties": {
+        "after": {
+          "arrived_in": "0.1",
+          "description": "The number of the last entry a reader handled; absent, from the
+first.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null",
+          ],
+        },
+        "dataset": {
+          "arrived_in": "0.1",
+          "description": "The Dataset whose rejection table to read.",
+          "type": "string",
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The crawl's Run.",
+        },
+        "through": {
+          "arrived_in": "0.1",
+          "description": "The number of the last entry to read, such as the \`rejected\` count
+\`dataset.list\` answers: no entry past it is read, and the read never
+waits, a live Run's included. A page says \`ended\` once it reaches
+that number or has read every committed entry, as when an erase left
+fewer entries than the count. Absent, it follows a live Run until
+the Run ends.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null",
+          ],
+        },
+      },
+      "required": [
+        "run_id",
+        "dataset",
+      ],
+      "type": "object",
+    },
+    "name": "run_rejected_records",
+    "operation": "run.rejected_records",
+  },
+  {
+    "description": "Reads a Run's report: at once for a Run that ended, and at its end for a live one, which the read never ends. A Run another engine works is read through that engine, and one no engine works from its committed state, never taking its writer lock. A Run that has no live writer and has not ended fails with \`run_interrupted\`, whose \`fix\` names a start with its Run ID, and a Run ID the Run index does not list with \`run_not_found\`.",
+    "inputSchema": {
+      "$defs": {
+        "RunId": {
+          "description": "A Run ID (ADR 0036): lowercase letters, digits, \`.\`, \`_\` and \`-\`, starting and ending with a letter or a digit, never a name Windows reserves for a device.",
+          "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$",
+          "type": "string",
+        },
+        "RunParams": {
+          "additionalProperties": false,
+          "description": "What \`run.usage\`, \`run.started_as\`, \`run.pause\` and \`run.migrate\` take:
+the Run.",
+          "properties": {
+            "run_id": {
+              "$ref": "#/$defs/RunId",
+              "arrived_in": "0.1",
+              "description": "The Run's ID.",
+            },
+          },
+          "required": [
+            "run_id",
+          ],
+          "type": "object",
+        },
+      },
+      "additionalProperties": false,
+      "description": "What \`run.usage\`, \`run.started_as\`, \`run.pause\` and \`run.migrate\` take:
+the Run.",
+      "properties": {
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run's ID.",
+        },
+      },
+      "required": [
+        "run_id",
+      ],
+      "type": "object",
+    },
+    "name": "run_report",
+    "operation": "run.report",
+  },
+  {
+    "description": "Re-admits, in the same Run and its Datasets, every request of a crawl whose latest outcome is \`failed\`, and with \`blocked\` also \`blocked\`: exactly those \`run.failed_requests\` lists with the same option. Each keeps its ID, Label, Payload and depth; its attempts count on, with a fresh \`crawl.retry.max\`. A skip is a decision and is never re-admitted. It answers how many it re-admitted, 0 when there was nothing to retry. On a crawl this engine runs, the requests join its work at once, unless the crawl is already ending its Run: the call then waits for that end and re-admits them as on an ended Run. On an ended Run with requests to retry, the Run returns to \`running\` under \`settings\`, as a resume does, its Verdict and Completeness given anew when it ends, and the calling Connection serves its handlers. A Run with no writer that has not ended fails with \`run_interrupted\`: resume it first. A request to retry whose Label the crawl no longer declares, which a resume may drop, fails the call with \`label_unknown\`, naming that Label and those declared, and nothing is re-admitted: on an ended Run, against the Labels its latest start declared, before the Run returns to \`running\`. It is not sent again after a lost Connection, which fails it with \`connection_lost\`: \`run.failed_requests\` then lists the requests still to retry.",
+    "inputSchema": {
+      "$defs": {
+        "ProjectSettings": {
+          "additionalProperties": false,
+          "description": "A project configuration's values, which a Client reads where it runs and
+sends with a scope it opens (ADR 0083).",
+          "properties": {
+            "path": {
+              "arrived_in": "0.1",
+              "description": "The file's path, as the Client found it.",
+              "type": "string",
+            },
+            "settings": {
+              "additionalProperties": true,
+              "arrived_in": "0.1",
+              "description": "Its settings, nested as the file nests them.",
+              "type": "object",
+            },
+          },
+          "required": [
+            "path",
+            "settings",
+          ],
+          "type": "object",
+        },
+        "RunId": {
+          "description": "A Run ID (ADR 0036): lowercase letters, digits, \`.\`, \`_\` and \`-\`, starting and ending with a letter or a digit, never a name Windows reserves for a device.",
+          "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$",
+          "type": "string",
+        },
+        "RunRetryFailedParams": {
+          "additionalProperties": false,
+          "description": "What \`run.retry_failed\` takes.",
+          "properties": {
+            "blocked": {
+              "arrived_in": "0.1",
+              "default": false,
+              "description": "Also the requests whose latest outcome is \`blocked\`.",
+              "type": "boolean",
+            },
+            "project": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectSettings",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The project configuration the Client found, layer 3 (ADR 0083),
+read as \`settings\` is.",
+            },
+            "run_id": {
+              "$ref": "#/$defs/RunId",
+              "arrived_in": "0.1",
+              "description": "The crawl's Run.",
+            },
+            "settings": {
+              "additionalProperties": true,
+              "arrived_in": "0.1",
+              "description": "The Run's settings from the retry on, nested by key, as a resume
+takes them: read only when the retry returns an ended Run to
+\`running\` (ADRs 0083 and 0102).",
+              "type": "object",
+            },
+          },
+          "required": [
+            "run_id",
+          ],
+          "type": "object",
+        },
+      },
+      "additionalProperties": false,
+      "description": "What \`run.retry_failed\` takes.",
+      "properties": {
+        "blocked": {
+          "arrived_in": "0.1",
+          "default": false,
+          "description": "Also the requests whose latest outcome is \`blocked\`.",
+          "type": "boolean",
+        },
+        "project": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectSettings",
+            },
+            {
+              "type": "null",
+            },
+          ],
+          "arrived_in": "0.1",
+          "description": "The project configuration the Client found, layer 3 (ADR 0083),
+read as \`settings\` is.",
+        },
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The crawl's Run.",
+        },
+        "settings": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "The Run's settings from the retry on, nested by key, as a resume
+takes them: read only when the retry returns an ended Run to
+\`running\` (ADRs 0083 and 0102).",
+          "type": "object",
+        },
+      },
+      "required": [
+        "run_id",
+      ],
+      "type": "object",
+    },
+    "name": "run_retry_failed",
+    "operation": "run.retry_failed",
+  },
+  {
+    "description": "Starts a Run its program drives, and answers once it is started. A Run ID names the Run for good, and a start under one acts on what the Run index holds (ADR 0102): no such Run begins it, \`new\`; an interrupted Run, stopped, failed, or running with no live writer, resumes from its committed state at the next run epoch, \`resumed\`, as \`run.resume\` does; a finished Run is answered as it ended with no handler called, \`ended\`. A Run live with a writer, in this engine or another, fails with \`run_in_use\`; a Run started with other inputs or by another caller with \`run_conflict\` listing each difference; a Run the Run index lists whose state is missing or unreadable with \`run_state_unavailable\`, never starting afresh.",
+    "inputSchema": {
+      "$defs": {
+        "ProjectSettings": {
+          "additionalProperties": false,
+          "description": "A project configuration's values, which a Client reads where it runs and
+sends with a scope it opens (ADR 0083).",
+          "properties": {
+            "path": {
+              "arrived_in": "0.1",
+              "description": "The file's path, as the Client found it.",
+              "type": "string",
+            },
+            "settings": {
+              "additionalProperties": true,
+              "arrived_in": "0.1",
+              "description": "Its settings, nested as the file nests them.",
+              "type": "object",
+            },
+          },
+          "required": [
+            "path",
+            "settings",
+          ],
+          "type": "object",
+        },
+        "Recording": {
+          "additionalProperties": false,
+          "description": "A Response recording a start names (ADR 0105): an input of the Run,
+never a setting.",
+          "properties": {
+            "mode": {
+              "$ref": "#/$defs/RecordingMode",
+              "arrived_in": "0.1",
+              "description": "Whether the Run replays the file or records it.",
+            },
+            "path": {
+              "arrived_in": "0.1",
+              "description": "The WARC 1.1 file, on the program's machine, relative to its working
+directory.",
+              "type": "string",
+            },
+          },
+          "required": [
+            "mode",
+            "path",
+          ],
+          "type": "object",
+        },
+        "RecordingMode": {
+          "description": "What a Run does with the Response recording its start names (ADR 0105).",
+          "oneOf": [
+            {
+              "const": "replay",
+              "description": "Every request the Run would send to a site is answered from the
+file, and one it lacks is refused, never sent.",
+              "type": "string",
+            },
+            {
+              "const": "record",
+              "description": "The Run fetches as usual and, when it ends, replaces the file with
+every response it received.",
+              "type": "string",
+            },
+          ],
+        },
+        "RunLimit": {
+          "additionalProperties": false,
+          "description": "A Limit a program gives a Run at its start (\`run.start\`'s \`limits\`):
+the Run's own, with no period, set by its Client. A start that names
+the Run again lowers it and never raises it (ADR 0102).",
+          "properties": {
+            "amount": {
+              "arrived_in": "0.1",
+              "description": "How much the Run may use: a count of the Usage kind, or millionths
+of the currency.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer",
+            },
+            "currency": {
+              "arrived_in": "0.1",
+              "description": "The currency it caps the price in, an ISO 4217 code; none for a
+count of the Usage kind.",
+              "type": [
+                "string",
+                "null",
+              ],
+            },
+            "usage_kind": {
+              "arrived_in": "0.1",
+              "description": "The Usage kind it caps.",
+              "type": "string",
+            },
+          },
+          "required": [
+            "usage_kind",
+            "amount",
+          ],
+          "type": "object",
+        },
+        "RunStartParams": {
+          "additionalProperties": false,
+          "description": "What \`run.start\` takes.",
+          "properties": {
+            "accept_plugin_change": {
+              "arrived_in": "0.1",
+              "description": "The third-party Plugins, by name, whose changed digest a start that
+resumes the Run accepts (ADR 0033), where it would otherwise refuse
+the resume.",
+              "items": {
+                "type": "string",
+              },
+              "type": "array",
+            },
+            "limits": {
+              "arrived_in": "0.1",
+              "description": "The Run's own Limits (ADRs 0041 and 0080): at most one per Usage
+kind and currency. A start that names the Run again lowers them and
+never raises them (ADR 0102).",
+              "items": {
+                "$ref": "#/$defs/RunLimit",
+              },
+              "type": "array",
+            },
+            "plan": {
+              "arrived_in": "0.1",
+              "description": "The Run's Plan file (ADR 0091), on the program's machine, relative
+to its working directory: an input of the Run, which a start that
+names the Run again gives unchanged, else it fails with
+\`run_conflict\`.",
+              "type": [
+                "string",
+                "null",
+              ],
+            },
+            "project": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectSettings",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The project configuration the Client found, layer 3 (ADR 0083).",
+            },
+            "recording": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Recording",
+                },
+                {
+                  "type": "null",
+                },
+              ],
+              "arrived_in": "0.1",
+              "description": "The Response recording the Run replays or records (ADR 0105): an
+input of the Run, as \`plan\` is.",
+            },
+            "recording_bytes": {
+              "arrived_in": "0.1",
+              "description": "The Response recording's bytes in Base64, when the SDK read the file on
+the program's machine for \`mode: "replay"\` (ADR 0105); empty string for
+a test engine's empty replay recording.",
+              "type": [
+                "string",
+                "null",
+              ],
+            },
+            "run_id": {
+              "arrived_in": "0.1",
+              "description": "The Run's ID; the engine generates a lowercase ULID when it is
+absent. An existing ID reaches that Run when the caller and the
+inputs match, as \`run.start\` says, and fails with \`run_conflict\`
+otherwise.",
+              "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$",
+              "type": [
+                "string",
+                "null",
+              ],
+            },
+            "settings": {
+              "additionalProperties": true,
+              "arrived_in": "0.1",
+              "description": "The Run's settings, nested by key: the run layer (ADR 0083).",
+              "type": "object",
+            },
+            "tags": {
+              "$ref": "#/$defs/Tags",
+              "arrived_in": "0.1",
+              "description": "The Run's opaque tags.",
+            },
+            "timeout": {
+              "arrived_in": "0.1",
+              "description": "How long the Run may last, in milliseconds, at least 1, as
+\`timeout.run\` for this Run (ADR 0080): absent for the setting's
+value, \`null\` for none. Past it, the Run checkpoints and stops at
+its next safe point, resumable; a start that resumes it counts its
+own on a fresh clock (ADR 0102).",
+              "format": "uint64",
+              "minimum": 0,
+              "setting": "timeout.run",
+              "type": [
+                "integer",
+                "null",
+              ],
+            },
+          },
+          "type": "object",
+        },
+        "Tag": {
+          "description": "An opaque text a Run is tagged with (ADR 0036).",
+          "maxLength": 64,
+          "type": "string",
+        },
+        "Tags": {
+          "description": "A Run's tags, in the order given.",
+          "items": {
+            "$ref": "#/$defs/Tag",
+          },
+          "maxItems": 16,
+          "type": "array",
+        },
+      },
+      "additionalProperties": false,
+      "description": "What \`run.start\` takes.",
+      "properties": {
+        "limits": {
+          "arrived_in": "0.1",
+          "description": "The Run's own Limits (ADRs 0041 and 0080): at most one per Usage
+kind and currency. A start that names the Run again lowers them and
+never raises them (ADR 0102).",
+          "items": {
+            "$ref": "#/$defs/RunLimit",
+          },
+          "type": "array",
+        },
+        "plan": {
+          "arrived_in": "0.1",
+          "description": "The Run's Plan file (ADR 0091), on the program's machine, relative
+to its working directory: an input of the Run, which a start that
+names the Run again gives unchanged, else it fails with
+\`run_conflict\`.",
+          "type": [
+            "string",
+            "null",
+          ],
+        },
+        "project": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectSettings",
+            },
+            {
+              "type": "null",
+            },
+          ],
+          "arrived_in": "0.1",
+          "description": "The project configuration the Client found, layer 3 (ADR 0083).",
+        },
+        "recording": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Recording",
+            },
+            {
+              "type": "null",
+            },
+          ],
+          "arrived_in": "0.1",
+          "description": "The Response recording the Run replays or records (ADR 0105): an
+input of the Run, as \`plan\` is.",
+        },
+        "recording_bytes": {
+          "arrived_in": "0.1",
+          "description": "The Response recording's bytes in Base64, when the SDK read the file on
+the program's machine for \`mode: "replay"\` (ADR 0105); empty string for
+a test engine's empty replay recording.",
+          "type": [
+            "string",
+            "null",
+          ],
+        },
+        "run_id": {
+          "arrived_in": "0.1",
+          "description": "The Run's ID; the engine generates a lowercase ULID when it is
+absent. An existing ID reaches that Run when the caller and the
+inputs match, as \`run.start\` says, and fails with \`run_conflict\`
+otherwise.",
+          "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$",
+          "type": [
+            "string",
+            "null",
+          ],
+        },
+        "settings": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "The Run's settings, nested by key: the run layer (ADR 0083).",
+          "type": "object",
+        },
+        "tags": {
+          "$ref": "#/$defs/Tags",
+          "arrived_in": "0.1",
+          "description": "The Run's opaque tags.",
+        },
+        "timeout": {
+          "arrived_in": "0.1",
+          "description": "How long the Run may last, in milliseconds, at least 1, as
+\`timeout.run\` for this Run (ADR 0080): absent for the setting's
+value, \`null\` for none. Past it, the Run checkpoints and stops at
+its next safe point, resumable; a start that resumes it counts its
+own on a fresh clock (ADR 0102).",
+          "format": "uint64",
+          "minimum": 0,
+          "setting": "timeout.run",
+          "type": [
+            "integer",
+            "null",
+          ],
+        },
+      },
+      "type": "object",
+    },
+    "name": "run_start",
+    "operation": "run.start",
+  },
+  {
+    "description": "Stops a Run at its next safe point with a Checkpoint, \`stopped\` and \`incomplete\` as an abort by its program, resumable by its Run ID, and answers its Run report; an ended Run's report is answered as it is. By default, waiting for the safe point is bounded by \`timeout.close\` and the safe point then waits up to \`timeout.close\` for any running Effect bodies to settle; an explicit \`timeout\` bounds the whole wait (or \`null\` for no bound). Past the bound, the call fails with \`deadline_exceeded\` and the Run still stops. A Run that ended \`failed\` fails the call as \`run.finish\` does.",
+    "inputSchema": {
+      "$defs": {
+        "RunId": {
+          "description": "A Run ID (ADR 0036): lowercase letters, digits, \`.\`, \`_\` and \`-\`, starting and ending with a letter or a digit, never a name Windows reserves for a device.",
+          "pattern": "^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$",
+          "type": "string",
+        },
+        "RunStopParams": {
+          "additionalProperties": false,
+          "description": "What \`run.stop\` takes: the Run, and how long the call waits for its
+safe point.",
+          "properties": {
+            "run_id": {
+              "$ref": "#/$defs/RunId",
+              "arrived_in": "0.1",
+              "description": "The Run's ID.",
+            },
+            "timeout": {
+              "arrived_in": "0.1",
+              "description": "How long the call waits for the Run's safe point, in milliseconds,
+at least 1: absent for the Run's \`timeout.close\`, \`null\` for none
+(ADR 0080). Past it, the call fails with \`deadline_exceeded\` and the
+Run still stops at its next safe point.",
+              "format": "uint64",
+              "minimum": 0,
+              "setting": "timeout.close",
+              "type": [
+                "integer",
+                "null",
+              ],
+            },
+          },
+          "required": [
+            "run_id",
+          ],
+          "type": "object",
+        },
+      },
+      "additionalProperties": false,
+      "description": "What \`run.stop\` takes: the Run, and how long the call waits for its
+safe point.",
+      "properties": {
+        "run_id": {
+          "$ref": "#/$defs/RunId",
+          "arrived_in": "0.1",
+          "description": "The Run's ID.",
+        },
+        "timeout": {
+          "arrived_in": "0.1",
+          "description": "How long the call waits for the Run's safe point, in milliseconds,
+at least 1: absent for the Run's \`timeout.close\`, \`null\` for none
+(ADR 0080). Past it, the call fails with \`deadline_exceeded\` and the
+Run still stops at its next safe point.",
+          "format": "uint64",
+          "minimum": 0,
+          "setting": "timeout.close",
+          "type": [
+            "integer",
+            "null",
+          ],
+        },
+      },
+      "required": [
+        "run_id",
+      ],
+      "type": "object",
+    },
+    "name": "run_stop",
+    "operation": "run.stop",
+  },
+  {
+    "description": "Closes the Session: its pages and its browser context close, and its pages' admissions go back to the Resource governor; a Borrowed browser is never closed. A later call on the Session or one of its pages raises \`closed\`, and closing it again changes nothing.",
+    "inputSchema": {
+      "$defs": {
+        "SessionId": {
+          "description": "A Session of a Run, named by the engine when it opens it.",
+          "type": "string",
+        },
+        "SessionParams": {
+          "additionalProperties": false,
+          "description": "What \`session.close\` takes: the Session.",
+          "properties": {
+            "session_id": {
+              "$ref": "#/$defs/SessionId",
+              "arrived_in": "0.1",
+              "description": "The Session.",
+            },
+          },
+          "required": [
+            "session_id",
+          ],
+          "type": "object",
+        },
+      },
+      "additionalProperties": false,
+      "description": "What \`session.close\` takes: the Session.",
+      "properties": {
+        "session_id": {
+          "$ref": "#/$defs/SessionId",
+          "arrived_in": "0.1",
+          "description": "The Session.",
+        },
+      },
+      "required": [
+        "session_id",
+      ],
+      "type": "object",
+    },
+    "name": "session_close",
+    "operation": "session.close",
+  },
+  {
+    "description": "Opens a page in the Session, with its cookies and storage, and its own settings. Once the Session is closed, it raises \`closed\`.",
+    "inputSchema": {
+      "$defs": {
+        "NewSessionPageParams": {
+          "additionalProperties": false,
+          "description": "What \`session.new_page\` takes: the Session, and the page's own
+settings.",
+          "properties": {
+            "session_id": {
+              "$ref": "#/$defs/SessionId",
+              "arrived_in": "0.1",
+              "description": "The Session.",
+            },
+            "settings": {
+              "additionalProperties": true,
+              "arrived_in": "0.1",
+              "description": "The page's own settings, nested by key (ADR 0083), which it takes
+over its Session's and its Run's: \`content.extractor\`, the
+main-content step its formats read with. Any other key is refused
+with \`setting_not_applicable\`, as only its Session or its Run sets
+it; the Session's Access mode, Identity profile and proxy only its
+opening sets.",
+              "type": "object",
+            },
+          },
+          "required": [
+            "session_id",
+          ],
+          "type": "object",
+        },
+        "SessionId": {
+          "description": "A Session of a Run, named by the engine when it opens it.",
+          "type": "string",
+        },
+      },
+      "additionalProperties": false,
+      "description": "What \`session.new_page\` takes: the Session, and the page's own
+settings.",
+      "properties": {
+        "session_id": {
+          "$ref": "#/$defs/SessionId",
+          "arrived_in": "0.1",
+          "description": "The Session.",
+        },
+        "settings": {
+          "additionalProperties": true,
+          "arrived_in": "0.1",
+          "description": "The page's own settings, nested by key (ADR 0083), which it takes
+over its Session's and its Run's: \`content.extractor\`, the
+main-content step its formats read with. Any other key is refused
+with \`setting_not_applicable\`, as only its Session or its Run sets
+it; the Session's Access mode, Identity profile and proxy only its
+opening sets.",
+          "type": "object",
+        },
+      },
+      "required": [
+        "session_id",
+      ],
+      "type": "object",
+    },
+    "name": "session_new_page",
+    "operation": "session.new_page",
+  },
+  {
+    "description": "Lists the Session's open pages, in the order they opened: those the program opened and the popups its pages opened. Once the Session is closed, it raises \`closed\`.",
+    "inputSchema": {
+      "$defs": {
+        "SessionId": {
+          "description": "A Session of a Run, named by the engine when it opens it.",
+          "type": "string",
+        },
+        "SessionParams": {
+          "additionalProperties": false,
+          "description": "What \`session.close\` takes: the Session.",
+          "properties": {
+            "session_id": {
+              "$ref": "#/$defs/SessionId",
+              "arrived_in": "0.1",
+              "description": "The Session.",
+            },
+          },
+          "required": [
+            "session_id",
+          ],
+          "type": "object",
+        },
+      },
+      "additionalProperties": false,
+      "description": "What \`session.close\` takes: the Session.",
+      "properties": {
+        "session_id": {
+          "$ref": "#/$defs/SessionId",
+          "arrived_in": "0.1",
+          "description": "The Session.",
+        },
+      },
+      "required": [
+        "session_id",
+      ],
+      "type": "object",
+    },
+    "name": "session_pages",
+    "operation": "session.pages",
+  },
+]
+`;

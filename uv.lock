@@ -17,6 +17,7 @@ members = [
     "goodfetch-collie-client",
     "goodfetch-collie-langchain",
     "goodfetch-foxhound",
+    "goodfetch-foxhound-langchain",
     "goodfetch-mcp-conformance",
     "goodfetch-test-support",
     "goodfetch-workspace",
@@ -836,6 +837,23 @@ dependencies = [
 requires-dist = [{ name = "goodfetch-collie-client", editable = "sdks/python/collie-client" }]
 
 [[package]]
+name = "goodfetch-foxhound-langchain"
+version = "0.0.0"
+source = { editable = "adapters/foxhound/langchain" }
+dependencies = [
+    { name = "goodfetch-collie-client" },
+    { name = "goodfetch-foxhound" },
+    { name = "langchain-core" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "goodfetch-collie-client", editable = "sdks/python/collie-client" },
+    { name = "goodfetch-foxhound", editable = "sdks/python/foxhound" },
+    { name = "langchain-core", specifier = ">=1.0.0,<2" },
+]
+
+[[package]]
 name = "goodfetch-mcp-conformance"
 version = "0.0.0"
 source = { editable = "conformance/mcp/python" }
@@ -927,6 +945,7 @@ dev = [
 ]
 langchain = [
     { name = "goodfetch-collie-langchain" },
+    { name = "goodfetch-foxhound-langchain" },
     { name = "goodfetch-test-support", extra = ["langchain"] },
     { name = "langchain" },
     { name = "langchain-tests" },
@@ -968,6 +987,7 @@ dev = [
 ]
 langchain = [
     { name = "goodfetch-collie-langchain", editable = "adapters/collie/langchain" },
+    { name = "goodfetch-foxhound-langchain", editable = "adapters/foxhound/langchain" },
     { name = "goodfetch-test-support", extras = ["langchain"], editable = "test-support/python" },
     { name = "langchain", specifier = ">=1.5.2" },
     { name = "langchain-tests", specifier = "==1.2.0" },

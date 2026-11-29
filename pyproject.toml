@@ -57,6 +57,7 @@ dev = [
 # `--no-group langchain` (issue 3738).
 langchain = [
   "goodfetch-collie-langchain",
+  "goodfetch-foxhound-langchain",
   "goodfetch-test-support[langchain]",
   "langchain>=1.5.2",
   "langchain-tests==1.2.0",
@@ -70,6 +71,7 @@ default-groups = ["dev", "langchain"]
 [tool.uv.workspace]
 members = [
   "adapters/collie/langchain",
+  "adapters/foxhound/langchain",
   "conformance/mcp/python",
   "integrations/foxhound/airbyte",
   "sdks/python/collie",
@@ -87,6 +89,7 @@ goodfetch-collie = { workspace = true }
 goodfetch-collie-client = { workspace = true }
 goodfetch-collie-langchain = { workspace = true }
 goodfetch-foxhound = { workspace = true }
+goodfetch-foxhound-langchain = { workspace = true }
 goodfetch-mcp-conformance = { workspace = true }
 goodfetch-test-support = { workspace = true }
 source-goodfetch-foxhound = { workspace = true }

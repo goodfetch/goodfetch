@@ -245,11 +245,7 @@ fn page(
         },
         table.name,
     );
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the SQL tab table store builds dynamic SQL from the selected table and columns (ADR 0138)"
-    )]
-    let mut statement = connection.prepare(&sql)?;
+    let mut statement = connection.prepare_cached(&sql)?;
     let width = table.key.len();
     let read = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Row> {
         let key = (0..width)

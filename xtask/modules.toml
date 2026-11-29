@@ -308,6 +308,17 @@ executables = []
 facts = ["helpers", "test_support"]
 handles = ["layer"]
 helpers = []
+inputs = [
+  "cdp",
+  "counted_work",
+  "deny",
+  "facts",
+  "launch_args",
+  "lent_commands",
+  "rust",
+  "skills",
+  "special_purpose",
+]
 launch_args = []
 layer = []
 lent_commands = ["cdp"]

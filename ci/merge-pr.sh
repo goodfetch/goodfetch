@@ -242,6 +242,13 @@ codegen_folders() {
   cargo run --quiet --locked --bin xtask -- codegen --folders
 }
 
+# Prints each repository-relative path on stdin that is an input of
+# `xtask codegen`, one a line, as the checkout in the current folder's xtask
+# names them (ADR 0135's note of 2026-11-29).
+codegen_matching_inputs() {
+  cargo run --quiet --locked --bin xtask -- codegen --matching-inputs
+}
+
 # Prints each of the paths `$1` gives, one a line, that lies in none of the
 # folders `$2` gives, one a line.
 outside_folders() {
@@ -440,15 +447,18 @@ echo "The gate's target/ is on $mount, with $free_gb GB free (at least $min_free
 # A head without its base's tip becomes the merge of the two, pushed to the
 # pull request's branch so the pull request's head is the commit the gate
 # tests and merges. Before the push, `just codegen` writes again on the merge
-# what `xtask codegen` writes, so a merge that settled a conflict there, or
-# whose two sides each changed what codegen reads, holds what the merged
-# sources give (ADR 0135's note of 2026-11-26); a merge whose regeneration
-# fails, or that settled a path its own codegen does not own, is refused. The
-# push only moves the branch forward: one that moved since it was read
-# refuses it. The pre-push hook's checks are the gate's own first steps, so
-# the push skips them.
+# what `xtask codegen` writes whenever the merge settled a conflict in
+# codegen's folders or either side of the merge touched an input of
+# `xtask codegen` (ADR 0135's notes of 2026-11-26 and 2026-11-29); a clean
+# merge whose two sides touched no codegen input skips `just codegen`
+# (`xtask codegen --check` in `gate lint` still enforces the invariant), and
+# any uncertainty runs it. A merge whose regeneration fails, or that settled a
+# path its own codegen does not own, is refused. The push only moves the branch
+# forward: one that moved since it was read refuses it. The pre-push hook's
+# checks are the gate's own first steps, so the push skips them.
 merge_the_bases_tip() {
-  local merge signed folders outside tree regenerated=""
+  local merge signed folders outside tree regenerated="" run_codegen=1
+  local merge_base changed_pr changed_main changed_both matching
   signed="Signed-off-by: $(git config user.name) <$(git config user.email)>"
   merge=$(git commit-tree "$with_base" -p "$head" -p "origin/$base" \
     -m "Merge branch '$base' into $branch" -m "$signed")
@@ -464,31 +474,50 @@ merge_the_bases_tip() {
       echo "  ${outside//$'\n'/$'\n'  }" >&2
       exit 1
     fi
+  else
+    if merge_base=$(git merge-base "$head" "origin/$base") &&
+      changed_pr=$(git -c core.quotePath=false diff --name-only --no-renames "$merge_base..$head") &&
+      changed_main=$(git -c core.quotePath=false diff --name-only --no-renames "$merge_base..origin/$base"); then
+      changed_both=$(printf '%s\n%s\n' "$changed_pr" "$changed_main" | sed '/^$/d' | sort -u)
+      if [[ -z $changed_both ]]; then
+        run_codegen=""
+      elif matching=$(cd "$worktree" && codegen_matching_inputs <<<"$changed_both"); then
+        if [[ -z $matching ]]; then
+          run_codegen=""
+        fi
+      fi
+    fi
   fi
-  if ! (cd "$worktree" && just codegen); then
-    echo "error: \`just codegen\` failed on the merge of pull request #$number and the tip of $base, so the gate merges nothing; merge $base into it and run \`just codegen\` there" >&2
-    exit 1
-  fi
-  # The recipe's cargo runs without `--locked`: a lock it rewrote is the
-  # author's to settle, never the gate's to commit.
-  if [[ -n $(cd "$worktree" && git status --porcelain -- Cargo.lock) ]]; then
-    echo "error: \`just codegen\` changed Cargo.lock on the merge of pull request #$number and the tip of $base, so the gate merges nothing; merge $base into it and update Cargo.lock there" >&2
-    exit 1
-  fi
-  tree=$(cd "$worktree" && git add --all && git write-tree)
-  if [[ $tree != "$with_base" ]]; then
-    merge=$(git commit-tree "$tree" -p "$head" -p "origin/$base" \
-      -m "Merge branch '$base' into $branch" \
-      -m "The gate wrote again what \`xtask codegen\` writes on this merge (ADR 0135's note of 2026-11-26)." \
-      -m "$signed")
-    regenerated=1
+  if [[ -n $run_codegen ]]; then
+    if ! (cd "$worktree" && just codegen); then
+      echo "error: \`just codegen\` failed on the merge of pull request #$number and the tip of $base, so the gate merges nothing; merge $base into it and run \`just codegen\` there" >&2
+      exit 1
+    fi
+    # The recipe's cargo runs without `--locked`: a lock it rewrote is the
+    # author's to settle, never the gate's to commit.
+    if [[ -n $(cd "$worktree" && git status --porcelain -- Cargo.lock) ]]; then
+      echo "error: \`just codegen\` changed Cargo.lock on the merge of pull request #$number and the tip of $base, so the gate merges nothing; merge $base into it and update Cargo.lock there" >&2
+      exit 1
+    fi
+    tree=$(cd "$worktree" && git add --all && git write-tree)
+    if [[ $tree != "$with_base" ]]; then
+      merge=$(git commit-tree "$tree" -p "$head" -p "origin/$base" \
+        -m "Merge branch '$base' into $branch" \
+        -m "The gate wrote again what \`xtask codegen\` writes on this merge (ADR 0135's note of 2026-11-26)." \
+        -m "$signed")
+      regenerated=1
+    fi
   fi
   if ! git push --quiet --no-verify origin "$merge:refs/heads/$branch"; then
     echo "error: pull request #$number moved while it was read; run the command again" >&2
     exit 1
   fi
   echo "The head $head lacks the tip of $base: the gate merged it in as $merge and pushed that to $branch"
-  [[ -z $regenerated ]] || echo "The merge holds what \`just codegen\` wrote again on it"
+  if [[ -n $regenerated ]]; then
+    echo "The merge holds what \`just codegen\` wrote again on it"
+  elif [[ -z $run_codegen ]]; then
+    echo "Neither side of the merge touched an input of \`xtask codegen\`: skipped \`just codegen\` (\`xtask codegen --check\` in \`gate lint\` still enforces the invariant)"
+  fi
   head=$merge
 }
 # Called as a command of its own, so `set -e` holds in its body.

@@ -22,7 +22,7 @@ mod tests;
 const TABLE: &str = "crates/goodfetch-protocol/generated/counted_work.rs";
 
 /// The rows' table, relative to the root.
-const ROWS: &str = "crates/goodfetch-counted-work/src/lib.rs";
+pub(super) const ROWS: &str = "crates/goodfetch-counted-work/src/lib.rs";
 
 /// Where the table opens and closes in [`ROWS`].
 const OPENS: &str = "\nrows! {\n";

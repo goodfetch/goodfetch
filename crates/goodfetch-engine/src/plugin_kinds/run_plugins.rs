@@ -1468,6 +1468,39 @@ impl RunPlugins {
         }
     }
 
+    /// Audits and records a Bridge Sink (Airbyte destination or Singer target)
+    /// started in a rootless container at `direct` network level so
+    /// `RunReport::plugins` marks it as a Bridge Sink (ADRs 0016, 0026 and
+    /// 0033).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future after the audit entry is recorded may skip recording
+    /// the Bridge Sink row in `RunReport::plugins`.
+    pub async fn record_bridge_sink(
+        &self,
+        name: &str,
+        digest: &str,
+        layer: Option<goodfetch_protocol::settings::SettingsLayer>,
+    ) {
+        self.audit_direct_start(name, Origin::ThirdParty, Some(digest), layer)
+            .await;
+        if let Some(recorder) = &self.run_recorder {
+            recorder
+                .record(PluginRun {
+                    name: name.to_owned(),
+                    form: PluginForm::BridgeSink,
+                    kind: Some("sink".to_owned()),
+                    origin: Some(Origin::ThirdParty),
+                    digest: Some(digest.to_owned()),
+                    network_level: NetworkLevel::Direct.as_str().to_owned(),
+                    confinement: PluginConfinement::Container,
+                    confinement_missing: Vec::new(),
+                })
+                .await;
+        }
+    }
+
     /// Validates the Plugin's settings, builds its [`PluginFetch`] gate,
     /// verifies configured destinations under ADR 0017 when `direct`, and
     /// resolves its environment variables (including Secrets).

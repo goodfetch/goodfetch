@@ -108,6 +108,12 @@ impl Start {
         Self(self.0.accept_plugin_change(name), self.1)
     }
 
+    /// Pins the Run to the named Group member in a Daemon group, as
+    /// [`crate::Start::group_member`] does.
+    pub fn group_member(self, member: impl Into<String>) -> Self {
+        Self(self.0.group_member(member), self.1)
+    }
+
     /// Starts the Run and blocks the calling thread until it is started.
     ///
     /// # Errors
@@ -173,6 +179,12 @@ impl HandlerlessStart {
     /// [`crate::HandlerlessStart::detached`] does.
     pub fn detached(self) -> Self {
         Self(self.0.detached(), self.1)
+    }
+
+    /// Pins the Run to the named Group member in a Daemon group, as
+    /// [`crate::HandlerlessStart::group_member`] does.
+    pub fn group_member(self, member: impl Into<String>) -> Self {
+        Self(self.0.group_member(member), self.1)
     }
 
     /// Starts the Run and blocks the calling thread until it is started.

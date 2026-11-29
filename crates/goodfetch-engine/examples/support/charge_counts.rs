@@ -88,18 +88,19 @@ const KINDS: [Charge; 4] = [
 ];
 
 impl Charge {
-    /// Makes this charge on `charging`; answers what it used of each Slice.
-    fn make(self, charging: &mut Charging, now: Timestamp) -> Vec<(SliceId, u64)> {
+    /// Makes this charge on `charging`; answers what it used of each Slice and
+    /// any Limit threshold percentages crossed in its Slice's transaction.
+    fn make(self, charging: &mut Charging, now: Timestamp) -> (Vec<(SliceId, u64)>, Vec<u64>) {
         match self {
             Self::Request => {
-                charging
-                    .charge(REQUESTS, 1, now)
-                    .expect("invariant: the Limit has room")
-                    .used
+                let (charged, crossings) = charging.charge_with_crossings(REQUESTS, 1, now);
+                let used = charged.expect("invariant: the Limit has room").used;
+                let thresholds = crossings.into_iter().map(|c| c.threshold).collect();
+                (used, thresholds)
             }
-            Self::ProxyBytes => proxy_bytes(charging, now),
-            Self::PaidCall => paid_call(charging, now),
-            Self::PluginCall => plugin_call(charging, now),
+            Self::ProxyBytes => (proxy_bytes(charging, now), Vec::new()),
+            Self::PaidCall => (paid_call(charging, now), Vec::new()),
+            Self::PluginCall => (plugin_call(charging, now), Vec::new()),
         }
     }
 
@@ -315,6 +316,49 @@ fn run_charging(ledger: &Ledger, folder: &Path) -> Charging {
     )
 }
 
+/// Adds the four install Limits for a limited cell and pre-charges 470 of the
+/// 1_000-request Limit (47 %, below 50 %) so the measured run's third
+/// 10-request Slice crosses 50 % inside its single transaction without
+/// altering Slice sizing (ADR 0140, issue 1396).
+fn seed_limited(setting: &Ledger, folder: &Path, now: Timestamp) {
+    for limit in [
+        limit(REQUESTS, None, AMOUNT),
+        limit(PROXY_BYTES, None, AMOUNT * ALLOWANCE),
+        limit(PAID_SOLVES, Some(CURRENCY), AMOUNT * WORST),
+        limit(PLUGIN_UNITS, Some(CURRENCY), AMOUNT * WORST),
+    ] {
+        setting
+            .add_limit(&limit, now)
+            .expect("invariant: the ledger is writable");
+    }
+    let mut prior = Charging::new(
+        setting.clone(),
+        Holder {
+            run_id: "prior".to_owned(),
+            epoch: 1,
+            folder: folder.join("prior"),
+        },
+        Placement {
+            product: Product::Foxhound,
+            scopes: vec![install()],
+        },
+        SliceSizing {
+            share: 470,
+            minimum: 1,
+        },
+    );
+    let (charged, prior_crossings) = prior.charge_with_crossings(REQUESTS, 470, now);
+    charged.expect("invariant: prior run fits below 50 %");
+    assert_eq!(
+        prior_crossings.len(),
+        0,
+        "prior charge must stay below 50 %"
+    );
+    prior
+        .give_back()
+        .expect("invariant: prior run returns its held Slice");
+}
+
 /// One cell of the scenario, in the folder `folder`: under a Limit when
 /// `limited`, with one extra unit of `planted`'s work where it belongs, and
 /// the charges of the outcome `window` between [`window_starts`] and
@@ -336,16 +380,7 @@ pub(crate) fn charges(
     let work = CountedWork::default();
     let setting = Ledger::at(folder.join("usage-ledger.sqlite"), Some(name.clone()));
     if limited {
-        for limit in [
-            limit(REQUESTS, None, AMOUNT),
-            limit(PROXY_BYTES, None, AMOUNT * ALLOWANCE),
-            limit(PAID_SOLVES, Some(CURRENCY), AMOUNT * WORST),
-            limit(PLUGIN_UNITS, Some(CURRENCY), AMOUNT * WORST),
-        ] {
-            setting
-                .add_limit(&limit, now)
-                .expect("invariant: the ledger is writable");
-        }
+        seed_limited(&setting, folder, now);
     }
     let ledger = setting.counting(work.clone());
     let mut charging = run_charging(&ledger, folder);
@@ -359,6 +394,7 @@ pub(crate) fn charges(
     )
     .expect("invariant: the crash VFS opens a file");
     let mut counted = Counted::default();
+    let mut crossed_thresholds = Vec::new();
     let mut last_slices: [Option<SliceId>; KINDS.len()] = [None; KINDS.len()];
     // What is left of the Slices the run holds of each kind's Limit: a
     // charge that needs more takes a Slice of `SLICE` worst cases.
@@ -381,7 +417,9 @@ pub(crate) fn charges(
         );
         let mut used = None;
         let mut charge = || {
-            used = Some(kind.make(&mut charging, now));
+            let (charge_used, thresholds) = kind.make(&mut charging, now);
+            used = Some(charge_used);
+            crossed_thresholds.extend(thresholds);
             if let Some(planted) = planted {
                 plant(planted, outcome, &ledger, &spare, &work);
             }
@@ -424,6 +462,11 @@ pub(crate) fn charges(
             }
         }
     }
+    assert_eq!(
+        crossed_thresholds,
+        if limited { vec![50] } else { Vec::new() },
+        "B3's limited cell must cross 50 % once inside its Slice's transaction"
+    );
     charging
         .give_back()
         .expect("invariant: the ledger is writable");

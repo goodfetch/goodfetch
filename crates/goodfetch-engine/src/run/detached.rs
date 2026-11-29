@@ -55,8 +55,10 @@ pub fn client_start(
             fix,
         ));
     }
+    let kinds = crate::sdk_handlers::carried(context.identity().product);
     if let Some(key) = crate::sdk_handlers::chosen_sdk_handler_key(
         context.sdk_handlers(),
+        &kinds,
         context.registered_settings(),
         settings,
         context.connection_settings(),

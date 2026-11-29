@@ -15,7 +15,7 @@ use super::entry::{Carriers, Entry, unreadable};
 use super::files::{self, Kind, Status};
 
 /// The list of built-in Sinks carried in `goodfetch-sink`.
-const SINKS_FILE: &str = "crates/foxhound/goodfetch-sink/sinks.toml";
+pub(crate) const SINKS_FILE: &str = "crates/foxhound/goodfetch-sink/sinks.toml";
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]

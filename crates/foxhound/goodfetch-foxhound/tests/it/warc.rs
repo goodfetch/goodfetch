@@ -17,6 +17,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
+#[cfg(target_os = "linux")]
+use std::net::SocketAddr;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,10 +27,18 @@ use std::thread;
 
 use bytes::Bytes;
 use goodfetch_engine::warc::{self, RecordType};
-use goodfetch_test_client::{Attached, HomeLayout};
+#[cfg(target_os = "linux")]
+use goodfetch_protocol::catalog::Product;
+#[cfg(target_os = "linux")]
+use goodfetch_protocol::home::DaemonFile;
+use goodfetch_test_client::Attached;
+#[cfg(target_os = "linux")]
+use goodfetch_test_client::{DaemonClient, Hello, HomeLayout};
+use goodfetch_test_support::{Canaries, Output, SecretKind, TestEnv};
+#[cfg(target_os = "linux")]
 use goodfetch_test_support::{
-    Canaries, MESSAGE_DEADLINE, Output, SecretKind, TestEnv, fill_filesystem, free_filesystem,
-    inside_mount, tmpfs_mounted_home,
+    Foreground, MESSAGE_DEADLINE, StorageMetrics, browser_cache, fill_filesystem, free_filesystem,
+    inside_mount, ops_get, tmpfs_mounted, tmpfs_mounted_home, wait_storage_metrics_at,
 };
 use rstest::rstest;
 use serde_json::{Value, json};
@@ -768,6 +778,7 @@ fn failed_warc_write_stops_run_resumably_and_resume_continues_same_files() {
     assert_warc_has_responses(&warc_path, &["/p1", "/p2"]);
 }
 
+#[cfg(target_os = "linux")]
 fn drive_until_critical_stop(
     engine: &mut Attached,
     env: &TestEnv,
@@ -832,6 +843,7 @@ fn drive_until_critical_stop(
 /// the exact same WARC file and finishes with valid records from both halves.
 ///
 /// Covers: story:6-303, setting:warc.enabled, setting:storage.critical_free
+#[cfg(target_os = "linux")]
 #[test]
 fn warc_filesystem_at_critical_stops_run_resumably_and_resume_continues() {
     const MIB: u64 = 1 << 20;
@@ -1081,4 +1093,170 @@ fn secret_canaries_are_absent_from_warc_files() {
     let files = warc_files_in(&warc_dir);
     assert_eq!(files.len(), 1);
     assert_secret_warc_masked_and_clean(&files[0], &canaries);
+}
+
+/// Starts a Foxhound foreground Daemon with an ops listener and `warc.folder`
+/// mounted on its own tmpfs of `size` bytes while home/run state stays on the
+/// normal disk.
+#[cfg(target_os = "linux")]
+fn start_ops_daemon_with_warc_mount(
+    env: &TestEnv,
+    warc_dir: &Path,
+    size: u64,
+) -> (
+    Foreground,
+    SocketAddr,
+    String,
+    goodfetch_test_support::DaemonEndpoint,
+    String,
+) {
+    std::fs::create_dir_all(warc_dir).unwrap();
+    env.user_configuration(&format!(
+        "storage.low_free = 41943040\n\
+         storage.critical_free = 20971520\n\
+         governor.sample_interval = 100\n\
+         daemon.address = \"127.0.0.1:0\"\n\
+         ops.address = \"127.0.0.1:0\"\n\
+         warc.folder = \"{}\"\n",
+        warc_dir.display(),
+    ));
+    let mut command = tmpfs_mounted(env, warc_dir, size, FOXHOUND);
+    command.args(["daemon", "run"]);
+    command.env("GOODFETCH_BROWSERS_PATH", browser_cache(env).unwrap());
+    let mut daemon = Foreground::spawned(env, &mut command);
+    let ops_addr: SocketAddr = daemon.logged_record("the ops listener serves")["address"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let daemon_addr: SocketAddr = daemon.logged_record("the foreground Daemon serves")["endpoint"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let endpoint = goodfetch_test_support::DaemonEndpoint::Tcp(daemon_addr);
+    let ops_token =
+        std::fs::read_to_string(HomeLayout::of(env.home()).daemon_file(DaemonFile::OpsToken))
+            .unwrap();
+    let daemon_token =
+        std::fs::read_to_string(HomeLayout::of(env.home()).daemon_file(DaemonFile::Token)).unwrap();
+    (daemon, ops_addr, ops_token, endpoint, daemon_token)
+}
+
+#[cfg(target_os = "linux")]
+fn assert_storage_level(metrics: &StorageMetrics, holds: &str, expected: &str) {
+    assert_eq!(
+        metrics
+            .get(&("goodfetch_storage_level".to_owned(), holds.to_owned()))
+            .map(String::as_str),
+        Some(expected),
+        "{metrics:#?}"
+    );
+}
+
+/// Storage conformance "WARC only" case (ADR 0122, spec #584, #1366): when only
+/// the WARC folder's filesystem is full on a Foxhound Daemon, the ops listener
+/// reports `goodfetch.storage.level{holds="warc"}` at `critical` (2) while
+/// `holds="run_state"` stays `normal` (0), `/readyz` stays 200 (per its
+/// run-state rule), and a crawl with WARC enabled stops resumably; once space
+/// is freed, `holds="warc"` returns to `normal` (0) and resuming finishes the
+/// crawl with valid WARC output.
+///
+/// Covers: story:13-214, setting:warc.folder, setting:warc.enabled, setting:storage.critical_free, setting:ops.address
+#[cfg(target_os = "linux")]
+#[test]
+fn warc_only_storage_critical_reports_holds_warc_while_readyz_follows_run_state() {
+    const MIB: u64 = 1 << 20;
+    const SIZE: u64 = 64 * MIB;
+    const CRITICAL_ROOM: u64 = 10 * MIB;
+
+    let env = TestEnv::new();
+    let warc_dir = env.folder().join("warc-mount");
+    let (mut daemon, ops_addr, ops_token, endpoint, daemon_token) =
+        start_ops_daemon_with_warc_mount(&env, &warc_dir, SIZE);
+    let pid = daemon.process.child().id();
+
+    let site = LocalHttpSite::start(BTreeMap::from([
+        (
+            "/robots.txt".to_owned(),
+            Route::text("User-agent: *\nAllow: /\n"),
+        ),
+        (
+            "/p1".to_owned(),
+            Route::html("<!doctype html><html><body><h1>Page 1</h1></body></html>"),
+        ),
+    ]));
+
+    let normal = wait_storage_metrics_at(ops_addr, &ops_token, pid, &warc_dir, "warc", "0");
+    assert_storage_level(&normal, "run_state", "0");
+    assert_eq!(ops_get(ops_addr, "/readyz", None).0, 200);
+
+    let filler = fill_filesystem(pid, &warc_dir, CRITICAL_ROOM);
+    let critical = wait_storage_metrics_at(ops_addr, &ops_token, pid, &warc_dir, "warc", "2");
+    assert_storage_level(&critical, "run_state", "0");
+    assert_eq!(ops_get(ops_addr, "/readyz", None).0, 200);
+
+    let mut client = DaemonClient::opened(
+        &endpoint,
+        &Hello::needing(Product::Foxhound).token(&daemon_token),
+    );
+    let settings = crawl_settings(
+        &LocalHttpSite::resolve_map(),
+        &json!({ "warc": { "enabled": true, "compression": "gzip" } }),
+    );
+    let start_params = json!({
+        "run_id": "warc-only-ops",
+        "seeds": [seed(&site.url("/p1"))],
+        "labels": { "page": {} },
+        "datasets": [{ "name": "pages" }],
+        "settings": settings,
+    });
+    let mut handle = |params: &Value| -> Option<Value> {
+        Some(record_reply(
+            params["crawl_request"]["url"].as_str().unwrap_or_default(),
+        ))
+    };
+    let started = client.call_handling("start-1", "crawl.start", &start_params, &mut handle);
+    assert_eq!(started["result"]["started_as"], "new", "{started}");
+    let stopped = client.call_handling(
+        "finish-1",
+        "run.finish",
+        &json!({ "run_id": "warc-only-ops" }),
+        &mut handle,
+    );
+    assert_eq!(stopped["result"]["lifecycle"], "stopped", "{stopped}");
+    assert_eq!(
+        stopped["result"]["stop_reason"]["kind"], "resources",
+        "{stopped}"
+    );
+    assert_eq!(
+        stopped["result"]["stop_reason"]["resource"], "storage",
+        "{stopped}"
+    );
+
+    free_filesystem(&filler);
+    wait_storage_metrics_at(ops_addr, &ops_token, pid, &warc_dir, "warc", "0");
+
+    let resumed = client.call_handling("start-2", "crawl.start", &start_params, &mut handle);
+    assert_eq!(resumed["result"]["started_as"], "resumed", "{resumed}");
+    let finished = client.call_handling(
+        "finish-2",
+        "run.finish",
+        &json!({ "run_id": "warc-only-ops" }),
+        &mut handle,
+    );
+    assert_eq!(finished["result"]["lifecycle"], "finished", "{finished}");
+
+    let files = warc_files_in(&inside_mount(pid, &warc_dir));
+    assert_eq!(files.len(), 1, "expected 1 WARC file after resume");
+    let parsed = warc::read(&Bytes::from(std::fs::read(&files[0]).unwrap()), 100)
+        .expect("WARC must parse cleanly");
+    assert!(
+        parsed
+            .iter()
+            .any(|r| r.record_type() == RecordType::Response)
+    );
+
+    drop(client);
+    assert!(daemon.terminate());
 }

@@ -5,7 +5,8 @@
 use serde_json::{Map, Value, json};
 
 use crate::catalog::{
-    Entries, ErrorCodeDefinition, KindPart, Operation, Product, Setting, SharedType, Yielding,
+    Entries, ErrorCodeDefinition, KindPart, LabelValues, MetricLabel, Operation, Product, Setting,
+    SharedType, Yielding,
 };
 use crate::{
     accounts, audit, block, browser_cache, checkpoint, connection, daemon, dns, download, effect,
@@ -196,6 +197,21 @@ pub fn operations_of(product: Product) -> impl Iterator<Item = &'static Operatio
         .into_iter()
         .filter(move |entries| product.contains(Product::of_module(entries.defined_in)))
         .flat_map(|entries| entries.operations)
+}
+
+/// Every value declared for `label`: its static list, or every
+/// [`SharedTypeValue`](crate::catalog::SharedTypeValue) registered for its
+/// [`SharedType`] across all Products.
+pub fn metric_label_values(label: &MetricLabel) -> Vec<&'static str> {
+    match label.values {
+        LabelValues::Static(values) => values(),
+        LabelValues::SharedType(shared_type) => MODULES
+            .into_iter()
+            .flat_map(|entries| entries.shared_type_values)
+            .filter(|value| value.shared_type == shared_type)
+            .map(|value| value.name)
+            .collect(),
+    }
 }
 
 /// The Product that carries the value `name` of `shared_type`, such as the
@@ -508,11 +524,12 @@ mod tests {
     }
 
     /// Collie's operations, in the catalog's order.
-    const COLLIE: [&str; 159] = [
+    const COLLIE: [&str; 160] = [
         "connection.set_log_level",
         "daemon.status",
         "daemon.stop",
         "daemon.health",
+        "daemon.setup",
         "cache.stats",
         "cache.clear",
         "cache.verify",

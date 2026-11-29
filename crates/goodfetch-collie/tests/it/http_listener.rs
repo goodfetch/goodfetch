@@ -113,6 +113,7 @@ fn reason(rule: Rule) -> Option<&'static str> {
         Rule::HostForeign => "host_foreign",
         Rule::OriginForeign => "origin_foreign",
         Rule::PlainWhereTlsConfigured => "tls_required",
+        Rule::SetupRequired => "setup_required",
         Rule::OriginMissing
         | Rule::HelloNotFirst
         | Rule::ProbesAnswerStatusOnly
@@ -373,9 +374,21 @@ fn the_http_listener_terminates_exposed_daemon_tls_and_passes_the_endpoint_table
     let mut daemon = Foreground::start(&env, COLLIE, &[]);
     let http_served = daemon.record("the HTTP listener serves");
     let http_address: SocketAddr = http_served["address"].as_str().unwrap().parse().unwrap();
-    daemon.serving();
+    let goodfetch_test_support::DaemonEndpoint::Tcp(daemon_address) = daemon.serving() else {
+        panic!("`daemon run` listens on TCP");
+    };
 
     let daemon_token = token(&env);
+    let setup_code = daemon
+        .setup_code()
+        .expect("fresh Exposed Daemon logs setup code");
+    let setup_reply = crate::tls::complete_setup_over_lines(
+        daemon_address,
+        generated.der(),
+        &daemon_token,
+        &setup_code,
+    );
+    assert!(setup_reply.get("result").is_some(), "{setup_reply}");
     let http_token = std::fs::read_to_string(
         HomeLayout::of(env.home()).daemon_file(DaemonFile::HttpListenerToken),
     )

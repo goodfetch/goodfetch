@@ -175,6 +175,7 @@ mod session_emulation;
 mod session_permissions;
 mod sessions;
 mod settings_flags;
+mod setup;
 #[cfg(unix)]
 mod shedding;
 mod signing_key;

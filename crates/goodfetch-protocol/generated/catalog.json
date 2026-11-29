@@ -312,6 +312,19 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "A Session with a certificate exception (`tls.accept_invalid_certs` or `tls.trusted_cas`) cannot open on a third-party CDP browser or a Borrowed browser, because the engine cannot make that browser trust its TLS relay. The exception is never silently ignored: remove it, or open the Session on a browser the engine or a Browser host launches.",
+      "details": {
+        "$ref": "#/$defs/CertificateExceptionUnsupportedDetails"
+      },
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "certificate_exception_unsupported",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A host's certificate failed verification and no exception covers its domain, so nothing was sent to it. The details name the host, the failure (`expired`, `not_yet_valid`, `unknown_issuer`, `name_mismatch`, `self_signed`, `revoked`, or another failure as text) and, in `fix`, the setting that makes an exception for that domain.",
       "details": {
         "$ref": "#/$defs/CertificateInvalidDetails"
@@ -2536,6 +2549,19 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "This Exposed Daemon requires its one-time setup code before taking any other request, or refused the setup code submitted to `daemon.setup` (wrong, expired after 24 hours, or already completed) (ADR 0049).",
+      "details": {
+        "$ref": "#/$defs/SetupRequiredDetails"
+      },
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "setup_required",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "An XLSX Export's one sheet would hold more than Excel opens: more than 1,048,576 rows, the header row included, more than 16,384 columns, or a cell, a column's name included, longer than 32,767 characters, counted in UTF-16 code units as Excel counts them. Nothing was written, and no file is left in the Run's folder. The details name the Dataset, the capacity passed (`rows`, `columns` or `cell_length`), the Dataset's figure and the most a sheet holds. Export the Dataset as `csv`, `jsonl` or `parquet`, which hold any number of rows, columns and characters.",
       "details": {
         "$ref": "#/$defs/SheetCapacityExceededDetails"
@@ -2559,6 +2585,26 @@
       "name": "sink_guarantee_unmet",
       "product": "foxhound",
       "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Sink Plugin or registered SDK Sink handler named by `sinks.<name>` raised an exception or answered a `sink.*` call with what the engine cannot take. For a process Plugin, its text is logged, never returned. Retried on ADR 0008's delivery schedule with the same delivery ID.",
+      "exit_code": null,
+      "group": "program",
+      "json_rpc_class": -32001,
+      "name": "sink_handler_failed",
+      "product": "foxhound",
+      "retryable": true
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "No one answers for the Sink named by `sinks.<name>`: no installed `sink` Plugin has its name, its process or Bridge Sink container cannot start or exited, or its registered SDK handler dropped the delivery. Retried on ADR 0008's delivery schedule with the same delivery ID.",
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "sink_unavailable",
+      "product": "foxhound",
+      "retryable": true
     },
     {
       "arrived_in": "0.1",
@@ -3507,8 +3553,7 @@
             "run_state",
             "run_trace",
             "sink_delivery",
-            "usage_charge",
-            "working_copy_update"
+            "usage_charge"
           ]
         },
         {
@@ -3540,8 +3585,6 @@
             "delegation_transactions",
             "delegations",
             "detection_reads",
-            "document_encodes",
-            "document_loads",
             "document_worlds",
             "due_window_reads",
             "effect_syncs",
@@ -3567,7 +3610,6 @@
             "log_transactions",
             "matches",
             "meminfo_opens",
-            "merge_round_trips",
             "messages_no_hook",
             "opening_commands",
             "opens",
@@ -3582,7 +3624,6 @@
             "plugin_serializations",
             "politeness_read_round_trips",
             "pool_walks",
-            "prepares",
             "press_commands",
             "process_reads",
             "provenance_entries",
@@ -3882,7 +3923,8 @@
             "run_state",
             "home",
             "trace",
-            "temp"
+            "temp",
+            "warc"
           ]
         }
       ],
@@ -3902,7 +3944,8 @@
             "run_state",
             "home",
             "trace",
-            "temp"
+            "temp",
+            "warc"
           ]
         }
       ],
@@ -3922,7 +3965,8 @@
             "run_state",
             "home",
             "trace",
-            "temp"
+            "temp",
+            "warc"
           ]
         }
       ],
@@ -4494,6 +4538,25 @@
       "reach": "all_surfaces",
       "result": {
         "$ref": "#/$defs/DaemonHealth"
+      },
+      "stability": "stable"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Completes a fresh Exposed Daemon's one-time setup with its setup code (from `daemon.setup_token` or printed once at startup), lifting `setup_required` and recording `exposed_daemon_set_up` in the Audit log (ADR 0049).",
+      "events": [],
+      "kind": "round_trip",
+      "name": "daemon.setup",
+      "params": {
+        "$ref": "#/$defs/DaemonSetupParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/DaemonSetupResult"
       },
       "stability": "stable"
     },
@@ -7728,6 +7791,45 @@
       ],
       "name": "secret",
       "product": "collie",
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "Delivers a crawl's committed Records to an outside destination with ADR 0008's delivery ID and run epoch and ADR 0026's Guarantee-class probe.",
+      "methods": [
+        {
+          "description": "Probes the destination and reports its Guarantee class and per-Dataset watermarks for the Run copy.",
+          "name": "probe",
+          "params": {
+            "$ref": "#/$defs/SinkPluginProbeParams"
+          },
+          "result": {
+            "$ref": "#/$defs/SinkPluginProbeResult"
+          }
+        },
+        {
+          "description": "Delivers one commit-ordered Record batch carrying its delivery ID, run epoch, write mode and key.",
+          "name": "deliver",
+          "params": {
+            "$ref": "#/$defs/SinkPluginDeliverParams"
+          },
+          "result": {
+            "$ref": "#/$defs/SinkPluginDeliverResult"
+          }
+        },
+        {
+          "description": "Finalises delivery at the end of a finished Run (such as swapping a `replace` staging target).",
+          "name": "finish",
+          "params": {
+            "$ref": "#/$defs/SinkPluginFinishParams"
+          },
+          "result": {
+            "$ref": "#/$defs/SinkPluginFinishResult"
+          }
+        }
+      ],
+      "name": "sink",
+      "product": "foxhound",
       "stability": "experimental"
     }
   ],
@@ -11325,6 +11427,55 @@
     {
       "arrived_in": "0.1",
       "authority": "machine",
+      "clearable": false,
+      "default": [],
+      "deprecated": null,
+      "description": "Program tokens declared in configuration for an Exposed Daemon, each entry a Secret reference such as `env:GOODFETCH_PROGRAM_TOKEN` (ADR 0049). Raw token values are refused with `setting_invalid`. Each resolved token authenticates a program on the Exposed Daemon's protocol listeners once setup completes, never in a query string and never on other listeners; removing an entry revokes the token at the next configuration reload. Empty by default. Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "daemon.program_tokens",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "items": {
+          "description": "A Secret reference, such as `env:NAME`.",
+          "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "The Secret reference of the one-time setup code a fresh Exposed Daemon accepts through `daemon.setup` before taking any other request (ADR 0049). When unset, a fresh Exposed Daemon generates a 256-bit code and prints it once to its log. The code expires 24 hours after the Daemon starts. Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "daemon.setup_token",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "description": "A Secret reference, such as `env:NAME`.",
+        "pattern": "^(?:(?:env|keychain|secretfile|caller|bw|vault|aws-sm|gcp-sm|azure-kv|plugin):|op://)[^\\s]+$",
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
       "clearable": true,
       "default": null,
       "deprecated": null,
@@ -12267,6 +12418,36 @@
       ],
       "value": {
         "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "every",
+      "clearable": false,
+      "default": [],
+      "deprecated": null,
+      "description": "Fetch backend capabilities that must be proved before a crawl Run starts (`http2`, `proxies`, `tls_impersonation`); empty (`[]`) by default. When `fetch.backend` names a Plugin, every listed capability must be recorded as `proved` in its `fetch-backend` conformance result (from `plugin test` or the signed Plugin index); an unproved, failed or missing capability refuses the Run's start with `capability_unavailable`. When `fetch.backend` is unset, the engine's own HTTP client supplies `http2` and `proxies`, and `tls_impersonation` only under `browser.access_mode: stealth`. Set for the Run only.",
+      "fixed_for_run": false,
+      "name": "fetch.backend_capabilities",
+      "product": "foxhound",
+      "products": [
+        "foxhound"
+      ],
+      "scopes": [
+        "connection",
+        "run"
+      ],
+      "value": {
+        "items": {
+          "enum": [
+            "http2",
+            "proxies",
+            "tls_impersonation"
+          ]
+        },
+        "type": "array"
       },
       "weakening": null,
       "weakens": false
@@ -14734,6 +14915,13 @@
               "additionalProperties": false,
               "description": "The permissions the Operator policy approved for the Plugin, each on its own. Only an Operator policy sets it.",
               "properties": {
+                "bridge_sinks": {
+                  "description": "The digest-pinned Bridge Sink container images it may run.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
                 "browsers": {
                   "description": "The digests of the browser downloads it may add.",
                   "items": {
@@ -16566,6 +16754,29 @@
         "run"
       ],
       "value": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": true,
+      "default": 259200000,
+      "deprecated": null,
+      "description": "How far ahead of a Saved identity's earliest persistent cookie expiry a Daemon sends an `identity_cookie_expiry` Notification and an Attached engine warns at run start, in milliseconds: 3 days (259200000 ms) by default; `null` disables cookie-expiry warnings. Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "saved_identity.cookie_expiry_window",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "description": "A duration in milliseconds.",
         "minimum": 0,
         "type": "integer"
       },
@@ -21239,7 +21450,7 @@
     },
     {
       "arrived_in": "0.1",
-      "description": "An Exposed Daemon's setup completed through its setup link (ADR 0049).",
+      "description": "An Exposed Daemon's setup completed through its one-time setup code (ADR 0049).",
       "name": "exposed_daemon_set_up",
       "product": "collie",
       "type": "audit_kind"
@@ -21337,6 +21548,13 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The Goodfetch home: the Usage ledger and the Politeness file.",
+      "name": "home",
+      "product": "collie",
+      "type": "sampled_folder"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A Session's human input fell back to plain input.",
       "name": "human_input_fallback",
       "product": "collie",
@@ -21389,6 +21607,13 @@
       "description": "A sitemap file of at least 10 entries carried the same `<lastmod>` on at least 90 % of its entries, so its dates were ignored as generated at build time.",
       "name": "lastmod_generated",
       "product": "foxhound",
+      "type": "run_warning_code"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The Daemon group's Lead Daemon cannot be reached; live Runs keep spending held Slices until they need a new one (ADR 0055).",
+      "name": "lead_unreachable",
+      "product": "collie",
       "type": "run_warning_code"
     },
     {
@@ -21869,6 +22094,13 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The run folders: the run files and their Checkpoints.",
+      "name": "run_state",
+      "product": "collie",
+      "type": "sampled_folder"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "A Run was stopped, by a Limit, a person or a program.",
       "name": "run_stopped",
       "product": "collie",
@@ -22044,6 +22276,13 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "The engine's temporary folder.",
+      "name": "temp",
+      "product": "collie",
+      "type": "sampled_folder"
+    },
+    {
+      "arrived_in": "0.1",
       "description": "An Exposed Daemon started with `daemon.tls.upstream`, TLS terminated in front of it (ADR 0049).",
       "name": "tls_terminated_upstream",
       "product": "collie",
@@ -22055,6 +22294,13 @@
       "name": "token",
       "product": "collie",
       "type": "limit_scope"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A Run trace's folder.",
+      "name": "trace",
+      "product": "collie",
+      "type": "sampled_folder"
     },
     {
       "arrived_in": "0.1",
@@ -22111,6 +22357,13 @@
       "name": "wall_refetch_stopped",
       "product": "collie",
       "type": "needs_you_kind"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A crawl's WARC output folder; only Foxhound's engine reports it (ADR 0122).",
+      "name": "warc",
+      "product": "foxhound",
+      "type": "sampled_folder"
     },
     {
       "arrived_in": "0.1",

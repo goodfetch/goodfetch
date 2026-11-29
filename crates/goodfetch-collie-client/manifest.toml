@@ -297,6 +297,24 @@ form = "runtime"
 [[member]]
 crate = "goodfetch-collie-client"
 receiver = "ClientConnection"
+member = "register_handler_kind"
+entry = "none"
+reason = "Registers a Product-specific Plugin kind's wire methods and `<kind>_unavailable` error builder on the Connection so incoming calls route to `named_handler_requests` without coupling `goodfetch-collie-client` to Product kinds (ADRs 0087 and 0104)."
+words = ["register", "handler", "kind"]
+form = "runtime"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "ClientConnection"
+member = "named_handler_requests"
+entry = "none"
+reason = "Opens the EventStream of engine-to-Client calls for a declared SDK handler of a Product-specific Plugin kind by method and handler name (ADRs 0081 and 0104)."
+words = ["named", "handler", "requests"]
+form = "runtime"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "ClientConnection"
 member = "start_with"
 entry = "none"
 reason = "The start of a Run with `opener`, a Product's own call that opens one and answers `RunStarted`, such as Foxhound's `crawl.start` (ADR 0102), sending `params`; the Run is held as a start's is."
@@ -1588,6 +1606,15 @@ form = "read"
 
 [[member]]
 crate = "goodfetch-collie-client"
+receiver = "Start"
+member = "group_member"
+entry = "none"
+reason = "Pins the Run to the named Group member in a Daemon group (ADR 0055)."
+words = ["group", "member"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
 receiver = "(crate)"
 member = "HandlerlessStart"
 entry = "none"
@@ -1666,6 +1693,15 @@ member = "detached"
 entry = "none"
 reason = "Lets the Run outlive the program that started it (ADR 0102): closing its value, or the Connection, then sends no `run.abort` and frees only the value, `run.finish` waits for its end and `run.stop` stops it."
 words = ["detached"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "HandlerlessStart"
+member = "group_member"
+entry = "none"
+reason = "Pins the Run to the named Group member in a Daemon group (ADR 0055)."
+words = ["group", "member"]
 form = "read"
 
 [[member]]
@@ -2642,6 +2678,15 @@ form = "read"
 [[member]]
 crate = "goodfetch-collie-client"
 receiver = "blocking::Start"
+member = "group_member"
+entry = "none"
+reason = "Pins the Run to the named Group member in a Daemon group, as `crate::Start::group_member` does."
+words = ["group", "member"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::Start"
 member = "send"
 entry = "none"
 reason = "Starts the Run and blocks the calling thread until it is started."
@@ -2727,6 +2772,15 @@ member = "detached"
 entry = "none"
 reason = "Lets the Run outlive the program that started it, as `crate::HandlerlessStart::detached` does."
 words = ["detached"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie-client"
+receiver = "blocking::HandlerlessStart"
+member = "group_member"
+entry = "none"
+reason = "Pins the Run to the named Group member in a Daemon group, as `crate::HandlerlessStart::group_member` does."
+words = ["group", "member"]
 form = "read"
 
 [[member]]
@@ -3371,6 +3425,7 @@ entries = [
   "cache.verify",
   "certs.list",
   "daemon.health",
+  "daemon.setup",
   "daemon.status",
   "daemon.stop",
   "engine.info",

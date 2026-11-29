@@ -20,7 +20,7 @@
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
 )]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
@@ -28,13 +28,14 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use goodfetch_protocol::catalog::Metric;
-use goodfetch_protocol::entries::MODULES;
+use goodfetch_protocol::entries::{MODULES, metric_label_values};
 use goodfetch_protocol::home::DaemonFile;
 use goodfetch_test_client::HomeLayout;
 use goodfetch_test_support::{
     Canaries, DaemonEndpoint, Endpoint, EndpointRunner, Listener, ListenerKind, ProvingGround,
     TestEnv, Variables, browser_cache, cli,
 };
+pub(crate) use goodfetch_test_support::{ops_get as get, prometheus_series as series};
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use prost::Message as _;
 use rstest::rstest;
@@ -92,22 +93,6 @@ pub(crate) fn with_ops(env: &TestEnv, browsers: Browsers) -> (Foreground, Socket
         .parse()
         .unwrap();
     (daemon, ops)
-}
-
-/// The status and body of `GET path` at `address`, with `token` as a
-/// bearer token when given.
-pub(crate) fn get(address: SocketAddr, path: &str, token: Option<&str>) -> (u16, String) {
-    let agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .build()
-        .new_agent();
-    let mut request = agent.get(format!("http://{address}{path}"));
-    if let Some(token) = token {
-        request = request.header("Authorization", format!("Bearer {token}"));
-    }
-    let mut answer = request.call().unwrap();
-    let status = answer.status().as_u16();
-    (status, answer.body_mut().read_to_string().unwrap())
 }
 
 /// The endpoint table's ops listener column, each refusal found in the
@@ -193,32 +178,6 @@ fn bucket_bound(name: &str, key: &str) -> bool {
     key == "le" && name.ends_with("_bucket")
 }
 
-/// A series of a Prometheus text: its name, its labels and its value.
-pub(crate) type Series = (String, BTreeMap<String, String>, String);
-
-/// Each series of a Prometheus text.
-pub(crate) fn series(text: &str) -> Vec<Series> {
-    text.lines()
-        .filter(|line| !line.starts_with('#') && !line.is_empty())
-        .map(|line| {
-            let (series, value) = line.rsplit_once(' ').unwrap();
-            let (name, labels) = match series.split_once('{') {
-                Some((name, labels)) => (name, labels.trim_end_matches('}')),
-                None => (series, ""),
-            };
-            let labels = labels
-                .split(',')
-                .filter(|label| !label.is_empty())
-                .map(|label| {
-                    let (key, value) = label.split_once('=').unwrap();
-                    (key.to_owned(), value.trim_matches('"').to_owned())
-                })
-                .collect();
-            (name.to_owned(), labels, value.to_owned())
-        })
-        .collect()
-}
-
 /// `/metrics` answers the ops token with Prometheus' text of the runtime's
 /// metrics: a Run that finished, a Run still live with its page's browser
 /// running, and the Client that started them; each series a metric the
@@ -249,7 +208,8 @@ fn metrics_answer_the_ops_token_with_the_runtimes_metrics_under_bounded_labels()
                 labels.iter().any(|(key, value)| {
                     !bucket_bound(name, key)
                         && !metric.labels.iter().any(|label| {
-                            label.name == key && (label.values)().contains(&value.as_str())
+                            label.name == key
+                                && metric_label_values(label).contains(&value.as_str())
                         })
                 })
             })

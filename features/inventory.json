@@ -1984,6 +1984,17 @@
       ]
     },
     {
+      "id": "error:certificate_exception_unsupported",
+      "kind": "error",
+      "area": 4,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:certificate_invalid",
       "kind": "error",
       "area": 4,
@@ -3977,6 +3988,17 @@
       ]
     },
     {
+      "id": "error:setup_required",
+      "kind": "error",
+      "area": 4,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "error:sheet_capacity_exceeded",
       "kind": "error",
       "area": 6,
@@ -3988,6 +4010,26 @@
     },
     {
       "id": "error:sink_guarantee_unmet",
+      "kind": "error",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:sink_handler_failed",
+      "kind": "error",
+      "area": 6,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "error:sink_unavailable",
       "kind": "error",
       "area": 6,
       "milestone": null,
@@ -5518,6 +5560,17 @@
     },
     {
       "id": "operation:daemon.health",
+      "kind": "operation",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "operation:daemon.setup",
       "kind": "operation",
       "area": 3,
       "milestone": null,
@@ -7336,6 +7389,16 @@
       "status": "active",
       "products": [
         "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "plugin-kind:sink",
+      "kind": "plugin-kind",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
         "foxhound"
       ]
     },
@@ -12279,6 +12342,28 @@
       ]
     },
     {
+      "id": "setting:daemon.program_tokens",
+      "kind": "setting",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:daemon.setup_token",
+      "kind": "setting",
+      "area": 3,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "setting:daemon.tls.cert_file",
       "kind": "setting",
       "area": 3,
@@ -12666,6 +12751,16 @@
     },
     {
       "id": "setting:fetch.backend",
+      "kind": "setting",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:fetch.backend_capabilities",
       "kind": "setting",
       "area": 7,
       "milestone": null,
@@ -14087,6 +14182,17 @@
       "id": "setting:sample.echo_repeats",
       "kind": "setting",
       "area": 1,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "setting:saved_identity.cookie_expiry_window",
+      "kind": "setting",
+      "area": 5,
       "milestone": null,
       "status": "active",
       "products": [
@@ -22425,6 +22531,16 @@
       "status": "active",
       "products": [
         "collie",
+        "foxhound"
+      ]
+    },
+    {
+      "id": "story:13-214",
+      "kind": "story",
+      "area": 13,
+      "milestone": "M4 Everything else",
+      "status": "active",
+      "products": [
         "foxhound"
       ]
     },

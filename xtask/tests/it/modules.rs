@@ -621,8 +621,9 @@ fn naming_a_crate_outside_the_modules_it_lists_fails(
     assert_eq!(outcome.code, 1);
 }
 
-/// The modules the table lists, and every module's `#[cfg(test)]` code,
-/// name the crate freely; a crate the table does not name is anyone's.
+/// The modules the table lists, every module's `#[cfg(test)]` code, and
+/// non-`src/` targets (`benches/`, `tests/`, `examples/`) name the crate
+/// freely (#3959); a crate the table does not name is anyone's.
 #[test]
 fn naming_a_crate_from_the_modules_it_lists_or_from_tests_passes() {
     let workspace = Workspace::from_fixture("modules");
@@ -639,6 +640,13 @@ fn naming_a_crate_from_the_modules_it_lists_or_from_tests_passes() {
         )
         .as_bytes(),
     );
+    for exempt in [
+        "crates/goodfetch-engine/benches/bench.rs",
+        "crates/goodfetch-engine/tests/it.rs",
+        "crates/goodfetch-engine/examples/demo.rs",
+    ] {
+        workspace.write(exempt, b"use wire::Frame;\nfn main() {}\n");
+    }
 
     let outcome = workspace.xtask(&["modules"]);
 

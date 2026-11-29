@@ -6,4 +6,5 @@
 libfuzzer_sys::fuzz_target!(|data: &[u8]| {
     goodfetch_protocol::plugin::fuzz_plugin_messages(data);
     goodfetch_protocol::foxhound::fetch::fuzz_fetch_request_messages(data);
+    goodfetch_protocol::foxhound::sink::fuzz_sink_deliver_messages(data);
 });

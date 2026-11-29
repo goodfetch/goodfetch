@@ -55,6 +55,7 @@ export type CollieWireType =
   | "ConsoleMessage"
   | "Cookie"
   | "CpuReading"
+  | "DaemonSetupResult"
   | "DaemonState"
   | "DaemonStopping"
   | "DatasetRecord"
@@ -343,7 +344,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "AddCookiesParams": { fields: { "cookies": ["cookies", { items: { type: "NewCookie" } }], "session_id": "sessionId" } },
     "AddInitScriptParams": { fields: { "page_id": "pageId" } },
     "AppliedLimit": { fields: { "period": ["period", { type: "Period" }], "resets_at": ["resetsAt", "time"], "set_by": "setBy", "usage_kind": "usageKind" } },
-    "Approvals": { fields: { "page_script": "pageScript", "secret_values": "secretValues", "session_credentials": "sessionCredentials", "target_connections": "targetConnections" } },
+    "Approvals": { fields: { "bridge_sinks": "bridgeSinks", "page_script": "pageScript", "secret_values": "secretValues", "session_credentials": "sessionCredentials", "target_connections": "targetConnections" } },
     "ArtifactDownloadFailedDetails": { fields: { "pinned_by": "pinnedBy" } },
     "ArtifactUnavailableOfflineDetails": { fields: { "pinned_by": "pinnedBy" } },
     "AuditExported": { fields: { "entries": ["entries", { items: { type: "ExportedAuditEntry" } }] } },
@@ -389,6 +390,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "ConsoleMessage": { fields: { "location": ["location", { type: "ConsoleLocation" }], "page_id": "pageId" } },
     "Cookie": { fields: { "expires": ["expires", "time"], "http_only": "httpOnly", "same_site": "sameSite" } },
     "CpuReading": { fields: { "tokio_busy": "tokioBusy" } },
+    "DaemonSetupResult": { fields: { "completed_at": ["completedAt", "time"] } },
     "DaemonState": { fields: { "http_listener": "httpListener", "idle_timeout": "idleTimeout", "kept_alive": "keptAlive", "live_runs": "liveRuns", "live_view": "liveView", "product_version": "productVersion" } },
     "DaemonStopping": { fields: { "live_runs": "liveRuns" } },
     "DatasetRecord": { fields: { "committed_at": ["committedAt", "time"], "provenance": ["provenance", { type: "RecordProvenance" }], "request_id": "requestId" } },
@@ -800,6 +802,7 @@ export const collieWire: Wire<keyof CollieOperationTypes & string, keyof CollieE
     "checkpoint.save_as": { type: "CheckpointSaved" },
     "checkpoint.stream": { type: "CheckpointStreamed" },
     "config.explain": { type: "SettingsExplanation" },
+    "daemon.setup": { type: "DaemonSetupResult" },
     "daemon.status": { type: "DaemonState" },
     "daemon.stop": { type: "DaemonStopping" },
     "effect.close": { type: "EffectClosed" },

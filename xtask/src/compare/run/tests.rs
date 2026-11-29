@@ -604,7 +604,7 @@ fn the_sizes_cell_runs_every_tool_at_16_in_flight_and_two_at_1_and_64() {
 /// fastCRW, whose crawl job stops at 1,000 pages, at 10,000 (#2871).
 #[test]
 fn the_sizes_cell_does_not_run_fastcrw_past_its_thousand_pages() {
-    let reason = |pages| crate::compare::trials::size_not_run(Tool::FastCrw, pages, 16);
+    let reason = |pages| crate::compare::matrix::size_not_run(Tool::FastCrw, pages, 16);
 
     assert_eq!(
         (reason(100), reason(1_000), reason(10_000).is_some()),

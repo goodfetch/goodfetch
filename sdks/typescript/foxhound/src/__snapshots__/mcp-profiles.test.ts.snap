@@ -208,7 +208,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
     "wireBytes": 41105,
   },
   "full": {
-    "count": 104,
+    "count": 105,
     "tools": [
       "audit_export",
       "audit_verify",
@@ -220,6 +220,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "config_explain",
       "crawl_start",
       "daemon_health",
+      "daemon_setup",
       "daemon_status",
       "daemon_stop",
       "dataset_list",
@@ -315,7 +316,7 @@ exports[`Foxhound MCP profiles \`crawl\` and \`data\` (#1516) > every profile's 
       "usage_list",
       "usage_set",
     ],
-    "wireBytes": 310306,
+    "wireBytes": 311327,
   },
   "run": {
     "count": 22,

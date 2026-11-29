@@ -15,14 +15,9 @@
     clippy::disallowed_methods,
     reason = "xtask is synchronous: the sampler reads /proc with blocking calls on a thread of its own (STYLE.md)"
 )]
-#![expect(
-    clippy::disallowed_types,
-    reason = "xtask is no engine crate loom models (ADR 0060): the sampler's thread reads its stop flag and the followed process from std's atomics"
-)]
 
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -57,12 +52,20 @@ pub(crate) struct Sample {
     pub(crate) open_files: u64,
 }
 
-/// A running sampler of the tree under the process [`Sampler::follow`]
-/// names.
+enum Command {
+    Follow(u32),
+    Stop,
+}
+
+struct Running {
+    commands: mpsc::Sender<Command>,
+    thread: JoinHandle<Vec<Sample>>,
+}
+
+/// A running sampler of the tree under the process [`Sampler::for_process`] or
+/// [`Sampler::follow`] names.
 pub(crate) struct Sampler {
-    root: Arc<AtomicU32>,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<Vec<Sample>>>,
+    running: Option<Running>,
 }
 
 /// The OS's clock ticks per second and page size.
@@ -248,76 +251,110 @@ fn executable_bytes(_pid: u32) -> Option<u64> {
     None
 }
 
+fn take_sample(
+    pid: u32,
+    start: Instant,
+    ticks_per_second: f64,
+    page: u64,
+    executable_pages: bool,
+) -> Option<Sample> {
+    let mut sample = Sample {
+        at: start.elapsed().as_secs_f64(),
+        pss_bytes: Some(0),
+        ..Sample::default()
+    };
+    let mut ticks = 0;
+    let mut live = false;
+    for process in tree(pid).into_iter().filter_map(|pid| process(pid, page)) {
+        live = true;
+        sample.resident_bytes += process.resident_bytes;
+        sample.private_bytes += process.private_bytes;
+        sample.pss_bytes = sample
+            .pss_bytes
+            .zip(process.pss_bytes)
+            .map(|(tree, own)| tree + own);
+        ticks += process.spent_ticks();
+        sample.threads += process.threads;
+        sample.open_files += process.open_files;
+    }
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "clock ticks stay far below 2^52"
+    )]
+    let seconds = ticks as f64 / ticks_per_second;
+    sample.cpu_seconds = seconds;
+    if executable_pages {
+        sample.executable_bytes = executable_bytes(pid);
+    }
+    // A tree with no live process, the tool exited or killed before its
+    // resume, has nothing resident to read: its sample would read as none.
+    live.then_some(sample)
+}
+
 impl Sampler {
     /// Starts sampling, timed from `start`, with the followed process's
     /// executable's own pages when `executable_pages` asks for them; a
     /// sampler on an OS without `/proc` takes no sample.
     pub(crate) fn start(start: Instant, executable_pages: bool) -> Self {
-        let root = Arc::new(AtomicU32::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread = Path::new("/proc/self/stat").exists().then(|| {
-            let (root, stop) = (Arc::clone(&root), Arc::clone(&stop));
-            std::thread::spawn(move || {
+        Self::spawn(start, None, executable_pages)
+    }
+
+    /// Starts sampling `pid` immediately, timed from `start`.
+    pub(crate) fn for_process(start: Instant, pid: u32, executable_pages: bool) -> Self {
+        Self::spawn(start, Some(pid), executable_pages)
+    }
+
+    fn spawn(start: Instant, initial_pid: Option<u32>, executable_pages: bool) -> Self {
+        let running = Path::new("/proc/self/stat").exists().then(|| {
+            let (commands, inbox) = mpsc::channel();
+            let thread = std::thread::spawn(move || {
                 let (ticks_per_second, page) = system();
                 let mut samples = Vec::new();
-                while !stop.load(Ordering::Relaxed) {
-                    let pid = root.load(Ordering::Relaxed);
-                    if pid != 0 {
-                        let mut sample = Sample {
-                            at: start.elapsed().as_secs_f64(),
-                            pss_bytes: Some(0),
-                            ..Sample::default()
-                        };
-                        let mut ticks = 0;
-                        let mut live = false;
-                        for process in tree(pid).into_iter().filter_map(|pid| process(pid, page)) {
-                            live = true;
-                            sample.resident_bytes += process.resident_bytes;
-                            sample.private_bytes += process.private_bytes;
-                            sample.pss_bytes = sample
-                                .pss_bytes
-                                .zip(process.pss_bytes)
-                                .map(|(tree, own)| tree + own);
-                            ticks += process.spent_ticks();
-                            sample.threads += process.threads;
-                            sample.open_files += process.open_files;
-                        }
-                        #[expect(
-                            clippy::cast_precision_loss,
-                            reason = "clock ticks stay far below 2^52"
-                        )]
-                        let seconds = ticks as f64 / ticks_per_second;
-                        sample.cpu_seconds = seconds;
-                        if executable_pages {
-                            sample.executable_bytes = executable_bytes(pid);
-                        }
-                        // A tree with no live process, the tool exited or
-                        // killed before its resume, has nothing resident to
-                        // read: its sample would read as none.
-                        if live {
-                            samples.push(sample);
-                        }
+                let mut current = initial_pid;
+                let interval = Duration::from_millis(INTERVAL_MILLISECONDS);
+                loop {
+                    if let Some(pid) = current
+                        && let Some(sample) =
+                            take_sample(pid, start, ticks_per_second, page, executable_pages)
+                    {
+                        samples.push(sample);
                     }
-                    std::thread::sleep(Duration::from_millis(INTERVAL_MILLISECONDS));
+                    match inbox.recv_timeout(interval) {
+                        Ok(Command::Follow(pid)) => current = Some(pid),
+                        Ok(Command::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
                 }
                 samples
-            })
+            });
+            Running { commands, thread }
         });
-        Self { root, stop, thread }
+        Self { running }
     }
 
     /// Samples the tree under `pid` from now on: the tool's process, or
     /// the one that resumes it.
     pub(crate) fn follow(&self, pid: u32) {
-        self.root.store(pid, Ordering::Relaxed);
+        if let Some(running) = &self.running {
+            let _ = running.commands.send(Command::Follow(pid));
+        }
     }
 
     /// Stops sampling and returns the samples, none on an OS without
     /// `/proc`.
     pub(crate) fn finish(mut self) -> Option<Vec<Sample>> {
-        self.stop.store(true, Ordering::Relaxed);
-        let thread = self.thread.take()?;
-        thread.join().ok()
+        let running = self.running.take()?;
+        let _ = running.commands.send(Command::Stop);
+        running.thread.join().ok()
+    }
+}
+
+impl Drop for Sampler {
+    fn drop(&mut self) {
+        if let Some(running) = self.running.take() {
+            let _ = running.commands.send(Command::Stop);
+            let _ = running.thread.join();
+        }
     }
 }
 

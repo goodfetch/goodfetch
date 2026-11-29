@@ -99,6 +99,7 @@ pub(super) enum UrlReached {
 /// A `page.wait_for_url` call's waiter.
 pub(super) struct UrlWaiter {
     pub(super) pattern: UrlPattern,
+    pub(super) for_model: bool,
     pub(super) answer: oneshot::Sender<UrlReached>,
 }
 
@@ -224,15 +225,19 @@ fn navigated_to(shared: &Shared, state: &mut State, frame: FrameNavigated) {
     answer_url_waiters(state, UrlReached::Committed(generation));
 }
 
-/// Answers each URL waiter whose pattern matches the page's URL now.
-fn answer_url_waiters(state: &mut State, reached: UrlReached) {
+/// Answers each URL waiter whose pattern matches the page's URL now; while a
+/// Human pause holds the page, model waiters stay armed (ADR 0092).
+pub(super) fn answer_url_waiters(state: &mut State, reached: UrlReached) {
     let url = state.url.clone();
+    let paused = state.human_pause_depth > 0;
     let waiters = std::mem::take(&mut state.url_waiters);
     state.url_waiters = waiters
         .into_iter()
         .filter_map(|waiter| {
             if waiter.answer.is_closed() {
                 None
+            } else if paused && waiter.for_model {
+                Some(waiter)
             } else if waiter.pattern.matches(&url) {
                 let _ = waiter.answer.send(reached);
                 None
@@ -307,6 +312,18 @@ impl PageEvents {
         wait_until: LoadState,
         deadline: WaitDeadline,
     ) -> impl Future<Output = Result<Reached, CallError>> + use<> {
+        self.wait_for_url_for(pattern, wait_until, deadline, false)
+    }
+
+    /// As [`Self::wait_for_url`], marking whether the caller acts for a model
+    /// (ADR 0092).
+    pub(crate) fn wait_for_url_for(
+        &self,
+        pattern: UrlPattern,
+        wait_until: LoadState,
+        deadline: WaitDeadline,
+        for_model: bool,
+    ) -> impl Future<Output = Result<Reached, CallError>> + use<> {
         let (answer, answered) = oneshot::channel();
         let mut document = self.shared.document.subscribe();
         let matching = pattern.clone();
@@ -316,14 +333,19 @@ impl PageEvents {
             .refused(move |url| matching.matches(url));
         {
             let mut state = lock(&self.shared.state);
-            if pattern.matches(&state.url) {
+            let paused_for_model = for_model && state.human_pause_depth > 0;
+            if !paused_for_model && pattern.matches(&state.url) {
                 let _ = answer.send(UrlReached::Committed(document.borrow().generation()));
             } else {
                 // Those whose call went go now, not at the next URL change.
                 state
                     .url_waiters
                     .retain(|waiter| !waiter.answer.is_closed());
-                state.url_waiters.push(UrlWaiter { pattern, answer });
+                state.url_waiters.push(UrlWaiter {
+                    pattern,
+                    for_model,
+                    answer,
+                });
             }
         }
         let mut gone_now = self.shared.gone.subscribe();
@@ -363,14 +385,18 @@ impl PageEvents {
     /// Waits until the page's document reached `state`: at once when it
     /// already did when the call arrived, else until its document, or the
     /// one a navigation commits meanwhile, reaches it, unless `deadline`
-    /// passes first.
-    pub(crate) fn wait_for_load_state(
+    /// passes first. When `for_model` is true (ADR 0092), the wait stays
+    /// withheld while a Human pause holds the page, even if armed before the
+    /// pause started, and re-evaluates once the pause ends.
+    pub(crate) fn wait_for_load_state_for(
         &self,
         state: LoadState,
         deadline: WaitDeadline,
+        for_model: bool,
     ) -> impl Future<Output = Result<Reached, CallError>> + use<> {
         let mut document = self.shared.document.subscribe();
-        let already = document.borrow().reached(state);
+        let mut paused = self.shared.human_paused.subscribe();
+        let already = !(for_model && *paused.borrow()) && document.borrow().reached(state);
         let mut gone_now = self.shared.gone.subscribe();
         let shared = Arc::clone(&self.shared);
         async move {
@@ -378,7 +404,28 @@ impl PageEvents {
                 return Ok(Reached {});
             }
             let reached = until_gone(&mut gone_now, async {
-                document.wait_for(|now| now.reached(state)).await.is_ok()
+                if !for_model {
+                    return document.wait_for(|now| now.reached(state)).await.is_ok();
+                }
+                loop {
+                    let is_paused = *paused.borrow_and_update();
+                    let is_reached = document.borrow_and_update().reached(state);
+                    if !is_paused && is_reached {
+                        return true;
+                    }
+                    tokio::select! {
+                        changed = document.changed() => {
+                            if changed.is_err() {
+                                return false;
+                            }
+                        }
+                        changed = paused.changed() => {
+                            if changed.is_err() {
+                                return false;
+                            }
+                        }
+                    }
+                }
             });
             if deadline.within(waited_for(state), reached).await? {
                 Ok(Reached {})

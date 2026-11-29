@@ -19,6 +19,10 @@
 //!
 //! The relay is a translation point (ADR 0127): how the site's handshake
 //! failed becomes the `certificate_invalid` failure [`failure_of`] names.
+//!
+//! Size: one concern — the terminating relay's BoringSSL handshake (mirroring
+//! the browser's ClientHello, verifying the site's chain before presenting any
+//! client certificate, and accepting the browser leg with the chosen protocol).
 
 use std::collections::VecDeque;
 use std::io;
@@ -28,18 +32,22 @@ use std::task::{Context, Poll};
 
 use crate::sync::{Mutex, MutexGuard};
 
-use btls::pkey::PKey;
+use btls::pkey::{PKey, Private};
 use btls::ssl::{
     self, AlpnError, CertificateCompressionAlgorithm, CertificateCompressor, ExtensionType,
-    KeyShare, SslAcceptor, SslConnector, SslContextBuilder, SslMethod, SslOptions, SslSession,
-    SslSessionCacheMode, SslVerifyMode, SslVersion,
+    KeyShare, SslAcceptor, SslAlert, SslConnector, SslContextBuilder, SslMethod, SslOptions,
+    SslSession, SslSessionCacheMode, SslVerifyError, SslVerifyMode, SslVersion,
 };
 use btls::x509::X509;
 use foreign_types::ForeignTypeRef as _;
+use goodfetch_engine::CallError;
+use goodfetch_engine::secrets::secret_error;
 use goodfetch_engine::tls::{
-    CertificateChanged, CertificateExceptions, CertificateInvalid, Examiner, ExceptionUsed, Trust,
+    CertificateChanged, CertificateExceptions, CertificateInvalid, ClientCertificateFailure,
+    ClientCertificates, Examiner, ExceptionUsed, IdentityFiles, Trust,
 };
 use goodfetch_protocol::tls::CertificateFailure;
+use secrecy::ExposeSecret as _;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio_btls::SslStream;
 
@@ -59,8 +67,12 @@ pub(crate) struct Terminating {
     /// terminated too, since a browser cannot trust an authority for some
     /// hosts alone.
     pub(crate) trust: Trust,
+    /// The client certificates the Run presents by domain (`tls.client_certificates`):
+    /// the hosts it lists are terminated too, and the certificate goes upstream
+    /// only when the site's certificate verifies and the host has no pin.
+    pub(crate) client_certificates: ClientCertificates,
     /// The per-host decision on each chain a site presents, under `trust`.
-    pub(crate) examiner: Examiner,
+    pub(crate) examiner: Arc<Examiner>,
     /// The ALPS payload of the Run's browser build, captured when the
     /// build was pinned; empty for a build with none.
     pub(crate) application_settings: Arc<ApplicationSettings>,
@@ -103,21 +115,26 @@ impl Sessions {
 }
 
 impl Terminating {
-    /// Whether the relay terminates `host`: an exception or a trusted
-    /// authority lists its domain.
+    /// Whether the relay terminates `host`: an exception, a trusted authority
+    /// or a client certificate lists its domain.
     pub(crate) fn terminates(&self, host: &str) -> bool {
-        self.exceptions.covers(host) || self.trust.scope_of(host).is_some()
+        self.exceptions.covers(host)
+            || self.trust.scope_of(host).is_some()
+            || self.client_certificates.scope_of(host).is_some()
     }
 }
 
 /// Why the relay ended a terminated connection before any byte of the
 /// browser's went up.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(crate) enum Stop {
     /// A pinned host presented another key, or its pin cannot be read.
     Changed(CertificateChanged),
     /// The site's certificate or handshake failed, with no exception.
     Invalid(CertificateInvalid),
+    /// A host's client certificate could not be loaded, or was withheld
+    /// because the host is reached through an invalid-certificate exception.
+    ClientCertificate(CallError),
 }
 
 /// How a terminated connection went.
@@ -183,6 +200,14 @@ where
         return Terminated::Failed;
     };
     browser.replay(raw);
+    let has_client_cert = terminating.client_certificates.scope_of(host).is_some();
+    let client_identity = match prepare_client_identity(host, terminating, has_client_cert).await {
+        Ok(identity) => identity,
+        Err(stop) => {
+            stopped(&stop);
+            return Terminated::Stopped;
+        }
+    };
     // A host an exception lists is held to HTTP/1.1, whose request heads
     // the relay reads for Session cookies (ADR 0042).
     let guarded = terminating.exceptions.covers(host);
@@ -190,24 +215,33 @@ where
     let mirror = Mirror {
         hello: held.as_ref().unwrap_or(&hello),
         application_settings: &terminating.application_settings,
-        sessions: Some(&terminating.sessions),
+        sessions: (!(has_client_cert && client_identity.is_none()))
+            .then_some(&terminating.sessions),
     };
-    let mut up = match upstream(site, host, Some(mirror)).await {
+    let client_gate = client_identity
+        .as_ref()
+        .map(|identity| (identity, Arc::clone(examiner)));
+    let mut up = match upstream_with_client(site, host, Some(mirror), client_gate).await {
         Ok(up) => up,
         Err((chain, error)) => {
-            let failure = chain
-                .as_deref()
-                .and_then(|chain| examiner.examine(host, chain).ok())
-                .and_then(|presented| presented.failure);
-            let stop = Stop::Invalid(CertificateInvalid {
-                host: host.to_owned(),
-                failure: failure_of(failure, error.as_ref()),
-            });
+            let stop = stop_for_unfinished(
+                host,
+                chain.as_deref(),
+                error.as_ref(),
+                terminating,
+                has_client_cert,
+            )
+            .await;
             stopped(&stop);
             return Terminated::Stopped;
         }
     };
     let used = match decide(host, &up.chain, terminating, examiner).await {
+        Ok(Some(_)) if has_client_cert => {
+            let stop = refused_client_cert(host, terminating);
+            stopped(&stop);
+            return Terminated::Stopped;
+        }
         Ok(used) => used,
         Err(stop) => {
             stopped(&stop);
@@ -367,6 +401,127 @@ pub(crate) struct Mirror<'a> {
     pub(crate) sessions: Option<&'a Arc<Sessions>>,
 }
 
+/// A parsed client certificate chain and private key ready for BoringSSL.
+struct ClientIdentity {
+    leaf: X509,
+    chain: Vec<X509>,
+    key: PKey<Private>,
+}
+
+/// Converts [`IdentityFiles`] (PEM or DER certificate chain, PEM or DER key)
+/// into BoringSSL X.509 certificates and a private key.
+fn client_identity_of(files: &IdentityFiles) -> Result<ClientIdentity, String> {
+    let certs = X509::stack_from_pem(&files.certificate)
+        .or_else(|_| X509::from_der(&files.certificate).map(|cert| vec![cert]))
+        .map_err(|_| "its certificate file holds no valid X.509 certificate".to_owned())?;
+    let mut certs = certs.into_iter();
+    let leaf = certs
+        .next()
+        .ok_or_else(|| "its certificate file holds no certificate".to_owned())?;
+    let chain = certs.collect();
+    let key_bytes = files.key.expose_secret().as_bytes();
+    let key = PKey::private_key_from_pem(key_bytes)
+        .or_else(|_| PKey::private_key_from_der(key_bytes))
+        .map_err(|_| "the value of its key's reference is no private key".to_owned())?;
+    Ok(ClientIdentity { leaf, chain, key })
+}
+
+/// Turns a [`ClientCertificateFailure`] into the wire [`CallError`]:
+/// `secret_error` for key resolution/refusal failures, `setting_invalid` for
+/// unreadable/mismatched files.
+fn client_certificate_error(failure: &ClientCertificateFailure) -> CallError {
+    if let Some(invalid) = failure.setting_invalid() {
+        return invalid;
+    }
+    match failure {
+        ClientCertificateFailure::Secret(error) => secret_error(error),
+        _ => CallError::protocol(
+            goodfetch_protocol::jsonrpc::ProtocolFailure::InternalError,
+            failure.to_string(),
+        ),
+    }
+}
+
+/// The `secret_input_refused` stop when `host` is reached through an
+/// invalid-certificate exception and therefore may never receive its client
+/// certificate (ADR 0042).
+fn refused_client_cert(host: &str, terminating: &Terminating) -> Stop {
+    match terminating.client_certificates.refused(host) {
+        Some(refused) => Stop::ClientCertificate(secret_error(&refused)),
+        None => Stop::Invalid(CertificateInvalid {
+            host: host.to_owned(),
+            failure: CertificateFailure::Unrecognized("client_certificate_refused".to_owned()),
+        }),
+    }
+}
+
+/// Resolves `host`'s client certificate before the upstream handshake when
+/// `has_client_cert` is true and `host` has no active pin; returns `Err(Stop)`
+/// if `host` is already stopped or the certificate/key cannot be loaded.
+async fn prepare_client_identity(
+    host: &str,
+    terminating: &Terminating,
+    has_client_cert: bool,
+) -> Result<Option<ClientIdentity>, Stop> {
+    if !has_client_cert {
+        return Ok(None);
+    }
+    if terminating.exceptions.covers(host) {
+        if let Some(changed) = terminating.exceptions.stopped(host).await {
+            return Err(Stop::Changed(changed));
+        }
+        if terminating.exceptions.pinned(host).await {
+            return Ok(None);
+        }
+    }
+    let files = match terminating.client_certificates.files_for_host(host).await {
+        Ok(Some(files)) => files,
+        Ok(None) => return Ok(None),
+        Err(failure) => return Err(Stop::ClientCertificate(client_certificate_error(&failure))),
+    };
+    client_identity_of(&files).map(Some).map_err(|reason| {
+        let failure = ClientCertificateFailure::Unusable {
+            domain: files.domain,
+            layer: terminating.client_certificates.layer(),
+            reason,
+        };
+        Stop::ClientCertificate(client_certificate_error(&failure))
+    })
+}
+
+/// Classifies an unfinished upstream handshake: when a client certificate is
+/// configured for an exception-covered host (whether aborted by the
+/// verification gate before presenting it or aborted by a mutual-TLS server
+/// after the relay withheld it for a stored pin), runs [`decide`] so a pin
+/// mismatch reports `certificate_changed` and an admitted exception reports
+/// `secret_input_refused` (ADR 0042).
+async fn stop_for_unfinished(
+    host: &str,
+    chain: Option<&[Vec<u8>]>,
+    error: Option<&ssl::Error>,
+    terminating: &Terminating,
+    has_client_cert: bool,
+) -> Stop {
+    let examiner = &terminating.examiner;
+    if has_client_cert
+        && terminating.exceptions.covers(host)
+        && let Some(chain) = chain
+    {
+        match decide(host, chain, terminating, examiner).await {
+            Err(stop) => return stop,
+            Ok(Some(_)) => return refused_client_cert(host, terminating),
+            Ok(None) => {}
+        }
+    }
+    let failure = chain
+        .and_then(|chain| examiner.examine(host, chain).ok())
+        .and_then(|presented| presented.failure);
+    Stop::Invalid(CertificateInvalid {
+        host: host.to_owned(),
+        failure: failure_of(failure, error),
+    })
+}
+
 /// Opens the upstream handshake to `host` over `site`, with the values of
 /// `mirror`, the browser's, or BoringSSL's own without one. Every chain
 /// passes BoringSSL: the per-host decision reads it once the handshake is
@@ -384,6 +539,22 @@ pub(crate) async fn upstream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    upstream_with_client(site, host, mirror, None).await
+}
+
+/// Opens the upstream handshake to `host` over `site`; when `client` is given,
+/// BoringSSL presents the client certificate only after `examiner` verifies
+/// the site's certificate chain in the custom verify callback, aborting the
+/// handshake before sending any client certificate if verification fails.
+async fn upstream_with_client<S>(
+    site: S,
+    host: &str,
+    mirror: Option<Mirror<'_>>,
+    client: Option<(&ClientIdentity, Arc<Examiner>)>,
+) -> Result<Upstream<S>, Unfinished>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let seen: Arc<Mutex<Option<Vec<Vec<u8>>>>> = Arc::default();
     let hello = mirror.map(|mirror| mirror.hello);
     let sessions = mirror.and_then(|mirror| mirror.sessions);
@@ -391,6 +562,7 @@ where
         hello,
         Arc::clone(&seen),
         sessions.map(|sessions| (sessions, host)),
+        client.map(|(identity, examiner)| (identity, examiner, host)),
     )
     .and_then(|connector| {
         let mut configuration = connector.configure()?;
@@ -477,17 +649,30 @@ fn resume(ssl: &mut ssl::SslRef, session: &SslSession) -> Result<(), btls::error
     }
 }
 
-/// The connector of one upstream handshake: the values of `hello`, a
-/// verify callback that keeps the chain in `seen` and lets it through, and,
-/// with `keeping`, the sessions the site gives kept as the host's.
-fn connector(
-    hello: Option<&ClientHello>,
+/// Attaches `identity`'s leaf, chain and private key to `builder` and checks
+/// they match.
+fn attach_client_identity(
+    builder: &mut SslContextBuilder,
+    identity: &ClientIdentity,
+) -> Result<(), btls::error::ErrorStack> {
+    builder.set_certificate(&identity.leaf)?;
+    for extra in &identity.chain {
+        builder.add_extra_chain_cert(extra.clone())?;
+    }
+    builder.set_private_key(&identity.key)?;
+    builder.check_private_key()
+}
+
+/// Installs the custom verify callback that records the peer chain in `seen`
+/// and, when `verify_gate` is present, rejects any unverified chain before
+/// BoringSSL presents a client certificate.
+fn install_verify_callback(
+    builder: &mut SslContextBuilder,
     seen: Arc<Mutex<Option<Vec<Vec<u8>>>>>,
-    keeping: Option<(&Arc<Sessions>, &str)>,
-) -> Result<SslConnector, btls::error::ErrorStack> {
-    let mut builder = SslConnector::bare_builder(SslMethod::tls())?;
+    verify_gate: Option<(Arc<Examiner>, String)>,
+) {
     builder.set_custom_verify_callback(SslVerifyMode::PEER, move |ssl| {
-        let chain = ssl
+        let chain: Vec<Vec<u8>> = ssl
             .peer_cert_chain()
             .map(|chain| {
                 chain
@@ -496,9 +681,39 @@ fn connector(
                     .collect()
             })
             .unwrap_or_default();
+        let verified = verify_gate.as_ref().is_none_or(|(examiner, host)| {
+            examiner
+                .examine(host, &chain)
+                .is_ok_and(|presented| presented.failure.is_none())
+        });
         *seen.lock() = Some(chain);
-        Ok(())
+        if verified {
+            Ok(())
+        } else {
+            Err(SslVerifyError::Invalid(SslAlert::BAD_CERTIFICATE))
+        }
     });
+}
+
+/// The connector of one upstream handshake: the values of `hello`, a
+/// verify callback that keeps the chain in `seen` (and, when presenting a
+/// client certificate, aborts before sending it if the site's chain does not
+/// verify), and, with `keeping`, the sessions the site gives kept as the
+/// host's.
+fn connector(
+    hello: Option<&ClientHello>,
+    seen: Arc<Mutex<Option<Vec<Vec<u8>>>>>,
+    keeping: Option<(&Arc<Sessions>, &str)>,
+    client: Option<(&ClientIdentity, Arc<Examiner>, &str)>,
+) -> Result<SslConnector, btls::error::ErrorStack> {
+    let mut builder = SslConnector::bare_builder(SslMethod::tls())?;
+    let verify_gate = if let Some((identity, examiner, host)) = client {
+        attach_client_identity(&mut builder, identity)?;
+        Some((examiner, host.to_owned()))
+    } else {
+        None
+    };
+    install_verify_callback(&mut builder, seen, verify_gate);
     if let Some((sessions, host)) = keeping {
         let sessions = Arc::clone(sessions);
         let host = host.to_owned();

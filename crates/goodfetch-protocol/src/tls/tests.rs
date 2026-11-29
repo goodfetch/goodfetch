@@ -7,10 +7,11 @@ use rstest::rstest;
 use serde_json::{Value, json};
 
 use super::{
-    CertificateFailure, CertificateInvalidDetails, ClientCertificateConfiguration,
-    KnownCertificateFailure, TLS_CLIENT_CERTIFICATES,
+    CERTIFICATE_EXCEPTION_UNSUPPORTED, CertificateExceptionUnsupportedDetails, CertificateFailure,
+    CertificateInvalidDetails, ClientCertificateConfiguration, KnownCertificateFailure,
+    TLS_CLIENT_CERTIFICATES,
 };
-use crate::catalog::ValueKind;
+use crate::catalog::{ErrorGroup, ValueKind};
 use crate::entries::MODULES;
 use crate::secret_reference::SecretReference;
 use crate::settings::DEPLOYMENT_VARIABLES;
@@ -170,4 +171,25 @@ fn a_client_certificate_writes_the_table_it_is_read_from() {
     let read = ClientCertificateConfiguration::read(&entry).unwrap();
 
     assert_eq!(serde_json::to_value(read).unwrap(), entry);
+}
+
+#[test]
+fn certificate_exception_unsupported_is_refused_non_retryable_and_names_its_setting() {
+    assert_eq!(CERTIFICATE_EXCEPTION_UNSUPPORTED.group, ErrorGroup::Refused);
+    const {
+        assert!(!CERTIFICATE_EXCEPTION_UNSUPPORTED.retryable);
+    }
+    let details = CertificateExceptionUnsupportedDetails {
+        setting: "tls.accept_invalid_certs".to_owned(),
+        source: "cdp_url".to_owned(),
+        fix: "Remove `tls.accept_invalid_certs` or open the Session on a launched browser or a Browser host.".to_owned(),
+    };
+    assert_eq!(
+        serde_json::to_value(&details).unwrap(),
+        json!({
+            "setting": "tls.accept_invalid_certs",
+            "source": "cdp_url",
+            "fix": "Remove `tls.accept_invalid_certs` or open the Session on a launched browser or a Browser host.",
+        })
+    );
 }

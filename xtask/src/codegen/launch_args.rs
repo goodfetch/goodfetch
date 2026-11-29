@@ -34,11 +34,11 @@ pub(super) const LAUNCH_ARGS: &str = "chromium/launch-args.json";
 const PAGE_CRATE: &str = "crates/goodfetch-page";
 
 /// The example in `goodfetch-page` that emits the engine's launch arguments.
-const EXAMPLE_SOURCE: &str = "crates/goodfetch-page/examples/launch-arguments.rs";
+pub(super) const EXAMPLE_SOURCE: &str = "crates/goodfetch-page/examples/launch-arguments.rs";
 
 /// Additional `goodfetch-page` sources whose changes alter the generated
 /// launch arguments, hashed into the digest recipe when present.
-const ENGINE_SOURCES: [&str; 2] = [
+pub(super) const ENGINE_SOURCES: [&str; 2] = [
     "crates/goodfetch-page/src/cdp/launch/arguments.rs",
     "crates/goodfetch-page/src/fingerprint_method.rs",
 ];

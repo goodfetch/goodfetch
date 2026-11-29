@@ -152,6 +152,8 @@ class Approvals(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
     )
+    bridge_sinks: list[str] | None = None
+    """The digest-pinned Bridge Sink container images it may run."""
     browsers: list[str] | None = None
     """The digests of the browser downloads it may add."""
     direct: bool | None = None
@@ -783,6 +785,24 @@ class CertificateExceptionMark(BaseModel):
     """
 
 
+class CertificateExceptionUnsupportedDetails(BaseModel):
+    """What `certificate_exception_unsupported` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    setting: str
+    """
+    The setting that names the certificate exception
+    (`tls.accept_invalid_certs` or `tls.trusted_cas`).
+    """
+    source: str
+    """
+    The Session source kind that cannot honour the exception
+    (`cdp_url`, `running_browser` or `client_browser`).
+    """
+
+
 class CertsAcceptParams(BaseModel):
     """
     What `certs.accept` takes: the host, and the changed key the person
@@ -1054,6 +1074,30 @@ class DaemonParams(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
     )
+
+
+class DaemonSetupParams(BaseModel):
+    """What `daemon.setup` takes: the Exposed Daemon's one-time setup code."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    code: str
+    """
+    The one-time setup code from `daemon.setup_token` or the Daemon's
+    startup log.
+    """
+
+
+class DaemonSetupResult(BaseModel):
+    """What `daemon.setup` answers once one-time setup completes."""
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    completed_at: PointInTime
+    """When setup completed, in RFC 3339, UTC."""
 
 
 class DaemonStopping(BaseModel):
@@ -3997,6 +4041,21 @@ class Permission9(BaseModel):
     permission: Literal["unblocker"]
 
 
+class Permission10(BaseModel):
+    """
+    Running a Bridge Sink container image (Airbyte destination or Singer
+    target) named by digest on a rootless container runtime at `direct`
+    network level (ADRs 0026 and 0033).
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    image: str
+    """The digest-pinned image reference (`<image>@sha256:<hex>`)."""
+    permission: Literal["bridge_sink"]
+
+
 class Permission(
     RootModel[
         Permission1
@@ -4008,6 +4067,7 @@ class Permission(
         | Permission7
         | Permission8
         | Permission9
+        | Permission10
     ]
 ):
     root: (
@@ -4020,6 +4080,7 @@ class Permission(
         | Permission7
         | Permission8
         | Permission9
+        | Permission10
     )
     """
     One permission a Plugin's manifest asks for, which the Operator policy
@@ -4189,6 +4250,8 @@ class PluginConfinement(StrEnum):
     """
     script_sandbox = "script_sandbox"
     """Confined by the engine's Script sandbox (a Script Hook)."""
+    container = "container"
+    """Confined by a rootless container runtime (a Bridge Sink)."""
 
 
 class PluginDigestMismatchDetails(BaseModel):
@@ -4218,6 +4281,11 @@ class PluginForm(StrEnum):
     """An in-process Rust trait implementation in an embedded engine."""
     script_hook = "script_hook"
     """A Script Hook running in the engine's Script sandbox."""
+    bridge_sink = "bridge_sink"
+    """
+    A Bridge Sink running an Airbyte destination or Singer target image in
+    a rootless container (ADRs 0026 and 0033).
+    """
 
 
 class PluginIndexImported(BaseModel):
@@ -6250,6 +6318,11 @@ class SecretInputRefusedReason(StrEnum):
     `cdp_url`, an open raw CDP session, or a Lent page), which could read
     the typed value or header (ADR 0092).
     """
+    plain_http = "plain_http"
+    """
+    The receiving URL is plain `http:` rather than `https:` (ADR 0092),
+    so credentials would cross the network in clear.
+    """
 
 
 class SecretProviderNotSharedDetails(BaseModel):
@@ -6744,6 +6817,29 @@ class SettingsLayer(StrEnum):
     The run: a program's settings, a call's argument, a CLI flag or an
     Integration's form.
     """
+
+
+class SetupRefusal(StrEnum):
+    """Why a call failed with `setup_required`."""
+
+    pending = "pending"
+    """Setup has not completed yet; only `daemon.setup` is accepted."""
+    code_wrong = "code_wrong"
+    """The setup code sent to `daemon.setup` does not match."""
+    code_expired = "code_expired"
+    """The setup code expired after 24 hours."""
+    already_completed = "already_completed"
+    """Setup was already completed; a setup code is one-time only."""
+
+
+class SetupRequiredDetails(BaseModel):
+    """What `setup_required` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    reason: SetupRefusal
+    """Why the request was refused."""
 
 
 class SignatureBundle(BaseModel):
@@ -13724,6 +13820,11 @@ class RunProgress(BaseModel):
     """
     The worst storage level among the filesystems the Run writes to,
     once one is above `normal` (ADR 0122).
+    """
+    warning: RunWarning | None = None
+    """
+    Current non-fatal warning on the Run, such as `lead_unreachable` when a
+    Daemon group's Lead Daemon cannot be reached (ADR 0055).
     """
     writer: RunWriter
     """Whether an engine works it."""

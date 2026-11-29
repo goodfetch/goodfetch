@@ -53,21 +53,14 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
             let issue: Issue = github
                 .authenticated(environment.token())?
                 .get(&format!("/repos/{}/issues/{issue}", github.repository))?;
-            if issue.pull_request.is_some() {
-                bail!("#{} is a pull request, not an issue", issue.number);
-            }
-            Ok(check::report(&issue.findings()))
+            Ok(check::report(&issue.check_findings()?))
         }
         Command::Sweep { github } => {
             let issues: Vec<Issue> = github.authenticated(environment.token())?.get_all(
                 &format!("/repos/{}/issues?state=open", github.repository),
                 List::Array,
             )?;
-            let findings: Vec<Finding> = issues
-                .iter()
-                .filter(|issue| issue.pull_request.is_none())
-                .flat_map(Issue::findings)
-                .collect();
+            let findings: Vec<Finding> = issues.iter().flat_map(Issue::sweep_findings).collect();
             Ok(check::report(&findings))
         }
     }
@@ -83,6 +76,20 @@ struct Issue {
 }
 
 impl Issue {
+    fn check_findings(&self) -> Result<Vec<Finding>> {
+        if self.pull_request.is_some() {
+            bail!("#{} is a pull request, not an issue", self.number);
+        }
+        Ok(self.findings())
+    }
+
+    fn sweep_findings(&self) -> Vec<Finding> {
+        if self.pull_request.is_some() {
+            return Vec::new();
+        }
+        self.findings()
+    }
+
     fn findings(&self) -> Vec<Finding> {
         asks(self.body.as_deref().unwrap_or_default())
             .into_iter()

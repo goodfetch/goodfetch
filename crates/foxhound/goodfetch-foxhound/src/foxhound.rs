@@ -14,8 +14,8 @@ use std::time::Duration;
 use goodfetch_collie::EngineInfo;
 use goodfetch_collie::linked::{Composed, ProductConnection};
 use goodfetch_collie_client::{
-    ClientConnection, Connection, Error, HandlerlessStart, Identities, Query, RawCall, RunView,
-    Schedules, Start, UsageKind,
+    ClientConnection, Connection, Error, EventStream, HandlerCall, HandlerlessStart, Identities,
+    Query, RawCall, RunView, Schedules, Start, UsageKind,
 };
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::run::{CatalogTarget, RunId};
@@ -170,9 +170,22 @@ impl ConnectOptions {
         self
     }
 
-    /// Collie's options, which open the linked connection.
+    /// Collie's options, which open the linked connection, carrying the
+    /// program's registered Fetch backends (`fetch`) and Sinks (`sink`) in
+    /// `hello.handlers` (ADR 0104).
     pub(crate) fn into_collie(self) -> goodfetch_collie::ConnectOptions {
-        self.collie
+        let mut collie = self.collie;
+        for name in self.fetch_backends {
+            collie = collie.with_handler(
+                goodfetch_protocol::foxhound::fetch::FETCH_KIND.as_str(),
+                name,
+            );
+        }
+        for name in self.sinks {
+            collie =
+                collie.with_handler(goodfetch_protocol::foxhound::sink::SINK_KIND.as_str(), name);
+        }
+        collie
     }
 }
 
@@ -246,6 +259,7 @@ impl Foxhound {
     /// started.
     pub async fn connect(options: ConnectOptions) -> Result<Self, Error> {
         let linked = ProductConnection::connect(ENGINE, options.into_collie()).await?;
+        register_handler_kinds(linked.connection());
         Ok(Self {
             linked,
             crawl_requests: Arc::default(),
@@ -299,6 +313,65 @@ impl Foxhound {
     /// Daemon's token.
     pub fn engine(&self) -> &EngineInfo {
         self.linked.engine()
+    }
+
+    /// Opens the one [`EventStream`] of `fetch.request` calls for the program's
+    /// Fetch backend `name` declared via [`ConnectOptions::fetch_backend`]
+    /// (ADRs 0081 and 0104). Dropping a call or the stream unanswered answers
+    /// `fetch_backend_unavailable`.
+    ///
+    /// ```no_run
+    /// use goodfetch_foxhound::{ConnectOptions, Foxhound};
+    ///
+    /// # async fn example() -> Result<(), goodfetch_foxhound::Error> {
+    /// let foxhound = Foxhound::connect(
+    ///     ConnectOptions::default().fetch_backend("own-http"),
+    /// )
+    /// .await?;
+    /// let mut requests = foxhound.fetch_requests("own-http")?;
+    /// let _ = requests.next().await;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// `setting_invalid` when `name` was not declared or another stream is
+    /// already open for `name`, and `closed` once the Connection has ended.
+    pub fn fetch_requests(&self, name: &str) -> Result<EventStream<HandlerCall>, Error> {
+        self.linked.connection().named_handler_requests(
+            goodfetch_protocol::foxhound::fetch::FETCH_KIND.as_str(),
+            name,
+        )
+    }
+
+    /// Opens the one [`EventStream`] of `sink.probe`, `sink.deliver` and
+    /// `sink.finish` calls for the program's Sink `name` declared via
+    /// [`ConnectOptions::sink`] (ADRs 0081 and 0104). Dropping a call or the
+    /// stream unanswered answers `sink_unavailable`.
+    ///
+    /// ```no_run
+    /// use goodfetch_foxhound::{ConnectOptions, Foxhound};
+    ///
+    /// # async fn example() -> Result<(), goodfetch_foxhound::Error> {
+    /// let foxhound = Foxhound::connect(
+    ///     ConnectOptions::default().sink("own-sink"),
+    /// )
+    /// .await?;
+    /// let mut requests = foxhound.sink_requests("own-sink")?;
+    /// let _ = requests.next().await;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// `setting_invalid` when `name` was not declared or another stream is
+    /// already open for `name`, and `closed` once the Connection has ended.
+    pub fn sink_requests(&self, name: &str) -> Result<EventStream<HandlerCall>, Error> {
+        self.linked
+            .connection()
+            .named_handler_requests(goodfetch_protocol::foxhound::sink::SINK_KIND.as_str(), name)
     }
 
     /// The raw call of `operation` (ADR 0099, G8), the way down to an
@@ -504,6 +577,63 @@ impl Foxhound {
     pub(crate) fn crawl_requests(&self) -> &Arc<CrawlRequests> {
         &self.crawl_requests
     }
+}
+
+/// Registers Foxhound's `fetch` and `sink` Plugin kinds on `connection` so
+/// incoming calls route to [`ClientConnection::named_handler_requests`] and
+/// dropped calls answer `<kind>_unavailable` without coupling
+/// `goodfetch-collie-client` to Foxhound (ADRs 0087 and 0104).
+pub(crate) fn register_handler_kinds(connection: &ClientConnection) {
+    use goodfetch_protocol::foxhound::fetch::{
+        FETCH_BACKEND_UNAVAILABLE, FETCH_KIND, FETCH_REQUEST, FetchBackendUnavailableDetails,
+    };
+    use goodfetch_protocol::foxhound::sink::{
+        SINK_KIND, SINK_PLUGIN_DELIVER, SINK_PLUGIN_FINISH, SINK_PLUGIN_PROBE, SINK_UNAVAILABLE,
+        SinkUnavailableDetails,
+    };
+    use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject};
+    use serde_json::{Map, Value};
+
+    fn fetch_unavailable(handler: &str) -> ErrorObject {
+        let details: Map<String, Value> = serde_json::to_value(FetchBackendUnavailableDetails {
+            backend: handler.to_owned(),
+        })
+        .and_then(serde_json::from_value)
+        .expect("invariant: fetch_backend_unavailable details serialize as an object");
+        ErrorObject {
+            code: FETCH_BACKEND_UNAVAILABLE.group.json_rpc_class(),
+            message: format!("SDK Fetch backend handler `{handler}` left its call unanswered"),
+            data: ErrorData {
+                code: FETCH_BACKEND_UNAVAILABLE.name.to_owned(),
+                retryable: FETCH_BACKEND_UNAVAILABLE.retryable,
+                details,
+            },
+        }
+    }
+
+    fn sink_unavailable(handler: &str) -> ErrorObject {
+        let details: Map<String, Value> = serde_json::to_value(SinkUnavailableDetails {
+            sink: handler.to_owned(),
+        })
+        .and_then(serde_json::from_value)
+        .expect("invariant: sink_unavailable details serialize as an object");
+        ErrorObject {
+            code: SINK_UNAVAILABLE.group.json_rpc_class(),
+            message: format!("SDK Sink handler `{handler}` left its call unanswered"),
+            data: ErrorData {
+                code: SINK_UNAVAILABLE.name.to_owned(),
+                retryable: SINK_UNAVAILABLE.retryable,
+                details,
+            },
+        }
+    }
+
+    connection.register_handler_kind(FETCH_KIND.as_str(), &[FETCH_REQUEST], fetch_unavailable);
+    connection.register_handler_kind(
+        SINK_KIND.as_str(),
+        &[SINK_PLUGIN_PROBE, SINK_PLUGIN_DELIVER, SINK_PLUGIN_FINISH],
+        sink_unavailable,
+    );
 }
 
 /// The client crate's connection, the way down to its typed `call` of a

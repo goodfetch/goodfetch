@@ -1968,6 +1968,13 @@ export type Permission =
     }
   | {
       permission: "unblocker";
+    }
+  | {
+      /**
+       * The digest-pinned image reference (`<image>@sha256:<hex>`).
+       */
+      image: string;
+      permission: "bridge_sink";
     };
 /**
  * What became of a Run's new Plan versions (ADR 0091).
@@ -2027,14 +2034,14 @@ export type PluginApprovalsRemoval =
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginConfinement".
  */
-export type PluginConfinement = "full" | "reduced" | "unconfined" | "script_sandbox";
+export type PluginConfinement = "full" | "reduced" | "unconfined" | "script_sandbox" | "container";
 /**
  * The form an implementation of a Plugin kind ran in (ADRs 0033 and 0104).
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "PluginForm".
  */
-export type PluginForm = "process" | "sdk_handler" | "rust_trait" | "script_hook";
+export type PluginForm = "process" | "sdk_handler" | "rust_trait" | "script_hook" | "bridge_sink";
 /**
  * Which resource limit a process Plugin exceeded (ADR 0033).
  *
@@ -2435,7 +2442,7 @@ export type SecretFailure =
  * This interface was referenced by `CollieTypes`'s JSON-Schema
  * via the `definition` "SecretInputRefusedReason".
  */
-export type SecretInputRefusedReason = "invalid_certificate_exception" | "other_code_may_read";
+export type SecretInputRefusedReason = "invalid_certificate_exception" | "other_code_may_read" | "plain_http";
 /**
  * What a crawl starts from (ADR 0093): a request, a sitemap seed, or a
  * syndication seed, which seeds the entries of an RSS or Atom feed.
@@ -2459,6 +2466,13 @@ export type SessionEventName = "page";
  * via the `definition` "SessionExportFailure".
  */
 export type SessionExportFailure = "wrong_key" | "not_an_identity" | "not_a_bundle" | "excessive_work" | "too_large";
+/**
+ * Why a call failed with `setup_required`.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SetupRefusal".
+ */
+export type SetupRefusal = "pending" | "code_wrong" | "code_expired" | "already_completed";
 /**
  * Which of a site's preferences refused a navigation (ADR 0086, as ADR
  * 0093 amends it).
@@ -2719,6 +2733,10 @@ export interface ApprovalAnswered {
  * via the `definition` "Approvals".
  */
 export interface Approvals {
+  /**
+   * The digest-pinned Bridge Sink container images it may run.
+   */
+  bridgeSinks?: string[];
   /**
    * The digests of the browser downloads it may add.
    */
@@ -3755,6 +3773,24 @@ export interface CertificateExceptionMark {
   spkiSha256: string;
 }
 /**
+ * What `certificate_exception_unsupported` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "CertificateExceptionUnsupportedDetails".
+ */
+export interface CertificateExceptionUnsupportedDetails {
+  /**
+   * The setting that names the certificate exception
+   * (`tls.accept_invalid_certs` or `tls.trusted_cas`).
+   */
+  setting: string;
+  /**
+   * The Session source kind that cannot honour the exception
+   * (`cdp_url`, `running_browser` or `client_browser`).
+   */
+  source: string;
+}
+/**
  * What `certificate_invalid` details.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -4636,6 +4672,31 @@ export interface DaemonHealth {
  * via the `definition` "DaemonParams".
  */
 export interface DaemonParams {}
+/**
+ * What `daemon.setup` takes: the Exposed Daemon's one-time setup code.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "DaemonSetupParams".
+ */
+export interface DaemonSetupParams {
+  /**
+   * The one-time setup code from `daemon.setup_token` or the Daemon's
+   * startup log.
+   */
+  code: string;
+}
+/**
+ * What `daemon.setup` answers once one-time setup completes.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "DaemonSetupResult".
+ */
+export interface DaemonSetupResult {
+  /**
+   * When setup completed, in RFC 3339, UTC.
+   */
+  completedAt: Date;
+}
 /**
  * What `daemon.status` answers: the running Daemon's state.
  *
@@ -12537,6 +12598,11 @@ export interface RunProgress {
    */
   storage?: RunStorage | null;
   /**
+   * Current non-fatal warning on the Run, such as `lead_unreachable` when a
+   * Daemon group's Lead Daemon cannot be reached (ADR 0055).
+   */
+  warning?: RunWarning | null;
+  /**
    * Whether an engine works it.
    */
   writer: RunWriter;
@@ -12562,6 +12628,31 @@ export interface RunStorage {
    * The level.
    */
   level: StorageLevel;
+}
+/**
+ * What a Run warns of (ADR 0102): a code of the warning table, or of a
+ * newer engine's, kept as it is, with its message and what it concerns.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "RunWarning".
+ */
+export interface RunWarning {
+  /**
+   * Its code.
+   */
+  code: string;
+  /**
+   * The folder it concerns.
+   */
+  folder?: string | null;
+  /**
+   * What it says, for people.
+   */
+  message: string;
+  /**
+   * The Sessions it concerns.
+   */
+  sessions?: string[];
 }
 /**
  * What `run.progress` takes.
@@ -12780,31 +12871,6 @@ export interface RunUsage {
    * it caps (ADR 0041): *uncapped*.
    */
   uncapped?: boolean;
-}
-/**
- * What a Run warns of (ADR 0102): a code of the warning table, or of a
- * newer engine's, kept as it is, with its message and what it concerns.
- *
- * This interface was referenced by `CollieTypes`'s JSON-Schema
- * via the `definition` "RunWarning".
- */
-export interface RunWarning {
-  /**
-   * Its code.
-   */
-  code: string;
-  /**
-   * The folder it concerns.
-   */
-  folder?: string | null;
-  /**
-   * What it says, for people.
-   */
-  message: string;
-  /**
-   * The Sessions it concerns.
-   */
-  sessions?: string[];
 }
 /**
  * A setting that weakened a safeguard for a Run (ADR 0028): its key, its
@@ -14282,6 +14348,18 @@ export interface SettingsFile {
    * Its path.
    */
   path: string;
+}
+/**
+ * What `setup_required` details.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "SetupRequiredDetails".
+ */
+export interface SetupRequiredDetails {
+  /**
+   * Why the request was refused.
+   */
+  reason: SetupRefusal;
 }
 /**
  * What `signing_key.create` takes: where the key is kept.

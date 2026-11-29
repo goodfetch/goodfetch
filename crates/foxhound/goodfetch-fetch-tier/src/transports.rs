@@ -42,8 +42,8 @@
 //!
 //! **The resolved-address check (ADR 0017):** a URL the egress policy
 //! refuses opens no connection, nor does the address a URL names in place
-//! of a host, in any spelling, which no resolver answers (the driver's
-//! `judged`). Going direct, every address the resolver answers is judged in
+//! of a host, in any spelling, which no resolver answers ([`judged`]).
+//! Going direct, every address the resolver answers is judged in
 //! the connector, on each connection's own lookup, before the connection
 //! tries any of them, so neither a name answering a public and a private
 //! address nor one whose answer turns private between connections reaches

@@ -108,7 +108,7 @@ pub(super) async fn replay(tiers: &Served, page_id: &PageId, document: &Url) {
         return;
     };
     let limits = Limits::of_run(run.identity.settings());
-    while armed(tiers, page_id) {
+    while tiers.has_armed_waiters(page_id) {
         let Some(call) = replay.next_call() else {
             break;
         };
@@ -132,7 +132,7 @@ pub(super) async fn replay(tiers: &Served, page_id: &PageId, document: &Url) {
             Err(error) if error.code() == EGRESS_REFUSED.name => {
                 // An egress refusal ends the replay without answering any
                 // wait or escalating past the policy.
-                tell(tiers, page_id, None, &Replayed::Refused(error));
+                tiers.tell_waiters(page_id, None, &Replayed::Refused(error));
                 break;
             }
             Err(_) => break,
@@ -142,12 +142,7 @@ pub(super) async fn replay(tiers: &Served, page_id: &PageId, document: &Url) {
             match parse_json(call.as_str(), &fetched.body, &limits) {
                 Ok(json) => Some(json),
                 Err(JsonFailure::Limit(limit)) => {
-                    tell(
-                        tiers,
-                        page_id,
-                        Some(call.as_str()),
-                        &Replayed::PastALimit(limit),
-                    );
+                    tiers.tell_waiters(page_id, Some(call.as_str()), &Replayed::PastALimit(limit));
                     break;
                 }
                 Err(JsonFailure::Malformed(_)) => None,
@@ -181,25 +176,9 @@ pub(super) async fn replay(tiers: &Served, page_id: &PageId, document: &Url) {
             response,
         };
         let url = exchange.request.url.clone();
-        tell(
-            tiers,
-            page_id,
-            Some(&url),
-            &Replayed::Answered(Box::new(exchange)),
-        );
+        tiers.tell_waiters(page_id, Some(&url), &Replayed::Answered(Box::new(exchange)));
         replay.answered(&json);
     }
     // The waits left: told none came, so they escalate.
-    tell(tiers, page_id, None, &Replayed::NoneCame);
-}
-
-/// Whether a wait is armed on the served page `page_id`.
-fn armed(tiers: &Served, page_id: &PageId) -> bool {
-    tiers.has_armed_waiters(page_id)
-}
-
-/// Tells every wait armed on the served page `page_id` matching `url` (or all
-/// armed waits when `url` is `None`) what came of the replay.
-fn tell(tiers: &Served, page_id: &PageId, url: Option<&str>, replayed: &Replayed) {
-    tiers.tell_waiters(page_id, url, replayed);
+    tiers.tell_waiters(page_id, None, &Replayed::NoneCame);
 }

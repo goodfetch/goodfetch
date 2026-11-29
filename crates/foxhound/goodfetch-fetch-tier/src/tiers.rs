@@ -269,7 +269,13 @@ impl Served {
         }
     }
 
-    /// Classifies `response` and `document` for blocks when enabled on `run`.
+    /// The Block cause of `document`, which `response` answered for
+    /// `run`, as the Product's Block classification tells it (ADR 0035),
+    /// with the `blocked` its crawl request ends with when nothing moves
+    /// it, read on the CPU pool, and counted on `F1.block_classifications`.
+    /// `None` for a document no rule classifies, under
+    /// `fetch.block_classification` off, which reads none (ADR 0138), or
+    /// before the engine's pages were handed over.
     async fn classified(
         &self,
         run: &RunIdentity,
@@ -2395,7 +2401,8 @@ impl FetchTiers {
                 .clone()
                 .map(|block| (block.clone(), blocked(block, &response, received)))
         } else {
-            self.classified(&run.identity, response, Arc::clone(&page.document))
+            self.served
+                .classified(&run.identity, response, Arc::clone(&page.document))
                 .await
         };
         if found.is_some() {
@@ -2413,22 +2420,6 @@ impl FetchTiers {
             return;
         };
         page.pending_cache.commit().await;
-    }
-
-    /// The Block cause of `document`, which `response` answered for
-    /// `run`, as the Product's Block classification tells it (ADR 0035),
-    /// with the `blocked` its crawl request ends with when nothing moves
-    /// it, read on the CPU pool, and counted on `F1.block_classifications`.
-    /// `None` for a document no rule classifies, under
-    /// `fetch.block_classification` off, which reads none (ADR 0138), or
-    /// before the engine's pages were handed over.
-    async fn classified(
-        &self,
-        run: &RunIdentity,
-        response: PageResponse,
-        document: Arc<ServedDocument>,
-    ) -> Option<(Block, CallError)> {
-        self.served.classified(run, response, document).await
     }
 
     /// The formats `request` names of the page `page_id`, served or a
@@ -2566,7 +2557,7 @@ impl FetchTiers {
     ) -> Result<DiscoveredByClicking, CallError> {
         let is_document_tier = lock(&self.served.pages).open.contains_key(&locator.page_id);
         if is_document_tier {
-            return Err(self.unserved(
+            return Err(self.served.unserved(
                 &locator.page_id,
                 goodfetch_protocol::foxhound::frontier::CRAWL_REQUEST_ENQUEUE_LINKS_BY_CLICKING_ELEMENTS.name,
                 false,
@@ -2828,14 +2819,6 @@ impl FetchTiers {
             .get(run)
             .and_then(|attempts| attempts.last())
             .map(|(_, hand_over)| Arc::clone(hand_over))
-    }
-
-    /// The error of `call` on the served page `page_id`, which its tier
-    /// cannot serve exactly: under `auto` the page is escalated, by its
-    /// first such call; under a forced tier `browser_required`. `waits`
-    /// when the call waits for content the document lacks.
-    fn unserved(&self, page_id: &PageId, call: &'static str, waits: bool) -> CallError {
-        self.served.unserved(page_id, call, waits)
     }
 }
 

@@ -49,11 +49,15 @@ pub enum ArtifactKind {
     /// the shared per-user cache and pinned by the installed Plugins that
     /// declare it.
     PluginRuntime,
+    /// The Proving ground binary and seed downloaded on first use by `plugin
+    /// test` or prepared beforehand with `browser install proving-ground`
+    /// (ADRs 0025, 0033, 0043 and 0098).
+    ProvingGround,
 }
 
 impl ArtifactKind {
     /// Every value, in declaration order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Browser,
         Self::Driver,
         Self::ExecutableCopy,
@@ -62,6 +66,7 @@ impl ArtifactKind {
         Self::MouseMovements,
         Self::Plugin,
         Self::PluginRuntime,
+        Self::ProvingGround,
     ];
 
     /// Its name on disk and on the wire.
@@ -375,6 +380,11 @@ pub const READ_ONLY: Setting = Setting {
 /// `<storage>/<build>/<platform>/<archive>-<platform>.zip` below it.
 pub const CHROME_FOR_TESTING_STORAGE: &str =
     "https://storage.googleapis.com/chrome-for-testing-public";
+
+/// Where Goodfetch publishes the pinned Proving ground binary and seed that
+/// `plugin test` fetches on first use or `browser install proving-ground`
+/// prepares beforehand (ADRs 0025, 0033 and 0043).
+pub const PROVING_GROUND_STORAGE: &str = "https://releases.goodfetch.dev/proving-ground";
 
 /// What `browser.mirror` holds.
 const MIRROR_FORM: &str = "an `https://` URL with a host and no query, fragment or credentials";

@@ -794,5 +794,103 @@ pub fn lay_out_browser_entry(root: &Path, build: &str, used_at: &str) -> PathBuf
     folder
 }
 
+/// Lays out prepared Browser cache entries for the commit's Proving ground
+/// executable (`proving_ground/proving-ground/<version>-<platform>`) and
+/// pinned seed (`proving_ground/proving-ground-seed/<version>`) under `root`,
+/// with genuine SHA-256 tree digests so `plugin test` uses them via
+/// `GOODFETCH_BROWSERS_PATH` with zero downloads (ADR 0043, issue 212).
+///
+/// # Panics
+///
+/// When the test tool manifest lacks `proving_ground` or files cannot be written.
+pub fn lay_out_proving_ground_entry(root: &Path, pg_binary: &Path, version: &str, seed: u64) {
+    use sha2::{Digest as _, Sha256};
+
+    let platform = if cfg!(target_os = "macos") {
+        if cfg!(target_arch = "aarch64") {
+            "macos-arm64"
+        } else {
+            "macos-x64"
+        }
+    } else if cfg!(target_os = "windows") {
+        "windows-x64"
+    } else if cfg!(target_arch = "aarch64") {
+        "linux-arm64"
+    } else {
+        "linux-x64"
+    };
+    let bin_name = if cfg!(windows) {
+        "goodfetch-proving-ground.exe"
+    } else {
+        "goodfetch-proving-ground"
+    };
+
+    let single_file_tree_digest = |name: &str, file_path: &Path| -> String {
+        let mut f = fs::File::open(file_path).expect("open file for digest");
+        let mut file_hasher = Sha256::new();
+        let mut buf = vec![0_u8; 64 * 1024];
+        loop {
+            let n = io::Read::read(&mut f, &mut buf).expect("read file for digest");
+            if n == 0 {
+                break;
+            }
+            file_hasher.update(&buf[..n]);
+        }
+        let file_digest: [u8; 32] = file_hasher.finalize().into();
+        let mut tree = Sha256::new();
+        tree.update(name.as_bytes());
+        tree.update([0, b'f', 0]);
+        tree.update(file_digest);
+        tree.update(b"\n");
+        let digest: [u8; 32] = tree.finalize().into();
+        let mut out = String::from("sha256:");
+        for byte in digest {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{byte:02x}"));
+        }
+        out
+    };
+
+    let write_meta = |entry_dir: &Path, name: &str, build: &str, digest: &str| {
+        let entry = serde_json::json!({
+            "format_version": "0.1",
+            "artifact": { "kind": "proving_ground", "name": name, "build": build },
+            "digest": digest,
+            "installed_at": "2026-11-28T00:00:00Z",
+            "used_at": "2026-11-28T00:00:00Z",
+        });
+        fs::write(
+            entry_dir.join("entry.json"),
+            serde_json::to_vec_pretty(&entry).expect("entry serializes"),
+        )
+        .expect("write entry.json");
+        fs::write(entry_dir.join("lock"), b"").expect("write lock");
+    };
+
+    let bin_build = format!("{version}-{platform}");
+    let bin_dir = root
+        .join("proving_ground")
+        .join("proving-ground")
+        .join(&bin_build);
+    let bin_files = bin_dir.join("files");
+    fs::create_dir_all(&bin_files).expect("create proving-ground files dir");
+    let dest = bin_files.join(bin_name);
+    if !dest.exists() && fs::hard_link(pg_binary, &dest).is_err() {
+        fs::copy(pg_binary, &dest).expect("copy proving-ground binary");
+    }
+    let bin_digest = single_file_tree_digest(bin_name, &dest);
+    write_meta(&bin_dir, "proving-ground", &bin_build, &bin_digest);
+
+    let seed_dir = root
+        .join("proving_ground")
+        .join("proving-ground-seed")
+        .join(version);
+    let seed_files = seed_dir.join("files");
+    fs::create_dir_all(&seed_files).expect("create proving-ground seed dir");
+    let seed_file = seed_files.join("seed.txt");
+    fs::write(&seed_file, format!("{seed}\n")).expect("write seed.txt");
+    let seed_digest = single_file_tree_digest("seed.txt", &seed_file);
+    write_meta(&seed_dir, "proving-ground-seed", version, &seed_digest);
+}
+
 #[cfg(test)]
 mod tests;

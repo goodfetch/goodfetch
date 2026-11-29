@@ -8,6 +8,7 @@
 //! timestamp, verified under a signature bundle tied to the repository's
 //! workflow identity.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use schemars::JsonSchema;
@@ -21,6 +22,7 @@ use crate::catalog::{
 };
 use crate::plugin::PluginKindName;
 use crate::plugin::approvals::{Origin, is_false};
+use crate::result_document::Outcome;
 
 const ARRIVED_IN: ProtocolVersion = ProtocolVersion { major: 0, minor: 1 };
 
@@ -123,7 +125,8 @@ impl fmt::Display for SignerIdentity {
     }
 }
 
-/// One conformance suite outcome recorded for a Plugin in the index.
+/// One conformance suite outcome recorded for a Plugin in the index or by a
+/// local `plugin test` run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ConformanceResult {
@@ -136,6 +139,11 @@ pub struct ConformanceResult {
     /// The engine version the suite ran against.
     #[schemars(extend("arrived_in" = "0.1"))]
     pub engine_version: String,
+    /// Outcome of each capability the suite declares (`proved`, `unproved` or
+    /// `failed`), in capability name order (ADR 0033).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub capabilities: BTreeMap<String, Outcome>,
 }
 
 /// One Plugin listed in the Plugin index (ADR 0033).

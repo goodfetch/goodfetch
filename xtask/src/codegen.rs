@@ -56,6 +56,7 @@ mod layer;
 mod members;
 mod names;
 mod open_values;
+mod plugin_suites;
 mod projection;
 mod python;
 mod refused;
@@ -365,6 +366,7 @@ impl Plan {
             special_purpose::OUTPUT_FOLDER,
             executables::COLLIE_FOLDER,
             deploy::FOXHOUND_FOLDER,
+            plugin_suites::FOXHOUND_FOLDER,
             skills::FOXHOUND_FOLDER,
             cdp::FOLDER,
             rust::FOLDER,
@@ -433,6 +435,7 @@ fn plan(cargo: &OsStr, root: &Path, executables: executables::Files) -> Result<P
     files.extend(counted_work::generate(root)?);
     files.extend(executables.into_files());
     files.extend(deploy::files(root)?);
+    files.extend(plugin_suites::files(root)?);
     files.extend(skills::files(root, &catalog, command_lines.as_ref())?);
     let sources = features::Sources {
         root,

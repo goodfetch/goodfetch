@@ -185,6 +185,12 @@ class ArtifactKind(StrEnum):
     the shared per-user cache and pinned by the installed Plugins that
     declare it.
     """
+    proving_ground = "proving_ground"
+    """
+    The Proving ground binary and seed downloaded on first use by `plugin
+    test` or prepared beforehand with `browser install proving-ground`
+    (ADRs 0025, 0033, 0043 and 0098).
+    """
 
 
 class Asked(RootModel[Literal[True]]):
@@ -734,20 +740,6 @@ class Completeness(StrEnum):
     """The Run ended early."""
     unverified = "unverified"
     """It finished, but the engine cannot vouch that nothing was missed."""
-
-
-class ConformanceResult(BaseModel):
-    """One conformance suite outcome recorded for a Plugin in the index."""
-
-    model_config = ConfigDict(
-        extra="forbid",
-    )
-    engine_version: str
-    """The engine version the suite ran against."""
-    passed: bool
-    """Whether the Plugin passed the suite."""
-    suite: str
-    """The conformance suite name, such as `extract`."""
 
 
 class ConsoleLocation(BaseModel):
@@ -2709,6 +2701,17 @@ class Origin(StrEnum):
     A Private component, which is never first-party: loads only when the
     Operator policy allows it.
     """
+
+
+class Outcome(StrEnum):
+    """A capability's outcome (ADR 0033)."""
+
+    proved = "proved"
+    """Every declared case ran and passed."""
+    unproved = "unproved"
+    """No case failed, but not every one ran, or none is declared."""
+    failed = "failed"
+    """A case failed."""
 
 
 class OverloadedBound(StrEnum):
@@ -7666,6 +7669,28 @@ class ConfinementUnavailableDetails(BaseModel):
     What keeps the host from confining it: the same environment that
     explains the browser's sandbox.
     """
+
+
+class ConformanceResult(BaseModel):
+    """
+    One conformance suite outcome recorded for a Plugin in the index or by a
+    local `plugin test` run.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    capabilities: dict[str, Outcome] | None = None
+    """
+    Outcome of each capability the suite declares (`proved`, `unproved` or
+    `failed`), in capability name order (ADR 0033).
+    """
+    engine_version: str
+    """The engine version the suite ran against."""
+    passed: bool
+    """Whether the Plugin passed the suite."""
+    suite: str
+    """The conformance suite name, such as `extract`."""
 
 
 class ConnectionOverloadedDetails(BaseModel):

@@ -14,6 +14,9 @@
 //!
 //! Its root is `GOODFETCH_BROWSERS_PATH` when that is set, otherwise
 //! `browsers` in Goodfetch home (ADR 0059).
+//!
+//! Size: one concern, the `BrowserCache` interface and its prepare/install/
+//! clean-up lifecycle over the cache store.
 
 mod artifact;
 mod clean_up;
@@ -50,8 +53,8 @@ pub(crate) use artifact::{FILE, file_digest, tree_digest};
 pub use clean_up::{CleanUp, CleanUpReport, InstalledExecutable, MaxUnusedAge, kept_artifacts};
 pub use copy::{ExecutableCopy, entry_present, hold as hold_copy, place_executable_copy};
 pub use platform::{
-    Arch, BrowserChoice, BrowserSource, CHROME_FOR_TESTING, CHROME_HEADLESS_SHELL, Os, Platform,
-    PlatformNotice, browser_source,
+    Arch, BrowserChoice, BrowserSource, CHROME_FOR_TESTING, CHROME_HEADLESS_SHELL, Os,
+    PROVING_GROUND, PROVING_GROUND_SEED, Platform, PlatformNotice, browser_source,
 };
 pub use runtime::PinnedRuntime;
 
@@ -185,6 +188,8 @@ fn install_command(product: Product, artifact: &ArtifactId) -> String {
     let executable = product.executable_name();
     if artifact.name == CHROME_HEADLESS_SHELL {
         format!("{executable} browser install {CHROME_HEADLESS_SHELL}")
+    } else if artifact.kind == ArtifactKind::ProvingGround {
+        format!("{executable} browser install {PROVING_GROUND}")
     } else {
         format!("{executable} browser install")
     }
@@ -536,6 +541,66 @@ impl BrowserCache {
         );
         store::delete(&self.root, &folder, None).map_err(CacheError::cache(&folder))?;
         Ok(Present::Missing)
+    }
+
+    /// The artifact `id` when the cache holds a self-consistent entry for it
+    /// (its `entry.json` parses cleanly and its recorded digest matches the
+    /// live tree digest of its `files/` folder), held under a shared lock.
+    /// Used when an artifact is supplied through `GOODFETCH_BROWSERS_PATH` or a
+    /// prepared cache before a release fixes an upstream archive digest.
+    ///
+    /// # Errors
+    ///
+    /// When the cache's files cannot be read or written.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future loses nothing.
+    pub async fn find_prepared(
+        &self,
+        id: &ArtifactId,
+        now: jiff::Timestamp,
+    ) -> Result<Option<HeldArtifact>, CacheError> {
+        let (cache, id) = (self.clone(), id.clone());
+        self.blocking
+            .run(move || {
+                let folder = store::entry_folder(&cache.root, &id);
+                let failed = CacheError::cache(&folder);
+                let Read::Entry(mut entry) = store::read_entry(&folder, &id) else {
+                    return Ok(None);
+                };
+                let Ok(expected) = entry.digest.parse::<Digest>() else {
+                    return Ok(None);
+                };
+                let lock = match store::lock_shared(&folder).map_err(failed)? {
+                    Locking::Taken(lock) => Some(lock),
+                    Locking::Held => return Ok(None),
+                    Locking::Missing => None,
+                };
+                let files = store::files(&folder);
+                if !files.is_dir() {
+                    return Ok(None);
+                }
+                let actual = content_digest(&files).map_err(CacheError::cache(&files))?;
+                if actual != expected {
+                    return Ok(None);
+                }
+                if cache.writes() {
+                    entry.used_at = SystemTime::from(now);
+                    if let Err(error) = store::write_entry(&folder, &entry) {
+                        tracing::warn!(
+                            folder = %folder.display(),
+                            %error,
+                            "the use of a prepared build in the Browser cache could not be recorded",
+                        );
+                    }
+                }
+                Ok(Some(HeldArtifact {
+                    folder,
+                    _lock: lock,
+                }))
+            })
+            .await
     }
 
     /// The artifact `id` when the cache holds it with files of `digest`,

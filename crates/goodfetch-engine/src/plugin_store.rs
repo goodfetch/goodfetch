@@ -29,7 +29,7 @@ use std::path::{Component, Path, PathBuf};
 use goodfetch_protocol::browser_cache::{ArtifactId, ArtifactKind, Pinner};
 use goodfetch_protocol::catalog::ProtocolVersion;
 use goodfetch_protocol::formats::{Compatibility, Rule};
-use goodfetch_protocol::plugin::index::SignerIdentity;
+use goodfetch_protocol::plugin::index::{ConformanceResult, SignerIdentity};
 use goodfetch_protocol::plugin::{
     FILE_NAME, MANIFEST_VERSION, ManifestError, PluginKindName, PluginManifest, Runtime,
 };
@@ -57,6 +57,9 @@ pub struct Installed {
     /// `<name>/<version>.signer` when `plugin add` / `plugin update` verified
     /// provenance attestation.
     pub signer: Option<SignerIdentity>,
+    /// Local conformance suite results recorded beside the bundle as
+    /// `<name>/<version>.conformance` by `plugin test` (ADR 0033, issue 212).
+    pub conformance: Vec<ConformanceResult>,
 }
 
 /// The file beside the bundle `bundle` that records its digest.
@@ -73,14 +76,22 @@ fn signer_file(bundle: &Path) -> PathBuf {
     PathBuf::from(file)
 }
 
-/// Whether `entry`, of a Plugin's folder, records bundle metadata (`.digest`
-/// or `.signer`) rather than holding a version folder.
+/// The file beside the bundle `bundle` that records its local `plugin test`
+/// conformance results.
+fn conformance_file(bundle: &Path) -> PathBuf {
+    let mut file = bundle.as_os_str().to_owned();
+    file.push(".conformance");
+    PathBuf::from(file)
+}
+
+/// Whether `entry`, of a Plugin's folder, records bundle metadata (`.digest`,
+/// `.signer` or `.conformance`) rather than holding a version folder.
 fn is_metadata_file(entry: &fs::DirEntry) -> bool {
     entry.file_type().is_ok_and(|kind| kind.is_file())
         && entry
             .path()
             .extension()
-            .is_some_and(|it| it == "digest" || it == "signer")
+            .is_some_and(|it| it == "digest" || it == "signer" || it == "conformance")
 }
 
 /// The digest recorded beside `bundle`, none when nothing records it.
@@ -106,6 +117,29 @@ fn recorded_signer(name: &str, bundle: &Path) -> Result<Option<SignerIdentity>, 
             }
         },
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(source) => Err(StoreError::Unreadable {
+            name: name.to_owned(),
+            source,
+        }),
+    }
+}
+
+/// The local `plugin test` conformance results recorded beside `bundle`, empty
+/// when none have been recorded yet.
+fn recorded_conformance(name: &str, bundle: &Path) -> Result<Vec<ConformanceResult>, StoreError> {
+    match fs::read_to_string(conformance_file(bundle)) {
+        Ok(raw) => match serde_json::from_str::<Vec<ConformanceResult>>(&raw) {
+            Ok(results) => Ok(results),
+            Err(error) => {
+                tracing::warn!(
+                    plugin = name,
+                    %error,
+                    "ignoring unreadable Plugin conformance record"
+                );
+                Ok(Vec::new())
+            }
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(source) => Err(StoreError::Unreadable {
             name: name.to_owned(),
             source,
@@ -465,6 +499,7 @@ impl PluginStore {
             manifest,
             digest: Some(digest.to_owned()),
             signer: None,
+            conformance: Vec::new(),
         })
     }
 
@@ -479,6 +514,31 @@ impl PluginStore {
         let _ = self;
         let json = serde_json::to_vec(signer).map_err(io::Error::other)?;
         fs::write(signer_file(bundle), json)
+    }
+
+    /// Records a local `plugin test` [`ConformanceResult`] beside an installed
+    /// `bundle`, replacing any earlier record for the same suite name so
+    /// `plugin list` shows the latest capability outcomes (ADR 0033, issue 212).
+    ///
+    /// # Errors
+    ///
+    /// Returns the OS I/O error if reading or writing `<bundle>.conformance` fails.
+    pub fn record_conformance(&self, bundle: &Path, result: ConformanceResult) -> io::Result<()> {
+        let _ = self;
+        let path = conformance_file(bundle);
+        let mut results: Vec<ConformanceResult> = match fs::read_to_string(&path) {
+            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        if let Some(existing) = results.iter_mut().find(|item| item.suite == result.suite) {
+            *existing = result;
+        } else {
+            results.push(result);
+        }
+        results.sort_by(|left, right| left.suite.cmp(&right.suite));
+        let json = serde_json::to_vec_pretty(&results).map_err(io::Error::other)?;
+        crate::durable::replace(&path, &json)
     }
 
     /// Replaces the currently installed version of `name` with the bundle
@@ -527,6 +587,7 @@ impl PluginStore {
                 return Err(unreadable(error));
             }
             let _ = fs::remove_file(signer_file(&bundle));
+            let _ = fs::remove_file(conformance_file(&bundle));
             drop(backup_dir);
         } else {
             fs::write(&recorded, digest).map_err(unreadable)?;
@@ -538,6 +599,7 @@ impl PluginStore {
                 let _ = fs::remove_dir_all(&old.bundle);
                 let _ = fs::remove_file(digest_file(&old.bundle));
                 let _ = fs::remove_file(signer_file(&old.bundle));
+                let _ = fs::remove_file(conformance_file(&old.bundle));
             }
         }
         Ok(Installed {
@@ -545,6 +607,7 @@ impl PluginStore {
             manifest,
             digest: Some(digest.to_owned()),
             signer: None,
+            conformance: Vec::new(),
         })
     }
 
@@ -572,7 +635,13 @@ impl PluginStore {
     }
 
     /// The installed Plugin `name`, of any kind.
-    pub(crate) fn installed(&self, name: &str) -> Result<Installed, StoreError> {
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError`] when `name` holds a path, no Plugin of the name is
+    /// installed, its folder holds other than one version, or its manifest
+    /// cannot be read.
+    pub fn installed(&self, name: &str) -> Result<Installed, StoreError> {
         let unreadable = |source| StoreError::Unreadable {
             name: name.to_owned(),
             source,
@@ -608,11 +677,13 @@ impl PluginStore {
         }
         let digest = recorded_digest(name, &bundle)?;
         let signer = recorded_signer(name, &bundle)?;
+        let conformance = recorded_conformance(name, &bundle)?;
         Ok(Installed {
             bundle,
             manifest,
             digest,
             signer,
+            conformance,
         })
     }
 }

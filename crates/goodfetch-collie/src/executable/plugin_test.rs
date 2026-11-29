@@ -1,0 +1,750 @@
+//! `plugin test` (ADRs 0033, 0043, 0057, 0087 and 0094; issue 212): runs a
+//! Plugin kind's embedded conformance suite against a process Plugin from the
+//! Product's installed executable and prints the `conformance` result document.
+//!
+//! Each executable embeds only the zstd-compressed suites of the contracts its
+//! Product carries (Collie's executable refuses Foxhound-only kinds such as
+//! `sink` and `fetch_backend` with `not_in_product` and exit code `10`).
+//! The Proving ground binary and seed come from the Browser cache
+//! (`GOODFETCH_BROWSERS_PATH` else Goodfetch home): used without downloading
+//! when prepared or installed by `browser install proving-ground`, downloaded
+//! and digest-verified on first use when online, and refused with
+//! `artifact_unavailable_offline` (not retryable) under `egress.offline`.
+//! When the target is an installed Plugin from the Plugin store, its latest
+//! suite result (with each declared capability's `proved`, `unproved` or
+//! `failed` outcome) is recorded beside the bundle so `plugin list` shows it.
+#![expect(
+    clippy::disallowed_methods,
+    reason = "plugin test runs on its own CLI command thread, outside any engine async worker, starting the local Proving ground child process and reading manifest files"
+)]
+
+use std::collections::BTreeMap;
+use std::io::{BufRead as _, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode, Stdio};
+
+use goodfetch_conformance::{
+    PluginSuite, PluginSuiteError, PluginTarget, ProvingGround, run_plugin_suite,
+};
+use goodfetch_engine::browser_cache::{BrowserCache, CacheError, HeldArtifact};
+use goodfetch_engine::pinned_download::Fetching;
+use goodfetch_engine::plugin_store::{PluginStore, StoreError};
+use goodfetch_engine::settings::Resolved;
+use goodfetch_engine::tasks::{BlockingPolicy, TaskOwner};
+use goodfetch_engine::{Identity, Requested};
+use goodfetch_protocol::browser_cache::PinnedBy;
+use goodfetch_protocol::catalog::Product;
+use goodfetch_protocol::cli::{CommandError, CommandFailed};
+use goodfetch_protocol::connection::NOT_IN_PRODUCT;
+use goodfetch_protocol::formats::{Compatibility, Rule};
+use goodfetch_protocol::jsonrpc::ProtocolFailure;
+use goodfetch_protocol::plugin::index::ConformanceResult;
+use goodfetch_protocol::plugin::{FILE_NAME, MANIFEST_VERSION, PluginKindName, PluginManifest};
+use goodfetch_protocol::result_document::{ConformanceDocument, Outcome, ResultDocument};
+use serde::Deserialize;
+use serde_json::Value;
+
+use super::daemon::Machine;
+use super::exit_codes;
+use super::output::{self, Human};
+use crate::pins::{ProvingGroundPins, proving_ground_pins};
+use crate::plugin_suites::PluginSuites;
+
+/// Arguments parsed for `plugin test`.
+pub(super) struct Options {
+    /// Installed Plugin name in the Plugin store, or path to a local Plugin
+    /// bundle directory or `goodfetch-plugin.json` manifest file.
+    pub(super) target: String,
+    /// Plugin kind whose suite to run; inferred when the manifest declares one.
+    pub(super) kind: Option<String>,
+    /// Optional path where the `conformance` result document JSON is written.
+    pub(super) out: Option<PathBuf>,
+    /// Whether to print the `conformance` result document JSON on stdout.
+    pub(super) json: bool,
+    /// Optional extra arguments passed to the Plugin executable.
+    pub(super) arguments: Vec<String>,
+}
+
+/// The Proving ground binary and seed ready to run locally, holding shared
+/// Browser cache locks until dropped so clean-up cannot remove them mid-run.
+pub struct PreparedProvingGround {
+    /// Path to the verified `goodfetch-proving-ground[.exe]` executable.
+    pub executable: PathBuf,
+    /// The pinned decimal seed read from the verified seed artifact.
+    pub seed: u64,
+    /// Whether either the binary or seed was downloaded into the cache now.
+    pub downloaded: bool,
+    _held: Vec<HeldArtifact>,
+}
+
+/// Prepares the Proving ground executable and seed artifacts in `cache`
+/// according to `pins` (ADRs 0025, 0033, 0043 and 0115; issue 212).
+///
+/// - When already present in `cache` (e.g. via `GOODFETCH_BROWSERS_PATH` or
+///   `browser install proving-ground`), uses the verified cached copy without
+///   any download (`downloaded == false`).
+/// - When absent and `fetching.offline` is set, returns `CacheError::Offline`
+///   (`artifact_unavailable_offline`, `retryable: false`).
+/// - When absent and online with digest-pinned `archive_digest`s, downloads
+///   both the binary and seed from their pinned URLs (or below
+///   `browser.mirror`), verifies both digests, and commits them to `cache`.
+/// - When a pin has no published `archive_digest` yet (pre-release dev build),
+///   accepts a self-consistent prepared entry in `cache` (whose `entry.json`
+///   digest matches `content_digest(files/)`) without downloading, and never
+///   downloads unverified bytes.
+///
+/// # Errors
+///
+/// Returns [`CacheError`] when offline, when a download or digest check fails,
+/// when the cache is read-only/unpinned, or when the seed file is unreadable.
+///
+/// # Cancel safety
+///
+/// Dropping the future leaves no partial entry in `cache`.
+pub async fn prepare_proving_ground(
+    cache: &BrowserCache,
+    pins: &ProvingGroundPins,
+    pinned_by: &PinnedBy,
+    fetching: &Fetching,
+    now: jiff::Timestamp,
+) -> Result<PreparedProvingGround, CacheError> {
+    let (binary_held, binary_downloaded) =
+        prepare_one(cache, &pins.binary, pinned_by, fetching, now).await?;
+    let (seed_held, seed_downloaded) =
+        prepare_one(cache, &pins.seed, pinned_by, fetching, now).await?;
+
+    let binary_name = url_file_name(&pins.binary.url, default_binary_name());
+    let executable = binary_held.files().join(&binary_name);
+    let seed_name = url_file_name(&pins.seed.url, "seed.txt");
+    let seed_path = seed_held.files().join(&seed_name);
+    let seed_text = std::fs::read_to_string(&seed_path).map_err(|source| CacheError::Cache {
+        path: seed_path.clone(),
+        source,
+    })?;
+    let seed: u64 = seed_text
+        .trim()
+        .parse()
+        .map_err(|error| CacheError::Cache {
+            path: seed_path,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("the Proving ground seed file is not an unsigned integer: {error}"),
+            ),
+        })?;
+
+    Ok(PreparedProvingGround {
+        executable,
+        seed,
+        downloaded: binary_downloaded || seed_downloaded,
+        _held: vec![binary_held, seed_held],
+    })
+}
+
+async fn prepare_one(
+    cache: &BrowserCache,
+    pin: &goodfetch_engine::browser_cache::PinnedArtifact,
+    pinned_by: &PinnedBy,
+    fetching: &Fetching,
+    now: jiff::Timestamp,
+) -> Result<(HeldArtifact, bool), CacheError> {
+    if pin.archive_digest.is_none()
+        && let Some(held) = cache.find_prepared(&pin.id, now).await?
+    {
+        return Ok((held, false));
+    }
+    let prepared = cache
+        .prepare(pin, pinned_by, fetching, now, &mut |progress| {
+            tracing::debug!(
+                artifact = %progress.artifact.name,
+                received = progress.received_bytes,
+                total = ?progress.total_bytes,
+                "downloading Proving ground artifact",
+            );
+        })
+        .await?;
+    Ok((prepared.artifact, prepared.downloaded))
+}
+
+fn default_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "goodfetch-proving-ground.exe"
+    } else {
+        "goodfetch-proving-ground"
+    }
+}
+
+fn url_file_name(url: &str, fallback: &str) -> String {
+    url.rsplit('/')
+        .next()
+        .filter(|segment| !segment.is_empty())
+        .unwrap_or(fallback)
+        .to_owned()
+}
+
+/// Runs a Plugin conformance suite from the embedded `suites` using a
+/// prepared `proving_ground` and returns the resulting [`ConformanceDocument`].
+///
+/// # Errors
+///
+/// Returns an error string when starting the local Proving ground fails or
+/// [`PluginSuiteError`] when running the suite fails.
+pub fn run_suite_with_proving_ground(
+    suites: PluginSuites,
+    kind: &str,
+    target: &PluginTarget,
+    proving_ground: &PreparedProvingGround,
+) -> Result<ConformanceDocument, SuiteRunError> {
+    let suite = suites
+        .load(kind)
+        .map_err(|error| SuiteRunError::Load(error.to_string()))?
+        .ok_or_else(|| SuiteRunError::NoSuite(kind.to_owned()))?;
+    let running = RunningProvingGround::start(&proving_ground.executable, proving_ground.seed)
+        .map_err(SuiteRunError::StartProvingGround)?;
+    let endpoint = ProvingGround::local(&running.address);
+    let document = run_plugin_suite(&suite, target, &endpoint).map_err(SuiteRunError::Suite)?;
+    drop(running);
+    Ok(document)
+}
+
+/// Why running an embedded Plugin conformance suite failed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum SuiteRunError {
+    /// Decompressing or parsing the embedded suite failed.
+    #[error("{0}")]
+    Load(String),
+    /// This Product carries no embedded conformance suite for the Plugin kind.
+    #[error("no conformance suite is embedded for Plugin kind `{0}`")]
+    NoSuite(String),
+    /// Starting the local Proving ground failed.
+    #[error("the local Proving ground failed to start: {0}")]
+    StartProvingGround(String),
+    /// The conformance harness refused or failed to run the suite.
+    #[error(transparent)]
+    Suite(#[from] PluginSuiteError),
+}
+
+/// Runs `plugin test` from the CLI.
+pub(super) fn run(
+    options: Options,
+    machine: &Machine<'_>,
+    suites: PluginSuites,
+    human: &Human,
+) -> ExitCode {
+    let identity = machine.identity;
+    let settings = match machine.settings() {
+        Ok(settings) => settings,
+        Err(failure) => return failure.print(options.json, human),
+    };
+    let resolved = match resolve_target(&options.target, options.arguments, machine.home.plugins())
+    {
+        Ok(resolved) => resolved,
+        Err(exit) => return fail_protocol(exit.0, exit.1, options.json, human),
+    };
+    let kind = match select_kind(&resolved.target.manifest, options.kind.as_deref(), identity) {
+        Ok(kind) => kind,
+        Err(KindSelectionError::NotInProduct(requested)) => {
+            return refuse_not_in_product(identity, &requested, options.json, human);
+        }
+        Err(KindSelectionError::Invalid(message)) => {
+            return fail_protocol(ProtocolFailure::InvalidParams, message, options.json, human);
+        }
+    };
+    let suite = match load_embedded_suite(suites, &kind, identity) {
+        Ok(suite) => suite,
+        Err((failure, message)) => return fail_protocol(failure, message, options.json, human),
+    };
+    let prepared = match prepare_for_cli(settings, machine, options.json, human) {
+        Ok(prepared) => prepared,
+        Err(code) => return code,
+    };
+    let running = match RunningProvingGround::start(&prepared.executable, prepared.seed) {
+        Ok(running) => running,
+        Err(message) => {
+            return fail_protocol(ProtocolFailure::InternalError, message, options.json, human);
+        }
+    };
+    let endpoint = ProvingGround::local(&running.address);
+    let document = match run_plugin_suite(&suite, &resolved.target, &endpoint) {
+        Ok(document) => document,
+        Err(error) => {
+            drop(running);
+            return fail_suite_error(&error, options.json, human);
+        }
+    };
+    drop(running);
+
+    if let Some(bundle) = &resolved.installed_bundle {
+        let recorded = conformance_result_of(&document, &identity.product_version.to_string());
+        if let Err(error) =
+            PluginStore::new(machine.home.plugins()).record_conformance(bundle, recorded)
+        {
+            return fail_protocol(
+                ProtocolFailure::InternalError,
+                format!("the Plugin conformance result could not be recorded: {error}"),
+                options.json,
+                human,
+            );
+        }
+    }
+
+    let written = ResultDocument::Conformance(document.clone());
+    if let Some(path) = &options.out
+        && let Err(message) = write_result_file(path, &written)
+    {
+        return fail_protocol(ProtocolFailure::InternalError, message, options.json, human);
+    }
+
+    if options.json {
+        output::json(&written);
+    } else {
+        print_human(&document);
+    }
+    ExitCode::SUCCESS
+}
+
+fn load_embedded_suite(
+    suites: PluginSuites,
+    kind: &PluginKindName,
+    identity: &Identity,
+) -> Result<PluginSuite, (ProtocolFailure, String)> {
+    match suites.load(kind.as_str()) {
+        Ok(Some(suite)) => Ok(suite),
+        Ok(None) => Err((
+            ProtocolFailure::InvalidParams,
+            format!(
+                "no conformance suite is embedded in {} for Plugin kind `{kind}`",
+                identity.product.name()
+            ),
+        )),
+        Err(error) => Err((ProtocolFailure::InternalError, error.to_string())),
+    }
+}
+
+fn prepare_for_cli(
+    settings: &Resolved,
+    machine: &Machine<'_>,
+    json: bool,
+    human: &Human,
+) -> Result<PreparedProvingGround, ExitCode> {
+    let identity = machine.identity;
+    let pinned_by = PinnedBy {
+        product: identity.product,
+        product_version: identity.product_version.clone(),
+    };
+    let pins = proving_ground_pins(&identity.product_version);
+    let owner = TaskOwner::root(BlockingPolicy::Threads);
+    let cache = BrowserCache::new(&machine.cache_location(), owner.blocking_threads());
+    let now = machine.clock.timestamp();
+    let runtime = goodfetch_runtime::current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| {
+            fail_protocol(
+                ProtocolFailure::InternalError,
+                format!("the Tokio runtime could not start: {error}"),
+                json,
+                human,
+            )
+        })?;
+    runtime
+        .block_on(async {
+            let fetching = Fetching::of(settings, machine.clock, &owner).await;
+            prepare_proving_ground(&cache, &pins, &pinned_by, &fetching, now).await
+        })
+        .map_err(|error| output::fail(error.to_call_error().to_error_object(), None, json, human))
+}
+
+fn write_result_file(path: &Path, written: &ResultDocument) -> Result<(), String> {
+    let mut bytes = serde_json::to_vec_pretty(written)
+        .map_err(|error| format!("could not serialize conformance document: {error}"))?;
+    bytes.push(b'\n');
+    std::fs::write(path, bytes)
+        .map_err(|error| format!("could not write {}: {error}", path.display()))
+}
+
+/// Derives a summary outcome across all declared capabilities of `document`.
+fn summary_outcome(document: &ConformanceDocument) -> Outcome {
+    if document
+        .capabilities()
+        .iter()
+        .any(|cap| cap.outcome() == Outcome::Failed)
+    {
+        Outcome::Failed
+    } else if !document.capabilities().is_empty()
+        && document
+            .capabilities()
+            .iter()
+            .all(|cap| cap.outcome() == Outcome::Proved)
+    {
+        Outcome::Proved
+    } else {
+        Outcome::Unproved
+    }
+}
+
+/// Converts a [`ConformanceDocument`] into the [`ConformanceResult`] persisted
+/// in the Plugin store and reported by `plugin list` (ADR 0033, issue 212).
+#[must_use]
+pub fn conformance_result_of(
+    document: &ConformanceDocument,
+    engine_version: &str,
+) -> ConformanceResult {
+    let capabilities = document
+        .capabilities()
+        .iter()
+        .map(|cap| (cap.name().to_owned(), cap.outcome()))
+        .collect();
+    ConformanceResult {
+        suite: document.header().suite.name.clone(),
+        passed: !document.blocks(),
+        engine_version: engine_version.to_owned(),
+        capabilities,
+    }
+}
+
+struct ResolvedTarget {
+    target: PluginTarget,
+    installed_bundle: Option<PathBuf>,
+}
+
+fn resolve_target(
+    target: &str,
+    arguments: Vec<String>,
+    plugins_folder: PathBuf,
+) -> Result<ResolvedTarget, (ProtocolFailure, String)> {
+    let path = Path::new(target);
+    if path.exists() {
+        let (folder, manifest_path) = if path.is_dir() {
+            let folder = std::fs::canonicalize(path).map_err(|error| {
+                (
+                    ProtocolFailure::InvalidParams,
+                    format!("cannot read Plugin folder `{target}`: {error}"),
+                )
+            })?;
+            let manifest_path = folder.join(FILE_NAME);
+            (folder, manifest_path)
+        } else {
+            let manifest_path = std::fs::canonicalize(path).map_err(|error| {
+                (
+                    ProtocolFailure::InvalidParams,
+                    format!("cannot read Plugin manifest `{target}`: {error}"),
+                )
+            })?;
+            let folder = manifest_path
+                .parent()
+                .map(Path::to_path_buf)
+                .ok_or_else(|| {
+                    (
+                        ProtocolFailure::InvalidParams,
+                        format!("manifest `{target}` has no parent folder"),
+                    )
+                })?;
+            (folder, manifest_path)
+        };
+        let manifest = read_local_manifest(&manifest_path)?;
+        let executable = folder.join(&manifest.entrypoint);
+        return Ok(ResolvedTarget {
+            target: PluginTarget {
+                manifest,
+                executable,
+                arguments,
+                environment: BTreeMap::new(),
+                folder,
+            },
+            installed_bundle: None,
+        });
+    }
+
+    let installed =
+        PluginStore::new(plugins_folder)
+            .installed(target)
+            .map_err(|error| match error {
+                StoreError::Name(_)
+                | StoreError::NotInstalled(_)
+                | StoreError::Versions { .. }
+                | StoreError::Manifest { .. }
+                | StoreError::ManifestVersion { .. }
+                | StoreError::Misnamed { .. } => {
+                    (ProtocolFailure::InvalidParams, error.to_string())
+                }
+                other => (ProtocolFailure::InternalError, other.to_string()),
+            })?;
+    let executable = installed.bundle.join(&installed.manifest.entrypoint);
+    let folder = installed.bundle.clone();
+    Ok(ResolvedTarget {
+        target: PluginTarget {
+            manifest: installed.manifest,
+            executable,
+            arguments,
+            environment: BTreeMap::new(),
+            folder,
+        },
+        installed_bundle: Some(installed.bundle),
+    })
+}
+
+fn read_local_manifest(path: &Path) -> Result<PluginManifest, (ProtocolFailure, String)> {
+    let json = std::fs::read(path).map_err(|error| {
+        (
+            ProtocolFailure::InvalidParams,
+            format!("cannot read Plugin manifest {}: {error}", path.display()),
+        )
+    })?;
+    let found = PluginManifest::version_of(&json)
+        .map_err(|error| (ProtocolFailure::InvalidParams, error.to_string()))?;
+    match Rule::Default.compatibility(MANIFEST_VERSION, found) {
+        Compatibility::Compatible => PluginManifest::read(&json)
+            .map_err(|error| (ProtocolFailure::InvalidParams, error.to_string())),
+        compatibility => Err((
+            ProtocolFailure::InvalidParams,
+            format!(
+                "manifest {} is version {found}, incompatible with {MANIFEST_VERSION} ({compatibility:?})",
+                path.display()
+            ),
+        )),
+    }
+}
+
+enum KindSelectionError {
+    NotInProduct(String),
+    Invalid(String),
+}
+
+fn select_kind(
+    manifest: &PluginManifest,
+    requested: Option<&str>,
+    identity: &Identity,
+) -> Result<PluginKindName, KindSelectionError> {
+    if let Some(raw) = requested {
+        let kind = PluginKindName::new(raw).ok_or_else(|| {
+            KindSelectionError::Invalid(format!("`{raw}` is not a valid Plugin kind name"))
+        })?;
+        if !kind.in_product(identity.product) {
+            return Err(KindSelectionError::NotInProduct(kind.as_str().to_owned()));
+        }
+        if !manifest.kinds.contains(&kind) {
+            return Err(KindSelectionError::Invalid(format!(
+                "Plugin `{}` does not declare kind `{kind}`",
+                manifest.name
+            )));
+        }
+        return Ok(kind);
+    }
+
+    if manifest.kinds.is_empty() {
+        return Err(KindSelectionError::Invalid(format!(
+            "Plugin `{}` declares no Plugin kind",
+            manifest.name
+        )));
+    }
+    if manifest.kinds.len() == 1 {
+        let kind = *manifest
+            .kinds
+            .iter()
+            .next()
+            .expect("invariant: checked len == 1");
+        if !kind.in_product(identity.product) {
+            return Err(KindSelectionError::NotInProduct(kind.as_str().to_owned()));
+        }
+        return Ok(kind);
+    }
+
+    if let Some(unsupported) = manifest
+        .kinds
+        .iter()
+        .find(|kind| !kind.in_product(identity.product))
+        && manifest
+            .kinds
+            .iter()
+            .all(|kind| !kind.in_product(identity.product))
+    {
+        return Err(KindSelectionError::NotInProduct(
+            unsupported.as_str().to_owned(),
+        ));
+    }
+    let names: Vec<&str> = manifest.kinds.iter().map(PluginKindName::as_str).collect();
+    Err(KindSelectionError::Invalid(format!(
+        "Plugin `{}` declares multiple kinds ({}); pass `--kind <kind>` to choose one",
+        manifest.name,
+        names.join(", ")
+    )))
+}
+
+fn refuse_not_in_product(
+    identity: &Identity,
+    requested: &str,
+    json: bool,
+    human: &Human,
+) -> ExitCode {
+    let (message, details) =
+        identity.not_in_product(Requested::Name(requested), Product::Foxhound, false);
+    let details = match serde_json::to_value(details) {
+        Ok(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    let failed = CommandFailed {
+        error: CommandError {
+            code: NOT_IN_PRODUCT.name.to_owned(),
+            group: NOT_IN_PRODUCT.group,
+            retryable: NOT_IN_PRODUCT.retryable,
+            message,
+            operation: None,
+            details,
+        },
+    };
+    output::failed(&failed, json, human);
+    ExitCode::from(exit_codes::of_error(
+        NOT_IN_PRODUCT.name,
+        NOT_IN_PRODUCT.group,
+    ))
+}
+
+fn fail_protocol(failure: ProtocolFailure, message: String, json: bool, human: &Human) -> ExitCode {
+    let failed = CommandFailed {
+        error: CommandError {
+            code: failure.name().to_owned(),
+            group: failure.group(),
+            retryable: false,
+            message,
+            operation: None,
+            details: serde_json::Map::new(),
+        },
+    };
+    output::failed(&failed, json, human);
+    ExitCode::from(exit_codes::of_error(failure.name(), failure.group()))
+}
+
+fn fail_suite_error(error: &PluginSuiteError, json: bool, human: &Human) -> ExitCode {
+    match error {
+        PluginSuiteError::HelloNotAccepted(refusal) => {
+            let code = refusal.code();
+            let failed = CommandFailed {
+                error: CommandError {
+                    code: code.as_str().to_owned(),
+                    group: goodfetch_protocol::catalog::ErrorGroup::Refused,
+                    retryable: false,
+                    message: error.to_string(),
+                    operation: None,
+                    details: serde_json::Map::new(),
+                },
+            };
+            output::failed(&failed, json, human);
+            ExitCode::from(exit_codes::of_code(code.as_str()))
+        }
+        PluginSuiteError::HelloRefused { error: obj } => {
+            let code = obj
+                .pointer("/data/code")
+                .and_then(Value::as_str)
+                .unwrap_or("plugin_protocol_unsupported");
+            let retryable = obj
+                .pointer("/data/retryable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let message = obj
+                .get("message")
+                .and_then(Value::as_str)
+                .map_or_else(|| error.to_string(), str::to_owned);
+            let failed = CommandFailed {
+                error: CommandError {
+                    code: code.to_owned(),
+                    group: goodfetch_protocol::catalog::ErrorGroup::Refused,
+                    retryable,
+                    message,
+                    operation: None,
+                    details: serde_json::Map::new(),
+                },
+            };
+            output::failed(&failed, json, human);
+            ExitCode::from(exit_codes::of_code(code))
+        }
+        other => fail_protocol(
+            ProtocolFailure::InternalError,
+            other.to_string(),
+            json,
+            human,
+        ),
+    }
+}
+
+fn print_human(document: &ConformanceDocument) {
+    let header = document.header();
+    output::line(&format!(
+        "suite {} v{} against {}: {}",
+        header.suite.name,
+        header.suite.version,
+        header.target.name,
+        summary_outcome(document).as_str(),
+    ));
+    for capability in document.capabilities() {
+        output::line(&format!(
+            "  {}: {}",
+            capability.name(),
+            capability.outcome().as_str()
+        ));
+    }
+}
+
+#[derive(Deserialize)]
+struct ServeLine {
+    address: String,
+}
+
+/// A local `goodfetch-proving-ground serve` child process, always terminated
+/// and reaped on drop so no orphaned Proving ground survives `plugin test`.
+struct RunningProvingGround {
+    address: String,
+    child: Child,
+}
+
+impl RunningProvingGround {
+    fn start(executable: &Path, seed: u64) -> Result<Self, String> {
+        let mut child = Command::new(executable)
+            .args([
+                "serve",
+                "--seed",
+                &seed.to_string(),
+                "--copy",
+                "local",
+                "--address",
+                "127.0.0.1:0",
+                "--network-profile",
+                "none",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("cannot start {}: {error}", executable.display()))?;
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("the Proving ground had no stdout".to_owned());
+        };
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        if let Err(error) = reader.read_line(&mut line) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "could not read the Proving ground startup line: {error}"
+            ));
+        }
+        let parsed: ServeLine = serde_json::from_str(line.trim()).map_err(|error| {
+            let _ = child.kill();
+            let _ = child.wait();
+            format!("the Proving ground printed an invalid startup line ({error}): {line:?}")
+        })?;
+        Ok(Self {
+            address: parsed.address,
+            child,
+        })
+    }
+}
+
+impl Drop for RunningProvingGround {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}

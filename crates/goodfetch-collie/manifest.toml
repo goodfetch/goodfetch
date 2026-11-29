@@ -671,6 +671,132 @@ form = "read"
 [[member]]
 crate = "goodfetch-collie"
 receiver = "executable"
+member = "EmbeddedPluginSuite"
+entry = "none"
+reason = "One zstd-compressed Plugin conformance suite an executable embeds for `plugin test`."
+words = ["embedded", "plugin", "suite"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable"
+member = "PluginSuiteLoadError"
+entry = "none"
+reason = "Why decompressing or parsing an embedded Plugin conformance suite failed."
+words = ["plugin", "suite", "load", "error"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable"
+member = "PluginSuites"
+entry = "none"
+reason = "The zstd-compressed Plugin conformance suites a Product's executable embeds for `plugin test`."
+words = ["plugin", "suites"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::PluginSuites"
+member = "COLLIE"
+entry = "none"
+reason = "Collie's executable's embedded Plugin conformance suites (Collie kinds only, ADR 0087)."
+words = ["collie"]
+form = "constant"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::PluginSuites"
+member = "new"
+entry = "none"
+reason = "Builds a Product's embedded Plugin conformance suite set."
+words = ["new"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::PluginSuites"
+member = "suites"
+entry = "none"
+reason = "Every embedded Plugin conformance suite carried by this executable."
+words = ["suites"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::PluginSuites"
+member = "load"
+entry = "none"
+reason = "Decompresses and parses the embedded Plugin conformance suite for one Plugin kind."
+words = ["load"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable"
+member = "ProvingGroundPins"
+entry = "none"
+reason = "The pinned Proving ground binary and seed artifacts that `plugin test` and `browser install proving-ground` fetch."
+words = ["proving", "ground", "pins"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable"
+member = "proving_ground_pins"
+entry = "none"
+reason = "Builds the pinned Proving ground binary and seed artifacts for a Product version."
+words = ["proving", "ground", "pins"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::plugin_test"
+member = "PreparedProvingGround"
+entry = "none"
+reason = "A Proving ground binary and seed held in the Browser cache for `plugin test`."
+words = ["prepared", "proving", "ground"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::plugin_test"
+member = "SuiteRunError"
+entry = "none"
+reason = "Why running an embedded Plugin conformance suite against a prepared Proving ground failed."
+words = ["suite", "run", "error"]
+form = "type"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::plugin_test"
+member = "conformance_result_of"
+entry = "none"
+reason = "Builds the Plugin store conformance record from a conformance result document."
+words = ["conformance", "result", "of"]
+form = "read"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::plugin_test"
+member = "prepare_proving_ground"
+entry = "none"
+reason = "Locates or downloads and verifies the pinned Proving ground binary and seed in the Browser cache."
+words = ["prepare", "proving", "ground"]
+form = "runtime"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable::plugin_test"
+member = "run_suite_with_proving_ground"
+entry = "none"
+reason = "Starts a prepared local Proving ground, runs an embedded Plugin conformance suite against a Plugin target, and stops the server."
+words = ["run", "suite", "with", "proving", "ground"]
+form = "runtime"
+
+[[member]]
+crate = "goodfetch-collie"
+receiver = "executable"
 member = "StarterFile"
 entry = "none"
 reason = "One file of a starter an executable embeds, which `init` writes: its path from the starters folder and its bytes."

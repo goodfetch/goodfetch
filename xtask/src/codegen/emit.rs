@@ -248,6 +248,7 @@ fn outputs(generator: &mut SchemaGenerator) -> Value {
         "doctor": generator.subschema_for::<DoctorReport>(),
         "init": generator.subschema_for::<InitResult>(),
         "init.deploy": generator.subschema_for::<InitDeployResult>(),
+        "plugin.test": generator.subschema_for::<ResultDocument>(),
         "recipe.digest": generator.subschema_for::<RecipeDigestOutput>(),
         "runs.reindex": generator.subschema_for::<RunsReindexOutput>(),
         "skill.install": generator.subschema_for::<SkillsInstalled>(),

@@ -15,12 +15,67 @@
 //! pin this reads, rather than one whose relay sends another.
 
 use goodfetch_engine::browser_cache::{
-    BuildPlatform, CHROME_FOR_TESTING, CHROME_HEADLESS_SHELL, PinnedArtifact,
+    BuildPlatform, CHROME_FOR_TESTING, CHROME_HEADLESS_SHELL, PROVING_GROUND, PROVING_GROUND_SEED,
+    PinnedArtifact,
 };
-use goodfetch_protocol::browser_cache::{ArtifactId, ArtifactKind, CHROME_FOR_TESTING_STORAGE};
+use goodfetch_engine::pinned_download::Digest;
+use goodfetch_engine::plugin_shim::host_platform;
+use goodfetch_protocol::browser_cache::{
+    ArtifactId, ArtifactKind, CHROME_FOR_TESTING_STORAGE, PROVING_GROUND_STORAGE,
+};
+use goodfetch_protocol::connection::ProductVersion;
 use std::collections::BTreeMap;
 
 use serde_json::Value;
+
+/// The Proving ground binary and seed artifacts pinned by this Product version
+/// (ADRs 0025, 0033 and 0043; issue 212).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProvingGroundPins {
+    /// The Proving ground executable (`goodfetch-proving-ground[.exe]`).
+    pub binary: PinnedArtifact,
+    /// The Proving ground seed file (`seed.txt`) whose decimal integer seeds
+    /// `goodfetch-proving-ground serve --seed <seed>`.
+    pub seed: PinnedArtifact,
+}
+
+/// The default Proving ground binary and seed pins for `version` on the current
+/// host platform. Until a release publishes asset digests (#144),
+/// `archive_digest` is `None` so an unpinned build is never downloaded without
+/// verification, while `GOODFETCH_BROWSERS_PATH` can supply a prepared copy and
+/// `egress.offline` still refuses a missing copy with
+/// `artifact_unavailable_offline`.
+#[must_use]
+pub fn proving_ground_pins(version: &ProductVersion) -> ProvingGroundPins {
+    let platform = host_platform();
+    let suffix = if cfg!(windows) { ".exe" } else { "" };
+    let binary_name = format!("goodfetch-proving-ground{suffix}");
+    let binary = PinnedArtifact {
+        id: ArtifactId {
+            kind: ArtifactKind::ProvingGround,
+            name: PROVING_GROUND.to_owned(),
+            build: format!("{version}-{platform}"),
+        },
+        platform: None,
+        url: format!("{PROVING_GROUND_STORAGE}/v{version}/{platform}/{binary_name}"),
+        archive_digest: None,
+        digest: Digest::of(&[]),
+        application_settings: BTreeMap::new(),
+    };
+    let seed = PinnedArtifact {
+        id: ArtifactId {
+            kind: ArtifactKind::ProvingGround,
+            name: PROVING_GROUND_SEED.to_owned(),
+            build: version.to_string(),
+        },
+        platform: None,
+        url: format!("{PROVING_GROUND_STORAGE}/v{version}/seed.txt"),
+        archive_digest: None,
+        digest: Digest::of(&[]),
+        application_settings: BTreeMap::new(),
+    };
+    ProvingGroundPins { binary, seed }
+}
 
 /// The digests of the pinned builds.
 const PINS: &str = include_str!("pins.json");
@@ -94,6 +149,11 @@ pub fn pinned_artifacts() -> Vec<PinnedArtifact> {
         })
         .collect();
     artifacts.push(goodfetch_page::cursory_pin());
+    let version = ProductVersion::parse(env!("CARGO_PKG_VERSION"))
+        .expect("invariant: CARGO_PKG_VERSION is a ProductVersion");
+    let pg = proving_ground_pins(&version);
+    artifacts.push(pg.binary);
+    artifacts.push(pg.seed);
     artifacts
 }
 

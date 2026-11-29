@@ -349,6 +349,7 @@ fn the_bundle_holds_each_commands_json_output() {
             "doctor": { "$ref": "#/$defs/DoctorReport" },
             "init": { "$ref": "#/$defs/InitResult" },
             "init.deploy": { "$ref": "#/$defs/InitDeployResult" },
+            "plugin.test": { "$ref": "#/$defs/ResultDocument" },
             "recipe.digest": { "$ref": "#/$defs/RecipeDigestOutput" },
             "runs.reindex": { "$ref": "#/$defs/RunsReindexOutput" },
             "skill.install": { "$ref": "#/$defs/SkillsInstalled" },

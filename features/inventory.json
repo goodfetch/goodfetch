@@ -808,6 +808,17 @@
       ]
     },
     {
+      "id": "command:plugin.test",
+      "kind": "command",
+      "area": 7,
+      "milestone": null,
+      "status": "active",
+      "products": [
+        "collie",
+        "foxhound"
+      ]
+    },
+    {
       "id": "command:plugin.update",
       "kind": "command",
       "area": 7,

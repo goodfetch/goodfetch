@@ -655,7 +655,7 @@ fn unreachable_lead_spends_held_slices_caches_tokens_and_emits_event() {
 
         let mut sub = worker
             .events
-            .subscribe_for_run(None, None, false)
+            .subscribe_for_run(None, None, false, false)
             .await
             .expect("event subscription opens");
 

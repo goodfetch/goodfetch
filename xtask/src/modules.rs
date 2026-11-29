@@ -12,7 +12,11 @@
 //! lines must state why it is still one concern in a `Size:` line of its `//!`
 //! header. A `[crates]` table names another crate with the top-level modules
 //! that alone may name it (ADR 0146's boundary): any other module's file, or
-//! the crate's root, that names it fails. Source is parsed with `syn`, so
+//! the crate's root, that names it fails. The wall checks only the crate's
+//! production `src/` tree (from `src/lib.rs` and `src/main.rs`) and exempts
+//! `benches/`, `tests/`, `examples/`, and `#[cfg(test)]` items so benches and
+//! test harnesses can drive a fake peer below production layers without adding
+//! test-only seams to production code (#3959). Source is parsed with `syn`, so
 //! nothing is built; a module's file is found as `rustc` finds it, through its
 //! `#[path]` when it has one, `#[cfg(test)]` code is not checked, generated
 //! code is checked for imports (not for the 1,000-line size alarm), and the
@@ -160,7 +164,9 @@ impl Level {
 
     /// ADR 0146's boundary: a crate `crates` names is named by the top-level
     /// modules it lists alone, never by another module's non-test code nor by a
-    /// root's items other than its module declarations.
+    /// root's items other than its module declarations. Only production `src/`
+    /// roots (`lib.rs`, `main.rs`) and non-test items are scanned; `benches/`,
+    /// `tests/`, `examples/`, and `#[cfg(test)]` items are exempt (#3959).
     fn check_walled_crates(
         &self,
         name: &str,

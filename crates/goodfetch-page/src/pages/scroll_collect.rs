@@ -58,6 +58,7 @@ struct Collection<'a> {
     expression: String,
     world: World,
     form: Form,
+    for_model: bool,
 }
 
 impl Collection<'_> {
@@ -68,7 +69,7 @@ impl Collection<'_> {
             .page
             .life
             .call(
-                PageEvent::Read,
+                PageEvent::read(self.for_model),
                 page_reads::evaluate(
                     &CdpPage::of(&self.page.driver),
                     &self.expression,
@@ -195,6 +196,7 @@ impl Pages {
             ),
             world,
             form,
+            for_model: context.surface().acts_for_model(),
         };
         let kept = Mutex::new(Kept::default());
         deadline

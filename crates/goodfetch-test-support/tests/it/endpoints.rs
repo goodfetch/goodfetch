@@ -214,6 +214,11 @@ fn a_permissive_websocket_listener_fails_every_row_of_its_column() {
                 Expected::Closed,
                 Observed::Replied
             ),
+            unexpected(
+                Rule::SetupRequired,
+                Expected::SetupRequired,
+                Observed::Replied
+            ),
         ]
     );
 }
@@ -332,14 +337,26 @@ fn a_permissive_exposed_daemon_over_tls_fails_every_row_of_its_column() {
 
     assert_eq!(
         failures(result),
-        [
-            Rule::TokenMissing,
-            Rule::TokenWrong,
-            Rule::TokenFromAnotherListener,
-            Rule::HelloNotFirst,
-            Rule::PlainWhereTlsConfigured
+        vec![
+            unexpected(Rule::TokenMissing, Expected::Closed, Observed::Replied),
+            unexpected(Rule::TokenWrong, Expected::Closed, Observed::Replied),
+            unexpected(
+                Rule::TokenFromAnotherListener,
+                Expected::Closed,
+                Observed::Replied
+            ),
+            unexpected(Rule::HelloNotFirst, Expected::Closed, Observed::Replied),
+            unexpected(
+                Rule::PlainWhereTlsConfigured,
+                Expected::Closed,
+                Observed::Replied
+            ),
+            unexpected(
+                Rule::SetupRequired,
+                Expected::SetupRequired,
+                Observed::Replied
+            ),
         ]
-        .map(|rule| unexpected(rule, Expected::Closed, Observed::Replied))
     );
 }
 

@@ -37,6 +37,7 @@ use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
+use crate::sync::Mutex;
 use crate::tasks::TaskOwner;
 
 /// How many commands wait for the stream's actor before their senders wait.
@@ -66,6 +67,75 @@ impl Default for EventsOptions {
     }
 }
 
+/// Active scopes (such as a page held in a Human pause) whose events are
+/// withheld from Clients acting for a model (ADR 0092).
+#[derive(Debug, Default)]
+struct HeldScopes {
+    /// Active holds per scope: `(depth, withheld_count)`.
+    scopes: Mutex<BTreeMap<Arc<str>, (usize, u64)>>,
+}
+
+impl HeldScopes {
+    fn hold(&self, scope: Arc<str>) {
+        let mut scopes = self.scopes.lock();
+        scopes
+            .entry(scope)
+            .and_modify(|(depth, _)| *depth += 1)
+            .or_insert((1, 0));
+    }
+
+    fn is_held(&self, scope: &str) -> bool {
+        let scopes = self.scopes.lock();
+        !scopes.is_empty() && scopes.contains_key(scope)
+    }
+
+    fn record_withheld(&self, scope: &str) {
+        if let Some((_, withheld)) = self.scopes.lock().get_mut(scope) {
+            *withheld += 1;
+        }
+    }
+
+    fn release(&self, scope: &str) -> u64 {
+        let Some(mut scopes) = self.scopes.lock_on_drop() else {
+            return 0;
+        };
+        let Some((depth, withheld)) = scopes.get_mut(scope) else {
+            return 0;
+        };
+        *depth = depth.saturating_sub(1);
+        let count = *withheld;
+        if *depth == 0 {
+            scopes.remove(scope);
+        }
+        count
+    }
+}
+
+/// Keeps a scope's events withheld from Clients acting for a model while a
+/// Human pause holds that page (ADR 0092). Dropping it releases the hold.
+pub struct ModelScopeHold {
+    held: Arc<HeldScopes>,
+    scope: Arc<str>,
+    released: bool,
+}
+
+impl ModelScopeHold {
+    /// Releases the hold and returns how many events on this scope were
+    /// withheld from model Clients while it was active.
+    pub fn finish(mut self) -> u64 {
+        self.released = true;
+        self.held.release(&self.scope)
+    }
+}
+
+impl Drop for ModelScopeHold {
+    fn drop(&mut self) {
+        if !self.released {
+            let _ = self.held.release(&self.scope);
+        }
+    }
+}
+
 /// The engine's event stream: a handle to its actor, which any task may
 /// clone.
 #[derive(Clone, Debug)]
@@ -75,6 +145,11 @@ pub struct Events {
     work: CountedWork,
     /// Whether the stream holds a subscription, as its actor last said.
     subscribed: watch::Receiver<bool>,
+    /// Whether the stream holds any non-model subscription, as its actor last
+    /// said.
+    non_model_subscribed: watch::Receiver<bool>,
+    /// Scopes currently withheld from Clients acting for a model.
+    held_from_models: Arc<HeldScopes>,
 }
 
 /// One event as a stream holds and sends it, an `EventEnvelope` on the
@@ -147,6 +222,7 @@ enum Command {
         after: Option<LastRead>,
         run: Option<Arc<str>>,
         system_info: bool,
+        for_model: bool,
         alive: oneshot::Receiver<()>,
         answer: oneshot::Sender<u64>,
     },
@@ -240,6 +316,8 @@ impl Events {
     ) -> Self {
         let (commands, mailbox) = mpsc::channel(COMMANDS);
         let (subscribed, followed) = watch::channel(false);
+        let (non_model_subscribed, followed_non_model) = watch::channel(false);
+        let held_from_models = Arc::new(HeldScopes::default());
         let stream = Stream {
             options,
             instance: instance.clone(),
@@ -251,6 +329,8 @@ impl Events {
             next_subscription: 0,
             work: work.clone(),
             subscribed,
+            non_model_subscribed,
+            held_from_models: Arc::clone(&held_from_models),
         };
         let token = owner.token().clone();
         owner.spawn(async move {
@@ -264,6 +344,20 @@ impl Events {
             instance,
             work,
             subscribed: followed,
+            non_model_subscribed: followed_non_model,
+            held_from_models,
+        }
+    }
+
+    /// Withholds events scoped to `scope` (such as a Page ID) from Clients
+    /// acting for a model until the returned hold finishes or drops (ADR 0092).
+    pub fn hold_scope_from_models(&self, scope: &str) -> ModelScopeHold {
+        let scope: Arc<str> = Arc::from(scope);
+        self.held_from_models.hold(Arc::clone(&scope));
+        ModelScopeHold {
+            held: Arc::clone(&self.held_from_models),
+            scope,
+            released: false,
         }
     }
 
@@ -294,6 +388,16 @@ impl Events {
     ///
     /// Dropping the future after the event was sent still publishes it.
     pub async fn publish(&self, event: &'static Event, scope: Option<&str>, data: &impl Serialize) {
+        if event.class == EventClass::Telemetry
+            && let Some(scope) = scope
+            && self.held_from_models.is_held(scope)
+            && !*self.non_model_subscribed.borrow()
+        {
+            if *self.subscribed.borrow() {
+                self.held_from_models.record_withheld(scope);
+            }
+            return;
+        }
         self.send(
             event,
             scope.map(Arc::from),
@@ -384,6 +488,7 @@ impl Events {
         after: Option<LastRead>,
         run: Option<RunId>,
         system_info: bool,
+        for_model: bool,
     ) -> Option<Subscription> {
         let (alive, watched) = oneshot::channel();
         let (answer, answered) = oneshot::channel();
@@ -392,6 +497,7 @@ impl Events {
                 after,
                 run: run.map(|id| Arc::from(id.as_str())),
                 system_info,
+                for_model,
                 alive: watched,
                 answer,
             })
@@ -493,6 +599,8 @@ struct Queue {
     run: Option<Arc<str>>,
     /// Whether it takes `engine.system_info`.
     system_info: bool,
+    /// Whether the subscribing Client acts for a model (ADR 0092).
+    for_model: bool,
 }
 
 impl Queue {
@@ -551,6 +659,9 @@ impl Queue {
 struct Retained {
     envelope: Envelope,
     scope: Option<Arc<str>>,
+    /// Whether this event was published while its scope was held from model
+    /// Clients (ADR 0092).
+    withheld_from_models: bool,
 }
 
 /// The actor's state.
@@ -571,6 +682,11 @@ struct Stream {
     work: CountedWork,
     /// Tells [`Events::subscribed`] whether `subscriptions` holds one.
     subscribed: watch::Sender<bool>,
+    /// Tells [`Events::publish`] whether `subscriptions` holds a non-model
+    /// subscriber.
+    non_model_subscribed: watch::Sender<bool>,
+    /// Scopes currently withheld from Clients acting for a model.
+    held_from_models: Arc<HeldScopes>,
 }
 
 impl Stream {
@@ -582,10 +698,11 @@ impl Stream {
                     after,
                     run,
                     system_info,
+                    for_model,
                     alive,
                     answer,
                 } => {
-                    let id = self.subscribe(after, run, system_info, alive);
+                    let id = self.subscribe(after, run, system_info, for_model, alive);
                     // Before the answer: its caller, once answered, finds
                     // the stream subscribed.
                     self.tell_subscribed();
@@ -618,6 +735,9 @@ impl Stream {
         let subscribed = !self.subscriptions.is_empty();
         self.subscribed
             .send_if_modified(|told| std::mem::replace(told, subscribed) != subscribed);
+        let non_model = self.subscriptions.values().any(|queue| !queue.for_model);
+        self.non_model_subscribed
+            .send_if_modified(|told| std::mem::replace(told, non_model) != non_model);
     }
 
     fn accept(&mut self, publish: Publish) {
@@ -646,71 +766,119 @@ impl Stream {
             },
             _ => None,
         });
+        let withheld = effective_scope
+            .as_deref()
+            .is_some_and(|scope| self.held_from_models.is_held(scope));
         let envelope = Envelope {
             position: next_position(&mut self.last),
             event: event.name,
             data,
             dropped: 0,
         };
-        match event.class {
+        let withheld_from_any_model = match event.class {
             EventClass::Lossless => {
-                if let Some(fold) = fold {
-                    self.snapshot.fold(fold);
-                }
-                // The oldest goes before the newest is kept, so the window
-                // never holds one event more than it keeps, and its buffer
-                // never doubles past it (#1782).
-                while self.retained.len() >= self.options.retained
-                    && let Some(gone) = self.retained.pop_front()
-                {
-                    self.floor = gone.envelope.position.0;
-                }
-                if self.options.retained == 0 {
-                    self.floor = envelope.position.0;
-                } else {
-                    self.retained.push_back(Retained {
-                        envelope: envelope.clone(),
-                        scope: effective_scope.clone(),
-                    });
-                }
-                for (id, queue) in &mut self.subscriptions {
-                    if queue.behind || !queue.matches(effective_scope.as_deref()) {
-                        continue;
-                    }
-                    if queue.lossless.len() >= self.options.queue {
-                        tracing::debug!(
-                            subscription = id,
-                            "a subscription fell behind: its next take is a resync"
-                        );
-                        queue.lossless.clear();
-                        queue.behind = true;
-                        continue;
-                    }
-                    queue.lossless.push_back(envelope.clone());
-                    serve(queue, &mut self.last, &self.snapshot, &self.work);
-                }
+                self.accept_lossless(&envelope, effective_scope.as_ref(), fold, withheld)
             }
-            EventClass::Telemetry => {
-                for queue in self.subscriptions.values_mut().filter(|queue| {
-                    (!opted_in || queue.system_info) && queue.matches(effective_scope.as_deref())
-                }) {
-                    let key = (event.name, effective_scope.clone());
-                    let dropped = queue
-                        .telemetry
-                        .get(&key)
-                        .map_or(0, |unsent| unsent.dropped + 1);
-                    queue.telemetry.insert(
-                        key,
-                        Envelope {
-                            dropped,
-                            ..envelope.clone()
-                        },
-                    );
-                    serve(queue, &mut self.last, &self.snapshot, &self.work);
-                }
-            }
+            EventClass::Telemetry => self.accept_telemetry(
+                event,
+                &envelope,
+                effective_scope.as_ref(),
+                opted_in,
+                withheld,
+            ),
+        };
+        if withheld_from_any_model && let Some(scope) = effective_scope.as_deref() {
+            self.held_from_models.record_withheld(scope);
         }
         let _ = accepted.send(());
+    }
+
+    fn accept_lossless(
+        &mut self,
+        envelope: &Envelope,
+        effective_scope: Option<&Arc<str>>,
+        fold: Option<Fold>,
+        withheld: bool,
+    ) -> bool {
+        if let Some(fold) = fold {
+            self.snapshot.fold(fold);
+        }
+        // The oldest goes before the newest is kept, so the window
+        // never holds one event more than it keeps, and its buffer
+        // never doubles past it (#1782).
+        while self.retained.len() >= self.options.retained
+            && let Some(gone) = self.retained.pop_front()
+        {
+            self.floor = gone.envelope.position.0;
+        }
+        if self.options.retained == 0 {
+            self.floor = envelope.position.0;
+        } else {
+            self.retained.push_back(Retained {
+                envelope: envelope.clone(),
+                scope: effective_scope.cloned(),
+                withheld_from_models: withheld,
+            });
+        }
+        let mut withheld_from_any_model = false;
+        let scope_str = effective_scope.map(Arc::as_ref);
+        for (id, queue) in &mut self.subscriptions {
+            if queue.behind || !queue.matches(scope_str) {
+                continue;
+            }
+            if withheld && queue.for_model {
+                withheld_from_any_model = true;
+                continue;
+            }
+            if queue.lossless.len() >= self.options.queue {
+                tracing::debug!(
+                    subscription = id,
+                    "a subscription fell behind: its next take is a resync"
+                );
+                queue.lossless.clear();
+                queue.behind = true;
+                continue;
+            }
+            queue.lossless.push_back(envelope.clone());
+            serve(queue, &mut self.last, &self.snapshot, &self.work);
+        }
+        withheld_from_any_model
+    }
+
+    fn accept_telemetry(
+        &mut self,
+        event: &'static Event,
+        envelope: &Envelope,
+        effective_scope: Option<&Arc<str>>,
+        opted_in: bool,
+        withheld: bool,
+    ) -> bool {
+        let mut withheld_from_any_model = false;
+        let scope_str = effective_scope.map(Arc::as_ref);
+        for queue in self
+            .subscriptions
+            .values_mut()
+            .filter(|queue| (!opted_in || queue.system_info) && queue.matches(scope_str))
+        {
+            if withheld && queue.for_model {
+                withheld_from_any_model = true;
+                continue;
+            }
+            let key = (event.name, effective_scope.cloned());
+            let dropped = queue
+                .telemetry
+                .get(&key)
+                .map_or(0, |unsent| unsent.dropped + 1);
+            queue.telemetry.insert(
+                key,
+                Envelope {
+                    dropped,
+                    ..envelope.clone()
+                },
+            );
+            serve(queue, &mut self.last, &self.snapshot, &self.work);
+        }
+        withheld_from_any_model
     }
 
     fn subscribe(
@@ -718,6 +886,7 @@ impl Stream {
         after: Option<LastRead>,
         run: Option<Arc<str>>,
         system_info: bool,
+        for_model: bool,
         alive: oneshot::Receiver<()>,
     ) -> u64 {
         let id = self.next_subscription;
@@ -730,6 +899,7 @@ impl Stream {
             alive,
             run,
             system_info,
+            for_model,
         };
         match after {
             None => {}
@@ -741,7 +911,9 @@ impl Stream {
                     .retained
                     .iter()
                     .filter(|item| {
-                        item.envelope.position.0 > after && queue.matches(item.scope.as_deref())
+                        item.envelope.position.0 > after
+                            && queue.matches(item.scope.as_deref())
+                            && !(queue.for_model && item.withheld_from_models)
                     })
                     .map(|item| item.envelope.clone())
                     .collect();

@@ -10,17 +10,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use goodfetch_engine::admission::{self, Admission, AdmissionError, Gates};
-use goodfetch_engine::entropy::RunEntropy;
-use goodfetch_engine::governor::RunGovernor;
-use goodfetch_engine::ledger::RunCharging;
-use goodfetch_engine::politeness::RunPoliteness;
-use goodfetch_engine::robots_txt::OwnCopies;
-use goodfetch_engine::run_identity::RunIdentity;
-use goodfetch_engine::run_state::RunState;
-use goodfetch_engine::run_trace::RunTrace;
-use goodfetch_engine::runs::{
-    CleanUpRefresher, Ending, Progress, ReportWarnings, RunEnd, RunKeys, RunParts, Switched,
-};
+use goodfetch_engine::runs::{CleanUpRefresher, Ending, RunEnd, RunParts, Switched};
 use goodfetch_engine::settings::Resolved;
 use goodfetch_engine::{CallContext, CallError};
 use goodfetch_fetch_tier::BrowserRun;
@@ -29,35 +19,16 @@ use goodfetch_sink::{Delivery, Sinks};
 
 /// A crawl's record of its live Run, which its delivery, its attempts and
 /// the calls that reach the live crawl share.
+///
+/// Shared Run powers live on [`Self::browser`] (`BrowserRun`); this struct
+/// holds only the powers specific to a crawl.
 pub(crate) struct CrawlRun {
-    /// Its identity.
-    pub(crate) identity: RunIdentity,
-    /// Its run file's writer.
-    pub(crate) state: RunState,
-    /// Its charging.
-    pub(crate) charging: RunCharging,
-    /// Its Secrets and data key.
-    pub(crate) keys: RunKeys,
-    /// Its Run report's warnings.
-    pub(crate) warnings: ReportWarnings,
     /// Its end, with whether `run.finish` let it finish.
     pub(crate) end: RunEnd,
-    /// Its part of the Resource governor.
-    pub(crate) governor: RunGovernor,
-    /// Its entropy.
-    pub(crate) entropy: RunEntropy,
-    /// The Politeness it shares.
-    pub(crate) politeness: RunPoliteness,
-    /// Its progress.
-    pub(crate) progress: Progress,
-    /// Its Run trace.
-    pub(crate) trace: RunTrace,
-    /// Its own robots.txt copies.
-    pub(crate) own_robots_txt: OwnCopies,
     /// The gate in admission the composition passes in, if any.
     gates: Option<Arc<dyn Gates>>,
-    /// The page crate's record of the Run, which the fetch tier's
-    /// interfaces take.
+    /// The page crate's record of the Run, which holds the shared Run powers
+    /// and which the fetch tier's interfaces take.
     pub(crate) browser: Arc<BrowserRun>,
     /// Handle to adopt newer Clean-up rules versions at Safe points under
     /// `clean_up.follow_latest` (ADRs 0047 and 0139).
@@ -109,7 +80,7 @@ impl CrawlRun {
                 let critical = run
                     .runs
                     .watch_essential_folder(
-                        run.identity.id().clone(),
+                        run.browser.identity.id().clone(),
                         folder.clone(),
                         goodfetch_engine::StorageHolds::from_shared_type(
                             &goodfetch_protocol::foxhound::warc::WARC_SAMPLED_FOLDER,
@@ -118,25 +89,25 @@ impl CrawlRun {
                     .await;
                 if critical {
                     tracing::warn!(
-                        run_id = %run.identity.id(),
+                        run_id = %run.browser.identity.id(),
                         folder = %folder.display(),
                         "WARC output filesystem is at critical storage; stopping Run resumably"
                     );
                 } else {
-                    match run.state.read(crate::warc::read_committed).await {
+                    match run.browser.state.read(crate::warc::read_committed).await {
                         Ok(committed) => {
-                            let now = run.identity.clock().wall();
-                            let id_seed = run.entropy.fork().await.next_u64();
+                            let now = run.browser.identity.clock().wall();
+                            let id_seed = run.browser.entropy.fork().await.next_u64();
                             let config = warc.output_config(
-                                run.identity.id().clone(),
+                                run.browser.identity.id().clone(),
                                 now,
                                 id_seed,
                                 committed,
                             );
-                            if let Err(error) = run.trace.warc_configure(config).await {
+                            if let Err(error) = run.browser.trace.warc_configure(config).await {
                                 tracing::warn!(
                                     %error,
-                                    run_id = %run.identity.id(),
+                                    run_id = %run.browser.identity.id(),
                                     folder = %folder.display(),
                                     "WARC output initialization failed; stopping Run resumably"
                                 );
@@ -146,7 +117,7 @@ impl CrawlRun {
                         Err(error) => {
                             tracing::warn!(
                                 %error,
-                                run_id = %run.identity.id(),
+                                run_id = %run.browser.identity.id(),
                                 "could not read committed WARC state; stopping Run resumably"
                             );
                             run.storage_failed(folder).await;
@@ -154,7 +125,11 @@ impl CrawlRun {
                     }
                 }
             }
-            goodfetch_dataset::start_retention_pruning(settings, run.state.clone(), &run.identity);
+            goodfetch_dataset::start_retention_pruning(
+                settings,
+                run.browser.state.clone(),
+                &run.browser.identity,
+            );
             return Ok(run);
         };
         run.end(Ending::Failed(EndingError {
@@ -191,18 +166,7 @@ impl CrawlRun {
                 declared_datasets,
                 own_sinks,
             ),
-            identity: parts.identity.clone(),
-            state: parts.state.clone(),
-            charging: parts.charging.clone(),
-            keys: parts.keys.clone(),
-            warnings: parts.warnings.clone(),
             end: parts.end.clone(),
-            governor: parts.governor.clone(),
-            entropy: parts.entropy.clone(),
-            politeness: parts.politeness.clone(),
-            progress: parts.progress.clone(),
-            trace: parts.trace.clone(),
-            own_robots_txt: parts.own_robots_txt.clone(),
             gates: context.runs().admission_gates().cloned(),
             browser: BrowserRun::of(parts, context.engine()),
             clean_up_refresher: context.runs().clean_up_refresher(parts, RunKind::Crawl),
@@ -223,9 +187,9 @@ impl CrawlRun {
         let warc = self.warc.as_ref()?;
         Some(goodfetch_fetch_tier::WarcCapture::new(
             warc.content(),
-            self.keys.secrets().mask().clone(),
-            self.identity.clock(),
-            self.identity.owner().state_owner(),
+            self.browser.keys.secrets().mask().clone(),
+            self.browser.identity.clock(),
+            self.browser.identity.owner().state_owner(),
         ))
     }
 
@@ -242,13 +206,13 @@ impl CrawlRun {
         if exchanges.is_empty() {
             return Ok(Vec::new());
         }
-        match self.trace.warc_append(exchanges).await {
+        match self.browser.trace.warc_append(exchanges).await {
             Ok(touched) => Ok(touched),
             Err(error) => {
                 let folder = warc.folder().to_owned();
                 tracing::warn!(
                     %error,
-                    run_id = %self.identity.id(),
+                    run_id = %self.browser.identity.id(),
                     folder = %folder.display(),
                     "WARC output write failed; stopping Run resumably"
                 );
@@ -264,11 +228,11 @@ impl CrawlRun {
         let Some(warc) = &self.warc else {
             return;
         };
-        if let Err(error) = self.trace.warc_rollback().await {
+        if let Err(error) = self.browser.trace.warc_rollback().await {
             let folder = warc.folder().to_owned();
             tracing::warn!(
                 %error,
-                run_id = %self.identity.id(),
+                run_id = %self.browser.identity.id(),
                 folder = %folder.display(),
                 "WARC output rollback failed; stopping Run resumably"
             );
@@ -280,7 +244,7 @@ impl CrawlRun {
     /// write in `folder` (such as WARC output) failed (ADR 0122).
     async fn storage_failed(&self, folder: std::path::PathBuf) {
         self.runs
-            .run_storage_failed(self.identity.id().clone(), folder)
+            .run_storage_failed(self.browser.identity.id().clone(), folder)
             .await;
     }
 
@@ -338,12 +302,12 @@ impl CrawlRun {
             .browser
             .engine
             .recordings()
-            .is_replaying(self.identity.id());
+            .is_replaying(self.browser.identity.id());
         admission::of_run(
             self.gates.as_ref(),
-            (&self.state, self.identity.clock()),
-            &self.entropy,
-            &self.politeness,
+            (&self.browser.state, self.browser.identity.clock()),
+            &self.browser.entropy,
+            &self.browser.politeness,
             settings,
             replaying,
         )

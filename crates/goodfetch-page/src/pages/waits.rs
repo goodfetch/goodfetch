@@ -52,10 +52,11 @@ fn with_armed_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             &PAGE_WAIT_FOR_REQUEST,
             move |params: WaitForExchangeParams, context: CallContext| {
                 let pages = requesting.clone();
+                let for_model = context.surface().acts_for_model();
                 let armed = pages.events(&params.page_id).and_then(|events| {
                     let pattern = params.url.as_ref().map(pattern_of).transpose()?;
                     let deadline = events.wait_deadline(params.timeout)?;
-                    Ok(events.wait_for_request(pattern, deadline))
+                    Ok(events.wait_for_request(pattern, deadline, for_model))
                 });
                 in_call((PAGE_WAIT_FOR_REQUEST.name, context.form()), async move {
                     let request = Box::pin(pages.waited(&params.page_id, armed?, &context)).await?;
@@ -70,10 +71,11 @@ fn with_armed_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             &PAGE_WAIT_FOR_RESPONSE,
             move |params: WaitForExchangeParams, context: CallContext| {
                 let pages = responding.clone();
+                let for_model = context.surface().acts_for_model();
                 let armed = pages.events(&params.page_id).and_then(|events| {
                     let pattern = params.url.as_ref().map(pattern_of).transpose()?;
                     let deadline = events.wait_deadline(params.timeout)?;
-                    Ok(events.wait_for_response(pattern, deadline))
+                    Ok(events.wait_for_response(pattern, deadline, for_model))
                 });
                 in_call((PAGE_WAIT_FOR_RESPONSE.name, context.form()), async move {
                     let response =
@@ -89,13 +91,15 @@ fn with_armed_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             &PAGE_WAIT_FOR_URL,
             move |params: WaitForUrlParams, context: CallContext| {
                 let pages = locating.clone();
+                let for_model = context.surface().acts_for_model();
                 let armed = pages.events(&params.page_id).and_then(|events| {
                     let pattern = pattern_of(&params.url)?;
                     let deadline = events.wait_deadline(params.timeout)?;
-                    Ok(events.wait_for_url(
+                    Ok(events.wait_for_url_for(
                         pattern,
                         params.wait_until.unwrap_or_default(),
                         deadline,
+                        for_model,
                     ))
                 });
                 // The document the navigation it waited for reached is
@@ -114,9 +118,14 @@ fn with_armed_handlers(contribution: Contribution, pages: &Pages) -> Contributio
             &PAGE_WAIT_FOR_LOAD_STATE,
             move |params: WaitForLoadStateParams, context: CallContext| {
                 let pages = loading.clone();
+                let for_model = context.surface().acts_for_model();
                 let armed = pages.events(&params.page_id).and_then(|events| {
                     let deadline = events.wait_deadline(params.timeout)?;
-                    Ok(events.wait_for_load_state(params.state.unwrap_or_default(), deadline))
+                    Ok(events.wait_for_load_state_for(
+                        params.state.unwrap_or_default(),
+                        deadline,
+                        for_model,
+                    ))
                 });
                 in_call(
                     (PAGE_WAIT_FOR_LOAD_STATE.name, context.form()),
@@ -281,7 +290,7 @@ impl Pages {
         }
         let page = self.opened(page_id, Some(context)).await?;
         page.life
-            .call(PageEvent::Read, async {
+            .call(PageEvent::read(context.surface().acts_for_model()), async {
                 match armed.await {
                     Err(error) if error.code() == CLOSED.name => {
                         Err(page.life.ending_or(error).await)
@@ -344,7 +353,7 @@ impl Pages {
             form,
         ));
         page.life
-            .call(PageEvent::Read, async {
+            .call(PageEvent::read(context.surface().acts_for_model()), async {
                 deadline.within(WaitedFor::FUNCTION, truthy).await?
             })
             .await
@@ -384,7 +393,7 @@ impl Pages {
         };
         page.life
             .call(
-                PageEvent::Read,
+                PageEvent::read(context.surface().acts_for_model()),
                 guard::wait(&page.driver, wait, &page.clock),
             )
             .await

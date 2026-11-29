@@ -785,6 +785,24 @@ class CertificateExceptionMark(BaseModel):
     """
 
 
+class CertificateExceptionUnsupportedDetails(BaseModel):
+    """What `certificate_exception_unsupported` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    setting: str
+    """
+    The setting that names the certificate exception
+    (`tls.accept_invalid_certs` or `tls.trusted_cas`).
+    """
+    source: str
+    """
+    The Session source kind that cannot honour the exception
+    (`cdp_url`, `running_browser` or `client_browser`).
+    """
+
+
 class CertsAcceptParams(BaseModel):
     """
     What `certs.accept` takes: the host, and the changed key the person
@@ -1056,6 +1074,30 @@ class DaemonParams(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
     )
+
+
+class DaemonSetupParams(BaseModel):
+    """What `daemon.setup` takes: the Exposed Daemon's one-time setup code."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    code: str
+    """
+    The one-time setup code from `daemon.setup_token` or the Daemon's
+    startup log.
+    """
+
+
+class DaemonSetupResult(BaseModel):
+    """What `daemon.setup` answers once one-time setup completes."""
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    completed_at: PointInTime
+    """When setup completed, in RFC 3339, UTC."""
 
 
 class DaemonStopping(BaseModel):
@@ -6276,6 +6318,11 @@ class SecretInputRefusedReason(StrEnum):
     `cdp_url`, an open raw CDP session, or a Lent page), which could read
     the typed value or header (ADR 0092).
     """
+    plain_http = "plain_http"
+    """
+    The receiving URL is plain `http:` rather than `https:` (ADR 0092),
+    so credentials would cross the network in clear.
+    """
 
 
 class SecretProviderNotSharedDetails(BaseModel):
@@ -6770,6 +6817,29 @@ class SettingsLayer(StrEnum):
     The run: a program's settings, a call's argument, a CLI flag or an
     Integration's form.
     """
+
+
+class SetupRefusal(StrEnum):
+    """Why a call failed with `setup_required`."""
+
+    pending = "pending"
+    """Setup has not completed yet; only `daemon.setup` is accepted."""
+    code_wrong = "code_wrong"
+    """The setup code sent to `daemon.setup` does not match."""
+    code_expired = "code_expired"
+    """The setup code expired after 24 hours."""
+    already_completed = "already_completed"
+    """Setup was already completed; a setup code is one-time only."""
+
+
+class SetupRequiredDetails(BaseModel):
+    """What `setup_required` details."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    reason: SetupRefusal
+    """Why the request was refused."""
 
 
 class SignatureBundle(BaseModel):

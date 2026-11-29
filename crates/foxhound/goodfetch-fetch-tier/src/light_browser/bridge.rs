@@ -21,9 +21,11 @@ use std::fmt::Write as _;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
+
+use crate::sync::Mutex;
 
 use data_encoding::BASE64;
 use goodfetch_engine::clock::Clock;
@@ -83,7 +85,7 @@ impl Bridge {
         let token = goodfetch_engine::endpoint::new_token().map_err(io::Error::other)?;
         let acceptor = loopback_acceptor()?;
         let stop = CancellationToken::new();
-        let tls_failure = Arc::new(Mutex::new(None));
+        let tls_failure = Arc::new(Mutex::owned(None, run.owner().state_owner()));
         let accepting = Accepting {
             run: run.clone(),
             upstream,
@@ -108,10 +110,7 @@ impl Bridge {
 
     /// The first upstream TLS failure the bridge hit during this run, if any.
     pub(crate) fn tls_failure(&self) -> Option<BridgeTlsFailure> {
-        self.tls_failure
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
+        self.tls_failure.lock().take()
     }
 }
 
@@ -319,7 +318,7 @@ async fn relay(
             Ok(stream) => stream,
             Err(failure) => {
                 if failure.is_tls() {
-                    let mut slot = tls_failure.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut slot = tls_failure.lock();
                     if slot.is_none() {
                         *slot = Some(failure);
                     }

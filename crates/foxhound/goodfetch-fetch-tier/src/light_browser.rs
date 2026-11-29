@@ -28,8 +28,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
+
+use crate::sync::Mutex;
 
 use goodfetch_engine::CallError;
 use goodfetch_engine::browser_cache::{
@@ -348,7 +350,7 @@ impl LightBrowser {
         upstream: BridgeUpstream,
     ) -> Result<Arc<LightSession>, CallError> {
         let (cell, register_cleanup) = {
-            let mut map = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut map = self.sessions.lock();
             let run_id = run.id().clone();
             let register = map.watched_runs.insert(run_id.clone());
             let cell = Arc::clone(
@@ -364,7 +366,7 @@ impl LightBrowser {
             let stop = run.owner().child_token();
             run.spawn(async move {
                 stop.cancelled().await;
-                let mut map = sessions.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut map = sessions.lock();
                 map.watched_runs.remove(&run_id);
                 map.by_session.retain(|(id, _), _| id != &run_id);
             });
@@ -383,7 +385,6 @@ impl LightBrowser {
         let removed = self
             .sessions
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .by_session
             .remove(&(run_id.clone(), session_id.clone()));
         drop(removed);

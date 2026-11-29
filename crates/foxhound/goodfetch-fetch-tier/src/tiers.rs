@@ -1242,21 +1242,7 @@ impl FetchTiers {
             Some(backend) => Arc::clone(backend) as Arc<dyn Transport>,
             None => Arc::clone(&site_transport),
         };
-        let caching = Caching::of(
-            engine
-                .response_source_for(run.identity.id(), settings)
-                .active_effects(run.send_window.active_bodies()),
-            CALLER,
-            run.identity.id().clone(),
-            run.identity.clock(),
-        )
-        .map(|caching| {
-            let caching = caching.with_masks(run.keys.secrets().mask().masks().clone());
-            match settings.value(&PROXY_COUNTRY).as_str() {
-                Some(country) if !country.is_empty() => caching.with_country(country),
-                _ => caching,
-            }
-        });
+        let caching = build_caching(run, context, settings);
         let state_owner = run.identity.owner().state_owner();
         Ok(HttpTier {
             addresses,
@@ -3294,6 +3280,31 @@ impl Transport for WithLocale {
     fn tier(&self) -> FetchTier {
         self.transport.tier()
     }
+}
+
+/// Builds the Run's Response-cache wrapper, carrying its Secret masks and
+/// optional proxy country.
+fn build_caching(
+    run: &BrowserRun,
+    context: &CallContext,
+    settings: &Resolved,
+) -> Option<Arc<Caching>> {
+    Caching::of(
+        context
+            .engine()
+            .response_source_for(run.identity.id(), settings)
+            .active_effects(run.send_window.active_bodies()),
+        CALLER,
+        run.identity.id().clone(),
+        run.identity.clock(),
+    )
+    .map(|caching| {
+        let caching = caching.with_masks(run.keys.secrets().mask().masks().clone());
+        match settings.value(&PROXY_COUNTRY).as_str() {
+            Some(country) if !country.is_empty() => caching.with_country(country),
+            _ => caching,
+        }
+    })
 }
 
 /// `transport` answering from `caching` first, when the Run does not only

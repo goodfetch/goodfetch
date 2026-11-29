@@ -19,7 +19,6 @@
 
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Mutex;
 use std::time::Duration;
 
 use goodfetch_engine::clock::Clock;
@@ -30,6 +29,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::{authorization, loopback_acceptor, relay};
+use crate::sync::Mutex;
 use crate::transports::{BridgeUpstream, Reqwest, TransportConfig};
 
 /// The bridge's token in these tests.

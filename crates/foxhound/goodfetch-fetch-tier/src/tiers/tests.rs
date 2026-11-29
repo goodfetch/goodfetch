@@ -106,38 +106,21 @@ fn raw_header(raw: &str, name: &str) -> Option<String> {
     })
 }
 
-/// Two Sessions of one Run bound through [`HttpTier::of_session`] with
-/// different `browser.locale` values each send their own `Accept-Language`
-/// over the wire (whether holding a Session-specific local address or sharing
-/// the Run's transport, and keeping per-Session cookies), while preserving
-/// the Run's browser `User-Agent` (ADR 0021; issue 2533).
-///
-/// Covers: story:5-121, setting:browser.locale
-#[expect(
-    clippy::disallowed_methods,
-    reason = "tokio::test builds a test runtime for a local loopback HTTP fixture"
-)]
-#[tokio::test]
-async fn two_sessions_of_one_run_with_different_locales_present_their_own_accept_language() {
+/// Builds a minimal [`super::HttpTier`] against loopback with a browser
+/// transport identity for Session-level locale/header tests.
+fn loopback_browser_run_tier(
+    resolved: &goodfetch_engine::settings::Resolved,
+) -> (super::HttpTier, crate::driver::FetchBounds) {
     use goodfetch_engine::browser_cache::BuildPlatform;
-    use goodfetch_engine::settings::{Layers, resolve};
     use goodfetch_page::document_request::DocumentRequest;
-    use goodfetch_protocol::catalog::Product;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
-    use url::Url;
 
     use super::{HttpTier, Jars};
     use crate::chain::Following;
-    use crate::driver::{FetchBounds, Hop, Transport, fetch};
+    use crate::driver::{FetchBounds, Transport};
     use crate::redundant::Redundant;
     use crate::transports::{Reqwest, TransportIdentity};
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
-    let resolved = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
-    let bounds = FetchBounds::of(&resolved);
+    let bounds = FetchBounds::of(resolved);
     let mut cfg = config();
     cfg.egress = Policy::new(&["*"], &[] as &[&str])
         .unwrap()
@@ -161,10 +144,10 @@ async fn two_sessions_of_one_run_with_different_locales_present_their_own_accept
         bridge_upstream,
         bounds: bounds.clone(),
         redundant: Arc::new(Redundant::owned(
-            &resolved,
+            resolved,
             goodfetch_engine::sync::StateOwner::new(|| {}),
         )),
-        following: Following::of(&resolved),
+        following: Following::of(resolved),
         sessions: Arc::new(SessionTransports::new(cfg, presents, None)),
         jars: Arc::new(Jars::new(Clock::system())),
         proxies: None,
@@ -173,6 +156,39 @@ async fn two_sessions_of_one_run_with_different_locales_present_their_own_accept
         jar: None,
         warc: None,
     };
+    (run_tier, bounds)
+}
+
+/// Two Sessions of one Run bound through [`HttpTier::of_session`] with
+/// different `browser.locale` values each send their own `Accept-Language`
+/// over the wire (whether holding a Session-specific local address or sharing
+/// the Run's transport, and keeping per-Session cookies), while preserving
+/// the Run's browser `User-Agent` (ADR 0021; issue 2533).
+///
+/// Covers: story:5-121, setting:browser.locale
+#[expect(
+    clippy::disallowed_methods,
+    reason = "tokio::test builds a test runtime for a local loopback HTTP fixture"
+)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "loopback test fixture listener inspecting wire headers (ADR 0060)"
+)]
+#[tokio::test]
+async fn two_sessions_of_one_run_with_different_locales_present_their_own_accept_language() {
+    use goodfetch_engine::settings::{Layers, resolve};
+    use goodfetch_protocol::catalog::Product;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use url::Url;
+
+    use crate::driver::{Hop, fetch};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let resolved = resolve(&Layers::default(), Product::Foxhound, Product::Foxhound).unwrap();
+    let (run_tier, bounds) = loopback_browser_run_tier(&resolved);
 
     let french_id = session("s-fr");
     let german_id = session("s-de");

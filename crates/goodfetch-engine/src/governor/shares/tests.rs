@@ -1,6 +1,8 @@
 //! Fair shares through their interface (spec #213's Seam 4): Runs take and
 //! give back admissions of each kind under the governor's targets.
 
+use std::sync::Arc;
+
 use goodfetch_protocol::governor::WorkKind::{BrowserPage, Http, ModelCall};
 
 use super::Shares;
@@ -221,4 +223,199 @@ fn a_run_with_nothing_to_admit_passes_its_turn_to_the_runs_that_wait() {
         (first.waits(Http), second.try_admit(Http).is_some()),
         (false, true)
     );
+}
+
+#[test]
+fn a_run_holding_every_place_in_spare_pages_owes_one_to_a_run_that_waits() {
+    let shares = Shares::new([1, 4, 1]);
+    let (a, b) = (shares.join(100), shares.join(100));
+    let mut held_a: Vec<_> = (0..4)
+        .map(|_| {
+            let permit = a.try_admit(BrowserPage).unwrap();
+            permit.set_spare(true);
+            permit
+        })
+        .collect();
+
+    assert!(b.try_admit(BrowserPage).is_none());
+    let owes_at_four_and_zero = a.owes();
+
+    drop(held_a.pop());
+    let first_b = b.try_admit(BrowserPage);
+    assert!(first_b.is_some());
+
+    assert!(b.try_admit(BrowserPage).is_none());
+    let owes_at_three_and_one = a.owes();
+
+    drop(held_a.pop());
+    let second_b = b.try_admit(BrowserPage);
+    assert!(second_b.is_some());
+
+    assert!(b.try_admit(BrowserPage).is_none());
+    assert_eq!(
+        (
+            owes_at_four_and_zero,
+            owes_at_three_and_one,
+            a.owes(),
+            b.waits(BrowserPage),
+        ),
+        (1, 1, 0, true)
+    );
+    drop((held_a, first_b, second_b));
+}
+
+#[test]
+fn a_run_holding_fewer_places_than_a_waiting_run_owes_none() {
+    let shares = Shares::new([1, 4, 1]);
+    let (a, b) = (shares.join(100), shares.join(100));
+    let held_a = a.try_admit(BrowserPage).unwrap();
+    held_a.set_spare(true);
+    let _held_b: Vec<_> = (0..3).map(|_| b.try_admit(BrowserPage).unwrap()).collect();
+
+    assert!(b.try_admit(BrowserPage).is_none());
+
+    assert_eq!((b.waits(BrowserPage), a.owes()), (true, 0));
+    drop(held_a);
+}
+
+#[test]
+fn a_run_holding_no_spare_pages_still_owes_one_until_it_drops_a_place() {
+    let shares = Shares::new([1, 4, 1]);
+    let (a, b) = (shares.join(100), shares.join(100));
+    let mut held_a: Vec<_> = (0..4).map(|_| a.try_admit(BrowserPage).unwrap()).collect();
+
+    assert!(b.try_admit(BrowserPage).is_none());
+    let after_first_try = a.owes();
+    assert!(b.try_admit(BrowserPage).is_none());
+    let after_second_try = a.owes();
+
+    drop(held_a.pop());
+    let admitted_b = b.try_admit(BrowserPage);
+
+    assert_eq!(
+        (
+            after_first_try,
+            after_second_try,
+            admitted_b.is_some(),
+            a.owes(),
+        ),
+        (1, 1, true, 0)
+    );
+    drop((held_a, admitted_b));
+}
+
+#[test]
+fn a_run_that_waits_while_holding_a_spare_page_is_owed_nothing_by_another_run() {
+    let shares = Shares::new([1, 4, 1]);
+    let (a, b) = (shares.join(100), shares.join(100));
+    let _held_a: Vec<_> = (0..3)
+        .map(|_| {
+            let permit = a.try_admit(BrowserPage).unwrap();
+            permit.set_spare(true);
+            permit
+        })
+        .collect();
+    let held_b = Arc::new(b.try_admit(BrowserPage).unwrap());
+    let held_b_clone = Arc::clone(&held_b);
+    held_b.set_spare(true);
+
+    assert!(b.try_admit(BrowserPage).is_none());
+    let while_b_has_spare = a.owes();
+
+    held_b_clone.set_spare(false);
+    let after_b_uses_its_spare = a.owes();
+
+    assert_eq!(
+        (
+            b.waits(BrowserPage),
+            while_b_has_spare,
+            after_b_uses_its_spare,
+        ),
+        (true, 0, 1)
+    );
+    drop((held_b, held_b_clone));
+}
+
+#[test]
+fn a_run_at_its_share_that_waits_is_owed_nothing_by_another_run() {
+    let shares = Shares::new([1, 4, 1]);
+    let (a, b) = (shares.join(100), shares.join(25));
+    let _held_a: Vec<_> = (0..3)
+        .map(|_| {
+            let permit = a.try_admit(BrowserPage).unwrap();
+            permit.set_spare(true);
+            permit
+        })
+        .collect();
+    let _held_b = b.try_admit(BrowserPage).unwrap();
+
+    assert!(b.try_admit(BrowserPage).is_none());
+
+    assert_eq!((b.waits(BrowserPage), a.owes()), (true, 0));
+}
+
+#[test]
+fn http_and_model_call_hold_nothing_spare_and_owe_nothing() {
+    let shares = Shares::new([1, 1, 1]);
+    let (a, b) = (shares.join(100), shares.join(100));
+    let http = a.try_admit(Http).unwrap();
+    let model = a.try_admit(ModelCall).unwrap();
+    http.set_spare(true);
+    model.set_spare(true);
+
+    assert!(b.try_admit(Http).is_none());
+    assert!(b.try_admit(ModelCall).is_none());
+    let owes_for_other_kinds = a.owes();
+
+    drop((http, model));
+    let b_http = b.try_admit(Http).unwrap();
+    let b_model = b.try_admit(ModelCall).unwrap();
+    b_http.set_spare(true);
+    b_model.set_spare(true);
+    let _a_page = a.try_admit(BrowserPage).unwrap();
+    assert!(b.try_admit(BrowserPage).is_none());
+
+    assert_eq!((owes_for_other_kinds, a.owes()), (0, 1));
+}
+
+#[test]
+fn a_run_never_owes_more_places_than_its_margin_allows_when_several_runs_wait() {
+    let single_owes = {
+        let shares = Shares::new([1, 1, 1]);
+        let (holder, first, second) = (shares.join(100), shares.join(100), shares.join(100));
+        let _held = holder.try_admit(BrowserPage).unwrap();
+        assert!(first.try_admit(BrowserPage).is_none());
+        assert!(second.try_admit(BrowserPage).is_none());
+        holder.owes()
+    };
+
+    let margin_owes = {
+        let shares = Shares::new([1, 5, 1]);
+        let (holder, first, second) = (shares.join(100), shares.join(100), shares.join(100));
+        let _held: Vec<_> = (0..3)
+            .map(|_| holder.try_admit(BrowserPage).unwrap())
+            .collect();
+        let _first_held = first.try_admit(BrowserPage).unwrap();
+        let _second_held = second.try_admit(BrowserPage).unwrap();
+        assert!(first.try_admit(BrowserPage).is_none());
+        assert!(second.try_admit(BrowserPage).is_none());
+        holder.owes()
+    };
+
+    let split_owes = {
+        let shares = Shares::new([1, 2, 1]);
+        let (first_holder, second_holder, first_waiter, second_waiter) = (
+            shares.join(100),
+            shares.join(100),
+            shares.join(100),
+            shares.join(100),
+        );
+        let _first = first_holder.try_admit(BrowserPage).unwrap();
+        let _second = second_holder.try_admit(BrowserPage).unwrap();
+        assert!(first_waiter.try_admit(BrowserPage).is_none());
+        assert!(second_waiter.try_admit(BrowserPage).is_none());
+        (first_holder.owes(), second_holder.owes())
+    };
+
+    assert_eq!((single_owes, margin_owes, split_owes), (1, 1, (1, 1)));
 }

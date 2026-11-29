@@ -45,6 +45,7 @@ mod extract;
 mod fetch;
 mod notification;
 mod secret;
+mod sink;
 
 /// The `sample_store` kind's suite, embedded so it runs wherever the harness
 /// does.
@@ -55,6 +56,9 @@ const EXTRACT_CASES: &str = include_str!("../../../../conformance/extract/cases.
 
 /// The Fetch backend's suite, embedded the same way.
 const FETCH_BACKEND_CASES: &str = include_str!("../../../../conformance/fetch-backend/cases.toml");
+
+/// The Sink kind's suite, embedded the same way.
+const SINK_CASES: &str = include_str!("../../../../conformance/sink/cases.toml");
 
 /// The Secret provider's suite, embedded the same way.
 const SECRET_CASES: &str = include_str!("../../../../conformance/secret/cases.toml");
@@ -128,6 +132,11 @@ impl PluginSuite {
         Self::read(FETCH_BACKEND_CASES).expect("invariant: the embedded case list is valid")
     }
 
+    /// `conformance/sink/cases.toml`: the Sink kind's.
+    pub fn sink() -> Self {
+        Self::read(SINK_CASES).expect("invariant: the embedded case list is valid")
+    }
+
     /// Reads a Plugin kind's case list.
     ///
     /// # Errors
@@ -182,6 +191,26 @@ impl PluginSuite {
         &self,
         answer: impl FnMut(&str, &Value) -> Value,
     ) -> Vec<(String, Vec<CaseCheck>)> {
+        self.run_in_process(None, answer)
+    }
+
+    /// As [`Self::checks_in_process`], with a live [`ProvingGround`] so cases
+    /// that observe requests on Proving ground hosts (such as the Fetch
+    /// backend's `http2`, `proxies` and `tls_impersonation` capabilities)
+    /// check those observations directly.
+    pub fn checks_in_process_against(
+        &self,
+        proving_ground: &ProvingGround,
+        answer: impl FnMut(&str, &Value) -> Value,
+    ) -> Vec<(String, Vec<CaseCheck>)> {
+        self.run_in_process(Some(proving_ground), answer)
+    }
+
+    fn run_in_process(
+        &self,
+        proving_ground: Option<&ProvingGround>,
+        answer: impl FnMut(&str, &Value) -> Value,
+    ) -> Vec<(String, Vec<CaseCheck>)> {
         let mut calls = InProcess(answer);
         self.cases
             .capabilities
@@ -191,7 +220,7 @@ impl PluginSuite {
                 let case = Case::of(&self.kind, &declared.id)
                     .expect("invariant: a read suite names known cases");
                 let mut checks = Vec::new();
-                case.run(&mut calls, &mut checks)
+                case.run(&mut calls, proving_ground, &mut checks)
                     .expect("invariant: a call in process always answers");
                 (declared.id.clone(), checks)
             })
@@ -274,6 +303,38 @@ pub enum PluginSuiteError {
     Write(#[from] WriteError),
 }
 
+/// Temporary PEM file holding the Proving ground's CA certificate for the
+/// duration of a `fetch-backend` Plugin conformance run, removed on drop.
+struct TempCaFile(PathBuf);
+
+impl TempCaFile {
+    #[expect(
+        clippy::disallowed_methods,
+        clippy::disallowed_types,
+        reason = "the synchronous conformance harness writes the Proving ground's CA PEM for the child Plugin process, outside the Simulation and any async worker (ADR 0060)"
+    )]
+    fn write(pem: &str) -> Result<Self, std::io::Error> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "goodfetch-conformance-ca-{}-{id}.pem",
+            std::process::id()
+        ));
+        std::fs::write(&path, pem)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for TempCaFile {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "synchronous cleanup of the harness's own temporary CA file"
+    )]
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Runs `suite` against the process Plugin `target` and the running
 /// `proving_ground`, and returns its result document.
 ///
@@ -289,8 +350,34 @@ pub fn run_plugin_suite(
     proving_ground: &ProvingGround,
 ) -> Result<ConformanceDocument, PluginSuiteError> {
     let task_list = proving_ground.task_list()?;
-    let mut connection = Connection::to_plugin(Started::plugin(target)?);
-    let (hello, declared) = match hello(&mut connection, suite, &target.manifest) {
+    let (launch_target, _temp_ca) = if suite.kind == fetch::KIND {
+        let ca = proving_ground.certificate_authority()?;
+        let temp_ca = TempCaFile::write(&ca).map_err(|source| {
+            PluginSuiteError::Start(StartError::Spawn {
+                executable: target.executable.clone(),
+                source,
+            })
+        })?;
+        let ca_path = temp_ca.0.display().to_string();
+        let mut target = target.clone();
+        target
+            .environment
+            .entry("GOODFETCH_PROVING_GROUND_ADDRESS".to_owned())
+            .or_insert_with(|| proving_ground.address().to_owned());
+        target
+            .environment
+            .entry("GOODFETCH_PROVING_GROUND_CA_FILE".to_owned())
+            .or_insert_with(|| ca_path.clone());
+        target
+            .environment
+            .entry("SSL_CERT_FILE".to_owned())
+            .or_insert(ca_path);
+        (std::borrow::Cow::Owned(target), Some(temp_ca))
+    } else {
+        (std::borrow::Cow::Borrowed(target), None)
+    };
+    let mut connection = Connection::to_plugin(Started::plugin(&launch_target)?);
+    let (hello, declared) = match hello(&mut connection, suite, &launch_target.manifest) {
         Ok(answered) => answered,
         Err(refused) => {
             connection.close();
@@ -311,7 +398,7 @@ pub fn run_plugin_suite(
             let case = Case::of(&suite.kind, &declared_case.id)
                 .expect("invariant: a read suite names known cases");
             let mut checks = Vec::new();
-            if let Err(why) = case.run(&mut connection, &mut checks) {
+            if let Err(why) = case.run(&mut connection, Some(proving_ground), &mut checks) {
                 checks.push(CaseCheck {
                     name: format!("the Plugin answers the case's calls ({why})"),
                     passed: false,
@@ -442,6 +529,20 @@ enum Case {
     /// `fetch.request` with a field a newer engine adds is answered as without
     /// it.
     FetchNewerField,
+    /// `fetch.request` reaches the Proving ground's HTTP/2 host over `h2`.
+    FetchHttp2,
+    /// `fetch.request` relays through the Proving ground's forward proxy.
+    FetchProxies,
+    /// `fetch.request` presents a browser TLS ClientHello fingerprint.
+    FetchTlsImpersonation,
+    /// `sink.probe` reports a valid Guarantee class and watermarks.
+    SinkProbe,
+    /// `sink.deliver` accepts commit-ordered Records idempotently on retry,
+    /// followed by `sink.finish`.
+    SinkDeliver,
+    /// `sink.deliver` with a field a newer engine adds is answered as without
+    /// it.
+    SinkNewerField,
 }
 
 /// The ID of each kind's case of params from a newer engine.
@@ -470,6 +571,28 @@ impl Case {
                 Some(Self::FetchRequest)
             }
             (kind, NEWER_PARAMS) if kind == fetch::KIND => Some(Self::FetchNewerField),
+            (kind, "an-http2-request-reaches-the-proving-grounds-http2-host-over-h2")
+                if kind == fetch::KIND =>
+            {
+                Some(Self::FetchHttp2)
+            }
+            (kind, "a-proxied-request-leaves-through-the-proving-grounds-forward-proxy")
+                if kind == fetch::KIND =>
+            {
+                Some(Self::FetchProxies)
+            }
+            (kind, "a-tls-request-presents-a-browser-tls-fingerprint") if kind == fetch::KIND => {
+                Some(Self::FetchTlsImpersonation)
+            }
+            (kind, "a-probe-reports-a-guarantee-class-and-watermarks") if kind == sink::KIND => {
+                Some(Self::SinkProbe)
+            }
+            (kind, "a-delivery-lands-records-in-commit-order-and-is-idempotent-on-retry")
+                if kind == sink::KIND =>
+            {
+                Some(Self::SinkDeliver)
+            }
+            (kind, NEWER_PARAMS) if kind == sink::KIND => Some(Self::SinkNewerField),
             _ => None,
         }
     }
@@ -479,7 +602,12 @@ impl Case {
     /// # Errors
     ///
     /// Why the Connection is gone, after which no case runs.
-    fn run(self, calls: &mut dyn Calls, checks: &mut Vec<CaseCheck>) -> Result<(), Gone> {
+    fn run(
+        self,
+        calls: &mut dyn Calls,
+        proving_ground: Option<&ProvingGround>,
+        checks: &mut Vec<CaseCheck>,
+    ) -> Result<(), Gone> {
         let mut put = |params: &Value| calls.call(SAMPLE_STORE_PUT, params);
         match self {
             Self::NewKey => {
@@ -531,6 +659,37 @@ impl Case {
                 let newer = self == Self::FetchNewerField;
                 let answer = calls.call(fetch::METHOD, &fetch::params(newer))?;
                 checks.extend(fetch::checks(&answer));
+            }
+            Self::FetchHttp2 => {
+                let answer = calls.call(fetch::METHOD, &fetch::http2_params(proving_ground))?;
+                checks.extend(fetch::http2_checks(&answer, proving_ground));
+            }
+            Self::FetchProxies => {
+                let answer = calls.call(fetch::METHOD, &fetch::proxies_params(proving_ground))?;
+                checks.extend(fetch::proxies_checks(&answer, proving_ground));
+            }
+            Self::FetchTlsImpersonation => {
+                let answer = calls.call(
+                    fetch::METHOD,
+                    &fetch::tls_impersonation_params(proving_ground),
+                )?;
+                checks.extend(fetch::tls_impersonation_checks(&answer, proving_ground));
+            }
+            Self::SinkProbe => {
+                let answer = calls.call(sink::PROBE, &sink::probe_params())?;
+                checks.extend(sink::probe_checks(&answer));
+            }
+            Self::SinkDeliver => {
+                let first = calls.call(sink::DELIVER, &sink::deliver_params(false))?;
+                checks.extend(sink::deliver_checks("first delivery", &first));
+                let retry = calls.call(sink::DELIVER, &sink::deliver_params(false))?;
+                checks.extend(sink::deliver_checks("retried delivery", &retry));
+                let finished = calls.call(sink::FINISH, &sink::finish_params())?;
+                checks.extend(sink::finish_checks(&finished));
+            }
+            Self::SinkNewerField => {
+                let answer = calls.call(sink::DELIVER, &sink::deliver_params(true))?;
+                checks.extend(sink::deliver_checks("newer-engine params", &answer));
             }
         }
         Ok(())

@@ -27,10 +27,10 @@ use crate::products::Product;
 pub(crate) use crate::release_suite::SKEW_JOBS as JOBS;
 
 /// The checks each older minor takes.
-const CHECKS: &str = "compat/skew-checks.toml";
+pub(crate) const CHECKS: &str = "compat/skew-checks.toml";
 
 /// The Journey variants a minor's checks leave out.
-const EXCLUSIONS: &str = "compat/skew-exclusions.toml";
+pub(crate) const EXCLUSIONS: &str = "compat/skew-exclusions.toml";
 
 /// What names the jobs that run the current build against itself.
 const CURRENT: &str = "current";

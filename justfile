@@ -102,8 +102,19 @@ lint-documents:
 # cross-Product names check) and compares the manifest against `language-check`
 # (issue 150).
 docs-samples:
+    #!/usr/bin/env bash
+    set -euo pipefail
     cargo run --quiet --bin xtask -- docs-samples extract
-    cargo run --quiet --bin xtask -- docs-samples check
+    check_args=()
+    if [[ -f "target/docs-site/language-check.json" ]]; then
+      check_args+=(--language-check target/docs-site/language-check.json)
+    fi
+    for count_file in target/docs-samples/counts/*.json; do
+      if [[ -f "$count_file" ]]; then
+        check_args+=(--runner-counts "$count_file")
+      fi
+    done
+    cargo run --quiet --bin xtask -- docs-samples check ${check_args[@]+"${check_args[@]}"}
 
 # The checks of `just lint` that a combination of changes can fail though
 # each change passed them alone: the lockfiles and the workspace-hack match
@@ -1057,6 +1068,21 @@ test suite *packages:
         if $python; then
           uv run pytest "${pytest_order[@]}" ${pytest[@]+"${pytest[@]}"} ${select_pytest[@]+"${select_pytest[@]}"} ${skip_pytest[@]+"${skip_pytest[@]}"} \
             || { code=$?; [[ $code -eq 5 ]] || runner_failed pytest "$code"; }
+        fi
+        if [[ ${#failed_runners[@]} -eq 0 && -f "target/docs-samples/manifest.json" ]]; then
+          docs_check_args=()
+          if [[ -f "target/docs-site/language-check.json" ]]; then
+            docs_check_args+=(--language-check target/docs-site/language-check.json)
+          fi
+          for count_file in target/docs-samples/counts/*.json; do
+            if [[ -f "$count_file" ]]; then
+              docs_check_args+=(--runner-counts "$count_file")
+            fi
+          done
+          if [[ ${#docs_check_args[@]} -gt 0 ]]; then
+            cargo run --quiet --bin xtask -- docs-samples check "${docs_check_args[@]}" \
+              || runner_failed docs-samples-check $?
+          fi
         fi
         if [[ ${#failed_runners[@]} -gt 0 ]]; then
           printf -v named '%s, ' "${failed_runners[@]}"

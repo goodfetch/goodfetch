@@ -627,6 +627,60 @@ impl ClientConnection {
         Ok(EventStream::from_items(stream))
     }
 
+    /// Registers a Product-specific Plugin kind's wire methods and
+    /// `<kind>_unavailable` error builder so incoming engine calls route to
+    /// [`ClientConnection::named_handler_requests`] without `goodfetch-collie-client`
+    /// naming Product-specific kinds (ADRs 0087 and 0104).
+    ///
+    /// ```no_run
+    /// # use goodfetch_collie_client::ClientConnection;
+    /// # use goodfetch_protocol::jsonrpc::{ErrorData, ErrorObject};
+    /// # fn register(connection: &ClientConnection) {
+    /// connection.register_handler_kind("custom", &["custom.call"], |handler| ErrorObject {
+    ///     code: -32000,
+    ///     message: format!("SDK handler `{handler}` left its call unanswered"),
+    ///     data: ErrorData {
+    ///         code: "custom_unavailable".to_owned(),
+    ///         retryable: true,
+    ///         details: Default::default(),
+    ///     },
+    /// });
+    /// # }
+    /// ```
+    pub fn register_handler_kind(
+        &self,
+        kind: &'static str,
+        methods: &'static [&'static str],
+        unavailable: fn(&str) -> goodfetch_protocol::jsonrpc::ErrorObject,
+    ) {
+        self.0.0.streams.register_kind(kind, methods, unavailable);
+    }
+
+    /// Opens the one [`EventStream`] of Plugin-kind calls for a handler `name`
+    /// of kind `kind` declared in `hello.handlers` (ADR 0104).
+    ///
+    /// ```no_run
+    /// # use goodfetch_collie_client::{ClientConnection, Error};
+    /// # fn open_stream(connection: &ClientConnection) -> Result<(), Error> {
+    /// let _stream = connection.named_handler_requests("custom", "mine")?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// `setting_invalid` when `name` was not declared for `kind` or another
+    /// stream is already open for `name`, and `closed` once the Connection has
+    /// ended.
+    pub fn named_handler_requests(
+        &self,
+        kind: &'static str,
+        name: &str,
+    ) -> Result<EventStream<HandlerCall>, Error> {
+        let stream = self.0.0.streams.open_named(kind, name)?;
+        Ok(EventStream::from_items(stream))
+    }
+
     /// Opens the one [`EventStream`] of `secret.resolve` calls for the Secret
     /// provider SDK handler `name` declared in `ConnectOptions` (ADRs 0081
     /// and 0104). Spawns no task; dropping a call unanswered fails it with

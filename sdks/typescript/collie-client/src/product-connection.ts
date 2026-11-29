@@ -14,6 +14,7 @@ import {
   connectLimit,
   type EngineInfo,
   type Reached,
+  type Served,
   type WorkerTarget,
 } from "./client-connection.ts";
 import { checkDeploymentVariables } from "./deployment-variables.ts";
@@ -260,13 +261,20 @@ export function locateEngine<S>(
  * its fix naming this executable's `daemon restart`. A remote Daemon's
  * refusal fails unchanged.
  */
+/** Product-supplied SDK handlers beyond Collie's built-in `extract` kind (ADR 0104). */
+export interface ExtraHandlers {
+  readonly extraHandlers?: Readonly<Record<string, readonly string[]>> | undefined;
+  readonly extraServed?: Readonly<Record<string, Served>> | undefined;
+}
+
 export async function openEngine<S>(
   product: ProductPackage<S>,
   options: ConnectOptions<S>,
+  extra?: ExtraHandlers,
 ): Promise<ClientConnection> {
   options.signal?.throwIfAborted();
   // Read before an engine starts, so a refused option leaves none behind.
-  const own = opening(product, options);
+  const own = opening(product, options, extra);
   const env = options.env ?? processEnvironment();
   checkDeploymentVariables(env);
   const common = { ...own, project: await readProject(options.project, () => process.cwd()) };
@@ -529,13 +537,14 @@ export function openOver<S>(
   product: ProductPackage<S>,
   transport: Transport,
   options: ConnectOverOptions<S>,
+  extra?: ExtraHandlers,
 ): Promise<ClientConnection> {
   return ClientConnection.open({
     transport,
     needs: product.needs,
     errorClasses: product.errorClasses,
     operationNames: product.operationNames,
-    ...opening(product, options),
+    ...opening(product, options, extra),
   });
 }
 
@@ -549,6 +558,8 @@ interface Opening {
   readonly timeout: number | null | undefined;
   readonly logger: Logger | undefined;
   readonly extractors: Readonly<Record<string, ExtractHandler>> | undefined;
+  readonly extraHandlers: Readonly<Record<string, readonly string[]>> | undefined;
+  readonly extraServed: Readonly<Record<string, Served>> | undefined;
   readonly resolveSecret: SecretResolver | undefined;
   /** The project file `connect()` read, which a Connection over a transport a test holds has none of. */
   readonly project?: ProjectFile | undefined;
@@ -562,9 +573,16 @@ interface Opening {
  * a Limit's amount does not turn exactly into the wire's, or the `timeout`
  * is 0, negative, fractional or not finite.
  */
-function opening<S>(product: ProductPackage<S>, options: ConnectOverOptions<S>): Opening {
+function opening<S>(
+  product: ProductPackage<S>,
+  options: ConnectOverOptions<S>,
+  extra?: ExtraHandlers,
+): Opening {
   const { signal, logger, extractors, resolveSecret } = options;
-  if (extractors !== undefined && Object.keys(extractors).length > 0) {
+  const hasExtraHandlers =
+    extra?.extraHandlers !== undefined &&
+    Object.values(extra.extraHandlers).some((names) => names.length > 0);
+  if ((extractors !== undefined && Object.keys(extractors).length > 0) || hasExtraHandlers) {
     refuseHandlersOnEdge({
       operation: "connect",
       names: product.operationNames,
@@ -592,6 +610,8 @@ function opening<S>(product: ProductPackage<S>, options: ConnectOverOptions<S>):
     timeout: timeoutOf(options.timeout, TIMEOUT_CONNECT),
     logger,
     extractors,
+    extraHandlers: extra?.extraHandlers,
+    extraServed: extra?.extraServed,
     resolveSecret,
   };
 }

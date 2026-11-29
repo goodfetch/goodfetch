@@ -2891,3 +2891,19 @@ milestone = "M4 Everything else"
 journey = true
 product = "foxhound"
 status = "active"
+
+[[story]]
+id = 1079
+title = "As a developer, I want `failedRequests({ blocked })` to give exactly what `retryFailed({ blocked })` would re-admit and `retryFailed` to re-admit those requests in the same Run and Datasets with a fresh `crawl.retry.max` and return the count (0 is a count), an ended Run returning to `running`, so that rerunning failures is one call and a no-op is visible (ADRs 0102, 0117; P17)."
+milestone = "M2 Client surfaces"
+journey = true
+product = "foxhound"
+status = "active"
+
+[[story]]
+id = 1088
+title = "As a developer resuming a stopped crawl, I want a resume with a Label no longer declared refused with `label_unknown` before any work, a changed Plan file or seeds refused as `run_conflict`, and `crawl.keep_url_fragment` and the scope fixed for a Run's life, so that a resume continues the same crawl or says it cannot (ADRs 0093, 0102, 0120)."
+milestone = "M2 Client surfaces"
+journey = true
+product = "foxhound"
+status = "active"

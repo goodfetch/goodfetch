@@ -1405,6 +1405,7 @@ enum Command {
     StopConnection(ConnectionId, oneshot::Sender<ConnectionEnded>),
     Outlive(ConnectionId),
     SetSdkHandlers(Option<ConnectionId>, SdkHandlers),
+    SdkHandlers(Option<ConnectionId>, oneshot::Sender<Option<SdkHandlers>>),
     LiveCount(oneshot::Sender<usize>),
     LivePlugins(oneshot::Sender<Vec<(RunId, Arc<RunPlugins>)>>),
     Health(oneshot::Sender<RegistryHealth>),
@@ -1501,7 +1502,7 @@ impl Command {
             | Self::Discard(run_id, _)
             | Self::Edit(run_id, _)
             | Self::RunStorage(run_id, _) => Reach::Run(run_id.clone()),
-            Self::Outlive(_) | Self::SetSdkHandlers(..) => Reach::InOrder,
+            Self::Outlive(_) | Self::SetSdkHandlers(..) | Self::SdkHandlers(..) => Reach::InOrder,
             Self::Drain(..) | Self::StopAll(..) | Self::StopConnection(..) => Reach::Every,
             Self::Ended(..)
             | Self::Checkpointed(..)
@@ -2049,6 +2050,31 @@ impl Runs {
         (&self.secrets, run_secrets(&self.secrets, None))
     }
 
+    /// A scoped [`RunPlugins`] for an on-demand operation outside a live Run
+    /// (such as `sink.probe` or `sink.deliver` against a past Run), using
+    /// `owner` so stopping `owner` stops any Plugin process it started.
+    #[must_use]
+    pub fn outside_a_run_plugins(
+        &self,
+        owner: &Arc<TaskOwner>,
+        run_id: RunId,
+        sdk_handlers: Option<SdkHandlers>,
+    ) -> Arc<RunPlugins> {
+        Arc::new(
+            RunPlugins::new(
+                self.engine.home(),
+                self.engine.places().cloned(),
+                self.limits.product,
+                run_id,
+                (Arc::clone(owner), self.engine.clock()),
+            )
+            .with_audit(self.engine.audit().clone())
+            .with_shim(self.engine.plugin_shim().clone())
+            .with_sdk_handlers(sdk_handlers)
+            .with_sandbox_probe(self.engine.sandbox_probe().clone()),
+        )
+    }
+
     /// What a call outside any Run (such as `identity.import` or
     /// `identity.export`) resolves Secret references through.
     pub fn outside_a_run_secrets(&self) -> RunSecrets {
@@ -2062,14 +2088,11 @@ impl Runs {
     ///
     /// Dropping the future loses only the answer.
     pub async fn saved_identity_max_unused_age(&self) -> Option<Duration> {
-        use goodfetch_protocol::page::identity::{
-            DEFAULT_MAX_UNUSED_AGE_MS, SAVED_IDENTITY_MAX_UNUSED_AGE,
-        };
-        let snapshot = self.engine.settings().snapshot().await;
-        match snapshot.resolved() {
-            Ok(resolved) => resolved.get::<Option<Duration>>(&SAVED_IDENTITY_MAX_UNUSED_AGE),
-            Err(_) => Some(Duration::from_millis(DEFAULT_MAX_UNUSED_AGE_MS)),
-        }
+        self.engine
+            .settings()
+            .snapshot()
+            .await
+            .saved_identity_max_unused_age()
     }
 
     /// Resolves the key-encryption key for writing to the Saved identity store
@@ -2286,6 +2309,9 @@ impl Runs {
         }
         let (settings, kind) = (start.settings.clone(), start.kind);
         let started = self.start_chosen(start, extra_limit_scopes).await;
+        if matches!(started, Ok(Started::New(_))) && self.limits.daemon.is_none() {
+            crate::notification::warn_attached_cookie_expiries(&self.engine).await;
+        }
         if let (Ok(Started::New(run)), Some(rules)) = (&started, &self.clean_up) {
             rules
                 .versions
@@ -3583,6 +3609,25 @@ impl Runs {
             .await;
     }
 
+    /// Returns the SDK handlers registered on this Connection, if any
+    /// (ADR 0104).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future loses only the answer and leaves no state changed.
+    pub async fn sdk_handlers(&self) -> Option<SdkHandlers> {
+        let (answer, answered) = oneshot::channel();
+        if self
+            .commands
+            .send(Command::SdkHandlers(self.connection, answer))
+            .await
+            .is_err()
+        {
+            return None;
+        }
+        answered.await.ok().flatten()
+    }
+
     /// Live Runs currently using the Plugin `name` (ADR 0033, issue 928).
     pub(crate) async fn runs_using_plugin(&self, name: &str) -> Vec<RunId> {
         let (answer, answered) = oneshot::channel();
@@ -4373,9 +4418,7 @@ impl Registry {
                 let (resume, _, _, _) = *resume;
                 let _ = answer.send(Err(RunError::Draining(resume.run_id)));
             }
-            Command::Drain(cause, answer) => {
-                let _ = answer.send(self.drain(cause).await);
-            }
+            Command::Drain(cause, answer) => _ = answer.send(self.drain(cause).await),
             Command::Start(start, connection, answer) => self.start(start, connection, answer),
             Command::Finish(run_id, letting, _, answer) => {
                 let finished = self.finish(&run_id, letting).await;
@@ -4402,18 +4445,18 @@ impl Registry {
                 let _ = answer.send(stopped);
             }
             Command::StopConnection(connection, answer) => {
-                let ended = self.connection_ended(connection).await;
-                let _ = answer.send(ended);
+                _ = answer.send(self.connection_ended(connection).await);
             }
             Command::Outlive(connection) => _ = self.outliving.insert(connection),
             Command::SetSdkHandlers(connection, handlers) => {
-                self.sdk_handlers.insert(connection, handlers);
+                _ = self.sdk_handlers.insert(connection, handlers);
+            }
+            Command::SdkHandlers(connection, answer) => {
+                _ = answer.send(self.sdk_handlers.get(&connection).cloned());
             }
             Command::LiveCount(answer) => _ = answer.send(self.live.len()),
             Command::LivePlugins(answer) => _ = answer.send(self.live_plugins()),
-            Command::Health(answer) => {
-                let _ = answer.send(self.health());
-            }
+            Command::Health(answer) => _ = answer.send(self.health()),
             Command::Folder(run_id, answer) => _ = answer.send(self.folder(&run_id)),
             Command::Governor(answer) => _ = answer.send(self.setup.governor.clone()),
             Command::Live(run_id, answer) => _ = answer.send(self.live_run(run_id)),

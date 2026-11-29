@@ -1,0 +1,3 @@
+{"delivery_id":"run_1/sink/items/1","run_epoch":2}
+{"host":{"security":{"rootless":true}}}
+{"Rootless":true,"SecurityOptions":["name=rootless"]}

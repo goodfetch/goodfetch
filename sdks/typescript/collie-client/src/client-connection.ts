@@ -78,6 +78,7 @@ import { resumable } from "./resumed-stream.ts";
 import { declaredHandlers, serveExtractors } from "./sdk-handlers.ts";
 import {
   carry,
+  extractTraceContext,
   traceContextHooks,
   type TraceContext,
   type TraceContextRunner,
@@ -303,6 +304,10 @@ export interface ClientConnectionOptions {
   readonly logger?: Logger | undefined;
   /** The program's Extractor SDK handlers, keyed by name (ADR 0104). */
   readonly extractors?: Readonly<Record<string, ExtractHandler>> | undefined;
+  /** Additional Plugin-kind SDK handler names declared in `hello.handlers` (e.g. Foxhound's `fetch` and `sink`). */
+  readonly extraHandlers?: Readonly<Record<string, readonly string[]>> | undefined;
+  /** Additional incoming method servers registered before `hello` (e.g. Foxhound's `fetch.request` and `sink.*`). */
+  readonly extraServed?: Readonly<Record<string, Served>> | undefined;
   /** Answers `caller:<name>` Secret references at the moment of use (ADR 0092). */
   readonly resolveSecret?: SecretResolver | undefined;
 }
@@ -417,6 +422,13 @@ export class ClientConnection implements AsyncDisposable {
         "extract.content",
         serveExtractors(options.extractors, () => this.#traceRunner),
       );
+    }
+    if (options.extraServed !== undefined) {
+      for (const [method, handler] of Object.entries(options.extraServed)) {
+        this.serve(method, (rawParams, signal) =>
+          this.#traceRunner(extractTraceContext(rawParams), () => handler(rawParams, signal)),
+        );
+      }
     }
     if (options.resolveSecret !== undefined) {
       this.#served.set(SECRETS_RESOLVE, serveSecretResolver(options.resolveSecret));
@@ -1148,8 +1160,14 @@ export class ClientConnection implements AsyncDisposable {
   }
 
   /** `hello`'s params in the wire's form, naming the log level the engine was last told. */
-  #helloParams({ needs, daemon, settings, extractors }: ClientConnectionOptions): unknown {
-    const handlers = declaredHandlers(extractors);
+  #helloParams({
+    needs,
+    daemon,
+    settings,
+    extractors,
+    extraHandlers,
+  }: ClientConnectionOptions): unknown {
+    const handlers = declaredHandlers(extractors, extraHandlers);
     const params: HelloParams = {
       protocolVersion: PROTOCOL_VERSION,
       surface: "sdk_typescript",

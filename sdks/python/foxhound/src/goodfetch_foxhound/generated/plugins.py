@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
-from .models import FetchRequestParams, FetchRequestResult, SamplePageFilterAdmitParams, SamplePageFilterAdmitResult
+from .models import FetchRequestParams, FetchRequestResult, SamplePageFilterAdmitParams, SamplePageFilterAdmitResult, SinkPluginDeliverParams, SinkPluginDeliverResult, SinkPluginFinishParams, SinkPluginFinishResult, SinkPluginProbeParams, SinkPluginProbeResult
 
 
 class FetchHandler(ABC):
@@ -30,3 +30,22 @@ class SamplePageFilterHandler(ABC):
     @abstractmethod
     async def admit(self, params: SamplePageFilterAdmitParams) -> SamplePageFilterAdmitResult:
         """Says whether the sample crawl visits a page."""
+
+
+class SinkHandler(ABC):
+    """Delivers a crawl's committed Records to an outside destination with ADR 0008's delivery ID and run epoch and ADR 0026's Guarantee-class probe.
+
+    Experimental: outside semver until it is promoted (ADR 0030).
+    """
+
+    @abstractmethod
+    async def probe(self, params: SinkPluginProbeParams) -> SinkPluginProbeResult:
+        """Probes the destination and reports its Guarantee class and per-Dataset watermarks for the Run copy."""
+
+    @abstractmethod
+    async def deliver(self, params: SinkPluginDeliverParams) -> SinkPluginDeliverResult:
+        """Delivers one commit-ordered Record batch carrying its delivery ID, run epoch, write mode and key."""
+
+    @abstractmethod
+    async def finish(self, params: SinkPluginFinishParams) -> SinkPluginFinishResult:
+        """Finalises delivery at the end of a finished Run (such as swapping a `replace` staging target)."""

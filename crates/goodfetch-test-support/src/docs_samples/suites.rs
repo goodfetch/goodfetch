@@ -49,13 +49,12 @@ fn setup_proving_ground_with_browser(env: &TestEnv) -> Result<ProvingGround, Doc
 }
 
 fn observation_count(pg: &ProvingGround) -> Result<usize, DocsSamplesError> {
-    let obs = pg.observations().map_err(|err| DocsSamplesError::Setup {
-        message: format!("reading Proving ground observations: {err}"),
-    })?;
-    Ok(obs
-        .get("requests")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len))
+    let requests = pg
+        .received_requests()
+        .map_err(|err| DocsSamplesError::Setup {
+            message: format!("reading Proving ground observations: {err}"),
+        })?;
+    Ok(requests.of_the_case().count())
 }
 
 fn run_cli_json(binary: &Path, env: &TestEnv, args: &[&str]) -> Result<Value, DocsSamplesError> {

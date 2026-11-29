@@ -8,7 +8,7 @@ products: [collie]
 
 `goodfetch-collie init` writes a starter into a folder: a small project
 whose program opens a page in a browser and prints its title, with a test
-that runs the program on Collie's testing kit. The `browser` starter comes
+that runs the program on Goodfetch Collie's testing kit. The `browser` starter comes
 in TypeScript, Python and Rust.
 
 ```sh

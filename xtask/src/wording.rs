@@ -125,6 +125,10 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
                 if is_opening_checked(&file) {
                     scan_opening_lead(&text, &file, &mut findings);
                 }
+                if is_collie_first_mention_markdown(&file) {
+                    let cleaned = markdown_prose(&strip_non_prose_directives(&text));
+                    scan_first_mention_collie(&cleaned, &Place::Lines(&file), &mut findings);
+                }
             }
             Kind::Contract => {
                 let value: Value =
@@ -150,6 +154,15 @@ pub(crate) fn check(root: &Path) -> Result<Vec<Finding>> {
                     .filter(|(pointer, _)| is_published_field(&prefix, pointer))
                 {
                     scan(&terms, &text, &Place::Field(&file, &pointer), &mut findings);
+                    if is_collie_first_mention_manifest(&file)
+                        && pointer == format!("{prefix}/description")
+                    {
+                        scan_first_mention_collie(
+                            &blank_code_spans(&text),
+                            &Place::Field(&file, &pointer),
+                            &mut findings,
+                        );
+                    }
                 }
             }
         }
@@ -358,9 +371,7 @@ fn markdown_opening(text: &str) -> String {
     if lines.first() == Some(&"---")
         && let Some(end) = lines.iter().skip(1).position(|line| *line == "---")
     {
-        for _ in 0..=(end + 1) {
-            output.push("");
-        }
+        output.extend(std::iter::repeat_n("", end + 2));
         index = end + 2;
     }
     let mut in_fence = false;
@@ -418,6 +429,130 @@ fn scan_opening_lead(text: &str, file: &str, findings: &mut Vec<Finding>) {
                 ),
             ));
         }
+    }
+}
+
+/// Whether `file` is a published Collie Markdown file whose first prose
+/// mention of Collie must read "Goodfetch Collie" (ADRs 0090 and 0097).
+fn is_collie_first_mention_markdown(file: &str) -> bool {
+    if (file.starts_with("docs/") && file != "docs/release-notes-template.md")
+        || (file.starts_with("website/") && file != "website/README.md")
+    {
+        return true;
+    }
+    if file.starts_with("skills/goodfetch-collie") {
+        return true;
+    }
+    let Some(dir) = file.strip_suffix("/README.md") else {
+        return false;
+    };
+    is_published_collie_package_dir(dir)
+}
+
+/// Whether `file` is a published Collie package manifest whose `description`
+/// must use "Goodfetch Collie" at first mention (ADRs 0090 and 0097).
+fn is_collie_first_mention_manifest(file: &str) -> bool {
+    let Some((dir, _)) = file.rsplit_once('/') else {
+        return false;
+    };
+    is_published_collie_package_dir(dir)
+}
+
+/// Whether `dir` is a published Collie package directory (excluding internal
+/// support crates/packages such as `integrations/collie/core`).
+fn is_published_collie_package_dir(dir: &str) -> bool {
+    if dir == "integrations/collie/core" || dir.contains("/tests/") {
+        return false;
+    }
+    matches!(
+        dir,
+        "crates/goodfetch-collie"
+            | "crates/goodfetch-collie-client"
+            | "sdks/typescript/collie"
+            | "sdks/typescript/collie-client"
+            | "sdks/python/collie"
+            | "sdks/python/collie-client"
+    ) || dir.starts_with("adapters/collie/")
+        || dir.starts_with("integrations/collie/")
+}
+
+/// Blanks YAML front matter `products:` lines and MDX `{/* ... */}` comments
+/// while preserving 1-based line numbers.
+fn strip_non_prose_directives(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut output: Vec<String> = Vec::with_capacity(lines.len());
+    let mut in_front_matter = false;
+    let mut in_products = false;
+    for (index, &line) in lines.iter().enumerate() {
+        if index == 0 && line == "---" {
+            in_front_matter = true;
+            output.push(String::new());
+            continue;
+        }
+        if in_front_matter {
+            if line == "---" {
+                in_front_matter = false;
+                in_products = false;
+                output.push(String::new());
+                continue;
+            }
+            let continues = line.starts_with(' ') || line.starts_with('-') || line.is_empty();
+            if line.starts_with("products:") || (in_products && continues) {
+                in_products = true;
+                output.push(String::new());
+                continue;
+            }
+            in_products = false;
+            output.push(line.to_owned());
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.starts_with("{/*") && trimmed.ends_with("*/}") {
+            output.push(String::new());
+        } else {
+            output.push(line.to_owned());
+        }
+    }
+    output.join("\n")
+}
+
+/// Fails when "Collie" appears in prose before "Goodfetch Collie" (ADRs 0090
+/// and 0097). Package identifiers such as `@goodfetch/collie`,
+/// `goodfetch-collie` and `goodfetch_collie` are skipped so they neither fail
+/// nor satisfy the prose first-mention rule.
+fn scan_first_mention_collie(prose: &str, place: &Place<'_>, findings: &mut Vec<Finding>) {
+    let mut cleaned = String::with_capacity(prose.len());
+    for line in prose.lines() {
+        for piece in line.split_inclusive(char::is_whitespace) {
+            let trimmed = piece.trim_end_matches(char::is_whitespace);
+            let trailing = &piece[trimmed.len()..];
+            if trimmed.contains(['/', '-', '_']) {
+                cleaned.extend(std::iter::repeat_n(' ', trimmed.chars().count()));
+            } else {
+                cleaned.push_str(trimmed);
+            }
+            cleaned.push_str(trailing);
+        }
+        cleaned.push('\n');
+    }
+    let tokens = tokens(&cleaned);
+    for (index, token) in tokens.iter().enumerate() {
+        if token.word != "collie" {
+            continue;
+        }
+        let preceded_by_goodfetch = index > 0 && tokens[index - 1].word == "goodfetch";
+        if !preceded_by_goodfetch {
+            let subject = match place {
+                Place::Lines(file) => format!("{file}:{}", token.line),
+                Place::Field(file, pointer) => format!("{file}#{pointer}"),
+            };
+            findings.push(Finding::new(
+                "wording",
+                subject,
+                "first mention of Collie in published text must be \"Goodfetch Collie\" (ADRs 0090 and 0097)",
+            ));
+        }
+        break;
     }
 }
 

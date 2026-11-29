@@ -1,12 +1,12 @@
 ---
 title: Testing
-description: Test a program offline with Collie's testing kit and a Response recording, in your own test runner.
+description: Test a program offline with Goodfetch Collie's testing kit and a Response recording, in your own test runner.
 products: [collie]
 ---
 
 # Testing
 
-This guide is for a person testing a program written against Collie's SDK API without reaching live sites.
+This guide is for a person testing a program written against Goodfetch Collie's SDK API without reaching live sites.
 
 ## Response recordings, not the Response cache
 

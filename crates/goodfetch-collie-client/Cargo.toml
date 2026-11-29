@@ -1,6 +1,6 @@
 [package]
 name = "goodfetch-collie-client"
-description = "Collie's client crate (spec #606, ADR 0095): the Connection to an engine, its transport and the call builders, with no engine; the SDK crates build on it."
+description = "Goodfetch Collie's client crate (spec #606, ADR 0095): the Connection to an engine, its transport and the call builders, with no engine; the SDK crates build on it."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

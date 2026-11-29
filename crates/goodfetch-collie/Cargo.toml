@@ -1,6 +1,6 @@
 [package]
 name = "goodfetch-collie"
-description = "Collie, Goodfetch's Product for browser automation: its executable and its composition of the engine (ADRs 0087, 0090 and 0094)."
+description = "Goodfetch Collie, the Product for browser automation: its executable and its composition of the engine (ADRs 0087, 0090 and 0094)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

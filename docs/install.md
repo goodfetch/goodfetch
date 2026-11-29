@@ -1,6 +1,6 @@
 ---
 title: Install
-description: Install Collie's Rust crate and its executable, the tools a build from source needs, and the way to the release's signed archive.
+description: Install Goodfetch Collie's SDKs, Rust crate and executable, the tools a build from source needs, and the way to the release's signed archive.
 products: [collie]
 ---
 

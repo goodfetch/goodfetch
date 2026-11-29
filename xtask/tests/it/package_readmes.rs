@@ -5,6 +5,7 @@
 //! - Collie client package READMEs state when to install them directly;
 //! - install pages read measured download sizes from release artifacts at
 //!   build time rather than quoting ceilings (ADR 0097).
+//!
 //! Covers: story:11-279, story:11-287
 
 use std::path::Path;

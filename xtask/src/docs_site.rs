@@ -21,6 +21,7 @@
 )]
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -260,12 +261,11 @@ fn format_megabytes(bytes: u64) -> String {
 /// Renders the measured download sizes table for `product` from the release
 /// size report artifact (ADR 0097), never quoting size ceilings.
 fn render_release_sizes(root: &Path, product: Product) -> Result<String> {
-    let report_path = match std::env::var_os("GOODFETCH_RELEASE_SIZE_REPORT") {
-        Some(path) => Some(Path::new(&path).to_path_buf()),
-        None => {
-            let default = root.join("target/release-sizes.json");
-            default.is_file().then_some(default)
-        }
+    let report_path = if let Some(path) = std::env::var_os("GOODFETCH_RELEASE_SIZE_REPORT") {
+        Some(Path::new(&path).to_path_buf())
+    } else {
+        let default = root.join("target/release-sizes.json");
+        default.is_file().then_some(default)
     };
     let Some(path) = report_path else {
         return Ok(
@@ -299,7 +299,7 @@ fn render_release_sizes(root: &Path, product: Product) -> Result<String> {
     for file in rows {
         let target = file.target.as_deref().unwrap_or("—");
         let size = format_megabytes(file.bytes);
-        out.push_str(&format!("| `{target}` | `{}` | {size} |\n", file.name));
+        let _ = writeln!(out, "| `{target}` | `{}` | {size} |", file.name);
     }
     Ok(out)
 }

@@ -62,7 +62,7 @@ kept as received (ADR 0079).
 - `partitioned_crawl`: Every Partition of a Partitioned crawl (ADR 0054).
 """
 
-NotificationEvent: TypeAlias = CollieNotificationEvent | Literal["dataset_schema_changed", "records_changed", "sink_behind", "sink_failed", "sink_paused", "sink_recovered"]
+NotificationEvent: TypeAlias = CollieNotificationEvent | Literal["dataset_schema_changed", "records_changed", "sink_auth_expired", "sink_behind", "sink_failed", "sink_paused", "sink_recovered"]
 """A `notification_event`, a type both Products share (ADR 0095).
 
 Collie's values and Foxhound's own below; a value this package does not know is
@@ -70,6 +70,7 @@ kept as received (ADR 0079).
 
 - `dataset_schema_changed`: A Dataset's schema changed.
 - `records_changed`: A Run's Records changed against its Baseline.
+- `sink_auth_expired`: A Sink's destination credential expired or was refused.
 - `sink_behind`: A Sink fell behind its Run.
 - `sink_failed`: A Sink failed.
 - `sink_paused`: A Sink was paused.

@@ -342,6 +342,19 @@ impl ChannelSettings {
         }
         Ok(settings)
     }
+
+    /// For a configured `webhook` channel, returns its destination URL Secret
+    /// reference, signing-secret reference, and payload form (`Full` by default).
+    #[must_use]
+    pub fn webhook_delivery(&self) -> Option<(&str, &str, WebhookPayload)> {
+        if self.channel_type.as_deref() != Some(WEBHOOK) {
+            return None;
+        }
+        let url = self.url.as_deref()?;
+        let webhook = self.webhook.as_ref()?;
+        let secret = webhook.secret.as_deref()?;
+        Some((url, secret, webhook.payload.unwrap_or_default()))
+    }
 }
 
 /// Whether an `email` channel's keys name its provider, its addresses and
@@ -562,9 +575,10 @@ impl JsonSchema for NotificationEvent {
 }
 
 impl NotificationEvent {
-    /// The attention set: the events a channel with no `events` receives
-    /// (ADRs 0027 and 0029), what needs a person rather than what went
-    /// well.
+    /// The attention set: the Collie events a channel with no `events` receives
+    /// (ADRs 0027, 0029 and 0095), what needs a person rather than what went
+    /// well. Foxhound's own attention-set additions live in
+    /// `goodfetch_protocol::foxhound::notifications::ATTENTION`.
     pub const ATTENTION: [Self; 13] = [
         Self::RUN_FAILED,
         Self::RUN_STOPPED,
@@ -648,6 +662,31 @@ pub enum ChannelTarget<'a> {
     Other(&'a str),
 }
 
+/// Event names Foxhound adds to the default attention set (kept in sync with
+/// `crate::foxhound::notifications::ATTENTION` by a unit test there, so this
+/// module stays free of a `notifications -> foxhound` import).
+const FOXHOUND_ATTENTION_NAMES: [&str; 3] = ["sink_failed", "sink_behind", "sink_auth_expired"];
+
+/// Whether `event` belongs to the default attention set for `product`:
+/// Collie's 13 attention events for both Products, plus Foxhound's Sink
+/// attention events when `product` is [`Product::Foxhound`] (ADRs 0027, 0029
+/// and 0095).
+#[must_use]
+pub fn is_attention_for(event: NotificationEvent, product: crate::catalog::Product) -> bool {
+    NotificationEvent::ATTENTION.contains(&event)
+        || (product == crate::catalog::Product::Foxhound
+            && FOXHOUND_ATTENTION_NAMES.contains(&event.as_str()))
+}
+
+/// Whether `event` belongs to any Product's default attention set (ADRs 0027,
+/// 0029 and 0095). Kept as a free function rather than on
+/// [`NotificationEvent`] so Collie's SDK surface stays Collie-only.
+#[must_use]
+pub fn is_default_attention(event: NotificationEvent) -> bool {
+    NotificationEvent::ATTENTION.contains(&event)
+        || FOXHOUND_ATTENTION_NAMES.contains(&event.as_str())
+}
+
 impl ChannelSettings {
     /// Whether the channel receives `event`: one its `events` names, or
     /// one of the attention set when it names none.
@@ -716,6 +755,16 @@ impl ChannelSettings {
                     .map_or(ChannelTarget::Incomplete, ChannelTarget::Email),
             ),
             other => Some(ChannelTarget::Other(other)),
+        }
+    }
+
+    /// Whether the channel receives `event` on `product`: one its `events`
+    /// names, or `product`'s default attention set when it names none.
+    #[must_use]
+    pub fn receives_for(&self, event: NotificationEvent, product: crate::catalog::Product) -> bool {
+        match &self.events {
+            Some(events) => events.iter().any(|name| name == event.as_str()),
+            None => is_attention_for(event, product),
         }
     }
 }

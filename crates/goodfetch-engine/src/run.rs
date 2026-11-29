@@ -81,7 +81,8 @@ use crate::runs::{
 };
 use crate::secrets::secret_error;
 use crate::settings::{
-    self, Opening, Resolved, RunSettings, SettingsError, beneath_connection, check_scope,
+    self, Opening, Resolved, RunSettings, SettingsError, beneath_connection,
+    beneath_connection_for_run, check_scope,
 };
 
 pub mod accounts;
@@ -1219,6 +1220,42 @@ fn check_accept_plugin_change_surface(
     Ok(())
 }
 
+async fn open_collie_run_settings(
+    project: Option<goodfetch_protocol::settings::ProjectSettings>,
+    raw_settings: &serde_json::Map<String, serde_json::Value>,
+    context: &CallContext,
+) -> Result<crate::settings::RunSettings, CallError> {
+    let engine = context.identity().product;
+    let refused = |error: SettingsError| settings_error(&error, context);
+    check_scope(raw_settings, SettingScope::Run, engine).map_err(refused)?;
+    let (collie_settings, inherited_unapplied) = beneath_connection_for_run(
+        context.connection_settings(),
+        raw_settings,
+        engine,
+        Product::Collie,
+    )
+    .map_err(refused)?;
+    let (settings, _) = context
+        .engine()
+        .settings()
+        .open(Opening {
+            run: Some(Product::Collie),
+            project,
+            recipe: None,
+            settings: collie_settings,
+            origin: Some(run_origin(context.surface())),
+            registered: context.registered_settings().clone(),
+            acting_for_model: context.surface().acts_for_model(),
+            exposed: context.exposed(),
+        })
+        .await
+        .map_err(|error| settings_error(&error, context))?;
+    let settings = settings.with_unapplied(inherited_unapplied);
+    check_run_plugins_in_product(raw_settings, context).await?;
+    check_run_extractor_known(settings.resolved(), context).await?;
+    Ok(settings)
+}
+
 async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarted, CallError> {
     check_accept_plugin_change_surface(&params.accept_plugin_change, &context)?;
     let run_id = run_id(params.run_id.as_deref())?;
@@ -1237,23 +1274,7 @@ async fn start(params: RunStartParams, context: CallContext) -> Result<RunStarte
     let recording_bytes = params.recording_bytes;
     let inputs = start_inputs(params.plan, params.recording);
     let limits = StartLimits::checked(params.limits, run_id.as_ref(), &context).await?;
-    let (settings, _) = context
-        .engine()
-        .settings()
-        .open(Opening {
-            run: Some(Product::Collie),
-            project: params.project,
-            recipe: None,
-            settings: run_layer(&params.settings, &context)?,
-            origin: Some(run_origin(context.surface())),
-            registered: context.registered_settings().clone(),
-            acting_for_model: context.surface().acts_for_model(),
-            exposed: context.exposed(),
-        })
-        .await
-        .map_err(|error| settings_error(&error, &context))?;
-    check_run_plugins_in_product(&params.settings, &context).await?;
-    check_run_extractor_known(settings.resolved(), &context).await?;
+    let settings = open_collie_run_settings(params.project, &params.settings, &context).await?;
     let prepared = prepare_recording(
         recording_mode,
         recording_bytes,

@@ -25,11 +25,16 @@ use goodfetch_protocol::http_listener::{
 };
 use goodfetch_protocol::jsonrpc::{ProtocolFailure, TraceContext};
 use goodfetch_protocol::run::RunId;
+
+mod records;
 use http_body_util::{BodyExt as _, Full, LengthLimitError, Limited};
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
+use records::{
+    parse_optional_hello_headers, parse_records_path, parse_records_query, parse_records_segments,
+};
 use secrecy::{ExposeSecret as _, SecretString};
 use serde_json::Map;
 use tokio::sync::{Semaphore, mpsc};
@@ -41,8 +46,9 @@ use crate::engine_context::EngineContext;
 use crate::events::Events;
 use crate::framing::MAX_MESSAGE_BYTES;
 use crate::rpc::{
-    Dispatch, HttpAnswer, HttpContext, HttpRequest, HttpStatus, SseStream, check_http_hello,
-    http_error_bytes, open_sse_stream, serve_http_request, terminate_tls,
+    Dispatch, HttpAnswer, HttpContext, HttpRecordsRequest, HttpRequest, HttpStatus, SseStream,
+    check_http_hello, http_error_bytes, open_sse_stream, serve_http_records, serve_http_request,
+    terminate_tls,
 };
 use crate::runs::{ConnectionId, Runs};
 use crate::sync::{AtomicU64, Ordering};
@@ -323,6 +329,7 @@ impl Serving {
         match request.uri().path() {
             RPC_PATH => self.answer_rpc(request).await,
             EVENTS_PATH => self.answer_events(&request).await,
+            path if parse_records_path(path).is_some() => self.answer_records(&request).await,
             path if path.starts_with(WEBSUB_PATH)
                 && path
                     .strip_prefix(WEBSUB_PATH)
@@ -519,6 +526,107 @@ impl Serving {
         }
     }
 
+    /// Serves `GET /v1/runs/<run>/datasets/<dataset>/records?from=<n>&to=<m>`
+    /// (ADRs 0027, 0049 and 0140; spec #611, issue 1525): shares bearer token,
+    /// `Host`/`Origin` and `hello` header checks with `POST /v1/rpc` and
+    /// dispatches `run.records` once through `composition`.
+    async fn answer_records(&self, request: &Request<Incoming>) -> Response<HttpBody> {
+        if request.method() != Method::GET {
+            return self.method_not_allowed(
+                "`/v1/runs/<run>/datasets/<dataset>/records` accepts `GET` only",
+                "GET",
+            );
+        }
+        let headers = request.headers();
+        if let Some(unauthorized) = self.check_token(request.uri().query(), headers).await {
+            return unauthorized;
+        }
+        let hello = match parse_optional_hello_headers(
+            headers,
+            &self.daemon.dispatch.identity.product_version,
+        ) {
+            Ok(hello) => hello,
+            Err(error) => {
+                return self.json_error(StatusCode::BAD_REQUEST, &error, Form::Catalog);
+            }
+        };
+        let form = hello
+            .as_ref()
+            .and_then(|hello| hello.form)
+            .unwrap_or(Form::Catalog);
+        let Some((raw_run, raw_dataset)) = parse_records_path(request.uri().path()) else {
+            return self.json_error(
+                StatusCode::NOT_FOUND,
+                &CallError::protocol(ProtocolFailure::InvalidRequest, "route not found"),
+                form,
+            );
+        };
+        let (run_id, dataset) = match parse_records_segments(raw_run, raw_dataset) {
+            Ok(parsed) => parsed,
+            Err(error) => return self.json_error(StatusCode::BAD_REQUEST, &error, form),
+        };
+        let (from, to) = match parse_records_query(request.uri().query()) {
+            Ok(range) => range,
+            Err(error) => return self.json_error(StatusCode::BAD_REQUEST, &error, form),
+        };
+        let fallback_trace = extract_trace_headers(headers);
+        let answer = self
+            .dispatch_records(HttpRecordsRequest {
+                hello,
+                run_id,
+                dataset,
+                from,
+                to,
+                fallback_trace,
+            })
+            .await;
+        http_response(answer)
+    }
+
+    async fn open_http_connection(&self) -> (u64, crate::runs::Runs, TaskOwner, HttpContext) {
+        let id = self
+            .daemon
+            .next_connection_id
+            .fetch_add(1, Ordering::Relaxed);
+        let closing = Closing::default();
+        let _ = self.daemon.opened.send((id, closing.clone())).await;
+        let daemon = (self.daemon.open_connection)(id, closing);
+        let runs = self.daemon.runs.on_connection(id);
+        let request_owner = self.owner.child_for(OwnerKind::Connection);
+        let context = HttpContext {
+            dispatch: Arc::clone(&self.daemon.dispatch),
+            runs: runs.clone(),
+            events: self.daemon.events.clone(),
+            daemon,
+            exposed: self.exposed,
+            engine: self.daemon.engine.clone(),
+        };
+        (id, runs, request_owner, context)
+    }
+
+    async fn close_http_connection(
+        &self,
+        id: u64,
+        runs: &crate::runs::Runs,
+        request_owner: TaskOwner,
+    ) -> crate::runs::Outliving {
+        request_owner.stop().await;
+        let outliving = runs.stop_connection(id).await;
+        tokio::select! {
+            biased;
+            _ = self.daemon.ended.send(id) => {}
+            () = self.owner.token().cancelled() => {}
+        }
+        outliving
+    }
+
+    async fn dispatch_records(&self, request: HttpRecordsRequest) -> HttpAnswer {
+        let (id, runs, request_owner, context) = self.open_http_connection().await;
+        let answer = serve_http_records(context, request, &request_owner).await;
+        let _ = self.close_http_connection(id, &runs, request_owner).await;
+        answer
+    }
+
     fn method_not_allowed(&self, message: &str, allow: &'static str) -> Response<HttpBody> {
         let mut response = self.json_error(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -572,31 +680,9 @@ impl Serving {
     /// Connection carriage, keeping any Run it starts alive after the HTTP
     /// response completes.
     async fn dispatch_rpc(&self, request: HttpRequest) -> HttpAnswer {
-        let id = self
-            .daemon
-            .next_connection_id
-            .fetch_add(1, Ordering::Relaxed);
-        let closing = Closing::default();
-        let _ = self.daemon.opened.send((id, closing.clone())).await;
-        let daemon = (self.daemon.open_connection)(id, closing);
-        let runs = self.daemon.runs.on_connection(id);
-        let request_owner = self.owner.child_for(OwnerKind::Connection);
-        let context = HttpContext {
-            dispatch: Arc::clone(&self.daemon.dispatch),
-            runs: runs.clone(),
-            events: self.daemon.events.clone(),
-            daemon,
-            exposed: self.exposed,
-            engine: self.daemon.engine.clone(),
-        };
+        let (id, runs, request_owner, context) = self.open_http_connection().await;
         let answer = serve_http_request(context, request, &request_owner).await;
-        request_owner.stop().await;
-        let outliving = runs.stop_connection(id).await;
-        tokio::select! {
-            biased;
-            _ = self.daemon.ended.send(id) => {}
-            () = self.owner.token().cancelled() => {}
-        }
+        let outliving = self.close_http_connection(id, &runs, request_owner).await;
         if !outliving.is_empty() && !self.owner.token().is_cancelled() {
             let held = (self.daemon.hold_outliving)();
             let stopping = self.owner.token().clone();
@@ -762,30 +848,7 @@ fn parse_hello_headers(
             format!("invalid `Goodfetch-Product` header `{product_text}`"),
         )
     })?;
-    let form = match headers.get(HEADER_FORM) {
-        None => Form::Catalog,
-        Some(value) => {
-            let text = value
-                .to_str()
-                .map_err(|_| {
-                    CallError::protocol(
-                        ProtocolFailure::InvalidParams,
-                        "`Goodfetch-Form` header is not valid UTF-8",
-                    )
-                })?
-                .trim();
-            if text.is_empty() {
-                Form::Catalog
-            } else {
-                parse_form(text).ok_or_else(|| {
-                    CallError::protocol(
-                        ProtocolFailure::InvalidParams,
-                        format!("invalid `Goodfetch-Form` header `{text}`"),
-                    )
-                })?
-            }
-        }
-    };
+    let form = parse_form_header(headers)?;
     Ok(HelloParams {
         protocol_version,
         surface: Surface::HttpListener,
@@ -799,6 +862,33 @@ fn parse_hello_headers(
         handlers: BTreeMap::new(),
         keep_daemon_alive: false,
     })
+}
+
+pub(super) fn parse_form_header(headers: &HeaderMap) -> Result<Form, CallError> {
+    match headers.get(HEADER_FORM) {
+        None => Ok(Form::Catalog),
+        Some(value) => {
+            let text = value
+                .to_str()
+                .map_err(|_| {
+                    CallError::protocol(
+                        ProtocolFailure::InvalidParams,
+                        "`Goodfetch-Form` header is not valid UTF-8",
+                    )
+                })?
+                .trim();
+            if text.is_empty() {
+                Ok(Form::Catalog)
+            } else {
+                parse_form(text).ok_or_else(|| {
+                    CallError::protocol(
+                        ProtocolFailure::InvalidParams,
+                        format!("invalid `Goodfetch-Form` header `{text}`"),
+                    )
+                })
+            }
+        }
+    }
 }
 
 /// Extracts optional W3C Trace Context headers (`traceparent` and `tracestate`)
@@ -848,6 +938,8 @@ fn http_response(answer: HttpAnswer) -> Response<HttpBody> {
         HttpStatus::Ok => StatusCode::OK,
         HttpStatus::Accepted => StatusCode::ACCEPTED,
         HttpStatus::BadRequest => StatusCode::BAD_REQUEST,
+        HttpStatus::NotFound => StatusCode::NOT_FOUND,
+        HttpStatus::InternalServerError => StatusCode::INTERNAL_SERVER_ERROR,
     };
     json_response(status, answer.body)
 }

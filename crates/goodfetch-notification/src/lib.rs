@@ -16,6 +16,7 @@
 
 pub mod api;
 pub mod chat;
+pub mod dispatch;
 pub mod dispatcher;
 pub mod driver;
 pub mod email;

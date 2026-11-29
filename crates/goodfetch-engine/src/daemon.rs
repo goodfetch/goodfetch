@@ -714,6 +714,16 @@ async fn start_auxiliaries(
     serving.metrics.draining(false);
     record_termination(serving, shared).await;
     if let Some(http) = &http_listener {
+        let scheme = match &http.exposure.termination {
+            crate::endpoint::Termination::Tls(_) | crate::endpoint::Termination::Upstream(_) => {
+                "https"
+            }
+            crate::endpoint::Termination::Plain => "http",
+        };
+        let authority = http.exposure.authorities.advertised(http.bound);
+        serving
+            .engine
+            .set_http_listener_origin(format!("{scheme}://{authority}"));
         http.exposure
             .record_upstream(
                 serving.engine.audit(),

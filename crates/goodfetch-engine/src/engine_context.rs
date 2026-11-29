@@ -18,7 +18,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, OnceLock, PoisonError};
 
 use std::time::SystemTime;
 
@@ -745,6 +745,7 @@ struct Held {
     plugin_attestation_trust_root: AttestationTrustRoot,
     plugin_shim: PluginShim,
     masks: Masks,
+    http_listener_origin: OnceLock<String>,
 }
 
 impl std::fmt::Debug for EngineContext {
@@ -836,6 +837,7 @@ impl EngineContext {
                 plugin_attestation_trust_root,
                 plugin_shim,
                 masks,
+                http_listener_origin: OnceLock::new(),
             }),
         }
     }
@@ -1421,6 +1423,18 @@ impl EngineContext {
             Some(broadcaster) => broadcaster.check_named_token(token_sha256.to_owned()).await,
             None => Ok(None),
         }
+    }
+
+    /// Records the Daemon's bound HTTP listener origin (such as
+    /// `http://127.0.0.1:7801`, never carrying any credential) once started.
+    pub(crate) fn set_http_listener_origin(&self, origin: String) {
+        let _ = self.held.http_listener_origin.set(origin);
+    }
+
+    /// The Daemon's bound HTTP listener origin, when `http_listener.enabled`
+    /// is on (ADR 0027); used by thin webhook Sinks to build `fetch_url`.
+    pub fn http_listener_origin(&self) -> Option<&str> {
+        self.held.http_listener_origin.get().map(String::as_str)
     }
 }
 

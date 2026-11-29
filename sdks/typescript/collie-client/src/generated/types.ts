@@ -5108,6 +5108,12 @@ export interface ExplainedSetting {
    */
   fixedForRun?: boolean;
   /**
+   * For `sinks`, the names of inherited Sinks that are inactive for this
+   * Run because none of their Datasets are declared by the crawl (or the
+   * Run is a Collie Run), in name order (ADR 0103).
+   */
+  inactive?: string[];
+  /**
    * Its key.
    */
   key: string;

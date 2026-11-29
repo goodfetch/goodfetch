@@ -4362,3 +4362,9 @@ export function settingsOnWire(settings: FoxhoundSettings | undefined): Settings
 export function warnDeprecatedSettings(settings: SettingsOnWire | undefined): void {
   warnDeprecatedOnWire(settings, DEPRECATED_SETTINGS);
 }
+
+/** One Sink's entry in `sinks.<name>.*` (ADRs 0026 and 0103). */
+export type SinkSettings = NonNullable<FoxhoundSettings["sinks"]>[string];
+
+/** One Dataset's entry in `datasets.<name>.*` (ADR 0016). */
+export type DatasetSettings = NonNullable<FoxhoundSettings["datasets"]>[string];

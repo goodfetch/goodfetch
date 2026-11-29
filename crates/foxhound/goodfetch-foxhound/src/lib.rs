@@ -54,10 +54,10 @@ pub mod testing;
 
 pub use composition::{composition, composition_with};
 pub use crawl::{
-    AddSeed, AddSeeds, AttemptRun, Crawl, CrawlCall, CrawlContext, CrawlRun, CrawlTarget, Dataset,
-    DatasetDeclaration, DatasetRecord, Enqueue, EnqueueLinks, Export, ExportDataset, Label,
-    LabelDeclaration, LinkPayload, ReadFailedRequests, ReadOutcomes, ReadRecords,
-    ReadRejectedRecords, RetryFailed, Seed, StartCrawl,
+    AddSeed, AddSeeds, AttemptRun, Crawl, CrawlCall, CrawlContext, CrawlRun, CrawlRunView,
+    CrawlTarget, Dataset, DatasetDeclaration, DatasetRecord, Enqueue, EnqueueLinks, Export,
+    ExportDataset, Label, LabelDeclaration, LinkPayload, ReadFailedRequests, ReadOutcomes,
+    ReadRecords, ReadRejectedRecords, RetryFailed, Seed, StartCrawl,
 };
 pub use foxhound::{ConnectOptions, Foxhound, PAID_FETCHES};
 pub use goodfetch_collie::{EngineChoice, EngineFallback, EngineInfo, EngineKind, RemoteDaemon};
@@ -70,6 +70,7 @@ pub use goodfetch_collie_client::{
     verify_webhook_with,
 };
 pub use goodfetch_protocol::foxhound::crawl::CrawlExtraction;
+pub use goodfetch_protocol::foxhound::dataset::DatasetSettings;
 pub use goodfetch_protocol::foxhound::declaration::CrawlDeclaration;
 /// Foxhound's Error codes, each a value of [`ErrorCode`] (ADR 0099):
 /// `error_code::HANDLER_FAILED` equals the code of an error read from the
@@ -81,6 +82,9 @@ pub use goodfetch_protocol::foxhound::export::{
 pub use goodfetch_protocol::foxhound::frontier::{
     Enqueued, EnqueuedLink, EnqueuedLinks, HttpMethod, MatchedLink, NotAddedReason,
 };
+/// Foxhound's Notification events, each a value of [`NotificationEvent`]
+/// (ADR 0095).
+pub use goodfetch_protocol::foxhound::notifications as notification_event;
 pub use goodfetch_protocol::foxhound::outcomes::{
     AttemptError, CrawlRequestOutcome, NothingCommitted, OutcomeKind, OutcomeRequest,
     OutcomesAfter, SkipReason,
@@ -89,7 +93,12 @@ pub use goodfetch_protocol::foxhound::progress::{CrawlRunProgress, RequestProgre
 pub use goodfetch_protocol::foxhound::provenance::RecordProvenance;
 pub use goodfetch_protocol::foxhound::rejections::RejectedRecord;
 pub use goodfetch_protocol::foxhound::report::{
-    CrawlRunReport, DomainFreshness, FreshnessReport, RequestCounts, RunReportSoFar,
+    CrawlRunReport, DomainFreshness, FreshnessReport, RequestCounts, RunReportSoFar, SinkReport,
+};
+pub use goodfetch_protocol::foxhound::sink::{
+    DeliveredAs, GuaranteeClass, OnSinkFailure, SchemaContract, SinkBatch, SinkEmbedding,
+    SinkFilePart, SinkFiles, SinkRate, SinkSchema, SinkSettings, SinkStatus, SinkType, SinkWebhook,
+    WebhookPayload, WriteMode,
 };
 pub use goodfetch_protocol::notifications::{
     FullNotification, NotificationData, NotificationEvent, NotificationPayload, ThinNotification,

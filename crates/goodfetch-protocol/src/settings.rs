@@ -426,6 +426,12 @@ pub struct ExplainedSetting {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub yields_to: Option<SettingLimit>,
+    /// For `sinks`, the names of inherited Sinks that are inactive for this
+    /// Run because none of their Datasets are declared by the crawl (or the
+    /// Run is a Collie Run), in name order (ADR 0103).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub inactive: Vec<String>,
 }
 
 /// What `config.explain` answers and `config explain --json` prints:

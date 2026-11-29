@@ -187,7 +187,8 @@ async fn deliver_backlog(
                     dead_letters::record(connection, entry, &masks_for_write)?;
                 }
                 for notification in &notifications {
-                    report::record_notification(connection, notification, &masks_for_write)?;
+                    let _ =
+                        report::record_notification(connection, notification, &masks_for_write)?;
                 }
                 for (dataset, number) in &acknowledged {
                     goodfetch_dataset::acknowledge_sink(
@@ -301,6 +302,7 @@ async fn open_deliver_driver(
         write_timeout: sink_write_timeout(resolved),
         run_id: Some(run_id),
         endpoint: &endpoint,
+        http_listener_origin: context.engine().http_listener_origin(),
         files_rotation: None,
     };
     let run_copy = RunCopy {
@@ -441,7 +443,7 @@ async fn persist_action_output(
                 dead_letters::record(connection, entry, &masks)?;
             }
             for notification in &output.notifications {
-                report::record_notification(connection, notification, &masks)?;
+                let _ = report::record_notification(connection, notification, &masks)?;
             }
             let remaining = u64::try_from(dead_letters::list(connection, &sink_for_write)?.len())
                 .unwrap_or(u64::MAX);

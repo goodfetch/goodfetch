@@ -8,6 +8,10 @@
 //! in place of the older copy's. Under a keyed write mode it gives each
 //! Record its key's values, from the Sink's own key or its Dataset's
 //! (ADR 0103).
+//!
+//! Size: one Sink delivery state machine (`Driver<S>` probe/reprobe,
+//! batched Record reading and writes, retry/pause/failure transitions,
+//! dead-letter retries, and Run-end finish).
 
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime};
@@ -142,6 +146,10 @@ pub struct Driver<S> {
     /// Whether the Sink was resumed after a pause so its next successful
     /// delivery queues a `sink_recovered` Notification.
     was_paused: bool,
+    /// Whether the Sink is currently behind its Run so entering `Behind`
+    /// notifies once and the next successful delivery queues `sink_recovered`
+    /// (ADR 0027; issue 1527).
+    was_behind: bool,
     /// Whether any Record was dead-lettered during this Run.
     had_rejections: bool,
     /// How many Records were written successfully by this driver.
@@ -260,6 +268,7 @@ impl<S: Primitives> Driver<S> {
             next_retry_at: None,
             paused: None,
             was_paused: false,
+            was_behind: false,
             had_rejections: false,
             delivered_count: 0,
             outside_dedup_window: 0,
@@ -530,8 +539,9 @@ impl<S: Primitives> Driver<S> {
         self.delivered = Some(delivered);
         self.retry_state.clear();
         self.next_retry_at = None;
-        if self.was_paused {
+        if self.was_paused || self.was_behind {
             self.was_paused = false;
+            self.was_behind = false;
             self.notifications.push(SinkNotification {
                 sink: self.sink_name.clone(),
                 run_id: self.run.run_id.clone(),
@@ -735,6 +745,16 @@ impl<S: Primitives> Driver<S> {
                     "Sink token bucket exhausted; waiting for quota refill",
                 )
                 .with_retry_after(wait);
+                if !self.was_behind {
+                    self.was_behind = true;
+                    self.notifications.push(SinkNotification {
+                        sink: self.sink_name.clone(),
+                        run_id: self.run.run_id.clone(),
+                        event: SinkNotificationEvent::Behind,
+                        reason: failure.masked_reason(&self.masks),
+                        occurred_at: now,
+                    });
+                }
                 Some(Status::Behind {
                     failure,
                     retry_in: wait,
@@ -886,17 +906,41 @@ impl<S: Primitives> Driver<S> {
         self.handle_failure(failure)
     }
 
+    fn push_notification(
+        &mut self,
+        event: SinkNotificationEvent,
+        reason: String,
+        occurred_at: SystemTime,
+    ) {
+        self.notifications.push(SinkNotification {
+            sink: self.sink_name.clone(),
+            run_id: self.run.run_id.clone(),
+            event,
+            reason,
+            occurred_at,
+        });
+    }
+
+    fn note_behind(&mut self, failure: &Failure, now: SystemTime) {
+        if !self.was_behind {
+            self.was_behind = true;
+            let reason = failure.masked_reason(&self.masks);
+            self.push_notification(SinkNotificationEvent::Behind, reason, now);
+        }
+    }
+
     pub(super) fn handle_failure(&mut self, failure: Failure) -> Status {
         if failure.is_rate_limited() || failure.is_timeout() {
             self.concurrency.record_throttle();
         }
+        let now = self.clock.wall();
         match failure.kind() {
             FailureKind::QuotaExhausted => {
-                let now = self.clock.wall();
                 let wait = failure.retry_after().unwrap_or(Duration::from_secs(1));
                 let next_at = now + wait;
                 self.next_retry_at = Some(next_at);
                 self.report_status = SinkStatus::Behind;
+                self.note_behind(&failure, now);
                 Status::Behind {
                     failure,
                     retry_in: wait,
@@ -907,7 +951,6 @@ impl<S: Primitives> Driver<S> {
                 if failure.kind() == FailureKind::Unrecognized {
                     tracing::warn!(sink = %self.sink_name, ?failure, "a Sink's failure was not recognized");
                 }
-                let now = self.clock.wall();
                 let (next_state, decision) =
                     schedule::next_retry(&self.retry_state, now, failure.retry_after());
                 self.retry_state = next_state;
@@ -915,6 +958,7 @@ impl<S: Primitives> Driver<S> {
                     RetryDecision::Retry { wait, next_at } => {
                         self.next_retry_at = Some(next_at);
                         self.report_status = SinkStatus::Behind;
+                        self.note_behind(&failure, now);
                         Status::Behind {
                             failure,
                             retry_in: wait,
@@ -923,36 +967,38 @@ impl<S: Primitives> Driver<S> {
                     }
                     RetryDecision::Pause { reason } => {
                         self.next_retry_at = None;
+                        self.was_behind = false;
                         self.paused = Some((reason, failure.clone()));
                         self.report_status = SinkStatus::Failed;
-                        self.notifications.push(SinkNotification {
-                            sink: self.sink_name.clone(),
-                            run_id: self.run.run_id.clone(),
-                            event: SinkNotificationEvent::Paused,
-                            reason: failure.masked_reason(&self.masks),
-                            occurred_at: now,
-                        });
+                        let masked = failure.masked_reason(&self.masks);
+                        self.push_notification(SinkNotificationEvent::Paused, masked, now);
                         Status::Paused { reason, failure }
                     }
                 }
             }
             FailureKind::Gone => {
+                self.was_behind = false;
                 self.paused = Some((PauseReason::Gone, failure.clone()));
                 self.report_status = SinkStatus::Failed;
-                self.notifications.push(SinkNotification {
-                    sink: self.sink_name.clone(),
-                    run_id: self.run.run_id.clone(),
-                    event: SinkNotificationEvent::Paused,
-                    reason: failure.masked_reason(&self.masks),
-                    occurred_at: self.clock.wall(),
-                });
+                let masked = failure.masked_reason(&self.masks);
+                self.push_notification(SinkNotificationEvent::Paused, masked, now);
                 Status::Paused {
                     reason: PauseReason::Gone,
                     failure,
                 }
             }
-            FailureKind::RejectedRecords | FailureKind::Auth | FailureKind::Permanent => {
+            FailureKind::Auth => {
+                self.was_behind = false;
                 self.report_status = SinkStatus::Failed;
+                let masked = failure.masked_reason(&self.masks);
+                self.push_notification(SinkNotificationEvent::AuthExpired, masked, now);
+                Status::Failed(failure)
+            }
+            FailureKind::RejectedRecords | FailureKind::Permanent => {
+                self.was_behind = false;
+                self.report_status = SinkStatus::Failed;
+                let masked = failure.masked_reason(&self.masks);
+                self.push_notification(SinkNotificationEvent::Failed, masked, now);
                 Status::Failed(failure)
             }
         }

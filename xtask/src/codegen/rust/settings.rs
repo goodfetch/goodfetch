@@ -121,12 +121,12 @@ const SHAPES: [(&ValueShape, &str); 23] = [
         "::goodfetch_protocol::settings::session_source::SessionSource",
     ),
     (
-        &DATASET_SETTINGS_SHAPE,
-        "::goodfetch_protocol::foxhound::dataset::DatasetSettings",
-    ),
-    (
         &SINK_SHAPE,
         "::goodfetch_protocol::foxhound::sink::SinkSettings",
+    ),
+    (
+        &DATASET_SETTINGS_SHAPE,
+        "::goodfetch_protocol::foxhound::dataset::DatasetSettings",
     ),
     (
         &CLIENT_CERTIFICATE_SHAPE,

@@ -5,6 +5,9 @@
 //! request, the positive control, so a listener that refuses everything,
 //! or a wrong address, fails instead of passing every row. No row is ever
 //! skipped: a row whose attempt cannot be built fails.
+//!
+//! Size: one concern, `EndpointRunner` executing every row of the committed
+//! endpoint table and checking each protocol answer and Audit refusal.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -103,6 +106,18 @@ pub enum Endpoint {
     HttpRpc {
         /// Where it listens.
         address: SocketAddr,
+        /// The `Goodfetch-Protocol` header value (such as `"0.1"`).
+        protocol: String,
+        /// The `Goodfetch-Product` header value (`"collie"` or `"foxhound"`).
+        product: String,
+    },
+    /// A `GET` route on the Daemon's HTTP listener (such as
+    /// `GET /v1/runs/<run>/datasets/<dataset>/records?from=1&to=10`, ADR 0027).
+    HttpGet {
+        /// Where it listens.
+        address: SocketAddr,
+        /// The target path and query string.
+        path: String,
         /// The `Goodfetch-Protocol` header value (such as `"0.1"`).
         protocol: String,
         /// The `Goodfetch-Product` header value (`"collie"` or `"foxhound"`).
@@ -499,6 +514,20 @@ impl<A: AuditVerifier> EndpointRunner<A> {
                 protocol,
                 product,
             },
+            (
+                Endpoint::HttpGet {
+                    address,
+                    path,
+                    protocol,
+                    product,
+                },
+                Transport::HttpRpc { .. },
+            ) => Reach::HttpGet {
+                address: *address,
+                path,
+                protocol,
+                product,
+            },
             (Endpoint::WebSocket { address, hello }, Transport::WebSocket) => Reach::WebSocket {
                 address: *address,
                 hello,
@@ -681,6 +710,12 @@ enum Reach<'a> {
         protocol: &'a str,
         product: &'a str,
     },
+    HttpGet {
+        address: SocketAddr,
+        path: &'a str,
+        protocol: &'a str,
+        product: &'a str,
+    },
     WebSocket {
         address: SocketAddr,
         hello: &'a Hello,
@@ -717,19 +752,7 @@ impl Reach<'_> {
     fn attempt(&self, token: &str, attempt: Attempt<'_>, tls: Option<&ListenerTls>) -> Observed {
         match self {
             Self::JsonRpc { address, hello } => {
-                let message = match attempt {
-                    Attempt::Token(token) => hello.message("hello", token),
-                    Attempt::Given(token) => hello.message("hello", Some(token)),
-                    Attempt::NotHello => hello.message(NOT_HELLO, Some(token)),
-                    Attempt::Valid
-                    | Attempt::TokenInQuery
-                    | Attempt::ForeignHost
-                    | Attempt::ForeignOrigin
-                    | Attempt::NoOrigin
-                    | Attempt::Probe(_)
-                    | Attempt::TokenInCookie => hello.message("hello", Some(token)),
-                };
-                json_rpc::attempt(address, tls, &message)
+                json_rpc_attempt(address, hello, token, attempt, tls)
             }
             Self::WebSocket { address, hello } => websocket_attempt(
                 (*address, tls),
@@ -753,19 +776,7 @@ impl Reach<'_> {
                 &open.message(NOT_OPEN, Some(token)),
                 |answer| answer.get("kind").and_then(Value::as_str) == Some("opened"),
             ),
-            Self::PeerLink { address, hello } => {
-                let method = match attempt {
-                    Attempt::NotHello => NOT_HELLO,
-                    _ => "hello",
-                };
-                let message = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": method,
-                    "params": hello,
-                });
-                json_rpc::attempt(&ListenerAddress::Tcp(*address), tls, &message)
-            }
+            Self::PeerLink { address, hello } => peer_link_attempt(*address, hello, attempt, tls),
             Self::HttpProxy(reach) => reach.attempt(token, attempt, tls),
             Self::Http {
                 address,
@@ -797,6 +808,24 @@ impl Reach<'_> {
                 token,
                 attempt,
             ),
+            Self::HttpGet {
+                address,
+                path,
+                protocol,
+                product,
+            } => http_attempt(
+                (*address, tls),
+                "GET",
+                path,
+                &[
+                    ("Goodfetch-Protocol", protocol),
+                    ("Goodfetch-Product", product),
+                    ("Goodfetch-Form", "catalog"),
+                ],
+                None,
+                token,
+                attempt,
+            ),
             Self::McpHttp { address, path } => http_attempt(
                 (*address, tls),
                 "POST",
@@ -810,6 +839,47 @@ impl Reach<'_> {
             ),
         }
     }
+}
+
+fn json_rpc_attempt(
+    address: &ListenerAddress,
+    hello: &Hello,
+    token: &str,
+    attempt: Attempt<'_>,
+    tls: Option<&ListenerTls>,
+) -> Observed {
+    let message = match attempt {
+        Attempt::Token(token) => hello.message("hello", token),
+        Attempt::Given(token) => hello.message("hello", Some(token)),
+        Attempt::NotHello => hello.message(NOT_HELLO, Some(token)),
+        Attempt::Valid
+        | Attempt::TokenInQuery
+        | Attempt::ForeignHost
+        | Attempt::ForeignOrigin
+        | Attempt::NoOrigin
+        | Attempt::Probe(_)
+        | Attempt::TokenInCookie => hello.message("hello", Some(token)),
+    };
+    json_rpc::attempt(address, tls, &message)
+}
+
+fn peer_link_attempt(
+    address: SocketAddr,
+    hello: &Map<String, Value>,
+    attempt: Attempt<'_>,
+    tls: Option<&ListenerTls>,
+) -> Observed {
+    let method = match attempt {
+        Attempt::NotHello => NOT_HELLO,
+        _ => "hello",
+    };
+    let message = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": hello,
+    });
+    json_rpc::attempt(&ListenerAddress::Tcp(address), tls, &message)
 }
 
 fn http_attempt(
@@ -842,7 +912,15 @@ fn http_attempt(
         Attempt::Token(token) => request.bearer = token,
         Attempt::Given(token) => request.bearer = Some(token),
         Attempt::TokenInQuery => {
-            request.target = format!("{protected_path}?access_token={}", percent_encoded(token));
+            let sep = if protected_path.contains('?') {
+                '&'
+            } else {
+                '?'
+            };
+            request.target = format!(
+                "{protected_path}{sep}access_token={}",
+                percent_encoded(token)
+            );
             request.bearer = None;
         }
         Attempt::ForeignHost => request.host = FOREIGN_HOST,

@@ -264,6 +264,13 @@ impl Resolved {
         self.settings.get(name)
     }
 
+    /// Records a setting inherited from a higher scope (such as a Connection's
+    /// `sinks` on a Collie Run) that does not apply to this Run, so
+    /// `config.explain` lists it as unapplied / inactive (ADR 0103).
+    pub(crate) fn add_unapplied(&mut self, key: &'static str, unapplied: Unapplied) {
+        self.unapplied.insert(key, unapplied);
+    }
+
     /// The layer that set the entry `entry` of `setting`, one whose layers
     /// set each entry on its own, as `plugins` does; none for an entry no
     /// layer set.
@@ -507,6 +514,7 @@ impl Resolved {
                 user_settable: effective.locked_by.is_none() && user_settable(key),
                 fixed_for_run: keys::fixed_for_run(key),
                 yields_to: self.yields_to(key, effective),
+                inactive: Vec::new(),
             })
             .chain(
                 self.unapplied
@@ -525,6 +533,7 @@ impl Resolved {
                         user_settable: false,
                         fixed_for_run: keys::fixed_for_run(key),
                         yields_to: None,
+                        inactive: Vec::new(),
                     }),
             )
             .filter(|setting| wanted(&setting.key))
@@ -810,7 +819,7 @@ pub fn resolve(layers: &Layers, engine: Product, run: Product) -> Result<Resolve
     refuse_unbounded_memory(&settings)?;
     Ok(Resolved {
         settings,
-        unapplied: unapplied(layers),
+        unapplied: unapplied(layers, run),
         policy_version: layers.operator_policy.version.clone(),
         recipe_run: layers.recipe.is_some(),
         exposed: false,
@@ -866,7 +875,7 @@ fn explicit_layers(layers: &Layers) -> Vec<(SettingsLayer, &Values)> {
     explicit
 }
 
-fn unapplied(layers: &Layers) -> BTreeMap<&'static str, Unapplied> {
+fn unapplied(layers: &Layers, run: Product) -> BTreeMap<&'static str, Unapplied> {
     let policy = &layers.operator_policy;
     let mut unapplied = BTreeMap::new();
     for (layer, values) in [
@@ -888,6 +897,20 @@ fn unapplied(layers: &Layers) -> BTreeMap<&'static str, Unapplied> {
                     product: aside.product,
                 },
             );
+        }
+        for (name, value) in values.applied() {
+            if let Some(key) = keys::find(name)
+                && !run.contains(key.product)
+            {
+                unapplied.insert(
+                    name,
+                    Unapplied {
+                        value: value.clone(),
+                        layer,
+                        product: key.product,
+                    },
+                );
+            }
         }
     }
     unapplied

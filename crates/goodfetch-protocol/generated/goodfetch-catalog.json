@@ -7419,6 +7419,14 @@
           "description": "Whether it is fixed for a Run's life: a resume that changes it is\nrefused with `setting_not_applicable`, and only a new Run takes\nanother value (ADRs 0102 and 0120).",
           "type": "boolean"
         },
+        "inactive": {
+          "arrived_in": "0.1",
+          "description": "For `sinks`, the names of inherited Sinks that are inactive for this\nRun because none of their Datasets are declared by the crawl (or the\nRun is a Collie Run), in name order (ADR 0103).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "key": {
           "arrived_in": "0.1",
           "description": "Its key.",
@@ -48666,6 +48674,13 @@
         "name": "session_imported",
         "product": "collie",
         "type": "audit_kind"
+      },
+      {
+        "arrived_in": "0.1",
+        "description": "A Sink's destination credential expired or was refused.",
+        "name": "sink_auth_expired",
+        "product": "foxhound",
+        "type": "notification_event"
       },
       {
         "arrived_in": "0.1",

@@ -5,9 +5,10 @@
 use goodfetch_engine::clock;
 use goodfetch_engine::mask::{Masks, Scope};
 use goodfetch_engine::run_state::{RunStateTables, run_row};
-use goodfetch_engine::runs::ReportPart;
+use goodfetch_engine::runs::{ExplainPart, ReportPart};
 use goodfetch_protocol::foxhound::report::{SinkReport, SinkStatus};
 use goodfetch_protocol::run::{RunKind, RunReport};
+use goodfetch_protocol::settings::SettingsExplanation;
 use rusqlite::{Connection, OptionalExtension as _};
 
 use crate::contract::GuaranteeClass;
@@ -100,7 +101,8 @@ pub fn record_state(connection: &Connection, row: &SinkStateRow) -> rusqlite::Re
 }
 
 /// Persists a queued Sink Notification in `sink_notifications`, masking its
-/// `reason` at `Scope::Kept` (ADR 0067).
+/// `reason` at `Scope::Kept` (ADR 0067), and returns its persisted row ID so
+/// Notification delivery derives a deterministic, resume-safe event ID.
 ///
 /// # Errors
 ///
@@ -109,7 +111,7 @@ pub fn record_notification(
     connection: &Connection,
     notification: &SinkNotification,
     masks: &Masks,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<i64> {
     let reason = masks.apply(&notification.reason, Scope::Kept);
     let occurred_at = clock::rfc3339(notification.occurred_at);
     connection
@@ -123,7 +125,7 @@ pub fn record_notification(
             reason.as_ref(),
             &occurred_at,
         ))?;
-    Ok(())
+    Ok(connection.last_insert_rowid())
 }
 
 /// Reads all queued Sink Notifications from `connection`, ordered by ID.
@@ -205,6 +207,51 @@ impl ReportPart for SinkReportPart {
                 "sinks".to_owned(),
                 serde_json::to_value(sinks).expect("invariant: Sink reports encode"),
             );
+        }
+        Ok(())
+    }
+}
+
+/// `goodfetch-sink`'s [`ExplainPart`] (ADR 0103): marks inherited Sinks that
+/// are inactive for a live crawl Run in `config.explain`'s `sinks` entry.
+pub struct SinkExplainPart;
+
+impl ExplainPart for SinkExplainPart {
+    fn fill(
+        &self,
+        connection: &Connection,
+        explanation: &mut SettingsExplanation,
+    ) -> rusqlite::Result<()> {
+        let Some(entry) = explanation
+            .settings
+            .iter_mut()
+            .find(|setting| setting.key == "sinks")
+        else {
+            return Ok(());
+        };
+        if !entry.applied {
+            let mut names: Vec<String> = entry
+                .value
+                .as_object()
+                .map(|map| map.keys().cloned().collect())
+                .unwrap_or_default();
+            names.sort();
+            entry.inactive = names;
+            return Ok(());
+        }
+        if !run_row::is_of_kind(connection, RunKind::Crawl)?
+            || !has_table(connection, "sink_state")?
+        {
+            return Ok(());
+        }
+        let mut query = connection.prepare_cached(
+            "SELECT sink FROM sink_state WHERE status = 'inactive' ORDER BY sink",
+        )?;
+        let inactive: Vec<String> = query
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if !inactive.is_empty() {
+            entry.inactive = inactive;
         }
         Ok(())
     }

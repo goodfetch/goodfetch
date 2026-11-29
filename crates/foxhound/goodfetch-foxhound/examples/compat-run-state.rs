@@ -570,7 +570,7 @@ fn record_dead_letter(connection: &rusqlite::Connection) -> rusqlite::Result<()>
             undeclared_datasets: Vec::new(),
         },
     )?;
-    goodfetch_sink::report::record_notification(
+    let _ = goodfetch_sink::report::record_notification(
         connection,
         &goodfetch_sink::SinkNotification {
             sink: "warehouse".to_owned(),
@@ -580,7 +580,8 @@ fn record_dead_letter(connection: &rusqlite::Connection) -> rusqlite::Result<()>
             occurred_at: std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_767_603_601),
         },
         &masks,
-    )
+    )?;
+    Ok(())
 }
 
 /// Hands the Frontier the guide of `list.test`: it redirects to its slashed

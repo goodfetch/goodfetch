@@ -176,7 +176,7 @@ impl InstallDatabase {
         let state = lock(&self.install.state);
         let mut statement = state
             .connection
-            .prepare("SELECT name FROM files WHERE name LIKE '%/' || ?1 ORDER BY name")
+            .prepare_cached("SELECT name FROM files WHERE name LIKE '%/' || ?1 ORDER BY name")
             .map_err(|error| sqlite_error(&self.install.path, &error))?;
         let names = statement
             .query_map([RUN_FILE], |row| row.get::<_, String>(0))
@@ -377,7 +377,7 @@ fn io_error(code: i32) -> impl Fn(rusqlite::Error) -> i32 {
 impl State {
     fn size(&self, name: &str) -> rusqlite::Result<Option<usize>> {
         self.connection
-            .prepare("SELECT size FROM files WHERE name = ?1")?
+            .prepare_cached("SELECT size FROM files WHERE name = ?1")?
             .query_row([name], |row| row.get::<_, i64>(0))
             .optional()
             .map(|size| size.map(|size| usize::try_from(size).unwrap_or(usize::MAX)))
@@ -386,7 +386,7 @@ impl State {
     fn chunk(&self, name: &str, number: usize) -> rusqlite::Result<Vec<u8>> {
         let found: Option<Vec<u8>> = self
             .connection
-            .prepare("SELECT data FROM chunks WHERE name = ?1 AND number = ?2")?
+            .prepare_cached("SELECT data FROM chunks WHERE name = ?1 AND number = ?2")?
             .query_row((name, to_i64(number)), |row| row.get(0))
             .optional()?;
         let mut chunk = found.unwrap_or_default();
@@ -396,7 +396,7 @@ impl State {
 
     fn put_chunk(&self, name: &str, number: usize, data: &[u8]) -> rusqlite::Result<()> {
         self.connection
-            .prepare(
+            .prepare_cached(
                 "INSERT INTO chunks (name, number, data) VALUES (?1, ?2, ?3)
                  ON CONFLICT (name, number) DO UPDATE SET data = excluded.data",
             )?
@@ -406,7 +406,7 @@ impl State {
 
     fn set_size(&self, name: &str, size: usize) -> rusqlite::Result<()> {
         self.connection
-            .prepare(
+            .prepare_cached(
                 "INSERT INTO files (name, size) VALUES (?1, ?2)
                  ON CONFLICT (name) DO UPDATE SET size = excluded.size",
             )?
@@ -452,7 +452,7 @@ impl State {
     fn truncate(&self, name: &str, size: usize) -> rusqlite::Result<()> {
         let kept = size.div_ceil(CHUNK);
         self.connection
-            .prepare("DELETE FROM chunks WHERE name = ?1 AND number >= ?2")?
+            .prepare_cached("DELETE FROM chunks WHERE name = ?1 AND number >= ?2")?
             .execute((name, to_i64(kept)))?;
         if !size.is_multiple_of(CHUNK) {
             let number = size / CHUNK;
@@ -480,11 +480,11 @@ impl State {
 
     fn delete(&self, name: &str) -> rusqlite::Result<bool> {
         self.connection
-            .prepare("DELETE FROM chunks WHERE name = ?1")?
+            .prepare_cached("DELETE FROM chunks WHERE name = ?1")?
             .execute([name])?;
         Ok(self
             .connection
-            .prepare("DELETE FROM files WHERE name = ?1")?
+            .prepare_cached("DELETE FROM files WHERE name = ?1")?
             .execute([name])?
             > 0)
     }

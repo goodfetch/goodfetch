@@ -103,6 +103,10 @@ fn held(destination: &Path) -> Vec<(String, String, Value)> {
                 .join(", ")
         )
     };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+    )]
     let mut select = connection
         .prepare(&format!(
             "SELECT _goodfetch_run_id, _goodfetch_dataset{extra} FROM \"{TARGET}\" ORDER BY rowid"
@@ -133,6 +137,10 @@ fn versions(destination: &Path) -> Vec<(Value, String, String, Option<String>)> 
                 .join(", ")
         )
     };
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+    )]
     let mut select = connection
         .prepare(&format!(
             "SELECT _goodfetch_key, _goodfetch_valid_from, _goodfetch_valid_to{extra}

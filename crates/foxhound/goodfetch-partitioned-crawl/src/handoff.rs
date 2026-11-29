@@ -538,6 +538,10 @@ pub fn read_domain_state(
 
 /// Reads all distinct domain keys present in a Partition's run file
 /// (`work_items`, `partition_domain_state`).
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the Partition handoff store opens a one-off read-only connection for this offline read (ADR 0138)"
+)]
 pub fn distinct_domains_in_run_file(run_file: &Path) -> Vec<String> {
     let Ok(conn) = Connection::open_with_flags(
         run_file,
@@ -590,6 +594,10 @@ pub struct KeptPartitionExport {
 /// # Errors
 ///
 /// SQLite errors when reading a Partition's `run.sqlite`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the Partition handoff store opens a one-off read-only connection during offline runs adopt (ADR 0138)"
+)]
 pub fn read_kept_partition_for_adopt(
     folder: &Path,
 ) -> Result<Option<KeptPartitionExport>, CallError> {
@@ -690,7 +698,7 @@ pub fn read_kept_partition_for_adopt(
 
 fn read_kept_domain_snapshot(conn: &Connection, domain_key: String) -> DomainHandoffSnapshot {
     let mut pending = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(
+    if let Ok(mut stmt) = conn.prepare_cached(
         "SELECT w.id, w.url, w.method, w.body, w.label, w.depth, w.priority, w.forefront,
                 (SELECT v.identity FROM visited AS v WHERE v.crawl_request = w.id LIMIT 1)
          FROM work_items AS w
@@ -746,7 +754,7 @@ fn read_kept_domain_snapshot(conn: &Connection, domain_key: String) -> DomainHan
     }
 
     let mut seen = BTreeSet::new();
-    if let Ok(mut stmt) = conn.prepare(
+    if let Ok(mut stmt) = conn.prepare_cached(
         "SELECT v.identity
          FROM visited AS v
          INNER JOIN work_items AS w ON w.id = v.crawl_request
@@ -759,8 +767,8 @@ fn read_kept_domain_snapshot(conn: &Connection, domain_key: String) -> DomainHan
     }
 
     let mut domain_state = BTreeMap::new();
-    if let Ok(mut stmt) =
-        conn.prepare("SELECT area, state_json FROM partition_domain_state WHERE domain_key = ?1")
+    if let Ok(mut stmt) = conn
+        .prepare_cached("SELECT area, state_json FROM partition_domain_state WHERE domain_key = ?1")
         && let Ok(rows) = stmt.query_map([domain_key.as_str()], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })

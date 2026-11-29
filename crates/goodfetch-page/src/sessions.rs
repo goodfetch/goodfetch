@@ -3251,7 +3251,7 @@ async fn recorded_sessions(
 ) -> Result<Vec<RecordedSession>, CallError> {
     run.state
         .read(|connection| {
-            let mut statement = connection.prepare(
+            let mut statement = connection.prepare_cached(
                 "SELECT position, is_default, closed, settings, identity_seed, source, state FROM page_sessions ORDER BY position",
             )?;
             let rows = statement.query_map([], |row| {

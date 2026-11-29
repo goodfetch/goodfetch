@@ -36,6 +36,10 @@ fn copy_of(run_id: &str, run_epoch: u64) -> RunCopy {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+)]
 fn table_columns(path: &Path) -> Vec<(String, String)> {
     let conn = Connection::open(path).unwrap();
     conn.prepare(&format!(
@@ -59,6 +63,10 @@ struct EvolvedRow {
     in_stock_text: Option<String>,
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+)]
 fn read_evolved_rows(file: &std::path::Path) -> Vec<EvolvedRow> {
     let conn = Connection::open(file).unwrap();
     let mut query = conn
@@ -302,6 +310,10 @@ fn declared_schema_is_used_first_and_contracts_govern_drift(#[case] contract: Sc
     );
 
     let conn = Connection::open(&file).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test's own SQLite read, on no Shared path (ADR 0138)"
+    )]
     let landed: Vec<(String, i64, Option<String>)> = conn
         .prepare(&format!(
             "SELECT sku, price, _goodfetch_meta FROM \"{TARGET}\" ORDER BY _goodfetch_record_number"

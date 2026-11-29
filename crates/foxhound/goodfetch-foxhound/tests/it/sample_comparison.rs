@@ -760,3 +760,70 @@ fn a_page_whose_blocked_ads_do_not_change_results_keeps_blocking_on() {
         "{choice}"
     );
 }
+
+/// A handler that declares `expected_records` on `CrawlRequestHandled` keeps
+/// its Label's learned tier while the staged Record count matches, and
+/// invalidates the choice when it stops matching so the very next request
+/// runs as a sample again (ADR 0020; issue 1639).
+///
+/// Covers: story:5-114, story:5-116, operation:crawl_request.handle
+#[test]
+fn a_declared_total_mismatch_invalidates_the_learned_tier_and_samples_the_next_request() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    let mut engine = engine(&env);
+
+    let report = crawl_declaring(
+        &mut engine,
+        "sample-declared-total",
+        &seeds(
+            &proving_ground,
+            &[
+                ("/products/1", "page"),
+                ("/products/2", "page"),
+                ("/products/3", "page"),
+                ("/products/4", "page"),
+            ],
+        ),
+        &json!({ "page": {} }),
+        &settings(
+            &proving_ground,
+            &json!({
+                "fetch": {
+                    "tier": "auto",
+                    "http_from": "browser",
+                    "sample": { "count": 1 },
+                },
+            }),
+        ),
+        &mut |inside, handle| {
+            let url = handle["crawl_request"]["url"].as_str().unwrap().to_owned();
+            push(inside, handle, &json!({ "url": url }));
+            // Request 3 declares a total of 2 while only 1 Record was staged,
+            // invalidating the learned tier so request 4 samples again.
+            let expected = if url.ends_with("/products/3") { 2 } else { 1 };
+            json!({ "result": { "records": [], "expected_records": expected } })
+        },
+    );
+    assert!(engine.finished());
+
+    assert_eq!(
+        (
+            &report["result"]["lifecycle"],
+            chosen(&env, "sample-declared-total", &["page"]),
+        ),
+        (
+            &json!("finished"),
+            [
+                "page browser_fetch sample",
+                "page browser sample",
+                "page browser_fetch compared",
+                "page browser_fetch compared",
+                "page browser_fetch sample",
+                "page browser sample",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+        )
+    );
+}

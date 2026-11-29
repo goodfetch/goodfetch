@@ -2750,6 +2750,13 @@ class CrawlRequestHandled(BaseModel):
     model_config = ConfigDict(
         extra="forbid",
     )
+    expected_records: Annotated[int | None, Field(ge=0)] = None
+    """
+    The total number of Records this page declared, when the handler read
+    one (ADR 0020): when the Records the attempt staged (pushed plus
+    `records`) do not match it on a learned tier, the Label's tier choice
+    on the domain is invalidated so the next request samples again.
+    """
     records: Annotated[list[PushedRecord] | None, Field(validate_default=True)] = []
     """The Records it pushed, in order."""
     skipped: HandlerSkip | None = None

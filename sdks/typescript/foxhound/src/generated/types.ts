@@ -1551,6 +1551,13 @@ export interface ServingSession {
  */
 export interface CrawlRequestHandled {
   /**
+   * The total number of Records this page declared, when the handler read
+   * one (ADR 0020): when the Records the attempt staged (pushed plus
+   * `records`) do not match it on a learned tier, the Label's tier choice
+   * on the domain is invalidated so the next request samples again.
+   */
+  expectedRecords?: number | null;
+  /**
    * The Records it pushed, in order.
    */
   records?: PushedRecord[];

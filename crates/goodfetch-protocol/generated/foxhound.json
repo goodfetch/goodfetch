@@ -3492,6 +3492,16 @@
       "additionalProperties": false,
       "description": "What a handler answers once its attempt returned: the outputs it staged,\nwhich commit once, under the attempt's lease (ADR 0003), or its skip.",
       "properties": {
+        "expected_records": {
+          "arrived_in": "0.1",
+          "description": "The total number of Records this page declared, when the handler read\none (ADR 0020): when the Records the attempt staged (pushed plus\n`records`) do not match it on a learned tier, the Label's tier choice\non the domain is invalidated so the next request samples again.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "records": {
           "arrived_in": "0.1",
           "default": [],

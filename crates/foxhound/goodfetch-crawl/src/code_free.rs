@@ -729,6 +729,7 @@ impl CodeFree {
                     ),
                 }],
                 skipped: None,
+                expected_records: None,
             },
             read,
         ))
@@ -779,6 +780,7 @@ impl CodeFree {
             CrawlRequestHandled {
                 records,
                 skipped: None,
+                expected_records: None,
             },
             read,
         ))
@@ -858,6 +860,7 @@ fn nothing() -> (CrawlRequestHandled, FieldsRead) {
         CrawlRequestHandled {
             records: Vec::new(),
             skipped: None,
+            expected_records: None,
         },
         FieldsRead::default(),
     )

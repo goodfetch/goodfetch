@@ -544,6 +544,11 @@ impl WorkItemLease {
         self.0.leases.staging.put_back(self.attempt(), set_aside);
     }
 
+    /// How many Records its attempt pushed into staging so far.
+    pub(crate) fn staged_record_count(&self) -> usize {
+        self.0.leases.staging.record_count(self.attempt())
+    }
+
     /// Notes that its request's URL is one its origin's robots.txt
     /// disallows, fetched while `site_preferences.respect_robots_txt` was
     /// off, which the Provenance of each Record it commits marks (ADR

@@ -397,6 +397,13 @@ impl Staging {
         }
     }
 
+    /// How many Records `attempt` pushed into staging so far.
+    pub(crate) fn record_count(&self, attempt: AttemptKey<&str>) -> usize {
+        self.entries()
+            .get(&attempt.owned())
+            .map_or(0, |entry| entry.records.records().len())
+    }
+
     /// Takes out what the attempt staged, to commit it; every later staging
     /// call of it fails with `attempt_ended`.
     pub(crate) fn take(&self, work_item: &str, lease_epoch: u64) -> Staged {

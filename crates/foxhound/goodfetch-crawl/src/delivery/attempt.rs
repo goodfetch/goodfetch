@@ -1314,6 +1314,7 @@ impl On<'_> {
             Answer::Handled(CrawlRequestHandled {
                 records,
                 skipped: None,
+                ..
             }) => {
                 let not_compared = self.not_compared();
                 let browser_run = StagedRun {
@@ -2305,10 +2306,12 @@ fn blocking_differs(
             Answer::Handled(CrawlRequestHandled {
                 records: on_records,
                 skipped: None,
+                ..
             }),
             Answer::Handled(CrawlRequestHandled {
                 records: off_records,
                 skipped: None,
+                ..
             }),
         ) => {
             let on_enqueues = on_staged
@@ -2368,6 +2371,7 @@ fn matches_browser(
             Answer::Handled(CrawlRequestHandled {
                 records,
                 skipped: None,
+                ..
             }),
         escalated: None,
         removed_fields,
@@ -2714,6 +2718,7 @@ mod blocking_sample_tests {
                 })
                 .collect(),
             skipped: None,
+            expected_records: None,
         })
     }
 

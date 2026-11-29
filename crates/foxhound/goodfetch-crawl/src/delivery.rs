@@ -1629,9 +1629,21 @@ fn scored(
                 let unit = state.classify(&sampled, weighed, blocking_off, wall_ms(&run.identity));
                 (sampled.label, sampled.domain_key, unit)
             });
-        // A refusal of the transport drops its Label's choice on the
-        // domain, which its outcome writes (#2419): never a sample's.
-        if attempt.refused {
+        // A refusal of the transport (#2419) or a declared total that stopped
+        // matching (ADR 0020; issue 1639) drops its Label's choice on the
+        // domain, which its outcome writes: never a sample's.
+        let total_mismatch = attempt.sampled.is_none()
+            && matches!(
+                &attempt.answer,
+                Answer::Handled(CrawlRequestHandled {
+                    skipped: None,
+                    expected_records: Some(expected),
+                    records,
+                }) if u64::try_from(
+                    attempt.lease.staged_record_count().saturating_add(records.len()),
+                ) != Ok(*expected)
+            );
+        if attempt.refused || total_mismatch {
             let (label, domain_key) = (
                 &attempt.leased.crawl_request.label,
                 &attempt.leased.waiting.key,

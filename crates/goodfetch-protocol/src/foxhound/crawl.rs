@@ -568,6 +568,13 @@ pub struct CrawlRequestHandled {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("arrived_in" = "0.1"))]
     pub skipped: Option<HandlerSkip>,
+    /// The total number of Records this page declared, when the handler read
+    /// one (ADR 0020): when the Records the attempt staged (pushed plus
+    /// `records`) do not match it on a learned tier, the Label's tier choice
+    /// on the domain is invalidated so the next request samples again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(extend("arrived_in" = "0.1"))]
+    pub expected_records: Option<u64>,
 }
 
 /// What `crawl.start` answers: the Run it started or reopened, and each

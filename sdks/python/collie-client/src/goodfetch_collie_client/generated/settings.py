@@ -84,6 +84,12 @@ class ConnectionBrowserSettings(TypedDict):
     `browser.access_mode`.
     """
 
+    block_classification: NotRequired[bool]
+    """Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).
+
+    `browser.block_classification`.
+    """
+
     block_resources: NotRequired[list[Literal["image", "media", "font", "stylesheet"]]]
     """The resource kinds the Session's pages never load, failed as `BlockedByClient` by its interception before every navigation: any of `image`, `media`, `font` and `stylesheet`; none by default. The never-block list still loads a challenge's own. In `standard` and `stealth` the Run warns once per Session that the site can see the missing loads.
 
@@ -1790,6 +1796,12 @@ class RunBrowserSettings(TypedDict):
     """The Access mode a Session opens in and keeps for its life: `standard` (the default), the browser's own identity; `identified`, which declares who the program is, signing each request it sends with `identified.signing_key` (Web Bot Auth), and masks nothing; or `stealth`, which turns on the whole stealth catalog, each `stealth.*` item of which can be switched off. A non-`none` `stealth.fingerprint_method` makes the Session `stealth`; an explicit `standard` or `identified` beside one at the same scope is `setting_invalid` naming both keys. A stealth item set explicitly where a `standard` Session opens is `setting_not_applicable`, and one set explicitly on an `identified` Session is `setting_invalid` naming both keys; an inherited one yields, which `config explain` names in the item's `yields_to`. `stealth` on WebKit is `capability_unavailable`; a Borrowed browser stays `standard` with its own identity, and `stealth` set where one opens is `setting_not_applicable`, as is `identified` at an import or on a Profile directory used in place. Changing the mode, the Identity profile or the proxy means opening a new Session. A Label refuses it with `setting_not_applicable`.
 
     `browser.access_mode`.
+    """
+
+    block_classification: NotRequired[bool]
+    """Whether each navigation of a Session's browser page is judged by the Block classification rules (ADR 0035) for a Challenge, a captcha, a rate limit or an IP block, reading the document's markers when a rule reads its status (including 200 for a captcha widget). On by default. Off, no navigation reads the document for Block markers and no Block classification rule runs — status-only and header-only rules such as 429 and challenge headers are skipped too — so no Block cause is raised by Block classification and a blocked page answers its response as served; consent walls remain governed by `consent.handling`. Switching it off is recorded in the Audit log as `feature_switched_off`, listed in the Run report's `weakened`, carries the Run report's warning `block_classification_off`, and sets the Run's Verdict to `needs_review` with a reason naming this key (ADR 0029).
+
+    `browser.block_classification`.
     """
 
     block_resources: NotRequired[list[Literal["image", "media", "font", "stylesheet"]]]

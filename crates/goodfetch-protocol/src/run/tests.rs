@@ -87,7 +87,7 @@ fn tags_parse_by_the_bounds_the_wire_reads(
 #[case::learning_off("learning_off", Product::Foxhound)]
 #[case::provenance_off("provenance_off", Product::Foxhound)]
 #[case::records_off("records_off", Product::Foxhound)]
-#[case::block_classification_off("block_classification_off", Product::Foxhound)]
+#[case::block_classification_off("block_classification_off", Product::Collie)]
 #[case::local_address_rotated_within_block("local_address_rotated_within_block", Product::Foxhound)]
 #[case::fingerprint_none("fingerprint_none", Product::Collie)]
 #[case::fingerprint_js_injection("fingerprint_js_injection", Product::Collie)]

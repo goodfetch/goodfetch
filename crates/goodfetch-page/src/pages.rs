@@ -308,7 +308,13 @@ pub fn contribution_with(
             .with_needs_you_source(approvals.needs_you_source())
             .with_run_state_tables(sessions::TABLES)
             .with_politeness_tables(proxy::TABLES)
-            .with_clean_up_versions(pages.interception.versions()),
+            .with_clean_up_versions(pages.interception.versions())
+            .with_recorded_weakening(
+                &goodfetch_protocol::page::BROWSER_BLOCK_CLASSIFICATION,
+                &goodfetch_protocol::audit::FEATURE_SWITCHED_OFF,
+                goodfetch_protocol::page::BROWSER_BLOCK_CLASSIFICATION.default,
+            )
+            .with_report_part(Arc::new(blocked::ReportPart)),
         &pages,
     );
     let contribution = with_page_read_handlers(contribution, &pages);
@@ -1830,10 +1836,9 @@ impl Pages {
             .answered_at(&response.request_id)
             .unwrap_or_else(|| page.clock.wall());
         let operation = Some(destination.operation());
-        let work = page.run.identity.metrics().counted_work();
         let block = blocked::block_of(
+            &page.run,
             &page.driver,
-            work,
             self.blocks.as_ref(),
             &response,
             operation,
@@ -2471,8 +2476,8 @@ impl Pages {
         };
         record_scriptlets_for_url(page_id, page, &response.url, None).await;
         if let Some(block) = blocked::block_of(
+            &page.run,
             &page.driver,
-            page.run.identity.metrics().counted_work(),
             self.blocks.as_ref(),
             &response,
             waiting,

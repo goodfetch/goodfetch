@@ -11,10 +11,11 @@
 //! Daemon's place, which [`EngineInfo::fallback`] says why
 //! ([`crate::linked`]).
 //!
-//! A remote Daemon's address is `ws://` on loopback, reached over
-//! WebSocket with the subprotocol `goodfetch.v<major>` (ADR 0049; spec
-//! #606's Transports): `wss://` and addresses beyond loopback wait for the
-//! Daemon's TLS, so a token never crosses the network in the clear. A
+//! A remote Daemon's address is `wss://<host>[:<port>]` (default port 443)
+//! or `ws://` on loopback with an explicit port, reached over WebSocket with
+//! the subprotocol `goodfetch.v<major>` (ADR 0049; spec #606's Transports):
+//! plain `ws://` stays restricted to loopback so a token never crosses the
+//! network in the clear. A
 //! token goes into `hello` alone, never into a log, an error, a `Debug`
 //! output or [`EngineInfo`] (ADR 0067).
 
@@ -297,8 +298,9 @@ impl DaemonReach {
 ///
 /// # Errors
 ///
-/// `setting_invalid` when a remote Daemon's URL names no loopback `ws://`
-/// address, or `GOODFETCH_URL` comes without `GOODFETCH_TOKEN`;
+/// `setting_invalid` when a remote Daemon's URL names neither a `wss://`
+/// address nor a loopback `ws://` address, or `GOODFETCH_URL` comes without
+/// `GOODFETCH_TOKEN`;
 /// `daemon_unreachable` when `choice` is `Daemon` and none runs, or the
 /// Daemon's runtime file cannot be read.
 pub(crate) fn reach(
@@ -308,9 +310,10 @@ pub(crate) fn reach(
     product: Product,
     version: &ProductVersion,
 ) -> Result<Reach, Error> {
+    let ca_file = ca_file_of(environment);
     match choice {
         EngineChoice::Linked => Ok(Reach::Linked),
-        EngineChoice::Remote(remote) => remote_reach(remote, "engine"),
+        EngineChoice::Remote(remote) => remote_reach(remote, "engine", ca_file),
         EngineChoice::Daemon => {
             let Some(home) = home else {
                 return Err(Error::daemon_unreachable(
@@ -325,7 +328,7 @@ pub(crate) fn reach(
         }
         EngineChoice::Auto => {
             if let Some(remote) = remote_of_environment(environment)? {
-                return remote_reach(remote, URL_VARIABLE);
+                return remote_reach(remote, URL_VARIABLE, ca_file);
             }
             match home {
                 Some(home) => Ok(running(home, version)?.map_or(Reach::Linked, Reach::Daemon)),
@@ -333,6 +336,11 @@ pub(crate) fn reach(
             }
         }
     }
+}
+
+/// Extra PEM CA bundle named by `SSL_CERT_FILE` in `environment`, if set.
+pub(crate) fn ca_file_of(environment: &BTreeMap<OsString, OsString>) -> Option<PathBuf> {
+    deployment_variable(environment, "SSL_CERT_FILE").map(PathBuf::from)
 }
 
 /// The remote Daemon `GOODFETCH_URL` names with `GOODFETCH_TOKEN`'s token;
@@ -345,7 +353,7 @@ fn remote_of_environment(
         return Ok(None);
     };
     let url = url.to_string_lossy().into_owned();
-    remote_address(&url, URL_VARIABLE)?;
+    remote_address(&url, URL_VARIABLE, None)?;
     let Some(token) = deployment_variable(environment, TOKEN_VARIABLE) else {
         return Err(Error::setting_invalid(
             format!("{URL_VARIABLE} names a Daemon, and {TOKEN_VARIABLE} holds no token for it"),
@@ -365,8 +373,12 @@ fn remote_of_environment(
 
 /// The remote Daemon `remote`, which `source` named, once its URL is
 /// checked.
-fn remote_reach(remote: RemoteDaemon, source: &'static str) -> Result<Reach, Error> {
-    let exposed = remote_address(&remote.url, source)?;
+fn remote_reach(
+    remote: RemoteDaemon,
+    source: &'static str,
+    ca_file: Option<PathBuf>,
+) -> Result<Reach, Error> {
+    let exposed = remote_address(&remote.url, source, ca_file)?;
     Ok(Reach::Daemon(DaemonReach {
         token: remote.token,
         whose: Whose::Remote {
@@ -377,36 +389,21 @@ fn remote_reach(remote: RemoteDaemon, source: &'static str) -> Result<Reach, Err
     }))
 }
 
-/// The Exposed Daemon a remote Daemon's URL, which `source` gave, names:
-/// `ws://` with a loopback IP address or `localhost` and a port, and
-/// nothing else, so no credential in it reaches a log, an error or
-/// [`EngineInfo`]. Its authority is the URL's, its host in lowercase.
-///
-/// # Errors
-///
-/// `setting_invalid` naming `source` otherwise, without the URL when it is
-/// no URL or holds more than a scheme and an address: a user, a password,
-/// a path, a query or a fragment, which may be a secret.
-fn remote_address(url: &str, source: &str) -> Result<ExposedDaemon, Error> {
-    let refused = |why: &str, shown: bool| {
-        let what = if shown {
-            format!("{url} {why}")
-        } else {
-            why.to_owned()
-        };
-        Error::setting_invalid(
-            format!("{source} {what}"),
-            &SettingInvalidDetails {
-                key: source.to_owned(),
-                layer: None,
-                reason: what,
-                limit: None,
-                fix: Some(format!(
-                    "Give {source} a Daemon's address on loopback, ws://<address>:<port>, such as ws://127.0.0.1:7878: a Daemon beyond loopback is reached through a forwarder that listens on it, such as an SSH tunnel, until the Daemon terminates TLS."
-                )),
-            },
-        )
-    };
+/// Canonical error from [`parse_remote_url`]: `why` explains the refusal and
+/// `shown` says whether the input URL is safe to echo (false when it may hold
+/// credentials).
+pub(crate) struct RemoteUrlError {
+    pub(crate) why: &'static str,
+    pub(crate) shown: bool,
+}
+
+/// Parses a remote Daemon URL (`wss://<host>[:<port>]` on any host, port 443
+/// when omitted, or loopback `ws://<address>:<port>`) into an [`ExposedDaemon`].
+pub(crate) fn parse_remote_url(
+    url: &str,
+    ca_file: Option<PathBuf>,
+) -> Result<ExposedDaemon, RemoteUrlError> {
+    let refused = |why: &'static str, shown: bool| RemoteUrlError { why, shown };
     let Some((scheme, rest)) = url.split_once("://") else {
         return Err(refused("is no URL", false));
     };
@@ -417,13 +414,39 @@ fn remote_address(url: &str, source: &str) -> Result<ExposedDaemon, Error> {
             false,
         ));
     }
+    if scheme.eq_ignore_ascii_case("wss") {
+        let (host, port) = parse_wss_authority(authority)?;
+        let lower = host.to_ascii_lowercase();
+        let bracketed = if lower.contains(':') {
+            format!("[{lower}]")
+        } else {
+            lower.clone()
+        };
+        let normalized = if port == 443 {
+            bracketed
+        } else {
+            format!("{bracketed}:{port}")
+        };
+        return Ok(ExposedDaemon {
+            host: lower,
+            port,
+            authority: normalized,
+            tls: true,
+            ca_file,
+        });
+    }
     if !scheme.eq_ignore_ascii_case("ws") {
         return Err(refused(
-            "names no Daemon: give ws://<address>:<port>; wss:// waits for the Daemon's TLS",
+            "names no Daemon: give wss://<host>[:<port>] or ws://<address>:<port>",
             true,
         ));
     }
-    let no_port = || refused("has no port, where a Daemon's address has one", true);
+    let no_port = || {
+        refused(
+            "has no port, where a ws:// Daemon's address has a port",
+            true,
+        )
+    };
     let address = match authority.rsplit_once(':') {
         Some((host, port)) if host.eq_ignore_ascii_case("localhost") => port
             .parse::<u16>()
@@ -439,13 +462,92 @@ fn remote_address(url: &str, source: &str) -> Result<ExposedDaemon, Error> {
     };
     if !address.ip().is_loopback() {
         return Err(refused(
-            "names an address beyond loopback, where its token would cross the network in the clear until the Daemon terminates TLS",
+            "names an address beyond loopback over plain ws://, where its token would cross the network in the clear: use wss:// or a loopback forwarder",
             true,
         ));
     }
     Ok(ExposedDaemon {
-        address,
+        host: address.ip().to_string(),
+        port: address.port(),
         authority: authority.to_ascii_lowercase(),
+        tls: false,
+        ca_file: None,
+    })
+}
+
+/// Splits a `wss://` authority (`host`, `host:port`, `[ipv6]`, `[ipv6]:port`)
+/// into `(host_without_brackets, port)` with default port 443.
+fn parse_wss_authority(authority: &str) -> Result<(&str, u16), RemoteUrlError> {
+    let invalid = |why: &'static str| RemoteUrlError { why, shown: true };
+    if authority.is_empty() {
+        return Err(invalid("has no host"));
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return Err(invalid("has an invalid IPv6 host"));
+        };
+        if ipv6.parse::<IpAddr>().is_err() {
+            return Err(invalid("has an invalid IPv6 host"));
+        }
+        if tail.is_empty() {
+            return Ok((ipv6, 443));
+        }
+        let Some(port_text) = tail.strip_prefix(':') else {
+            return Err(invalid("has an invalid port"));
+        };
+        let port = port_text
+            .parse::<u16>()
+            .map_err(|_| invalid("has an invalid port"))?;
+        return Ok((ipv6, port));
+    }
+    if let Some((host, port_text)) = authority.rsplit_once(':') {
+        if host.is_empty() {
+            return Err(invalid("has no host"));
+        }
+        if host.contains(':') {
+            return Err(invalid("has an invalid IPv6 host"));
+        }
+        let port = port_text
+            .parse::<u16>()
+            .map_err(|_| invalid("has an invalid port"))?;
+        return Ok((host, port));
+    }
+    Ok((authority, 443))
+}
+
+/// The Exposed Daemon a remote Daemon's URL, which `source` gave, names:
+/// `wss://<host>[:<port>]` (default port 443) or `ws://` with a loopback IP
+/// address or `localhost` and a port, and nothing else, so no credential in
+/// it reaches a log, an error or [`EngineInfo`].
+///
+/// # Errors
+///
+/// `setting_invalid` naming `source` otherwise, without the URL when it is
+/// no URL or holds more than a scheme and an address: a user, a password,
+/// a path, a query or a fragment, which may be a secret.
+fn remote_address(
+    url: &str,
+    source: &str,
+    ca_file: Option<PathBuf>,
+) -> Result<ExposedDaemon, Error> {
+    parse_remote_url(url, ca_file).map_err(|error| {
+        let what = if error.shown {
+            format!("{url} {}", error.why)
+        } else {
+            error.why.to_owned()
+        };
+        Error::setting_invalid(
+            format!("{source} {what}"),
+            &SettingInvalidDetails {
+                key: source.to_owned(),
+                layer: None,
+                reason: what,
+                limit: None,
+                fix: Some(format!(
+                    "Give {source} a TLS Daemon's address, wss://<host>[:<port>], or a loopback Daemon's address, ws://<address>:<port> (such as ws://127.0.0.1:7878)."
+                )),
+            },
+        )
     })
 }
 

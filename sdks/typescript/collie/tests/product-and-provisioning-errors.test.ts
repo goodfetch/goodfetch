@@ -62,6 +62,7 @@ const DOWNLOAD_FIX =
 interface Refused {
   readonly operation: unknown;
   readonly setting: unknown;
+  readonly notification: unknown;
   readonly notInstalled: unknown;
   readonly offline: unknown;
   readonly downloadFailed: unknown;
@@ -77,6 +78,13 @@ async function refusedCalls(collie: Collie): Promise<Refused> {
   const setting = await failure(
     collie.call("run.start", { settings: { crawl: { max_requests: 10 } } }),
   );
+  const notification = await failure(
+    collie.call("notification.subscribe", {
+      channel: "alerts",
+      url: "https://hooks.example.test/sink",
+      events: ["sink_failed"],
+    }),
+  );
   const run = await collie.start();
   const notInstalled = await failure(run.newPage());
   const offline = await failure(run.newPage());
@@ -88,6 +96,7 @@ async function refusedCalls(collie: Collie): Promise<Refused> {
   return {
     operation,
     setting,
+    notification,
     notInstalled,
     offline,
     downloadFailed,
@@ -129,6 +138,20 @@ async function checkRefused(
       details: { needs: "foxhound", requested: "crawl.max_requests", install },
     });
   });
+  await clientCase.check(
+    "a Foxhound Notification event raises NotInProductError naming the event and Foxhound's install command",
+    () => {
+      expect(refused.notification).toBeInstanceOf(NotInProductError);
+      expect(refused.notification).toBeInstanceOf(UnavailableError);
+      expect(refused.notification).toMatchObject({
+        code: "not_in_product",
+        group: "unavailable",
+        retryable: false,
+        fix: `Run it with Foxhound, which contains everything Collie does (\`${install}\`), or connect to a Foxhound engine.`,
+        details: { needs: "foxhound", requested: "sink_failed", install },
+      });
+    },
+  );
   await clientCase.check(
     "a build absent from a cache the engine cannot write raises BrowserNotInstalledError, not retryable, naming the build, what pins it and its browser install",
     () => {

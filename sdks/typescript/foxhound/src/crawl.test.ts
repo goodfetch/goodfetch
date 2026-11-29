@@ -5,7 +5,7 @@
 // expect and on a step left unused.
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
-import { playScript, protocolCounts, test } from "@goodfetch/test-support";
+import { goodfetchFailure, playScript, protocolCounts, test } from "@goodfetch/test-support";
 import { describe, expect, vi } from "vitest";
 import { z } from "zod";
 import { crawl, listing, products } from "../tests/programs/two-page-types.ts";
@@ -15,11 +15,13 @@ import {
   LabelDuplicateError,
   LabelUnknownError,
   RecordInvalidError,
+  SettingNotApplicableError,
   seed,
   sitemap,
   type CrawlRun,
   type DatasetRecord,
   type EnqueuedLinks,
+  type LabelSettings,
 } from "./index.ts";
 import { crawlDeclaration } from "./crawl.ts";
 import { connectOver } from "./testing.ts";
@@ -962,6 +964,42 @@ describe("a Crawl's wiring mistakes", () => {
           "served": [],
         }
       `);
+    },
+  );
+
+  test(
+    "refuses a Label setting proxy.provider, proxy.kind, or proxy.country with setting_not_applicable",
+    { tags: ["story:8-88", "error:setting_not_applicable"] },
+    async () => {
+      const played = playScript("run/foxhound-crawl-label-proxy-refused.json");
+      const foxhound = await connectOver(played.transport);
+      const cases = [
+        { key: "proxy.provider", proxy: { provider: "list" } },
+        { key: "proxy.kind", proxy: { kind: "isp" } },
+        { key: "proxy.country", proxy: { country: "US" } },
+      ] as const;
+
+      for (const { key, proxy } of cases) {
+        const c = new Crawl();
+        // Runtime callers (e.g. JavaScript) can pass a proxy.* key on a Label
+        // even though `LabelSettings` excludes it statically.
+        const uncheckedSettings: unknown = { proxy };
+        // oxlint-disable-next-line typescript/no-unsafe-type-assertion -- exercising runtime refusal of a proxy.* key on a Label (story:8-88).
+        const page = c.label("page", { settings: uncheckedSettings as LabelSettings });
+        c.handle(page, async () => undefined);
+
+        const err = await goodfetchFailure(
+          foxhound.startCrawl(c, { seeds: [seed("https://shop.test/0", page)] }),
+        );
+        expect(err).toBeInstanceOf(SettingNotApplicableError);
+        expect(err).toMatchObject({
+          code: "setting_not_applicable",
+          details: { key, layer: "run" },
+        });
+      }
+
+      await foxhound.close();
+      expect(played.done()).toEqual({ kind: "finished" });
     },
   );
 });

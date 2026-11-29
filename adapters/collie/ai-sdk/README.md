@@ -8,7 +8,7 @@ Collie's Framework adapter for the [Vercel AI SDK](https://ai-sdk.dev/) (ADRs 00
 
 ## Usage
 
-```ts
+```ts no_run
 import { Collie } from "@goodfetch/collie";
 import { collieTools } from "@goodfetch/collie-ai-sdk";
 import { generateText } from "ai";

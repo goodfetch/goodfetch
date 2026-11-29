@@ -8704,6 +8704,41 @@
           "const": "quarantined",
           "description": "Code mode or a Plugin was quarantined.",
           "type": "string"
+        },
+        {
+          "const": "dataset_schema_changed",
+          "description": "A Dataset's schema changed.",
+          "type": "string"
+        },
+        {
+          "const": "records_changed",
+          "description": "A Run's Records changed against its Baseline.",
+          "type": "string"
+        },
+        {
+          "const": "sink_auth_expired",
+          "description": "A Sink's destination credential expired or was refused.",
+          "type": "string"
+        },
+        {
+          "const": "sink_behind",
+          "description": "A Sink fell behind its Run.",
+          "type": "string"
+        },
+        {
+          "const": "sink_failed",
+          "description": "A Sink failed.",
+          "type": "string"
+        },
+        {
+          "const": "sink_paused",
+          "description": "A Sink was paused.",
+          "type": "string"
+        },
+        {
+          "const": "sink_recovered",
+          "description": "A Sink recovered.",
+          "type": "string"
         }
       ],
       "open": true

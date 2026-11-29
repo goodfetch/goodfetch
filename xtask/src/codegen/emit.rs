@@ -159,6 +159,8 @@ pub(super) fn emit() -> Emitted {
         .iter()
         .map(|failure| protocol_failure_entry(*failure))
         .collect();
+    let catalog = sections.into_catalog(&exit_codes, &protocol_failures);
+    extend_open_shared_types(&mut definitions, &catalog);
     Emitted {
         bundle: json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -183,7 +185,7 @@ pub(super) fn emit() -> Emitted {
             "live_view": live_view,
             "$defs": definitions,
         }),
-        catalog: sections.into_catalog(&exit_codes, &protocol_failures),
+        catalog,
     }
 }
 
@@ -254,6 +256,53 @@ fn outputs(generator: &mut SchemaGenerator) -> Value {
         "skill.install": generator.subschema_for::<SkillsInstalled>(),
         "upgrade-files": generator.subschema_for::<FilesUpgraded>(),
     })
+}
+
+/// Appends any Product's `shared_type_values` missing from a matching open
+/// string-value union in `definitions` (ADR 0095): e.g. `NotificationEvent`'s
+/// Rust `JsonSchema` lists Collie's values alone to avoid a `notifications ->
+/// foxhound` module edge, while the committed bundle holds every Product's
+/// values and Collie's projection filters them back down via
+/// `shared_values::with_own_values`.
+fn extend_open_shared_types(definitions: &mut serde_json::Map<String, Value>, catalog: &Value) {
+    let Some(values) = catalog.get("shared_type_values").and_then(Value::as_array) else {
+        return;
+    };
+    for entry in values {
+        let (Some(shared_type), Some(name), Some(description)) = (
+            entry.get("type").and_then(Value::as_str),
+            entry.get("name").and_then(Value::as_str),
+            entry.get("description").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        let definition = super::pascal(shared_type);
+        let Some(schema) = definitions.get_mut(&definition) else {
+            continue;
+        };
+        if schema.get("open").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        let Some(members) = schema.get_mut("oneOf").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        if !members
+            .iter()
+            .all(|member| member.get("const").is_some_and(Value::is_string))
+        {
+            continue;
+        }
+        let present = members
+            .iter()
+            .any(|member| member.get("const").and_then(Value::as_str) == Some(name));
+        if !present {
+            members.push(json!({
+                "type": "string",
+                "const": name,
+                "description": description,
+            }));
+        }
+    }
 }
 
 /// Adds `_meta`, the request's Trace context and raw mark, to the params type `params`

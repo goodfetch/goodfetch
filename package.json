@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "devDependencies": {
+    "@arethetypeswrong/cli": "0.18.5",
     "@goodfetch/test-support": "workspace:*",
     "@microsoft/api-extractor": "7.60.1",
     "@playwright/test": "catalog:",
@@ -19,6 +20,7 @@
     "oxlint": "catalog:",
     "oxlint-tsgolint": "catalog:",
     "playwright": "catalog:",
+    "publint": "0.3.25",
     "size-limit": "14.2.0",
     "typescript": "catalog:",
     "vitest": "catalog:"

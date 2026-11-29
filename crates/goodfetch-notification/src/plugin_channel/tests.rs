@@ -559,3 +559,93 @@ fn malformed_answers_map_to_notification_handler_failed_and_unavailable_names_ch
         owner.stop().await;
     });
 }
+
+/// An SDK Notification channel handler raising a non-`GoodfetchError`
+/// (`notification_handler_failed` with exception details) is treated as
+/// transient and retried on the delivery schedule, whereas a non-retryable
+/// `GoodfetchError` (such as `value_invalid`) fails permanently at once
+/// (ADRs 0027, 0104, 0127 and 0129; issue 1354).
+///
+/// Covers: plugin-kind:notification
+#[test]
+fn notification_handler_non_goodfetch_error_is_transient_and_retried() {
+    goodfetch_test_support::runtime().block_on(async {
+        let clock = Clock::paused(UNIX_EPOCH);
+        let env = TestEnv::in_memory();
+        let owner = TaskOwner::root(BlockingPolicy::Inline);
+        let accounts = Arc::new(RecordedAccounts::default());
+        let attempts: Arc<Mutex<u32>> = Arc::new(Mutex::new(0));
+
+        let (plugin, peer) = start_toy_plugin(&owner, clock);
+        let attempts_for_peer = Arc::clone(&attempts);
+        owner.spawn(async move {
+            let mut reader = BufReader::new(peer.from_engine);
+            let mut writer = peer.to_engine;
+            complete_hello(&mut reader, &mut writer).await;
+            while let Some(msg) = read_json_line(&mut reader).await {
+                if msg["method"] == json!("notification.send") {
+                    let mut count = attempts_for_peer.lock().await;
+                    *count += 1;
+                    let attempt = *count;
+                    drop(count);
+                    if attempt == 1 {
+                        write_json_line(
+                            &mut writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "error": {
+                                    "code": -32001,
+                                    "message": "`notification` SDK handler `ops` failed with BoxError: smtp timeout",
+                                    "data": {
+                                        "code": "notification_handler_failed",
+                                        "retryable": false,
+                                        "channel": "ops",
+                                        "event_id": "evt-1",
+                                        "handler": "ops",
+                                        "exception_type": "BoxError",
+                                        "exception_message": "smtp timeout",
+                                        "exception_stack": "",
+                                    },
+                                },
+                            }),
+                        )
+                        .await;
+                    } else {
+                        write_json_line(
+                            &mut writer,
+                            &json!({
+                                "jsonrpc": "2.0",
+                                "id": msg["id"],
+                                "result": { "delivered": true },
+                            }),
+                        )
+                        .await;
+                    }
+                }
+            }
+        });
+
+        let deadline = Deadline::given(&TIMEOUT_PLUGIN, 5_000, SettingsLayer::Default);
+        let call = PluginNotificationCall::new(
+            "ops",
+            plugin,
+            Arc::clone(&accounts) as Arc<dyn Accounts>,
+            clock,
+            deadline,
+        );
+        let channel = PluginChannel::new("ops", "sdk:ops", call);
+        let driver = driver(&env, &owner, clock).await;
+
+        let delivered = driver.deliver(&channel, &message()).await.unwrap();
+        assert_eq!(delivered, Entry::Delivered { attempt: 1 });
+        assert_eq!(
+            *attempts.lock().await,
+            2,
+            "non-GoodfetchError must be retried as transient"
+        );
+
+        drop(driver);
+        owner.stop().await;
+    });
+}

@@ -19,7 +19,9 @@ use goodfetch_engine::plugin_kinds::notification::{
     NotificationDriver, NotificationPrimitives, NotificationSendFailure,
 };
 use goodfetch_protocol::notifications::NotificationEvent;
-use goodfetch_protocol::plugin::notification::NotificationSendParams;
+use goodfetch_protocol::plugin::notification::{
+    NOTIFICATION_HANDLER_FAILED, NotificationSendParams,
+};
 use url::Url;
 
 use crate::driver::Channel;
@@ -183,6 +185,9 @@ impl<P: NotificationPrimitives> NotificationCall for PluginNotificationCall<P> {
             Err(NotificationSendFailure::Uncertain(_)) => Err(CallFailure::Uncertain),
             Err(NotificationSendFailure::Failed(failure)) => {
                 let error = failure.into_error();
+                if error.code() == NOTIFICATION_HANDLER_FAILED.name {
+                    return Err(CallFailure::Other(ChannelText::new(error.message())));
+                }
                 let retry_after = error
                     .details()
                     .and_then(|details| details.get("retry_after"))

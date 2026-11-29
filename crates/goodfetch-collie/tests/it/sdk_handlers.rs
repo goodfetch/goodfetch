@@ -670,3 +670,97 @@ fn rust_handler_event_stream_is_executor_free() {
     });
     handle.join().unwrap();
 }
+
+/// A Rust Proxy provider SDK handler (`ConnectOptions::proxy_provider` +
+/// `collie.proxy_requests`) answers `proxy.acquire` with `server`, `username`
+/// and `password` pointing at the Proving ground's authenticated forward
+/// proxy, and the Session's navigation succeeds through that proxy
+/// (ADRs 0021, 0104 and 0129; issue 1354).
+///
+/// Covers: plugin-kind:proxy
+#[test]
+fn rust_proxy_provider_sdk_handler_answers_proving_ground_proxy_with_credentials() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    env.user_configuration(&proving_ground_toml(&proving_ground));
+    let cache = browser_cache(&env).unwrap();
+    let credentials = proving_ground
+        .description()
+        .fixtures
+        .proxy_credentials
+        .clone();
+    let proxy_addr = proving_ground.description().fixtures.proxies["datacenter"].clone();
+    let proxy_server = format!("http://{proxy_addr}");
+    let target_url = proving_ground.url("scope.test", "/storage?mark=sdk-proxy-1354");
+
+    let mut env_map: BTreeMap<OsString, OsString> = env
+        .env()
+        .iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .collect();
+    env_map.insert(
+        OsString::from(BROWSERS_PATH_VARIABLE),
+        cache.as_os_str().to_owned(),
+    );
+
+    let (seen_session_id, status, report) = real_time_runtime().block_on(async {
+        let collie = Collie::connect(
+            ConnectOptions::default()
+                .environment(env_map)
+                .proxy_provider("sdk_proxy"),
+        )
+        .await
+        .unwrap();
+        let mut proxy_stream = collie.proxy_requests("sdk_proxy").unwrap();
+        let run = collie.start().await.unwrap();
+
+        let (page_res, seen_session_id) = tokio::join!(run.new_page(), async {
+            let call = proxy_stream.next().await.unwrap().unwrap();
+            let session_id = call.request().session_id.clone();
+            call.answer(goodfetch_protocol::plugin::kinds::ProxyAcquireResult {
+                server: proxy_server.clone(),
+                username: Some(credentials.username.clone()),
+                password: Some(credentials.password.clone()),
+            })
+            .unwrap();
+            session_id
+        });
+        let page = page_res.unwrap();
+        let response = page.goto(&target_url).await.unwrap().unwrap();
+        let status = response.status();
+        let report = run.finish().await.unwrap();
+        collie.close().await.unwrap();
+        (seen_session_id, status, report)
+    });
+
+    assert!(
+        !seen_session_id.is_empty(),
+        "proxy.acquire must carry session_id"
+    );
+    assert_eq!(status, 200);
+    let recorded = report
+        .plugins
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .find(|p| p.name == "sdk_proxy")
+        .expect("RunReport::plugins must record sdk_proxy");
+    assert_eq!(recorded.form, PluginForm::SdkHandler);
+    assert_eq!(recorded.confinement, PluginConfinement::Unconfined);
+
+    let relayed = proving_ground.observations().unwrap()["relays"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|relay| {
+            relay["outcome"] == json!("relayed")
+                && relay["proxy"] == json!("datacenter")
+                && relay["target"]
+                    .as_str()
+                    .is_some_and(|target| target.contains("mark=sdk-proxy-1354"))
+        });
+    assert!(
+        relayed,
+        "Proving ground must observe the request relayed through the authenticated datacenter proxy"
+    );
+}

@@ -10,5 +10,6 @@ mod effect;
 mod error;
 mod forms;
 mod foxhound_settings;
+mod handler_streams;
 mod inputs;
 mod settings_types;

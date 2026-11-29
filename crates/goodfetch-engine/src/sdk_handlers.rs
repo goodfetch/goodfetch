@@ -53,6 +53,9 @@ fn single_key_setting(kind: &PluginKind) -> Option<&'static Setting> {
 /// Built-in browser backend names that no Browser backend handler may shadow.
 const BUILT_IN_BROWSER_BACKENDS: &[&str] = &["chromium"];
 
+/// Built-in Proxy provider names that no Proxy provider handler may shadow.
+const BUILT_IN_PROXY_PROVIDERS: &[&str] = &["bright_data", "oxylabs", "apify", "list"];
+
 /// The built-in names reserved for `kind`, which no SDK handler of `kind`
 /// may shadow (ADR 0104).
 fn built_in_names(kind: &str) -> &'static [&'static str] {
@@ -60,6 +63,7 @@ fn built_in_names(kind: &str) -> &'static [&'static str] {
         "browser" => BUILT_IN_BROWSER_BACKENDS,
         "extract" => CONTENT_EXTRACTORS,
         "notification" => &BUILT_IN_TYPES,
+        "proxy" => BUILT_IN_PROXY_PROVIDERS,
         "secret" => BUILT_IN_SECRET_SCHEMES,
         _ => &[],
     }

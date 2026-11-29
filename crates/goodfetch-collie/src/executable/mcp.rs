@@ -275,7 +275,7 @@ fn parse_http_bind(raw: &str) -> Result<SocketAddr, String> {
 }
 
 struct DaemonConnector {
-    target: super::daemon::remote::DaemonTarget,
+    target: super::daemon::DaemonTarget,
     config: EngineLinkConfig,
 }
 
@@ -284,7 +284,7 @@ impl EngineConnector for DaemonConnector {
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<EngineLink, EngineLinkError>> + Send + '_>> {
         Box::pin(async move {
-            let connection = super::daemon::remote::connect_target(&self.target)
+            let connection = super::daemon::connect_target(&self.target)
                 .await
                 .map_err(|err| {
                     EngineLinkError::Transport(format!(
@@ -514,7 +514,7 @@ pub(super) fn run(
 )]
 fn run_stdio(
     choice: Choice,
-    daemon: Option<(super::daemon::remote::DaemonTarget, DaemonToken)>,
+    daemon: Option<(super::daemon::DaemonTarget, DaemonToken)>,
     server_options: ServerOptions,
     engine: &Engine,
     dependencies: Dependencies,
@@ -532,7 +532,7 @@ fn run_stdio(
                 token: Some(token.expose().to_owned()),
                 live_view_base_url: None,
             };
-            match super::daemon::remote::connect_target(&target).await {
+            match super::daemon::connect_target(&target).await {
                 Ok(connection) => {
                     let (read, write) = connection.split();
                     match EngineLink::connect_split(read, write, config).await {
@@ -673,11 +673,11 @@ async fn activate_http_tls(
 
 async fn probe_daemon_for_http(
     choice: Choice,
-    daemon: Option<(super::daemon::remote::DaemonTarget, DaemonToken)>,
-) -> Option<(super::daemon::remote::DaemonTarget, DaemonToken)> {
+    daemon: Option<(super::daemon::DaemonTarget, DaemonToken)>,
+) -> Option<(super::daemon::DaemonTarget, DaemonToken)> {
     match daemon {
         Some((target, token)) if choice == Choice::Daemon => Some((target, token)),
-        Some((target, token)) => match super::daemon::remote::connect_target(&target).await {
+        Some((target, token)) => match super::daemon::connect_target(&target).await {
             Ok(connection) => {
                 drop(connection);
                 Some((target, token))
@@ -698,7 +698,7 @@ async fn probe_daemon_for_http(
 fn run_http(
     raw_bind: &str,
     choice: Choice,
-    daemon: Option<(super::daemon::remote::DaemonTarget, DaemonToken)>,
+    daemon: Option<(super::daemon::DaemonTarget, DaemonToken)>,
     server_options: ServerOptions,
     engine: &Engine,
     dependencies: Dependencies,
@@ -814,7 +814,7 @@ async fn serve_http_on_daemon(
     auth: HttpAuth,
     tls: HttpTls,
     startup_token: Option<String>,
-    target: super::daemon::remote::DaemonTarget,
+    target: super::daemon::DaemonTarget,
     daemon_token: DaemonToken,
     server_options: ServerOptions,
     product: Product,

@@ -464,7 +464,7 @@ pub(super) fn reach(machine: &Machine<'_>) -> Result<Option<Reach>, Failure> {
         ))
     })?;
     let target = match &configured.termination {
-        Terminating::Files(files) => super::remote::DaemonTarget::Tls {
+        Terminating::Files(files) => crate::executable::link::DaemonTarget::Tls {
             host: configured.address.ip().to_string(),
             port: configured.address.port(),
             label: format!("wss://{}", configured.address),
@@ -472,7 +472,7 @@ pub(super) fn reach(machine: &Machine<'_>) -> Result<Option<Reach>, Failure> {
             loopback_localhost_fallback: configured.address.ip().is_loopback(),
         },
         Terminating::Plain | Terminating::Upstream(_) => {
-            super::remote::DaemonTarget::Plain(DaemonEndpoint::Tcp(configured.address))
+            crate::executable::link::DaemonTarget::Plain(DaemonEndpoint::Tcp(configured.address))
         }
     };
     Ok(token.map(|token| Reach {

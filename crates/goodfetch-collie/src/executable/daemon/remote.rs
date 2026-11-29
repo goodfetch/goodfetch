@@ -5,79 +5,19 @@
 //! (default port 443) on any host, or plain `ws://` on loopback with an
 //! explicit port so the token never crosses the network in the clear.
 
-use std::fmt;
-use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use goodfetch_engine::run::local_settings_error;
 use goodfetch_engine::settings::{SettingsError, deployment_variable};
-use goodfetch_engine::transport::{self, Connection};
 use goodfetch_protocol::daemon::{DaemonEndpoint, DaemonToken};
 use goodfetch_protocol::jsonrpc::ErrorObject;
 use goodfetch_protocol::settings::{TOKEN_VARIABLE, URL_VARIABLE};
 
 use crate::engine_choice::{ca_file_of, parse_remote_url};
+use crate::executable::link::DaemonTarget;
 
 use super::{Machine, Reach};
-
-/// How the CLI or MCP server connects to a Daemon: either a plain local/loopback
-/// [`DaemonEndpoint`], or a TLS-wrapped newline-delimited JSON-RPC connection
-/// (`wss://` or a local TLS foreground Daemon, ADR 0049).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(in crate::executable) enum DaemonTarget {
-    Plain(DaemonEndpoint),
-    Tls {
-        host: String,
-        port: u16,
-        /// Display label (`wss://...`) shown in diagnostics.
-        label: String,
-        /// Extra PEM root bundle (`SSL_CERT_FILE` or `daemon.tls.cert_file`).
-        ca_file: Option<PathBuf>,
-        /// For local loopback `daemon health` probes where the self-signed
-        /// certificate names `localhost` rather than `127.0.0.1`.
-        loopback_localhost_fallback: bool,
-    },
-}
-
-impl DaemonTarget {
-    /// The underlying plain endpoint when this target is not TLS-wrapped.
-    pub(super) fn plain_endpoint(&self) -> Option<&DaemonEndpoint> {
-        match self {
-            Self::Plain(endpoint) => Some(endpoint),
-            Self::Tls { .. } => None,
-        }
-    }
-}
-
-impl fmt::Display for DaemonTarget {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Plain(endpoint) => write!(f, "{endpoint}"),
-            Self::Tls { label, .. } => write!(f, "{label}"),
-        }
-    }
-}
-
-/// Opens a newline-delimited JSON-RPC [`Connection`] to `target`.
-pub(in crate::executable) async fn connect_target(target: &DaemonTarget) -> io::Result<Connection> {
-    match target {
-        DaemonTarget::Plain(endpoint) => transport::connect_daemon(endpoint).await,
-        DaemonTarget::Tls {
-            host,
-            port,
-            ca_file,
-            loopback_localhost_fallback,
-            ..
-        } => {
-            let first = transport::connect_daemon_tls(host, *port, host, ca_file.as_deref()).await;
-            if first.is_ok() || !*loopback_localhost_fallback || host == "localhost" {
-                return first;
-            }
-            transport::connect_daemon_tls(host, *port, "localhost", ca_file.as_deref()).await
-        }
-    }
-}
 
 impl Machine<'_> {
     /// The remote Daemon `GOODFETCH_URL` names, with `GOODFETCH_TOKEN`'s

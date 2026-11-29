@@ -39,6 +39,7 @@ fn cli() {
     run.env()
         .user_configuration("daemon.idle_timeout = 60000\n");
     let mut settings = PathBuf::new();
+    let mut started = Value::Null;
     let mut before: Vec<Value> = Vec::new();
     let mut pause_exit = None;
     let mut paused = Value::Null;
@@ -49,7 +50,7 @@ fn cli() {
     let mut committed: Vec<Value> = Vec::new();
 
     run.step("Start a Crawl of the catalog on the Daemon", |run| {
-        json_of(run.engine(), run.env(), &["daemon", "start", "--json"]);
+        started = json_of(run.engine(), run.env(), &["daemon", "start", "--json"]);
         settings = start_crawl(run);
     });
     run.step(
@@ -95,7 +96,12 @@ fn cli() {
     run.check(
         "After the restart the Crawl was still paused, and resuming it reached the same run rather than a new one",
         |_| {
-            assert!(restarted["pid"].is_u64(), "{restarted}");
+            assert!(
+                started["pid"].is_u64()
+                    && restarted["pid"].is_u64()
+                    && restarted["pid"] != started["pid"],
+                "{started} {restarted}"
+            );
             assert_eq!(
                 (
                     &after_the_restart["lifecycle"],
@@ -125,11 +131,14 @@ fn cli() {
             let expected: Vec<Value> = (1..=committed.len()).map(|number| json!(number)).collect();
             assert_eq!(
                 (
+                    !before.is_empty()
+                        && before.len() < committed.len()
+                        && committed.starts_with(&before),
                     numbers(&committed),
-                    &committed[..BEFORE_THE_PAUSE.min(committed.len())],
                     ids.len(),
                 ),
-                (expected, &before[..], products(&committed).len()),
+                (true, expected, products(&committed).len()),
+                "{before:?}"
             );
         },
     );

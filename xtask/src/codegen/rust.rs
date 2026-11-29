@@ -147,9 +147,11 @@ pub(super) fn generate(root: &Path, layer: &Layer) -> Result<BTreeMap<String, Ve
         format!("{FOLDER}/handles.rs"),
         rustfmt(&asynchronous.text()).context("formatting the Rust handles")?,
     );
+    let mut blocking_text = blocking.text();
+    blocking_text.push_str(&listeners::blocking_module(&listeners));
     files.insert(
         format!("{FOLDER}/blocking.rs"),
-        rustfmt(&blocking.text()).context("formatting the blocking Rust handles")?,
+        rustfmt(&blocking_text).context("formatting the blocking Rust handles")?,
     );
     files.insert(
         format!("{FOLDER}/events.rs"),

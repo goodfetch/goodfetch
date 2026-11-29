@@ -138,15 +138,6 @@ field-leak goodfetch_engine::runs::progress::Progressing::storage
 field-leak goodfetch_engine::runs::progress::Progressing::typed_parts
 field-leak goodfetch_engine::runs::progress::Progressing::writer
 field-leak goodfetch_engine::tasks::state_actor::StateActor::owner
-field-leak goodfetch_extractor::blocks::Blocks::done
-field-leak goodfetch_extractor::contacts::Found::contacts
-field-leak goodfetch_extractor::contacts::Found::social
-field-leak goodfetch_extractor::stream::State::accounted
-field-leak goodfetch_extractor::stream::State::doctypes
-field-leak goodfetch_extractor::stream::State::drop_lf
-field-leak goodfetch_extractor::stream::State::stack
-field-leak goodfetch_extractor::stream::State::text
-field-leak goodfetch_extractor::stream::State::text_type
 field-leak goodfetch_fetch_tier::tiers::Decoding::not_document
 field-leak goodfetch_fetch_tier::tiers::SessionTransports::config
 field-leak goodfetch_fetch_tier::transports::Resolver::egress

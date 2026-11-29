@@ -505,6 +505,56 @@ pub async fn connect_daemon(endpoint: &DaemonEndpoint) -> io::Result<Connection>
     }
 }
 
+/// A Client's TLS-wrapped newline-delimited JSON-RPC Connection to an Exposed
+/// Daemon (ADR 0049), trusting `webpki-roots` plus any PEM certificates in
+/// `ca_file`.
+///
+/// # Errors
+///
+/// When the host cannot be reached, the certificate file cannot be read, or
+/// the TLS handshake fails.
+pub async fn connect_daemon_tls(
+    dial_host: &str,
+    port: u16,
+    sni_host: &str,
+    ca_file: Option<&Path>,
+) -> io::Result<Connection> {
+    use std::sync::Arc;
+
+    use rustls::pki_types::pem::PemObject as _;
+    use rustls::pki_types::{CertificateDer, ServerName};
+    use rustls::{ClientConfig, RootCertStore};
+    use tokio_rustls::TlsConnector;
+
+    #[expect(
+        clippy::disallowed_types,
+        reason = "the transport module is the one place that opens sockets (ADR 0060)"
+    )]
+    let stream = tokio::net::TcpStream::connect((dial_host, port)).await?;
+    stream.set_nodelay(true)?;
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(path) = ca_file {
+        let certs = CertificateDer::pem_file_iter(path).map_err(io::Error::other)?;
+        for cert in certs {
+            let cert = cert.map_err(io::Error::other)?;
+            roots.add(cert).map_err(io::Error::other)?;
+        }
+    }
+    let config =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(io::Error::other)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    let server_name = ServerName::try_from(sni_host.to_owned()).map_err(io::Error::other)?;
+    let tls_stream = TlsConnector::from(Arc::new(config))
+        .connect(server_name, stream)
+        .await?;
+    let (reader, writer) = tokio::io::split(tls_stream);
+    Ok(Connection::new(reader, writer))
+}
+
 /// The OS's stdin and stdout, the Attached engine's Connection.
 fn stdio() -> Connection {
     #[expect(

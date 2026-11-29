@@ -60,6 +60,7 @@ mod daemon_commands;
 mod daemon_kills;
 mod daemon_log;
 mod daemon_run;
+mod docs_samples;
 mod doctor;
 #[cfg(unix)]
 mod domain_bounds_and_approvals;
@@ -112,6 +113,7 @@ mod locator;
 mod log;
 mod mcp;
 mod mcp_matrix;
+mod mcp_stdio;
 mod navigation_egress;
 mod needs_you;
 #[cfg(all(
@@ -119,6 +121,7 @@ mod needs_you;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod no_console;
+mod no_telemetry;
 mod notification_suite;
 mod operations_guide;
 mod ops;
@@ -142,6 +145,7 @@ mod private_endpoint;
 mod private_ranges;
 #[cfg(unix)]
 mod profile_and_imports;
+mod protocol_counts;
 mod proxy;
 #[cfg(unix)]
 mod proxy_limits;

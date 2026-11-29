@@ -172,9 +172,13 @@ fn remote_daemon(env: &TestEnv, script: &Value) -> (goodfetch_test_support::Proc
         .stderr(Stdio::null());
     let process = env.spawn(&mut command).unwrap();
     let reported = reported_address(&mut process.child()).unwrap();
+    let parsed: std::net::SocketAddr = reported.address.parse().unwrap();
     let endpoint = Endpoint::Exposed(ExposedDaemon {
-        address: reported.address.parse().unwrap(),
+        host: parsed.ip().to_string(),
+        port: parsed.port(),
         authority: reported.address,
+        tls: false,
+        ca_file: None,
     });
     (process, endpoint)
 }
@@ -183,8 +187,11 @@ fn remote_daemon(env: &TestEnv, script: &Value) -> (goodfetch_test_support::Proc
 /// same.
 fn exposed() -> Endpoint {
     Endpoint::Exposed(ExposedDaemon {
-        address: "127.0.0.1:7878".parse().unwrap(),
+        host: "127.0.0.1".to_owned(),
+        port: 7878,
         authority: "127.0.0.1:7878".to_owned(),
+        tls: false,
+        ca_file: None,
     })
 }
 

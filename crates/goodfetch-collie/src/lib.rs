@@ -69,7 +69,7 @@ pub use goodfetch_collie_client::{
     HandlerlessStart, Identities, KeyValueStore, KeyValueStoreView, Limits, Locator, Money,
     MoneyError, Page, PartialOutput, Query, RawCall, RecordingSaved, Response, Run, RunTrace,
     RunView, SaveFile, Schedule, Schedules, Schema, SchemaError, SecretRequest, Session, Start,
-    StoredBytes, TraceSaved, UsageKind, VerifyWebhookOptions, events, schemars, settings,
+    StoredBytes, TraceSaved, UsageKind, VerifyWebhookOptions, events, logging, schemars, settings,
     verify_webhook, verify_webhook_with,
 };
 pub use goodfetch_protocol::notifications::{
@@ -98,3 +98,8 @@ pub use goodfetch_protocol::settings::{
 };
 pub use linked::ConnectOptions;
 pub use pins::pinned_artifacts;
+
+#[cfg(doctest)]
+mod docs_samples {
+    include!(concat!(env!("OUT_DIR"), "/docs_samples.rs"));
+}

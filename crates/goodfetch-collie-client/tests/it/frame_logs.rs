@@ -87,8 +87,11 @@ fn neither_end_of_an_exposed_daemons_websocket_logs_hellos_token_at_trace() {
         };
         let client = async {
             let exposed = Endpoint::Exposed(ExposedDaemon {
-                address,
+                host: address.ip().to_string(),
+                port: address.port(),
                 authority: address.to_string(),
+                tls: false,
+                ca_file: None,
             });
             let (connection, _said) = ClientConnection::open(
                 ConnectionRuntime::driven(tokio::runtime::Handle::current()),

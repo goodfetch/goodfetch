@@ -331,4 +331,94 @@ describe("closing a Collie Connection's values", () => {
       );
     },
   );
+
+  test(
+    "leaves a detached Run running when its value closes, and stops it with run.stop()",
+    {
+      tags: ["client_case/close-leaves-a-detached-run-running", "daemon", "story:11-18"],
+    },
+    async ({ testEnv, processes, clientCase }) => {
+      const daemon = await startScriptedDaemon(
+        testEnv,
+        processes,
+        "run/detached-closed-then-stopped.json",
+        "socket",
+      );
+      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+      const collie = await Collie.connect({ env: testEnv.env, engine: "daemon" });
+      const run = await collie.startRecipe("shop-prices", {
+        runId: "nightly-prices",
+        detached: true,
+      });
+
+      await run.close();
+      const afterClose = await failure(run.finish());
+      const view = await collie.openRun("nightly-prices");
+      let progressLifecycle: string | undefined;
+      for await (const value of view.progress()) {
+        progressLifecycle = value.lifecycle;
+        break;
+      }
+      await view.close();
+      const weekly = await collie.startRecipe("shop-prices", {
+        runId: "weekly-prices",
+        detached: true,
+      });
+      const stopped = await weekly.stop();
+      await weekly.close();
+      await collie.close();
+      const exit = await daemon.exit;
+
+      await clientCase.check(
+        "closing the detached Run's value sends no abort and closes the handle",
+        () => expect(afterClose).toMatchObject({ code: "closed", group: "program" }),
+      );
+      await clientCase.check("the detached Run stays running until run.stop() stops it", () => {
+        expect(progressLifecycle).toBe("running");
+        expect(stopped).toMatchObject({
+          runId: "weekly-prices",
+          lifecycle: "stopped",
+          completeness: "incomplete",
+        });
+      });
+      await clientCase.check("the Daemon played the whole script cleanly", () =>
+        expect(exit).toMatchObject({ code: 0 }),
+      );
+    },
+  );
+});
+
+describe("Closing a Connection to a Daemon", () => {
+  test.override("withDaemon", true);
+
+  test(
+    "only disconnects from the Daemon, leaving it running for the next Connection",
+    {
+      tags: ["client_case/connection-close-stops-its-engine", "daemon", "story:11-19"],
+    },
+    async ({ testEnv, clientCase }) => {
+      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+      const collie = await Collie.connect({ env: testEnv.env, engine: "daemon" });
+      const run = await collie.start({ runId: "nightly" });
+
+      await collie.close();
+      const afterClose = await failure(run.finish());
+      // oxlint-disable-next-line no-restricted-properties -- `Collie.connect` is the SDK's own factory (ADR 0078), not a browser's.
+      const again = await Collie.connect({ env: testEnv.env, engine: "daemon" });
+      const resumed = await again.start({ runId: "nightly" });
+      await resumed.finish();
+      await again.close();
+
+      await clientCase.check("the closed Connection's Run refuses later calls with closed", () =>
+        expect(afterClose).toMatchObject({ code: "closed", group: "program" }),
+      );
+      await clientCase.check(
+        "the Daemon outlived close(), accepted a new Connection, and resumed the Run",
+        () => {
+          expect(again.engine().kind).toBe("daemon");
+          expect(resumed.startedAs()).toBe("resumed");
+        },
+      );
+    },
+  );
 });

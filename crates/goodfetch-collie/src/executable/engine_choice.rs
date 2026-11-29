@@ -485,7 +485,10 @@ fn on<T>(
     match answer {
         // The call in flight, the command's own or a later one on the same
         // Connection, is the one whose answer is lost.
-        Answer::Unanswered(_) => Answer::Error(connection_lost(&found.endpoint, link.method())),
+        Answer::Unanswered(_) => Answer::Error(super::link::connection_lost_at(
+            &found.target,
+            link.method(),
+        )),
         answer => answer,
     }
 }

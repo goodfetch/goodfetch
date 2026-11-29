@@ -38,7 +38,10 @@ use std::time::{Duration, SystemTime};
 use goodfetch_counted_work::{CountedWork, Row as CountedRow};
 use goodfetch_protocol::catalog::Product;
 use goodfetch_protocol::formats::{Compatibility, USAGE_LEDGER};
-use goodfetch_protocol::group::{GROUP_REDIRECT_SCOPE, GroupRedirectRow};
+use goodfetch_protocol::group::{
+    BackupReportedUsage, BackupRunLimit, BackupSlice, BackupUsageLedger, GROUP_REDIRECT_SCOPE,
+    GroupRedirectRow, JournaledUsageReport,
+};
 use goodfetch_protocol::run::LimitSetter;
 use goodfetch_protocol::run::{LimitScope, Period, PeriodLength, ReachedLimit};
 use goodfetch_protocol::usage::{Limit, LimitUsage, THRESHOLDS_DEFAULT};
@@ -130,6 +133,17 @@ const SCHEMA: &[&str] = &[
         limit_amount INTEGER NOT NULL,
         reached_at TEXT NOT NULL,
         PRIMARY KEY (limit_id, period_start, limit_amount)
+    ) STRICT",
+    "CREATE TABLE IF NOT EXISTS reported_usage (
+        run_id TEXT NOT NULL,
+        journal_position INTEGER NOT NULL,
+        limit_id INTEGER NOT NULL,
+        period_start TEXT NOT NULL,
+        usage_kind TEXT NOT NULL,
+        currency TEXT,
+        amount INTEGER NOT NULL,
+        reported_at TEXT NOT NULL,
+        PRIMARY KEY (run_id, journal_position, limit_id, period_start)
     ) STRICT",
     "CREATE INDEX IF NOT EXISTS slices_by_limit ON slices (limit_id, period_start, state)",
     "CREATE INDEX IF NOT EXISTS slices_by_state ON slices (state)",
@@ -682,6 +696,338 @@ impl Ledger {
                     statement.execute((slice, amount(*charged), valid_state))?;
                 }
                 Ok(())
+            })
+        })
+    }
+
+    /// Takes a consistent snapshot of all non-redirect Limits, Slices,
+    /// Run-level Limits and deduplicated `reported_usage` rows for a Group
+    /// backup (ADR 0055).
+    ///
+    /// # Errors
+    ///
+    /// When the ledger cannot be read.
+    pub fn snapshot_for_backup(&self) -> Result<BackupUsageLedger, LedgerError> {
+        let mut kept = self.group.direct_connection.lock();
+        let Some(snapshot) = self.on(&mut kept, false, |connection| {
+            let limits = stored_limits(connection)?
+                .into_iter()
+                .filter(|stored| !is_group_redirect(stored))
+                .map(|stored| to_wire_limit(&stored))
+                .collect();
+            let mut slice_stmt = connection.prepare_cached(
+                "SELECT slice_id, limit_id, period_start, run_id, run_epoch, run_folder,
+                        size, charged, state, taken_at
+                 FROM slices ORDER BY slice_id",
+            )?;
+            let slices = slice_stmt
+                .query_map([], |row| {
+                    Ok(BackupSlice {
+                        slice_id: row.get(0)?,
+                        limit_id: row.get(1)?,
+                        period_start: row.get(2)?,
+                        run_id: row.get(3)?,
+                        run_epoch: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+                        run_folder: row.get(5)?,
+                        size: u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
+                        charged: row
+                            .get::<_, Option<i64>>(7)?
+                            .map(|value| u64::try_from(value).unwrap_or(0)),
+                        state: row.get(8)?,
+                        taken_at: row.get(9)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut run_limit_stmt = connection.prepare_cached(
+                "SELECT run_id, usage_kind, currency, amount
+                 FROM run_limits ORDER BY run_id, usage_kind, currency",
+            )?;
+            let run_limits = run_limit_stmt
+                .query_map([], |row| {
+                    Ok(BackupRunLimit {
+                        run_id: row.get(0)?,
+                        usage_kind: row.get(1)?,
+                        currency: row.get(2)?,
+                        amount: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut reported_stmt = connection.prepare_cached(
+                "SELECT run_id, journal_position, limit_id, period_start, usage_kind,
+                        currency, amount, reported_at
+                 FROM reported_usage ORDER BY run_id, journal_position, limit_id, period_start",
+            )?;
+            let reported_usage = reported_stmt
+                .query_map([], |row| {
+                    Ok(BackupReportedUsage {
+                        run_id: row.get(0)?,
+                        journal_position: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+                        limit_id: row.get(2)?,
+                        period_start: row.get(3)?,
+                        usage_kind: row.get(4)?,
+                        currency: row.get(5)?,
+                        amount: u64::try_from(row.get::<_, i64>(6)?).unwrap_or(0),
+                        reported_at: row.get(7)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(BackupUsageLedger {
+                limits,
+                slices,
+                run_limits,
+                reported_usage,
+            })
+        })?
+        else {
+            return Ok(BackupUsageLedger::default());
+        };
+        Ok(snapshot)
+    }
+
+    /// Restores a Group backup's Usage ledger snapshot on a promoted Lead
+    /// Daemon in a single transaction, replacing all non-redirect rows while
+    /// keeping any local redirect row intact until removed (ADR 0055).
+    ///
+    /// # Errors
+    ///
+    /// When the ledger cannot be written.
+    pub fn restore_from_backup(&self, snapshot: &BackupUsageLedger) -> Result<(), LedgerError> {
+        let mut kept = self.group.direct_connection.lock();
+        self.on_created(&mut kept, |connection| {
+            immediate(connection, |transaction| {
+                transaction
+                    .prepare_cached("DELETE FROM limits WHERE scope_kind <> ?1")?
+                    .execute([GROUP_REDIRECT_SCOPE])?;
+                transaction
+                    .prepare_cached("DELETE FROM slices")?
+                    .execute([])?;
+                transaction
+                    .prepare_cached("DELETE FROM run_limits")?
+                    .execute([])?;
+                transaction
+                    .prepare_cached("DELETE FROM reported_usage")?
+                    .execute([])?;
+                let mut ins_limit = transaction.prepare_cached(
+                    "INSERT INTO limits (
+                        limit_id, scope_kind, scope_id, usage_kind, currency,
+                        period, time_zone, amount, must_understand, set_by, set_at, managed_major
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                )?;
+                for limit in &snapshot.limits {
+                    ins_limit.execute(rusqlite::params![
+                        limit.id,
+                        limit.scope.kind,
+                        limit.scope.id,
+                        limit.usage_kind,
+                        limit.currency,
+                        limit.period,
+                        limit.time_zone,
+                        amount(limit.amount),
+                        i64::from(limit.must_understand),
+                        limit.set_by,
+                        limit.set_at,
+                        limit.managed_major,
+                    ])?;
+                }
+                let mut ins_slice = transaction.prepare_cached(
+                    "INSERT INTO slices (
+                        slice_id, limit_id, period_start, run_id, run_epoch, run_folder,
+                        size, charged, state, taken_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                )?;
+                for slice in &snapshot.slices {
+                    ins_slice.execute(rusqlite::params![
+                        slice.slice_id,
+                        slice.limit_id,
+                        slice.period_start,
+                        slice.run_id,
+                        amount(slice.run_epoch),
+                        slice.run_folder,
+                        amount(slice.size),
+                        slice.charged.map(amount),
+                        slice.state,
+                        slice.taken_at,
+                    ])?;
+                }
+                let mut ins_run_limit = transaction.prepare_cached(
+                    "INSERT INTO run_limits (run_id, usage_kind, currency, amount)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                for rl in &snapshot.run_limits {
+                    ins_run_limit.execute(rusqlite::params![
+                        rl.run_id,
+                        rl.usage_kind,
+                        rl.currency,
+                        amount(rl.amount),
+                    ])?;
+                }
+                let mut ins_reported = transaction.prepare_cached(
+                    "INSERT INTO reported_usage (
+                        run_id, journal_position, limit_id, period_start, usage_kind,
+                        currency, amount, reported_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )?;
+                for rep in &snapshot.reported_usage {
+                    ins_reported.execute(rusqlite::params![
+                        rep.run_id,
+                        amount(rep.journal_position),
+                        rep.limit_id,
+                        rep.period_start,
+                        rep.usage_kind,
+                        rep.currency,
+                        amount(rep.amount),
+                        rep.reported_at,
+                    ])?;
+                }
+                Ok(())
+            })
+        })?;
+        self.changed();
+        Ok(())
+    }
+
+    /// Re-inserts a Slice retained by a Group member after the last Group
+    /// backup, idempotently by `slice_id` (ADR 0055).
+    ///
+    /// # Errors
+    ///
+    /// When the ledger cannot be written.
+    pub fn apply_retained_slice(&self, slice: &BackupSlice) -> Result<bool, LedgerError> {
+        let mut kept = self.group.direct_connection.lock();
+        self.on_created(&mut kept, |connection| {
+            immediate(connection, |transaction| {
+                let inserted = transaction
+                    .prepare_cached(
+                        "INSERT OR IGNORE INTO slices (
+                            slice_id, limit_id, period_start, run_id, run_epoch, run_folder,
+                            size, charged, state, taken_at
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    )?
+                    .execute(rusqlite::params![
+                        slice.slice_id,
+                        slice.limit_id,
+                        slice.period_start,
+                        slice.run_id,
+                        amount(slice.run_epoch),
+                        slice.run_folder,
+                        amount(slice.size),
+                        slice.charged.map(amount),
+                        slice.state,
+                        slice.taken_at,
+                    ])?;
+                Ok(inserted > 0)
+            })
+        })
+    }
+
+    /// Re-applies a Slice charge retained by a Group member after the last
+    /// Group backup (ADR 0055).
+    ///
+    /// # Errors
+    ///
+    /// When the ledger cannot be written.
+    pub fn apply_retained_charge(
+        &self,
+        slice_id: SliceId,
+        charged: u64,
+    ) -> Result<bool, LedgerError> {
+        let mut kept = self.group.direct_connection.lock();
+        self.on_created(&mut kept, |connection| {
+            immediate(connection, |transaction| {
+                let updated = transaction
+                    .prepare_cached(
+                        "UPDATE slices SET charged = MIN(size, ?2), state = 'returned'
+                         WHERE slice_id = ?1 AND state = 'held'",
+                    )?
+                    .execute(rusqlite::params![slice_id, amount(charged)])?;
+                Ok(updated > 0)
+            })
+        })
+    }
+
+    /// Reports journaled Usage from Runs on a Group member's or former Lead
+    /// Daemon's volume, deduplicated by `(run_id, journal_position)` against
+    /// every matching Limit (ADR 0055). Returns how many new `(run_id,
+    /// journal_position)` reports were applied.
+    ///
+    /// # Errors
+    ///
+    /// When the ledger cannot be written.
+    pub fn report_journaled_usage(
+        &self,
+        reports: &[JournaledUsageReport],
+    ) -> Result<u64, LedgerError> {
+        if reports.is_empty() {
+            return Ok(0);
+        }
+        let mut kept = self.group.direct_connection.lock();
+        self.on_created(&mut kept, |connection| {
+            immediate(connection, |transaction| {
+                let limits: Vec<StoredLimit> = stored_limits(transaction)?
+                    .into_iter()
+                    .filter(|stored| !is_group_redirect(stored))
+                    .collect();
+                let mut ins_reported = transaction.prepare_cached(
+                    "INSERT OR IGNORE INTO reported_usage (
+                        run_id, journal_position, limit_id, period_start, usage_kind,
+                        currency, amount, reported_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )?;
+                let mut ins_charge = transaction.prepare_cached(
+                    "INSERT INTO slices (
+                        limit_id, period_start, run_id, run_epoch, run_folder,
+                        size, charged, state, taken_at
+                     ) VALUES (?1, ?2, ?3, 0, '', ?4, ?4, 'reclaimed', ?5)",
+                )?;
+                let mut applied_reports = 0_u64;
+                for report in reports {
+                    let recorded_at: Timestamp =
+                        report.recorded_at.parse().unwrap_or(Timestamp::UNIX_EPOCH);
+                    let mut report_applied = false;
+                    for stored in &limits {
+                        if stored.usage_kind != report.usage_kind
+                            || stored.currency != report.currency
+                        {
+                            continue;
+                        }
+                        let scope_matches = report.scopes.is_empty()
+                            || report.scopes.iter().any(|scope| {
+                                scope.kind == stored.scope.kind && scope.id == stored.scope.id
+                            });
+                        if !scope_matches {
+                            continue;
+                        }
+                        let period_start = stored
+                            .known_period()
+                            .and_then(|period| bounds(&period, recorded_at).ok())
+                            .map(|b| b.start.to_string())
+                            .unwrap_or_default();
+                        let inserted = ins_reported.execute(rusqlite::params![
+                            report.run_id,
+                            amount(report.journal_position),
+                            stored.id,
+                            period_start,
+                            report.usage_kind,
+                            report.currency,
+                            amount(report.amount),
+                            report.recorded_at,
+                        ])?;
+                        if inserted > 0 {
+                            ins_charge.execute(rusqlite::params![
+                                stored.id,
+                                period_start,
+                                report.run_id,
+                                amount(report.amount),
+                                report.recorded_at,
+                            ])?;
+                            report_applied = true;
+                        }
+                    }
+                    if report_applied {
+                        applied_reports += 1;
+                    }
+                }
+                Ok(applied_reports)
             })
         })
     }

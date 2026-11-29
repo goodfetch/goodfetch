@@ -10,10 +10,12 @@
 
 use goodfetch_protocol::daemon::{DRAIN_GRACE, DaemonToken};
 use goodfetch_protocol::group::{
-    GROUP_EXISTS, GROUP_INIT, GROUP_JOIN, GROUP_LEAD, GROUP_LEAVE, GROUP_REVOKE, GROUP_TOKEN,
-    GroupFormed, GroupInitParams, GroupJoinParams, GroupJoined, GroupLeadParams, GroupLeadStatus,
-    GroupLeaveParams, GroupLeft, GroupMemberRevoked, GroupRevokeParams, GroupTokenParams,
-    JoinTokenMinted, NOT_IN_A_GROUP,
+    GROUP_BACKUP, GROUP_DEMOTE, GROUP_EXISTS, GROUP_INIT, GROUP_JOIN, GROUP_LEAD, GROUP_LEAVE,
+    GROUP_PROMOTE, GROUP_REVOKE, GROUP_TOKEN, GroupBackupParams, GroupBackupTaken,
+    GroupDemoteParams, GroupDemoted, GroupFormed, GroupInitParams, GroupJoinParams, GroupJoined,
+    GroupLeadParams, GroupLeadStatus, GroupLeaveParams, GroupLeft, GroupMemberRevoked,
+    GroupPromoteParams, GroupPromoted, GroupRevokeParams, GroupTokenParams, JoinTokenMinted,
+    NOT_IN_A_GROUP,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use secrecy::ExposeSecret;
@@ -42,6 +44,9 @@ pub fn contribution() -> Contribution {
         .with_handler(Handler::new(&GROUP_LEAVE, leave))
         .with_handler(Handler::new(&GROUP_REVOKE, revoke))
         .with_handler(Handler::new(&GROUP_LEAD, lead))
+        .with_handler(Handler::new(&GROUP_BACKUP, backup))
+        .with_handler(Handler::new(&GROUP_PROMOTE, promote))
+        .with_handler(Handler::new(&GROUP_DEMOTE, demote))
         .guarded(&kept_by_the_daemon())
 }
 
@@ -228,7 +233,7 @@ async fn revoke(
 ) -> Result<GroupMemberRevoked, CallError> {
     let running = peering::running(context.engine());
     if let Some(peering) = &running {
-        let _ = peering.require_confirmed_lead()?;
+        let _ = peering.require_membership_change_allowed()?;
     }
     let store = store_of(&context);
     let name = member_name(&params.name)?;
@@ -263,6 +268,32 @@ async fn lead(params: GroupLeadParams, context: CallContext) -> Result<GroupLead
             .confirmed_by_operator
             .then(|| OPERATOR_CONFIRM_WARNING.to_owned()),
     })
+}
+
+async fn backup(
+    params: GroupBackupParams,
+    context: CallContext,
+) -> Result<GroupBackupTaken, CallError> {
+    let Some(peering) = peering::running(context.engine()) else {
+        return Err(not_lead());
+    };
+    peering.take_group_backup(params.destination).await
+}
+
+async fn promote(
+    params: GroupPromoteParams,
+    context: CallContext,
+) -> Result<GroupPromoted, CallError> {
+    let store = store_of(&context);
+    peering::promote_from_backup(context.engine(), context.identity().clone(), store, params).await
+}
+
+async fn demote(
+    params: GroupDemoteParams,
+    context: CallContext,
+) -> Result<GroupDemoted, CallError> {
+    let store = store_of(&context);
+    peering::demote_lead(context.engine(), context.identity().clone(), store, params).await
 }
 
 /// The refusal of a Daemon in no group.

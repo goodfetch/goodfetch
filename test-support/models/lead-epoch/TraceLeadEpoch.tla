@@ -2,7 +2,7 @@
 \* Validates a `goodfetch::group` trace against LeadEpoch (ADR 0060), from the
 \* TraceValidation template. Starting or restarting a Lead Daemon is untraced,
 \* so `Untraced` supplies the matching `StartLead` step when the next event
-\* requires it.
+\* requires it. `promote` and `demote` are traced directly.
 EXTENDS LeadEpoch, TraceValidation
 
 MaxOf(S) == CHOOSE m \in S : \A n \in S : n <= m
@@ -16,7 +16,10 @@ TraceEpochs ==
 TraceMaxEpoch == MaxOf(TraceEpochs)
 
 LeadTransitions ==
-    {"ack", "confirm_majority", "confirm_operator", "fence", "add_member", "remove_member"}
+    {
+        "promote", "demote", "ack", "confirm_majority", "confirm_operator",
+        "fence", "add_member", "remove_member"
+    }
 
 TraceLeadOf(e) ==
     {Trace[j].member :
@@ -43,6 +46,19 @@ RefuseStaleLine ==
        ELSE \E p \in Members :
             /\ highest[p] = Line.highest_lead_epoch
             /\ RefuseStale(p, Line.lead_epoch)
+    /\ Consume
+
+PromoteLine ==
+    /\ IsEvent("promote")
+    /\ \E S \in SUBSET Members :
+        /\ Line.member \in S
+        /\ Promote(Line.member, Line.lead_epoch, S)
+    /\ Consume
+
+DemoteLine ==
+    /\ IsEvent("demote")
+    /\ leadEpoch[Line.member] = Line.lead_epoch
+    /\ Demote(Line.member)
     /\ Consume
 
 AckLine ==
@@ -121,11 +137,17 @@ Untraced ==
           /\ (role[Line.member] \notin {"unconfirmed", "confirmed"} \/ leadEpoch[Line.member] /= Line.lead_epoch)
           /\ \E S \in SUBSET Members :
               StartLead(Line.member, Line.lead_epoch, S)
+       \/ /\ Line.transition = "demote"
+          /\ (role[Line.member] \notin {"unconfirmed", "confirmed", "fenced"} \/ leadEpoch[Line.member] /= Line.lead_epoch)
+          /\ \E S \in SUBSET Members :
+              StartLead(Line.member, Line.lead_epoch, S)
     /\ UNCHANGED l
 
 TraceNext ==
     \/ RaiseLine
     \/ RefuseStaleLine
+    \/ PromoteLine
+    \/ DemoteLine
     \/ AckLine
     \/ ConfirmMajorityLine
     \/ ConfirmOperatorLine

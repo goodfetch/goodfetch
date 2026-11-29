@@ -625,6 +625,38 @@ impl AuditLog {
     pub fn entries_after(&self, after: u64) -> Result<Vec<AuditEntry>, AuditError> {
         self.store.entries_after(after)
     }
+
+    /// The highest `member_sequence` already appended for each Group member,
+    /// for recording per-member watermarks in a Group backup (ADR 0055).
+    ///
+    /// # Errors
+    ///
+    /// When the store cannot be read, or is of another major.
+    pub fn member_progress(&self) -> Result<std::collections::BTreeMap<String, u64>, AuditError> {
+        self.store.member_progress()
+    }
+
+    /// Replaces this Audit log's entries and `member_progress` watermarks with
+    /// the consistent snapshot from a Group backup during Lead Daemon
+    /// promotion (ADR 0055), keeping the hash chain intact and updating the
+    /// head file.
+    ///
+    /// # Errors
+    ///
+    /// When the store or head file cannot be written, or the writer is not
+    /// running.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future may leave the restored entries committed.
+    pub async fn restore_from_backup(
+        &self,
+        entries: Vec<ExportedAuditEntry>,
+        member_progress: std::collections::BTreeMap<String, u64>,
+    ) -> Result<(), AuditError> {
+        self.write(move |store, held| store.restore_from_backup(held, entries, member_progress))
+            .await
+    }
 }
 
 /// An entry to append: its origin, its kind, its details and whether it is
@@ -852,6 +884,100 @@ impl Store {
                 hash,
             }])?
             .pop())
+    }
+
+    /// Replaces `entries` and `member_progress` with a Group backup's
+    /// snapshot, dropping and recreating the append-only triggers inside one
+    /// IMMEDIATE transaction and refreshing the head file (ADR 0055).
+    fn restore_from_backup(
+        &self,
+        held: &mut Held,
+        entries: Vec<ExportedAuditEntry>,
+        member_progress: std::collections::BTreeMap<String, u64>,
+    ) -> Result<(), AuditError> {
+        let failed = |error: &dyn std::fmt::Display| self.failed(error);
+        let connection = self.connection(&mut held.connection, &mut held.opened)?;
+        let last_head = self.immediate(connection, |transaction| {
+            let execute = |statement: &str, parameters: &[&dyn rusqlite::ToSql]| {
+                transaction
+                    .prepare_cached(statement)
+                    .and_then(|mut prepared| prepared.execute(parameters))
+                    .map_err(|error| failed(&error))
+            };
+            execute("DROP TRIGGER IF EXISTS entries_never_deleted", &[])?;
+            execute("DROP TRIGGER IF EXISTS entries_never_updated", &[])?;
+            execute("DELETE FROM entries", &[])?;
+            execute(MEMBER_PROGRESS_SCHEMA, &[])?;
+            execute("DELETE FROM member_progress", &[])?;
+            let mut last = None;
+            for item in &entries {
+                let canonical = serde_json_canonicalizer::to_string(&item.entry)
+                    .map_err(|error| failed(&error))?;
+                execute(
+                    INSERT,
+                    &[&stored(item.entry.sequence), &canonical, &item.hash],
+                )?;
+                last = Some(Head {
+                    sequence: item.entry.sequence,
+                    hash: item.hash.clone(),
+                });
+            }
+            for (member, sequence) in &member_progress {
+                if *sequence > 0 {
+                    execute(UPSERT_MEMBER_PROGRESS, &[member, &stored(*sequence)])?;
+                }
+            }
+            execute(
+                "CREATE TRIGGER IF NOT EXISTS entries_never_updated BEFORE UPDATE ON entries
+                    BEGIN SELECT RAISE(ABORT, 'the Audit log is append-only'); END",
+                &[],
+            )?;
+            execute(NEVER_DELETED, &[])?;
+            Ok(Some(last))
+        })?;
+        held.tail = None;
+        held.member_progress_ready = true;
+        if let Some(Some(head)) = last_head {
+            self.write_head(&head)?;
+        } else if self.head.exists() {
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "runs on the Audit log's dedicated writer thread, never on an async worker"
+            )]
+            let _ = std::fs::remove_file(&self.head);
+        }
+        Ok(())
+    }
+
+    /// Reads the `member_progress` watermarks table, returning an empty map
+    /// when the store does not exist or has never recorded a member entry.
+    fn member_progress(&self) -> Result<std::collections::BTreeMap<String, u64>, AuditError> {
+        let mut out = std::collections::BTreeMap::new();
+        if !self.path.exists() {
+            return Ok(out);
+        }
+        let connection = self.open(false)?;
+        let exists: bool = connection
+            .prepare_cached(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'member_progress'",
+            )
+            .and_then(|mut statement| statement.exists([]))
+            .map_err(|error| self.failed(&error))?;
+        if !exists {
+            return Ok(out);
+        }
+        let mut statement = connection
+            .prepare_cached("SELECT member, last_sequence FROM member_progress ORDER BY member")
+            .map_err(|error| self.failed(&error))?;
+        let mut rows = statement.query([]).map_err(|error| self.failed(&error))?;
+        while let Some(row) = rows.next().map_err(|error| self.failed(&error))? {
+            let member: String = row.get(0).map_err(|error| self.failed(&error))?;
+            let sequence: i64 = row.get(1).map_err(|error| self.failed(&error))?;
+            if let Ok(sequence) = u64::try_from(sequence) {
+                out.insert(member, sequence);
+            }
+        }
+        Ok(out)
     }
 
     /// Runs `work` in one IMMEDIATE transaction of `connection`: commits it

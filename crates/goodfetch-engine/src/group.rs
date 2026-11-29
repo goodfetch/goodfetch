@@ -28,6 +28,7 @@
 //! listener, which [`resume`] opens again when the Daemon restarts.
 
 mod authority;
+mod backup;
 pub mod drain;
 mod errors;
 mod identity;
@@ -49,6 +50,9 @@ pub use authority::{
     AUTHORITY_LIFETIME, AuthorityError, CERTIFICATE_LIFETIME, GroupAuthority,
     GroupMemberCertificate, GroupMemberKey, GroupMemberName, GroupMemberNameInvalid,
     GroupMemberPublicKey, GroupMemberPublicKeyInvalid, RevocationList,
+};
+pub use backup::{
+    parse_and_validate_backup, serialize_backup, unwrap_ca_key, wrap_ca_key, write_backup_file,
 };
 pub use drain::{DrainMode, classify_drain, classify_sigterm_drain, pod_ordinal};
 pub use join_tokens::{JOIN_TOKEN_LIFETIME, JoinToken, JoinTokenRefused};

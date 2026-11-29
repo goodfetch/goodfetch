@@ -6140,6 +6140,99 @@ export interface GotoParams {
   waitUntil?: WaitUntil | null;
 }
 /**
+ * What `group.backup` takes.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "GroupBackupParams".
+ */
+export interface GroupBackupParams {
+  /**
+   * Destination file path, local directory, or object-storage URL (`s3://`,
+   * `gs://`, `az://`); defaults to `group.backup.destination`.
+   */
+  destination?: string | null;
+}
+/**
+ * What `group.backup` answers.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "GroupBackupTaken".
+ */
+export interface GroupBackupTaken {
+  /**
+   * Audit log head hash captured in this Group backup, if non-empty.
+   */
+  auditHeadHash?: string | null;
+  /**
+   * Audit log head sequence captured in this Group backup, if non-empty.
+   */
+  auditHeadSequence?: number | null;
+  /**
+   * Unique identifier of this Group backup.
+   */
+  backupId: string;
+  /**
+   * When the Group backup was taken, in RFC 3339, UTC.
+   */
+  createdAt: PointInTime;
+  /**
+   * Lead epoch of the Lead Daemon that wrote this Group backup.
+   */
+  leadEpoch: LeadEpoch;
+  /**
+   * Path or object-storage URL where the Group backup was written.
+   */
+  location: string;
+  /**
+   * Lowercase hex SHA-256 of the written Group backup file.
+   */
+  sha256: string;
+  /**
+   * Size of the written Group backup file in bytes.
+   */
+  size: number;
+}
+/**
+ * What `group.demote` takes.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "GroupDemoteParams".
+ */
+export interface GroupDemoteParams {
+  /**
+   * Optional higher lead epoch to record durably on demotion.
+   */
+  leadEpoch?: LeadEpoch | null;
+  /**
+   * Optional peer address of the replacement Lead Daemon.
+   */
+  newLeadAddress?: string | null;
+  /**
+   * Optional name of the replacement Lead Daemon.
+   */
+  newLeadName?: string | null;
+}
+/**
+ * What `group.demote` answers.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "GroupDemoted".
+ */
+export interface GroupDemoted {
+  /**
+   * The highest lead epoch now recorded on this Group member.
+   */
+  leadEpoch: LeadEpoch;
+  /**
+   * This Group member's name.
+   */
+  name: string;
+  /**
+   * Whether this Daemon was acting as Lead Daemon before `group.demote`.
+   */
+  wasLead: boolean;
+}
+/**
  * What `group.init` answers.
  *
  * This interface was referenced by `CollieTypes`'s JSON-Schema
@@ -6343,6 +6436,72 @@ export interface GroupMemberRevoked {
    * The number of the revocation list that revokes its certificates.
    */
   revocationList: number;
+}
+/**
+ * What `group.promote` takes.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "GroupPromoteParams".
+ */
+export interface GroupPromoteParams {
+  /**
+   * Hand confirmation when no strict majority of the previous membership
+   * can be reached (ADR 0055); warns that the former Lead Daemon must not
+   * restart with its lead configuration.
+   */
+  confirm?: boolean;
+  /**
+   * Operator confirmation that the former Lead Daemon has been stopped (or
+   * demoted via `group demote`). Promotion refuses when false or when the
+   * former Lead Daemon still answers as Lead Daemon.
+   */
+  formerLeadStopped?: boolean;
+  /**
+   * Path or object-storage URL (`s3://`, `gs://`, `az://`) of the Group
+   * backup to promote from.
+   */
+  fromBackup: string;
+}
+/**
+ * What `group.promote` answers.
+ *
+ * This interface was referenced by `CollieTypes`'s JSON-Schema
+ * via the `definition` "GroupPromoted".
+ */
+export interface GroupPromoted {
+  /**
+   * The `backup_id` of the Group backup that was restored.
+   */
+  backupId: string;
+  /**
+   * Whether this Lead Daemon has confirmed its new lead epoch.
+   */
+  confirmed: boolean;
+  /**
+   * Whether confirmation came from hand `--confirm` rather than a majority.
+   */
+  confirmedByOperator: boolean;
+  /**
+   * The new, strictly higher lead epoch taken by this Lead Daemon.
+   */
+  leadEpoch: LeadEpoch;
+  /**
+   * The newly promoted Lead Daemon's Group member name.
+   */
+  name: string;
+  /**
+   * Group members whose re-report has been applied.
+   */
+  reReportedMembers?: string[];
+  /**
+   * Whether all expected Group members have finished re-reporting so Slice
+   * grants are unblocked.
+   */
+  reReportingComplete: boolean;
+  /**
+   * Warning emitted when confirmed by hand without a majority (ADR 0055).
+   */
+  warning?: string | null;
 }
 /**
  * What `group.revoke` takes.

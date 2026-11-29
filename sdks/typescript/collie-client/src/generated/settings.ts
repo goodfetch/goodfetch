@@ -2567,6 +2567,12 @@ const SPELLING: Spelling = {
     sampleInterval: "sample_interval",
     workerThreads: "worker_threads",
   }],
+  group: ["group", {
+    backup: ["backup", {
+      destination: "destination",
+      interval: "interval",
+    }],
+  }],
   hooks: "hooks",
   httpListener: ["http_listener", {
     address: "address",

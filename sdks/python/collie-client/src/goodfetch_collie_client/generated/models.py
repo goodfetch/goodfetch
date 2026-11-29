@@ -1856,6 +1856,19 @@ class GovernorLevel(StrEnum):
     """Memory passed `governor.critical`, or the host's is critical."""
 
 
+class GroupBackupParams(BaseModel):
+    """What `group.backup` takes."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    destination: str | None = None
+    """
+    Destination file path, local directory, or object-storage URL (`s3://`,
+    `gs://`, `az://`); defaults to `group.backup.destination`.
+    """
+
+
 class GroupInitParams(BaseModel):
     """
     What `group.init` takes: the Lead Daemon's Group member name and where
@@ -1975,6 +1988,31 @@ class GroupMemberRevoked(BaseModel):
     """The Group member name removed."""
     revocation_list: Annotated[int, Field(ge=0)]
     """The number of the revocation list that revokes its certificates."""
+
+
+class GroupPromoteParams(BaseModel):
+    """What `group.promote` takes."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    confirm: bool | None = False
+    """
+    Hand confirmation when no strict majority of the previous membership
+    can be reached (ADR 0055); warns that the former Lead Daemon must not
+    restart with its lead configuration.
+    """
+    former_lead_stopped: bool | None = False
+    """
+    Operator confirmation that the former Lead Daemon has been stopped (or
+    demoted via `group demote`). Promotion refuses when false or when the
+    former Lead Daemon still answers as Lead Daemon.
+    """
+    from_backup: str
+    """
+    Path or object-storage URL (`s3://`, `gs://`, `az://`) of the Group
+    backup to promote from.
+    """
 
 
 class GroupRevokeParams(BaseModel):
@@ -9498,6 +9536,59 @@ class GotoParams(BaseModel):
     """When the navigation answers; `load` when absent."""
 
 
+class GroupBackupTaken(BaseModel):
+    """What `group.backup` answers."""
+
+    model_config = ConfigDict(
+        extra="allow",
+        arbitrary_types_allowed=True,
+    )
+    audit_head_hash: str | None = None
+    """Audit log head hash captured in this Group backup, if non-empty."""
+    audit_head_sequence: Annotated[int | None, Field(ge=0)] = None
+    """Audit log head sequence captured in this Group backup, if non-empty."""
+    backup_id: str
+    """Unique identifier of this Group backup."""
+    created_at: PointInTime
+    """When the Group backup was taken, in RFC 3339, UTC."""
+    lead_epoch: LeadEpoch
+    """Lead epoch of the Lead Daemon that wrote this Group backup."""
+    location: str
+    """Path or object-storage URL where the Group backup was written."""
+    sha256: str
+    """Lowercase hex SHA-256 of the written Group backup file."""
+    size: Annotated[int, Field(ge=0)]
+    """Size of the written Group backup file in bytes."""
+
+
+class GroupDemoteParams(BaseModel):
+    """What `group.demote` takes."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+    )
+    lead_epoch: LeadEpoch | None = None
+    """Optional higher lead epoch to record durably on demotion."""
+    new_lead_address: str | None = None
+    """Optional peer address of the replacement Lead Daemon."""
+    new_lead_name: str | None = None
+    """Optional name of the replacement Lead Daemon."""
+
+
+class GroupDemoted(BaseModel):
+    """What `group.demote` answers."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    lead_epoch: LeadEpoch
+    """The highest lead epoch now recorded on this Group member."""
+    name: str
+    """This Group member's name."""
+    was_lead: bool
+    """Whether this Daemon was acting as Lead Daemon before `group.demote`."""
+
+
 class GroupFormed(BaseModel):
     """What `group.init` answers."""
 
@@ -9552,6 +9643,33 @@ class GroupLeadStatus(BaseModel):
     """The Lead Daemon's Group member name."""
     warning: str | None = None
     """The warning ADR 0055 requires after hand confirmation."""
+
+
+class GroupPromoted(BaseModel):
+    """What `group.promote` answers."""
+
+    model_config = ConfigDict(
+        extra="allow",
+    )
+    backup_id: str
+    """The `backup_id` of the Group backup that was restored."""
+    confirmed: bool
+    """Whether this Lead Daemon has confirmed its new lead epoch."""
+    confirmed_by_operator: bool
+    """Whether confirmation came from hand `--confirm` rather than a majority."""
+    lead_epoch: LeadEpoch
+    """The new, strictly higher lead epoch taken by this Lead Daemon."""
+    name: str
+    """The newly promoted Lead Daemon's Group member name."""
+    re_reported_members: list[str] | None = []
+    """Group members whose re-report has been applied."""
+    re_reporting_complete: bool
+    """
+    Whether all expected Group members have finished re-reporting so Slice
+    grants are unblocked.
+    """
+    warning: str | None = None
+    """Warning emitted when confirmed by hand without a majority (ADR 0055)."""
 
 
 class HelloParams(BaseModel):

@@ -33,12 +33,12 @@ pub(super) async fn confirm_majority(peering: Arc<Peering>, owner: TaskOwner) {
 
 impl Peering {
     async fn run_confirm_majority(self: Arc<Self>, owner: TaskOwner) {
-        while self.is_unconfirmed() {
+        while self.is_unconfirmed() || self.needs_previous_majority() {
             tokio::select! {
                 () = owner.token().cancelled() => return,
                 () = self.confirm_round() => {}
             }
-            if !self.is_unconfirmed() {
+            if !self.is_unconfirmed() && !self.needs_previous_majority() {
                 return;
             }
             tokio::select! {
@@ -68,7 +68,9 @@ impl Peering {
             lead_epoch,
         };
         for member in members {
-            if !unconfirmed.contains(&member.name) || !self.is_unconfirmed() {
+            if !unconfirmed.contains(&member.name)
+                || (!self.is_unconfirmed() && !self.needs_previous_majority())
+            {
                 continue;
             }
             match ask_peer::<PeerHelloResult>(
@@ -86,11 +88,18 @@ impl Peering {
                         let _ = self.admit_epoch(answered.lead_epoch).await;
                     }
                     let outcome = self.record_peer_exchange(&member.name, answered.lead_epoch);
-                    if matches!(
-                        outcome,
-                        ExchangeOutcome::Confirmed | ExchangeOutcome::Fenced(_)
-                    ) {
-                        return;
+                    match outcome {
+                        ExchangeOutcome::Confirmed => return,
+                        ExchangeOutcome::Fenced(higher) => {
+                            self.transition_fenced_lead_to_member(
+                                &member.name,
+                                &member.peer_address,
+                                higher,
+                            )
+                            .await;
+                            return;
+                        }
+                        ExchangeOutcome::Pending | ExchangeOutcome::Unchanged => {}
                     }
                 }
                 Err(error) if error.code() == LEAD_EPOCH_STALE.name => {
@@ -101,6 +110,12 @@ impl Peering {
                         .map_or_else(|| LeadEpoch::new(lead_epoch.get() + 1), LeadEpoch::new);
                     let _ = self.admit_epoch(higher).await;
                     let _ = self.record_peer_exchange(&member.name, higher);
+                    self.transition_fenced_lead_to_member(
+                        &member.name,
+                        &member.peer_address,
+                        higher,
+                    )
+                    .await;
                     return;
                 }
                 Err(error) => {

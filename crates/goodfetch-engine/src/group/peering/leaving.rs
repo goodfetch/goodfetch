@@ -44,7 +44,7 @@ impl Peering {
         params: PeerLeaveParams,
     ) -> Result<PeerLeaveResult, CallError> {
         let lead_epoch = self.admit_epoch(params.lead_epoch).await?;
-        let _ = self.require_confirmed_lead()?;
+        let _ = self.require_membership_change_allowed()?;
         let name = presented_name(presented, &params.name)?;
         let revocation = store::revoke(&self.store, params.name, self.clock.wall())
             .await

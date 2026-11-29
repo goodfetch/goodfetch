@@ -14,11 +14,11 @@ use std::time::{Duration, SystemTime};
 use data_encoding::HEXLOWER;
 use goodfetch_protocol::catalog::ProtocolVersion;
 use goodfetch_protocol::group::{
-    GROUP_LEAD_REACHABILITY_CHANGED, GROUP_LEDGER, GROUP_REDIRECT_FORMAT_VERSION,
-    GROUP_TOKEN_CHECK, GroupLeadReachabilityChanged, GroupRedirectRow, LEAD_UNREACHABLE,
-    PEER_PROTOCOL_VERSION, PeerLedgerAction, PeerLedgerParams, PeerLedgerReply, PeerLedgerResult,
-    PeerTokenCheckParams, PeerTokenCheckResult, RedirectAction, RedirectConfig, RedirectReply,
-    RedirectRequest, WireSlice, WireStoredLimit,
+    BackupMemberWatermark, BackupSlice, GROUP_LEAD_REACHABILITY_CHANGED, GROUP_LEDGER,
+    GROUP_REDIRECT_FORMAT_VERSION, GROUP_TOKEN_CHECK, GroupLeadReachabilityChanged,
+    GroupRedirectRow, LEAD_UNREACHABLE, PEER_PROTOCOL_VERSION, PeerLedgerAction, PeerLedgerParams,
+    PeerLedgerReply, PeerLedgerResult, PeerTokenCheckParams, PeerTokenCheckResult, RedirectAction,
+    RedirectConfig, RedirectReply, RedirectRequest, WireSlice, WireStoredLimit,
 };
 use goodfetch_protocol::jsonrpc::ProtocolFailure;
 use goodfetch_protocol::politeness::POLITENESS_SHARING;
@@ -385,9 +385,25 @@ impl Peering {
         params: PeerLedgerParams,
     ) -> Result<PeerLedgerResult, CallError> {
         let lead_epoch = self.admit_epoch(params.lead_epoch).await?;
-        let _ = self.require_confirmed_lead()?;
-        let _ = presented_name(presented, &params.member)?;
+        let _ = if matches!(params.action, PeerLedgerAction::TakeSlice { .. }) {
+            self.require_slices_allowed()?
+        } else {
+            self.require_confirmed_lead()?
+        };
+        let member = presented_name(presented, &params.member)?;
         let reply = self.execute_local_ledger_action(params.action).await?;
+        if let PeerLedgerReply::Slice { slice: Some(ref s) } = reply {
+            let _ = store::advance_member_watermark(
+                &self.store,
+                member.as_str().to_owned(),
+                BackupMemberWatermark {
+                    audit_sequence: 0,
+                    ledger_sequence: u64::try_from(s.id).unwrap_or(0),
+                    writeback_sequence: 0,
+                },
+            )
+            .await;
+        }
         Ok(PeerLedgerResult {
             protocol_version: settled,
             lead_epoch,
@@ -457,13 +473,18 @@ impl Peering {
             .map_err(|error| store_failed(&error))?
             .ok_or_else(|| lead_unreachable_error("this Daemon left its group"))?;
         if kept.is_lead() {
-            let _ = self.require_confirmed_lead()?;
+            let _ = if matches!(action, PeerLedgerAction::TakeSlice { .. }) {
+                self.require_slices_allowed()?
+            } else {
+                self.require_confirmed_lead()?
+            };
             return self.execute_local_ledger_action(action).await;
         }
         self.ask_lead_ledger(action).await
     }
 
-    /// Forwards `action` to the Lead Daemon over mutual TLS.
+    /// Forwards `action` to the Lead Daemon over mutual TLS (or runs locally on
+    /// the Lead Daemon after checking leadership / re-reporting gates).
     pub(super) async fn ask_lead_ledger(
         &self,
         action: PeerLedgerAction,
@@ -473,6 +494,17 @@ impl Peering {
             .map_err(|error| store_failed(&error))?
             .ok_or_else(|| lead_unreachable_error("this Daemon left its group"))?;
         if kept.is_lead() {
+            match &action {
+                PeerLedgerAction::TakeSlice { .. } => {
+                    let _ = self.require_slices_allowed()?;
+                }
+                PeerLedgerAction::AddLimit { .. }
+                | PeerLedgerAction::Raise { .. }
+                | PeerLedgerAction::GiveRunLimits { .. } => {
+                    let _ = self.require_confirmed_lead()?;
+                }
+                _ => {}
+            }
             return self.execute_local_ledger_action(action).await;
         }
         let lead_epoch = self.highest_epoch().await;
@@ -490,6 +522,7 @@ impl Peering {
                     let _ = self.admit_epoch(answered.lead_epoch).await;
                 }
                 self.report_lead_reachable(true, None).await;
+                self.retain_ledger_outcome(&action, &answered.reply).await;
                 Ok(answered.reply)
             }
             Err(error) => {
@@ -504,6 +537,50 @@ impl Peering {
                 }
                 Err(lead_unreachable_error(error.to_string()))
             }
+        }
+    }
+
+    /// Durably retains Slices and charges taken/returned by this non-lead
+    /// Group member until a covering Group backup is announced (ADR 0055).
+    async fn retain_ledger_outcome(&self, action: &PeerLedgerAction, reply: &PeerLedgerReply) {
+        match (action, reply) {
+            (
+                PeerLedgerAction::TakeSlice {
+                    stored, holder, at, ..
+                },
+                PeerLedgerReply::Slice { slice: Some(wire) },
+            ) => {
+                let stored_limit = from_wire_limit(stored.clone());
+                let period_start = at
+                    .parse::<Timestamp>()
+                    .ok()
+                    .and_then(|now| {
+                        stored_limit
+                            .known_period()
+                            .and_then(|period| crate::ledger::bounds(&period, now).ok())
+                            .map(|b| b.start.to_string())
+                    })
+                    .unwrap_or_default();
+                let retained = BackupSlice {
+                    slice_id: wire.id,
+                    limit_id: stored.id,
+                    period_start,
+                    run_id: holder.run_id.clone(),
+                    run_epoch: holder.epoch,
+                    run_folder: holder.folder.clone(),
+                    size: wire.size,
+                    charged: None,
+                    state: "held".to_owned(),
+                    taken_at: at.clone(),
+                };
+                let _ = store::record_retained_slice(&self.store, &retained).await;
+            }
+            (PeerLedgerAction::GiveBack { used }, PeerLedgerReply::GivenBack) => {
+                for &(slice_id, charged) in used {
+                    let _ = store::record_retained_charge(&self.store, slice_id, charged).await;
+                }
+            }
+            _ => {}
         }
     }
 

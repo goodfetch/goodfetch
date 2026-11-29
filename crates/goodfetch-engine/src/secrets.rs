@@ -524,6 +524,23 @@ impl DriverSlot {
         let secrets = self.0.get()?;
         Some(secrets.for_run_with(settings.get::<Duration>(&TIMEOUT_SECRET), redaction))
     }
+
+    /// Resolves Secret references using all configured providers (including
+    /// shared providers such as Vault, AWS, GCP, Azure, Kubernetes and env)
+    /// under machine `settings`.
+    pub fn for_machine(&self, settings: &Resolved) -> Option<RunSecrets> {
+        let redaction = if settings.get::<bool>(&SECURITY_REDACTION) {
+            Redaction::On
+        } else {
+            Redaction::Off
+        };
+        let secrets = self.0.get()?;
+        Some(secrets.for_run_under(
+            settings,
+            settings.get::<Duration>(&TIMEOUT_SECRET),
+            redaction,
+        ))
+    }
 }
 
 /// Whether `settings`' `tls.client_certificates` lists any certificate,

@@ -32,6 +32,7 @@
 //! membership operations, and group error/constant declarations from ADR 0055.
 
 mod audit;
+mod backup;
 mod control_state;
 mod limits;
 mod routing;
@@ -40,6 +41,19 @@ use std::fmt;
 use std::time::SystemTime;
 
 pub use audit::{GROUP_AUDIT_APPEND, PeerAuditAppendParams, PeerAuditAppendResult, PeerAuditEntry};
+pub use backup::{
+    BackupAuditHead, BackupAuthority, BackupMemberWatermark, BackupPendingErasure,
+    BackupReportedUsage, BackupRunLimit, BackupSavedIdentity, BackupSlice, BackupUsageLedger,
+    FORMER_LEAD_RUNNING, GROUP_BACKUP, GROUP_BACKUP_ANNOUNCED, GROUP_BACKUP_DESTINATION,
+    GROUP_BACKUP_INTERVAL, GROUP_BACKUP_VERSION, GROUP_DEMOTE, GROUP_LEAD_INFO,
+    GROUP_MEMBER_RE_REPORT, GROUP_PROMOTE, GROUP_PROMOTION_NOTIFY, GROUP_RE_REPORTING,
+    GroupBackupDocument, GroupBackupParams, GroupBackupTaken, GroupDemoteParams, GroupDemoted,
+    GroupPromoteParams, GroupPromoted, JournaledUsageReport, MEMBERSHIP_CHANGE_BLOCKED,
+    PeerBackupAnnouncedParams, PeerBackupAnnouncedResult, PeerLeadInfoParams, PeerLeadInfoResult,
+    PeerMemberReReportParams, PeerMemberReReportResult, PeerPromotionNotifyParams,
+    PeerPromotionNotifyResult, RetainedChargeReport, RetainedSliceReport,
+    SavedIdentityWritebackReport,
+};
 pub use control_state::{
     CONTROL_STATE_PUSH, CONTROL_STATE_SYNC, ControlStateMode, ControlStateSnapshot,
     PeerControlStatePushParams, PeerControlStatePushResult, PeerControlStateSyncParams,
@@ -1000,6 +1014,9 @@ pub const ENTRIES: Entries = Entries {
         GROUP_LEAVE,
         GROUP_REVOKE,
         GROUP_LEAD,
+        GROUP_BACKUP,
+        GROUP_PROMOTE,
+        GROUP_DEMOTE,
     ],
     events: &[GROUP_LEAD_REACHABILITY_CHANGED],
     handler_requests: &[],
@@ -1018,10 +1035,13 @@ pub const ENTRIES: Entries = Entries {
         LEAD_UNCONFIRMED,
         GROUP_POLITENESS_UNSHARED,
         RUN_MOVED,
+        FORMER_LEAD_RUNNING,
+        GROUP_RE_REPORTING,
+        MEMBERSHIP_CHANGE_BLOCKED,
     ],
     plugin_kinds: &[],
     metrics: &[],
-    settings: &[],
+    settings: &[GROUP_BACKUP_DESTINATION, GROUP_BACKUP_INTERVAL],
     hook_stages: &[],
     shared_type_values: &[],
 };

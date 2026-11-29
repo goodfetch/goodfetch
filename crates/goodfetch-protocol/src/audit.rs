@@ -568,6 +568,13 @@ pub const FILTER_LIST_EXTRA_SCRIPTLETS: SharedTypeValue = kind(
     "Extra Filter-list scriptlets from `filter_lists.extra` ran on a page, recorded under the configuration layer that set the list rather than as the engine's own acceptance (ADR 0047).",
 );
 
+/// A Group member was promoted to Lead Daemon from a Group backup, naming the
+/// backup's Audit log head hash and time so any gap shows (ADRs 0016 and 0055).
+pub const GROUP_LEAD_PROMOTED: SharedTypeValue = kind(
+    "group_lead_promoted",
+    "A Group member was promoted to Lead Daemon from a Group backup (ADR 0055), naming the backup's identifier, Audit log head hash and time, previous Lead Daemon, new Lead Daemon and lead epoch so any gap between the backup and promotion is visible.",
+);
+
 /// Every entry this module defines.
 pub const ENTRIES: Entries = Entries {
     defined_in: module_path!(),
@@ -604,5 +611,6 @@ pub const ENTRIES: Entries = Entries {
         HUMAN_PAUSE_ENDED,
         CONSENT_WALL_ACCEPTED,
         FILTER_LIST_EXTRA_SCRIPTLETS,
+        GROUP_LEAD_PROMOTED,
     ],
 };

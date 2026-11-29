@@ -9389,6 +9389,154 @@
         }
       ]
     },
+    "GroupBackupParams": {
+      "additionalProperties": false,
+      "description": "What `group.backup` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "destination": {
+          "arrived_in": "0.1",
+          "description": "Destination file path, local directory, or object-storage URL (`s3://`,\n`gs://`, `az://`); defaults to `group.backup.destination`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "GroupBackupTaken": {
+      "description": "What `group.backup` answers.",
+      "properties": {
+        "audit_head_hash": {
+          "arrived_in": "0.1",
+          "description": "Audit log head hash captured in this Group backup, if non-empty.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "audit_head_sequence": {
+          "arrived_in": "0.1",
+          "description": "Audit log head sequence captured in this Group backup, if non-empty.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "backup_id": {
+          "arrived_in": "0.1",
+          "description": "Unique identifier of this Group backup.",
+          "type": "string"
+        },
+        "created_at": {
+          "$ref": "#/$defs/PointInTime",
+          "arrived_in": "0.1",
+          "description": "When the Group backup was taken, in RFC 3339, UTC."
+        },
+        "lead_epoch": {
+          "$ref": "#/$defs/LeadEpoch",
+          "arrived_in": "0.1",
+          "description": "Lead epoch of the Lead Daemon that wrote this Group backup."
+        },
+        "location": {
+          "arrived_in": "0.1",
+          "description": "Path or object-storage URL where the Group backup was written.",
+          "type": "string"
+        },
+        "sha256": {
+          "arrived_in": "0.1",
+          "description": "Lowercase hex SHA-256 of the written Group backup file.",
+          "type": "string"
+        },
+        "size": {
+          "arrived_in": "0.1",
+          "description": "Size of the written Group backup file in bytes.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "backup_id",
+        "location",
+        "lead_epoch",
+        "created_at",
+        "size",
+        "sha256"
+      ],
+      "type": "object"
+    },
+    "GroupDemoteParams": {
+      "additionalProperties": false,
+      "description": "What `group.demote` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "lead_epoch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LeadEpoch"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "arrived_in": "0.1",
+          "description": "Optional higher lead epoch to record durably on demotion."
+        },
+        "new_lead_address": {
+          "arrived_in": "0.1",
+          "description": "Optional peer address of the replacement Lead Daemon.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "new_lead_name": {
+          "arrived_in": "0.1",
+          "description": "Optional name of the replacement Lead Daemon.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "GroupDemoted": {
+      "description": "What `group.demote` answers.",
+      "properties": {
+        "lead_epoch": {
+          "$ref": "#/$defs/LeadEpoch",
+          "arrived_in": "0.1",
+          "description": "The highest lead epoch now recorded on this Group member."
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "This Group member's name.",
+          "type": "string"
+        },
+        "was_lead": {
+          "arrived_in": "0.1",
+          "description": "Whether this Daemon was acting as Lead Daemon before `group.demote`.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "lead_epoch",
+        "was_lead"
+      ],
+      "type": "object"
+    },
     "GroupFormed": {
       "description": "What `group.init` answers.",
       "properties": {
@@ -9662,6 +9810,98 @@
       "required": [
         "name",
         "revocation_list"
+      ],
+      "type": "object"
+    },
+    "GroupPromoteParams": {
+      "additionalProperties": false,
+      "description": "What `group.promote` takes.",
+      "properties": {
+        "_meta": {
+          "$ref": "#/$defs/RequestMeta",
+          "arrived_in": "0.1"
+        },
+        "confirm": {
+          "arrived_in": "0.1",
+          "default": false,
+          "description": "Hand confirmation when no strict majority of the previous membership\ncan be reached (ADR 0055); warns that the former Lead Daemon must not\nrestart with its lead configuration.",
+          "type": "boolean"
+        },
+        "former_lead_stopped": {
+          "arrived_in": "0.1",
+          "default": false,
+          "description": "Operator confirmation that the former Lead Daemon has been stopped (or\ndemoted via `group demote`). Promotion refuses when false or when the\nformer Lead Daemon still answers as Lead Daemon.",
+          "type": "boolean"
+        },
+        "from_backup": {
+          "arrived_in": "0.1",
+          "description": "Path or object-storage URL (`s3://`, `gs://`, `az://`) of the Group\nbackup to promote from.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "from_backup"
+      ],
+      "type": "object"
+    },
+    "GroupPromoted": {
+      "description": "What `group.promote` answers.",
+      "properties": {
+        "backup_id": {
+          "arrived_in": "0.1",
+          "description": "The `backup_id` of the Group backup that was restored.",
+          "type": "string"
+        },
+        "confirmed": {
+          "arrived_in": "0.1",
+          "description": "Whether this Lead Daemon has confirmed its new lead epoch.",
+          "type": "boolean"
+        },
+        "confirmed_by_operator": {
+          "arrived_in": "0.1",
+          "description": "Whether confirmation came from hand `--confirm` rather than a majority.",
+          "type": "boolean"
+        },
+        "lead_epoch": {
+          "$ref": "#/$defs/LeadEpoch",
+          "arrived_in": "0.1",
+          "description": "The new, strictly higher lead epoch taken by this Lead Daemon."
+        },
+        "name": {
+          "arrived_in": "0.1",
+          "description": "The newly promoted Lead Daemon's Group member name.",
+          "type": "string"
+        },
+        "re_reported_members": {
+          "arrived_in": "0.1",
+          "default": [],
+          "description": "Group members whose re-report has been applied.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "re_reporting_complete": {
+          "arrived_in": "0.1",
+          "description": "Whether all expected Group members have finished re-reporting so Slice\ngrants are unblocked.",
+          "type": "boolean"
+        },
+        "warning": {
+          "arrived_in": "0.1",
+          "description": "Warning emitted when confirmed by hand without a majority (ADR 0055).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "lead_epoch",
+        "backup_id",
+        "confirmed",
+        "confirmed_by_operator",
+        "re_reporting_complete"
       ],
       "type": "object"
     },
@@ -31602,6 +31842,16 @@
     },
     {
       "arrived_in": "0.1",
+      "description": "Promotion was refused because the former Lead Daemon is not confirmed stopped or is still answering as Lead Daemon: stop the former Lead Daemon (or run `group demote` on it while reachable), then retry `group promote --from-backup` with `--former-lead-stopped`.",
+      "exit_code": null,
+      "group": "refused",
+      "json_rpc_class": -32002,
+      "name": "former_lead_running",
+      "product": "collie",
+      "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
       "description": "This Daemon belongs to a Daemon group already, so `group init` forms no other: a Daemon forms or joins one group, and stays in it until it leaves.",
       "exit_code": null,
       "group": "refused",
@@ -31649,6 +31899,16 @@
       "name": "group_politeness_unshared",
       "product": "collie",
       "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "The promoted Lead Daemon grants no Usage ledger Slice until Group members have re-reported their kept slices, charges, Audit events and write-backs: retry once re-reporting finishes.",
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "group_re_reporting",
+      "product": "collie",
+      "retryable": true
     },
     {
       "arrived_in": "0.1",
@@ -31983,6 +32243,16 @@
       "name": "logged_out",
       "product": "collie",
       "retryable": false
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A promoted Lead Daemon changes the group's membership only once a strict majority of the previous membership has durably recorded its lead epoch: wait until a majority of the previous Group members has reconnected.",
+      "exit_code": null,
+      "group": "unavailable",
+      "json_rpc_class": -32006,
+      "name": "membership_change_blocked",
+      "product": "collie",
+      "retryable": true
     },
     {
       "arrived_in": "0.1",
@@ -35648,6 +35918,44 @@
       "cancellable": false,
       "class": "effect",
       "deprecated": null,
+      "description": "Writes a consistent Group backup of the Lead Daemon's control stores to `destination` (or `group.backup.destination`), with the group's certificate authority key wrapped by the shared Secret provider's key-encryption key, and announces the covering backup to every Group member. A Daemon that is not a confirmed Lead Daemon fails with `not_lead_daemon` or `lead_unconfirmed`; a local-only key provider fails with `secret_provider_not_shared`.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "group.backup",
+      "params": {
+        "$ref": "#/$defs/GroupBackupParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/GroupBackupTaken"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Demotes a reachable Lead Daemon into an ordinary Group member: drops its local CA authority, stops granting Slices and single-writer control actions, optionally records the replacement Lead Daemon's name, peer address and higher lead epoch, and switches to following the new Lead Daemon.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "group.demote",
+      "params": {
+        "$ref": "#/$defs/GroupDemoteParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/GroupDemoted"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "effect",
+      "deprecated": null,
       "description": "Forms a Daemon group with this Daemon as its Lead Daemon: makes the group's certificate authority from the OS generator and signs this Daemon's own Group member certificate with it, keeps both in the Daemon's group store at lead epoch 1, listens for peer links at `peer_address`, and answers the lead epoch, the address the peer listener took and the SHA-256 of the authority's public key, which a Daemon that joins pins. A Daemon in a group already fails with `group_exists`. One store transaction: a cancel stops it only before it commits.",
       "events": [],
       "kind": "round_trip",
@@ -35716,6 +36024,25 @@
       "reach": "all_surfaces",
       "result": {
         "$ref": "#/$defs/GroupLeft"
+      },
+      "stability": "experimental"
+    },
+    {
+      "arrived_in": "0.1",
+      "cancellable": false,
+      "class": "effect",
+      "deprecated": null,
+      "description": "Promotes this Group member to Lead Daemon from the Group backup at `from_backup`, only once the former Lead Daemon is confirmed stopped (`former_lead_stopped` and unreachable or already demoted). Unwraps the group CA key through the shared Secret provider, restores the group's stores at a strictly higher lead epoch, appends a promotion record to the Audit log, asks Group members to re-report before granting any Slice, and blocks membership changes until a majority of the previous membership has recorded its lead epoch.",
+      "events": [],
+      "kind": "round_trip",
+      "name": "group.promote",
+      "params": {
+        "$ref": "#/$defs/GroupPromoteParams"
+      },
+      "product": "collie",
+      "reach": "all_surfaces",
+      "result": {
+        "$ref": "#/$defs/GroupPromoted"
       },
       "stability": "experimental"
     },
@@ -44185,6 +44512,50 @@
     },
     {
       "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": true,
+      "default": null,
+      "deprecated": null,
+      "description": "Where the Lead Daemon writes periodic and on-demand Group backups (ADR 0055): a local directory path or an object-storage URL (`s3://`, `gs://`, `az://`). Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "group.backup.destination",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "type": "string"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
+      "authority": "machine",
+      "clearable": false,
+      "default": 900000,
+      "deprecated": null,
+      "description": "How often the Lead Daemon writes a periodic Group backup (ADR 0055): 15 minutes by default. Set in user configuration or an Operator policy only.",
+      "fixed_for_run": false,
+      "name": "group.backup.interval",
+      "product": "collie",
+      "products": [
+        "collie",
+        "foxhound"
+      ],
+      "scopes": [],
+      "value": {
+        "description": "A duration in milliseconds.",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "weakening": null,
+      "weakens": false
+    },
+    {
+      "arrived_in": "0.1",
       "authority": "every",
       "clearable": false,
       "default": [],
@@ -52169,6 +52540,13 @@
       "name": "gpc_forced",
       "product": "collie",
       "type": "run_warning_code"
+    },
+    {
+      "arrived_in": "0.1",
+      "description": "A Group member was promoted to Lead Daemon from a Group backup (ADR 0055), naming the backup's identifier, Audit log head hash and time, previous Lead Daemon, new Lead Daemon and lead epoch so any gap between the backup and promotion is visible.",
+      "name": "group_lead_promoted",
+      "product": "collie",
+      "type": "audit_kind"
     },
     {
       "arrived_in": "0.1",

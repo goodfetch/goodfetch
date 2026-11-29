@@ -89,6 +89,7 @@ fn file_formats() -> serde_json::Value {
             "schema": true,
         },
         stored_format("published-catalog", "json", "default", "PublishedCatalog"),
+        stored_format("group-backup", "json", "default", "GroupBackupDocument"),
     ])
 }
 

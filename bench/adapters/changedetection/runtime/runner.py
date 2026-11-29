@@ -8,11 +8,11 @@ import warnings
 from typing import Any
 from urllib.parse import urlsplit
 
-warnings.filterwarnings("ignore")
+import requests
+from bs4 import BeautifulSoup
+from changedetectionio import diff, html_tools
 
-import requests  # noqa: E402
-from bs4 import BeautifulSoup  # noqa: E402
-from changedetectionio import diff, html_tools  # noqa: E402
+warnings.filterwarnings("ignore")
 
 
 def _run(start_url: str, pg_addr: str, *, steps: int = 6) -> list[dict[str, Any]]:

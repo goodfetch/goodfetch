@@ -378,14 +378,6 @@ const B3_REGISTER: &str = "# Testing\n\n## Quality register\n\n### Measured, not
      | `E1.allocations_large` | allocations per message, large params | 1.10 × the figure after #1577 (ADR 0134) | 5000 | B3 | must not grow (0.5 %) | `xtask counts --valgrind` | merge gate |\n\
      | `E1.bytes_allocated` | bytes per message, small params | 1.10 × the figure after #1577 (ADR 0134) | 1000 | B3 | must not grow (0.5 %) | `xtask counts --valgrind` | merge gate |\n\
      | `E1.bytes_allocated_large` | bytes per message, large params | 1.10 × the figure after #1577 (ADR 0134) | 5000 | B3 | must not grow (0.5 %) | `xtask counts --valgrind` | merge gate |\n\
-     | `E7.merge_round_trips` | Merge host round trips per Working-copy update | 1 | not run yet (#1998) | B3 | must not grow | `just counts --path E7` | implementer done |\n\
-     | `E7.document_loads` | whole-document loads per Working-copy update | 0 | not run yet (#1689) | B3 | must not grow | `just counts --path E7` | implementer done |\n\
-     | `E7.document_encodes` | whole-document encodes per Working-copy update | 0 | not run yet (#1689) | B3 | must not grow | `just counts --path E7` | implementer done |\n\
-     | `E7.opens` | store opens per Working-copy update | 0 | not run yet (#1689) | B3 | must not grow | `just counts --path E7` | implementer done |\n\
-     | `E7.prepares` | statement preparations per Working-copy update | 0 | not run yet (#1689) | B3 | must not grow | `just counts --path E7` | implementer done |\n\
-     | `E7.transactions` | transactions per Working-copy update | 1 | not run yet (#1689) | B3 | must not grow | `just counts --path E7` | implementer done |\n\
-     | `E7.syncs` | syncs per Working-copy update | 0 | not run yet (#1689) | B3 | must not grow | `just counts --path E7` | implementer done |\n\
-     | `E7.encodes` | encodes per Working-copy update | 1 | not run yet (#1689) | B3 | must not grow | `just counts --path E7` | implementer done |\n\
      | `E2.configuration_reads` | configuration reads per Audit entry | 0 | 1 | B3 | must not grow | `xtask counts` | implementer done |\n\
      | `E2.log_opens` | store opens per Audit log | 1 | 1 | B3 | must not grow | `xtask counts` | implementer done |\n\
      | `E2.log_transactions` | transactions per Audit log | ≤ 2 | 2 | B3 | must not grow | `xtask counts` | implementer done |\n\
@@ -465,11 +457,10 @@ fn each_b3_row_divides_by_the_outcome_that_did_its_work(
     );
 }
 
-/// B3's run holds the Working-copy update's rows, not run yet, to their
-/// absence: the ticket that builds the path cannot count its work on B3 and
-/// leave them saying they have not run.
+/// B3's run holds a row not run yet to its absence: the ticket that builds
+/// the path cannot count its work on B3 and leave it saying it has not run.
 #[test]
-fn a_b3_benchmark_that_does_a_working_copy_updates_work_fails_its_row() {
+fn a_b3_benchmark_that_counts_a_not_run_row_fails_its_row() {
     let workspace = Workspace::from_fixture("empty");
     // The whole family runs, so the register holds B3's Usage charge and
     // governor sample rows too.
@@ -489,7 +480,7 @@ fn a_b3_benchmark_that_does_a_working_copy_updates_work_fails_its_row() {
     let path = executable_script(
         &workspace,
         "benchmark.sh",
-        "#!/bin/sh\necho '{\"cell\":\"default\",\"units\":{\"incoming_messages\":10,\"answers_and_events\":10,\"requests\":5,\"covered_charges\":4,\"slices\":4,\"charges\":8,\"audit_entries\":20,\"audit_logs\":1,\"later_audit_entries\":19,\"samples\":4,\"process_samples\":8},\"counts\":{\"E1.deep_copies\":11,\"E1.encodes\":20,\"E1.decodes\":10,\"E1.store_reads\":0,\"E2.configuration_reads\":20,\"E2.log_opens\":1,\"E2.log_transactions\":2,\"E2.log_prepares\":30,\"E2.opens\":20,\"E2.prepares\":266,\"E2.prunes\":0,\"E2.transactions\":41,\"E2.syncs\":104,\"E3.statements\":4,\"E3.slice_transactions\":9,\"E3.opens\":1,\"E3.prepares\":79,\"E4.configuration_reads\":8,\"E4.meminfo_opens\":12,\"E4.static_opens\":8,\"E4.process_reads\":12,\"E7.encodes\":3}}'\n",
+        "#!/bin/sh\necho '{\"cell\":\"default\",\"units\":{\"incoming_messages\":10,\"answers_and_events\":10,\"requests\":5,\"covered_charges\":4,\"slices\":4,\"charges\":8,\"audit_entries\":20,\"audit_logs\":1,\"later_audit_entries\":19,\"samples\":4,\"process_samples\":8},\"counts\":{\"E1.deep_copies\":11,\"E1.encodes\":20,\"E1.decodes\":10,\"E1.store_reads\":0,\"E2.configuration_reads\":20,\"E2.log_opens\":1,\"E2.log_transactions\":2,\"E2.log_prepares\":30,\"E2.opens\":20,\"E2.prepares\":266,\"E2.prunes\":0,\"E2.transactions\":41,\"E2.syncs\":104,\"E3.statements\":4,\"E3.slice_transactions\":9,\"E3.opens\":1,\"E3.prepares\":79,\"E4.configuration_reads\":8,\"E4.meminfo_opens\":12,\"E4.static_opens\":8,\"E4.cpu_stat_opens\":3,\"E4.process_reads\":12}}'\n",
     );
 
     let outcome = workspace.xtask(&[
@@ -502,17 +493,13 @@ fn a_b3_benchmark_that_does_a_working_copy_updates_work_fails_its_row() {
 
     assert_eq!(
         (outcome.code, outcome.findings()),
-        (1, vec![finding("row-listed-as-not-run", "E7.encodes")]),
+        (
+            1,
+            vec![finding("row-listed-as-not-run", "E4.cpu_stat_opens")]
+        ),
         "{}\n{}",
         outcome.stdout,
         outcome.stderr
-    );
-    assert!(
-        outcome
-            .stdout
-            .contains("E7.merge_round_trips: not run yet, limit 1, until #1998 builds its path"),
-        "{}",
-        outcome.stdout
     );
 }
 
@@ -683,7 +670,6 @@ fn proving_fails_a_valgrind_row_blind_to_its_plant() {
 #[rstest]
 #[case::hook_stage("F5")]
 #[case::sink_delivery("F6")]
-#[case::working_copy_update("E7")]
 fn a_path_not_built_yet_reports_its_rows_as_not_run(#[case] path: &str) {
     let repository = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()

@@ -725,12 +725,10 @@ impl UnwrittenVisits {
         Ok(())
     }
 
-    /// Counts one read of the file for the Frontier's state, when an
-    /// admission makes it (`F3.state_reads`).
-    fn reads_state(&self, admitting: bool) {
-        if admitting {
-            self.work.count(Row::StateReads);
-        }
+    /// Counts one read of the file for the Frontier's state
+    /// (`F3.state_reads`).
+    fn reads_state(&self) {
+        self.work.count(Row::StateReads);
     }
 
     /// The visits held, the ones the file holds by now forgotten or kept

@@ -54,15 +54,13 @@ use goodfetch_protocol::foxhound::frontier::{Enqueued, HttpMethod, NotAddedReaso
 use rusqlite::Connection;
 use url::Url;
 
-use crate::bounds::{SoFar, count_admitted, count_refused};
-use crate::identity::{
-    Declared, Fixed, Key, Seen, keep_learned, keyed as keyed_url, seen, visit_all,
-};
+use crate::bounds::count_admitted;
+use crate::identity::{Declared, Fixed, Key, Seen, seen, visit_all};
 use crate::invariants::Invariants;
 use crate::rules;
-use crate::scope::{Asked, Narrowing, Scope};
+use crate::scope::{Asked, Narrowing};
 use crate::staged::Admitting;
-use crate::unwritten::{Holding, UnwrittenVisits};
+use crate::unwritten::UnwrittenVisits;
 use crate::url::{parse, parse_link};
 
 /// What the Frontier is asked to admit.
@@ -346,8 +344,7 @@ fn key(
     }
     let key = Key::of(&url, declared.keeps_fragment);
     let fixed = Fixed::of(&key, declared);
-    let budget = invariants.budget_at(&url);
-    let shape = invariants.shape_refuses(&url);
+    let (budget, shape) = invariants.measure_bounds(&url);
     Keyed(Ok(Measured {
         url,
         asked,
@@ -457,10 +454,6 @@ fn record_merged(
 
 /// Admits the candidate given as `given`, keyed as `measured`, as
 /// [`admit_keyed`] does.
-#[expect(
-    clippy::too_many_lines,
-    reason = "admission checks share the holding lock and transaction scope"
-)]
 fn admit_measured(
     connection: &Connection,
     invariants: &Invariants,
@@ -485,12 +478,11 @@ fn admit_measured(
         let reason = NotAddedReason::OutOfScope;
         return Ok(not_added(admitting, answered, reason, None));
     }
-    let learning = invariants.learning();
     // Held from the keying through the visit, so no reader's chain takes
     // the identity between them (#2168).
     let mut holding = invariants.unwritten().map(UnwrittenVisits::lock);
-    keep_rules(connection, learning, admitting, holding.as_mut())?;
-    let identities = fixed.identities(connection, key, learning, holding.as_ref())?;
+    let identities =
+        invariants.key_identities(connection, (fixed, key), admitting, holding.as_mut())?;
     match seen(
         connection,
         &identities,
@@ -516,34 +508,24 @@ fn admit_measured(
             );
         }
     }
-    let held = holding.as_ref().and_then(Holding::rules);
-    if let Some((reason, rule)) = rules::refuses(connection, key.url(), learning, held)? {
-        rules::merged(
-            connection,
-            rule,
-            url.as_str(),
-            None,
-            invariants.merged_kept(),
-        )?;
-        admitting.leaves();
-        return Ok(not_added(admitting, answered, reason, None));
-    }
-    let budget = (*budget).and_then(|at| invariants.budget(at));
-    let depth = entering.depth.into();
-    let mut so_far = SoFar {
-        connection,
-        holding: holding.as_mut(),
-        admitting,
-        learning,
-    };
-    if let Some(reason) = invariants
-        .bounds_past(depth, budget, &mut so_far)?
-        .or(shape.clone())
+    if let Some(reason) =
+        invariants.rule_refuses(connection, key.url(), url.as_str(), holding.as_ref())?
     {
-        count_refused(connection, &reason, budget)?;
         admitting.leaves();
         return Ok(not_added(admitting, answered, reason, None));
     }
+    let budget = match invariants.check_bounds(
+        connection,
+        (entering.depth.into(), *budget, shape.as_ref()),
+        admitting,
+        holding.as_mut(),
+    )? {
+        Ok(budget) => budget,
+        Err(reason) => {
+            admitting.leaves();
+            return Ok(not_added(admitting, answered, reason, None));
+        }
+    };
     let id = add(url)?;
     count_admitted(connection, budget)?;
     visit_all(connection, &identities, &id)?;
@@ -559,94 +541,14 @@ fn admit_measured(
         identities.learned(),
         budget.map(|budget| budget.pattern.as_str()),
     );
-    if learning {
-        invariants.admission_evidence(
-            connection,
-            (key.url(), entering.from.map(keyed_url)),
-            admitting.writes(),
-        )?;
-    }
+    invariants.admission_evidence(connection, (key.url(), entering.from), admitting.writes())?;
     if asked.is_none() {
-        widen(connection, invariants, url, admitting, holding.as_mut())?;
+        invariants.widen(connection, url, admitting, holding.as_mut())?;
     }
     Ok(Enqueued::Added {
         id,
         url: url.as_str().to_owned(),
     })
-}
-
-/// Has the Frontier's memory, when the Run holds the batches' visits, read
-/// the learned rules and identities and the Bounds' counts, when one
-/// bounds the requests, from the file on `connection`, the writer's, as
-/// the crawl opens, so no admission's lookup of them reads the file while
-/// memory holds them (#2169). A Run that does not learn reads the rules
-/// too: a link seen again keys its request under them, and none changes.
-///
-/// # Errors
-///
-/// When the run file cannot be read.
-pub(crate) fn keep_memory(
-    connection: &Connection,
-    invariants: &Invariants,
-) -> rusqlite::Result<()> {
-    let Some(unwritten) = invariants.unwritten() else {
-        return Ok(());
-    };
-    let mut holding = unwritten.opening();
-    let hosts = rules::keep_held(connection, &mut holding)?;
-    keep_learned(connection, &mut holding, &hosts)?;
-    invariants.keep_counts(connection, &mut holding)
-}
-
-/// Brings the learned rules memory holds, `holding` under its lock, and
-/// the learned identities, up to those the writer's connection
-/// `connection` holds, for an admission that writes in a Run that learns,
-/// so it keys a URL, asks whether a rule refuses it and whether its
-/// learned identity is a visited one's from memory (#2169).
-///
-/// # Errors
-///
-/// When the run file cannot be read.
-fn keep_rules(
-    connection: &Connection,
-    learning: bool,
-    admitting: &Admitting,
-    holding: Option<&mut Holding<'_>>,
-) -> rusqlite::Result<()> {
-    match holding {
-        Some(holding) if learning && admitting.writes() => {
-            let hosts = rules::keep_held(connection, holding)?;
-            keep_learned(connection, holding, &hosts)
-        }
-        _ => Ok(()),
-    }
-}
-
-/// Widens the scope of the run file `connection` holds by the seed
-/// `seed`, noted in `admitting` and in `holding`, the Frontier's memory
-/// under its lock when the Run keeps one, which holds the seed's measure
-/// when `admitting` writes it to the file (#2169).
-///
-/// # Errors
-///
-/// When the run file cannot be written.
-pub(crate) fn widen(
-    connection: &Connection,
-    invariants: &Invariants,
-    seed: &Url,
-    admitting: &mut Admitting,
-    holding: Option<&mut Holding<'_>>,
-) -> rusqlite::Result<()> {
-    Scope::widen(connection, seed)?;
-    admitting.widened(seed);
-    if let Some(holding) = holding {
-        let measure = admitting
-            .writes()
-            .then(|| invariants.seed_key(seed))
-            .flatten();
-        holding.widened(measure.as_deref());
-    }
-    Ok(())
 }
 
 /// What a candidate gives the admission: its URL as given and as parsed,

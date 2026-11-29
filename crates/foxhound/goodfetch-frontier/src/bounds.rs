@@ -161,21 +161,19 @@ impl Bounds {
         Ok(())
     }
 
-    /// Compiles each path budget's glob pattern in order.
+    /// Compiles each path budget's glob pattern in order, paired with its
+    /// budget.
     ///
     /// # Errors
     ///
     /// The first pattern the matcher cannot read.
-    pub(crate) fn compile_path_budgets(&self) -> Result<Vec<UrlPattern>, UnsupportedPattern> {
+    pub(crate) fn compile_path_budgets(
+        &self,
+    ) -> Result<Vec<(UrlPattern, PathBudget)>, UnsupportedPattern> {
         self.path_budgets
             .iter()
-            .map(|budget| UrlPattern::glob(&budget.pattern))
+            .map(|budget| Ok((UrlPattern::glob(&budget.pattern)?, budget.clone())))
             .collect()
-    }
-
-    /// The path budget at `at`, when present.
-    pub(crate) fn path_budget(&self, at: usize) -> Option<&PathBudget> {
-        self.path_budgets.get(at)
     }
 
     /// Whether any bound caps the total requests or a path's requests.

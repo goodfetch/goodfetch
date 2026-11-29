@@ -857,7 +857,10 @@ fn scoped(strategy: scope::Strategy, budget: u64, commits: &Arc<AtomicU64>) -> I
 /// seeds memory holds, read on `connection`.
 fn in_scope(connection: &Connection, invariants: &Invariants, url: &str) -> rusqlite::Result<bool> {
     let url = Url::parse(url).unwrap();
-    invariants.url_in_scope(connection, &url)
+    let Some(asked) = invariants.ask_scope(&url, scope::Narrowing::none()) else {
+        return Ok(false);
+    };
+    invariants.reached(connection, &url, &asked, None)
 }
 
 /// Once memory read every seed the run file holds, written there by a Run

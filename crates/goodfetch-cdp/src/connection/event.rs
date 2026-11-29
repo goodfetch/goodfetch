@@ -2,8 +2,6 @@
 //! all its readers share (ADR 0140's `C1.event_decodes`).
 
 use std::any::Any;
-use std::collections::BTreeMap;
-use std::collections::btree_map::{Entry, OccupiedEntry};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
@@ -12,6 +10,16 @@ use goodfetch_counted_work::{CountedWork, Row};
 use serde_json::Value;
 
 use super::SessionId;
+
+/// Receives an [`Event`]'s routing intent — either the browser's own session
+/// or a target session — along with its connection sequence number.
+pub(super) trait SessionRouter {
+    /// Called when the event arrived on the browser's own session.
+    fn on_browser(&mut self, number: u64);
+
+    /// Called when the event arrived on a target's `session`.
+    fn on_target(&mut self, session: &SessionId, number: u64);
+}
 
 /// An event as the browser sent it: its method, which routed it, and the
 /// browser's message, which it keeps whole, so its params are decoded from
@@ -98,20 +106,14 @@ impl Event {
         self.session.as_ref() == Some(session)
     }
 
-    /// Looks up this event's session in `by_session`.
-    pub(super) fn session_entry<'a, V>(
-        &self,
-        by_session: &'a mut BTreeMap<Option<SessionId>, V>,
-    ) -> Option<OccupiedEntry<'a, Option<SessionId>, V>> {
-        match by_session.entry(self.session.clone()) {
-            Entry::Occupied(entry) => Some(entry),
-            Entry::Vacant(_) => None,
+    /// Routes this event to `router` by whether it arrived on the browser's
+    /// own session or a target's session, along with its connection sequence
+    /// number.
+    pub(super) fn route_to(&self, router: &mut dyn SessionRouter) {
+        match &self.session {
+            Some(session) => router.on_target(session, self.number),
+            None => router.on_browser(self.number),
         }
-    }
-
-    /// Its number among the events the connection took in.
-    pub(super) fn number(&self) -> u64 {
-        self.number
     }
 
     /// Its params' JSON text: `null` when it has none.

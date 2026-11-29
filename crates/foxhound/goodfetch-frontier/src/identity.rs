@@ -596,7 +596,7 @@ pub fn forget_stale(
 ///
 /// As [`redirect_hop`].
 #[inline(never)]
-pub fn admit_hop(
+pub(crate) fn admit_hop(
     connection: &Connection,
     (scope, unwritten): (&Scope, Option<&UnwrittenVisits>),
     policy: &Policy,

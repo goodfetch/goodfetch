@@ -858,9 +858,6 @@ impl BatchRows for JournalRows {
     }
 }
 
-/// The gates Foxhound's composition passes in: each crawl's per-domain
-/// queues, keyed under its `crawl.domain_keys` and served in its
-/// `crawl.domain_order`.
 impl DomainQueues {
     /// Opens per-domain queues configured from `settings`, restoring persisted
     /// domain waits from `journal` anchored at `(wall, now)`.
@@ -913,6 +910,9 @@ impl DomainQueues {
     }
 }
 
+/// The gates Foxhound's composition passes in: each crawl's per-domain
+/// queues, keyed under its `crawl.domain_keys` and served in its
+/// `crawl.domain_order`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct DomainGates;
 

@@ -166,6 +166,7 @@ impl Progressing {
             pauses: self.pauses.values().cloned().collect(),
             message: self.message.clone(),
             storage: self.storage.clone(),
+            warning: None,
             stop_reason: self.stop_reason.clone(),
             last: self.last,
             kind_parts: self.kind_parts.clone(),
@@ -472,6 +473,7 @@ pub(super) fn committed(
         pauses: Vec::new(),
         message: message.as_deref().and_then(ProgressMessage::parse),
         storage: None,
+        warning: None,
         stop_reason: stop_reason
             .as_deref()
             .map(serde_json::from_str)

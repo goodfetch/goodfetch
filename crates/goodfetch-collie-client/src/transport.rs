@@ -15,7 +15,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
@@ -175,6 +175,165 @@ pub struct ExposedDaemon {
     pub tls: bool,
     /// Optional PEM bundle of extra trusted root certificates (`SSL_CERT_FILE`).
     pub ca_file: Option<PathBuf>,
+}
+
+/// Canonical error from [`ExposedDaemon::parse_remote_url`]: `why` explains the
+/// refusal and `shown` says whether the URL is safe to echo in the error
+/// message (false when it may hold credentials or query parameters).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoteUrlError {
+    /// Human-readable reason the URL was refused.
+    pub why: &'static str,
+    /// Whether the URL itself may appear in the formatted error message.
+    pub shown: bool,
+}
+
+impl ExposedDaemon {
+    /// Parses a remote Daemon URL (`wss://<host>[:<port>]` on any host, port 443
+    /// when omitted, or loopback `ws://<address>:<port>`) into an [`ExposedDaemon`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RemoteUrlError`] when the URL is invalid, carries credentials,
+    /// path, query or fragment, uses an unsupported scheme, or names a
+    /// non-loopback address over plain `ws://`.
+    #[doc(hidden)]
+    pub fn parse_remote_url(url: &str, ca_file: Option<PathBuf>) -> Result<Self, RemoteUrlError> {
+        Self::parse_url(url, ca_file, false)
+    }
+
+    /// Parses a Group member's `advertise_url` into an [`ExposedDaemon`]
+    /// address, accepting `wss://` / `https://` on any host and `ws://` /
+    /// `http://` on loopback with an explicit port (ADRs 0049 and 0055).
+    #[must_use]
+    pub(crate) fn parse_advertise_url(url: &str, ca_file: Option<PathBuf>) -> Option<Self> {
+        Self::parse_url(url, ca_file, true).ok()
+    }
+
+    /// Canonical parser shared by remote Daemon URLs (`allow_http = false`) and
+    /// Group member `advertise_url` redirects (`allow_http = true`).
+    fn parse_url(
+        url: &str,
+        ca_file: Option<PathBuf>,
+        allow_http: bool,
+    ) -> Result<Self, RemoteUrlError> {
+        let refused = |why: &'static str, shown: bool| RemoteUrlError { why, shown };
+        let Some((scheme, rest)) = url.split_once("://") else {
+            return Err(refused("is no URL", false));
+        };
+        let authority = rest.strip_suffix('/').unwrap_or(rest);
+        if authority.contains(['@', '?', '#', '/']) {
+            return Err(refused(
+                "holds more than an address: a Daemon's address has no user, password, path, query or fragment, and its token goes in its own setting",
+                false,
+            ));
+        }
+        let is_tls = scheme.eq_ignore_ascii_case("wss")
+            || (allow_http && scheme.eq_ignore_ascii_case("https"));
+        if is_tls {
+            let (host, port) = parse_tls_authority(authority)?;
+            let lower = host.to_ascii_lowercase();
+            let bracketed = if lower.contains(':') {
+                format!("[{lower}]")
+            } else {
+                lower.clone()
+            };
+            let normalized = if port == 443 {
+                bracketed
+            } else {
+                format!("{bracketed}:{port}")
+            };
+            return Ok(Self {
+                host: lower,
+                port,
+                authority: normalized,
+                tls: true,
+                ca_file,
+            });
+        }
+        let is_plain = scheme.eq_ignore_ascii_case("ws")
+            || (allow_http && scheme.eq_ignore_ascii_case("http"));
+        if !is_plain {
+            return Err(refused(
+                "names no Daemon: give wss://<host>[:<port>] or ws://<address>:<port>",
+                true,
+            ));
+        }
+        let no_port = || {
+            refused(
+                "has no port, where a ws:// Daemon's address has a port",
+                true,
+            )
+        };
+        let address = match authority.rsplit_once(':') {
+            Some((host, port)) if host.eq_ignore_ascii_case("localhost") => port
+                .parse::<u16>()
+                .map(|port| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+                .map_err(|_| no_port())?,
+            Some(_) => authority.parse::<SocketAddr>().map_err(|_| {
+                refused(
+                    "has no IP address or `localhost` with a port, such as ws://127.0.0.1:7878",
+                    true,
+                )
+            })?,
+            None => return Err(no_port()),
+        };
+        if !address.ip().is_loopback() {
+            return Err(refused(
+                "names an address beyond loopback over plain ws://, where its token would cross the network in the clear: use wss:// or a loopback forwarder",
+                true,
+            ));
+        }
+        Ok(Self {
+            host: address.ip().to_string(),
+            port: address.port(),
+            authority: authority.to_ascii_lowercase(),
+            tls: false,
+            ca_file: None,
+        })
+    }
+}
+
+/// Splits a TLS authority (`host`, `host:port`, `[ipv6]`, `[ipv6]:port`) into
+/// `(host_without_brackets, port)` with default port 443, validating IPv6
+/// literals via [`IpAddr`].
+fn parse_tls_authority(authority: &str) -> Result<(&str, u16), RemoteUrlError> {
+    let invalid = |why: &'static str| RemoteUrlError { why, shown: true };
+    if authority.is_empty() {
+        return Err(invalid("has no host"));
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return Err(invalid("has an invalid IPv6 host"));
+        };
+        if ipv6.parse::<IpAddr>().is_err() {
+            return Err(invalid("has an invalid IPv6 host"));
+        }
+        if tail.is_empty() {
+            return Ok((ipv6, 443));
+        }
+        let Some(port_text) = tail.strip_prefix(':') else {
+            return Err(invalid("has an invalid port"));
+        };
+        let port = port_text
+            .parse::<u16>()
+            .map_err(|_| invalid("has an invalid port"))?;
+        return Ok((ipv6, port));
+    }
+    if let Some((host, port_text)) = authority.rsplit_once(':') {
+        if host.is_empty() {
+            return Err(invalid("has no host"));
+        }
+        if host.contains(':') {
+            return Err(invalid("has an invalid IPv6 host"));
+        }
+        let port = port_text
+            .parse::<u16>()
+            .map_err(|_| invalid("has an invalid port"))?;
+        return Ok((host, port));
+    }
+    Ok((authority, 443))
 }
 
 /// A Product's executable, started as an Attached engine.
@@ -485,4 +644,93 @@ fn signal_of(status: std::process::ExitStatus) -> Option<String> {
 #[cfg(not(unix))]
 fn signal_of(_status: std::process::ExitStatus) -> Option<String> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::ExposedDaemon;
+
+    #[test]
+    fn advertise_url_accepts_https_wss_and_loopback_http_ws() {
+        let ca = Some(PathBuf::from("/tmp/ca.pem"));
+
+        let tls = ExposedDaemon::parse_advertise_url("https://Group.Example:8443/", ca.clone())
+            .expect("https advertise_url accepted");
+        assert!(tls.tls);
+        assert_eq!(tls.host, "group.example");
+        assert_eq!(tls.port, 8443);
+        assert_eq!(tls.authority, "group.example:8443");
+        assert_eq!(tls.ca_file, ca);
+
+        let upper_tls = ExposedDaemon::parse_advertise_url("HTTPS://[2001:db8::1]", None)
+            .expect("uppercase HTTPS IPv6 accepted");
+        assert!(upper_tls.tls);
+        assert_eq!(upper_tls.host, "2001:db8::1");
+        assert_eq!(upper_tls.port, 443);
+        assert_eq!(upper_tls.authority, "[2001:db8::1]");
+
+        let upper_wss = ExposedDaemon::parse_advertise_url("WSS://daemon.example:443", None)
+            .expect("uppercase WSS accepted");
+        assert!(upper_wss.tls);
+        assert_eq!(upper_wss.authority, "daemon.example");
+
+        let plain_80 = ExposedDaemon::parse_advertise_url("http://127.0.0.1:80", ca.clone())
+            .expect("loopback http :80 accepted");
+        assert!(!plain_80.tls);
+        assert_eq!(plain_80.host, "127.0.0.1");
+        assert_eq!(plain_80.port, 80);
+        assert_eq!(plain_80.authority, "127.0.0.1:80");
+        assert_eq!(plain_80.ca_file, None);
+
+        let ipv6_loopback = ExposedDaemon::parse_advertise_url("HTTP://[::1]:7878", None)
+            .expect("loopback IPv6 HTTP accepted");
+        assert!(!ipv6_loopback.tls);
+        assert_eq!(ipv6_loopback.host, "::1");
+        assert_eq!(ipv6_loopback.port, 7878);
+        assert_eq!(ipv6_loopback.authority, "[::1]:7878");
+
+        let plain_localhost = ExposedDaemon::parse_advertise_url("WS://LOCALHOST:80", None)
+            .expect("uppercase WS localhost:80 accepted");
+        assert!(!plain_localhost.tls);
+        assert_eq!(plain_localhost.host, "127.0.0.1");
+        assert_eq!(plain_localhost.port, 80);
+        assert_eq!(plain_localhost.authority, "localhost:80");
+    }
+
+    #[test]
+    fn advertise_url_rejects_malformed_ipv6_non_loopback_and_extra_parts() {
+        for bad in [
+            "wss://[not-an-ip]",
+            "https://[not-an-ip]:8443",
+            "wss://[::1",
+            "wss://",
+            "ws://127.0.0.1",
+            "http://127.0.0.1",
+            "ws://[::1]",
+            "ws://192.168.1.10:7878",
+            "http://example.com:80",
+            "ws://user:pass@127.0.0.1:7878",
+            "wss://user@daemon.example",
+            "wss://daemon.example/path",
+            "wss://daemon.example?token=secret",
+            "wss://daemon.example#frag",
+            "ftp://127.0.0.1:7878",
+            "not-a-url",
+        ] {
+            assert!(
+                ExposedDaemon::parse_advertise_url(bad, None).is_none(),
+                "expected {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_remote_url_rejects_http_and_https_schemes() {
+        assert!(ExposedDaemon::parse_remote_url("https://daemon.example", None).is_err());
+        assert!(ExposedDaemon::parse_remote_url("http://127.0.0.1:7878", None).is_err());
+        assert!(ExposedDaemon::parse_remote_url("wss://[not-an-ip]", None).is_err());
+        assert!(ExposedDaemon::parse_remote_url("ws://127.0.0.1:80", None).is_ok());
+    }
 }

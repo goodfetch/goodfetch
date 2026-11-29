@@ -206,7 +206,15 @@ pub(super) fn run_moved_error(run_id: RunId, owner: Option<String>) -> CallError
         Some(owner) => format!("Run `{run_id}` moved to Group member `{owner}`."),
         None => format!("Run `{run_id}` moved to another Group member."),
     };
-    CallError::new(&RUN_MOVED, message, &RunMovedDetails { run_id, owner })
+    CallError::new(
+        &RUN_MOVED,
+        message,
+        &RunMovedDetails {
+            run_id,
+            owner,
+            advertise_url: None,
+        },
+    )
 }
 
 /// Background task that watches this Group member's Resource governor headroom

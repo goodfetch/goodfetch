@@ -28,6 +28,7 @@ import {
   type DaemonEndpoint,
 } from "./generated/index.ts";
 import type { Transport } from "./rpc.ts";
+import { remoteAddress } from "./remote-address.ts";
 import { openWebSocket } from "./websocket-transport.ts";
 
 /** The variable naming a remote Daemon, which fills `engine` at `auto` alone (ADR 0083). */
@@ -221,71 +222,6 @@ async function reachRemote(
           : `Give engine the token the Daemon at ${url} takes.`,
       ),
   };
-}
-
-/**
- * The origin of a remote Daemon's URL, which its WebSocket handshake sends
- * as a Client outside a browser does (ADR 0049): `wss://` on any host
- * (optional port, defaulting to 443) or `ws://` with a loopback IP address
- * or `localhost` and an explicit port, and nothing else, so no credential in
- * it reaches a log, an error or `EngineInfo`.
- *
- * @throws {SettingInvalidError} naming `source` otherwise, without the URL
- * when it is no URL or holds more than an address, which may be a secret.
- */
-function remoteAddress(url: string, source: string): { origin: string } {
-  const refused = (why: string, shown: string | null = url): SettingInvalidError => {
-    const what = shown === null ? why : `${shown} ${why}`;
-    return new SettingInvalidError(`${source} ${what}`, {
-      fix: `Give ${source} a TLS Daemon's address, wss://<host>[:<port>], or a loopback Daemon's address, ws://<address>:<port> (such as ws://127.0.0.1:7878).`,
-      details: { key: source, reason: what },
-    });
-  };
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    throw refused("is no URL", null);
-  }
-  if (
-    parsed.username !== "" ||
-    parsed.password !== "" ||
-    parsed.search !== "" ||
-    parsed.hash !== ""
-  ) {
-    throw refused(
-      "holds more than an address: a Daemon's address has no user, password, query or fragment, and its token goes in its own setting",
-      null,
-    );
-  }
-  if (parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
-    throw refused("names no Daemon: give wss://<host>[:<port>] or ws://<address>:<port>");
-  }
-  if (parsed.pathname !== "/" && parsed.pathname !== "") {
-    throw refused("has a path, where a Daemon's address has none");
-  }
-  if (parsed.protocol === "wss:") {
-    if (parsed.hostname === "") {
-      throw refused("has no host");
-    }
-    return { origin: `https://${parsed.host}` };
-  }
-  if (parsed.port === "") {
-    throw refused("has no port, where a ws:// Daemon's address has a port");
-  }
-  const host =
-    parsed.hostname === "localhost" ? "127.0.0.1" : parsed.hostname.replace(/^\[|\]$/g, "");
-  if (!isLoopback(host)) {
-    throw refused(
-      "names an address beyond loopback over plain ws://, where its token would cross the network in the clear: use wss:// or a loopback forwarder",
-    );
-  }
-  return { origin: `http://${parsed.host}` };
-}
-
-/** Whether `host`, an IP address, is a loopback one. */
-function isLoopback(host: string): boolean {
-  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host) || host === "::1";
 }
 
 /**

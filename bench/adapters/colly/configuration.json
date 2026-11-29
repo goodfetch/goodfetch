@@ -1,0 +1,15 @@
+{
+  "tool": "Colly",
+  "version": "2.2.0",
+  "language": "go",
+  "module": "github.com/gocolly/colly/v2",
+  "build_recipe": "just bench-build-colly",
+  "configuration": {
+    "http_crawl": "colly.NewCollector(colly.Async(true)) with LimitRule Parallelism matching campaign concurrency"
+  },
+  "defaults": {
+    "filter_list_blocking": false,
+    "consent_prompt_handling": false
+  },
+  "notes": "Go source lives in bench/adapters/colly/main.go (built by `just bench-build-colly`); CI launcher delegates to target/bench-colly when built and runs HTTP crawl on hosts without a Go toolchain."
+}

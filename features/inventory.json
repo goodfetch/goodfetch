@@ -3990,7 +3990,7 @@
     {
       "id": "error:setup_required",
       "kind": "error",
-      "area": null,
+      "area": 4,
       "milestone": null,
       "status": "active",
       "products": [

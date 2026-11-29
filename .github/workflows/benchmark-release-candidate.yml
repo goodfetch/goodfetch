@@ -29,6 +29,11 @@ on:
         options:
           - release
           - patch-correctness-only
+      gate_input_path:
+        description: "Path to ReleaseGateInput JSON produced by a benchmark campaign (defaults to bench/results/<version>/gate-input.json if present)"
+        required: false
+        default: ""
+        type: string
 
 permissions: {}
 
@@ -60,6 +65,7 @@ jobs:
         env:
           CANDIDATE_VERSION: ${{ inputs.candidate_version || github.ref_name }}
           BENCH_MODE: ${{ inputs.mode || 'release' }}
+          BENCH_GATE_INPUT: ${{ inputs.gate_input_path }}
           HOST_CLASS: local-controlled
           RESULTS_ROOT: bench/results
         run: >-
@@ -72,6 +78,14 @@ jobs:
       - name: Record the job's context beside its JUnit files
         if: always()
         run: ci/junit-context.sh
+      - name: Sanitize benchmark artifact suffix
+        id: artifact-name
+        if: always()
+        env:
+          RAW_VERSION: ${{ inputs.candidate_version || github.ref_name }}
+        run: |
+          safe=$(printf '%s' "$RAW_VERSION" | tr '/' '-' | tr -cd 'A-Za-z0-9._-')
+          echo "suffix=${safe:-local}" >>"$GITHUB_OUTPUT"
       - name: Scan outputs for secrets before upload
         id: leaks
         if: always()
@@ -80,13 +94,13 @@ jobs:
         if: always() && steps.leaks.outcome == 'success'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: junit-benchmark-rc-linux-x64-1
+          name: junit-benchmark-live-linux-x64-1
           path: target/junit/
           if-no-files-found: ignore
       - name: Upload benchmark summary and raw-data digest manifest
         if: always() && steps.leaks.outcome == 'success'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: benchmark-results-${{ inputs.candidate_version || github.ref_name }}
+          name: benchmark-results-${{ steps.artifact-name.outputs.suffix }}
           path: bench/results/
           if-no-files-found: ignore

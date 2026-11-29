@@ -72,12 +72,21 @@ pub(crate) struct DigestCheckArguments {
     /// Path to the committed test V8 build pin (default `ci/v8/test-build.toml`).
     #[arg(long, default_value = DEFAULT_TEST_BUILD_PIN)]
     pub(crate) pin: PathBuf,
+    /// Exactly one source of the attested SHA-256 digest.
+    #[command(flatten)]
+    pub(crate) attested: AttestedDigestSource,
+}
+
+/// Source of the attested SHA-256 digest: either a hex digest or the asset file.
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+pub(crate) struct AttestedDigestSource {
     /// Expected SHA-256 hex digest from the attested release asset.
-    #[arg(long, conflicts_with = "attested_file")]
+    #[arg(long)]
     pub(crate) attested_digest: Option<String>,
     /// Path to the downloaded attested release asset whose SHA-256 must match
     /// the committed pin.
-    #[arg(long, conflicts_with = "attested_digest")]
+    #[arg(long)]
     pub(crate) attested_file: Option<PathBuf>,
 }
 
@@ -156,7 +165,7 @@ pub(crate) fn check_digest(root: &Path, args: &DigestCheckArguments) -> Result<E
     let committed = normalize_sha256(&pin.sha256)
         .with_context(|| format!("invalid committed sha256 in {}", pin_path.display()))?;
 
-    let attested = match (&args.attested_digest, &args.attested_file) {
+    let attested = match (&args.attested.attested_digest, &args.attested.attested_file) {
         (Some(digest), None) => normalize_sha256(digest)
             .context("invalid --attested-digest (expected 64 lowercase hex characters)")?,
         (None, Some(path)) => {
@@ -165,7 +174,9 @@ pub(crate) fn check_digest(root: &Path, args: &DigestCheckArguments) -> Result<E
                 .with_context(|| format!("reading attested asset {}", resolved.display()))?;
             hex_sha256(&bytes)
         }
-        _ => bail!("pass either --attested-digest or --attested-file"),
+        _ => unreachable!(
+            "clap group enforces that exactly one of --attested-digest or --attested-file is set"
+        ),
     };
 
     if committed != attested {

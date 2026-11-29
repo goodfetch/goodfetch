@@ -55,6 +55,7 @@ jobs:
           GCP_REGION: ${{ vars.GCP_CLOUD_RUN_REGION }}
           GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
           GCP_SERVICE_ACCOUNT: ${{ vars.GCP_CLOUD_RUN_SERVICE_ACCOUNT }}
+          PROVING_GROUND_SEED: "1"
           NOTES_OUT: target/cloud-run/candidate-notes.md
         run: >-
           ci/egress/under-deny.sh cargo run --quiet --locked --bin xtask --
@@ -74,7 +75,7 @@ jobs:
         if: always() && steps.leaks.outcome == 'success'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: junit-cloud-run-deploy-linux-x64-1
+          name: junit-cloudrun-live-linux-x64-1
           path: target/junit/
           if-no-files-found: ignore
       - name: Upload Cloud Run candidate notes (user-namespace check)

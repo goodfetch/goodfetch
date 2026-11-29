@@ -38,11 +38,12 @@ mod channel_gate;
 mod chromium;
 mod clean_up_pin;
 mod digests;
+mod fuzz_report;
 mod gates;
 mod line;
 mod package;
 mod plugin_index;
-mod private_fuzz;
+mod private_gates;
 mod proving_ground;
 mod pull_request;
 mod python_index;
@@ -273,11 +274,11 @@ pub(crate) enum Command {
     V8DigestCheck(v8::DigestCheckArguments),
     /// Files or joins a private fuzzing crash issue (pre-publication) or
     /// security advisory draft (post-publication) (ADR 0067, issue 320).
-    FuzzReport(private_fuzz::FuzzReportArguments),
+    FuzzReport(fuzz_report::FuzzReportArguments),
     /// Reads the private gates App (`pass` or `hold`) strictly read-only
     /// without posting any status or check on public commits (ADR 0067,
     /// issue 320).
-    PrivateGates(private_fuzz::PrivateGatesArguments),
+    PrivateGates(private_gates::PrivateGatesArguments),
     /// Writes the static PEP 503 HTML and PEP 691 JSON nightly Python simple
     /// index covering the newest `--keep` nightly pre-releases (ADRs 0057, 0090
     /// and 0094; issue 205).
@@ -316,8 +317,12 @@ pub(crate) fn run(command: Command, environment: &Environment) -> Result<ExitCod
         Command::SizeManifest(arguments) => size_manifest::run(root, &arguments),
         Command::V8Currency(arguments) => v8::check_currency(root, &arguments),
         Command::V8DigestCheck(arguments) => v8::check_digest(root, &arguments),
-        Command::FuzzReport(arguments) => private_fuzz::report_crash(&arguments),
-        Command::PrivateGates(arguments) => private_fuzz::read_private_gates(&arguments),
+        Command::FuzzReport(arguments) => {
+            fuzz_report::report_crash(&arguments, environment.github_token.as_deref())
+        }
+        Command::PrivateGates(arguments) => {
+            private_gates::read_private_gates(&arguments, environment.private_gates_token())
+        }
         Command::PythonIndex(arguments) => python_index::run(root, &arguments),
         Command::PinCleanUpRules(arguments) => {
             clean_up_pin::run(root, &arguments, environment.github_token.as_deref())

@@ -2,11 +2,12 @@
 //! (private issue vs security advisory draft), and read-only private gates App
 //! reader (spec #130, issue 320; ADR 0067).
 
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::ffi::OsStr;
 use std::path::Path;
-use std::process::{Command, Output};
-use std::thread;
 
+use rstest::rstest;
+
+use crate::github::GitHub;
 use crate::workspace::Workspace;
 
 fn repo_root() -> &'static Path {
@@ -15,133 +16,103 @@ fn repo_root() -> &'static Path {
         .expect("workspace root")
 }
 
-fn run_xtask(workspace: &Workspace, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_xtask"))
-        .current_dir(workspace.path())
-        .args(args)
-        .output()
-        .expect("run xtask")
-}
+#[rstest]
+#[case::push("fuzz-push.yml", "build-and-fuzz", "report", "--budget-seconds 600")]
+#[case::nightly(
+    "fuzz-nightly.yml",
+    "build-and-fuzz",
+    "report",
+    "--budget-seconds 3600"
+)]
+#[case::corpus(
+    "fuzz-corpus.yml",
+    "build-and-minimize",
+    "store",
+    "minimize --out target/fuzz-out"
+)]
+fn private_fuzz_workflows_isolate_zero_permission_untrusted_execution_from_reporting(
+    #[case] file: &str,
+    #[case] untrusted_job: &str,
+    #[case] privileged_job: &str,
+    #[case] expected_command: &str,
+) {
+    let text = std::fs::read_to_string(repo_root().join("ci/private-fuzz/workflows").join(file))
+        .expect("read private fuzz workflow");
 
-struct RecordedRequest {
-    method: String,
-    path: String,
-    body: String,
-}
-
-/// Minimal local HTTP/1.1 stand-in for GitHub API and the private gates App.
-struct FakeServer {
-    base_url: String,
-    handle: Option<thread::JoinHandle<Vec<RecordedRequest>>>,
-}
-
-impl FakeServer {
-    #[expect(
-        clippy::disallowed_types,
-        reason = "local loopback HTTP/1.1 stand-in for private fuzzing and gates App tests"
-    )]
-    fn start(responses: Vec<(u16, &'static str)>) -> Self {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind fake server");
-        let addr = listener.local_addr().expect("local addr");
-        let handle = thread::spawn(move || {
-            let mut recorded = Vec::new();
-            for (status, body) in responses {
-                let (mut stream, _) = listener.accept().expect("accept request");
-                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
-                let mut request_line = String::new();
-                reader
-                    .read_line(&mut request_line)
-                    .expect("read request line");
-                let mut parts = request_line.split_whitespace();
-                let method = parts.next().unwrap_or("").to_owned();
-                let path = parts.next().unwrap_or("").to_owned();
-                let mut content_length = 0usize;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).expect("read header");
-                    if line.trim().is_empty() {
-                        break;
-                    }
-                    if let Some((name, val)) = line.split_once(':')
-                        && name.eq_ignore_ascii_case("content-length")
-                    {
-                        content_length = val.trim().parse().unwrap_or(0);
-                    }
-                }
-                let mut body_buf = vec![0u8; content_length];
-                if content_length > 0 {
-                    reader.read_exact(&mut body_buf).expect("read body");
-                }
-                recorded.push(RecordedRequest {
-                    method,
-                    path,
-                    body: String::from_utf8_lossy(&body_buf).into_owned(),
-                });
-                let reply = format!(
-                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(reply.as_bytes()).expect("write response");
-                let _ = stream.flush();
-            }
-            recorded
-        });
-        Self {
-            base_url: format!("http://{addr}"),
-            handle: Some(handle),
-        }
-    }
-
-    fn finish(mut self) -> Vec<RecordedRequest> {
-        self.handle
-            .take()
-            .expect("join fake server")
-            .join()
-            .expect("fake server thread")
-    }
+    assert!(
+        text.contains("@sha256:458b145eb2406e832adc9c9536d487c5d264401a4ce63adbeced3fe91292616c"),
+        "{file} must pin a real container image by SHA-256 digest"
+    );
+    assert!(
+        !text.contains("0000000000000000000000000000000000000000000000000000000000000001"),
+        "{file} must not contain placeholder digests"
+    );
+    assert!(
+        text.contains("--network=none"),
+        "{file} must run fuzz targets under ADR 0043 egress deny"
+    );
+    assert!(
+        text.contains("permissions: {}"),
+        "{file} must declare empty top-level and untrusted-job permissions"
+    );
+    assert!(
+        text.contains("persist-credentials: false"),
+        "{file} must check out without credentials in the untrusted job"
+    );
+    assert!(
+        !text.contains("secrets."),
+        "{file} must not pass secrets into untrusted fuzzing"
+    );
+    assert!(
+        text.contains(&format!("  {untrusted_job}:")),
+        "{file} must define {untrusted_job}"
+    );
+    assert!(
+        text.contains(&format!("  {privileged_job}:")),
+        "{file} must split storage/reporting into {privileged_job}"
+    );
+    assert!(
+        text.contains(expected_command),
+        "{file} must invoke supported command `{expected_command}`"
+    );
+    assert!(
+        text.contains("target/fuzz-out/"),
+        "{file} must upload from real output path target/fuzz-out/"
+    );
 }
 
 #[test]
-fn private_fuzz_workflows_pin_images_by_digest_and_isolate_no_secret_build_job() {
-    for file in ["fuzz-push.yml", "fuzz-nightly.yml", "fuzz-corpus.yml"] {
-        let path = repo_root().join("ci/private-fuzz/workflows").join(file);
-        let text = std::fs::read_to_string(&path).expect("read private fuzz workflow");
-        assert!(
-            text.contains("@sha256:"),
-            "{file} must pin container images by digest"
-        );
-        assert!(
-            text.contains("permissions: {}"),
-            "{file} must start with empty permissions and give build zero permissions"
-        );
-        assert!(
-            text.contains("persist-credentials: false"),
-            "{file} build job must check out without credentials"
-        );
-        assert!(
-            !text.contains("secrets."),
-            "{file} must not leak secrets into build"
-        );
-    }
+fn fuzz_push_workflow_checks_out_target_commit_and_reports_via_xtask() {
+    let text = std::fs::read_to_string(repo_root().join("ci/private-fuzz/workflows/fuzz-push.yml"))
+        .expect("read fuzz-push.yml");
+
+    assert!(text.contains("ref: ${{ inputs.commit || github.event.client_payload.commit }}"));
+    assert!(text.contains("xtask -- release fuzz-report"));
+    assert!(text.contains("goodfetch/goodfetch-fuzzing"));
 }
 
 #[test]
-fn fuzz_report_opens_private_issue_before_publication_and_joins_known_crash() {
+fn fuzz_report_opens_private_issue_and_ignores_pull_requests() {
     let workspace = Workspace::from_fixture("empty");
+    let github = GitHub::serving(&[
+        (
+            "GET /repos/goodfetch/goodfetch-fuzzing/issues?state=open&per_page=100&page=1",
+            r#"[{"number":9,"title":"PR mentioning [fuzz-sig:sig-abc123]","body":"","pull_request":{}}]"#,
+        ),
+        (
+            "POST /repos/goodfetch/goodfetch-fuzzing/issues",
+            r#"{"number":42}"#,
+        ),
+    ]);
 
-    // 1. First crash (no matching open issue) -> opens a new private issue.
-    let server = FakeServer::start(vec![(200, "[]"), (201, r#"{"number":42}"#)]);
-    let opened = run_xtask(
-        &workspace,
+    let outcome = workspace.xtask_with_env(
         &[
             "release",
             "fuzz-report",
             "--api-url",
-            &server.base_url,
-            "--token",
-            "fake-fuzz-token",
+            github.url(),
             "--repository",
-            "goodfetch/goodfetch-fuzz",
+            "goodfetch/goodfetch-fuzzing",
             "--target",
             "protocol_frame",
             "--signature",
@@ -149,47 +120,54 @@ fn fuzz_report_opens_private_issue_before_publication_and_joins_known_crash() {
             "--summary",
             "panic at frame.rs:99",
         ],
+        &[("GITHUB_TOKEN", OsStr::new("fake-fuzz-token"))],
     );
-    assert!(
-        opened.status.success(),
-        "stdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&opened.stdout),
-        String::from_utf8_lossy(&opened.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&opened.stdout)
-            .contains("opened private issue goodfetch/goodfetch-fuzz#42")
-    );
-    let reqs = server.finish();
-    assert_eq!(reqs.len(), 2);
-    assert_eq!(reqs[0].method, "GET");
-    assert_eq!(
-        reqs[0].path,
-        "/repos/goodfetch/goodfetch-fuzz/issues?state=open"
-    );
-    assert_eq!(reqs[1].method, "POST");
-    assert_eq!(reqs[1].path, "/repos/goodfetch/goodfetch-fuzz/issues");
-    assert!(reqs[1].body.contains("[fuzz-sig:sig-abc123]"));
 
-    // 2. Known crash with same signature -> joins existing issue via comment.
-    let server2 = FakeServer::start(vec![
+    assert_eq!(
+        outcome.code, 0,
+        "stdout: {}\nstderr: {}",
+        outcome.stdout, outcome.stderr
+    );
+    assert!(
+        outcome
+            .stdout
+            .contains("opened private issue goodfetch/goodfetch-fuzzing#42"),
+        "{}",
+        outcome.stdout
+    );
+    let writes = github.writes();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].method, "POST");
+    assert_eq!(writes[0].path, "/repos/goodfetch/goodfetch-fuzzing/issues");
+    assert!(writes[0].body.contains("[fuzz-sig:sig-abc123]"));
+    assert_eq!(
+        writes[0].authorization.as_deref(),
+        Some("Bearer fake-fuzz-token")
+    );
+}
+
+#[test]
+fn fuzz_report_joins_existing_private_issue_via_comment() {
+    let workspace = Workspace::from_fixture("empty");
+    let github = GitHub::serving(&[
         (
-            200,
+            "GET /repos/goodfetch/goodfetch-fuzzing/issues?state=open&per_page=100&page=1",
             r#"[{"number":42,"title":"Crash in protocol_frame [fuzz-sig:sig-abc123]","body":""}]"#,
         ),
-        (201, r#"{"id":7}"#),
+        (
+            "POST /repos/goodfetch/goodfetch-fuzzing/issues/42/comments",
+            r#"{"id":7}"#,
+        ),
     ]);
-    let joined = run_xtask(
-        &workspace,
+
+    let outcome = workspace.xtask_with_env(
         &[
             "release",
             "fuzz-report",
             "--api-url",
-            &server2.base_url,
-            "--token",
-            "fake-fuzz-token",
+            github.url(),
             "--repository",
-            "goodfetch/goodfetch-fuzz",
+            "goodfetch/goodfetch-fuzzing",
             "--target",
             "protocol_frame",
             "--signature",
@@ -197,38 +175,50 @@ fn fuzz_report_opens_private_issue_before_publication_and_joins_known_crash() {
             "--summary",
             "reproduced on nightly",
         ],
+        &[("GITHUB_TOKEN", OsStr::new("fake-fuzz-token"))],
     );
-    assert!(joined.status.success());
-    assert!(
-        String::from_utf8_lossy(&joined.stdout)
-            .contains("joined private issue goodfetch/goodfetch-fuzz#42")
-    );
-    let reqs2 = server2.finish();
-    assert_eq!(reqs2.len(), 2);
-    assert_eq!(reqs2[1].method, "POST");
+
     assert_eq!(
-        reqs2[1].path,
-        "/repos/goodfetch/goodfetch-fuzz/issues/42/comments"
+        outcome.code, 0,
+        "stdout: {}\nstderr: {}",
+        outcome.stdout, outcome.stderr
+    );
+    assert!(
+        outcome
+            .stdout
+            .contains("joined private issue goodfetch/goodfetch-fuzzing#42"),
+        "{}",
+        outcome.stdout
+    );
+    let writes = github.writes();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].method, "POST");
+    assert_eq!(
+        writes[0].path,
+        "/repos/goodfetch/goodfetch-fuzzing/issues/42/comments"
     );
 }
 
 #[test]
-fn fuzz_report_opens_advisory_draft_after_publication_and_joins_known_advisory() {
+fn fuzz_report_opens_advisory_draft_with_vulnerabilities_after_publication() {
     let workspace = Workspace::from_fixture("empty");
-
-    let server = FakeServer::start(vec![
-        (200, "[]"),
-        (201, r#"{"ghsa_id":"GHSA-1111-2222-3333"}"#),
+    let github = GitHub::serving(&[
+        (
+            "GET /repos/goodfetch/goodfetch/security-advisories?state=draft&per_page=100&page=1",
+            "[]",
+        ),
+        (
+            "POST /repos/goodfetch/goodfetch/security-advisories",
+            r#"{"ghsa_id":"GHSA-1111-2222-3333"}"#,
+        ),
     ]);
-    let opened = run_xtask(
-        &workspace,
+
+    let outcome = workspace.xtask_with_env(
         &[
             "release",
             "fuzz-report",
             "--api-url",
-            &server.base_url,
-            "--token",
-            "fake-fuzz-token",
+            github.url(),
             "--repository",
             "goodfetch/goodfetch",
             "--target",
@@ -239,33 +229,58 @@ fn fuzz_report_opens_advisory_draft_after_publication_and_joins_known_advisory()
             "OOB read",
             "--published",
         ],
-    );
-    assert!(opened.status.success());
-    assert!(
-        String::from_utf8_lossy(&opened.stdout)
-            .contains("opened advisory draft GHSA-1111-2222-3333")
-    );
-    let reqs = server.finish();
-    assert_eq!(reqs.len(), 2);
-    assert_eq!(
-        reqs[1].path,
-        "/repos/goodfetch/goodfetch/security-advisories"
+        &[("GITHUB_TOKEN", OsStr::new("fake-fuzz-token"))],
     );
 
-    // Known advisory -> joins existing without creating a second draft.
-    let server2 = FakeServer::start(vec![(
-        200,
-        r#"[{"ghsa_id":"GHSA-1111-2222-3333","summary":"Fuzz crash in html_clean [fuzz-sig:sig-pub999]","description":""}]"#,
-    )]);
-    let joined = run_xtask(
-        &workspace,
+    assert_eq!(
+        outcome.code, 0,
+        "stdout: {}\nstderr: {}",
+        outcome.stdout, outcome.stderr
+    );
+    assert!(
+        outcome
+            .stdout
+            .contains("opened advisory draft GHSA-1111-2222-3333"),
+        "{}",
+        outcome.stdout
+    );
+    let writes = github.writes();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].method, "POST");
+    assert_eq!(
+        writes[0].path,
+        "/repos/goodfetch/goodfetch/security-advisories"
+    );
+    let body: serde_json::Value =
+        serde_json::from_str(&writes[0].body).expect("parse advisory POST JSON");
+    assert!(
+        body["vulnerabilities"]
+            .as_array()
+            .is_some_and(|list| !list.is_empty()),
+        "GitHub advisory POST must include required vulnerabilities array: {body}"
+    );
+}
+
+#[test]
+fn fuzz_report_joins_existing_advisory_draft_via_patch() {
+    let workspace = Workspace::from_fixture("empty");
+    let github = GitHub::serving(&[
+        (
+            "GET /repos/goodfetch/goodfetch/security-advisories?state=draft&per_page=100&page=1",
+            r#"[{"ghsa_id":"GHSA-1111-2222-3333","summary":"Fuzz crash in html_clean [fuzz-sig:sig-pub999]","description":"Initial report"}]"#,
+        ),
+        (
+            "PATCH /repos/goodfetch/goodfetch/security-advisories/GHSA-1111-2222-3333",
+            r#"{"ghsa_id":"GHSA-1111-2222-3333"}"#,
+        ),
+    ]);
+
+    let outcome = workspace.xtask_with_env(
         &[
             "release",
             "fuzz-report",
             "--api-url",
-            &server2.base_url,
-            "--token",
-            "fake-fuzz-token",
+            github.url(),
             "--repository",
             "goodfetch/goodfetch",
             "--target",
@@ -273,64 +288,221 @@ fn fuzz_report_opens_advisory_draft_after_publication_and_joins_known_advisory()
             "--signature",
             "sig-pub999",
             "--summary",
-            "reproduced",
+            "reproduced on 2026-11-29",
             "--published",
         ],
+        &[("GITHUB_TOKEN", OsStr::new("fake-fuzz-token"))],
     );
-    assert!(joined.status.success());
+
+    assert_eq!(
+        outcome.code, 0,
+        "stdout: {}\nstderr: {}",
+        outcome.stdout, outcome.stderr
+    );
     assert!(
-        String::from_utf8_lossy(&joined.stdout)
-            .contains("joined advisory draft GHSA-1111-2222-3333")
+        outcome
+            .stdout
+            .contains("joined advisory draft GHSA-1111-2222-3333"),
+        "{}",
+        outcome.stdout
     );
-    let reqs2 = server2.finish();
-    assert_eq!(reqs2.len(), 1, "must not POST a duplicate advisory draft");
+    let writes = github.writes();
+    assert_eq!(
+        writes.len(),
+        1,
+        "must PATCH existing draft, never POST a duplicate"
+    );
+    assert_eq!(writes[0].method, "PATCH");
+    assert_eq!(
+        writes[0].path,
+        "/repos/goodfetch/goodfetch/security-advisories/GHSA-1111-2222-3333"
+    );
+    assert!(writes[0].body.contains("Initial report"));
+    assert!(writes[0].body.contains("reproduced on 2026-11-29"));
 }
 
 #[test]
-fn private_gates_reader_returns_pass_or_hold_without_posting_public_commit_statuses() {
+fn private_gates_passes_candidate_when_private_component_run_succeeded() {
     let workspace = Workspace::from_fixture("empty");
+    let github = GitHub::serving(&[(
+        "GET /repos/goodfetch/goodfetch-private/actions/runs?head_sha=deadbeef&per_page=100&page=1",
+        r#"{"total_count":1,"workflow_runs":[{"status":"completed","conclusion":"success"}]}"#,
+    )]);
 
-    // 1. Pass decision -> exit 0, strictly GET only.
-    let pass_server = FakeServer::start(vec![(200, r#"{"decision":"pass","reasons":[]}"#)]);
-    let pass = run_xtask(
-        &workspace,
+    let outcome = workspace.xtask_with_env(
         &[
             "release",
             "private-gates",
-            "--app-url",
-            &pass_server.base_url,
+            "--api-url",
+            github.url(),
             "--commit",
             "deadbeef",
+            "--stage",
+            "candidate",
         ],
+        &[("GOODFETCH_PRIVATE_GATES_TOKEN", OsStr::new("app-ro-token"))],
     );
-    assert!(pass.status.success());
-    assert!(String::from_utf8_lossy(&pass.stdout).contains("PASS:"));
-    let pass_reqs = pass_server.finish();
-    assert_eq!(pass_reqs.len(), 1);
-    assert_eq!(pass_reqs[0].method, "GET");
-    assert_eq!(pass_reqs[0].path, "/v1/gates?commit=deadbeef");
 
-    // 2. Hold decision -> exit 1 with reasons, still strictly GET only.
-    let hold_server = FakeServer::start(vec![(
-        200,
-        r#"{"decision":"hold","reasons":["open fuzz crash #42"]}"#,
+    assert_eq!(
+        outcome.code, 0,
+        "stdout: {}\nstderr: {}",
+        outcome.stdout, outcome.stderr
+    );
+    assert_eq!(
+        outcome.stdout.trim(),
+        "PASS: private gates allow commit deadbeef"
+    );
+    assert!(
+        github.writes().is_empty(),
+        "private-gates must be strictly read-only"
+    );
+}
+
+#[test]
+fn private_gates_passes_patch_even_when_fuzz_crash_is_open() {
+    let workspace = Workspace::from_fixture("empty");
+    let github = GitHub::serving(&[(
+        "GET /repos/goodfetch/goodfetch-private/actions/runs?head_sha=feedface&per_page=100&page=1",
+        r#"{"total_count":1,"workflow_runs":[{"status":"completed","conclusion":"success"}]}"#,
     )]);
-    let hold = run_xtask(
-        &workspace,
+
+    let outcome = workspace.xtask_with_env(
         &[
             "release",
             "private-gates",
-            "--app-url",
-            &hold_server.base_url,
+            "--api-url",
+            github.url(),
+            "--commit",
+            "feedface",
+            "--stage",
+            "patch",
+        ],
+        &[("GOODFETCH_PRIVATE_GATES_TOKEN", OsStr::new("app-ro-token"))],
+    );
+
+    assert_eq!(
+        outcome.code, 0,
+        "patches are not held by open fuzz crashes so fixes can ship:\nstdout: {}\nstderr: {}",
+        outcome.stdout, outcome.stderr
+    );
+    assert_eq!(github.writes(), Vec::new());
+}
+
+#[test]
+fn private_gates_holds_minor_promotion_on_open_fuzz_crash_without_leaking_reason() {
+    let workspace = Workspace::from_fixture("empty");
+    let github = GitHub::serving(&[
+        (
+            "GET /repos/goodfetch/goodfetch-private/actions/runs?head_sha=cafebabe&per_page=100&page=1",
+            r#"{"total_count":1,"workflow_runs":[{"status":"completed","conclusion":"success"}]}"#,
+        ),
+        (
+            "GET /repos/goodfetch/goodfetch-fuzzing/issues?state=open&per_page=100&page=1",
+            r#"[{"title":"Crash in protocol_frame (open fuzz crash #42)","labels":[{"name":"fuzz-crash"}]}]"#,
+        ),
+    ]);
+
+    let outcome = workspace.xtask_with_env(
+        &[
+            "release",
+            "private-gates",
+            "--api-url",
+            github.url(),
             "--commit",
             "cafebabe",
+            "--stage",
+            "minor-promotion",
         ],
+        &[("GOODFETCH_PRIVATE_GATES_TOKEN", OsStr::new("app-ro-token"))],
     );
-    assert!(!hold.status.success());
-    assert!(String::from_utf8_lossy(&hold.stdout).contains("HOLD:"));
-    assert!(String::from_utf8_lossy(&hold.stdout).contains("open fuzz crash #42"));
-    let hold_reqs = hold_server.finish();
-    assert_eq!(hold_reqs.len(), 1);
-    assert_eq!(hold_reqs[0].method, "GET");
-    assert_eq!(hold_reqs[0].path, "/v1/gates?commit=cafebabe");
+
+    assert_ne!(outcome.code, 0, "open fuzz crash must hold minor promotion");
+    assert_eq!(
+        outcome.stdout.trim(),
+        "HOLD: private gates hold commit cafebabe"
+    );
+    assert!(
+        !outcome.stdout.contains("open fuzz crash #42")
+            && !outcome.stderr.contains("open fuzz crash #42"),
+        "ADR 0067 forbids leaking hold reasons to public logs:\nstdout: {}\nstderr: {}",
+        outcome.stdout,
+        outcome.stderr
+    );
+    assert!(
+        !outcome.stdout.contains("protocol_frame") && !outcome.stderr.contains("protocol_frame"),
+        "ADR 0067 forbids naming the crashing fuzz target in public logs"
+    );
+    assert!(
+        github.writes().is_empty(),
+        "private-gates must never post statuses or checks on public commits"
+    );
+}
+
+#[test]
+fn private_gates_holds_minor_promotion_on_open_draft_advisory_without_leaking_id() {
+    let workspace = Workspace::from_fixture("empty");
+    let github = GitHub::serving(&[
+        (
+            "GET /repos/goodfetch/goodfetch-private/actions/runs?head_sha=0123abcd&per_page=100&page=1",
+            r#"{"total_count":1,"workflow_runs":[{"status":"completed","conclusion":"success"}]}"#,
+        ),
+        (
+            "GET /repos/goodfetch/goodfetch-fuzzing/issues?state=open&per_page=100&page=1",
+            "[]",
+        ),
+        (
+            "GET /repos/goodfetch/goodfetch/security-advisories?state=draft&per_page=100&page=1",
+            r#"[{"ghsa_id":"GHSA-9999-8888-7777"}]"#,
+        ),
+    ]);
+
+    let outcome = workspace.xtask_with_env(
+        &[
+            "release",
+            "private-gates",
+            "--api-url",
+            github.url(),
+            "--commit",
+            "0123abcd",
+            "--stage",
+            "minor-promotion",
+        ],
+        &[("GOODFETCH_PRIVATE_GATES_TOKEN", OsStr::new("app-ro-token"))],
+    );
+
+    assert_ne!(
+        outcome.code, 0,
+        "open draft advisory must hold minor promotion"
+    );
+    assert_eq!(
+        outcome.stdout.trim(),
+        "HOLD: private gates hold commit 0123abcd"
+    );
+    assert!(
+        !outcome.stdout.contains("GHSA-9999-8888-7777")
+            && !outcome.stderr.contains("GHSA-9999-8888-7777"),
+        "public logs must never leak advisory IDs"
+    );
+    assert_eq!(github.writes(), Vec::new());
+}
+
+#[test]
+fn private_gates_refuses_missing_token_environment_variable() {
+    let workspace = Workspace::from_fixture("empty");
+
+    let outcome = workspace.xtask(&[
+        "release",
+        "private-gates",
+        "--commit",
+        "deadbeef",
+        "--stage",
+        "candidate",
+    ]);
+
+    assert_ne!(outcome.code, 0);
+    assert!(
+        outcome.stderr.contains("GOODFETCH_PRIVATE_GATES_TOKEN"),
+        "{}",
+        outcome.stderr
+    );
 }

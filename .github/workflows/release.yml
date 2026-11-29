@@ -75,6 +75,7 @@ jobs:
     outputs:
       version: ${{ steps.parse.outputs.version }}
       stage: ${{ steps.parse.outputs.stage }}
+      gate_stage: ${{ steps.parse.outputs.gate_stage }}
       npm_tag: ${{ steps.parse.outputs.npm_tag }}
       oci_moving_tag: ${{ steps.parse.outputs.oci_moving_tag }}
       is_prerelease: ${{ steps.parse.outputs.is_prerelease }}
@@ -98,12 +99,19 @@ jobs:
           fi
           if [[ "$version" =~ ^([0-9]+)\.([0-9]+)\.0-rc\.([1-9][0-9]*)$ ]]; then
             stage="rc"
+            gate_stage="candidate"
             npm_tag="next"
             oci_moving_tag=""
             is_prerelease="true"
           elif [[ "$version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
             major="${BASH_REMATCH[1]}"
+            patch="${BASH_REMATCH[3]}"
             stage="stable"
+            if [[ "$patch" == "0" ]]; then
+              gate_stage="minor-promotion"
+            else
+              gate_stage="patch"
+            fi
             is_prerelease="false"
             if [[ "$PREVIOUS_MAJOR" == "true" ]]; then
               npm_tag="latest-${major}"
@@ -119,6 +127,7 @@ jobs:
           {
             echo "version=${version}"
             echo "stage=${stage}"
+            echo "gate_stage=${gate_stage}"
             echo "npm_tag=${npm_tag}"
             echo "oci_moving_tag=${oci_moving_tag}"
             echo "is_prerelease=${is_prerelease}"
@@ -324,11 +333,68 @@ jobs:
           ci/release/verify-bytes.sh
           target/release-attested aarch64-apple-darwin "$RELEASE_VERSION"
 
+  private-gates:
+    name: private-gates
+    needs: [validate-version]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install xtask
+        uses: ./.github/actions/xtask # zizmor: ignore[self-repository] actionlint lacks the $/ form
+      - name: Read private gates via read-only private gates App (ADR 0067)
+        env:
+          APP_ID: ${{ secrets.PRIVATE_GATES_APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.PRIVATE_GATES_APP_PRIVATE_KEY }}
+          GATE_STAGE: ${{ needs.validate-version.outputs.gate_stage }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          if [[ -z "${APP_ID:-}" || -z "${APP_PRIVATE_KEY:-}" ]]; then
+            echo "HOLD: private gates App credentials are not configured in the release environment (ADR 0067)" >&2
+            exit 1
+          fi
+          b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+          now=$(date +%s)
+          header=$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)
+          payload=$(printf '{"iat":%d,"exp":%d,"iss":"%s"}' "$((now - 60))" "$((now + 300))" "$APP_ID" | b64url)
+          key_file=$(mktemp)
+          chmod 600 "$key_file"
+          trap 'rm -f "$key_file"' EXIT
+          printf '%s\n' "$APP_PRIVATE_KEY" >"$key_file"
+          sig=$(printf '%s.%s' "$header" "$payload" | openssl dgst -sha256 -sign "$key_file" | b64url)
+          jwt="${header}.${payload}.${sig}"
+          inst_id=$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${jwt}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/app/installations" | jq -r '.[0].id // empty')
+          if [[ -z "$inst_id" ]]; then
+            echo "HOLD: private gates App installation not found" >&2
+            exit 1
+          fi
+          GOODFETCH_PRIVATE_GATES_TOKEN=$(curl -fsSL -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${jwt}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/app/installations/${inst_id}/access_tokens" | jq -r '.token // empty')
+          export GOODFETCH_PRIVATE_GATES_TOKEN
+          cargo run --quiet --locked --bin xtask -- release private-gates \
+            --commit "$GITHUB_SHA" \
+            --stage "$GATE_STAGE" \
+            --repository "$GITHUB_REPO"
+
   release-gate:
     name: release-gate
     needs:
       [
         attest-and-sign,
+        private-gates,
         validate-version,
         verify-bytes-linux,
         verify-bytes-windows,
@@ -374,7 +440,6 @@ jobs:
           cargo run --quiet --locked --bin xtask -- api-check
           cargo run --quiet --locked --bin xtask -- sdk-api
           cargo run --quiet --locked --bin xtask -- compat check
-          cargo run --quiet --locked --bin xtask -- release v8-currency
           # Guard ADR 0090: no bare `goodfetch` package is ever packaged or published.
           if [[ -d target/release-attested/npm/goodfetch ]]; then
             echo "error: bare 'goodfetch' npm package must never be published (ADR 0090)" >&2
@@ -406,6 +471,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
+      actions: read
       contents: write
     steps:
       - name: Download attested release outputs
@@ -423,11 +489,30 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_VERSION: ${{ needs.validate-version.outputs.version }}
           IS_PRERELEASE: ${{ needs.validate-version.outputs.is_prerelease }}
+          GITHUB_REPO: ${{ github.repository }}
         run: |
+          mkdir -p target/cloud-run-notes
+          cloud_run_id=$(gh run list \
+            --repo "$GITHUB_REPO" \
+            --workflow cloud-run-deploy.yml \
+            --status completed \
+            --limit 1 \
+            --json databaseId \
+            -q '.[0].databaseId // empty' || true)
+          if [[ -n "$cloud_run_id" ]]; then
+            gh run download "$cloud_run_id" \
+              --repo "$GITHUB_REPO" \
+              --name cloud-run-candidate-notes \
+              --dir target/cloud-run-notes || true
+          fi
           {
             printf 'Goodfetch Collie and Goodfetch Foxhound v%s.\n\n' "$RELEASE_VERSION"
             printf '## Sizes\n\n'
             cat target/release-size-table/release-size-table.md
+            if [[ -f target/cloud-run-notes/candidate-notes.md ]]; then
+              printf '\n## Cloud Run gen2\n\n'
+              cat target/cloud-run-notes/candidate-notes.md
+            fi
           } > target/release-notes.md
           extra_flags=()
           if [[ "$IS_PRERELEASE" == "true" ]]; then

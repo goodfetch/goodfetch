@@ -468,6 +468,10 @@ job = "release.yml#verify-bytes-macos"
 reason = "As the Release suite's macOS cells, which run outside the deny on macOS itself (ADR 0043's amendment of 2026-11-22)."
 
 [[outside]]
+job = "release.yml#private-gates"
+reason = "It reads private workflow runs, fuzz crash issues and draft advisories through GitHub's API without running the product (ADR 0067)."
+
+[[outside]]
 job = "release.yml#release-gate"
 reason = "It verifies cross-channel digests, attestations, API breakage, compat and size ceilings without running the product."
 
@@ -544,6 +548,7 @@ reason = "It opens a maintainer issue through GitHub's API when the daily gate f
 job = "cloud-run-deploy.yml#deploy"
 exception = "cloud-run-deploy"
 endpoints = [
+  "token.actions.githubusercontent.com:443",
   "sts.googleapis.com:443",
   "iamcredentials.googleapis.com:443",
   "run.googleapis.com:443",
@@ -551,19 +556,10 @@ endpoints = [
   "oauth2.googleapis.com:443",
   "ghcr.io:443",
   "pkg-containers.githubusercontent.com:443",
-  "a.run.app:443",
+  "ghs.googlehosted.com:443",
 ]
 
 # Release-candidate benchmark job and nightly Performance series (issue 147;
 # ADRs 0025, 0043, 0064, 0071 and 0076): runs local families under the deny.
 [[deny]]
 job = "benchmark-release-candidate.yml#benchmark"
-
-# Test V8 build (`v8_enable_memory_corruption_api`, issue 210; ADR 0067).
-[[outside]]
-job = "v8-test-build.yml#build"
-reason = "It builds the unattested test V8 artifact with zero permissions and zero secrets, running none of the product's tests."
-
-[[outside]]
-job = "v8-test-build.yml#attest-and-publish"
-reason = "It attests the test V8 artifact and verifies its committed digest without running the product."

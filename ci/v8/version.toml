@@ -1,12 +1,11 @@
-# Pinned V8 configuration for both Products' executables (spec #130, issue 210;
-# ADRs 0051, 0067, 0088 and 0094).
+# Target V8 configuration pin for `xtask release v8-currency` (spec #130,
+# issue 210; ADRs 0051, 0067, 0088 and 0094).
 #
-# Both Products' executables link V8 built from source (`V8_FROM_SOURCE=1`) with
-# V8's sandbox enabled (`V8_SANDBOX=1`). The Script sandbox that embeds V8 sits
-# behind the `executable` feature of `goodfetch-collie` and `goodfetch-foxhound`,
-# so library consumers never compile V8.
-v8_crate_version = "143.0.0"
-v8_version = "14.3.127.14"
-chrome_major = 143
+# Not wired into `release.yml#release-gate` or `release-build.yml` until the
+# `v8` crate is linked into `Cargo.lock` behind the `executable` feature of
+# `goodfetch-collie` and `goodfetch-foxhound`.
+v8_crate_version = "156.0.0"
+v8_version = "15.6.100.0"
+chrome_major = 156
 from_source = true
 sandbox = true

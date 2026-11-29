@@ -13,6 +13,9 @@
 #   *  - fail (correctness failure or regression beyond delta)
 set -euo pipefail
 
+script_dir=$(cd "$(dirname "$0")" && pwd)
+repo_root=$(cd "$script_dir/../.." && pwd)
+
 CANDIDATE_VERSION="${CANDIDATE_VERSION:-${GITHUB_REF_NAME:-local}}"
 BENCH_MODE="${BENCH_MODE:-release}"
 HOST_CLASS="${HOST_CLASS:-local-controlled}"
@@ -21,6 +24,15 @@ BENCH_GATE_INPUT="${BENCH_GATE_INPUT:-}"
 RESULTS_ROOT="${RESULTS_ROOT:-bench/results}"
 RAW_DIR="${RAW_DIR:-}"
 BENCH_CLI_BIN="${BENCH_CLI_BIN:-}"
+
+# Portable SHA-256 helper supporting GNU Linux (`sha256sum`) and macOS BSD (`shasum -a 256`).
+file_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
 
 # ADR 0076: runs on the owner's machine are labelled `local-controlled` and
 # never published as `reference` class without explicit reference-host approval.
@@ -31,6 +43,10 @@ fi
 
 out_dir="${RESULTS_ROOT}/${CANDIDATE_VERSION}"
 mkdir -p "$out_dir"
+
+if [[ -z "$BENCH_GATE_INPUT" && -f "${out_dir}/gate-input.json" ]]; then
+  BENCH_GATE_INPUT="${out_dir}/gate-input.json"
+fi
 
 if [[ -z "$BENCH_GATE_INPUT" || ! -f "$BENCH_GATE_INPUT" ]]; then
   cat >"${out_dir}/summary.md" <<EOF
@@ -50,7 +66,7 @@ if [[ -n "$BENCH_CLI_BIN" ]]; then
   "$BENCH_CLI_BIN" release-gate "$BENCH_GATE_INPUT" --mode "$BENCH_MODE" >"$gate_json"
   gate_status=$?
 else
-  node bench/src/cli.ts release-gate "$BENCH_GATE_INPUT" --mode "$BENCH_MODE" >"$gate_json"
+  node "${repo_root}/bench/src/cli.ts" release-gate "$BENCH_GATE_INPUT" --mode "$BENCH_MODE" >"$gate_json"
   gate_status=$?
 fi
 set -e
@@ -83,24 +99,25 @@ if [[ -n "$RAW_DIR" && -d "$RAW_DIR" ]]; then
   {
     echo '{"files":['
     first=1
-    while IFS= read -r -d '' file; do
+    while IFS= read -r file; do
+      [[ -n "$file" ]] || continue
       rel="${file#"${RAW_DIR}"/}"
-      sha=$(sha256sum "$file" | awk '{print $1}')
+      sha=$(file_sha256 "$file")
       if [[ $first -eq 0 ]]; then
         echo ","
       fi
       first=0
       jq -cn --arg path "$rel" --arg sha256 "$sha" '{path: $path, sha256: $sha256}'
-    done < <(find "$RAW_DIR" -type f -print0 | sort -z)
+    done < <(find "$RAW_DIR" -type f | LC_ALL=C sort)
     echo ']}'
   } | jq '.' >"${out_dir}/raw-digests.json"
 else
   printf '{"files":[]}\n' >"${out_dir}/raw-digests.json"
 fi
 
-# Render summary.md including per-Product status and behind-competitor rows
-# for owner acceptance before minor promotion (#2252 Q4).
-decision=$(jq -r '.decision // .status // "unknown"' "$gate_json")
+# Render summary.md using `bench/src/release-gate.ts`'s exact `ReleaseGateDecision`
+# schema (`decision`, `blocking_reasons`, `behind_competitors`).
+decision=$(jq -r '.decision // "unknown"' "$gate_json")
 {
   echo "# Benchmark release gate: ${CANDIDATE_VERSION}"
   echo ""
@@ -111,22 +128,22 @@ decision=$(jq -r '.decision // .status // "unknown"' "$gate_json")
   echo ""
   echo "## Blocking reasons"
   echo ""
-  reasons_count=$(jq -r '(.reasons // []) | length' "$gate_json")
+  reasons_count=$(jq -r '(.blocking_reasons // []) | length' "$gate_json")
   if [[ "$reasons_count" == "0" ]]; then
     echo "None."
   else
-    jq -r '(.reasons // [])[] | "- \(.)"' "$gate_json"
+    jq -r '(.blocking_reasons // [])[] | "- [\(.product) / \(.family_or_capability)] \(.kind): \(.message)"' "$gate_json"
   fi
   echo ""
   echo "## Rows behind a competitor (owner acceptance before minor promotion; never blocks release)"
   echo ""
-  behind_count=$(jq -r '(.behind_competitors // .behindCompetitors // []) | length' "$gate_json")
+  behind_count=$(jq -r '(.behind_competitors // []) | length' "$gate_json")
   if [[ "$behind_count" == "0" ]]; then
     echo "None."
   else
-    echo "| Product | Family | Competitor | Gap | Measured cause | Next cut |"
-    echo "|---|---|---|---|---|---|"
-    jq -r '(.behind_competitors // .behindCompetitors // [])[] | "| \(.product // "unknown") | \(.family // "unknown") | \(.competitor // "unknown") | \(.gap // "n/a") | \(.measured_cause // .measuredCause // "pending") | \(.next_cut // .nextCut // "pending") |"' "$gate_json"
+    echo "| Product | Family | Competitor | Metric | Gap | Measured cause | Next cut |"
+    echo "|---|---|---|---|---|---|---|"
+    jq -r '(.behind_competitors // [])[] | "| \(.product) | \(.family) | \(.competitor) | \(.metric) | \(.gap) | \(.measured_cause) | \(.next_cut) |"' "$gate_json"
   fi
 } >"${out_dir}/summary.md"
 

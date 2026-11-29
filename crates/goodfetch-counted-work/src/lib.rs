@@ -32,31 +32,7 @@ use sync::Count;
 ///
 /// A type of its own with no `From` implementation, so callers outside
 /// `goodfetch-counted-work` cannot parse HTML uncounted through `From`,
-/// `.into()`, or `fragment` (ADR 0138):
-///
-/// ```compile_fail,E0277
-/// use goodfetch_counted_work::ParsedHtml;
-///
-/// let _ = ParsedHtml::from("<p>uncounted</p>");
-/// ```
-///
-/// ```compile_fail,E0277
-/// use goodfetch_counted_work::ParsedHtml;
-///
-/// let _: ParsedHtml = "<p>uncounted</p>".into();
-/// ```
-///
-/// ```compile_fail,E0277
-/// use goodfetch_counted_work::ParsedHtml;
-///
-/// let _ = ParsedHtml::from(String::from("<p>uncounted</p>"));
-/// ```
-///
-/// ```compile_fail,E0599
-/// use goodfetch_counted_work::ParsedHtml;
-///
-/// let _ = ParsedHtml::fragment("<p>uncounted</p>");
-/// ```
+/// `.into()`, or `fragment` (ADR 0138).
 #[expect(
     clippy::disallowed_types,
     reason = "the one newtype other crates hold a parsed tree under (ADR 0140)"

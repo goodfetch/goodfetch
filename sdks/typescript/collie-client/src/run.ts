@@ -16,6 +16,7 @@ import { basename } from "node:path";
 import type { CallOptions, Caller, OperationTypes } from "./caller.ts";
 import type { ClientConnection, Stream } from "./client-connection.ts";
 import { saveFile } from "./file-saving.ts";
+import { runEffect, type Effect, type EffectOptions, type EffectResult } from "./effect.ts";
 import {
   CallCancelledError,
   ClosedError,
@@ -744,6 +745,40 @@ export class Run extends RunMembers implements AsyncDisposable {
       regrant: 1,
       signal: options.signal,
     });
+  }
+
+  /**
+   * Undeclared calls run again whenever the code runs again (ADR 0003). Name
+   * the Run with a fixed Run ID when declaring Effects so a restart finds them
+   * in the Effect journal.
+   *
+   * Declares an Effect (ADR 0106): writes its entry in the Run's Effect
+   * journal before its body starts and answers `perform` with the entry and an
+   * `idempotency_key`, or the journal's answer, `journal` with the output an
+   * earlier attempt or start returned or `reconciled` after a person's "it
+   * happened", when the body must not run. An uncertain Effect raises
+   * `effect_uncertain`; a key declared again in one attempt while its body runs
+   * or after its answer raises `effect_key_reused`; across attempts of one
+   * namespace, the call waits until a body still running under its key is
+   * judged. Called by the SDKs' `run.effect` only.
+   *
+   * Records how an Effect's body ended (ADR 0106), judged by whether the engine
+   * sent anything for it: a body that returned a value the Effect journal keeps
+   * is `done` and never runs again; one that did not, with nothing sent or
+   * repeatable, is `dropped`, and runs at its next declaration; one that sent
+   * something and is not repeatable is `uncertain` until a person reconciles
+   * it. A returned value larger than `effect.output.max_size` with nothing sent
+   * raises `effect_output_invalid`. Called by the SDKs' `run.effect` only.
+   *
+   * @experimental
+   */
+  async effect<T>(
+    key: string,
+    body: (effect: Effect) => Promise<T> | T,
+    options?: EffectOptions,
+  ): Promise<EffectResult<T>> {
+    ensureOpen(this.#scope, "effect.open");
+    return runEffect(this.#host.calls, this.#scope.id, key, body, options);
   }
 
   /**

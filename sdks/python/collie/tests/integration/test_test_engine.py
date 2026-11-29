@@ -31,6 +31,10 @@ from goodfetch_collie import (
     ArtifactUnavailableOfflineError,
     AsyncCollie,
     Collie,
+    Effect,
+    EffectDone,
+    EffectReconciled,
+    EffectUncertainError,
     ResponseNotRecordedError,
     Settings,
     testing,
@@ -341,3 +345,141 @@ async def test_with_no_browser_installed_the_first_page_fails_offline(
         " cache is writable, or lift `egress.offline` where it was set"
     )
     assert tree(cache) == {}
+
+
+@pytest.mark.covers("story:11-170")
+@pytest.mark.parametrize("with_browser", [True])
+@three_ways
+async def test_reconcile_answers_uncertain_effects_for_next_start_of_same_run_id(
+    way: Way, env: Mapping[str, str], proving_ground: ProvingGround
+) -> None:
+    """`reconcile` answers an uncertain Effect; restarting returns reconciled."""
+    resolve = {host: [address] for host, address in proving_ground.resolve.items()}
+    target_url = await anyio.to_thread.run_sync(proving_ground.start_url, "statuses/1")
+    run_id = f"py-reconcile-{way.value}"
+
+    if way is Way.SYNC:
+
+        def _run_sync() -> None:
+            with testing.TestEngine.start(
+                env=env, settings={"network": {"resolve": resolve}}
+            ) as engine:
+                first = engine.connection.start(run_id=run_id)
+                page = first.new_page()
+                for key in ("charge-1", "charge-2"):
+
+                    def _fail_after_send(_effect: Effect) -> str:
+                        page.goto(target_url)
+                        raise RuntimeError("lost connection after submit")
+
+                    with pytest.raises(EffectUncertainError):
+                        first.effect(key, _fail_after_send)
+                page.close()
+                first.stop()
+
+                engine.reconcile(run_id, "charge-1", "happened")
+                engine.reconcile(run_id, "charge-2", "did_not_happen")
+
+                second = engine.connection.start(run_id=run_id)
+                charge_1_runs = 0
+
+                def _body_1(_effect: Effect) -> str:
+                    nonlocal charge_1_runs
+                    charge_1_runs += 1
+                    return "should-not-run"
+
+                res_1 = second.effect("charge-1", _body_1)
+                assert isinstance(res_1, EffectReconciled)
+                assert charge_1_runs == 0
+
+                charge_2_runs = 0
+
+                def _body_2(_effect: Effect) -> str:
+                    nonlocal charge_2_runs
+                    charge_2_runs += 1
+                    return "redone-output"
+
+                res_2 = second.effect("charge-2", _body_2)
+                assert isinstance(res_2, EffectDone)
+                assert (res_2.source, res_2.output, charge_2_runs) == (
+                    "performed",
+                    "redone-output",
+                    1,
+                )
+                second.stop()
+
+                third = engine.connection.start(run_id=run_id)
+
+                def _must_not_run(_effect: Effect) -> str:
+                    raise AssertionError("body must not run on journal hit")
+
+                res_2_journal = third.effect("charge-2", _must_not_run)
+                assert isinstance(res_2_journal, EffectDone)
+                assert (res_2_journal.source, res_2_journal.output) == (
+                    "journal",
+                    "redone-output",
+                )
+                third.finish()
+
+        await anyio.to_thread.run_sync(_run_sync)
+        return
+
+    async with testing.AsyncTestEngine.start(
+        env=env, settings={"network": {"resolve": resolve}}
+    ) as engine:
+        first = await engine.connection.start(run_id=run_id)
+        page = await first.new_page()
+        for key in ("charge-1", "charge-2"):
+
+            async def _fail_after_send_async(_effect: Effect) -> str:
+                await page.goto(target_url)
+                raise RuntimeError("lost connection after submit")
+
+            with pytest.raises(EffectUncertainError):
+                await first.effect(key, _fail_after_send_async)
+        await page.close()
+        await first.stop()
+
+        await engine.reconcile(run_id, "charge-1", "happened")
+        await engine.reconcile(run_id, "charge-2", "did_not_happen")
+
+        second = await engine.connection.start(run_id=run_id)
+        charge_1_runs = 0
+
+        async def _body_1_async(_effect: Effect) -> str:
+            nonlocal charge_1_runs
+            charge_1_runs += 1
+            return "should-not-run"
+
+        res_1 = await second.effect("charge-1", _body_1_async)
+        assert isinstance(res_1, EffectReconciled)
+        assert charge_1_runs == 0
+
+        charge_2_runs = 0
+
+        async def _body_2_async(_effect: Effect) -> str:
+            nonlocal charge_2_runs
+            charge_2_runs += 1
+            return "redone-output"
+
+        res_2 = await second.effect("charge-2", _body_2_async)
+        assert isinstance(res_2, EffectDone)
+        assert (res_2.source, res_2.output, charge_2_runs) == (
+            "performed",
+            "redone-output",
+            1,
+        )
+        await second.stop()
+
+        third = await engine.connection.start(run_id=run_id)
+
+        async def _must_not_run_async(_effect: Effect) -> str:
+            raise AssertionError("body must not run on journal hit")
+
+        res_2_journal = await third.effect("charge-2", _must_not_run_async)
+        assert isinstance(res_2_journal, EffectDone)
+        assert (res_2_journal.source, res_2_journal.output) == (
+            "journal",
+            "redone-output",
+        )
+        await third.finish()

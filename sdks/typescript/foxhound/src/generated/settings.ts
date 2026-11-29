@@ -32,6 +32,12 @@ export interface FoxhoundSettings {
      */
     readonly accessMode?: "standard" | "identified" | "stealth";
     /**
+     * The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`).
+     *
+     * `browser.backend`.
+     */
+    readonly backend?: string | null;
+    /**
      * The resource kinds the Session's pages never load, failed as `BlockedByClient` by its interception before every navigation: any of `image`, `media`, `font` and `stylesheet`; none by default. The never-block list still loads a challenge's own. In `standard` and `stealth` the Run warns once per Session that the site can see the missing loads.
      *
      * `browser.block_resources`.
@@ -143,6 +149,14 @@ export interface FoxhoundSettings {
      * `cache.mode`.
      */
     readonly mode?: "off" | "revalidate" | "replay";
+  };
+  readonly challenge?: {
+    /**
+     * The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default.
+     *
+     * `challenge.solver`.
+     */
+    readonly solver?: string | null;
   };
   readonly checkpoint?: {
     /**
@@ -1466,6 +1480,14 @@ export interface FoxhoundSettings {
       readonly watchRuns?: number;
     };
   };
+  readonly search?: {
+    /**
+     * The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default.
+     *
+     * `search.provider`.
+     */
+    readonly provider?: string | null;
+  };
   readonly secrets?: {
     /**
      * Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `form_field`, the one form field a Plugin's `net.fetch` may insert the value in, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
@@ -1916,6 +1938,12 @@ export interface CrawlSettings {
      */
     readonly accessMode?: "standard" | "identified" | "stealth";
     /**
+     * The Browser backend supplying a Session's browser: `chromium` (the built-in default), an installed Browser backend Plugin, or an SDK handler registered on `connect()`. None by default (`chromium`).
+     *
+     * `browser.backend`.
+     */
+    readonly backend?: string | null;
+    /**
      * The resource kinds the Session's pages never load, failed as `BlockedByClient` by its interception before every navigation: any of `image`, `media`, `font` and `stylesheet`; none by default. The never-block list still loads a challenge's own. In `standard` and `stealth` the Run warns once per Session that the site can see the missing loads.
      *
      * `browser.block_resources`.
@@ -2027,6 +2055,14 @@ export interface CrawlSettings {
      * `cache.mode`.
      */
     readonly mode?: "off" | "revalidate" | "replay";
+  };
+  readonly challenge?: {
+    /**
+     * The Challenge solver handling page Challenges: an installed Challenge solver Plugin or an SDK handler registered on `connect()`. None by default.
+     *
+     * `challenge.solver`.
+     */
+    readonly solver?: string | null;
   };
   readonly checkpoint?: {
     /**
@@ -3330,6 +3366,14 @@ export interface CrawlSettings {
       readonly watchRuns?: number;
     };
   };
+  readonly search?: {
+    /**
+     * The Search provider answering web search queries: an installed Search provider Plugin or an SDK handler registered on `connect()`. None by default.
+     *
+     * `search.provider`.
+     */
+    readonly provider?: string | null;
+  };
   readonly secrets?: {
     /**
      * Each Secret placeholder's binding, as `secrets.placeholders.<name>`: `reference`, the Secret reference its value comes from, with `totp: true` when that value is a TOTP seed whose current code is typed, or `form_field`, the one form field a Plugin's `net.fetch` may insert the value in, or `code_source`, the email or SMS code source its one-time code comes from; and `domains`, required, the registrable domains its value may go to, each with its subdomains, `*` only when written. A host below a registrable domain, such as `www.example.com`, is refused with `setting_invalid` naming the domain. `secret("name")` in code and `%name%` in an AI instruction name the placeholder, and the nearest of a Session, its Label, its Run and the connection that binds it wins. None by default. A Recipe declares names and never binds one, and a Client acting for a model never sets one: either's value is `setting_locked`.
@@ -3944,6 +3988,7 @@ const SPELLING: Spelling = {
   }],
   browser: ["browser", {
     accessMode: "access_mode",
+    backend: "backend",
     blockResources: "block_resources",
     cdpCommandLog: "cdp_command_log",
     colorScheme: "color_scheme",
@@ -3971,6 +4016,9 @@ const SPELLING: Spelling = {
     maxAgeCeiling: "max_age_ceiling",
     maxSize: "max_size",
     mode: "mode",
+  }],
+  challenge: ["challenge", {
+    solver: "solver",
   }],
   checkpoint: ["checkpoint", {
     interval: "interval",
@@ -4408,6 +4456,9 @@ const SPELLING: Spelling = {
     }],
     tick: "tick",
     wakeThreshold: "wake_threshold",
+  }],
+  search: ["search", {
+    provider: "provider",
   }],
   secretProviders: ["secret_providers", {
     awsSm: ["aws_sm", {

@@ -6,3 +6,4 @@
 
 pub mod events;
 pub(crate) mod handles;
+pub mod plugins;

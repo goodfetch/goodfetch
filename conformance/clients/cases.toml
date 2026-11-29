@@ -26,7 +26,7 @@
 
 [suite]
 name = "clients"
-version = "75"
+version = "80"
 
 [[capability]]
 name = "lifecycle"
@@ -261,7 +261,7 @@ modes = ["attached", "linked"]
 id = "sessions-open-from-their-source"
 covers = ["story:11-92"]
 surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
-modes = { sdk-typescript = ["attached"], sdk-python = ["attached"], sdk-rust = ["daemon"] }
+modes = { sdk-rust = ["daemon"] }
 
 # A page reaches its Session without a call (ADRs 0092 and 0078; issue
 # 3585): `page.session()` (a property in Python) answers the Session that
@@ -276,7 +276,82 @@ modes = { sdk-typescript = ["attached"], sdk-python = ["attached"], sdk-rust = [
 id = "a-page-reaches-its-session"
 covers = ["story:11-92"]
 surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
-modes = { sdk-typescript = ["attached"], sdk-python = ["attached"], sdk-rust = ["daemon"] }
+modes = { sdk-rust = ["daemon"] }
+
+# Saving and managing Saved identities (ADRs 0056, 0092 and 0078; issue 1311):
+# `collie.identities` (Rust `collie.identities()`) is reached without I/O and
+# exposes `list`, `import` (Python `import_`), `delete` and `export` (to an
+# `age`-encrypted bundle, never clear-text `storageState`); `session.saveIdentity`
+# saves a Session's login, refuses a Session whose cookies live outside run
+# state with `session_not_savable` naming the import, and a Client acting for a
+# model waits in a Human pause when it saves, imports, deletes or exports (and
+# surfaces `human_pause_declined` when declined). No Secret canary appears in
+# the saved identity, a `repr`, an error or a log. Played by the Scripted
+# engine: attached and daemon in TypeScript and Python (asyncio, Trio and the
+# sync API), and as the Daemon Rust's client crate reaches.
+[[capability.case]]
+id = "identities-save-manage-and-pause"
+covers = [
+  "story:11-93",
+  "operation:session.save_identity",
+  "operation:identity.list",
+  "operation:identity.import",
+  "operation:identity.delete",
+  "operation:identity.export",
+  "error:session_not_savable",
+  "error:human_pause_declined",
+]
+surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
+modes = { sdk-rust = ["daemon"] }
+
+# Cookies and page storage in the SDKs only (ADRs 0011, 0092 and 0099; issue
+# 1317): `session.cookies(urls?)`, `addCookies`, `clearCookies(filter?)`,
+# `page.localStorage` and `page.sessionStorage` (`items`, `get_item`,
+# `set_item`, `remove_item`, `clear`) are generated with the catalog's SDK-only
+# marker and never appear on the CLI, MCP profiles, skills, adapters or Code
+# mode; a session cookie's `expires` is null (never `-1`) while a persistent
+# one is the language's point in time; access outside a bound source's
+# `domains` fails with `domain_not_allowed`. Played by the Scripted engine:
+# attached and daemon in TypeScript and Python (asyncio, Trio and the sync
+# API), and as the Daemon Rust's client crate reaches.
+[[capability.case]]
+id = "cookies-and-page-storage-sdk-only"
+covers = [
+  "story:11-100",
+  "operation:session.cookies",
+  "operation:session.add_cookies",
+  "operation:session.clear_cookies",
+  "operation:page.local_storage",
+  "operation:page.session_storage",
+  "error:domain_not_allowed",
+]
+surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
+modes = { sdk-rust = ["daemon"] }
+
+# One proxy per Session and basic-auth credentials as settings (ADRs 0088 and
+# 0092; issue 1322): `proxy.server`, `proxy.bypass`, `proxy.username`,
+# `proxy.password` (a Secret reference) and `session.http_credentials` (with
+# required `domains` and `password` a Secret reference) serialize in their wire
+# shapes on `run.newSession`; empty `domains` fails engine validation with
+# `setting_invalid`; a Client acting for a model setting `proxy.server` or
+# `session.http_credentials` fails with `setting_locked`; and no password
+# canary appears in errors, representations or logs. Played by the Scripted
+# engine: attached and daemon in TypeScript and Python (asyncio, Trio and the
+# sync API), and as the Daemon Rust's client crate reaches.
+[[capability.case]]
+id = "session-proxy-and-http-credentials"
+covers = [
+  "story:11-103",
+  "setting:proxy.server",
+  "setting:proxy.bypass",
+  "setting:proxy.username",
+  "setting:proxy.password",
+  "setting:session.http_credentials",
+  "error:setting_locked",
+  "error:setting_invalid",
+]
+surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
+modes = { sdk-rust = ["daemon"] }
 
 # Browser setup as typed SessionSettings where a Session opens (ADRs 0083,
 # 0085 and 0121; issue 1305): each of the 12 browser setup keys is accepted
@@ -1160,6 +1235,58 @@ covers = [
   "story:11-162",
   "operation:recording.save_as",
 ]
+surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
+modes = { sdk-rust = ["daemon"] }
+
+# Declared Effects (ADRs 0106 and 0112; issue 1287): `run.effect(key, body,
+# options)` runs the body once (`performed`), returns `journal` on restart
+# under the same Run ID without running the body, raises `effect_uncertain`
+# when a body fails after a send and stays uncertain until reconciled
+# (`reconciled`), re-runs `repeatable` bodies with the same `idempotencyKey`,
+# raises `effect_key_invalid`, `effect_key_reused` and `effect_output_invalid`,
+# and propagates a cancelled body's original error unchanged. Played by the
+# Scripted engine in TypeScript and Python (asyncio, Trio and sync), attached
+# and as a Daemon, and as the Daemon Rust's client crate reaches.
+[[capability]]
+name = "effects"
+
+[[capability.case]]
+id = "effects-declared-and-journalled"
+covers = [
+  "story:11-134",
+  "story:11-135",
+  "story:11-136",
+  "story:11-137",
+  "operation:effect.open",
+  "operation:effect.close",
+  "error:effect_key_invalid",
+  "error:effect_key_reused",
+  "error:effect_output_invalid",
+  "error:effect_uncertain",
+]
+surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
+modes = { sdk-rust = ["daemon"] }
+
+# SDK handlers for Collie Plugin kinds (ADRs 0033, 0081, 0102, 0104 and 0109;
+# issues 3400 and 3401): `connect()` declares handlers per kind in `hello`'s
+# `handlers` map, refuses ambiguous/clashing registrations with
+# `setting_invalid`, refuses `detached` on a Run using a registered handler
+# with `detach_unsupported` naming the choosing key, refuses resuming a Run
+# whose registered handler is gone before work, dispatches incoming kind calls
+# (`extract.content`, `proxy.acquire`, `notification.send`) where the program's
+# code runs (TypeScript event loop, Python async task on connection loop /
+# sync thread pool off the private loop thread, Rust `EventStream` without
+# spawning), preserves `GoodfetchError` codes, wraps other exceptions in
+# `<kind>_handler_failed`, and fails dropped calls as the kind's unreachable
+# code. Played by the Scripted engine in TypeScript and Python (asyncio, Trio
+# and sync), attached and as a Daemon, and as the Daemon Rust's client crate
+# reaches.
+[[capability]]
+name = "sdk-handlers"
+
+[[capability.case]]
+id = "sdk-handlers-registration-dispatch-and-detach"
+covers = ["story:11-57", "story:11-131"]
 surfaces = ["sdk-typescript", "sdk-python", "sdk-rust"]
 modes = { sdk-rust = ["daemon"] }
 

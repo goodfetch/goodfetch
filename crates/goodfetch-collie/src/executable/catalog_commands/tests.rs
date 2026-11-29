@@ -121,6 +121,74 @@ fn an_operation_is_a_command_by_its_kind_and_reach(
     assert_eq!(offer(&operation), offered);
 }
 
+/// `effect.open` and `effect.close` are SDK-only (ADR 0106) and must never
+/// appear as CLI commands on Collie or Foxhound.
+/// Covers: story:11-137
+#[test]
+fn effect_open_and_close_never_appear_as_cli_commands() {
+    use goodfetch_protocol::effect::{EFFECT_CLOSE, EFFECT_OPEN};
+
+    assert!(offer(&EFFECT_OPEN).is_none());
+    assert!(offer(&EFFECT_CLOSE).is_none());
+    for product in [Product::Collie, Product::Foxhound] {
+        assert!(
+            asked(product, &["effect", "open"]).is_err(),
+            "`effect.open` leaked into {product:?} CLI commands"
+        );
+        assert!(
+            asked(product, &["effect", "close"]).is_err(),
+            "`effect.close` leaked into {product:?} CLI commands"
+        );
+    }
+}
+
+/// Cookies and page Web Storage operations are SDK-only (ADR 0092; issue 1317)
+/// and must never appear as CLI commands on Collie or Foxhound, even if a
+/// synthetic operation of those names carried `Reach::AllSurfaces`.
+/// Covers: story:11-100
+#[test]
+fn cookies_and_storage_never_appear_as_cli_commands() {
+    use goodfetch_protocol::page::storage::{
+        PAGE_LOCAL_STORAGE, PAGE_SESSION_STORAGE, SESSION_ADD_COOKIES, SESSION_CLEAR_COOKIES,
+        SESSION_COOKIES,
+    };
+
+    for op in [
+        &SESSION_COOKIES,
+        &SESSION_ADD_COOKIES,
+        &SESSION_CLEAR_COOKIES,
+        &PAGE_LOCAL_STORAGE,
+        &PAGE_SESSION_STORAGE,
+    ] {
+        assert_eq!(op.reach, Reach::SdkOnly, "`{}` must be SdkOnly", op.name);
+        assert!(
+            offer(op).is_none(),
+            "`{}` must never be offered on CLI",
+            op.name
+        );
+        let synthetic = operation(op.name, OperationKind::RoundTrip, Reach::AllSurfaces);
+        assert!(
+            offer(&synthetic).is_none(),
+            "SDK_ONLY guard must refuse `{}` even if marked AllSurfaces",
+            op.name
+        );
+    }
+    for product in [Product::Collie, Product::Foxhound] {
+        for args in [
+            &["session", "cookies"][..],
+            &["session", "add-cookies"][..],
+            &["session", "clear-cookies"][..],
+            &["page", "local-storage"][..],
+            &["page", "session-storage"][..],
+        ] {
+            assert!(
+                asked(product, args).is_err(),
+                "{args:?} leaked into {product:?} CLI commands"
+            );
+        }
+    }
+}
+
 /// The command line of `product`'s executable, with no hand-written
 /// command, and the generated commands it carries.
 fn command_line(product: Product) -> (Command, Generated) {

@@ -30,6 +30,7 @@ mod tests;
 pub use journal::{Report, TABLES};
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
@@ -49,8 +50,8 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use self::journal::{
-    Answering, Declared, SECRET_BYTES, answer_about, declare, done, drop_entry, idempotency_key,
-    interrupted, mark_sent, row, turn_uncertain,
+    Answering, Declared, SECRET_BYTES, answer_about, declare, done, drop_entry, entry_for_key,
+    idempotency_key, interrupted, mark_sent, row, turn_uncertain,
 };
 use self::lifecycle::{EffectEvent, EffectState, InvalidEffectTransition, Next, apply};
 use crate::audit::{AuditError, Origin};
@@ -707,8 +708,15 @@ impl Effects {
         // Marked under the lock, judged with it released: a late
         // `effect.close` leaves a marked body to this judgement, and a wait
         // dropped during the write leaves them in the book for the Run's
-        // end to judge again.
-        let entries = run_shelf.book.lock().await.judging();
+        // end to judge again. Also clear `answered` for this ending Run so a
+        // later start/resume of the same Run ID on the same Connection (such
+        // as on a TestEngine, ADR 0106) reads `journal` or `reconciled`
+        // instead of `effect_key_reused`.
+        let entries = {
+            let mut book = run_shelf.book.lock().await;
+            book.answered.clear();
+            book.judging()
+        };
         if entries.is_empty() {
             return;
         }
@@ -719,7 +727,11 @@ impl Effects {
         {
             tracing::warn!(%error, run_id = %run.id(), "the Effects still running at the Run's end were not judged: their next declaration judges them");
         }
-        let cut = run_shelf.book.lock().await.judged(&entries);
+        let cut = {
+            let mut book = run_shelf.book.lock().await;
+            book.answered.clear();
+            book.judged(&entries)
+        };
         for body in &cut {
             body.owner.end_effect();
         }
@@ -790,6 +802,34 @@ impl Effects {
             .map_err(|error| unrecorded(&error))?;
         Ok(Reconciled::Answered(Box::new(effect)))
     }
+}
+
+/// Applies a person's `answer` to an uncertain Effect keyed by `key` in a
+/// Run's SQLite file on disk, standing for a person's reconciliation in a
+/// Product's testing kit (ADR 0106).
+///
+/// Returns `Ok(true)` when an uncertain entry matched and was reconciled, or
+/// `Ok(false)` when no uncertain entry matched `key`.
+///
+/// # Errors
+///
+/// The SQLite file could not be opened or written.
+pub fn reconcile_run_file(
+    run_file: &Path,
+    key: &str,
+    answer: Reconciliation,
+    by: &str,
+    at: SystemTime,
+) -> Result<bool, rusqlite::Error> {
+    let connection = rusqlite::Connection::open(run_file)?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    let Some(entry) = entry_for_key(&connection, key)? else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        answer_about(&connection, entry, answer, by, at)?,
+        Answering::Answered(_)
+    ))
 }
 
 impl SendWindow for Effects {

@@ -106,12 +106,26 @@ impl ErrorDetails for crate::run::UncertainEffect {
     const CODES: &'static [ErrorCode] = &[ErrorCode::EFFECT_UNCERTAIN];
 }
 
+impl ErrorDetails for crate::plugin::kinds::PluginHandlerFailedDetails {
+    const CODES: &'static [ErrorCode] = &[
+        ErrorCode::BROWSER_HANDLER_FAILED,
+        ErrorCode::MODEL_HANDLER_FAILED,
+        ErrorCode::DECISION_HANDLER_FAILED,
+        ErrorCode::CHALLENGE_HANDLER_FAILED,
+        ErrorCode::PROXY_HANDLER_FAILED,
+        ErrorCode::SEARCH_HANDLER_FAILED,
+        ErrorCode::CODE_HANDLER_FAILED,
+        ErrorCode::SECRET_HANDLER_FAILED,
+    ];
+}
+
 details! {
     also: [
         crate::run::RunDetails,
         crate::run::ReachedLimit,
         crate::run::UncertainEffect,
         crate::foxhound::block::BlockedDetails,
+        crate::plugin::kinds::PluginHandlerFailedDetails,
     ];
     crate::browser_cache::ArtifactDownloadFailedDetails => ErrorCode::ARTIFACT_DOWNLOAD_FAILED,
     crate::browser_cache::ArtifactUnavailableOfflineDetails => ErrorCode::ARTIFACT_UNAVAILABLE_OFFLINE,
@@ -204,6 +218,9 @@ details! {
     crate::page::functions::PageValueInvalidDetails => ErrorCode::PAGE_VALUE_INVALID,
     crate::page::identity::SavedIdentityMismatchDetails => ErrorCode::SAVED_IDENTITY_MISMATCH,
     crate::page::identity::SavedIdentityNotFoundDetails => ErrorCode::SAVED_IDENTITY_NOT_FOUND,
+    crate::page::pause::HumanPauseDeclinedDetails => ErrorCode::HUMAN_PAUSE_DECLINED,
+    crate::page::session::DomainNotAllowedDetails => ErrorCode::DOMAIN_NOT_ALLOWED,
+    crate::page::session::SessionNotSavableDetails => ErrorCode::SESSION_NOT_SAVABLE,
     crate::page::proxy::ProxyAuthFailedDetails => ErrorCode::PROXY_AUTH_FAILED,
     crate::page::proxy::ProxyProviderUnavailableDetails => ErrorCode::PROXY_PROVIDER_UNAVAILABLE,
     crate::page::proxy::ProxyRelayUnavailableDetails => ErrorCode::PROXY_RELAY_UNAVAILABLE,
@@ -222,6 +239,11 @@ details! {
     crate::plugin::extractor::ExtractorUnavailableDetails => ErrorCode::EXTRACTOR_UNAVAILABLE,
     crate::plugin::index::PluginIndexStaleDetails => ErrorCode::PLUGIN_INDEX_STALE,
     crate::plugin::index::PluginRevokedDetails => ErrorCode::PLUGIN_REVOKED,
+    crate::plugin::kinds::BrowserBackendUnavailableDetails => ErrorCode::BROWSER_BACKEND_UNAVAILABLE,
+    crate::plugin::kinds::ChallengeSolverUnavailableDetails => ErrorCode::CHALLENGE_SOLVER_UNAVAILABLE,
+    crate::plugin::kinds::CodeSourceUnavailableDetails => ErrorCode::CODE_SOURCE_UNAVAILABLE,
+    crate::plugin::kinds::DecisionProviderUnavailableDetails => ErrorCode::DECISION_PROVIDER_UNAVAILABLE,
+    crate::plugin::kinds::SearchProviderUnavailableDetails => ErrorCode::SEARCH_PROVIDER_UNAVAILABLE,
     crate::plugin::notification::NotificationChannelUnavailableDetails => ErrorCode::NOTIFICATION_CHANNEL_UNAVAILABLE,
     crate::plugin::notification::NotificationHandlerFailedDetails => ErrorCode::NOTIFICATION_HANDLER_FAILED,
     crate::plugin::spend::PluginPriceUnknownDetails => ErrorCode::PLUGIN_PRICE_UNKNOWN,

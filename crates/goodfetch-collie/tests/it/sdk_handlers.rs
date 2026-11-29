@@ -1,7 +1,7 @@
 //! SDK handlers end-to-end and conformance tests (spec #596, ticket #1029;
 //! ADRs 0033, 0104, 0109 and 0132).
 //!
-//! Covers: story:7-72, story:7-73, story:7-114, story:7-76
+//! Covers: story:7-72, story:7-73, story:7-114, story:7-76, story:11-57, story:11-131
 #![expect(
     clippy::doc_markdown,
     reason = "`Covers:` lines name Feature IDs, which are no prose (ADR 0072)"
@@ -25,7 +25,9 @@ use goodfetch_protocol::error_code::ErrorCode;
 use goodfetch_protocol::home::RUN_TRACE_PROVENANCE;
 use goodfetch_protocol::key_value_store::VALUE_INVALID;
 use goodfetch_protocol::page::{Asked, ExtractorName, FormatsRequest, MarkdownFormat};
-use goodfetch_protocol::plugin::extractor::{EXTRACT_CONTENT, ExtractHandlerFailedDetails};
+use goodfetch_protocol::plugin::extractor::{
+    EXTRACT_CONTENT, ExtractContentResult, ExtractHandlerFailedDetails,
+};
 use goodfetch_protocol::run::{PluginConfinement, PluginForm, RunReport};
 use goodfetch_test_client::HomeLayout;
 use goodfetch_test_support::{
@@ -89,17 +91,43 @@ fn connect_and_run_start_refuse_ambiguous_clashing_and_unknown_extractors() {
     .unwrap();
 
     real_time_runtime().block_on(async {
-        // 1. Two handlers without choosing setting -> setting_invalid on connect().
+        // 1. Duplicate name on ConnectOptions -> setting_invalid with fix naming key.
+        let duplicate = Collie::connect(env_options(&env).extractor("dup").extractor("dup"))
+            .await
+            .unwrap_err();
+        assert_eq!(duplicate.code(), ErrorCode::SETTING_INVALID, "{duplicate}");
+        assert!(
+            duplicate
+                .fix()
+                .is_some_and(|f| f.contains("content.extractor")),
+            "duplicate fix must name choosing key: {duplicate:?}"
+        );
+
+        // 1b. Two handlers without choosing setting -> setting_invalid on connect().
         let ambiguous = Collie::connect(env_options(&env).extractor("alpha").extractor("beta"))
             .await
             .unwrap_err();
         assert_eq!(ambiguous.code(), ErrorCode::SETTING_INVALID, "{ambiguous}");
+        assert!(
+            ambiguous
+                .fix()
+                .is_some_and(|f| f.contains("content.extractor")),
+            "ambiguous fix must name choosing key: {ambiguous:?}"
+        );
 
-        // 2. Built-in name clash -> setting_invalid on connect().
+        // 2. Built-in name clash -> setting_invalid on connect() (extract & browser).
         let builtin = Collie::connect(env_options(&env).extractor("dom_smoothie"))
             .await
             .unwrap_err();
         assert_eq!(builtin.code(), ErrorCode::SETTING_INVALID, "{builtin}");
+        let builtin_browser = Collie::connect(env_options(&env).browser_backend("chromium"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            builtin_browser.code(),
+            ErrorCode::SETTING_INVALID,
+            "{builtin_browser}"
+        );
 
         // 3. Installed Plugin name clash -> setting_invalid on connect().
         let installed = Collie::connect(env_options(&env).extractor("installed_ext"))
@@ -171,9 +199,23 @@ fn daemon_routes_sdk_handlers_only_to_the_client_that_registered_them() {
             .await
             .unwrap();
 
-        // Client A's Run can use client_a_only (auto-selected via `registered`).
+        // Client A's Run can use client_a_only (auto-selected via `registered`),
+        // and cannot be started `detached` while using that SDK handler.
         let run_a = client_a.start().await.unwrap();
         run_a.finish().await.unwrap();
+        let detached_a = client_a.start_recipe("demo").detached().await.unwrap_err();
+        assert_eq!(
+            detached_a.code(),
+            ErrorCode::DETACH_UNSUPPORTED,
+            "{detached_a}"
+        );
+        let detached_details: goodfetch_protocol::run::DetachUnsupportedDetails =
+            detached_a.details().unwrap();
+        assert_eq!(detached_details.key, "content.extractor");
+        assert!(
+            detached_details.fix.contains("content.extractor"),
+            "{detached_details:?}"
+        );
 
         // Client B's Run naming client_a_only is refused with setting_invalid.
         let refused = client_b
@@ -522,12 +564,12 @@ fn rust_extractor_requests_event_stream_and_drop_unavailable() {
         // 1. Drive call + EventStream concurrently on the same task (no spawn needed).
         let (formats, ()) = tokio::join!(page.formats(text_only()), async {
             let call = stream.next().await.unwrap().unwrap();
-            call.answer(json!({
-                "title": "Streamed",
-                "text": "Streamed text",
-                "markdown": "Streamed text",
-                "metadata": {},
-            }))
+            call.answer(ExtractContentResult {
+                title: Some("Streamed".to_owned()),
+                text: "Streamed text".to_owned(),
+                markdown: "Streamed text".to_owned(),
+                metadata: BTreeMap::new(),
+            })
             .unwrap();
         });
         assert_eq!(formats.unwrap().text.as_deref(), Some("Streamed text"));
@@ -572,8 +614,15 @@ fn rust_extractor_requests_event_stream_and_drop_unavailable() {
 fn rust_handler_event_stream_is_executor_free() {
     let env = TestEnv::new();
     let options = env_options(&env)
+        .browser_backend("exec_free_browser")
+        .challenge_solver("exec_free_challenge")
+        .code_source("exec_free_code")
+        .decision_provider("exec_free_decision")
         .extractor("exec_free_ext")
+        .model_provider("exec_free_model")
         .notification_channel("exec_free_notif")
+        .proxy_provider("exec_free_proxy")
+        .search_provider("exec_free_search")
         .secret_provider("exec_free_secret");
 
     let handle = std::thread::spawn(move || {
@@ -583,8 +632,32 @@ fn rust_handler_event_stream_is_executor_free() {
         );
         block_on_without_executor(async move {
             let collie = Collie::connect(options).await.unwrap();
+            let explained = collie
+                .explain_settings()
+                .keys(["content.extractor", "proxy.provider", "browser.backend"])
+                .await
+                .unwrap();
+            for key in ["content.extractor", "proxy.provider", "browser.backend"] {
+                let row = explained
+                    .settings
+                    .iter()
+                    .find(|row| row.key == key)
+                    .unwrap_or_else(|| panic!("missing explain row for {key}"));
+                assert_eq!(
+                    row.origin,
+                    Some(goodfetch_collie::RunOrigin::Registered),
+                    "expected Registered origin for {key}: {row:?}"
+                );
+            }
+            let _browser = collie.browser_requests("exec_free_browser").unwrap();
+            let _challenge = collie.challenge_requests("exec_free_challenge").unwrap();
+            let _code = collie.code_requests("exec_free_code").unwrap();
+            let _decision = collie.decision_requests("exec_free_decision").unwrap();
             let mut ext = collie.extract_requests("exec_free_ext").unwrap();
+            let _model = collie.model_requests("exec_free_model").unwrap();
             let _notif = collie.notification_requests("exec_free_notif").unwrap();
+            let _proxy = collie.proxy_requests("exec_free_proxy").unwrap();
+            let _search = collie.search_requests("exec_free_search").unwrap();
             let _secret = collie.secret_provider_requests("exec_free_secret").unwrap();
             let run = collie.start().await.unwrap();
             run.finish().await.unwrap();
@@ -596,4 +669,142 @@ fn rust_handler_event_stream_is_executor_free() {
         });
     });
     handle.join().unwrap();
+}
+
+/// A Rust Proxy provider SDK handler (`ConnectOptions::proxy_provider` +
+/// `collie.proxy_requests`) answers `proxy.acquire` with `server`, `username`
+/// and `password` pointing at the Proving ground's authenticated forward
+/// proxy, and the Session's navigation succeeds through that proxy
+/// (ADRs 0021, 0104 and 0129; issue 1354).
+///
+/// Covers: plugin-kind:proxy
+#[test]
+fn rust_proxy_provider_sdk_handler_answers_proving_ground_proxy_with_credentials() {
+    let env = TestEnv::new();
+    let proving_ground = ProvingGround::start(&env, SEED).unwrap();
+    env.user_configuration(&proving_ground_toml(&proving_ground));
+    let cache = browser_cache(&env).unwrap();
+    let credentials = proving_ground
+        .description()
+        .fixtures
+        .proxy_credentials
+        .clone();
+    let proxy_addr = proving_ground.description().fixtures.proxies["datacenter"].clone();
+    let proxy_server = format!("http://{proxy_addr}");
+    let target_url = proving_ground.url("scope.test", "/storage?mark=sdk-proxy-1354");
+
+    let mut env_map: BTreeMap<OsString, OsString> = env
+        .env()
+        .iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .collect();
+    env_map.insert(
+        OsString::from(BROWSERS_PATH_VARIABLE),
+        cache.as_os_str().to_owned(),
+    );
+
+    let (seen_session_id, status, report) = real_time_runtime().block_on(async {
+        let collie = Collie::connect(
+            ConnectOptions::default()
+                .environment(env_map)
+                .proxy_provider("sdk_proxy"),
+        )
+        .await
+        .unwrap();
+        let mut proxy_stream = collie.proxy_requests("sdk_proxy").unwrap();
+        let run = collie.start().await.unwrap();
+
+        let (page_res, seen_session_id) = tokio::join!(run.new_page(), async {
+            let call = proxy_stream.next().await.unwrap().unwrap();
+            let session_id = call.request().session_id.clone();
+            call.answer(goodfetch_protocol::plugin::kinds::ProxyAcquireResult {
+                server: proxy_server.clone(),
+                username: Some(credentials.username.clone()),
+                password: Some(credentials.password.clone()),
+            })
+            .unwrap();
+            session_id
+        });
+        let page = page_res.unwrap();
+        let response = page.goto(&target_url).await.unwrap().unwrap();
+        let status = response.status();
+        let report = run.finish().await.unwrap();
+        collie.close().await.unwrap();
+        (seen_session_id, status, report)
+    });
+
+    assert!(
+        !seen_session_id.is_empty(),
+        "proxy.acquire must carry session_id"
+    );
+    assert_eq!(status, 200);
+    let recorded = report
+        .plugins
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .find(|p| p.name == "sdk_proxy")
+        .expect("RunReport::plugins must record sdk_proxy");
+    assert_eq!(recorded.form, PluginForm::SdkHandler);
+    assert_eq!(recorded.confinement, PluginConfinement::Unconfined);
+
+    let relayed = proving_ground.observations().unwrap()["relays"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|relay| {
+            relay["outcome"] == json!("relayed")
+                && relay["proxy"] == json!("datacenter")
+                && relay["target"]
+                    .as_str()
+                    .is_some_and(|target| target.contains("mark=sdk-proxy-1354"))
+        });
+    assert!(
+        relayed,
+        "Proving ground must observe the request relayed through the authenticated datacenter proxy"
+    );
+}
+
+/// An SDK Proxy provider returning an `https://` server URL is refused with
+/// `proxy_handler_failed` (since the Session's loopback relay speaks no TLS)
+/// and never leaks its returned `password` unmasked (ADRs 0015, 0021, 0067).
+///
+/// Covers: plugin-kind:proxy, error:proxy_handler_failed
+#[test]
+fn rust_proxy_provider_sdk_handler_rejects_https_and_masks_password() {
+    let env = TestEnv::new();
+    let canary = "sdk-proxy-https-canary-secret-9917";
+
+    let err = real_time_runtime().block_on(async {
+        let collie = Collie::connect(env_options(&env).proxy_provider("https_proxy"))
+            .await
+            .unwrap();
+        let mut proxy_stream = collie.proxy_requests("https_proxy").unwrap();
+        let run = collie.start().await.unwrap();
+
+        let (page_res, ()) = tokio::join!(run.new_page(), async {
+            let call = proxy_stream.next().await.unwrap().unwrap();
+            call.answer(goodfetch_protocol::plugin::kinds::ProxyAcquireResult {
+                server: "https://proxy.example:8443".to_owned(),
+                username: Some("alice".to_owned()),
+                password: Some(canary.to_owned()),
+            })
+            .unwrap();
+        });
+        let err = page_res.unwrap_err();
+        let _ = run.finish().await.unwrap();
+        collie.close().await.unwrap();
+        err
+    });
+
+    assert_eq!(err.code(), ErrorCode::PROXY_HANDLER_FAILED, "{err}");
+    let details: goodfetch_protocol::plugin::kinds::ProxyHandlerFailedDetails = err
+        .details()
+        .expect("proxy_handler_failed must carry typed details");
+    assert_eq!(details.handler, "https_proxy");
+    assert!(!err.message().contains(canary), "canary leaked in message");
+    assert!(
+        !format!("{details:?}").contains(canary),
+        "canary leaked in details"
+    );
 }
